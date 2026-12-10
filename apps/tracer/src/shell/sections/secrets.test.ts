@@ -73,6 +73,15 @@ test("a save keeps the fields as given (order, names, types, deletions), says wh
   expect(heard).toBe(1);
 });
 
+test("a save with a name renames the item and one without keeps its name (D495)", async () => {
+  const { source } = setup();
+  const fields = itemByRef(source, "personal/wifi")!.item.fields;
+  await source.save!("personal", "wifi", fields, "Flat Wi-Fi");
+  expect(itemByRef(source, "personal/wifi")!.item.name).toBe("Flat Wi-Fi");
+  await source.save!("personal", "wifi", fields);
+  expect(itemByRef(source, "personal/wifi")!.item.name).toBe("Flat Wi-Fi");
+});
+
 test("the preview carries one field of every type, so each row and view can be tried", () => {
   const { source } = setup();
   const mail = itemByRef(source, "personal/mail")!.item;
@@ -99,4 +108,38 @@ test("a page that shows none of a list's rows fills nothing and leaves the keys 
   // An item of another vault opens beside it: not one of this list's rows.
   state = chooseRow(state, rowOf("team/dns"), true);
   expect(state).toEqual({ chosen: "bank", open: false, keys: "forge" });
+});
+
+test("the draft of a new login has its own address under its vault", () => {
+  const { views } = setup();
+  expect(parseAddress(views, "#/secrets/vault/personal/+new")).toMatchObject({ target: { section: "secrets", kind: "item", ref: "personal/+new" } });
+});
+
+test("a locked preview shows nothing until Unlock, then the vaults come back", async () => {
+  (globalThis as { location?: unknown }).location = { search: "?secrets=locked" };
+  try {
+    const source = createPreviewVaultSource();
+    let told = 0;
+    source.onChange(() => { told += 1; });
+    expect(source.status()).toBe("locked");
+    // The preview keeps its vaults in memory whatever the status (a page must read the status itself); the section lists none while locked.
+    expect(secretsNavigation(source)).toEqual([]);
+    await source.unlock!();
+    expect(source.status()).toBe("ready");
+    expect(source.vaults().length).toBeGreaterThan(0);
+    expect(told).toBe(1);
+  } finally { delete (globalThis as { location?: unknown }).location; }
+});
+
+test("an empty preview makes a vault, then a login in it", async () => {
+  (globalThis as { location?: unknown }).location = { search: "?secrets=empty" };
+  try {
+    const source = createPreviewVaultSource();
+    expect(source.vaults()).toEqual([]);
+    const vaultId = await source.createVault!("Home");
+    const itemId = await source.createItem!(vaultId, { name: "example.com", kind: "login", fields: [{ id: "user", key: "Username", type: "text", value: "me" }] });
+    const found = itemByRef(source, `${vaultId}/${itemId}`);
+    expect(found?.vault.name).toBe("Home");
+    expect(found?.item).toMatchObject({ name: "example.com", changed: "Today" });
+  } finally { delete (globalThis as { location?: unknown }).location; }
 });

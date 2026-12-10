@@ -71,6 +71,34 @@ test("on a phone the section opens on its own page and a vault takes the whole p
   await context.close();
 });
 
+test("on a phone a vault's window bar has a + at its right end that starts a new login (#830, D495)", async ({ browser }) => {
+  const context = await browser.newContext({ hasTouch: true, isMobile: true, viewport: { width: 393, height: 852 } });
+  const page = await context.newPage();
+  await open(page, "#/secrets/vault/personal");
+  const add = page.locator(".sh-accessory").getByRole("button", { name: "New login" });
+  await expect(add).toBeVisible();
+  // At the right end: nothing visible sits to the right of it except Close, which D487 moves into the pill's menu.
+  const bar = page.locator(".sh-accessory");
+  const buttons = await bar.locator("button:visible").evaluateAll((all) => all.map((button) => ({ label: button.getAttribute("aria-label"), right: button.getBoundingClientRect().right })));
+  const after = buttons.filter((button) => button.right > buttons.find((entry) => entry.label === "New login")!.right).map((button) => button.label);
+  expect(after).toEqual(["Close window"]);
+  await add.tap();
+  await expect(page).toHaveURL(/#\/secrets\/item\/personal\/%2Bnew$|#\/secrets\/vault\/personal\/(%2B|\+)new$/);
+  await expect(page.getByLabel("Value of Username")).toBeFocused();
+  // An item has no New login, so its bar has no +.
+  await page.keyboard.press("Escape");
+  await open(page, "#/secrets/vault/personal/bank");
+  await expect(page.locator(".sh-accessory").getByRole("button", { name: "New login" })).toHaveCount(0);
+  await context.close();
+});
+
+/** The desktop window bar has no + of its own: the window's own actions hold New login there. */
+test("on a wide screen there is no phone + (#830, D495)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal");
+  await expect(page.locator(".sh-accessory button:visible")).toHaveCount(0);
+});
+
 /** The field row of `name` in the open item. */
 const fieldRow = (page: Page, name: string) => page.locator(".ui-field", { has: page.locator(".ui-kv-key", { hasText: name }) }).first();
 
@@ -95,6 +123,47 @@ test("Escape cancels an edit and Return in a field saves it", async ({ page }) =
   await page.keyboard.press("Enter");
   await expect(page.getByRole("textbox")).toHaveCount(0);
   await expect(fieldRow(page, "Username")).toContainText("kept@example.com");
+});
+
+test("Edit starts with a Name field; Save stores the new name and Escape keeps the old one (#830, D495)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/bank");
+  await expect(shown(page).getByText("Bank", { exact: true }).first()).toBeVisible();
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const name = page.getByLabel("Name", { exact: true });
+  await expect(name).toHaveValue("Bank");
+  // It leads the fields: above the first field row, and it is not one of them (no title to drag, no delete).
+  const order = await page.locator(".ui-fields .ui-kv-rows > *").evaluateAll((rows) => rows.map((row) => row.className.includes("ui-item-name") ? "name" : (row as HTMLElement).dataset.id ?? "add"));
+  expect(order).toEqual(["name", "user", "password", "site", "add"]);
+  await name.fill("Savings bank");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("textbox")).toHaveCount(0);
+  await expect(shown(page).getByText("Savings bank", { exact: true })).toHaveCount(0);
+  await expect(shown(page).getByText("Bank", { exact: true }).first()).toBeVisible();
+  // The old name is back in the field when Edit opens again.
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await expect(name).toHaveValue("Bank");
+  await name.fill("Savings bank");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.getByRole("textbox")).toHaveCount(0);
+  await expect(shown(page).getByText("Savings bank", { exact: true }).first()).toBeVisible();
+  await expect(shown(page).getByText("Today", { exact: true })).toBeVisible();
+  // An emptied Name keeps the name there is.
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await name.fill("   ");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(shown(page).getByText("Savings bank", { exact: true }).first()).toBeVisible();
+});
+
+test("a new login's Name field starts empty and an unnamed login is named from its website (#830, D495)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/+new");
+  const name = page.getByLabel("Name", { exact: true });
+  await expect(name).toHaveValue("");
+  await expect(name).toHaveAttribute("placeholder", "Taken from the website");
+  await page.getByLabel("Value of Website").fill("https://www.example.org/login");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(shown(page).getByText("example.org", { exact: true }).first()).toBeVisible();
 });
 
 test("every type has its row: a live six-digit code, a masked value, a file with no Copy or views (D471)", async ({ page }) => {
@@ -557,20 +626,62 @@ test("a field deleted from its menu is reported only once it is stored; a refuse
   expect(await toasts.seen()).toEqual(["Field deleted. The old version is in the history."]);
 });
 
-test("dragging a field to the last place puts it last, still above Add field (#830)", async ({ page }) => {
+/** The ids of the edit rows in order, with "Add field" last, as a person sees them. */
+const fieldOrder = (page: Page) => page.locator(".ui-fields .ui-kv-rows > :not(.ui-item-name)").evaluateAll((rows) => rows.map((row) => (row as HTMLElement).dataset.id ?? row.className));
+
+test("dragging a field by its title to the last place puts it last, still above Add field (#830, D495)", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await open(page, "#/secrets/vault/personal/bank");
   await page.getByRole("button", { name: "Edit", exact: true }).click();
-  const grip = page.getByRole("button", { name: "Move Username" });
-  const from = (await grip.boundingBox())!;
+  // No drag handle: the title itself is the thing to hold.
+  await expect(page.getByRole("button", { name: /^Move / })).toHaveCount(0);
+  const title = (await page.locator(".ui-field-edit[data-id=user] .ui-field-name").boundingBox())!;
   const add = (await page.locator(".ui-field-add").boundingBox())!;
-  await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+  await page.mouse.move(title.x + title.width / 2, title.y + title.height / 2);
   await page.mouse.down();
   // Well past the last row: the drag stops at the last place.
-  await page.mouse.move(from.x + from.width / 2, add.y + add.height * 3, { steps: 8 });
+  await page.mouse.move(title.x + title.width / 2, add.y + add.height * 3, { steps: 8 });
+  await expect(page.locator(".ui-field-edit[data-dragging]")).toHaveCount(1);
   await page.mouse.up();
-  const order = () => page.locator(".ui-fields .ui-kv-rows > *").evaluateAll((rows) => rows.map((row) => (row as HTMLElement).dataset.id ?? row.className));
-  await expect.poll(order).toEqual(["password", "site", "user", expect.stringContaining("ui-field-add")]);
+  await expect.poll(() => fieldOrder(page)).toEqual(["password", "site", "user", expect.stringContaining("ui-field-add")]);
+  await page.keyboard.press("Escape");
+});
+
+test("dragging a field by the empty space in its row moves it, and a press on its value does not (#830, D495)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/bank");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  // The row's own padding, left of the title, is empty space.
+  const row = (await page.locator(".ui-field-edit[data-id=user]").boundingBox())!;
+  const rows = await page.locator(".ui-field-edit").evaluateAll((all) => all.map((entry) => entry.getBoundingClientRect().height));
+  await page.mouse.move(row.x + 3, row.y + row.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(row.x + 3, row.y + row.height / 2 + rows[0]! * 1.2, { steps: 8 });
+  await page.mouse.up();
+  await expect.poll(() => fieldOrder(page)).toEqual(["password", "user", "site", expect.stringContaining("ui-field-add")]);
+  // Dragging inside a value selects its text and leaves the order alone.
+  const value = (await page.getByLabel("Value of Username").boundingBox())!;
+  await page.mouse.move(value.x + 6, value.y + value.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(value.x + 6, value.y + value.height / 2 + 120, { steps: 8 });
+  await page.mouse.up();
+  expect(await fieldOrder(page)).toEqual(["password", "user", "site", expect.stringContaining("ui-field-add")]);
+  await page.keyboard.press("Escape");
+});
+
+test("a click on a field's title with no movement edits it, and Alt with an arrow moves the row (#830, D495)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/bank");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const title = page.locator(".ui-field-edit[data-id=site] .ui-field-name");
+  await title.click();
+  await expect(title).toBeFocused();
+  expect(await fieldOrder(page)).toEqual(["user", "password", "site", expect.stringContaining("ui-field-add")]);
+  await page.keyboard.press("Alt+ArrowUp");
+  await expect.poll(() => fieldOrder(page)).toEqual(["user", "site", "password", expect.stringContaining("ui-field-add")]);
+  await expect(title).toBeFocused();
+  await page.keyboard.press("Alt+ArrowDown");
+  await expect.poll(() => fieldOrder(page)).toEqual(["user", "password", "site", expect.stringContaining("ui-field-add")]);
   await page.keyboard.press("Escape");
 });
 
@@ -894,3 +1005,224 @@ for (const width of [393, 320]) {
     await context.close();
   });
 }
+
+test("while a new vault's name is typed the vaults list shows no selected row, and Escape gives it back (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  // A list fills a row only while that row's page is open beside it (D455), so a vault is open to start with.
+  await open(page, "#/secrets/vault/personal");
+  const rows = shown(page).locator(".ui-grouped-row[data-selected=\"true\"]").filter({ hasText: "Personal" });
+  await expect(rows).toHaveCount(1);
+  await page.getByRole("button", { name: "New vault" }).first().click();
+  const name = page.getByLabel("Vault name");
+  await expect(name).toBeFocused();
+  // The name field is the page's one place of attention: a tinted vault row beside it would read as a second choice.
+  await expect(rows).toHaveCount(0);
+  await name.press("Escape");
+  await expect(rows).toHaveCount(1);
+  await expect(rows).toContainText("Personal");
+});
+
+/**
+ * Where the ink of a label starts, in CSS px below the top of its row: the first pixel row of `clip` (a screenshot of the label's
+ * box, from its row's top) that differs clearly from the row's background. Ink, because an input lays its text out with its own
+ * line box, so equal boxes alone do not prove the words sit at one height.
+ */
+async function inkTop(page: Page, clip: { x: number; y: number; width: number; height: number }): Promise<number> {
+  const png = (await page.screenshot({ clip })).toString("base64");
+  return page.evaluate(async ({ png, height }) => {
+    const bitmap = await createImageBitmap(await (await fetch(`data:image/png;base64,${png}`)).blob());
+    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+    const context = canvas.getContext("2d")!;
+    context.drawImage(bitmap, 0, 0);
+    const { data, width } = context.getImageData(0, 0, bitmap.width, bitmap.height);
+    const background = [data[0]!, data[1]!, data[2]!];
+    for (let y = 0; y < bitmap.height; y++) {
+      for (let x = 0; x < width; x++) {
+        const at = (y * width + x) * 4;
+        if (Math.max(...background.map((channel, index) => Math.abs(data[at + index]! - channel))) > 60) return (y * height) / bitmap.height;
+      }
+    }
+    return Number.NaN;
+  }, { png, height: clip.height });
+}
+
+test.describe("the edit rows line up (#830)", () => {
+  // Three device pixels per CSS pixel, so the ink check below resolves a third of a pixel.
+  test.use({ deviceScaleFactor: 3 });
+  for (const width of [393, 1440]) {
+    test(`delete icons on their field's centre line, one right edge, labels at one height, at ${width} px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      await open(page, "#/secrets/vault/personal/+new");
+      await expect(page.locator(".ui-field-edit").first()).toBeVisible();
+      // No focus ring or caret in a label.
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      const rows = await page.evaluate(() => {
+        const box = (element: Element) => element.getBoundingClientRect();
+        const name = document.querySelector(".ui-kv-rows > .ui-item-name")!;
+        const nameLabel = name.querySelector("label")!;
+        const label = (row: Element, element: Element) => {
+          const text = box(element), frame = box(row);
+          // A field name is an input whose words start after its own inline padding; the clip starts where the words do.
+          const inset = parseFloat(getComputedStyle(element).paddingLeft);
+          return { top: text.top - frame.top, height: text.height, clip: { x: text.left + inset, y: frame.top, width: Math.min(60, text.width - inset), height: text.bottom - frame.top } };
+        };
+        return {
+          name: { right: box(name.querySelector("input")!).right, label: label(name, nameLabel) },
+          fields: [...document.querySelectorAll(".ui-field-edit")].map((row) => {
+            const value = row.querySelector("input.ui-field-input:not(.ui-field-name)")!;
+            const icon = row.querySelector(".ui-field-delete svg")!;
+            return {
+              id: (row as HTMLElement).dataset.id ?? "",
+              right: box(value).right,
+              iconOffCentre: (box(icon).top + box(icon).bottom) / 2 - (box(value).top + box(value).bottom) / 2,
+              label: label(row, row.querySelector(".ui-field-name")!),
+            };
+          }),
+        };
+      });
+      expect(rows.fields.length).toBeGreaterThanOrEqual(3);
+      const nameInk = await inkTop(page, rows.name.label.clip);
+      // Soft checks, so a failing run lists every misalignment, not only the first.
+      for (const field of rows.fields) {
+        // TASTE: an icon shares the centre line of what it acts on; here the value field, not the name and value together.
+        expect.soft(Math.abs(field.iconOffCentre), `${field.id}: delete icon off its field's centre`).toBeLessThanOrEqual(0.5);
+        // Every value field, the item's Name too, ends at one right edge.
+        expect.soft(Math.abs(field.right - rows.name.right), `${field.id}: right edge against Name`).toBeLessThanOrEqual(0.5);
+        // "Name" is laid out as a field name is: same distance from its row's top and same box, and its ink starts as low.
+        expect.soft(Math.abs(field.label.top - rows.name.label.top), `${field.id}: label box top against Name`).toBeLessThanOrEqual(0.5);
+        expect.soft(Math.abs(field.label.height - rows.name.label.height), `${field.id}: label box height against Name`).toBeLessThanOrEqual(0.5);
+        expect.soft(Math.abs((await inkTop(page, field.label.clip)) - nameInk), `${field.id}: label ink top against Name`).toBeLessThanOrEqual(0.5);
+      }
+    });
+  }
+});
+
+test.describe("a field's value stays beside its label or starts under it (#830)", () => {
+  for (const width of [393, 1440]) {
+    test(`short values trail on the label's line, long ones start at the label's left edge, at ${width} px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      // Mail has short values only; API keys has a URL, an e-mail address and a file name too long to sit beside their labels.
+      const rows: { id: string; wrapped: boolean; keyLeft: number; lineLefts: number[]; textRight: number; nextLeft: number; gap: number; moreRight: number; rowEnd: number }[] = [];
+      for (const hash of ["#/secrets/vault/personal/mail", "#/secrets/vault/servers/api-keys"]) {
+        await open(page, hash);
+        await expect(page.locator(".ui-field").first()).toBeVisible();
+        rows.push(...await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".ui-field:not([data-long])")].filter((row) => row.offsetParent).map((row) => {
+          const box = (element: Element) => element.getBoundingClientRect();
+          // A text's line boxes, as the reader sees them: one per drawn line.
+          const lines = (element: Element) => { const range = document.createRange(); range.selectNodeContents(element); return [...range.getClientRects()]; };
+          const key = lines(row.querySelector(".ui-kv-key .ui-kv-text")!);
+          const value = row.querySelector(".ui-field-end > .ui-kv-value")!;
+          const text = lines(value.querySelector(".ui-kv-text")!);
+          const end = row.querySelector(".ui-field-end")!;
+          return {
+            id: row.dataset.id ?? "",
+            wrapped: box(value).top >= Math.max(...key.map((line) => line.bottom)) - 0.5,
+            keyLeft: key[0]!.left,
+            lineLefts: [...new Set(text.map((line) => Math.round(line.top)))].map((top) => Math.min(...text.filter((line) => Math.round(line.top) === top).map((line) => line.left))),
+            textRight: Math.max(...text.map((line) => line.right)),
+            nextLeft: box(value.nextElementSibling!).left,
+            gap: parseFloat(getComputedStyle(end).columnGap),
+            moreRight: box(row.querySelector(".ui-field-more")!).right,
+            rowEnd: box(row).right - parseFloat(getComputedStyle(row).paddingRight),
+          };
+        })));
+      }
+      expect(rows.filter((row) => row.wrapped).length, "some value is too long to sit beside its label").toBeGreaterThan(0);
+      expect(rows.filter((row) => !row.wrapped).length, "some value sits beside its label").toBeGreaterThan(0);
+      for (const row of rows) {
+        // Every row's menu button ends at the row's content edge, wrapped or not.
+        expect.soft(Math.abs(row.moreRight - row.rowEnd), `${row.id}: menu button at the row's end`).toBeLessThanOrEqual(0.5);
+        if (row.wrapped) {
+          // TASTE "Key/value rows": a value that needs more room starts on its own line at the left; every line starts there.
+          for (const [index, left] of row.lineLefts.entries()) expect.soft(Math.abs(left - row.keyLeft), `${row.id}: value line ${index + 1} starts at the label's left edge`).toBeLessThanOrEqual(0.5);
+        } else {
+          // A value that fits trails at the right, against what follows it in the row.
+          expect.soft(Math.abs(row.nextLeft - row.gap - row.textRight), `${row.id}: value ends at the right`).toBeLessThanOrEqual(0.5);
+        }
+      }
+    });
+  }
+});
+
+test("a file's size stays on one line beside its name (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 393, height: 900 });
+  await open(page, "#/secrets/vault/servers/api-keys");
+  const size = page.locator('.ui-field[data-id="key-file"] .ui-field-file-size').filter({ visible: true }).first();
+  await expect(size).toHaveText("1.7 KB");
+  // Where the long file name ends depends on the width and the font, so sweep phone widths: at some of them the size lands
+  // where a line ends. TASTE "Key/value rows": short values stay together, so "1.7" and "KB" always share one drawn line.
+  const split: number[] = [];
+  for (let width = 320; width <= 440; width += 2) {
+    await page.setViewportSize({ width, height: 900 });
+    const lines = await size.evaluate((element) => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      return new Set([...range.getClientRects()].map((line) => Math.round(line.top))).size;
+    });
+    if (lines > 1) split.push(width);
+  }
+  expect(split, "widths where the size is split over two lines").toEqual([]);
+});
+
+// A phone (touch: the 44 px menu button that made a wrapped value's line taller) and a desktop window.
+for (const { width, touch } of [{ width: 393, touch: true }, { width: 1440, touch: false }]) test.describe("a wrapped field row is spaced like the others (#830)", () => {
+  // Three device pixels per CSS pixel, so text boxes land on thirds and the checks resolve half a pixel.
+  test.use({ deviceScaleFactor: 3, hasTouch: touch, isMobile: touch });
+  {
+    test(`a value under its label sits one row gap down, and its row has a one-line row's padding, at ${width} px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      type Row = { id: string; kind: "one-line" | "wrapped" | "note"; top: number; bottom: number; gap: number };
+      const rows: Row[] = [];
+      for (const hash of ["#/secrets/vault/personal/mail", "#/secrets/vault/servers/api-keys"]) {
+        await open(page, hash);
+        await expect(page.locator(".ui-field").first()).toBeVisible();
+        rows.push(...await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".ui-field")].filter((row) => row.offsetParent).map((row) => {
+          // The label's and the value's line boxes (their cells): what the row lays out. A value in a smaller font than its
+          // label sits its glyphs a pixel higher in the same line box, which is the font's doing, not the row's.
+          const key = row.querySelector(".ui-kv-key")!.getBoundingClientRect(), value = row.querySelector(".ui-kv-value")!.getBoundingClientRect();
+          const frame = row.getBoundingClientRect();
+          const under = value.top >= key.bottom - 1;
+          return {
+            id: row.dataset.id ?? "",
+            kind: (row.hasAttribute("data-long") ? "note" : under ? "wrapped" : "one-line") as "one-line" | "wrapped" | "note",
+            top: Math.min(key.top, value.top) - frame.top,
+            bottom: frame.bottom - Math.max(key.bottom, value.bottom),
+            gap: under ? value.top - key.bottom : Number.NaN,
+          };
+        })));
+      }
+      const one = rows.find((row) => row.kind === "one-line"), note = rows.find((row) => row.kind === "note");
+      expect(one, "a one-line row to compare with").toBeTruthy();
+      expect(note, "a note to compare with").toBeTruthy();
+      expect(rows.filter((row) => row.kind === "wrapped").length, "some value wraps under its label").toBeGreaterThan(0);
+      for (const row of rows.filter((candidate) => candidate.kind !== "one-line")) {
+        // Space above the first text and below the last, as in a one-line row, however many lines the row has.
+        expect.soft(Math.abs(row.top - one!.top), `${row.id}: space above its label`).toBeLessThanOrEqual(0.5);
+        expect.soft(Math.abs(row.bottom - one!.bottom), `${row.id}: space below its value`).toBeLessThanOrEqual(0.5);
+        // A value under its label is as far under it as a note's text, one line or several.
+        if (row.kind === "wrapped") expect.soft(Math.abs(row.gap - note!.gap), `${row.id}: label to value`).toBeLessThanOrEqual(0.5);
+      }
+    });
+  }
+});
+
+// A phone (touch: 44 px fields) and a desktop window. In New login's card every row, the item's Name included, ends its input the
+// same distance above the divider under it (#830: Name's input sat on its divider, the field rows' 4 px above theirs).
+for (const { width, touch } of [{ width: 393, touch: true }, { width: 1440, touch: false }]) test.describe("New login's rows end alike (#830)", () => {
+  test.use({ deviceScaleFactor: 3, hasTouch: touch, isMobile: touch });
+  test(`each input sits as far above its row's divider as the others, Name included, at ${width} px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await open(page, "#/secrets/vault/personal/+new");
+    await expect(page.getByLabel("Value of Username")).toBeVisible();
+    const rows = await page.evaluate(() => [...document.querySelectorAll(".ui-kv-rows > .ui-item-name, .ui-kv-rows > .ui-field-edit")].map((row) => {
+      // The row's value input (not a field's editable name): its bottom against the row's bottom, where the divider is drawn.
+      const input = row.querySelector("input.ui-field-input:not(.ui-field-name), textarea.ui-field-input")!;
+      return { name: input.getAttribute("aria-label") ?? "", below: row.getBoundingClientRect().bottom - input.getBoundingClientRect().bottom };
+    }));
+    expect(rows.length, "the Name row and some field rows").toBeGreaterThan(2);
+    expect(rows[0]!.name, "the first row is the item's Name").toBe("Name");
+    for (const row of rows.slice(1)) expect.soft(Math.abs(row.below - rows[0]!.below), `${row.name} ends ${row.below} above its divider, Name ${rows[0]!.below}`).toBeLessThanOrEqual(0.5);
+    // Not on the divider: the space under an input is the row's own, the same 0.25rem as between a label and its input.
+    expect(rows[0]!.below, "Name's input stands off its divider").toBeGreaterThanOrEqual(3.5);
+  });
+});

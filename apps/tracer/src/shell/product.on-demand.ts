@@ -157,6 +157,13 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   // the add-host window from its notice.
   registerConsole(registry, { ...services.console, addHost: () => shell?.open(addHostTarget) });
   registerMesh(registry, { core, mesh, actions: connection, peopleAdmin: services.peopleAdmin });
+  // The S3 storage mockup (#830, D452) reads host state from the live mesh, also from the Secrets page. Preview build only, and
+  // only with `?storage=`; the import sits inside the flag's block so a production build drops it.
+  if (__CLUSTERS_PREVIEW__) {
+    if (new URLSearchParams(location.search).has("storage")) {
+      void import("./sections/vault-storage-preview").then(({ vaultStoragePreview }) => vaultStoragePreview()?.attachMesh(mesh));
+    }
+  }
   registerAddHosts(registry, services.addHosts);
   registerDocs(registry, core.toast);
   // "Move to a new address" (D478): administrators see it; the server allows every move action to the owner only.

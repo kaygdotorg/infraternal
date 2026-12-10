@@ -79,13 +79,27 @@ const seed = (): Vault[] => [
 ];
 
 /**
- * A source over the invented vaults, ready until a spec says otherwise (`double`). A save replaces the item's fields and its
- * `changed` words. The vaults stay in memory whatever the status: a page must check the status itself, never rely on a
- * source that empties its list.
+ * How the preview starts, read from `?secrets=` so each state can be shown on its own: `locked` (after a reload; Unlock
+ * brings the invented vaults), `empty` (an account with no vault yet) or, by default, unlocked with the invented vaults.
+ */
+const previewStart = (): "locked" | "empty" | "ready" => {
+  const value = typeof location === "undefined" ? null : new URLSearchParams(location.search).get("secrets");
+  return value === "locked" || value === "empty" ? value : "ready";
+};
+
+/** A short random id for something the preview makes; it only has to be unique inside this page. */
+const newId = (prefix: string): string => `${prefix}-${crypto.getRandomValues(new Uint32Array(1))[0]!.toString(36)}`;
+
+/**
+ * A source over the invented vaults, ready until a spec says otherwise (`double`) or the page asks to start locked or empty
+ * (`?secrets=`). A save replaces the item's name, fields and its `changed` words; Unlock stands in for the passkey tap and
+ * succeeds at once; a new vault or item lives in memory until the page reloads. The vaults stay in memory whatever the
+ * status: a page must check the status itself, never rely on a source that empties its list.
  */
 export function createPreviewVaultSource(): PreviewVaultSource {
-  let vaults = seed();
-  let status: VaultSourceStatus = "ready";
+  const start = previewStart();
+  let vaults: Vault[] = start === "empty" ? [] : seed();
+  let status: VaultSourceStatus = start === "locked" ? "locked" : "ready";
   let failing = false;
   /** The saves held by `holdSaves`, each waiting for its release; undefined while saves run straight through. */
   let held: (() => void)[] | undefined;
@@ -106,14 +120,27 @@ export function createPreviewVaultSource(): PreviewVaultSource {
     vaults: () => vaults,
     onChange(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     retry() { /* the preview never fails */ },
-    async save(vaultId, itemId, fields) {
+    async save(vaultId, itemId, fields, name) {
       if (held) { const queue = held; await new Promise<void>((release) => { queue.push(release); }); }
       if (failing) throw new Error("The preview refused this save.");
       vaults = vaults.map((vault) => vault.id !== vaultId ? vault : {
         ...vault,
-        items: vault.items.map((item) => item.id !== itemId ? item : { ...item, changed: "Today", fields: fields.map((field) => ({ ...field })) }),
+        items: vault.items.map((item) => item.id !== itemId ? item : { ...item, ...(name ? { name } : {}), changed: "Today", fields: fields.map((field) => ({ ...field })) }),
       });
       tell();
+    },
+    async unlock() { status = "ready"; tell(); },
+    async createVault(name) {
+      const id = newId("vault");
+      vaults = [...vaults, { id, name, items: [] }];
+      tell();
+      return id;
+    },
+    async createItem(vaultId, item) {
+      const id = newId("item");
+      vaults = vaults.map((vault) => vault.id !== vaultId ? vault : { ...vault, items: [...vault.items, { ...item, id, changed: "Today" }] });
+      tell();
+      return id;
     },
   };
 }

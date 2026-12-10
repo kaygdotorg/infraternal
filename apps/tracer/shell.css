@@ -379,11 +379,20 @@
    Only the hidden attribute is seen: a block hidden by a class rule cannot be told apart by a selector, so pages hide with it. */
 .sh-content > .ui-kv .ui-kv-section + .ui-kv-section, .sh-content > :is(:is(.ui-kv, .ui-grouped-section, .ui-grouped-list), :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) + [hidden], :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) + [hidden] + [hidden]) + :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) { margin-top: var(--sh-group-gap); }
 :is(.sh-content, .sh-approval) > .ui-kv .ui-kv-row { min-height: var(--sh-row-one); align-content: center; padding-block: 0; }
+/* A field row (Secrets items) keeps the space a one-line row leaves around its line box above its first text and below its last,
+   so a value wrapped under its label, or a note, sits as far from the row's edges as one-line text does (#830). The shell sets
+   the cells' line height (--sh-lh-row), so the padding and the menu button's negative margins use it; packages/ui styles.css
+   has the same rules in the shared row's own tokens. */
+:is(.sh-content, .sh-approval) > .ui-kv .ui-field:not(.ui-field-edit) { padding-block: calc((var(--sh-row-one) - var(--sh-lh-row)) / 2); }
+:is(.sh-content, .sh-approval) > .ui-kv .ui-field-end > .ui-field-more { margin-block: calc((var(--sh-lh-row) - var(--ui-field-btn)) / 2); }
+/* In an item's field card (New login, Edit) every row keeps the same 0.25rem under its input as between its label and the input,
+   the item's Name row included, so no input sits on the divider below it (#830). The shell zeroes a row's block padding above. */
+:is(.sh-content, .sh-approval) > .ui-kv :is(.ui-kv-rows > .ui-item-name, .ui-field-edit) { padding-block-end: var(--sh-space-4); }
 /* A field that takes its own lines (a note) keeps the space of its one-line form (TASTE): its label's line starts, and its
-   value's last line ends, half a one-line row's slack from the row's edges. The label's text carries its press tint's
-   --sh-space-4 pad above its line, so the top gives that back. */
+   value's last line ends, half a one-line row's slack from the row's edges. The label's press tint pad is drawn, not laid out
+   (packages/ui styles.css, `.ui-field .ui-kv-key > .ui-kv-text`), so the top needs nothing taken back for it. */
 :is(.sh-content, .sh-approval) > .ui-kv .ui-field[data-long] {
-  padding-block: calc((var(--sh-row-one) - var(--sh-lh-row)) / 2 - var(--sh-space-4)) calc((var(--sh-row-one) - var(--sh-lh-row)) / 2);
+  padding-block: calc((var(--sh-row-one) - var(--sh-lh-row)) / 2);
 }
 .sh-root .ui-row-card > .ui-kv-row { padding-inline: var(--sh-row-pad); }
 .sh-root .ui-kv-key, .sh-root .ui-kv-value { font-size: var(--ui-size-label); line-height: var(--sh-lh-row); }
@@ -396,6 +405,9 @@
 }
 .sh-content > .ui-kv[hidden] { display: none; }
 .sh-root .ui-row-card > .ui-setting { min-height: var(--sh-row-one); align-content: center; padding-block: 0; padding-inline: var(--sh-row-pad); }
+/* A switch row with a description: the title keeps its own one-line row, and the description under it needs room below before the card edge. */
+.sh-root .ui-row-card > .ui-setting[data-help="inside"] { padding-bottom: var(--sh-space-8); }
+.sh-root .ui-setting { --ui-setting-line: var(--sh-row-one); }
 .sh-root .ui-setting-title { min-height: var(--sh-row-one); font: var(--sh-type-row); }
 .sh-root .ui-setting-control { height: auto; }
 /* A segmented choice stays inside its row: a track of the control height holding smaller segments. */
