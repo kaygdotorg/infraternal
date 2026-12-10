@@ -7300,3 +7300,29 @@ access (#341 B19).
        parallel, iPhone first in line for review.
      - **Roles.** "agreed, secrets and credential proxies are roles so great
        design".
+
+497. **Where Secrets are kept, and what "Saved" means (owner, 2026-12-10,
+     #830; follows D416, D436, D491, D495):** kayg answered the storage
+     questions K1 to K3 from the always-on answer (A3), and said "agreed" to
+     recording them as one decision (Q-DSEC).
+     - **Default storing place (K1).** "this is what i was also thinking,
+       sounds great" and "use server but with e2ee is also how the traffic
+       goes today". At account creation (genesis), the separate infraternal
+       agent on the server's own host (D436) gets the `role:secrets` tag, so
+       a person with no other host still has a place where vaults are kept.
+       It is an ordinary storing host: it holds only ciphertext, reports its
+       role like any other host, and signs its save receipts like any other.
+       Clients encrypt end to end. D416 is unchanged (Secrets is a host
+       role, not a server duty), and so is D491: the server stays untrusted
+       for content and authority.
+     - **A full encrypted copy on every device (K2).** "absolutely!". Every
+       device keeps a full encrypted copy of each vault it opens, so a
+       storing host that deletes or withholds a vault never loses secrets.
+     - **"Saved" on the first save (K3).** "just saved on the first save,
+       background syncing is something the user shouldn't care about. if
+       saving fails, that's an inbox item". A save shows "Saved" as soon as
+       the first storing host's signed receipt is verified. Copies to the
+       other storing hosts happen in the background and are never shown as
+       a count. A background copy that fails becomes an Inbox item, never
+       text on the page. This replaces the earlier "Saved on N of M"
+       wording from the 2026-12-10 A2 answer on #830.
