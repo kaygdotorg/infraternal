@@ -7365,6 +7365,9 @@ access (#341 B19).
 498. **Joining is proved with a one-time secret in the approval link, never
      with words to compare (owner, 2026-12-10, #801 Q-U5MW):** (L) "agreed";
      (4a) "agreed, simple, automatic security".
+     - *Amended (owner, 2026-12-10, #801 Q-U5S9):* the (4a) answer rested on
+       a false detection claim and was asked again. The answer to Q-U5S9
+       replaces it; see "Hosts that predate the roster" below.
      - **The joining host or device.** A host that joins via `up`, or a device
        that joins interactively, draws a fresh 256-bit secret for each
        approval request. It carries the secret to the approving device only in
@@ -7381,10 +7384,30 @@ access (#341 B19).
        `contracts/join-link.md`.
      - **Words are gone.** No join compares words or fingerprints; the 3-word
        match code is removed.
+       - *Corrected (2026-12-10, #801):* this holds for hosts. No host join
+         compares words, and an approver refuses any host request that lacks
+         a tagged offer. Devices hold P-256 keys, not composite roster keys,
+         so they can't use the link scheme yet. Whether device joins keep
+         their words until then is open with the owner (Q-U5DEV). The device
+         join path admits no roster record either way.
      - **Setup keys.** They carry the anchor in the key itself (`ifk_` v1,
        made on the admin's device).
      - **Hosts that predate the roster.** They take the anchor once, silently,
        at cutover; a split view shows up as mismatched gossip head tuples.
+       - *Corrected (2026-12-10, #801, strict review r1):* gossip does not
+         catch a split view. Hosts ignore a foreign deployment, a second
+         genesis with the same deployment ID raises no alarm, and the server
+         chooses which peers a host meets.
+       - *Amended (owner, 2026-12-10, #801 Q-U5S9):* "we rejoin, it's fine
+         i am the only user". Every host that predates the roster re-joins by
+         link: a person runs `infraternal up --rejoin` at SSH or the console,
+         never in a terminal session the server relays, and approves it on a
+         device. There is no cutover anchor and no trust on first use. The
+         genesis holds the admins and the server's own host only, and a
+         remote host never takes a genesis or roster from the server outside
+         the link flow or a setup key. A host that only the server can reach
+         stays outside the roster. Details are in `contracts/join-link.md`
+         §9.
      - **Limit.** The approver's own code is the trust boundary. A
        server-served web approver can read the fragment, as it can read every
        other device-side U5 secret; native and verified (U19) approvers close
