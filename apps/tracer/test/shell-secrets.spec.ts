@@ -843,3 +843,27 @@ test("a menu that opens above its anchor grows from the anchor's side (#830)", a
   // Above its anchor, it starts a little lower (toward the anchor) and rises into place.
   expect(placed.start).toMatch(/translateY\(4px\)/);
 });
+
+for (const width of [393, 320]) {
+  // A save on a phone announces itself with the shared toast; the toast must sit above the window bar, never across it.
+  test(`on a ${width} px phone, the Saved toast stays clear of the window bar and its title (#830)`, async ({ browser }) => {
+    const context = await browser.newContext({ hasTouch: true, isMobile: true, viewport: { width, height: 852 } });
+    const page = await context.newPage();
+    await open(page, "#/secrets/vault/personal/forge");
+    await fieldRow(page, "Username").getByRole("button", { name: "Actions for Username" }).tap();
+    await page.getByRole("menuitem", { name: "Edit", exact: true }).tap();
+    await page.getByLabel("Value of Username").fill("phone-edit");
+    await page.locator(".sh-edit-bar").getByRole("button", { name: "Save" }).tap();
+    const toast = page.locator(".ui-toast", { hasText: "Saved." }).first();
+    await expect(toast).toBeVisible();
+    const title = page.locator(".sh-accessory .sh-dock-name");
+    await expect(title).toBeVisible();
+    // Read once the toast has settled, so the boxes are its resting place rather than a frame of its entrance.
+    await expect.poll(() => toast.evaluate((element) => element.getAnimations({ subtree: true }).filter((animation) => animation.playState === "running").length)).toBe(0);
+    const [note, name, bar] = await Promise.all([toast.boundingBox(), title.boundingBox(), page.locator(".sh-accessory").boundingBox()]);
+    const meets = (a: NonNullable<typeof note>, b: NonNullable<typeof note>) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+    expect(meets(note!, name!), `toast ${JSON.stringify(note)} over title ${JSON.stringify(name)}`).toBe(false);
+    expect(meets(note!, bar!), `toast ${JSON.stringify(note)} over window bar ${JSON.stringify(bar)}`).toBe(false);
+    await context.close();
+  });
+}

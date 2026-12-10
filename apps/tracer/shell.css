@@ -413,6 +413,9 @@
 .sh-root[data-phone], .sh-root[data-phone] :is(.sh-main, .sh-strip, .sh-track, .sh-column, .ui-window, .ui-window-body, .sh-body, .sh-dock, .sh-compact-title) { touch-action: pan-y; }
 .sh-root[data-phone] .sh-content > * { min-width: 0; max-width: 100%; }
 :root[data-shell-phone], :root[data-shell-phone] body { overscroll-behavior-x: none; }
+/* A phone's notices stand above the dock (window bar and tab bar), never across it: the shared toast keeps its bottom-centre
+   place, lifted by the dock's measured height, the way the old phone layout lifts it above its card (#830). */
+:root[data-shell-phone] .terminal-screen[data-shell] > .ui-toast-stack { bottom: calc(var(--sh-dock-height, 8rem) + var(--sh-space-8) + var(--ui-toast-stack-offset, 0px)); }
 :root[data-shell-type], :root[data-shell-type] body { background: var(--bg); }
 
 /* Line icons keep one width at every size. */
