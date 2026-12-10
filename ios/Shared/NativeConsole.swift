@@ -179,9 +179,12 @@ final class NativeConsoleModel: NSObject, ObservableObject {
     /// Appearance follow this. A disconnect keeps it; only the session ending drops it.
     @Published private(set) var accountLook: AccountLookState = .unheard
     /// Which mesh nodes the server sees online, by node id (#726). The Mesh list marks a
-    /// peer Offline from this. A node missing here is unknown, never offline. A disconnect
-    /// keeps the last list, as for the look, so a reconnect doesn't flicker the rows; the
-    /// next Welcome subscribes again and its snapshot replaces it. Signing out drops it.
+    /// peer Offline from this. A node missing here is unknown, never offline. A short
+    /// disconnect keeps the last list, as for the look, so a reconnect doesn't flicker the
+    /// rows; the next Welcome subscribes again and its snapshot replaces it. Once the
+    /// reconnect burst is spent, or there is no network, the list is dropped: nobody is
+    /// watching any more, so it would mark hosts Offline on stale facts (Neon P2). Signing
+    /// out drops it too.
     @Published private(set) var hostPresence: [UInt64: Bool] = [:]
     /// The shared native screen fed by the Rust transport.
     let screen = NativeTerminalScreen()
@@ -350,6 +353,7 @@ final class NativeConsoleModel: NSObject, ObservableObject {
             }
             guard pathAvailable else {
                 status = "Waiting for a network connection…"
+                hostPresence = [:]
                 return
             }
             connectedAt = nil
@@ -376,6 +380,7 @@ final class NativeConsoleModel: NSObject, ObservableObject {
             guard let delay = terminalRetryDelay(attempt: attempt, online: pathAvailable) else {
                 status = "Couldn’t connect to the server."
                 canRetry = true
+                hostPresence = [:]
                 return
             }
             do { try await Task.sleep(for: .seconds(delay)) }
