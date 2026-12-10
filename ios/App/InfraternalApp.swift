@@ -125,7 +125,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
 
     /// Read the server connection separately from the peer list. Until the extension
     /// reports, the title is the status words for where the tunnel is ("Connecting to
-    /// your mesh", "Checking the server connection"), not one fixed line for all of them.
+    /// your mesh", "Reconnecting to your mesh"), not one fixed line for all of them.
     var linkTitle: String {
         guard standing == .on else { return status }
         return report?.headline ?? status
@@ -625,7 +625,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             authSession?.cancel()
             authSession = nil
             status = "Joining"
-            detail = "Approved. Connecting to the server."
+            detail = "Approved. Connecting to your mesh."
             let result = try await sendProviderMessage(tunnel, invitation: invitation)
             let payload = try JSONDecoder().decode(JoinResult.self, from: result)
             // Forgetting may have begun while the extension finished this join.
@@ -1204,9 +1204,11 @@ private struct ContentView: View {
                             // kayg chose this place, inside the Connect row (Q-V1), and
                             // these words as the base (2026-12-10).
                             if model.otherVPN {
+                                // The row's secondary text colour, as in the status detail
+                                // above, not a tint of the button: it is a note, not label.
                                 Text("Another VPN is currently connected. Pressing Connect will turn it off and connect this iPhone to your mesh.")
                                     .font(.canvas(.footnote))
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(Color(uiColor: .secondaryLabel))
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                         }

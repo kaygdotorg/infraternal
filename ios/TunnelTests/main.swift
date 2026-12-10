@@ -1222,9 +1222,9 @@ func peerGroupsSeparateTheServerLink() async {
                  receivedBytes: 0, sentBytes: 148, name: index == 1 ? nil : "machine-\(index)")
     }
     let up = MeshReport(keepsJoin: true, signedIn: true, peers: nil)
-    report.expect(up.headline == "Connected to the server", "the server can answer before peers")
+    report.expect(up.headline == "Connected to your mesh", "the server can answer before peers")
     let down = MeshReport(keepsJoin: true, signedIn: false, peers: peers)
-    report.expect(down.headline == "Connecting to the server", "a peer list does not prove sign-in")
+    report.expect(down.headline == "Connecting to your mesh", "a peer list does not prove sign-in")
     let groups = MeshPeerGroups(peers: peers, query: "")
     report.expect(groups.summary == "1 of 250 reachable", "count all peers")
     report.expect(groups.reachable.map(\.label) == ["machine-250"], "the last reachable peer leads")

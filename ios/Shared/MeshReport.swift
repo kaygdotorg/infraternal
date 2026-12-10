@@ -105,8 +105,12 @@ struct MeshReport: Codable, Equatable {
         self.hostId = hostId
     }
 
-    /// The server connection and the peer summary are two separate facts.
-    var headline: String { signedIn ? "Connected to the server" : "Connecting to the server" }
+    /// The status row's title once the extension reports. It says whose connection it is,
+    /// like every status word (#726, TASTE "Status never says a bare VPN on"): this
+    /// iPhone counts as in its mesh once the server has signed it in, because the server
+    /// hands out the peers. The peer summary below stays a separate fact, so a peer list
+    /// without a sign-in still reads "Connecting".
+    var headline: String { signedIn ? "Connected to your mesh" : "Connecting to your mesh" }
 }
 
 /// States that fit on a single peer row.

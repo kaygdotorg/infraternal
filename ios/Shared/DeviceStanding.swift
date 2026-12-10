@@ -83,7 +83,7 @@ extension MeshReport {
     /// connected." Never a bare "VPN on" or "VPN off" (TASTE).
     static func words(at status: TunnelStart.Status) -> (title: String, detail: String) {
         switch status {
-        case .connected: ("Checking the server connection", "This iPhone is connected to your mesh.")
+        case .connected: ("Connecting to your mesh", "Waiting for the server to sign this iPhone in.")
         case .connecting: ("Connecting to your mesh", "This iPhone is joining your mesh.")
         case .reasserting: ("Reconnecting to your mesh", "The connection is coming back.")
         case .disconnected, .disconnecting, .invalid: offWords
@@ -92,7 +92,7 @@ extension MeshReport {
 
     /// The words while this iPhone keeps a join and its mesh connection is off.
     static let offWords: (title: String, detail: String) =
-        ("Not connected to your mesh", "Connect to reach your devices. No new approval is needed.")
+        ("Not connected to your mesh", "Connect to reach your devices.")
 }
 
 /// The join this app knows the extension keeps. It holds no secret: the key and
