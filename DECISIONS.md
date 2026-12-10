@@ -7351,18 +7351,18 @@ access (#341 B19).
 498. **Joining is proved with a one-time secret in the approval link, never
      with words to compare (owner, 2026-12-10, #801 Q-U5MW):** (L) "agreed";
      (4a) "agreed, simple, automatic security".
-     - **The joining machine.** A machine that joins interactively (a host via
-       `up`, or a device) draws a fresh 256-bit secret for each approval
-       request. It carries the secret to the approving device only in the
-       approval link's URL fragment, or the same link as a QR code; browsers
-       never send the fragment to the server. It sends HMAC-SHA-256(secret,
-       its offer: installation ID, identity key digest, WireGuard key, kind,
-       mode, uid).
+     - **The joining host or device.** A host that joins via `up`, or a device
+       that joins interactively, draws a fresh 256-bit secret for each
+       approval request. It carries the secret to the approving device only in
+       the approval link's URL fragment, or the same link as a QR code;
+       browsers never send the fragment to the server. It sends
+       HMAC-SHA-256(secret, its offer: installation ID, identity key digest,
+       WireGuard key, kind, mode, uid).
      - **The approver.** It checks that tag before it offers Approve. It
        answers with HMAC-SHA-256(secret, offer ‖ its own verified roster
        anchor ‖ origin digest).
-     - **Pinning.** The joining machine pins the anchor only when that tag
-       checks.
+     - **Pinning.** The joining host or device pins the anchor only when that
+       tag checks.
      - **Encoding.** The exact bytes, labels and fragment format are in
        `contracts/join-link.md`.
      - **Words are gone.** No join compares words or fingerprints; the 3-word
