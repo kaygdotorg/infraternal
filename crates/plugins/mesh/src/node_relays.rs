@@ -406,6 +406,14 @@ impl State {
             .any(|pair| pair.path == PublishedPath::Pending && !pair.parked_race)
     }
 
+    /// Whether `relays` is exactly this node's own relay role (#837): an in-memory pipe, with
+    /// no name for host DNS to resolve and no saved carrier it must be proved against.
+    fn is_own(&self, relays: &[RelayEntry]) -> bool {
+        self.own_relay
+            .as_ref()
+            .is_some_and(|own| relays == std::slice::from_ref(&own.entry))
+    }
+
     /// The list the manager is working toward: a staged startup replacement, or the list
     /// published now.
     fn intended(&self) -> &[RelayEntry] {
@@ -436,6 +444,7 @@ impl State {
                 .any(|node| paths.running.active_carrier(label(*node)).is_some())
         });
         !relays.is_empty()
+            && !self.is_own(relays)
             && !self.saved_relays.is_empty()
             && self.relays != relays
             && (!running_saved || self.startup_replacement.is_some())
@@ -917,7 +926,10 @@ impl RelayManager {
     pub(super) fn recheck_named_paths(self: &Arc<Self>, refresh_dns: impl FnOnce() -> DnsRefresh) {
         {
             let mut state = lock(&self.state);
-            if state.pending_relays.is_none() && requires_host_dns(&state.relays) {
+            if state.pending_relays.is_none()
+                && !state.is_own(&state.relays)
+                && requires_host_dns(&state.relays)
+            {
                 state.pending_relays = Some(state.relays.clone());
             }
         }
@@ -933,8 +945,11 @@ impl RelayManager {
         refresh_dns: impl FnOnce() -> R,
     ) -> io::Result<bool> {
         let mut state = lock(&self.state);
+        // The own relay never joins a refresh, not even one in flight for its same entry
+        // while it was listed: it publishes below without host DNS (#837).
         if state.pending_relays.as_deref() == Some(relays)
             && state.dns_status == DnsStatus::Refreshing
+            && !state.is_own(relays)
         {
             // A fresh activation is evidence that the old resolver snapshot may be stale.
             // Advance the epoch so that snapshot cannot finish this intent, then coalesce
@@ -956,14 +971,17 @@ impl RelayManager {
         if state.intended() == relays && state.pending_relays.is_none() {
             return Ok(true);
         }
-        let refresh = relays.is_empty()
-            || state.dns_status != DnsStatus::Clean
-            || requires_host_dns(relays)
-            || requires_host_dns(&state.relays)
-            || state
-                .pending_relays
-                .as_deref()
-                .is_some_and(requires_host_dns);
+        // The own relay publishes at once: host DNS has nothing to resolve for it, and a
+        // refresh would hold the node's only relay behind an unrelated resolver (#837).
+        let refresh = !state.is_own(relays)
+            && (relays.is_empty()
+                || state.dns_status != DnsStatus::Clean
+                || requires_host_dns(relays)
+                || requires_host_dns(&state.relays)
+                || state
+                    .pending_relays
+                    .as_deref()
+                    .is_some_and(requires_host_dns));
         state.dns_generation = state.dns_generation.wrapping_add(1);
         let generation = state.dns_generation;
         state.dns_queue.drop_waiting();
@@ -1009,6 +1027,11 @@ impl RelayManager {
     ) -> io::Result<bool> {
         let state = lock(&self.state);
         if state.intended() == relays {
+            return Ok(true);
+        }
+        if state.is_own(relays) {
+            // The own relay is an in-memory pipe: nothing for host DNS to resolve (#837).
+            self.publish_relays(state, relays);
             return Ok(true);
         }
         #[cfg(feature = "mesh-dns")]
@@ -2639,6 +2662,82 @@ mod tests {
         assert_eq!(state.saved_relays, Vec::new());
         assert_eq!(crate::relay_list::load(&directory), RelayList::default());
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A relay list that lists `relays` and serves a relay role on any free port, as the
+    /// coordinator sends it to the server's own node.
+    #[cfg(feature = "test-support")]
+    fn serving(relays: Vec<RelayEntry>) -> RelayList {
+        use infraternal_plugin_relay::testing::{Authority, Purpose};
+        let mut ca = Authority::new();
+        let (leaf, key) = ca.issue_pem(Purpose::Relay("relay.example.org"));
+        RelayList {
+            relays,
+            serve: Some(crate::relay_list::ServeRelay {
+                websocket: false,
+                name: "relay.example.org".into(),
+                port: 0,
+                leaf: format!("{leaf}{key}"),
+                roots: vec![ca.pem()],
+                revoked: Vec::new(),
+            }),
+        }
+    }
+
+    /// A relay manager with no mesh node yet.
+    #[cfg(feature = "test-support")]
+    fn bare_manager() -> Arc<RelayManager> {
+        let owner = Arc::new(SharedOwner::new(Owner {
+            node: None,
+            path: None,
+            restore_failed: false,
+            applying: None,
+        }));
+        RelayManager::new(owner, &RelayList::default())
+    }
+
+    /// Give `state` a pair that waits for a carrier, so the paths have a reason to start.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns", feature = "test-support"))]
+    fn want_carrier(state: &Arc<Mutex<State>>, node: NodeId) {
+        let mut state = lock(state);
+        state.schedule.pairs.insert(node, pair(1, None));
+        let mut request = Recovery::new(1, Reason::NoHandshake, false);
+        assert!(request.attempt(Instant::now()));
+        state.recovery.insert(node, request);
+    }
+
+    /// The own relay is published at once, with no host DNS refresh: it has no name to
+    /// resolve, and waiting on the resolver held back the server node's only relay (#837).
+    /// Driven through `set_list`, then the start `run_paths` gets.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns", feature = "test-support"))]
+    #[tokio::test]
+    async fn the_own_relay_starts_without_host_dns() {
+        let _guard = crate::node_actions::relay_dns_test_guard();
+        let manager = bare_manager();
+        let outcome = manager.set_list(&serving(Vec::new()), None, || -> io::Result<bool> {
+            panic!("the own relay must not wait for host DNS")
+        });
+        assert!(outcome.accepted);
+        let entry = {
+            let state = lock(&manager.state);
+            let own = state
+                .own_relay
+                .as_ref()
+                .expect("a serving node runs on its own relay");
+            assert_eq!(state.relays, vec![own.entry.clone()]);
+            assert_eq!(state.pending_relays, None);
+            assert!(state.dns_status == DnsStatus::Clean);
+            own.entry.clone()
+        };
+        manager.recheck_named_paths(|| -> DnsRefresh {
+            panic!("a key change must not send the own relay to host DNS")
+        });
+        assert_eq!(lock(&manager.state).pending_relays, None);
+
+        want_carrier(&manager.state, NodeId(3));
+        let start = begin_paths(&manager.state).expect("a waiting pair starts the own relay");
+        assert!(matches!(start.identity, PathsIdentity::OwnRelay(_)));
+        assert_eq!(start.relays, vec![entry]);
     }
 
     /// Replacing paths keeps one deadline task for waiting pairs and rejudges failures only.
