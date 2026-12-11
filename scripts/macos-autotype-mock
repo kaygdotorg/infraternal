@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Role: build a Debug copy of the Mac app and open the auto-type card mock (#888).
+#
+#   scripts/macos-autotype-mock [-AutoTypeState verified|tie|unverified|careful|expanded|long]
+#       [-AutoTypeScreen card|shortcuts] [-AutoTypeTitle short|long|unreadable]
+#       [-AutoTypeMatch associated|tie|title|unreviewed|none]
+#       [-AutoTypeIdentity team|apple|unsigned|adhoc|interpreter] [-AutoTypeNames short|long]
+#       [-AutoTypePreset balanced|careful] [-AutoTypeAppearance system|light|dark]
+#       [-AutoTypeStep choose|expanded|password|entry|field|rule|done]
+#       [-AutoTypeChrome window|floating] [-AutoTypeShortcutsPending] [-AutoTypeInPanel]
+#       [-AutoTypeCaptureProbe] [-AutoTypePanelOnly [-AutoTypeFocusProbe]]
+#
+# -AutoTypeCaptureProbe opens the card with its live sharing type, asks the
+# window server for each auto-type panel's sharing state, prints it and quits.
+# The script waits for it, prints the app's lines and exits 0 only on a pass:
+#
+#   scripts/macos-autotype-mock -AutoTypeState verified -AutoTypeCaptureProbe
+#   AUTOTYPE_CAPTURE_PROBE window=<number> sharing=0
+#   AUTOTYPE_CAPTURE_PROBE result=pass panels=1
+#
+# sharing=0 is the window server's "none". It keeps the panel out of window-list
+# captures; recorders built on ScreenCaptureKit are not bound by it on macOS 15
+# and later. A card that never opens ends in result=timeout after 30 seconds.
+#
+# -AutoTypePanelOnly runs the mock with no stage window, as an app in the
+# background showing only the card's panel at the pointer, over the app in
+# front. Add -AutoTypeFocusProbe to check focus. Bring TextEdit to the front
+# with a document open, run the command, press Escape when the card shows,
+# then Return when it shows again:
+#
+#   scripts/macos-autotype-mock -AutoTypeState verified -AutoTypePanelOnly -AutoTypeFocusProbe
+#   AUTOTYPE_FOCUS_PROBE stage=launched key=none appIsActive=false front=<TextEdit pid> frontApp=com.apple.TextEdit menuBar=com.apple.TextEdit menuBarPid=<TextEdit pid> targetTop=<TextEdit pid> me=<pid>
+#   AUTOTYPE_FOCUS_PROBE stage=before key=none appIsActive=false front=<TextEdit pid> frontApp=com.apple.TextEdit menuBar=com.apple.TextEdit menuBarPid=<TextEdit pid> targetTop=<TextEdit pid> me=<pid>
+#   AUTOTYPE_FOCUS_PROBE stage=shown key=ours appIsActive=true front=<TextEdit pid> frontApp=com.apple.TextEdit menuBar=com.apple.TextEdit menuBarPid=<TextEdit pid> targetTop=<TextEdit pid> me=<pid>
+#   AUTOTYPE_FOCUS_PROBE stage=open key=ours appIsActive=true front=<TextEdit pid> frontApp=com.apple.TextEdit menuBar=com.apple.TextEdit menuBarPid=<TextEdit pid> targetTop=<TextEdit pid> me=<pid>
+#   AUTOTYPE_FOCUS_PROBE note=quit-refused-until-result
+#   AUTOTYPE_FOCUS_PROBE stage=after-escape cause=escape key=none appIsActive=false front=<TextEdit pid> frontApp=com.apple.TextEdit menuBar=com.apple.TextEdit menuBarPid=<TextEdit pid> targetTop=<TextEdit pid> me=<pid>
+#   AUTOTYPE_FOCUS_PROBE stage=shown-again key=ours appIsActive=true front=<TextEdit pid> frontApp=com.apple.TextEdit menuBar=com.apple.TextEdit menuBarPid=<TextEdit pid> targetTop=<TextEdit pid> me=<pid>
+#   AUTOTYPE_FOCUS_PROBE stage=open-again key=ours appIsActive=true front=<TextEdit pid> frontApp=com.apple.TextEdit menuBar=com.apple.TextEdit menuBarPid=<TextEdit pid> targetTop=<TextEdit pid> me=<pid>
+#   AUTOTYPE_FOCUS_PROBE stage=after-enter cause=enter key=none appIsActive=false front=<TextEdit pid> frontApp=com.apple.TextEdit menuBar=com.apple.TextEdit menuBarPid=<TextEdit pid> targetTop=<TextEdit pid> me=<pid>
+#   AUTOTYPE_FOCUS_PROBE result=pass
+#
+# appIsActive is NSApp.isActive, printed for information only: on macOS 26 it
+# reads true while the card's non-activating panel is key, although the system
+# never activates the app. The probe judges the rest. The app must never
+# be told it is becoming or has become active, from launch to the result: an
+# event=already-active (active as the watch began, before any panel),
+# event=will-become-active or event=did-become-active line fails the run, and
+# the stack= lines after the first name what asked. On every line the target
+# (TextEdit here) must stay frontmost and own the menu bar (menuBarPid);
+# before the card and after each close its window must be the topmost
+# ordinary one (targetTop), which stands in for its key window, since that
+# cannot be read without the Accessibility permission. The mock holds the key
+# window (key=ours) while the card is up and never after a close (key=none).
+# The first close must be Escape and the second Return, so a click elsewhere
+# (cause=outside-click), the close button or a header action fails the probe
+# at once. Without key presses it ends in result=timeout after 120 seconds.
+# The run keeps the app from quitting until it has printed its result
+# (note=quit-refused-until-result is the panel's close asking to quit); an
+# app that exits before that prints result=fail reason=exited-before-result,
+# and one that leaves no result line at all fails the script.
+#
+# -AutoTypeState opens one of the review states at once; the other arguments,
+# given after it, change one part of it.
+#
+# apps/macos/App/AutoTypeCardMock.swift says what each argument shows.
+#
+# It compiles apps/macos the way scripts/macos-app-test type-checks it, plus DEBUG
+# and without the native Console, so it needs only the Swift compiler: no Rust
+# build and no signing beyond the linker's ad hoc one. The copy has its own bundle
+# id, so it never shares preferences with an installed app. It prints the app's
+# path; reopen it with `open -n -F <path> --args -ApplePersistenceIgnoreState YES
+# -AutoTypeCardMock ...`.
+#
+# It opens the copy fresh (-F) and tells it to ignore saved window state, because
+# every build shares one bundle id: a window closed in an earlier run was
+# otherwise restored as closed, and the app started with no window until a second
+# `open -b kayg.infraternal.mac.mock` asked it to reopen one. That was not enough
+# on its own, so the mock now sends itself the same reopen once it has launched
+# (MacAppDelegate.askToReopen); the second command is no longer needed.
+set -euo pipefail
+
+repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+[[ "$(uname -s)" = Darwin ]] || { printf 'macos-autotype-mock needs a Mac with the Swift compiler\n' >&2; exit 2; }
+# Inside `nix develop`, Nix points at an SDK without Swift; use Apple's toolchain.
+unset DEVELOPER_DIR TOOLCHAINS SDKROOT
+
+out="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-autotype-mock.XXXXXX")"
+app="$out/InfraternalMock.app"
+mkdir -p -- "$app/Contents/MacOS"
+/usr/bin/xcrun --sdk macosx swiftc -Onone -D DEBUG -swift-version 5 -parse-as-library \
+    -target arm64-apple-macos26.0 -module-name Infraternal -o "$app/Contents/MacOS/Infraternal" \
+    "$repo"/apps/macos/Core/*.swift "$repo/ios/Shared/DeviceName.swift" "$repo/ios/Shared/ConsoleEnrollment.swift" \
+    "$repo"/apps/macos/Shared/*.swift "$repo"/apps/macos/App/*.swift
+cat >"$app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key><string>Infraternal</string>
+	<key>CFBundleIdentifier</key><string>kayg.infraternal.mac.mock</string>
+	<key>CFBundleName</key><string>Infraternal Mock</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>LSMinimumSystemVersion</key><string>26.0</string>
+	<key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+/usr/bin/plutil -lint -s "$app/Contents/Info.plist"
+case " $* " in
+*" -AutoTypeCaptureProbe "* | *" -AutoTypeFocusProbe "*)
+    # open keeps the app in the logged-in session; -W waits for the probe to
+    # quit, and the app's output comes back through --stdout. For the focus
+    # probe, -g launches it in the background, so the app in front stays there.
+    background=()
+    case " $* " in *" -AutoTypeFocusProbe "*) background=(-g) ;; esac
+    /usr/bin/open "${background[@]}" -W -n -F --stdout "$out/probe.txt" --stderr "$out/probe-err.txt" "$app" \
+        --args -ApplePersistenceIgnoreState YES -AutoTypeCardMock "$@"
+    grep -E '^AUTOTYPE_(CAPTURE|FOCUS)_PROBE ' "$out/probe.txt" || true
+    # open -W does not pass on the app's exit status, so the lines decide: a
+    # pass needs a result=pass line and no failing one. An app that quit
+    # without any result line fails here too, and says so.
+    if ! grep -qE '^AUTOTYPE_(CAPTURE|FOCUS)_PROBE result=' "$out/probe.txt"; then
+        printf 'probe: the app quit without a result line\n' >&2
+        exit 1
+    fi
+    ! grep -qE '^AUTOTYPE_(CAPTURE|FOCUS)_PROBE result=(fail|timeout)' "$out/probe.txt" \
+        && grep -qE '^AUTOTYPE_(CAPTURE|FOCUS)_PROBE result=pass' "$out/probe.txt"
+    ;;
+*)
+    /usr/bin/open -n -F "$app" --args -ApplePersistenceIgnoreState YES -AutoTypeCardMock "$@"
+    printf '%s\n' "$app"
+    ;;
+esac

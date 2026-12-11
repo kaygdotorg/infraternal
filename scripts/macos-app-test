@@ -5,6 +5,11 @@
 set -euo pipefail
 
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# swiftc refuses two files with the same name in one build ("filename used
+# twice"), even in different folders, so check the names first. This needs no
+# Mac, so it runs before the Darwin check and fails fast anywhere.
+dupes="$(cd "$repo" && ls apps/macos/Core/*.swift apps/macos/App/*.swift apps/macos/Shared/*.swift apps/macos/Tests/*.swift ios/Shared/DeviceName.swift ios/Shared/ConsoleEnrollment.swift | xargs -n1 basename | sort | uniq -d)"
+[[ -z "$dupes" ]] || { printf 'Swift file names used twice (swiftc refuses this): %s\n' "$dupes" >&2; exit 1; }
 [[ "$(uname -s)" = Darwin ]] || { printf 'macos-app-test needs a Mac with the Swift compiler\n' >&2; exit 2; }
 # Inside `nix develop`, Nix points at an SDK without Swift; use Apple's toolchain.
 unset DEVELOPER_DIR TOOLCHAINS SDKROOT
@@ -13,7 +18,8 @@ out="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-app-test.XXXXXX")"
 trap 'rm -rf -- "$out"' EXIT
 core=("$repo"/apps/macos/Core/*.swift "$repo/ios/Shared/DeviceName.swift" "$repo/ios/Shared/ConsoleEnrollment.swift")
 /usr/bin/xcrun --sdk macosx swiftc -swift-version 5 -o "$out/app-tests" \
-    "${core[@]}" "$repo/apps/macos/Shared/Platform.swift" "$repo"/apps/macos/App/Mac*.swift \
+    "${core[@]}" "$repo"/apps/macos/Shared/*.swift "$repo"/apps/macos/App/Mac*.swift \
+    "$repo"/apps/macos/App/AutoTypeCard.swift "$repo"/apps/macos/App/AutoTypePanel.swift \
     "$repo"/apps/macos/Tests/*.swift
 # Each test model keeps its preferences in a domain named after this run.
 run="$$-$(date +%s)"
@@ -40,6 +46,9 @@ remove_test_preferences
 left="$(test_domains)"
 [[ -z "$left" ]] || { printf 'macos-app-test left %s preference entries behind\n' "$(wc -l <<<"$left" | tr -d ' ')" >&2; exit 1; }
 /usr/bin/xcrun --sdk macosx swiftc -swift-version 5 -typecheck -parse-as-library \
+    -target arm64-apple-macos14.0 "${core[@]}" "$repo"/apps/macos/Shared/*.swift "$repo"/apps/macos/App/*.swift
+# Debug-only screens, such as the auto-type card mock, compile only under DEBUG.
+/usr/bin/xcrun --sdk macosx swiftc -swift-version 5 -typecheck -parse-as-library -D DEBUG \
     -target arm64-apple-macos14.0 "${core[@]}" "$repo"/apps/macos/Shared/*.swift "$repo"/apps/macos/App/*.swift
 "$repo/scripts/macos-app-portability"
 /usr/bin/python3 -I "$repo/scripts/macos-app-doc-check"

@@ -11,9 +11,22 @@ struct InfraternalMacApp: App {
     /// The single window and its menu command.
     var body: some Scene {
         Window("Infraternal", id: "main") {
-            RootView(model: delegate.model)
-                .frame(minWidth: 720, minHeight: 520)
-                .tint(Ink.accent)
+            Group {
+                #if DEBUG
+                // Debug builds can open the auto-type card mock instead (AutoTypeCardMock.swift).
+                if AutoTypeMockOptions.requested && AutoTypeMockOptions.panelOnly {
+                    AutoTypePanelOnlyPlaceholder()
+                } else if AutoTypeMockOptions.requested {
+                    AutoTypeCardMockStage()
+                } else {
+                    RootView(model: delegate.model)
+                }
+                #else
+                RootView(model: delegate.model)
+                #endif
+            }
+            .frame(minWidth: 720, minHeight: 520)
+            .tint(Ink.accent)
         }
         .defaultSize(width: 960, height: 640)
         .commands { BrowserCommands(model: delegate.model) }

@@ -112,22 +112,97 @@ struct FlowField: View {
 }
 
 /// A label and a value that is not copied.
+///
+/// Rows nested under another row pass an `indent`; it moves the words only, so a
+/// selected row still tints from edge to edge.
 struct FactRow: View {
     /// What the value is.
     let label: String
     /// The value shown.
     let value: String
+    /// Extra space before the label, for a row nested under another.
+    var indent: CGFloat = 0
+    /// Whether the keyboard has this row selected.
+    var selected = false
+    /// A system symbol after the value, such as the key that acts on the row.
+    var accessory: String?
+    /// The default a changed value replaced, such as a shortcut's original keys. The
+    /// value then carries a small dot just before it, centred on the line and clear
+    /// of its first glyph, outside the layout so the value keeps its right edge, and
+    /// the pointer tooltip names the default.
+    var changedFrom: String?
+    /// Whether the value goes on its own line under the label, for a column
+    /// too narrow to hold both on one line.
+    var stacked = false
+    /// Whether the value is a placeholder such as "Empty", drawn as quiet as the
+    /// label instead of as a value.
+    var quiet = false
+
+    /// The label and value on one line, or on two when `stacked`.
+    var body: some View {
+        if stacked {
+            HStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(label).font(TypeRole.label).foregroundStyle(Ink.secondary).lineLimit(1)
+                    Text(value).font(TypeRole.body).foregroundStyle(quiet ? Ink.secondary : Ink.text)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 0)
+                if let accessory {
+                    Image(systemName: accessory).font(TypeRole.label).foregroundStyle(Ink.secondary)
+                }
+            }
+            .padding(.leading, 16 + indent)
+            .padding(.trailing, 16)
+            .padding(.vertical, 6)
+            .frame(minHeight: 44)
+            .background(selected ? Ink.selection : .clear)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+        } else {
+            line
+        }
+    }
 
     /// The label and value on one line.
-    var body: some View {
+    private var line: some View {
         HStack(spacing: 16) {
             Text(label).font(TypeRole.label).foregroundStyle(Ink.secondary)
             Spacer()
-            Text(value).font(TypeRole.body).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
+            Text(value).font(TypeRole.body).foregroundStyle(quiet ? Ink.secondary : Ink.text).lineLimit(1).truncationMode(.middle)
+                .overlay(alignment: .leading) {
+                    // 6 points wide, ending 6 points before the text, so it never
+                    // touches a key glyph such as the ^ of ^⌘V.
+                    if changedFrom != nil {
+                        Circle().fill(Ink.accent).frame(width: 6, height: 6).offset(x: -12)
+                    }
+                }
+                .help(changedFrom.map { "Changed from \($0)" } ?? "")
+            if let accessory {
+                Image(systemName: accessory).font(TypeRole.label).foregroundStyle(Ink.secondary)
+            }
         }
-        .padding(.horizontal, 16)
+        .padding(.leading, 16 + indent)
+        .padding(.trailing, 16)
         .frame(minHeight: 32)
+        .background(selected ? Ink.selection : .clear)
         .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityHint(changedFrom.map { "Changed from \($0)" } ?? "")
+    }
+}
+
+/// Rows in one card, each as wide as the card: the grouped look of a settings page.
+struct RowGroup<Rows: View>: View {
+    /// The rows, top to bottom.
+    @ViewBuilder let rows: Rows
+
+    /// The rows on the card with its hairline.
+    var body: some View {
+        VStack(spacing: 0) { rows }
+            .padding(.vertical, 4)
+            .background(Ink.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Ink.line))
     }
 }
 
@@ -176,14 +251,23 @@ struct ValueRow: View {
 struct ActionRow: View {
     /// The action's name.
     let title: String
-    /// One line about what it does.
-    let detail: String
+    /// One line about what it does, or nil for a row whose name says it all.
+    let detail: String?
     /// The system symbol before the name.
     let symbol: String
     /// The accessibility identifier.
     let identifier: String
     /// The colour of the icon and name.
     var colour: Color = Ink.text
+    /// Whether the keyboard has this row selected, in a list moved through with
+    /// the arrow keys.
+    var selected = false
+    /// A system symbol at the trailing edge, such as the key that acts on the row.
+    var accessory: String?
+    /// Whether the name and the line about it keep to one line each and end in an
+    /// ellipsis, for a list of a fixed width such as the auto-type card. Settings
+    /// rows leave it off, so their details wrap.
+    var singleLine = false
     /// What a click does.
     let action: () -> Void
     /// Whether the pointer is over the row.
@@ -196,21 +280,58 @@ struct ActionRow: View {
                 Image(systemName: symbol).frame(width: 18).foregroundStyle(colour)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(TypeRole.button).foregroundStyle(colour)
-                    Text(detail)
-                        .font(TypeRole.label)
-                        .foregroundStyle(Ink.secondary)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(singleLine ? 1 : nil)
+                    if let detail {
+                        Text(detail)
+                            .font(TypeRole.label)
+                            .foregroundStyle(Ink.secondary)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(singleLine ? 1 : nil)
+                            .fixedSize(horizontal: false, vertical: !singleLine)
+                    }
                 }
                 Spacer(minLength: 0)
+                if let accessory {
+                    Image(systemName: accessory).font(TypeRole.label).foregroundStyle(Ink.secondary)
+                }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
-            .background(hovered ? Ink.text.opacity(0.05) : .clear)
+            .background(selected ? Ink.selection : hovered ? Ink.text.opacity(0.05) : .clear)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
+        .accessibilityIdentifier(identifier)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// A 28 point icon button whose name is its tooltip and its accessible label: the
+/// icon target of `Confirmation`, for toolbars and card headers.
+struct IconButton: View {
+    /// The system symbol.
+    let symbol: String
+    /// What the button does, as its tooltip and accessible label.
+    let name: String
+    /// The accessibility identifier.
+    let identifier: String
+    /// The icon's colour.
+    var colour: Color = Ink.secondary
+    /// What a click does.
+    let action: () -> Void
+
+    /// The plain icon in its 28 point target.
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .foregroundStyle(colour)
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(name)
+        .accessibilityLabel(name)
         .accessibilityIdentifier(identifier)
     }
 }
@@ -221,6 +342,8 @@ struct Confirmation: View {
     let question: String
     /// What changes for the person.
     let detail: String
+    /// The confirm icon's name, in its tooltip and accessible label.
+    var confirmName = "Remove"
     /// Keeps things as they are.
     let cancel: () -> Void
     /// Does the destructive action.
@@ -242,8 +365,8 @@ struct Confirmation: View {
                     .accessibilityLabel("Keep")
                     .accessibilityIdentifier("keep")
                 Button(action: confirm) { icon("checkmark", Ink.danger) }
-                    .help("Remove")
-                    .accessibilityLabel("Remove")
+                    .help(confirmName)
+                    .accessibilityLabel(confirmName)
                     .accessibilityIdentifier("confirm-remove")
             }
             // Plain and not focusable: the popover must not ring a button nobody

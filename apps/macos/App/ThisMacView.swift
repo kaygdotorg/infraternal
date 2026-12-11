@@ -288,13 +288,9 @@ struct ThisMacView: View {
         }
     }
 
-    /// Rows in one card, each as wide as the card.
+    /// Rows in one card, each as wide as the card, held still while work runs.
     private func rows<Rows: View>(@ViewBuilder _ content: () -> Rows) -> some View {
-        VStack(spacing: 0) { content() }
-            .padding(.vertical, 4)
-            .background(Ink.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Ink.line))
-            .disabled(model.progress != nil)
+        RowGroup { content() }.disabled(model.progress != nil)
     }
 }
 
