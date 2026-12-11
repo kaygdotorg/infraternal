@@ -79,6 +79,25 @@ signing team. Both Mac signing scripts embed the profile and sign the app
 with its application identifier. The Console's person credential uses that
 app's private Data Protection Keychain group.
 
+## Mockups
+
+Debug builds can show a mockup instead of the app. `scripts/macos-autotype-mock`
+builds one and opens the auto-type card (#888) with made-up entries, including
+the steps that associate a window with an entry, or the auto-type Shortcuts
+settings page. `-AutoTypeState` opens each review state directly: a preselected
+entry, a tie, an app with no code-signing identity, Careful's Touch ID step, an
+entry's rows, and names too long for the card. The card opens in its real panel,
+in a window frame or, with `-AutoTypeChrome floating`, as a bare card for
+comparison. `App/AutoTypeCardMock.swift` lists the launch arguments and keys.
+Release builds contain neither the mock nor the bare card: they compile only the
+window frame.
+
+The card itself is `App/AutoTypeCard.swift`, drawn from the plain model in
+`Core/AutoTypeCardModel.swift` (what is listed, in which order, and the one rule for
+what is preselected), and shown in the non-activating panel of
+`App/AutoTypePanel.swift`, which keeps it out of screen captures. In this version
+only the mock feeds it: nothing reads a vault or types yet.
+
 ## Not in this version
 
 The app does not update itself. A newer disk image replaces the app; **Repair**

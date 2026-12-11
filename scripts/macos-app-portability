@@ -2,7 +2,8 @@
 # Check that the app's shared SwiftUI stays usable on the iPhone (D238, #580).
 #
 # 1. `apps/macos/Shared` type-checks against the iOS SDK.
-# 2. Only the platform layer and the Mac system files name Mac-only frameworks.
+# 2. Only the platform layer and the Mac system files (with the auto-type card's
+#    panel) name Mac-only frameworks.
 set -euo pipefail
 
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -15,7 +16,7 @@ shopt -s nullglob
 sources=(App/*.swift Core/*.swift Shared/*.swift)
 if mac_only="$(grep -n -E '^import AppKit|\bNS(Color|Workspace|Pasteboard|App|Cursor|AppleScript)\b|\.pointerStyle\(' \
     "${sources[@]}" |
-    grep -v -E '^(App/MacSystem\.swift|App/MacAppDelegate\.swift|Shared/Platform\.swift):')"; then
+    grep -v -E '^(App/MacSystem\.swift|App/MacAppDelegate\.swift|App/AutoTypePanel\.swift|Shared/Platform\.swift):')"; then
     printf 'Mac-only code outside the platform layer:\n%s\n' "$mac_only" >&2
     failed=1
 fi

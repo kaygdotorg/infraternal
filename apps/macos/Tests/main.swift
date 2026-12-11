@@ -4,6 +4,7 @@
 /// privilege, and send nothing to a network.
 
 import AppKit
+import Combine
 import Foundation
 
 /// Counts checks and names each failure.
@@ -1462,6 +1463,554 @@ checks.test("a PID of 0 or below or a token of the wrong size is never looked up
         checks.expect(MacCodeSigning().guest(for: target) == nil, "\(target)")
     }
     checks.expect(CodeTarget.pid(1).isWellFormed)
+}
+
+// MARK: - The auto-type card (#888, D491)
+
+/// A stand-in entry for the card's plan: its sequence, user name and password.
+func cardEntry(_ id: String, code: Bool = false) -> AutoTypeEntrySummary {
+    AutoTypeEntrySummary(
+        id: AutoTypeEntryID(raw: id), name: "Entry \(id)", userName: "user-\(id)", symbol: "globe",
+        fields: [
+            AutoTypeFieldSummary(id: AutoTypeFieldID(raw: "seq"), label: "Sequence", role: .defaultSequence,
+                                 shown: .sequence(["User name", "Tab", "Password", "Enter"])),
+            AutoTypeFieldSummary(id: AutoTypeFieldID(raw: "std:username"), label: "User name", role: .userName,
+                                 shown: .text("user-\(id)")),
+            AutoTypeFieldSummary(id: AutoTypeFieldID(raw: "std:password"), label: "Password", role: .password,
+                                 shown: .hidden),
+        ] + (code ? [AutoTypeFieldSummary(id: AutoTypeFieldID(raw: "otp"), label: "One-time code", role: .code,
+                                          shown: .code("Time-based, 6 digits"))] : [])
+    )
+}
+
+/// A target with `identity` and a readable title.
+func cardTarget(_ identity: AutoTypeAppIdentity = .team(teamId: "T", signingId: "s")) -> AutoTypeTarget {
+    AutoTypeTarget(app: "App", title: "Sign in \u{2013} Example", identity: identity)
+}
+
+/// The plan for entries a, b and c with `matches`.
+func cardPlan(
+    _ matches: [AutoTypeMatch], identity: AutoTypeAppIdentity = .team(teamId: "T", signingId: "s"),
+    action: AutoTypeCardAction = .typeAll
+) -> AutoTypeCardPlan {
+    AutoTypeCardPlan.make(
+        target: cardTarget(identity), entries: [cardEntry("a"), cardEntry("b"), cardEntry("c", code: true)],
+        matches: matches, action: action
+    )
+}
+
+/// Entry `id`'s id.
+func eid(_ id: String) -> AutoTypeEntryID { AutoTypeEntryID(raw: id) }
+
+checks.test("only one trusted or verified match is preselected, listed first") {
+    let plan = cardPlan([AutoTypeMatch(entry: eid("b"), kind: .trustedRule)])
+    checks.equal(plan.selection, .entry(eid("b")))
+    checks.equal(plan.order, [eid("b"), eid("a"), eid("c")])
+    checks.equal(plan.sections.first?.heading, "Associated with this window")
+    checks.equal(plan.canTrust, true)
+    checks.equal(plan.unverifiedReason, nil)
+    checks.equal(plan.trustOffReason, nil)
+    let site = cardPlan([AutoTypeMatch(entry: eid("c"), kind: .verifiedSite)])
+    checks.equal(site.selection, .entry(eid("c")))
+}
+
+checks.test("a tie, a title match, a plain rule or an unreviewed rule preselects nothing") {
+    let tie = cardPlan([AutoTypeMatch(entry: eid("a"), kind: .trustedRule), AutoTypeMatch(entry: eid("b"), kind: .verifiedSite)])
+    checks.equal(tie.selection, nil)
+    checks.equal(Array(tie.order.prefix(2)), [eid("b"), eid("a")])
+    for kind in [AutoTypeMatchKind.rule, .titleOnly, .unreviewed] {
+        checks.equal(cardPlan([AutoTypeMatch(entry: eid("a"), kind: kind)]).selection, nil)
+    }
+    let title = cardPlan([AutoTypeMatch(entry: eid("b"), kind: .titleOnly)])
+    checks.equal(title.sections.first?.heading, "Title only, unverified")
+    checks.equal(title.sections.first?.warns, true)
+    let low = cardPlan([AutoTypeMatch(entry: eid("a"), kind: .unreviewed)])
+    checks.equal(low.order.last, eid("a"))
+    checks.equal(low.sections.last?.heading, "Imported rule, not reviewed")
+    checks.equal(cardPlan([]).sections.map(\.heading), ["Entries"])
+}
+
+checks.test("a rule for a whole app, with no readable title, is never trusted") {
+    let target = AutoTypeTarget(app: "App", title: nil, identity: .team(teamId: "T", signingId: "s"))
+    let plan = AutoTypeCardPlan.make(target: target, entries: [cardEntry("a")], matches: [], action: .typeAll)
+    checks.equal(plan.canTrust, false)
+    checks.equal(plan.trustOffReason, "Without a readable window title, this rule can't be preselected.")
+    checks.equal(AutoTypeCardPlan.trustOffReason(cardTarget()), nil)
+    // With no identity, the identity's reason comes first.
+    let unsigned = AutoTypeTarget(app: "App", title: nil, identity: .none(.unsigned))
+    checks.equal(AutoTypeCardPlan.trustOffReason(unsigned), AutoTypeNoIdentityReason.unsigned.sentence)
+}
+
+checks.test("a trusted rule with no readable title preselects nothing, a verified site still does") {
+    // Neon r2 P2-1: a trusted rule handed in for a window with no title would be
+    // a rule for the whole app, which is never trusted, so it is listed as an
+    // unverified rule and selects nothing.
+    let untitled = AutoTypeTarget(app: "App", title: nil, identity: .team(teamId: "T", signingId: "s"))
+    let entries = [cardEntry("a"), cardEntry("b")]
+    let rule = AutoTypeCardPlan.make(
+        target: untitled, entries: entries,
+        matches: [AutoTypeMatch(entry: eid("b"), kind: .trustedRule)], action: .typeAll
+    )
+    checks.equal(rule.selection, nil)
+    checks.equal(rule.sections.first?.heading, "Associated, unverified")
+    checks.equal(rule.sections.first?.warns, true)
+    checks.equal(rule.order.first, eid("b"))
+    // A verified site does not rest on the title.
+    let site = AutoTypeCardPlan.make(
+        target: untitled, entries: entries,
+        matches: [AutoTypeMatch(entry: eid("b"), kind: .verifiedSite)], action: .typeAll
+    )
+    checks.equal(site.selection, .entry(eid("b")))
+    checks.equal(site.sections.first?.heading, "Verified site")
+    // A trusted rule beside a verified site no longer ties with it.
+    let both = AutoTypeCardPlan.make(
+        target: untitled, entries: entries,
+        matches: [AutoTypeMatch(entry: eid("a"), kind: .trustedRule), AutoTypeMatch(entry: eid("b"), kind: .verifiedSite)],
+        action: .typeAll
+    )
+    checks.equal(both.selection, .entry(eid("b")))
+}
+
+checks.test("the card stays inside a 1024 by 768 screen and fits its columns to it") {
+    // A 1024 by 768 display without its menu bar (25) and Dock (70).
+    let small = CGRect(x: 0, y: 70, width: 1024, height: 673)
+    let window = CGRect(x: 32, y: 77, width: 960, height: 640)
+    let over = AutoTypeCardPlacement.place(screens: [small], anchor: window, pointer: CGPoint(x: 10, y: 10))
+    checks.equal(over.metrics, .ideal)
+    checks.expect(small.contains(over.frame), "over the window: \(over.frame) inside \(small)")
+    checks.equal(over.frame.midX, window.midX)
+    // A press with the pointer at the screen's right edge.
+    let right = AutoTypeCardPlacement.place(screens: [small], anchor: nil, pointer: CGPoint(x: 1015, y: 400))
+    checks.expect(small.contains(right.frame), "at the right edge: \(right.frame)")
+    checks.equal(right.frame.maxX, small.maxX - AutoTypeCardPlacement.edge)
+    // The pointer over the Dock still picks this screen.
+    let dock = AutoTypeCardPlacement.place(screens: [small], anchor: nil, pointer: CGPoint(x: 500, y: 20))
+    checks.expect(small.contains(dock.frame), "over the Dock: \(dock.frame)")
+}
+
+checks.test("the card opens on the screen under the pointer, or the one showing most of the window") {
+    let main = CGRect(x: 0, y: 0, width: 1440, height: 875)
+    let second = CGRect(x: 1440, y: 0, width: 1024, height: 743)
+    let there = AutoTypeCardPlacement.place(screens: [main, second], anchor: nil, pointer: CGPoint(x: 2400, y: 300))
+    checks.expect(second.contains(there.frame), "on the second screen: \(there.frame)")
+    // A window mostly on the second screen takes the card there.
+    let window = CGRect(x: 1300, y: 100, width: 900, height: 500)
+    let over = AutoTypeCardPlacement.place(screens: [main, second], anchor: window, pointer: CGPoint(x: 10, y: 10))
+    checks.expect(second.contains(over.frame), "over the window: \(over.frame)")
+    // A window on no screen falls back to the pointer.
+    let lost = AutoTypeCardPlacement.place(
+        screens: [main, second], anchor: CGRect(x: -5000, y: 0, width: 100, height: 100), pointer: CGPoint(x: 700, y: 400)
+    )
+    checks.expect(main.contains(lost.frame), "back at the pointer: \(lost.frame)")
+    // The Debug bare card's clear margin stays on screen too.
+    let outset = AutoTypeCardPlacement.place(screens: [second], anchor: nil, pointer: CGPoint(x: 2460, y: 300), outset: 40)
+    checks.expect(second.contains(outset.frame), "with a margin: \(outset.frame)")
+    checks.equal(outset.frame.width, outset.metrics.width + 80)
+}
+
+checks.test("the card keeps its margin on a left screen, a narrow screen and half-point edges") {
+    let edge = AutoTypeCardPlacement.edge
+    /// Whether `frame` lies inside `screen` with the whole margin on every side.
+    func keepsMargin(_ frame: CGRect, _ screen: CGRect) -> Bool {
+        frame.minX >= screen.minX + edge && frame.maxX <= screen.maxX - edge
+            && frame.minY >= screen.minY + edge && frame.maxY <= screen.maxY - edge
+    }
+    // A screen to the left of the main one has a negative origin.
+    let main = CGRect(x: 0, y: 0, width: 1440, height: 875)
+    let left = CGRect(x: -1024, y: 0, width: 1024, height: 743)
+    for pointer in [CGPoint(x: -1020, y: 300), CGPoint(x: -4, y: 700)] {
+        let placed = AutoTypeCardPlacement.place(screens: [main, left], anchor: nil, pointer: pointer)
+        checks.expect(keepsMargin(placed.frame, left), "on the left screen: \(placed.frame)")
+    }
+    // A visible frame narrower than two columns and their margins (537 points).
+    let narrow = CGRect(x: 0, y: 0, width: 500, height: 700)
+    let folded = AutoTypeCardPlacement.place(screens: [narrow], anchor: nil, pointer: CGPoint(x: 499, y: 10))
+    checks.expect(folded.metrics.oneColumn, "one column")
+    checks.expect(keepsMargin(folded.frame, narrow), "narrow: \(folded.frame)")
+    // Half-point edges round inwards, never into the margin.
+    let half = CGRect(x: 0.5, y: 70.5, width: 1023, height: 672.5)
+    for pointer in [CGPoint(x: 1023, y: 80), CGPoint(x: 1, y: 742), CGPoint(x: 512, y: 400)] {
+        let placed = AutoTypeCardPlacement.place(screens: [half], anchor: nil, pointer: pointer)
+        checks.expect(keepsMargin(placed.frame, half), "half-point screen: \(placed.frame)")
+        checks.equal(placed.frame.minX, placed.frame.minX.rounded())
+        checks.equal(placed.frame.minY, placed.frame.minY.rounded())
+    }
+    checks.equal(AutoTypeCardPlacement.inside(3, low: 8.5, high: 100.5), 9)
+    checks.equal(AutoTypeCardPlacement.inside(200, low: 8.5, high: 100.5), 100)
+}
+
+checks.test("the card stays inside a given part of the screen, such as the mock's stage") {
+    let screen = CGRect(x: 0, y: 70, width: 1024, height: 673)
+    // A 960 by 640 window whose bottom 110 points are the mock's menus.
+    let window = CGRect(x: 32, y: 77, width: 960, height: 640)
+    let stage = CGRect(x: window.minX, y: window.minY + 110, width: window.width, height: window.height - 110 - 28)
+    let placed = AutoTypeCardPlacement.place(screens: [screen], anchor: window, pointer: .zero, within: stage)
+    checks.expect(placed.frame.minY >= stage.minY + AutoTypeCardPlacement.edge, "above the menus: \(placed.frame)")
+    checks.expect(placed.frame.maxY <= stage.maxY - AutoTypeCardPlacement.edge, "under the title bar: \(placed.frame)")
+    // A stage too short for the ideal height gets a shorter card, not an overlap.
+    let short = CGRect(x: 32, y: 300, width: 960, height: 300)
+    let squeezed = AutoTypeCardPlacement.place(screens: [screen], anchor: window, pointer: .zero, within: short)
+    checks.equal(squeezed.metrics.height, 284)
+    checks.expect(short.contains(squeezed.frame), "inside the short stage: \(squeezed.frame)")
+    // A part that misses the screen is ignored.
+    let missed = AutoTypeCardPlacement.place(
+        screens: [screen], anchor: window, pointer: .zero, within: CGRect(x: 5000, y: 0, width: 10, height: 10)
+    )
+    checks.expect(screen.contains(missed.frame), "on the screen: \(missed.frame)")
+    // A part with no room inside its margins, in either direction, is ignored
+    // too: the card is placed on the screen, never at zero size. The zero
+    // height is the stage of a window shorter than its menus and title bar.
+    let whole = AutoTypeCardPlacement.place(screens: [screen], anchor: window, pointer: .zero)
+    let margins = 2 * AutoTypeCardPlacement.edge
+    for cramped in [
+        CGRect(x: 32, y: 300, width: 960, height: 0),
+        CGRect(x: 32, y: 300, width: 960, height: margins),
+        CGRect(x: 32, y: 300, width: margins, height: 400),
+        CGRect(x: 32, y: 300, width: margins - 4, height: margins - 4),
+    ] {
+        let placed = AutoTypeCardPlacement.place(screens: [screen], anchor: window, pointer: .zero, within: cramped)
+        checks.equal(placed.frame, whole.frame)
+        checks.equal(placed.metrics, whole.metrics)
+        checks.expect(placed.frame.width > 0 && placed.frame.height > 0, "not zero size: \(placed.frame)")
+    }
+    // With an outset, the margins grow by it on each side.
+    let outset: CGFloat = 20
+    let thin = CGRect(x: 32, y: 300, width: 960, height: 2 * (AutoTypeCardPlacement.edge + outset))
+    let bare = AutoTypeCardPlacement.place(screens: [screen], anchor: window, pointer: .zero, outset: outset)
+    let thinPlaced = AutoTypeCardPlacement.place(screens: [screen], anchor: window, pointer: .zero, outset: outset, within: thin)
+    checks.equal(thinPlaced.frame, bare.frame)
+}
+
+checks.test("the focus check passes only when the target keeps the front and gets the keys back") {
+    let me: Int32 = 500
+    /// A snapshot with the target (700) frontmost, owning the menu bar and on
+    /// top, unless told otherwise.
+    func seen(
+        key: Bool, appIsActive: Bool = false, front: Int32 = 700, menuBar: Int32 = 700, top: Int32 = 700
+    ) -> AutoTypeFocusSnapshot {
+        AutoTypeFocusSnapshot(keyIsOurs: key, appIsActive: appIsActive, front: front, menuBar: menuBar, targetTop: top)
+    }
+    // The mac01 run at ab2a060e3c, stage by stage: this app's isActive reads
+    // true while the panel is key, and nothing else moves.
+    let before = seen(key: false)
+    let up = seen(key: true, appIsActive: true)
+    let closed = seen(key: false)
+    /// Plays the run: before, shown and open, Escape, shown and open again,
+    /// Return. A snapshot left out is the mac01 one; `activatedAt` records an
+    /// activation of this app just before that stage.
+    func play(
+        from start: AutoTypeFocusSnapshot? = nil, open: AutoTypeFocusSnapshot? = nil,
+        afterEscape: AutoTypeFocusSnapshot? = nil, afterEnter: AutoTypeFocusSnapshot? = nil,
+        escapeFirst: Bool = true, activatedAt: Int? = nil, leaveOut: Int? = nil
+    ) -> Bool {
+        let open = open ?? up, afterEscape = afterEscape ?? closed, afterEnter = afterEnter ?? closed
+        var run = AutoTypeFocusRun(before: start ?? before, me: me)
+        let stages: [(inout AutoTypeFocusRun) -> Void] = [
+            { $0.open(open) }, { $0.open(open) },
+            { $0.closed(afterEscape, expectedCause: escapeFirst) },
+            { $0.open(open) }, { $0.open(open) },
+            { $0.closed(afterEnter, expectedCause: true) },
+        ]
+        for (index, stage) in stages.enumerated() where index != leaveOut {
+            if index == activatedAt { run.activated() }
+            stage(&run)
+        }
+        return run.passed
+    }
+    // (a) The run exactly as mac01 saw it passes, isActive and all.
+    checks.expect(play(), "the mac01 run passes")
+    // (b) Any activation of this app, at any stage, fails the run.
+    for stage in 0..<6 { checks.expect(!play(activatedAt: stage), "activation at stage \(stage) fails") }
+    // (c) The front app or the menu bar moving at any stage fails.
+    checks.expect(!play(open: seen(key: true, front: me)), "this app frontmost while open fails")
+    checks.expect(!play(open: seen(key: true, menuBar: me)), "this app owning the menu bar while open fails")
+    checks.expect(!play(afterEscape: seen(key: false, front: 900)), "another app frontmost after Escape fails")
+    checks.expect(!play(afterEnter: seen(key: false, menuBar: 900)), "another menu bar after Return fails")
+    // (d) The target's window not on top after a close fails.
+    checks.expect(!play(afterEscape: seen(key: false, top: 900)), "another window on top after Escape fails")
+    checks.expect(!play(afterEnter: seen(key: false, top: 0)), "no window on top after Return fails")
+    // The keys: this app holds them while open and never after a close.
+    checks.expect(!play(open: seen(key: false)), "no key window while open fails")
+    checks.expect(!play(afterEscape: seen(key: true)), "a kept key window after Escape fails")
+    // The order of closes: Escape first, then Return.
+    checks.expect(!play(escapeFirst: false), "a first close other than Escape fails")
+    // A run must see every stage: a run judged on its start alone fails, and
+    // so does one missing any single open or close.
+    checks.expect(!AutoTypeFocusRun(before: before, me: me).passed, "a run with no stages fails")
+    for stage in 0..<6 { checks.expect(!play(leaveOut: stage), "a run without stage \(stage) fails") }
+    // A close where an open is due, or an extra stage, fails too. The
+    // out-of-order runs play all six stages with snapshots and causes that
+    // pass on their own, so only the order of the kinds can fail them.
+    var outOfOrder = AutoTypeFocusRun(before: before, me: me)
+    outOfOrder.open(up)
+    outOfOrder.closed(closed, expectedCause: true)
+    outOfOrder.open(up)
+    outOfOrder.open(up)
+    outOfOrder.open(up)
+    outOfOrder.closed(closed, expectedCause: true)
+    checks.expect(!outOfOrder.passed, "six stages with a close where an open is due fail")
+    var opensOnly = AutoTypeFocusRun(before: before, me: me)
+    for _ in 0..<6 { opensOnly.open(up) }
+    checks.expect(!opensOnly.passed, "six opens and no close fail")
+    var extra = AutoTypeFocusRun(before: before, me: me)
+    for _ in 0..<2 { extra.open(up); extra.open(up); extra.closed(closed, expectedCause: true) }
+    extra.open(up)
+    checks.expect(!extra.passed, "a stage after the last fails")
+    // A start that proves nothing fails a whole run: this app as the target
+    // (consistent in every other signal, so only that fails it), no app, the
+    // target not owning the menu bar or not on top, or this app already
+    // holding the keys.
+    for unfair in [
+        seen(key: false, front: me, menuBar: me, top: me), seen(key: false, front: 0, menuBar: 0, top: 0),
+        seen(key: false, menuBar: 900), seen(key: false, top: 900), seen(key: true),
+    ] {
+        checks.expect(!AutoTypeFocusCheck.isFairStart(unfair, me: me), "unfair start \(unfair) is unfair")
+        checks.expect(!play(from: unfair), "a run from unfair start \(unfair) fails")
+    }
+    checks.expect(AutoTypeFocusCheck.isFairStart(before, me: me), "the usual start is fair")
+}
+
+checks.test("on a narrow screen the columns shrink to their floors, then fold into one") {
+    checks.equal(AutoTypeCardMetrics.fitting(CGSize(width: 2000, height: 2000)), .ideal)
+    let shrunk = AutoTypeCardMetrics.fitting(CGSize(width: 600, height: 500))
+    checks.equal(shrunk.width, 600)
+    checks.equal(shrunk.entries, 250)
+    let floor = AutoTypeCardMetrics.fitting(CGSize(width: 521, height: 500))
+    checks.equal(floor.entries, AutoTypeCardMetrics.entriesFloor)
+    checks.expect(floor.width - 1 - (floor.entries ?? 0) >= AutoTypeCardMetrics.rowsFloor, "rows keep their floor")
+    let narrow = AutoTypeCardMetrics.fitting(CGSize(width: 480, height: 300))
+    checks.equal(narrow.oneColumn, true)
+    checks.equal(narrow.width, 480)
+    checks.equal(narrow.height, 300)
+}
+
+checks.test("an app with no code-signing identity fails closed") {
+    let reasons: [AutoTypeNoIdentityReason] = [.unsigned, .adHocSigned, .noBundle, .interpreter, .invalidSignature]
+    for reason in reasons {
+        let plan = cardPlan(
+            [AutoTypeMatch(entry: eid("b"), kind: .trustedRule), AutoTypeMatch(entry: eid("c"), kind: .verifiedSite)],
+            identity: .none(reason)
+        )
+        checks.equal(plan.selection, nil)
+        checks.equal(plan.canTrust, false)
+        checks.equal(plan.unverifiedReason, reason.sentence)
+        let matched = plan.sections.filter { $0.entries.contains(eid("b")) || $0.entries.contains(eid("c")) }
+        checks.expect(!matched.isEmpty && matched.allSatisfy { $0.warns }, "every match is marked unverified")
+        checks.expect(!reason.sentence.contains("\n") && !reason.sentence.isEmpty, "one line")
+    }
+    checks.equal(AutoTypeAppIdentity.apple(signingId: "s").isVerified, true)
+    // An identity with an empty id is no identity, with a reason shown.
+    for empty in [AutoTypeAppIdentity.apple(signingId: ""), .team(teamId: "", signingId: "s"), .team(teamId: "T", signingId: "")] {
+        checks.equal(empty.isVerified, false)
+        checks.expect(empty.unverifiedReason != nil, "a reason is shown")
+        let plan = cardPlan([AutoTypeMatch(entry: eid("b"), kind: .trustedRule)], identity: empty)
+        checks.equal(plan.selection, nil)
+        checks.equal(plan.canTrust, false)
+    }
+}
+
+checks.test("a field shortcut selects its row, and never another field's rule") {
+    let whole = [AutoTypeMatch(entry: eid("c"), kind: .trustedRule)]
+    checks.equal(cardPlan(whole, action: .password).selection, .field(eid("c"), AutoTypeFieldID(raw: "std:password")))
+    checks.equal(cardPlan(whole, action: .code).selection, .field(eid("c"), AutoTypeFieldID(raw: "otp")))
+    checks.equal(cardPlan(whole, action: .chooser).selection, nil)
+    let bound = [AutoTypeMatch(entry: eid("a"), kind: .trustedRule, field: AutoTypeFieldID(raw: "std:username"))]
+    checks.equal(cardPlan(bound, action: .password).selection, nil)
+    checks.equal(cardPlan(bound, action: .userName).selection, .field(eid("a"), AutoTypeFieldID(raw: "std:username")))
+    checks.equal(cardPlan(bound).selection, .field(eid("a"), AutoTypeFieldID(raw: "std:username")))
+    // A rule bound to a field the entry no longer has selects nothing.
+    let gone = [AutoTypeMatch(entry: eid("a"), kind: .trustedRule, field: AutoTypeFieldID(raw: "custom:removed"))]
+    checks.equal(cardPlan(gone).selection, nil)
+    // Two qualifying rules on one entry, bound to two fields, are a tie.
+    let twoFields = [
+        AutoTypeMatch(entry: eid("a"), kind: .trustedRule, field: AutoTypeFieldID(raw: "std:username")),
+        AutoTypeMatch(entry: eid("a"), kind: .verifiedSite, field: AutoTypeFieldID(raw: "std:password")),
+    ]
+    checks.equal(cardPlan(twoFields).selection, nil)
+    checks.equal(cardPlan(twoFields, action: .password).selection, nil)
+    // Entry a has no one-time code: the code shortcut selects nothing in its place.
+    checks.equal(cardPlan([AutoTypeMatch(entry: eid("a"), kind: .trustedRule)], action: .code).selection, nil)
+}
+
+checks.test("Return on an entry types its default sequence, on a field that field") {
+    checks.equal(AutoTypeCardRow.entry(eid("a")).typeRequest.entry, eid("a"))
+    checks.equal(AutoTypeCardRow.entry(eid("a")).typeRequest.field, nil)
+    let row = AutoTypeCardRow.field(eid("a"), AutoTypeFieldID(raw: "std:password"))
+    checks.equal(row.typeRequest.field, AutoTypeFieldID(raw: "std:password"))
+    // An unreviewed rule bound to a field leaves the entry row alone: nothing is
+    // preselected, and the entry row still asks for the default sequence.
+    let unreviewed = [AutoTypeMatch(entry: eid("a"), kind: .unreviewed, field: AutoTypeFieldID(raw: "std:password"))]
+    checks.equal(cardPlan(unreviewed).selection, nil)
+}
+
+checks.test("a secret shows the same mask whatever its length and reads as hidden") {
+    let password = AutoTypeFieldSummary(id: AutoTypeFieldID(raw: "p"), label: "Password", role: .password, shown: .hidden)
+    checks.equal(password.shownText, AutoTypeMask.dots)
+    checks.equal(AutoTypeMask.dots.count, 8)
+    checks.equal(password.accessibilityLabel, "Password, hidden")
+    // An empty field that is not secret says so quietly, in words and to a
+    // screen reader.
+    let empty = AutoTypeFieldSummary(id: AutoTypeFieldID(raw: "n"), label: "Recovery email", role: .other, shown: .empty)
+    checks.equal(empty.shownText, "Empty")
+    checks.equal(empty.isEmpty, true)
+    checks.equal(empty.accessibilityLabel, "Recovery email, empty")
+    checks.equal(password.isEmpty, false)
+    // Neon r5 P2: an empty secret never says it is empty, which would tell its
+    // length. The password and a protected custom field both stay the mask.
+    let noPassword = AutoTypeFieldSummary(id: AutoTypeFieldID(raw: "p0"), label: "Password", role: .password, shown: .empty)
+    let noPin = AutoTypeFieldSummary(id: AutoTypeFieldID(raw: "pin"), label: "PIN", role: .other, shown: .empty, protected: true)
+    for secret in [noPassword, noPin] {
+        checks.equal(secret.shown, .hidden)
+        checks.equal(secret.shownText, AutoTypeMask.dots)
+        checks.equal(secret.isEmpty, false)
+        checks.equal(secret.accessibilityLabel, "\(secret.label), hidden")
+        checks.equal(secret.isSecret, true)
+    }
+    // Nor can a source hand a secret's text to the card by mistake.
+    let leaked = AutoTypeFieldSummary(id: AutoTypeFieldID(raw: "pin2"), label: "PIN", role: .other, shown: .text("1234"), protected: true)
+    checks.equal(leaked.shownText, AutoTypeMask.dots)
+    checks.expect(!leaked.accessibilityLabel.contains("1234"), "a protected value is never read out")
+    checks.expect(!password.accessibilityLabel.contains("\u{2022}"), "no mask characters are read out")
+    let code = AutoTypeFieldSummary(id: AutoTypeFieldID(raw: "o"), label: "One-time code", role: .code, shown: .code("Time-based, 6 digits"))
+    checks.equal(code.accessibilityLabel, "One-time code, Time-based, 6 digits")
+}
+
+checks.test("the entries column lists matches first, then the rest, then unreviewed rules") {
+    let plan = cardPlan([AutoTypeMatch(entry: eid("b"), kind: .titleOnly), AutoTypeMatch(entry: eid("a"), kind: .unreviewed)])
+    checks.equal(plan.order, [eid("b"), eid("c"), eid("a")])
+    checks.equal(AutoTypeCardRow.field(eid("b"), AutoTypeFieldID(raw: "seq")).entry, eid("b"))
+}
+
+checks.test("a title pattern is a plain glob that ignores case") {
+    checks.expect(AutoTypeTitlePattern.matches("* \u{2013} example", "Sign in \u{2013} Example"))
+    checks.expect(AutoTypeTitlePattern.matches("sign?in*", "Sign in \u{2013} Example"))
+    checks.expect(!AutoTypeTitlePattern.matches("* \u{2013} Other", "Sign in \u{2013} Example"))
+    checks.expect(!AutoTypeTitlePattern.matches("Sign", "Sign in"))
+    // A long run of stars against a long title finishes at once.
+    checks.expect(!AutoTypeTitlePattern.matches(String(repeating: "*a", count: 200) + "b", String(repeating: "a", count: 2000)))
+}
+
+/// A card source for the presenter tests: two entries, and a count of closes.
+@MainActor
+final class FakeCardSource: AutoTypeCardSource {
+    /// A signed app with a readable title.
+    let target = cardTarget()
+    /// Two entries.
+    let entries = [cardEntry("a"), cardEntry("b")]
+    /// No matches.
+    let matches: [AutoTypeMatch] = []
+    /// Type all.
+    let action = AutoTypeCardAction.typeAll
+    /// The gate the test sets.
+    @Published var gate: AutoTypeCardGate
+    /// How many times the card asked to close.
+    var closed = 0
+
+    /// A source behind `gate`.
+    init(gate: AutoTypeCardGate) { _gate = Published(wrappedValue: gate) }
+
+    /// Opens the gate.
+    func unlock() { gate = .open }
+    /// Types nothing.
+    func type(entry: AutoTypeEntryID, field: AutoTypeFieldID?) {}
+    /// Saves nothing.
+    func associate(entry: AutoTypeEntryID, field: AutoTypeFieldID?, pattern: String?, trusted: Bool) {}
+    /// Opens nothing.
+    func openInSecrets(entry: AutoTypeEntryID?) {}
+    /// Opens nothing.
+    func openShortcuts() {}
+    /// Counts the close.
+    func close() { closed += 1 }
+}
+
+await checks.asyncTest("a card closes when its panel loses the keys, except while Touch ID is asked") {
+    _ = NSApplication.shared
+    for gate in [AutoTypeCardGate.open, .touchID] {
+        let source = FakeCardSource(gate: gate)
+        let presenter = AutoTypeCardPresenter()
+        presenter.present(source, icon: nil)
+        checks.equal(presenter.sharingType, NSWindow.SharingType.none)
+        presenter.panel?.resignKey()
+        checks.equal(source.closed, gate == .open ? 1 : 0)
+        presenter.dismiss()
+        checks.equal(presenter.isPresenting, false)
+    }
+}
+
+await checks.asyncTest("the auto-type panel is as tall as its card, with no band under it") {
+    _ = NSApplication.shared
+    // Behind Touch ID the card is as tall as its placement allows, so the
+    // panel must be exactly that tall: the title bar is drawn over the card,
+    // never added to its size.
+    let source = FakeCardSource(gate: .touchID)
+    let presenter = AutoTypeCardPresenter()
+    presenter.present(source, icon: nil)
+    let expected = AutoTypeCardPlacement.place(
+        screens: NSScreen.screens.map(\.visibleFrame), anchor: nil, pointer: NSEvent.mouseLocation
+    )
+    guard let panel = presenter.panel else { return checks.expect(false, "a panel is open") }
+    panel.layoutIfNeeded()
+    panel.contentViewController?.view.layoutSubtreeIfNeeded()
+    checks.equal(panel.frame.height, expected.metrics.height)
+    checks.equal(panel.contentViewController?.preferredContentSize.height, expected.metrics.height)
+    presenter.dismiss()
+}
+
+await checks.asyncTest("a new auto-type panel is kept out of captures before it is ever shown") {
+    _ = NSApplication.shared
+    // Every frame this binary has; the Debug-only floating card is not in it.
+    for chrome in AutoTypeCardChrome.allCases {
+        let content = NSViewController()
+        content.view = NSView()
+        let panel = AutoTypePanel(content: content, chrome: chrome)
+        checks.expect(!panel.isVisible, "not shown yet in \(chrome)")
+        checks.equal(panel.sharingType, NSWindow.SharingType.none)
+    }
+}
+
+await checks.asyncTest("the live card's panel stays out of captures and never activates the app") {
+    _ = NSApplication.shared
+    for chrome in AutoTypeCardChrome.allCases {
+        // A controller made in code has no nib, so it gets its view here.
+        let content = NSViewController()
+        content.view = NSView()
+        let panel = AutoTypePanel(content: content, chrome: chrome)
+        checks.equal(panel.sharingType, NSWindow.SharingType.none)
+        checks.expect(panel.styleMask.contains(.nonactivatingPanel), "non-activating in \(chrome)")
+        checks.expect(panel.canBecomeKey, "takes the card's keys")
+        checks.expect(!panel.canBecomeMain, "never the main window")
+        checks.expect(!panel.hidesOnDeactivate, "stays while the other app is active")
+        if chrome == .window {
+            checks.expect(panel.styleMask.contains(.titled), "has a frame")
+            checks.expect(panel.standardWindowButton(.closeButton) != nil, "has a close button")
+            // All three window buttons show; minimize and zoom cannot act.
+            for button in [NSWindow.ButtonType.miniaturizeButton, .zoomButton] {
+                checks.equal(panel.standardWindowButton(button)?.isHidden, false)
+                checks.equal(panel.standardWindowButton(button)?.isEnabled, false)
+            }
+            // The header is built around the buttons, so their place is known.
+            panel.layoutIfNeeded()
+            if let place = panel.windowButtonsPlace {
+                checks.expect(place.leading > 30 && place.leading < 100, "buttons at the left: \(place)")
+                checks.expect(place.centre > 0 && place.centre < 40, "buttons in the title bar: \(place)")
+            } else {
+                // A panel never shown may not have laid its frame out; the card
+                // then uses AutoTypeCardTitleBar.standard. Said, not failed.
+                print("note: window buttons not measured on an unshown panel")
+            }
+        }
+        // Placed at its tallest, the card shrinks to its content from the top down.
+        panel.place(NSRect(x: 100, y: 100, width: 720, height: 440))
+        checks.equal(panel.frame, NSRect(x: 100, y: 100, width: 720, height: 440))
+        panel.setFrame(NSRect(x: 100, y: 100, width: 720, height: 300), display: false)
+        checks.equal(panel.frame.maxY, 540)
+        checks.equal(panel.frame.height, 300)
+        // The close button asks the owner instead of closing the window under the card.
+        var asked = false
+        panel.closeRequested = { asked = true }
+        panel.performClose(nil)
+        checks.expect(asked, "the close button reaches the owner")
+    }
 }
 
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")

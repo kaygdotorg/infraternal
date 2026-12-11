@@ -144,3 +144,20 @@ final class MacSystem: MacPlatform {
     /// Waits until a window of the app can be seen.
     func waitUntilVisible() async { await Visibility.waitUntilVisible() }
 }
+
+#if DEBUG
+/// Other apps on this Mac, as Debug-only screens show them.
+enum OtherApps {
+    /// The name and icon of the app that opens `url` by default, such as the default
+    /// browser for a web address, or nil when nothing opens it. The auto-type card
+    /// mock uses it to show a real app's icon without naming any app in code.
+    static func defaultApp(for url: URL) -> (name: String, icon: NSImage)? {
+        guard let app = NSWorkspace.shared.urlForApplication(toOpen: url) else { return nil }
+        let bundle = Bundle(url: app)
+        let name = bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String
+            ?? app.deletingPathExtension().lastPathComponent
+        return (name, NSWorkspace.shared.icon(forFile: app.path))
+    }
+}
+#endif

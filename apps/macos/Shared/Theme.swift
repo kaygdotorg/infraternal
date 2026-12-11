@@ -26,6 +26,9 @@ enum Ink {
     static let warning = dynamic(light: 0x8C5D00, dark: 0xF2CC60)
     /// Destructive actions and errors.
     static let danger = dynamic(light: 0xBF3228, dark: 0xFF7B72)
+    /// The faint fill of the selected row in a list a person moves through with
+    /// the keyboard. It is the accent, quietly: no border, no outline.
+    static let selection = accent.opacity(0.14)
 
     /// A colour that follows the light or dark appearance.
     private static func dynamic(light: UInt32, dark: UInt32) -> Color {
