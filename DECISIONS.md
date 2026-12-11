@@ -6464,10 +6464,9 @@ access (#341 B19).
          job measures the candidates first and picks none.
        - **Not chosen:** plain password logins; OIDC only.
      - *Note (owner, 2026-12-11 17:55 IST, #801): a passkey tap is a tap
-       proof.* A
-       WebAuthn signature with ES256 or RS256 proves a tap. It is not one of
-       our own protocols, so the composite-signature rule above doesn't
-       apply to it. The app shows no "not post-quantum" note for it.
+       proof.* A WebAuthn signature with ES256 or RS256 proves a tap. It is
+       not one of our own protocols, so the composite-signature rule above
+       doesn't apply to it. The app shows no "not post-quantum" note for it.
        The orchestrator first read this as covered by the ML-DSA answer
        above; kayg confirmed it on 2026-12-11 at 18:45 IST ("Taps outside
        PQ rule").
