@@ -230,10 +230,22 @@ struct State {
     grid: Option<Grid>,
     /// Monotonic counter for idle Resize pace Pings so stale Pongs cannot release a newer gate.
     resize_pace_counter: u64,
-    /// A `mesh.list` call for presence is outstanding; at most one is.
-    mesh_listing: bool,
-    /// A `changed` notice arrived while that call was out, so one more call is owed.
-    mesh_list_owed: bool,
+    /// Where the `mesh.list` call that refreshes presence stands; at most one is out.
+    mesh_list: MeshList,
+}
+
+/// Where the `mesh.list` call that refreshes host presence stands (#726, Neon P1).
+///
+/// One value instead of two flags, so "a call is owed" can only be true while one is out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MeshList {
+    /// No call is out: a `changed` notice sends one, and a result is not ours to read.
+    #[default]
+    Idle,
+    /// A call is out.
+    Out,
+    /// A call is out and a `changed` notice came meanwhile, so one more is owed.
+    OutOwed,
 }
 
 /// Shared protocol state used by both Apple apps.
@@ -481,7 +493,7 @@ impl State {
                 input_json: b"{}",
             },
         )?;
-        self.mesh_listing = true;
+        self.mesh_list = MeshList::Out;
         Ok(())
     }
 
@@ -492,8 +504,7 @@ impl State {
         self.opening = false;
         // The server forgets the call with the connection; the next Welcome's snapshot
         // brings the list back.
-        self.mesh_listing = false;
-        self.mesh_list_owed = false;
+        self.mesh_list = MeshList::Idle;
         self.hosts.clear();
         self.host_ids.clear();
         if let Some(attachment) = &mut self.attachment {
@@ -704,13 +715,19 @@ impl State {
                 call_id: MESH_LIST_CALL,
                 ok,
                 json,
-            } if self.welcomed && self.mesh_listing => {
-                self.mesh_listing = false;
-                if let crate::presence::Heard::Presence(hosts) = crate::presence::from_list(ok, json) {
-                    update.events.push(TerminalEvent::Presence { hosts });
-                }
-                if std::mem::take(&mut self.mesh_list_owed) {
-                    self.list_mesh(update)?;
+            } if self.welcomed => {
+                // A result with no call out (one nobody asked for) is not a presence list:
+                // ignored, like any best-effort reply, rather than ending the connection.
+                let was = std::mem::take(&mut self.mesh_list);
+                if was != MeshList::Idle {
+                    if let crate::presence::Heard::Presence(hosts) =
+                        crate::presence::from_list(ok, json)
+                    {
+                        update.events.push(TerminalEvent::Presence { hosts });
+                    }
+                    if was == MeshList::OutOwed {
+                        self.list_mesh(update)?;
+                    }
                 }
             }
             Frame::Result { call_id, ok, json } if self.opening && call_id == self.call => {
@@ -760,8 +777,8 @@ impl State {
                     }
                     // Coalesced: a burst of notices costs one call, plus one if any came
                     // while it was out.
-                    crate::presence::Heard::Changed if self.mesh_listing => {
-                        self.mesh_list_owed = true;
+                    crate::presence::Heard::Changed if self.mesh_list != MeshList::Idle => {
+                        self.mesh_list = MeshList::OutOwed;
                     }
                     crate::presence::Heard::Changed => self.list_mesh(update)?,
                     crate::presence::Heard::Nothing => {}
@@ -1548,24 +1565,38 @@ mod tests {
         };
 
         let first = notice(&client);
-        assert_eq!(first.messages, vec![call.clone()], "a change notice reads the list");
+        assert_eq!(
+            first.messages,
+            vec![call.clone()],
+            "a change notice reads the list"
+        );
         assert!(first.events.is_empty());
         // Two more notices while the call is out owe one call between them, not two.
-        assert!(notice(&client).messages.is_empty());
-        assert!(notice(&client).messages.is_empty());
+        assert_eq!(notice(&client).messages, Vec::<Vec<u8>>::new());
+        assert_eq!(notice(&client).messages, Vec::<Vec<u8>>::new());
 
         let woke = listed(&client, true);
         assert_eq!(
             shown(&woke),
-            vec![crate::presence::HostPresence { node: 9, online: true }]
+            vec![crate::presence::HostPresence {
+                node: 9,
+                online: true
+            }]
         );
         assert_eq!(woke.messages, vec![call.clone()], "the owed call goes out");
         let settled = listed(&client, false);
         assert_eq!(
             shown(&settled),
-            vec![crate::presence::HostPresence { node: 9, online: false }]
+            vec![crate::presence::HostPresence {
+                node: 9,
+                online: false
+            }]
         );
-        assert!(settled.messages.is_empty(), "nothing more is owed");
+        assert_eq!(
+            settled.messages,
+            Vec::<Vec<u8>>::new(),
+            "nothing more is owed"
+        );
 
         // A result nobody asked for is not a presence list.
         assert!(listed(&client, true).events.is_empty());
