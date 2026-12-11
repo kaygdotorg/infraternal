@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# Check the Mac app's code-identity resolver against real running programs (#888, D491).
+#
+# `scripts/macos-app-test` covers the decision with a fake; this runs the real
+# Security framework calls on live processes and compares each answer with the
+# one the design paper asks for (secrets-auto-type.md section 2):
+#
+#   Calculator                              apple:com.apple.calculator
+#   /bin/sleep (Apple, no bundle)           none:noBundle
+#   an ad hoc app claiming Calculator's id  none:untrustedSigner
+#   an ad hoc bare binary                   none:untrustedSigner
+#   an unsigned binary                      none:unsigned (skipped where the kernel refuses to run it)
+#   the Command Line Tools python3          none:interpreter
+#   the Developer ID app given as $1        team:<Team ID>:<signing id>
+#
+# Usage: scripts/macos-code-identity-check [/path/to/a/Developer-ID.app]
+# It needs only the Swift compiler and codesign: no Rust build, network or privilege.
+# It starts Calculator and quits it again only when it was not already running.
+set -euo pipefail
+
+repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+[[ "$(uname -s)" = Darwin ]] || { printf 'macos-code-identity-check needs a Mac\n' >&2; exit 2; }
+unset DEVELOPER_DIR TOOLCHAINS SDKROOT
+developer_app="${1:-}"
+
+out="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-code-identity.XXXXXX")"
+started=""
+cleanup() {
+    local pid
+    for pid in $started; do kill "$pid" 2>/dev/null || true; done
+    rm -rf -- "$out"
+}
+trap cleanup EXIT
+
+# The probe prints one identity per PID it is given.
+mkdir -p "$out/probe-src"
+cat >"$out/probe-src/main.swift" <<'SWIFT'
+/// Prints the code identity of each PID on the command line, one per line.
+import Foundation
+
+/// The resolver backed by the real Security framework.
+let resolver = CodeIdentityResolver<MacCodeSigning>.system
+for argument in CommandLine.arguments.dropFirst() {
+    guard let pid = Int32(argument) else { continue }
+    let identity = resolver.identity(of: .pid(pid))
+    if case let .none(reason) = identity {
+        print("none:\(reason)")
+    } else {
+        print(identity.key ?? "none:?")
+    }
+}
+SWIFT
+/usr/bin/xcrun --sdk macosx swiftc -swift-version 5 -o "$out/probe" \
+    "$repo/apps/macos/Core/CodeIdentity.swift" "$repo/apps/macos/App/MacCodeIdentity.swift" "$out/probe-src/main.swift"
+
+# A program that only waits, to stand in for an app.
+printf 'import Foundation\nThread.sleep(forTimeInterval: 60)\n' >"$out/waiter.swift"
+/usr/bin/xcrun --sdk macosx swiftc -o "$out/waiter" "$out/waiter.swift"
+
+# Waits up to five seconds for a process whose full command line matches $1.
+pid_of() {
+    local pid="" tries=0
+    while [[ -z "$pid" && "$tries" -lt 50 ]]; do
+        pid="$(pgrep -nf -- "$1" || true)"
+        [[ -n "$pid" ]] || { tries=$((tries + 1)); sleep 0.1; }
+    done
+    printf '%s' "$pid"
+}
+
+failed=0
+# Compares the probe's answer for a PID with the expected one (a prefix match).
+expect() {
+    local name="$1" pid="$2" want="$3" got
+    if [[ -z "$pid" ]]; then
+        printf 'FAIL %s: the process did not start\n' "$name"; failed=1; return
+    fi
+    got="$("$out/probe" "$pid")"
+    if [[ "$got" == "$want"* ]]; then
+        printf 'ok   %-34s %s\n' "$name" "$got"
+    else
+        printf 'FAIL %-34s got %s, want %s\n' "$name" "$got" "$want"; failed=1
+    fi
+}
+
+# Calculator, a platform app.
+calculator_running="$(pgrep -x Calculator || true)"
+/usr/bin/open -g -j -a /System/Applications/Calculator.app
+calc="$(pid_of '/System/Applications/Calculator.app/Contents/MacOS/Calculator')"
+[[ -n "$calculator_running" ]] || started="$started $calc"
+expect "Calculator" "$calc" "apple:com.apple.calculator"
+
+# An Apple binary with no bundle.
+/bin/sleep 61 &
+started="$started $!"
+expect "/bin/sleep" "$!" "none:noBundle"
+
+# An ad hoc app whose Info.plist claims to be Calculator.
+mkdir -p "$out/Spoof.app/Contents/MacOS"
+cp "$out/waiter" "$out/Spoof.app/Contents/MacOS/Spoof"
+cat >"$out/Spoof.app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.apple.calculator</string>
+<key>CFBundleExecutable</key><string>Spoof</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+PLIST
+/usr/bin/codesign -s - -f "$out/Spoof.app"
+"$out/Spoof.app/Contents/MacOS/Spoof" &
+started="$started $!"
+expect "ad hoc app claiming Calculator" "$!" "none:untrustedSigner"
+
+# An ad hoc bare binary.
+cp "$out/waiter" "$out/adhoc-waiter"
+/usr/bin/codesign -s - -f "$out/adhoc-waiter"
+"$out/adhoc-waiter" &
+started="$started $!"
+expect "ad hoc bare binary" "$!" "none:untrustedSigner"
+
+# An unsigned binary. Apple silicon refuses to run unsigned code at all.
+cp "$out/waiter" "$out/unsigned-waiter"
+/usr/bin/codesign --remove-signature "$out/unsigned-waiter"
+if [[ "$(uname -m)" = arm64 ]]; then
+    printf 'skip %-34s the kernel does not run unsigned arm64 code\n' "unsigned binary"
+else
+    "$out/unsigned-waiter" &
+    started="$started $!"
+    expect "unsigned binary" "$!" "none:unsigned"
+fi
+
+# The Command Line Tools python3, a shared interpreter runtime.
+if /usr/bin/xcrun --find python3 >/dev/null 2>&1; then
+    "$(/usr/bin/xcrun --find python3)" -c 'import time; time.sleep(61)  # code-identity-runtime-probe' &
+    started="$started $!"
+    # The launcher may exec into Python.app, so find the process by its marker.
+    py_pid="$(pid_of 'code-identity-runtime-probe')"
+    started="$started $py_pid"
+    expect "python3 runtime" "$py_pid" "none:interpreter"
+else
+    printf 'skip %-34s no python3 in the Command Line Tools\n' "python3 runtime"
+fi
+
+# A Developer ID app named by the caller.
+if [[ -n "$developer_app" ]]; then
+    executable="$(/usr/bin/defaults read "$developer_app/Contents/Info" CFBundleExecutable)"
+    already="$(pgrep -f -- "$developer_app/Contents/MacOS/$executable" || true)"
+    /usr/bin/open -g -j -a "$developer_app"
+    dev="$(pid_of "$developer_app/Contents/MacOS/$executable")"
+    [[ -n "$already" ]] || started="$started $dev"
+    expect "Developer ID app" "$dev" "team:"
+else
+    printf 'skip %-34s pass a Developer ID .app as the first argument\n' "Developer ID app"
+fi
+
+[[ "$failed" -eq 0 ]] || exit 1
+printf 'macos-code-identity-check: PASS\n'
