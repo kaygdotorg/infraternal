@@ -301,8 +301,15 @@
      closed sidebar is therefore drawn at opacity 0, not hidden: a hidden one has no layer to keep. It is inert while closed (index.ts),
      and the page lies over it, so it takes no taps.
    - `data-out` on the page: the card is away from rest (its background shows); `data-shown` on the sidebar and veil: they show.
-   - The sidebar is opaque, the sidebar's own tone (D488), with no glass: it lies under the page, so nothing of the page could show through. */
-.sh-root[data-phone] .sh-sidebar { position: absolute; z-index: 1; inset: 0 auto 0 0; width: var(--sh-slide-travel, 73%); background: var(--sh-sidebar-bg); opacity: 0; padding-top: max(var(--sh-sidebar-pad), env(safe-area-inset-top)); }
+   - The sidebar is opaque on every look, with no glass: it lies under the page, so nothing of the page could show through, and nothing of the
+     wallpaper may either. On the gradient and shader looks `--sh-sidebar-bg` is a see-through tint; drawn alone, the still wallpaper showed
+     through it beside the card's own moving copy of that wallpaper, and the two met at a hard edge that read as a gap (kayg, 2026-12-11,
+     #691: "wtf is this gap?"). So the tint is laid over the theme's opaque `--bg`: the same tone as before over a flat ground. On Solid the
+     tint is already opaque (D488's soft tone), so nothing changes there. The gradient and shader looks set the sidebar's fill with a stronger
+     selector (`[data-shader-bg] .sh-sidebar`, above): that fill is `--bg` made see-through, so over `--bg` it is `--bg` itself, which the
+     second rule says with a selector that outweighs it. `shell-one-bar.spec.ts` reads the seam's pixels. */
+.sh-root[data-phone] .sh-sidebar { position: absolute; z-index: 1; inset: 0 auto 0 0; width: var(--sh-slide-travel, 73%); background: linear-gradient(var(--sh-sidebar-bg), var(--sh-sidebar-bg)), var(--bg); opacity: 0; padding-top: max(var(--sh-sidebar-pad), env(safe-area-inset-top)); }
+.terminal-screen[data-shell][data-shader-bg] .sh-root[data-phone] .sh-sidebar { background: var(--bg); }
 .sh-root[data-phone] .sh-sidebar[data-shown] { opacity: 1; }
 .sh-root[data-phone] > .sh-main { z-index: 10; }
 .sh-root[data-phone] > :is(.sh-main, .sh-dock)[data-slide-layer] { will-change: transform; }

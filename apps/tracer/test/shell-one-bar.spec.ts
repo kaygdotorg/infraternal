@@ -20,13 +20,13 @@ import { expect, test, type CDPSession, type Page } from "playwright/test";
 /** The phone width the decision was measured at (iPhone 15 and 16). */
 const WIDTH = 393;
 
-/** Opens the product shell on a phone and waits for the page of `hash`. */
-async function open(page: Page, hash: string): Promise<void> {
+/** Opens the product shell on a phone in `theme` (the fresh account's own look) and waits for the page of `hash`. */
+async function open(page: Page, hash: string, theme = "ink"): Promise<void> {
   await page.setViewportSize({ width: WIDTH, height: 852 });
   await page.goto("about:blank");
   await page.request.post("/__mock/reset");
   await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
-  await page.goto(`/?mock=1&proto=product&fresh=1&theme=ink${hash}`);
+  await page.goto(`/?mock=1&proto=product&fresh=1&theme=${theme}${hash}`);
   await expect(page.locator(".sh-root[data-phone] .sh-column > .ui-window:visible").first()).toBeVisible({ timeout: 15_000 });
   await page.evaluate(() => document.fonts.ready.then(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))));
 }
@@ -152,3 +152,71 @@ test("a left-to-right swipe opens the slide-over, but not while a field has the 
   await page.waitForTimeout(400);
   await expect(page.locator(".sh-root[data-phone-sidebar]")).toHaveCount(0);
 });
+
+/**
+ * The mean colour and the largest per-channel spread of a screen region, read from a real screenshot (the composited pixels, so a fill that
+ * lets the wallpaper through is seen as the wallpaper, not as its CSS value).
+ */
+async function region(page: Page, clip: { x: number; y: number; width: number; height: number }): Promise<{ mean: number[]; spread: number }> {
+  const png = (await page.screenshot({ clip })).toString("base64");
+  return page.evaluate(async (data) => {
+    const bitmap = await createImageBitmap(await (await fetch(`data:image/png;base64,${data}`)).blob());
+    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+    const context = canvas.getContext("2d")!;
+    context.drawImage(bitmap, 0, 0);
+    const { data: px } = context.getImageData(0, 0, bitmap.width, bitmap.height);
+    const sum = [0, 0, 0], low = [255, 255, 255], high = [0, 0, 0];
+    for (let i = 0; i < px.length; i += 4) for (let c = 0; c < 3; c += 1) { sum[c]! += px[i + c]!; low[c] = Math.min(low[c]!, px[i + c]!); high[c] = Math.max(high[c]!, px[i + c]!); }
+    const n = px.length / 4;
+    return { mean: sum.map((v) => v / n), spread: Math.max(...high.map((v, c) => v - low[c]!)) };
+  }, png);
+}
+
+// kayg, 2026-12-11 ("wtf is this gap?"): on the gradient look the open slide-over showed a band of wallpaper between the sidebar and the
+// page. The sidebar's fill was the look's glass tint, so the still wallpaper showed through it beside the page card's own moving copy of
+// that wallpaper, and the two met at a hard edge. The sidebar lies under the page, so nothing of the wallpaper may show at the seam:
+// the card's left edge never leaves the sidebar's right edge, and the sidebar's last pixels before the card are the sidebar's own colour,
+// the same as near its left edge, at rest open and at each 40 ms step of the opening.
+for (const theme of ["ink", "paper"]) {
+  test(`no wallpaper shows between the sidebar and the page card while it opens and at rest, ${theme}`, async ({ browser }) => {
+    const page = await phone(browser);
+    await open(page, "#/mesh", theme);
+    // The whole height down to the bar. The sidebar's contents are hidden for the reading (a test-only style), so only its fill is sampled,
+    // the top too, where the gradient look's bright spot sits. The bar's floating buttons cast a soft shadow that may fall on the sidebar
+    // beside them: that is the page's own shadow, not the wallpaper, so the rows stop 24 px above the bar.
+    const bar = await page.locator(".sh-root > .sh-dock").evaluate((dock) => dock.getBoundingClientRect().top);
+    const rows = { y: 0, height: Math.floor(bar) - 24 };
+    await page.addStyleTag({ content: ".sh-root > .sh-sidebar > * { visibility: hidden !important; }" });
+    /** The slide-over's own animations: the page card, the bar and the veil. */
+    const slide = () => page.evaluate(() => document.getAnimations().filter((animation) => {
+      const target = (animation.effect as KeyframeEffect | null)?.target;
+      return target instanceof Element && target.matches(".sh-root > .sh-main, .sh-root > .sh-dock, .sh-slide-veil");
+    }).length);
+    await sectionButton(page).click();
+    await expect.poll(slide).toBeGreaterThan(0);
+    await page.evaluate(() => { for (const animation of document.getAnimations()) animation.pause(); });
+    for (const at of [40, 80, 120, 160, 200, 240, 280, "rest"] as const) {
+      if (at === "rest") {
+        await page.evaluate(() => { for (const animation of document.getAnimations()) if (Number.isFinite(animation.effect?.getComputedTiming().endTime)) animation.finish(); });
+        await cardAt(page, OPEN_AT);
+      } else {
+        await page.evaluate((time) => { for (const animation of document.getAnimations()) if (Number.isFinite(animation.effect?.getComputedTiming().endTime)) animation.currentTime = time; }, at);
+      }
+      const edges = await page.evaluate(() => ({
+        sidebar: document.querySelector(".sh-root > .sh-sidebar")!.getBoundingClientRect().right,
+        card: document.querySelector(".sh-root > .sh-main")!.getBoundingClientRect().left,
+      }));
+      expect(edges.card, `${theme} at ${at} ms: the page card starts at or before the sidebar's right edge`).toBeLessThanOrEqual(edges.sidebar + 0.5);
+      // The last 10 px of sidebar the card leaves in view, against the sidebar near its left edge (x 2 to 10) in the same rows. An opaque fill
+      // reads the same to the level; the glass tint read 1 level off on Ink and 2 to 5 on Paper, so the limits are tight.
+      const seam = Math.floor(Math.min(edges.card, edges.sidebar));
+      if (seam < 24) continue;
+      const band = await region(page, { x: seam - 11, ...rows, width: 10 });
+      const inside = await region(page, { x: 2, ...rows, width: 8 });
+      const off = Math.max(...band.mean.map((v, c) => Math.abs(v - inside.mean[c]!)));
+      expect(off, `${theme} at ${at} ms: the band before the card is the sidebar's colour (${band.mean.map(Math.round)} vs ${inside.mean.map(Math.round)})`).toBeLessThanOrEqual(0.5);
+      expect(band.spread, `${theme} at ${at} ms: the band before the card is one flat colour`).toBeLessThanOrEqual(1);
+    }
+    await page.context().close();
+  });
+}
