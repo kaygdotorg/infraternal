@@ -133,10 +133,10 @@ The tab mirrors 1 and 3: no terminal opens before the anchor verifies, and a bad
   the chosen origin, never `window.postMessage`, and the tab accepts it only there. It never
   forwards `vault_floors`, the pinned passkey list, the passkey floor or anything else from IXP1.
 - **Proposed App C amendment** (for the orchestrator to route; this plan does not edit
-  `extension-auth.md`). Replace line 168 with:
+  `extension-auth.md`). Replace the "Content scripts get only" line (line 171 after the presets amendment, dfd69f0a86) with:
 
   ```
-  - Content scripts get only what a background message hands them, never a key, token, pinned passkey, floor or preset; the one exception is the public roster `anchor_record` (first-anchor.md §3), which the bridge may forward to the chosen origin's top-level page.
+  - Content scripts get only what a background message hands them, never a key, token, pinned passkey, floor, preset or switch; the sole exception is the public roster `anchor_record` (`docs/design/first-anchor.md` §3), which the bridge may forward only to the chosen origin's top-level page.
   ```
 
 ## 5. Anchor loss
