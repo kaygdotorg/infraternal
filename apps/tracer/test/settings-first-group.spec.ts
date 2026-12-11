@@ -20,8 +20,6 @@ const PAGES = [
   "themes", "shortcuts", "terminal/hosts", "you/profile", "you/passkeys", "you/admin-window", "you/recovery",
   "you/apps", "you/browser-extension", "hosts/app-windows", "developer", "this-device", "connection", "about", "about/licences", "access",
 ] as const;
-/** The Tab bar page exists only on a touch device, so it is measured on the phone alone. */
-const PHONE_ONLY = ["tab-bar"] as const;
 /** Where D427 puts the first group, in pixels below the content edge. */
 const D427_OFFSET = 0;
 /** Half a pixel: the tolerance for sub-pixel layout. */
@@ -110,7 +108,7 @@ test("every Settings page starts at the content edge at iPhone size (D427)", asy
   test.setTimeout(240_000);
   const page = await phone(browser);
   try {
-    await holdPages(page, [...PAGES, ...PHONE_ONLY], "390 px");
+    await holdPages(page, PAGES, "390 px");
   } finally {
     await page.context().close();
   }

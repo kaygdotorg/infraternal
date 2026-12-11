@@ -295,7 +295,7 @@ test("a maximised window covers the app and Escape brings it back", async ({ pag
   await expect(page.locator(".ui-window[data-maximised]")).toHaveCount(0);
 });
 
-test("the phone's sidebar is a panel over the page, leaves a strip of it, and lists every section", async ({ browser }) => {
+test("the phone's sidebar is a slide-over: the page moves aside and leaves a strip, and it lists every section", async ({ browser }) => {
   const context = await browser.newContext({ hasTouch: true });
   const page = await context.newPage();
   await open(page, 390, "#/mesh");
@@ -304,12 +304,16 @@ test("the phone's sidebar is a panel over the page, leaves a strip of it, and li
   await expect(page.locator(".sh-sidebar .bm-head:visible").first()).toBeVisible();
   expect(await page.locator(".sh-sidebar .bm-head:visible").count(), "every section is listed").toBeGreaterThan(1);
   await expect(page.locator(".sh-sidebar .bm-sec[data-open] > .bm-head")).toContainText("Mesh");
-  // Owner, 2026-12-04: a slide-over, not a separate page. The page stays where it is and a 56 px strip of it shows beside the panel.
-  await expect.poll(() => page.locator(".sh-sidebar").evaluate((el) => Math.round(el.getBoundingClientRect().right))).toBe(390 - 56);
-  expect(await page.locator(".sh-main").evaluate((el) => el.getBoundingClientRect().left), "the page is not pushed aside").toBe(0);
+  // Owner, 2026-12-04: a slide-over, not a separate page. Since kayg's 2026-12-09 slide-over (D487): the page and its bar slide right by
+  // 73 % as one card and the sidebar lies still under them at x 0, so a 27 % strip of the page shows beside it.
+  const travel = Math.round(390 * 0.73);
+  await expect.poll(() => page.locator(".sh-sidebar").evaluate((el) => Math.round(el.getBoundingClientRect().right))).toBe(travel);
+  await expect.poll(() => page.locator(".sh-main").evaluate((el) => Math.round(el.getBoundingClientRect().left)), "the page slid aside").toBe(travel);
   await page.locator(".sh-sidebar .bm-leaf", { hasText: "nix-cache" }).click();
   await expect(page.locator(".sh-h1:visible").first()).toHaveText("nix-cache");
-  await expect.poll(() => page.locator(".sh-sidebar").evaluate((el) => el.getBoundingClientRect().right)).toBeLessThanOrEqual(0);
+  // Choosing a row closes it: the page slides back over the sidebar.
+  await expect(page.locator(".sh-root[data-phone-sidebar]")).toHaveCount(0);
+  await expect.poll(() => page.locator(".sh-main").evaluate((el) => Math.round(el.getBoundingClientRect().left))).toBe(0);
   await context.close();
 });
 

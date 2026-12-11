@@ -1,4 +1,8 @@
-/** Classifies edge gestures and two-finger terminal swipes without running at rest. */
+/**
+ * Classifies the phone's edge gestures and two-finger terminal swipes without running at rest: a swipe from the left edge goes back when
+ * there is a page to go back to, a swipe from the right edge pulls the Quick Terminal, and two fingers on a terminal step between windows.
+ * The sidebar's own swipes (open from anywhere, close on the strip) belong to the slide-over (`phone-slide-over.ts`, D487).
+ */
 
 /** The navigation commands that a gesture can commit. */
 interface SwipeHost {
@@ -7,7 +11,6 @@ interface SwipeHost {
   readonly shown: () => HTMLElement | undefined;
   readonly step: (forward: boolean) => boolean;
   readonly sidebarOpen: () => boolean;
-  readonly toggleSidebar: () => void;
   readonly back?: () => boolean;
   readonly canGoBack?: () => boolean;
   readonly quickTerminal?: (() => void) | undefined;
@@ -20,7 +23,7 @@ interface SwipeHost {
 const EDGE_FLICK = 0.5;
 /** Reserve the same narrow edge on both sides of the compact view. */
 const EDGE_WIDTH = 24;
-/** Travel required to step between windows or open a sidebar. */
+/** Travel required to step between windows. */
 const SWIPE_DISTANCE = 48;
 /** The Quick Terminal's sheet is the screen's width less these gaps, so it moves as far as the finger does. */
 const SHEET_GAPS = 16;
@@ -29,7 +32,7 @@ const SHEET_GAPS = 16;
 interface Finger { readonly id: number; readonly x: number; readonly y: number }
 
 /** The gesture that owns the initial region, decided at the start of the touch. */
-type Gesture = "back" | "sidebar" | "quick" | "step" | "dismiss-sidebar";
+type Gesture = "back" | "quick" | "step";
 
 /** State exists only during a relevant touch. */
 interface Swipe {
@@ -66,10 +69,9 @@ function gesture(host: SwipeHost, event: TouchEvent, bounds: DOMRect): Gesture |
       && last.target instanceof Element && host.isTerminal(last.target) ? "step" : undefined;
   }
   if (event.touches.length !== 1) return undefined;
-  if (host.sidebarOpen()) {
-    return event.target instanceof Element && event.target.closest(".bm-row, [data-row-swipes]") ? undefined : "dismiss-sidebar";
-  }
-  if (first.clientX - bounds.left <= EDGE_WIDTH) return host.canGoBack?.() && host.back ? "back" : "sidebar";
+  // An open sidebar and a left-edge swipe with no page to go back to are the slide-over's.
+  if (host.sidebarOpen()) return undefined;
+  if (first.clientX - bounds.left <= EDGE_WIDTH) return host.canGoBack?.() && host.back ? "back" : undefined;
   if (bounds.right - first.clientX <= EDGE_WIDTH && host.quickTerminal) return "quick";
   return undefined;
 }
@@ -127,7 +129,7 @@ export function bindPhoneSwipes(host: SwipeHost, enabled: () => boolean, reduced
     if (!swipe.claimed) {
       if (Math.abs(dy) > 8 && Math.abs(dy) >= Math.abs(dx)) { clear(); return; }
       if (Math.abs(dx) < 8 || Math.abs(dx) < 1.5 * Math.abs(dy)) return;
-      const goesRight = kind === "back" || kind === "sidebar";
+      const goesRight = kind === "back";
       if (kind !== "step" && goesRight !== (dx > 0)) { clear(); return; }
       if (!event.cancelable) { clear(); return; }
       swipe.claimed = true;
@@ -161,9 +163,8 @@ export function bindPhoneSwipes(host: SwipeHost, enabled: () => boolean, reduced
       // Past a third of the way, or still moving open: it opens and carries the finger's speed on.
       const progress = Math.max(0, -dx) / Math.max(1, width - SHEET_GAPS);
       host.quickSettle(progress > 0.33 || (progress > 0.1 && result.speed > 0.3), Math.max(0, result.speed));
-    } else if (Math.abs(dx) >= SWIPE_DISTANCE) {
-      if (kind === "step") host.step(dx < 0);
-      else host.toggleSidebar();
+    } else if (kind === "step" && Math.abs(dx) >= SWIPE_DISTANCE) {
+      host.step(dx < 0);
     }
   }
 

@@ -5,7 +5,7 @@ import type { WindowMenuItem } from "../../../../packages/ui/src/window-menu.on-
 import { triggeredByKeyboard } from "../../../../packages/ui/src/input-source";
 import { bindingLabel } from "../../../../packages/ui/src/shortcuts";
 import type { MorphAnchor } from "../../../../packages/ui/src/follow-terminal";
-import { readLocal, writeLocal } from "../../../../packages/ui/src/local-pref";
+import { removeLocal } from "../../../../packages/ui/src/local-pref";
 import type { CoreScreen, PaletteEntry } from "../core-screen";
 import type { MuxConnection } from "../connection";
 import { createSearchIndex } from "../search";
@@ -130,7 +130,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   const [
     { mountShellAppearance }, { mountShellBackdrop },
     { addHostTarget, registerAddHosts }, { consoleNavigation, registerConsole },
-    { meshNavigation, registerMesh }, { registerSecrets, secretsNavigation }, { registerPublish }, { registerContainers }, { mountQuickTerminal, paletteAnchor }, { registerSettings }, { mountShellPhone }, { mountShellStrip },
+    { meshNavigation, registerMesh }, { registerSecrets, secretsNavigation }, { registerPublish }, { registerContainers }, { mountQuickTerminal, paletteAnchor }, { registerSettings }, { mountShellPhone, mountSlideOver }, { mountShellStrip },
   ] = await loadSections();
   if (isCurrent?.() === false) throw new Error("The signed-in screen changed while the shell was loading.");
   const { core, connection, mesh } = services;
@@ -141,10 +141,9 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   const layout = createShellLayout();
   let shell: Shell | undefined;
   let quick: QuickTerminalController | undefined;
-  const defaultTabs = ["console", "mesh", "app-windows", "docs"];
-  const savedTabs = readLocal("tracer.shell.phone-tabs");
-  let tabs = savedTabs === null ? defaultTabs : savedTabs.split(",").filter((id) => /^[a-z-]+$/.test(id)).slice(0, 4);
-  const tabListeners = new Set<() => void>();
+  // The phone's tab bar and its Settings > Tab bar page are gone (D487; kayg, 2026-12-11: "yup remove"): the choice it stored on this device is
+  // forgotten once, with nothing to migrate to.
+  removeLocal("tracer.shell.phone-tabs");
   let settleWorkspace: (() => void) | undefined;
   let canSave = false;
   const restored = services.workspace ? new Promise<void>((resolve) => { settleWorkspace = resolve; }) : undefined;
@@ -187,14 +186,6 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     ...(move ? { extraPages: [{ id: "move-address", title: "Move to a new address", icon: ICONS.publish, target: move.moveTarget("address") }] } : {}),
     open: (target, where) => shell?.open(target, where),
     refreshNavigation: () => shell?.refreshNavigation(),
-    phoneBar: {
-      // Only places that have a live entry in the shell can be in the bar, so only those are offered.
-      get choices() { return (shell?.sections() ?? []).filter(({ id }) => id !== "settings").map(({ id, label }) => ({ id, title: label })); },
-      defaults: defaultTabs,
-      get: () => tabs,
-      set(next) { tabs = [...next]; writeLocal("tracer.shell.phone-tabs", tabs.join(",")); for (const redraw of tabListeners) redraw(); },
-      onChange(refresh) { tabListeners.add(refresh); return () => tabListeners.delete(refresh); },
-    },
   });
   registerConnection(registry, services.connectionSource);
 
@@ -271,11 +262,8 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     ...mounted,
     isTerminal: (target) => Boolean(target.closest(".terminal-host")),
     search: () => core.showPalette(),
-    // The bar shows the Visible places in the order the user set, and Settings beside them.
-    sections: () => {
-      const all = mounted.sections();
-      return [...tabs.flatMap((id) => all.filter((section) => section.id === id)), ...all.filter((section) => section.id === "settings")];
-    },
+    // The section button shows the open section's icon, whichever section it is (D487: the bar has no section tabs).
+    sections: () => mounted.sections(),
     get quickTerminal() { return quick?.available() ? () => quick?.toggle("pointer") : undefined; },
     menuItems() {
       const machine = machineRow();
@@ -292,12 +280,17 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     },
   });
   mounted.root.append(phone.root);
+  /** The sidebar's slide-over, mounted while the shell is in phone layout (D487); undefined on a desktop. */
+  let stopSlide: (() => void) | undefined;
   const drawPhone = (): void => {
     phone.update();
     phone.root.inert = mounted.phone() && mounted.sidebarOpen();
+    if (mounted.phone() && !stopSlide) {
+      stopSlide = mountSlideOver({ root: mounted.root, dock: phone.root, sidebarOpen: mounted.sidebarOpen, toggleSidebar: mounted.toggleSidebar, onChange: mounted.onChange, canGoBack: mounted.canGoBack });
+    } else if (!mounted.phone() && stopSlide) { stopSlide(); stopSlide = undefined; }
   };
-  tabListeners.add(drawPhone);
   const stopPhone = mounted.onChange(drawPhone);
+  drawPhone();
   /** The phone and palette read the latest navigation model only after a data event. */
   const refreshNavigation = (): void => { mounted.refreshNavigation(); phone.update(); core.refreshPalette(); };
   quick = mountQuickTerminal({
@@ -392,7 +385,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
       offHosts();
       for (const off of offNavigation) off?.();
       stopPhone();
-      tabListeners.clear();
+      stopSlide?.();
       phone.dispose();
       quick?.dispose();
       stopSettings();

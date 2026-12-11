@@ -13,7 +13,7 @@
  *
  * `set` redraws; rows are matched by id, so focus and the open menu survive a refresh that keeps a row.
  *
- * Two opt-in extras serve lists the user arranges (the phone's tab bar):
+ * Two opt-in extras serve lists the user arranges. The phone's Tab bar page used them; since D487 removed it, no product page does:
  * - `toggle` on an item adds a switch at the row's end and `onToggle` hears it; returning `false` refuses the change and the switch goes back;
  * - `onReorder` lets a row be dragged to another place, in its own group or into another. A mouse starts after a few pixels; a finger starts
  *   after a still press of {@link HOLD} ms, so a scroll is never taken for a drag. The list only reports where the row was dropped; the owner

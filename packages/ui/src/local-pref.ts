@@ -14,3 +14,8 @@ export function readLocal(key: string): string | null {
 export function writeLocal(key: string, value: string): void {
   try { localStorage.setItem(key, value); } catch { /* preferences are optional in private mode */ }
 }
+
+/** Forgets what is saved under `key` on this device (a preference the product no longer has); silently does nothing when storage is unavailable. */
+export function removeLocal(key: string): void {
+  try { localStorage.removeItem(key); } catch { /* preferences are optional in private mode */ }
+}
