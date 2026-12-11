@@ -6,7 +6,7 @@
 **Decisions:** D491 (Q5, and the 2026-12-11 amendments "server reads nothing"
 and "the server path goes before its replacements"), D422 as amended
 2026-12-11 ("cut it now, accept the outage"), D436, D498, D500 to D503, D431,
-D432, D494, D254, D232, D309, D292. **Status:** design paper r1 (answers Neon r1). Nothing here
+D432, D494, D254, D232, D309, D292. **Status:** design paper r2 (answers Neon r1 and r2). Nothing here
 is built. Code anchors are on `origin/dev` `d849b5612c` unless a line names
 another ref.
 
@@ -206,7 +206,18 @@ exists or whether sharing is on.
 
 1. U12 §7.1 steps 0 to 6 (pin, codec, deployment, target, binding, grant
    fields, roster with catch-up). These use only the device's pin and the
-   public roster.
+   public roster. **The grant has a purpose.** `browser_peer.open`'s
+   request (`OpenRequest`, `browser_peers.rs:110-135`, which refuses
+   unknown fields) gains `purpose`: `"terminal"` (today's shape, the
+   default only until P2 lands, then required) or `"screen"`. A screen grant
+   carries `person`, `session`, `browser_wg`, `target_host`, `pair_token`
+   and the tunnel addresses, and **no** `opens`, `account` or `login`; it is
+   refused if any of them is present. On a screen link the device accepts
+   only `kind = 3` statements with `session` equal to the grant's `session`
+   and `account` equal to the grant's `person`; on a terminal link it
+   refuses `kind = 3`. Either mismatch is `refused` and ends the link, so a
+   terminal lease never opens a screen and a screen lease never starts a
+   shell.
 2. `target_detail` decodes as §5.1; `os_account` is empty; for
    `open_index` above 0, §5.2's rules.
 3. The signer's account may view this device's screen. **Default: only the
@@ -215,7 +226,7 @@ exists or whether sharing is on.
    leaks nothing the server doesn't have. Server rules widen nothing until
    U13 (MQ2).
 4. U12 §7.1 step 8: the composite signature. Else `refused`.
-5. Only now, live device state, first failure answers:
+5. Only now, live device state, first failure answers (the 2-video-link cap of §6.2 is checked with these):
    1. Screen sharing is on for this device (§8.1). Else `screen_off`.
    2. A console user is signed in and the screen is unlocked. Else
       `screen_locked`.
@@ -247,7 +258,7 @@ where the last column says otherwise.
 | Link proved with | Screen stream (viewer → device) | Stream 0 calls and events | Otherwise |
 |---|---|---|---|
 | `op = 1` | none | calls `desktop.source.windows`, `desktop.source.icon` | link ends |
-| `op = 2` | `AttachDesktop` (its proved source only), `VideoSize` (the viewer's size; resizes the source only for the controller), `VideoRepair`, `Credit` | calls `desktop.session.status`, `desktop.session.clock`, `desktop.session.stop` (this link only), `desktop.session.control {ask}`; events `desktop.session.pointer` (shape and hotspot), `desktop.session.controller` (who controls, a handover request) | `VideoInput` closes the stream with 4414 |
+| `op = 2` | `AttachDesktop` (`session_id` = the proved `session`, stream 1), `VideoSize` (the viewer's size; resizes the source only for the controller), `VideoRepair`, `Credit` | calls `desktop.session.status`, `desktop.session.clock`, `desktop.session.stop` (this link only), `desktop.session.control {ask}`; events `desktop.session.pointer` (shape and hotspot), `desktop.session.controller` (who controls, a handover request) | `VideoInput` closes the stream with 4414 |
 | `op = 3` | all of `op = 2`, plus `VideoInput` kinds 0 to 4 | all of `op = 2`, plus `desktop.session.control {take, give, keep}` | `VideoInput` kind 5 (`Control`) closes the stream with 4414 (`contracts/wire.md:763-766`) |
 
 - **Input from the controller only.** `VideoInput` has no lease field
@@ -258,8 +269,16 @@ where the last column says otherwise.
 - The call and event names reuse today's server action names so the web
   code keeps its shapes; on a mesh link they are served by the device, and
   their inputs and outputs are defined in P0's contract.
-- The `source_id` a link proved is the only source it can attach. An
-  `AttachDesktop` for another source ends the link.
+- **Attach names the link, not the source.** `AttachDesktop` carries a
+  16-byte `session_id` and the delivery byte, no source
+  (`desktop.rs:179-182`). On a mesh link its `session_id` must equal the
+  link's proved `session`, else the link ends. The device then attaches the
+  capture keyed by the link's proved `(account, source_kind, source_id)`
+  (§5.4); nothing in a viewer frame can name another source.
+- **One screen stream, id 1.** A screen link carries exactly one screen
+  stream, and its id must be 1 (the first client-opened odd id). Any other
+  stream id for `AttachDesktop` ends the link. This keeps the stream-id
+  varint at one byte, which §6.2's chunk stride relies on.
 
 ## 6. Transport inside the tunnel
 
@@ -298,8 +317,11 @@ runt (Neon r1 finding 2).
   links only) with the body: u64 sequence, u64 capture_ns, u8 keyframe,
   u32 total, u32 offset, chunk bytes. Its stride is fixed in the contract so
   that the whole leg-A frame (length varint, stream id, tag, 25-byte header,
-  bytes) is at most `MAX_SEGMENT_PAYLOAD` (1,024 B, `lib.rs:74`); the
-  expected stride is 992 B. A test asserts one tunnel segment and one
+  bytes) is at most `MAX_SEGMENT_PAYLOAD` (1,024 B, `lib.rs:74`). With the
+  screen stream fixed at id 1 (§5.5): 1-byte stream id + 2-byte length +
+  1-byte tag + 25-byte header + 992 B = 1,021 B, so the stride is 992 B
+  (`crates/infraternal-protocol/src/lib.rs:428-430` computes the mux
+  length). A test asserts one tunnel segment and one
   WireGuard datagram per chunk. Tiles and small deltas that fit one chunk
   are one chunk. 0x45 stays leg-B datagram only.
 - **Datagram size and charge.** One chunk is one data message of about
@@ -325,7 +347,10 @@ runt (Neon r1 finding 2).
   thing that withholds credit is the decode handoff being full
   (`MAX_HANDOFF_UNITS` = 32 at `stream.ts:41`, or the worker's 32 pending
   units at `decode.worker.on-demand.ts:91`). The decoder drains those
-  without credit, so there is no cycle.
+  without credit, so there is no cycle. Credit withheld while the handoff
+  is full is owed, not lost: the viewer sends all owed credit in one
+  `Credit` frame as soon as the worker's `"admitted"` reply brings the
+  handoff below its bound (`stream.ts:444-447`, `:507-513`).
 - **One unit in assembly, no deadline.** The viewer assembles one unit at a
   time, bounded by `MAX_VIDEO_BYTES`. The 250 ms assembly deadline
   (`media.rs:61`) exists because datagrams can be lost; a mesh link loses
@@ -354,9 +379,11 @@ runt (Neon r1 finding 2).
   link, and text stays sharp through the settle refresh. Raising the window
   needs larger relay queues: a measured option (MQ3), not a default.
 - **Device outbound fairness.** With 96 entries per screen link, the device
-  admits at most 2 screen links at once in the first slice (192 of 512
-  shared entries), so terminals keep 320. A third screen link answers
-  `unavailable` before any capture (BUILD: a per-link outbound queue may
+  admits at most 2 video links (`op` 2 or 3) at once in the first slice
+  (192 of 512 shared entries), so terminals keep 320. The cap is checked
+  after the signature, next to `viewers_full`. Picker links (`op = 1`)
+  send no video, count separately and are bounded at 2 per device. A third
+  video link answers `unavailable` before any capture (BUILD: a per-link outbound queue may
   replace the cap if P7 shows terminals unaffected; fail closed: never a
   dropped terminal link).
 - **Input is never paced behind video.** Input flows viewer to device, the
@@ -593,7 +620,7 @@ Each must give the reason shown, and start no capture and post no input
 | `open_index` 1, 3 → 2 while holding control | lease released, held keys released, then watch only |
 | bad signature while the screen is locked, sharing is off or the window is gone | `refused` in every case (no state oracle) |
 | second live link with the same lease `session` | `refused` |
-| `op = 2` or `3` link attaches a different `source_id` | link ends, no capture of that source |
+| `AttachDesktop` with a `session_id` other than the link's proved `session`; or on stream 3 | link ends, no capture |
 | `op = 1` link sends `AttachDesktop` | `refused`, link ends |
 | a stream-0 call outside §5.5's row for the link's op | `refused`, link ends |
 | non-empty `os_account` | `refused` |
@@ -608,7 +635,8 @@ Each must give the reason shown, and start no capture and post no input
 | replayed prove from another link | `refused` |
 | viewer grants 16 MiB of credit | at most `SCREEN_WINDOW_CHUNKS` in flight (counted on the device) |
 | a 600 KB keyframe with a 96-chunk window | delivered whole; credit never reaches 0 for longer than one RTT plus decode handoff |
-| a third screen link to one device | `unavailable`, 0 captures; terminal echo on that device unchanged |
+| a third video link to one device | `unavailable`, 0 captures; terminal echo on that device unchanged; a picker link still opens |
+| a screen grant carrying `opens`, `account` or `login`; a terminal grant with a `kind = 3` statement; a screen grant with `kind` 1 or 2 | `refused`, link ends, no shell and no capture |
 | viewer stops returning credit for 10 s | the relay pair is never unlinked; deltas age out; the terminal link on the same device keeps its echo |
 | signer removed mid-stream | Close 4403, held keys released, 0 frames after |
 | link drop while a key is held | key released on the device within one loop tick |
@@ -632,7 +660,7 @@ segment and one WireGuard datagram.
 - **Codec vectors.** `contracts/vectors/signed-open/` gains kind-3 rows from
   the WASM signer, checked by the device code (U12 §11.2).
 - **Web (bun, cargo-free).** Each reason maps to its copy; unknown maps to
-  `unavailable`; credit returned per decoded unit, coalesced; `page-rules`
+  `unavailable`; credit returned per chunk received (coalesced to 8 ms or 16 chunks), withheld while the decode handoff is full and flushed in one frame when it frees; `page-rules`
   copy checks (device wording, no "check", "verify" or "confirm").
 - **Extension.** Reasons through the content bridge; a `screen` limit per
   page and per worker; over the limit is `unavailable`.
@@ -712,9 +740,9 @@ Swift builds on the Mac VM under its lock.
 |---|---|---|---|---|
 | P0 | `contracts/private-screen.md` (§5.1 bytes, §5.2 mode changes, §5.5 link rules and the stream-0 calls and events, §6.2 `VideoChunk` (0x49) stride and credit rules, reasons and close codes, bits); `contracts/wire.md` rows; `untrusted-server.md` §5.1 screen rows point here | this paper green | `diff-practices.py docs` and `sleeps`, `no-middle-dot.py` | hd01 |
 | P1 | The session on the device: move viewers, controller lease and keyframe cache from the desktop crate's `server` feature into a `source` session module keyed by `(account, source_kind, source_id)` (§5.4); the server feature is deleted | #893 S4 | `cargo test -p infraternal-plugin-desktop --features source`; §11.1 session rows | build-std |
-| P2 | Screen links in `browser_peers`: kind-3 prove with §5.3's order, §5.2 mode changes, §5.5 link rules and stream-0 calls, Desktop frames on odd streams, `VideoChunk` and credit, the 2-link cap, reasons, leg-A bit 4, leg-B bit; the replay test source behind `cfg(test)` | P1, U12 S1 and S3, #893 S2 | agent tests on build-std, every §11.1 device row, 0 captures on refusals; `scripts/verify fast` | build-std |
+| P2 | Screen links in `browser_peers`: `purpose` on `browser_peer.open` and the screen grant shape, kind-3 prove with §5.3's order, §5.2 mode changes, §5.5 link rules and stream-0 calls, Desktop frames on odd streams, `VideoChunk` and credit, the 2-link cap, reasons, leg-A bit 4, leg-B bit; the replay test source behind `cfg(test)` | P1, U12 S1 and S3, #893 S2 | agent tests on build-std, every §11.1 device row, 0 captures on refusals; `scripts/verify fast` | build-std |
 | P3 | The same on macOS, wired to the real `SourceBridge`; the Screen sharing setting row in the Mac app (off by default) | P2, macOS tunnel end | Mac VM tests; one live watch and control walk with screenshots attached to #902 | Mac VM |
-| P4 | Server: lease `purpose: "screen"`, bit check, no session rows beyond the §3 metadata; route walk and canary | P2 | server tests on build-std | build-std |
+| P4 | Server: lease `purpose: "screen"` passed to `browser_peer.open` as the screen grant (no `opens`, `account`, `login`), bit check, no session rows beyond the §3 metadata; route walk and canary | P2 | server tests on build-std | build-std |
 | P5 | Web: screen windows and the picker on the mesh source; `VideoChunk` in `packages/protocol` and a one-unit assembler with credit on receipt; stream-0 calls and events; reasons, close-code mapping and copy; server switch row deleted | P2, P4, #893 S6/S7 | bun tests, tracer `tsc`; screenshots of each copy from a production mock build at 393 px and desktop, attached to #902 | hd01 (TS), std (browser test) |
 | P6 | Extension: screen route through the worker, limits, reasons through the bridge | P5, #893 S8 | extension tests, tracer `tsc` | hd01 |
 | P7 | Measurements (§10.4), base and mesh | std replay rows: P2, P4, P5; Mac VM and `mba` rows: P3 | numbers with top consumers attached to #902; the §10.1 gate | std, Mac VM, `mba` |
