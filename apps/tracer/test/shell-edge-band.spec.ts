@@ -7,8 +7,9 @@
  * cover the row where the pill, or the heading in its place, stands. Before the fix the desktop band began at the header's lower end:
  * the rows behind the heading stayed sharp and a blurred strip lay under it.
  *
- * It measures boxes, not pixels: on a desktop the band must reach from the header's top to below its end, across the page's full width,
- * with the heading inside it; on a phone the sticky row's own band must cover that row. Widths run from 360 to 1920 in 40 px steps.
+ * It measures boxes, not pixels: the band must reach from the header's top across the page's full width, with the words inside it, the
+ * heading in a desktop pill or a phone's sticky words. Since #839 it ends a short way under those words, not under the header row (the
+ * last test here). Widths run from 360 to 1920 in 40 px steps.
  */
 import { expect, test, type Page } from "playwright/test";
 
@@ -29,7 +30,8 @@ async function open(page: Page, width: number): Promise<void> {
 /** A box on screen as left, top, right and bottom, in CSS pixels. */
 type Box = [number, number, number, number];
 
-/** The boxes that matter at the current width, after the page was scrolled far enough for a heading to stand in the pill. */
+/** The boxes that matter at the current width, after the page was scrolled far enough for a heading to stand in the pill or the sticky row:
+ *  on a phone `heading` is the sticky words' text box, on a desktop the heading in the pill. */
 async function measure(page: Page): Promise<{ phone: boolean; body?: Box | undefined; head?: Box | undefined; heading?: Box | undefined; band?: Box | undefined }> {
   return page.evaluate(async () => {
     const box = (e: Element | null | undefined): [number, number, number, number] | undefined => {
@@ -47,7 +49,12 @@ async function measure(page: Page): Promise<{ phone: boolean; body?: Box | undef
     const win = body.closest(".ui-window");
     if (phone) {
       const row = win?.querySelector(".sh-compact-title[data-on]");
-      return { phone, body: box(body), head: box(row), band: box(row?.querySelector(".sh-compact-band")) };
+      // The row's lower half-leading is empty, so the band ends a short way under the words, inside the row (#839): measure the words.
+      const words = row?.querySelector(".sh-compact-text");
+      const range = document.createRange();
+      if (words) range.selectNodeContents(words);
+      const ink = words ? range.getBoundingClientRect() : undefined;
+      return { phone, body: box(body), head: box(row), heading: ink ? [ink.left, ink.top, ink.right, ink.bottom] as [number, number, number, number] : undefined, band: box(row?.querySelector(".sh-compact-band")) };
     }
     const pill = win?.querySelector(".ui-window-pill[data-heading]");
     return { phone, body: box(body), head: box(win?.querySelector(".ui-window-head")), heading: box(pill?.querySelector(".sh-pill-heading")), band: box(win?.querySelector('.sh-body > .ui-edge[data-side="top"][data-on]')) };
@@ -66,15 +73,13 @@ test("the top blur band covers the header row and the heading in it, at every wi
     const at = `${width} px`;
     if (seen.phone !== width < PHONE) { wrong.push(`${at}: phone layout is ${seen.phone}`); continue; }
     if (!seen.band || !seen.head || !seen.body) { wrong.push(`${at}: no band, header row or page (${JSON.stringify(seen)})`); continue; }
-    const [bl, bt, br, bb] = seen.band, [, ht, , hb] = seen.head, [pl, , pr] = seen.body;
-    // The band starts at or above the row's top and ends below its lower edge: no sharp strip behind the words.
+    const [bl, bt, br, bb] = seen.band, [, ht] = seen.head, [pl, , pr] = seen.body;
+    // The band starts at or above the row's top: no sharp strip behind the words. Where it ends is the next check and #839's.
     if (bt > ht + 0.5) wrong.push(`${at}: band starts at ${bt}, below the header row's top ${ht}`);
-    if (bb < hb - 0.5) wrong.push(`${at}: band ends at ${bb}, above the header row's end ${hb}`);
     // It spans the page's full width, so no part of the row is left sharp at either side.
     if (bl > pl + 0.5 || br < pr - 0.5) wrong.push(`${at}: band spans ${bl}..${br}, the page ${pl}..${pr}`);
-    if (seen.phone) continue;
-    // The heading that stands in the pill is inside the band.
-    if (!seen.heading) { wrong.push(`${at}: no heading stands in the pill after scrolling`); continue; }
+    // The words, the heading in the pill or the sticky row's, are inside the band.
+    if (!seen.heading) { wrong.push(`${at}: no heading stands in the pill or the sticky row after scrolling`); continue; }
     const [, gt, , gb] = seen.heading;
     if (gt < bt - 0.5 || gb > bb + 0.5) wrong.push(`${at}: heading ${gt}..${gb} lies outside the band ${bt}..${bb}`);
   }
@@ -180,4 +185,82 @@ test("on a phone, the sticky band's blur grows smoothly to the top, about 3 px a
     if (end >= 0.6) wrong.push(`${at}: 2 px above the band's lower end the blur is ${end.toFixed(2)} px, not under 0.6`);
   }
   expect(wrong, "pages where the sticky band's blur does not ramp from nearly none to about 3 px at the words").toEqual([]);
+});
+
+/** One layout to check the band's height in: a window size, and whether it is a touch phone. */
+type Layout = { name: string; width: number; height: number; touch: boolean };
+
+/** kayg's R5 report was a desktop window; the phone and a narrow window with a mouse (the phone layout) share the rule. */
+const LAYOUTS: Layout[] = [
+  { name: "desktop 1440", width: 1440, height: 900, touch: false },
+  { name: "desktop 760", width: 760, height: 900, touch: false },
+  { name: "narrow window 560", width: 560, height: 900, touch: false },
+  { name: "phone 393", width: 393, height: 852, touch: true },
+];
+
+/** How far under the words' ink the band may end: its 8 px gap under the em box, plus the em box's own few px under the ink. */
+const BAND_PAST_INK = 14;
+
+test("the top blur band ends a short way under the heading's words and above the next row's words, on a desktop and a phone (#839)", async ({ browser }) => {
+  // kayg, 2026-12-10, on R5 (Settings > Appearance, "UI size" in a desktop window's pill): "the blur band is still vertically long". On a
+  // desktop the band ran one whole edge run (48 px) past the header, 56 px under the words' ink, so the next row ("Colour") stood half
+  // blurred and cut at its lower end; on a phone it ran past the row's empty half-leading and a tail, 29 px under the ink. Now it ends
+  // `--sh-band-gap` under the words' em box. To check it against a real row, the page is scrolled so that a row's top meets the words' ink
+  // bottom: the band must end above that row's own words.
+  test.setTimeout(120_000);
+  const wrong: string[] = [];
+  for (const { name, width, height, touch } of LAYOUTS) {
+    const context = await browser.newContext({ viewport: { width, height }, hasTouch: touch, isMobile: touch });
+    const page = await context.newPage();
+    await page.goto("about:blank");
+    await page.request.post("/__mock/reset");
+    await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
+    await page.goto("/?mock=1&proto=product&fresh=1&theme=ink#/settings/themes");
+    const body = page.locator(".sh-root .sh-body > .sh-content:visible").first();
+    await expect(body).toBeVisible({ timeout: 15_000 });
+    await page.evaluate(() => document.fonts.ready);
+    // Scroll far enough that a heading has handed its words to the pill or the sticky row, and the band is drawn.
+    const words = touch || width < PHONE ? ".sh-compact-title[data-on] .sh-compact-text" : ".ui-window-pill[data-heading] > .sh-pill-heading";
+    await expect.poll(async () => {
+      await body.evaluate((e) => e.scrollTo({ top: 400, behavior: "instant" }));
+      return page.locator(`${words}:visible`).count();
+    }, { timeout: 10_000 }).toBe(1);
+    const seen = await page.evaluate(async (wordsSelector) => {
+      const scroller = [...document.querySelectorAll<HTMLElement>(".sh-root .sh-body > .sh-content")].find((e) => e.getClientRects().length)!;
+      const win = scroller.closest(".ui-window")!;
+      const phone = Boolean(document.querySelector(".sh-root[data-phone]"));
+      const band = phone ? win.querySelector(".sh-compact-title[data-on] .sh-compact-band") : win.querySelector('.sh-body > .ui-edge[data-side="top"][data-on]');
+      /** Where a one-line text's ink lies, top and bottom, from its font's metrics: a text box is its line box, not its ink. */
+      const ink = (el: HTMLElement): [number, number] => {
+        const style = getComputedStyle(el), pen = document.createElement("canvas").getContext("2d")!;
+        pen.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+        const glyphs = pen.measureText(el.textContent ?? ""), em = pen.measureText("Mg");
+        // A line height of "normal" reads as no number: the line box is then the element's own content height.
+        const box = el.getBoundingClientRect(), top = box.top + parseFloat(style.paddingTop);
+        const line = parseFloat(style.lineHeight) || box.height - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+        const baseline = top + (line - em.fontBoundingBoxAscent - em.fontBoundingBoxDescent) / 2 + em.fontBoundingBoxAscent;
+        return [baseline - glyphs.actualBoundingBoxAscent, baseline + glyphs.actualBoundingBoxDescent];
+      };
+      const wordsInk = ink(win.querySelector<HTMLElement>(wordsSelector)!);
+      // Put a list row's top on the words' ink bottom: that row is the next one a reader sees under the words.
+      const rows = [...scroller.querySelectorAll<HTMLElement>(".ui-sp-row")].filter((r) => r.getClientRects().length);
+      const row = rows.find((r) => r.getBoundingClientRect().top > wordsInk[1] + 40) ?? rows[rows.length - 1]!;
+      scroller.scrollBy({ top: row.getBoundingClientRect().top - wordsInk[1], behavior: "instant" });
+      await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+      const label = [...row.querySelectorAll<HTMLElement>("*")].find((e) => e.children.length === 0 && e.textContent?.trim()) ?? row;
+      const box = band?.getBoundingClientRect();
+      return { phone, band: box ? [box.top, box.bottom] as [number, number] : undefined, words: ink(win.querySelector<HTMLElement>(wordsSelector)!), row: row.getBoundingClientRect().top, rowWords: ink(label), rowText: label.textContent?.trim() };
+    }, words);
+    await context.close();
+    const at = `${name}`;
+    if (!seen.band) { wrong.push(`${at}: no band drawn`); continue; }
+    const [top, bottom] = seen.band, [inkTop, inkBottom] = seen.words;
+    // Every number must be real, or a check below would pass on NaN without proving anything.
+    if (![top, bottom, inkTop, inkBottom, ...seen.rowWords].every(Number.isFinite)) { wrong.push(`${at}: not measured (${JSON.stringify(seen)})`); continue; }
+    if (top > inkTop) wrong.push(`${at}: the band starts at ${top.toFixed(1)}, below the words' ink top ${inkTop.toFixed(1)}`);
+    const past = bottom - inkBottom;
+    if (past < 2 || past > BAND_PAST_INK) wrong.push(`${at}: the band ends ${past.toFixed(1)} px under the words' ink (${inkBottom.toFixed(1)}), not 2 to ${BAND_PAST_INK}`);
+    if (bottom > seen.rowWords[0]) wrong.push(`${at}: the band (to ${bottom.toFixed(1)}) reaches the next row's words "${seen.rowText}" (ink from ${seen.rowWords[0].toFixed(1)}, row at ${seen.row.toFixed(1)})`);
+  }
+  expect(wrong, "layouts where the top blur band runs past the heading's words into the next row").toEqual([]);
 });

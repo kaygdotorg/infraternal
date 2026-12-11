@@ -18,6 +18,8 @@
   --sh-lh-small: 1rem;
   --sh-size-term: 0.875rem;
   --sh-edge-run: 3rem;             /* owner, 2026-12-04: "progresses too hard too fast": the edge fades out over 48 (was 32) under a window's header */
+  --sh-band-gap: 0.5rem;           /* #839, kayg 2026-12-10: the top blur band ends 8 px under the heading's words, on a phone and a desktop */
+  --sh-band-ramp: calc(var(--ui-size-title) / 2 + var(--sh-band-gap)); /* #839: from the top band's lower end up to the middle of a desktop header's words (H1 size); a phone's row sets its own */
 }
 @media (pointer: coarse) {
   /* Phone: body 17, labels 15, captions 13, H1 22. */

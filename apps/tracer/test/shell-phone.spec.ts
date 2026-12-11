@@ -60,9 +60,10 @@ test("the sticky row is one box with the band under the words, and its words are
   expect(row.wordsOpacity).toBeCloseTo(1, 1);
   expect(row.wordsZ, "the words are above the band").toBeGreaterThan(row.bandZ);
   expect(row.bandTop).toBe(0);
-  // The band reaches 1.25 rem (20 px) below the words, so the blur starts just under them and fades out (J1951, owner, 2026-12-06).
-  expect(row.bandHeight, "the band is the row and its 20 px of blur run").toBeGreaterThanOrEqual(row.boxHeight);
-  expect(row.bandHeight, "the band reaches at most 24 px below the row").toBeLessThanOrEqual(row.boxHeight + 24);
+  // The band ends 8 px under the words' em box, inside the row whose lower half-leading is empty (kayg, 2026-12-10, #839: "the blur band is
+  // still vertically long"); `shell-edge-band.spec.ts` checks it against the words' ink and the next row.
+  expect(row.bandHeight, "the band ends inside the row").toBeLessThan(row.boxHeight);
+  expect(row.bandHeight, "the band still covers the words' line").toBeGreaterThan(row.boxHeight / 2 + 8);
   expect(row.blur.trim(), "the top blur is soft").toBe("4px");
   expect(row.wash.trim(), "nothing dims the content under the header (owner, 2026-12-06: no fade at the top)").toBe("0%");
 });
