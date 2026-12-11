@@ -7551,3 +7551,37 @@ access (#341 B19).
          no roster removal.
        - The web app stays a full peer for use (D500), and the passkey
          Remove of a device or a join key above stays.
+
+502. **How the browser extension signs in and proves an action (owner,
+     2026-12-11 17:55 IST, #801, #830; follows D337, D434, D449 and D501):**
+     kayg chose the recommended answer to each question in the extension
+     paper:
+     - **Which passkey keys the extension trusts:** "Sealed list + pairing
+       note (Recommended)". The device that approves a pairing seals the
+       account's complete list of passkey public keys (a generation, and
+       each key's credential ID, public key and RP ID) under the account
+       key, and seals a pairing note the extension checks at its first
+       unlock. The extension keeps the highest generation it has seen and
+       refuses an older one, or the same one with different contents.
+       Pinning these keys in the roster comes later, once the extension
+       approves adds (D501).
+     - **Passkeys that exist today:** "Each proves itself once
+       (Recommended)". A passkey enters the sealed list only after it signs
+       a fresh local challenge. The server's current list is never sealed
+       as it is.
+     - **How the extension fetches:** "Token + per-request proof
+       (Recommended)". A scoped token on a new route, plus a signature from
+       the extension's own key on every request, so a stolen token alone
+       fails.
+     - **Lifetime:** "Re-pair, longer lifetime (Recommended)". The
+       extension's key keeps a hard end (D337 unchanged) with a longer
+       approved lifetime; at the end the person pairs again.
+     - **Proving an action.** A passkey signature over a single-use
+       challenge that names the change, checked on the device against the
+       sealed key. PRF output never proves an action.
+     - **Open.** Which library checks passkey signatures is a foundational
+       choice for kayg, measured first.
+     - **Rejected.** Sealing the server's current list (trusts the server
+       once, against D498); allowing the extension's origin on today's
+       routes; a local copy only; renewing the key forever (a D337
+       exception).
