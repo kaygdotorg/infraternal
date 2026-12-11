@@ -63,6 +63,8 @@ test("the server download is one reproducible, loadable zip per browser with no 
       for (const entry of ["manifest.json", "background.js", "content.js", "setup.html", "setup.js", "signature-core_bg.wasm"]) {
         expect(names).toContain(entry);
       }
+      // The mockups awaiting sign-off (D452) are never in a package a server offers.
+      for (const entry of ["fill.html", "fill.css", "fill-preview.js"]) expect(names).not.toContain(entry);
       const manifest = JSON.parse(await Bun.file(join(first, browser, "manifest.json")).text());
       expect(manifest.version).toBe("0.1.0");
       expect(manifest.browser_specific_settings?.gecko?.update_url).toBeUndefined();
@@ -75,6 +77,45 @@ test("the server download is one reproducible, loadable zip per browser with no 
     await rm(temporary, { recursive: true, force: true });
   }
 }, 120_000);
+
+// No other extension and no web page may message this one (#830, #784, D491). Chromium lets every other extension
+// connect unless the manifest says otherwise, so the Chromium manifest declares the key with empty allow lists.
+// Firefox does not read the key (it would only warn), so there the guard is that nothing listens; see the next test.
+test("the Chromium manifest lets no other extension or web page connect; the Firefox one omits the key", async () => {
+  const temporary = await mkdtemp(join(tmpdir(), "extension-external-"));
+  try {
+    await run(["--server", temporary]);
+    const chromium = await Bun.file(join(temporary, "chromium", "manifest.json")).json();
+    expect(chromium.externally_connectable).toEqual({ ids: [], matches: [] });
+    const firefox = await Bun.file(join(temporary, "firefox", "manifest.json")).json();
+    expect(firefox.externally_connectable).toBeUndefined();
+  } finally {
+    await rm(temporary, { recursive: true, force: true });
+  }
+}, 120_000);
+
+// The guard that holds in every browser: the shipped code never listens for messages from outside the extension.
+test("no shipped code listens for messages from other extensions or web pages", async () => {
+  const listeners: string[] = [];
+  for (const file of await readdir(join(root, "src"), { recursive: true })) {
+    if (!file.endsWith(".ts") || file.endsWith(".test.ts")) continue;
+    const text = await Bun.file(join(root, "src", file)).text();
+    if (/on(Message|Connect)External/u.test(text)) listeners.push(file);
+  }
+  expect(listeners).toEqual([]);
+});
+
+// The preview flag adds mockups awaiting the owner's sign-off (D452) to a developer build only (#830 B4).
+test("the preview flag is refused for the server download and the release inputs", async () => {
+  for (const args of [["--server", "unused"], ["--release", "unused", "0.1.1"]]) {
+    const child = Bun.spawn([process.execPath, "run", "build.ts", ...args], {
+      cwd: root, stderr: "pipe", env: { ...process.env, INFRATERNAL_EXTENSION_PREVIEW: "1" },
+    });
+    const [result, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+    expect(result).not.toBe(0);
+    expect(stderr).toContain("developer previews only");
+  }
+});
 
 test("both unsigned inputs are reproducible and the Firefox website feed can advance N to N+1", async () => {
   const temporary = await mkdtemp(join(tmpdir(), "extension-build-"));

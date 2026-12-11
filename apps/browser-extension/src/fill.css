@@ -1,0 +1,25 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* The fill menu's own layout (#830 B4). Everything else comes from the product's stylesheets, which build.ts writes into
+ * fill.css before this file (page-styles.ts `fillStyles`): the root and font faces, the tokens, the focus ring, the row
+ * card, the shared button and the grouped list. Colours are the product theme's own tokens, set by `applyTheme`; nothing
+ * here restates a token or a component rule. */
+
+/* The pop-up is the browser's: its width is the menu's, its colour the theme's. */
+.fill-body { margin: 0; background: var(--bg); color: var(--fg); font: var(--ui-type-body); letter-spacing: var(--ui-tracking); }
+/* One column on the 4 px grid: 16 px around, 12 px between the head, the line or list, and the action. */
+.fill-menu { box-sizing: border-box; display: flex; flex-direction: column; gap: 0.75rem; width: 22.5rem; padding: 1rem; }
+.fill-head { display: flex; flex-direction: column; gap: 0.25rem; }
+.fill-title { margin: 0; font: var(--ui-type-name); letter-spacing: var(--ui-tracking); }
+/* The page's host, which the person checks against the address bar: secondary ink, never cut off. */
+.fill-host { margin: 0; color: var(--ui-text-secondary); font: var(--ui-type-label); overflow-wrap: anywhere; }
+.fill-note, .fill-line { margin: 0; color: var(--fg-2); font: var(--ui-type-label); }
+/* The line says what a press fills, so it is never cut off or pushed out of the pop-up: it wraps a long host anywhere, and the
+ * list above it is what gives way (#830, D491). The browser's pop-up is at most 600 px tall; the menu fills no more than that, the
+ * head and the line keep their size, and the list scrolls inside what is left. */
+.fill-menu { max-height: 37.5rem; }
+.fill-head, .fill-line, .fill-action { flex: none; }
+.fill-line { overflow-wrap: anywhere; }
+.fill-list { flex: 0 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scroll-padding-block: 1.375rem; }
+/* The scroll fade is 1.375rem deep, so keyboard navigation scrolls the active row clear of it (#830, D160). */
+/* The one action sits on the shared left edge at the control height. */
+.fill-action { align-self: flex-start; --ui-button-height: var(--ui-control-h); }

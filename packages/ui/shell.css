@@ -21,6 +21,7 @@
 /* ---- Drag shield (drag-shield.ts): one clear sheet takes the pointer during a drag ------------------------------ */
 .ui-drag-shield { position: fixed; z-index: 2147483647; inset: 0; touch-action: none; -webkit-user-select: none; user-select: none; }
 
+/* @shared grouped-list { */
 /* ---- Grouped list (grouped-list.ts) ---------------------------------------------------------------------------- */
 .ui-grouped-list { display: flex; flex-direction: column; gap: var(--sh-group-gap, 1rem); }
 .ui-grouped-section { display: flex; flex-direction: column; }
@@ -71,6 +72,7 @@
 
 /* ---- One tint under every part of a row (carried over from the J1472 study) ------------------------------------ */
 .ui-list-tint { isolation: isolate; }
+/* } @shared grouped-list */
 
 /* ---- Item capsule (toolbar-capsule.ts): the header's own pill and buttons -------------------------------------- */
 .ui-capsule[hidden] { display: none; }

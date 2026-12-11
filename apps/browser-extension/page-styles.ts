@@ -47,6 +47,26 @@ export function compact(css: string): string {
   return css.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\s+/g, " ").replace(/\s*([{};])\s*/g, "$1").trim();
 }
 
+/**
+ * The fill menu mockup's stylesheet (#830 B4): the product's root, tokens, focus ring, row card, shared button, scroll fade and
+ * grouped list, then the menu's own layout (`src/fill.css`). No sign-in card: the menu takes the product theme's colours.
+ */
+export async function fillStyles(): Promise<string> {
+  const read = (path: string): Promise<string> => readFile(join(here, path), "utf8");
+  const [root, ui, shell, own] = await Promise.all([
+    read("../tracer/style.css"), read("../../packages/ui/styles.css"), read("../../packages/ui/shell.css"), read("src/fill.css"),
+  ]);
+  return compact([
+    region(root, "root", "apps/tracer/style.css"),
+    region(ui, "base", "packages/ui/styles.css"),
+    region(ui, "tokens", "packages/ui/styles.css"),
+    region(ui, "rows", "packages/ui/styles.css"),
+    region(ui, "scroll-fade", "packages/ui/styles.css"),
+    region(shell, "grouped-list", "packages/ui/shell.css"),
+    own,
+  ].join("\n"));
+}
+
 /** The pages' stylesheet: the product's regions, the sign-in card whole, then the page's own rule, compacted. */
 export async function pageStyles(): Promise<string> {
   const read = (path: string): Promise<string> => readFile(join(here, path), "utf8");

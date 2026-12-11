@@ -3,7 +3,7 @@
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import pkg from "./package.json";
-import { pageStyles } from "./page-styles";
+import { fillStyles, pageStyles } from "./page-styles";
 
 /** Keep Firefox updates tied to one permanent add-on ID. */
 const firefoxId = "browser-peer@infraternal.com";
@@ -19,6 +19,11 @@ type Browser = "chromium" | "firefox";
  * pattern only bounds what the setup page may ask for, and the setup page asks for exactly one HTTPS origin.
  * `storage` holds that choice, `activeTab` lets a toolbar click suggest the current tab's address, `scripting` puts
  * the page bridge on the chosen server. None of these shows an install warning.
+ *
+ * `externally_connectable` with empty lists stops every other extension and every web page from messaging this one
+ * (#830, D491). Without the key Chromium lets any extension connect, and only the absence of a listener would stand in
+ * the way; with it, a listener added later still cannot be reached from outside. Firefox does not read the key (it would
+ * warn at load), so it is Chromium only; there the guard is a test that no shipped code listens.
  */
 function manifest(browser: Browser, version: string, release: boolean) {
   return {
@@ -37,6 +42,7 @@ function manifest(browser: Browser, version: string, release: boolean) {
     ...(browser === "chromium" ? {
       background: { service_worker: "background.js", type: "module" },
       minimum_chrome_version: "148",
+      externally_connectable: { ids: [], matches: [] },
       message_serialization: "structured_clone",
     } : {
       background: { scripts: ["background.js"], type: "module" },
@@ -77,6 +83,13 @@ if (extra.length || (!release && releaseVersion) || !version || (!release && out
     version === "0.0.0" || version.split(".").some((part) => Number(part) > 65_535)) {
   throw new Error("Use: bun run build.ts [output], bun run build.ts --server <output> or bun run build.ts --release <output> <major.minor.patch>. The server is chosen in the extension, not at build time.");
 }
+/**
+ * `INFRATERNAL_EXTENSION_PREVIEW=1` adds the mockups awaiting the owner's sign-off (D452) to a developer preview: today the
+ * fill menu (`fill.html`, #830 B4) with its mock data. The packages a server offers and the release inputs never carry
+ * them, so the flag is refused with `--server` and `--release`.
+ */
+const preview = process.env.INFRATERNAL_EXTENSION_PREVIEW === "1";
+if (preview && (release || server)) throw new Error("INFRATERNAL_EXTENSION_PREVIEW=1 is for developer previews only, never --server or --release");
 /** Keep both browser outputs under one absolute output path. */
 const root = resolve(output);
 await mkdir(root, { recursive: true });
@@ -138,7 +151,7 @@ async function build(browser: Browser, signature: string): Promise<void> {
   // Flat entry names: the backdrop loads its worker as `faulty-terminal.worker.js` next to the page.
   const page = await Bun.build({
     ...common,
-    entrypoints: ["src/setup.ts", "../../packages/ui/src/faulty-terminal.worker.ts"],
+    entrypoints: ["src/setup.ts", "../../packages/ui/src/faulty-terminal.worker.ts", ...(preview ? ["src/fill-preview.ts"] : [])],
     format: "esm",
     splitting: true,
     naming: { entry: "[name].[ext]", chunk: "shared-[hash].[ext]", asset: "[name].[ext]" },
@@ -155,6 +168,7 @@ async function build(browser: Browser, signature: string): Promise<void> {
     mkdir(join(outdir, "fonts/maple-mono-nf"), { recursive: true })
       .then(() => copyFile("../tracer/fonts/maple-mono-nf/roman.latin.woff2", join(outdir, FONT))),
     writeFile(join(outdir, "setup.css"), await pageStyles()),
+    ...(preview ? [copyFile("src/fill.html", join(outdir, "fill.html")), fillStyles().then((css) => writeFile(join(outdir, "fill.css"), css))] : []),
   ]);
   if (release) {
     const channel = browser === "chromium" ? "chrome-private" : "firefox-signing";
