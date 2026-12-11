@@ -22,3 +22,9 @@ release_macos_host_cargo_args=(--package infraternal --no-default-features --fea
 release_macos_helper_cargo_args=(--package infraternal-plugin-desktop --no-default-features --features desktop --bin infraternal-desktop-helper)
 # The early executable keeps only the verified shim and SSH bridge.
 release_session_cargo_args=(--package infraternal-session)
+# The web app's Secrets vault module (#830): the crate features scripts/build-secrets-wasm
+# builds it with for every production and test release. A release web build without it
+# is refused (scripts/release/secrets_module.py). Local and dev web builds never read
+# this file: without TRACER_SECRETS_WASM_DIR they simply have no Secrets section.
+# Empty would mean releases ship no Secrets section.
+release_secrets_wasm_features=vault

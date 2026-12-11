@@ -999,12 +999,16 @@ class WebArchiveTests(unittest.TestCase):
 
     def test_holds_the_browser_extension_downloads(self):
         """The release's web payload carries one extension zip per browser under /downloads/, so every
-        server offers the extension that matches its own build. A stand-in `bun` writes the web build
-        and the extension packages, so the test needs neither bun nor a WASM build."""
+        server offers the extension that matches its own build. A stand-in `web-build` writes the web
+        app (its own Secrets-module checks are covered by secrets_module_test.py) and a stand-in `bun`
+        writes the extension packages, so the test needs neither bun nor a WASM build."""
         with tempfile.TemporaryDirectory() as folder:
             repo = Path(folder) / 'repo'
             (repo / 'scripts/release').mkdir(parents=True)
             shutil.copy2(ROOT / 'scripts/release/web-archive', repo / 'scripts/release/web-archive')
+            web_build = repo / 'scripts/release/web-build'
+            web_build.write_text('#!/usr/bin/env bash\nset -eu\nmkdir -p "$1"\nprintf "app\\n" > "$1/index.html"\n')
+            web_build.chmod(0o755)
             (repo / 'apps/tracer').mkdir(parents=True)
             (repo / 'apps/browser-extension').mkdir(parents=True)
             tools = Path(folder) / 'tools'

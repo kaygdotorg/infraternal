@@ -55,6 +55,16 @@ def prune(root, keep=10):
         shutil.rmtree(old)
 
 
+def build_web(source, staging, env):
+    """Builds the bundle's web/ folder through the release web step (scripts/release/web-build).
+
+    That step builds the Secrets vault module the release expects and refuses a web app
+    without it (#830), so a prebuilt dev bundle serves the same Secrets source a signed
+    release does.
+    """
+    run("scripts/release/web-build", str(staging / "web"), cwd=source, env=env)
+
+
 def build(repo, sha, cache, scratch, gate_mode="local", context=""):
     source = scratch / "source"
     staging = cache / f".building-{sha}"
@@ -90,9 +100,7 @@ def build(repo, sha, cache, scratch, gate_mode="local", context=""):
         for item in (staging / "bundle").iterdir():
             item.rename(staging / item.name)
         (staging / "bundle").rmdir()
-        run("bun", "install", "--frozen-lockfile", cwd=source / "apps/tracer", env=env)
-        env["TRACER_DIST"] = str(staging / "web")
-        run("bun", "run", "build", cwd=source / "apps/tracer", env=env)
+        build_web(source, staging, env)
         (staging / "VERSION").write_text(env["INFRATERNAL_RELEASE_VERSION"] + "\n")
         (staging / "SOURCE").write_text(sha + "\n")
         (staging / "GATE").write_text(json.dumps(gate) + "\n")

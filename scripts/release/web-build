@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Builds the web app a release serves, with the Secrets vault module it is expected to carry (#830).
+#
+#   scripts/release/web-build <output folder>
+#
+# The one web build step of the release path: scripts/release/web-archive packs its output
+# into the signed infraternal-web.tar, and scripts/release/dev_builder.py keeps it as the
+# prebuilt bundle's web/ folder. Local and dev builds keep running `bun run build` directly,
+# where no TRACER_SECRETS_WASM_DIR means no Secrets section.
+#
+# Steps:
+# 1. Read the expected module features from scripts/release/feature-sets
+#    (`release_secrets_wasm_features`, "vault").
+# 2. Build the module with scripts/build-secrets-wasm into a private scratch folder. It uses
+#    the repository's pinned Rust toolchain, Cargo.lock (--locked), the wasm-bindgen version
+#    Cargo.lock names (the script refuses any other) and fixed wasm-opt flags, exactly like
+#    the search module the web build already ships; CARGO_TARGET_DIR is honoured.
+# 3. Refuse an incomplete module folder, build the web app with TRACER_SECRETS_WASM_DIR
+#    pointing at it, then refuse a built app that lacks either content-hashed file or never
+#    names them (scripts/release/secrets_module.py). A refused build leaves no output.
+#
+# The module's bytes need no extra metadata line: their sha256 prefix is in each file name,
+# and the whole web tree is covered by SHA256SUMS (release) or BUILDSUMS (dev bundle).
+set -euo pipefail
+[[ $# == 1 ]] || { printf 'usage: scripts/release/web-build <output folder>\n' >&2; exit 2; }
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+output="$1"
+[[ ! -e "$output" ]] || { printf 'the web build output already exists\n' >&2; exit 1; }
+mkdir -p -- "$(dirname -- "$output")"
+output="$(cd -- "$(dirname -- "$output")" && pwd)/$(basename -- "$output")"
+check=(python3 "$root/scripts/release/secrets_module.py")
+features="$("${check[@]}" features)"
+scratch="$(mktemp -d)"
+trap 'rm -rf -- "$scratch"' EXIT
+if [[ -n "$features" ]]; then
+    # The module build prints each file's raw/gzip/brotli size; keep that in the build log.
+    (cd "$root" && INFRATERNAL_SECRETS_WASM_FEATURES="$features" scripts/build-secrets-wasm "$scratch/secrets") >&2
+    export TRACER_SECRETS_WASM_DIR="$scratch/secrets"
+else
+    # No module expected: a folder named by the caller's environment must not slip in either.
+    unset TRACER_SECRETS_WASM_DIR
+fi
+"${check[@]}" check-source
+(cd "$root/apps/tracer" && bun install --frozen-lockfile >&2 && TRACER_DIST="$scratch/web" bun run build >&2)
+"${check[@]}" check-web "$scratch/web" >&2
+mv -T -- "$scratch/web" "$output"

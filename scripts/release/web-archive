@@ -11,6 +11,8 @@
 # no modes beyond 0644/0755, and one fixed time, so the same tree packs to the same
 # bytes. The server's unpacker refuses anything else.
 #
+# The web app comes from scripts/release/web-build, which also builds the Secrets vault
+# module scripts/release/feature-sets expects and refuses a build without it (#830).
 # It also holds the browser extension, one zip per browser under downloads/ (#784), so
 # every server offers the extension built from its own release at a fixed address:
 # /downloads/infraternal-browser-extension-chromium.zip and -firefox.zip. The install
@@ -23,7 +25,7 @@ output="$1"
 [[ ! -e "$output" ]] || { printf 'the web archive already exists\n' >&2; exit 1; }
 scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
-(cd "$root/apps/tracer" && bun install --frozen-lockfile >&2 && TRACER_DIST="$scratch/web" bun run build >&2)
+"$root/scripts/release/web-build" "$scratch/web"
 [[ -f "$scratch/web/index.html" ]] || { printf 'the web build has no index.html\n' >&2; exit 1; }
 # The extension's signer WASM is always built here from this checkout: a folder named in the
 # environment (a developer's shortcut for local builds) must never reach the signed release tar.

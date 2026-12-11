@@ -25,7 +25,9 @@ CPU quota if other work starts afterward. No artificial load is generated.
 The default runs `scripts/verify fast` against each exact detached dev head,
 then reuses its two static binaries through `scripts/package-release --built`.
 It uses `scripts/auth-toolchain` and checksum-pinned Zig 0.15.2, and builds the
-tracer production bundle with the frozen dependency lock. A gate failure never
+tracer production bundle with the frozen dependency lock through
+`scripts/release/web-build`, the same web step a signed release uses, so the bundle
+carries the Secrets vault module and refuses a web app without it (#830). A gate failure never
 publishes a complete cache directory. Per-head gate logs remain under
 `$HOME/.cache/codex-scratch/dev-release-builder/gates/`; failures retry no sooner
 than 15 minutes and do not block newer heads. One completed-head receipt per

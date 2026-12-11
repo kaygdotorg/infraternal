@@ -182,6 +182,71 @@ let
       cp -R "$TMPDIR/search" "$out"
     '';
   };
+  # The Secrets vault module (#830): the Secrets core for the browser, built with the crate
+  # features scripts/release/feature-sets expects (`release_secrets_wasm_features`), the same
+  # way scripts/release/web-build builds it. Empty output when releases expect none.
+  secretsWeb = stdenv.mkDerivation {
+    name = "infraternal-secrets-web";
+    src = source;
+    # python3 runs scripts/release/git_source_remaps.py inside scripts/build-secrets-wasm.
+    nativeBuildInputs = [
+      (rust.override { targets = [ "wasm32-unknown-unknown" ]; })
+      rustupShim wasm-bindgen-cli binaryen util-linux python3
+    ];
+    preUnpack = lowerBuildPriority;
+    dontConfigure = true;
+    dontFixup = true;
+    postPatch = "patchShebangs .cargo scripts";
+    buildPhase = ''
+      export CARGO_HOME="$TMPDIR/cargo" CARGO_TARGET_DIR="$TMPDIR/target"
+      export CARGO_BUILD_JOBS="$NIX_BUILD_CORES" CARGO_NET_OFFLINE=true
+      # Same registry remap as the search module: panic diagnostics embed these paths.
+      export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--remap-path-prefix=${cargoDeps}=/cargo/registry/src/index.crates.io-1949cf8c6b5b557f"
+      mkdir -p "$CARGO_HOME"
+      sed 's|directory = "cargo-vendor-dir"|directory = "${cargoDeps}"|' \
+        ${cargoDeps}/.cargo/config.toml > "$CARGO_HOME/config.toml"
+      # The module's C parts compile with the pinned Zig (scripts/verify.d/wasm-cc); give
+      # scripts/auth-toolchain the store copy so it never downloads.
+      mkdir -p "$CARGO_TARGET_DIR/auth-tools"
+      ln -s ${zig} "$CARGO_TARGET_DIR/auth-tools/zig"
+      source scripts/release/feature-sets
+      mkdir -p "$TMPDIR/secrets"
+      # An unset value fails the build; only an explicit empty one ships no module.
+      if [ -n "''${release_secrets_wasm_features?missing from scripts/release/feature-sets}" ]; then
+        INFRATERNAL_SECRETS_WASM_FEATURES="$release_secrets_wasm_features" \
+          scripts/build-secrets-wasm "$TMPDIR/secrets"
+      fi
+    '';
+    installPhase = ''
+      cp -R "$TMPDIR/secrets" "$out"
+    '';
+  };
+  # The web app the bundle serves. It is its own derivation so the browser modules and the
+  # web build can be built and checked without the static binaries. nix/build-web.sh runs
+  # the release path's Secrets checks (scripts/release/secrets_module.py).
+  web = stdenv.mkDerivation {
+    name = "infraternal-web";
+    src = source;
+    nativeBuildInputs = [ bun python3 util-linux ];
+    preUnpack = lowerBuildPriority;
+    dontConfigure = true;
+    dontFixup = true;
+    allowedReferences = [ ];
+    # An attribute, not an inline path, so a check can hand the web build another module.
+    SECRETS_WEB = secretsWeb;
+    buildPhase = ''
+      export INFRATERNAL_BUILD_COMMIT=${lib.escapeShellArg revision}
+      export INFRATERNAL_BUILD_DATE="$(date -u -d @${toString epoch} +%Y-%m-%dT%H:%M:%S.000Z)"
+      cp -R ${bunDeps}/node_modules apps/tracer/node_modules
+      chmod -R u+w apps/tracer/node_modules
+      secrets="$SECRETS_WEB"
+      [ -n "$(ls -A "$secrets")" ] || secrets=""
+      bash nix/build-web.sh ${searchWeb} "$secrets"
+    '';
+    installPhase = ''
+      cp -R apps/tracer/dist "$out"
+    '';
+  };
   # Commit identity and web stamping do not invalidate the expensive static build.
   binaries = stdenv.mkDerivation {
     pname = "infraternal-static";
@@ -244,7 +309,7 @@ in stdenv.mkDerivation {
   pname = "infraternal";
   inherit version;
   src = source;
-  nativeBuildInputs = [ bun util-linux ];
+  nativeBuildInputs = [ util-linux ];
   preUnpack = lowerBuildPriority;
   dontConfigure = true;
   dontFixup = true;
@@ -254,16 +319,8 @@ in stdenv.mkDerivation {
     cp -R ${binaries} "$TMPDIR/bundle"
     chmod u+w "$TMPDIR/bundle"
     rm "$TMPDIR/bundle/SHA256SUMS"
-    export INFRATERNAL_BUILD_COMMIT=${lib.escapeShellArg revision}
-    export INFRATERNAL_BUILD_DATE="$(date -u -d @${toString epoch} +%Y-%m-%dT%H:%M:%S.000Z)"
-    # The web build copies the search directory with its modes, then writes
-    # compression sidecars into that copy. Stage writable modes before the copy.
-    export TRACER_DIST=dist TRACER_SEARCH_ASSETS="$TMPDIR/search-web"
-    bash ${./stage-search-assets.sh} ${searchWeb} "$TRACER_SEARCH_ASSETS"
-    cp -R ${bunDeps}/node_modules apps/tracer/node_modules
-    chmod -R u+w apps/tracer/node_modules
-    (cd apps/tracer && bun run build)
-    cp -R apps/tracer/dist "$TMPDIR/bundle/web"
+    cp -R ${web} "$TMPDIR/bundle/web"
+    chmod -R u+w "$TMPDIR/bundle/web"
     printf '%s\n' '${revision}' > "$TMPDIR/bundle/SOURCE"
     printf '%s\n' "$version" > "$TMPDIR/bundle/VERSION"
     (cd "$TMPDIR/bundle" && find . -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS)
@@ -283,7 +340,7 @@ in stdenv.mkDerivation {
     ln -s infraternal "$out/bin/infra"
     runHook postInstall
   '';
-  passthru = { inherit binaries bunDeps vtDeps cargoDeps zig; };
+  passthru = { inherit binaries bunDeps vtDeps cargoDeps zig searchWeb secretsWeb web; };
   meta = {
     description = "Static server, matching host payloads and web application";
     license = lib.licenses.agpl3Only;

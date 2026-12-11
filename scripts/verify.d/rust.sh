@@ -63,11 +63,14 @@ verify_diff_docs() {
 
 # The release and deployment scripts' own tests, plus the compression check of staged
 # release assets. They used to run before the lanes, outside the summary table; as a
-# row they are counted like every other check (#798).
+# row they are counted like every other check (#798). secrets_module_test.py proves a
+# release web build refuses to ship without the Secrets vault module feature-sets
+# expects (#830).
 verify_release_deployment() {
     python3 scripts/test-gate.py &&
         python3 scripts/test-merge-train.py &&
         python3 scripts/release/deploy_test.py &&
+        python3 scripts/release/secrets_module_test.py &&
         python3 scripts/release/staging_artifacts_test.py &&
         bun test scripts/release/deploy-review.test.ts &&
         (cd -- apps/tracer && bun test ./precompress.test.ts) &&
