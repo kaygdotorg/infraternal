@@ -273,8 +273,8 @@ last. The first failure answers.
 3. `binding` equals this link's transcript hash (or TLS exporter).
    `open_index` is the next expected.
 4. Against the server's grant (availability data): `session` equals the
-   grant's session; `kind` matches `opens`; `account` equals the grant's
-   person. Any mismatch is `refused`. The server cannot widen a signed
+   grant's session and `kind` matches `opens` (else `refused`); `account`
+   equals the grant's person (else `permission`). The server cannot widen a signed
    request.
 5. OS account. Attach: `os_account` must be empty; the running shell's
    account is already fixed on the device, and the grant's `account` is not
@@ -298,6 +298,10 @@ last. The first failure answers.
    `account_unconfirmed`, §7.3).
 8. Composite verify with `infraternal-sig` under the context above: both
    halves must pass.
+
+Step 7 is an early answer only. The authoritative owner check sits where
+the shell is opened or attached (§7.3), because a hostile server chooses the
+session ID and the order in which it delivers each link's datagrams.
 
 Then the link remembers the signer's installation ID, for §7.4. On an open
 grant, `AttachTerm` is served only after this link's own `ssh.session.open`
@@ -332,7 +336,18 @@ With U12 the device checks the owner in both cases:
   record today; S3 adds one. Fail closed: a shell without one is
   `account_unconfirmed`.
 - At attach, and at an open that finds its shell running, the recorded owner
-  must equal `account`. A shell with no owner
+  must equal `account`.
+- **This check is made where the shell is opened or attached, not only in
+  `terminal.prove`.** Today opens of one session are serialised by a cell
+  keyed only by the session ID, and every caller after the first gets
+  `Ok(())` without running the open (`node_terminals.rs:112-130`,
+  `:146-155`). A server could give two links the same fresh session ID under
+  two accounts, let both proofs pass while no shell exists, then deliver the
+  opens one after the other: the second would attach to the first person's
+  new shell. S3 makes the cell hold the owner (`OnceCell<AccountId>`, set in
+  the same step that records it), compares it with the link's verified
+  `account` after every `get_or_try_init`, and passes the verified account
+  into `attach_for_browser` for the same comparison. Mismatch: `permission`. A shell with no owner
   record (opened before the slice) is `account_unconfirmed`, as D446 already
   answers. The shell keeps running.
 
@@ -525,6 +540,7 @@ the reason shown and start or attach nothing (count shim spawns and attaches
 | `terminal.prove` after a successful open | `refused`, link ends |
 | attach to a shell with no owner record | `account_unconfirmed` |
 | `kind` 1 naming another account's live session | `permission`, no attach |
+| two links, two accounts, one fresh session ID, both proofs before either open, opens delivered in turn | the second open gets `permission`; never attaches to the first shell |
 | `kind` 1 naming a live session with no owner record | `account_unconfirmed` |
 | open grant: `AttachTerm` with no `ssh.session.open` on the link | `Close 4414`, never the fallback attach |
 | attach with non-empty `os_account` | `refused` |
@@ -599,7 +615,7 @@ cargo.
 | S3 | Agent: `terminal.prove`, gate `ssh.session.open` and `AttachTerm`, owner record (system and rootless), reasons, 4414, cut on removal, bit 10 on leg B and in the tunnel `Hello`, transcript kept per link, `target_host` checked; unsigned path deleted. The node service refuses `TerminalOpen` and `TerminalAttach` grants outright until S7 (no first-party client uses them, §2); logs grants unchanged | S1, S2, U5 device pin, #893 refusal answers | agent tests on build-std, every §11.1 device row, shim spawns 0 on refusals; `scripts/verify fast` |
 | S4 | Tab: device key (WASM, sealed in IndexedDB), local checks (§6.1), transcript from the WASM peer, OS account in the lease request, sign after the reply, pipelined `terminal.prove`, reasons and copy | S1, MQ1, U5 device enrolment | bun tests, tracer `tsc`, browser test; screenshots of each copy from a production mock build at 393 px and desktop, attached to #895 |
 | S5 | Extension: the same in the worker with its device key; reasons through the bridge | S4, extension device key, extension roster anchor | extension tests, tracer `tsc` |
-| S6 | Server: `device_update_needed` from the lease when bit 10 is absent; the lease request's OS account passed to the grant unchanged | S2 | server tests on build-std |
+| S6 | Server: `device_update_needed` from the lease when bit 10 is absent; the lease request's OS account passed to the grant unchanged. BUILD: `browser_terminal` stops calling `preferred_accounts::resolve` for leases, checks a non-empty account with `allows_account` and the §4.1 charset, and drops the "no account and not any-account" refusal (`session_permit.rs:285-305`), which sent such opens to the deleted server route; the device's login check decides instead. Fail closed: until then those opens are refused | S2 | server tests on build-std |
 | S7 | Node service: terminal grants come back, each needing a statement with the TLS exporter binding; the Ed25519/OpenSSL terminal proof goes. `ADMISSION_BYTES` (16 KiB) leaves about 1.4 KB after the largest permission (`node_service.rs:70-81`), too small for a statement and signature of about 3.6 KB (7.1 KB as hex): S7 raises it with its compile-time assertion, or replaces the permission | S1, S3, U5 device pin | agent node-service tests on build-std |
 | S8 | Measurements on the std perf harness and the Mac VM: device verify in place (p50/p99), tab signing in WASM per supported browser, time to first terminal byte before and after, bytes added | S3, S4 | numbers reported as baselines with the top consumers, attached to #895 |
 
