@@ -825,9 +825,12 @@ settings screen to find first:
    with...". It shows the same list and the same search box, with the best
    guess first (the cursor starts there, and nothing is saved until Return). Type
    to filter, Return to pick.
-3. **Optional: pick one field.** Right or Tab moves to the entry's rows in the
-   right column, exactly as in a normal press. Picking a field row binds the rule to that field ("type the user name
-   only here"). Picking the entry row binds the whole entry.
+3. **Pick the whole entry or one field.** Return on the entry, or Right or Tab
+   as in a normal press, moves into the entry's rows in the right column, with
+   its default sequence first and selected. Return on the default sequence binds
+   the rule to the whole entry, so the common case is Return twice. Return on a
+   field row binds the rule to that field ("type the user name only here").
+   Left or Shift-Tab goes back to the entries.
 4. **See the rule in plain words, and fix it if needed.** A single line reads
    "When Safari shows a window titled 'GitHub*', offer 'GitHub login' first." The
    pattern is **suggested from the window**: the volatile parts (a page count, a
