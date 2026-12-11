@@ -50,7 +50,7 @@ code:
 | Client | Private signing key today | In the roster? |
 |---|---|---|
 | Web tab | none. Its only credential is the passkey; PRF unwraps the account key. The WASM peer holds only a per-link X25519 key and a per-attempt ML-KEM key. | no |
-| Extension | a composite ML-DSA-65 + Ed25519 profile key, made in WASM (`crates/infraternal-sig/wasm/src/lib.rs:16-20`), seed sealed under a non-extractable AES-GCM key in IndexedDB (`apps/browser-extension/src/profile.ts:40-52`). It signs server requests (`profile.ts:102-110`). The server keeps profiles in memory, bound to a web session (`extension_profiles.rs:78-80`). | no |
+| Extension | a composite ML-DSA-65 + Ed25519 profile key, made in WASM (`crates/infraternal-sig/wasm/src/lib.rs:16-20`), seed sealed under a non-extractable AES-GCM key in IndexedDB (`apps/browser-extension/src/profile.ts:40-52`). It signs server requests (`profile.ts:102-110`). The server keeps profiles in memory, bound to a web session (`crates/infraternal-server/src/auth/extension_profiles.rs:78-80`). | no |
 | iPhone app | a P-256 key in secure hardware (`ios/Tunnel/DeviceIdentity.swift:8-27`) for the enrolment CSR and TLS (`crates/infraternal-tunnel-ffi/src/lib.rs:84`). Not composite, so not usable under D434. | no |
 | Mac app | none found. | no |
 | CLI | a bearer API key and an Ed25519 host join key; `infraternal-sig` is a dev-dependency only (`crates/infraternal/Cargo.toml:128-131`). | no |
@@ -103,7 +103,7 @@ no trailing bytes. A decoder refuses any other length.
 | 110 | 4 | `open_index` | 0 today; strictly rising per tunnel once one tunnel carries several opens |
 | 114 | 32 | `binding` | see §4.2 |
 | 146 | 1 | `os_account_len` | 0..=32 |
-| 147 | n | `os_account` | ASCII `[a-z_][a-z0-9_-]*`, the OS account asked for; empty = the device's own choice under the login rule |
+| 147 | n | `os_account` | ASCII `[a-z_][a-z0-9_-]*`. Open: the OS account the person chose, or empty for the device's own choice under the login rule. Attach: must be empty (§7.1 step 5) |
 | 147+n | 2 | `target_detail_len` | must be 0 for kinds 1 and 2; reserved for kind 3 |
 
 Largest statement: 181 bytes. The signature is a D434 composite signature
@@ -138,8 +138,14 @@ What this gives:
   holder of that WireGuard private key can finish the handshake, so the
   server cannot take over a tunnel after the proof.
 
-The tab must compute the transcript from what it actually exchanged. It
-already does, to check the device's proof (`pq.rs:490-530`).
+The tab must compute the transcript from what it actually exchanged. Both
+sides compute it today, but `pq::responder_reply` and `pq::initiator_finish`
+(`pq.rs:188-227`) drop it after deriving the preshared key, and the WASM
+wrapper frees its state (`packages/browser-peer/src/index.ts:1334-1336`).
+Slices S3 and S4 return the 32-byte hash beside the preshared key and keep it
+for the life of the link. S3 also checks the grant's `target_host` against
+the device's own installation ID at `browser_peer.open`; today it is copied
+from the server unchecked (`browser_peers.rs:238-243`).
 
 ### 4.3 Where it rides
 
@@ -153,9 +159,22 @@ Call { action_id: "terminal.prove", input_json: {"statement": "<base64>", "signa
   `ssh.session.open` (new shell) or `AttachTerm` (attach), in one flight. No
   extra round trip.
 - The device handles control frames in order (`browser_peers.rs:623-639`).
-  Until a statement verifies, it refuses `ssh.session.open` with the reason
-  and closes any `AttachTerm` stream with a new code `4414` ("open not
-  proven"). `4414` is free (§10.2).
+  If `terminal.prove` fails, the device sends `Result{ok:false, reason}`,
+  flushes it, drops every frame still queued on the link and ends the link.
+  No second answer follows, so the tab shows exactly that reason. The tab
+  ranks a `terminal.prove` reason above any later link or stream close.
+- `ssh.session.open` or `AttachTerm` with no verified statement on the link
+  (a client that skipped the call) gets the `refused` reason or a stream
+  close with a new code `4414` ("open not proven"). `4414` is free (§10.2).
+- `terminal.prove` is valid only on stream 0; on any other stream the link
+  ends.
+- **Old devices.** A pre-U12 device answers `terminal.prove` as unknown and
+  then runs the pipelined `ssh.session.open`. That opens the shell the
+  person asked for, on the person's own lease, exactly as before U12; the
+  tab then sees `Hello` without bit 10 and stops with
+  `device_update_needed`. S6's lease check normally stops the tab before
+  that. A server that lies about the bit already controls old devices fully
+  (§10.2), so waiting a round trip for `Hello` would buy nothing.
 - About 4.8 KB of base64 JSON, five 1 KiB tunnel segments. For scale, the
   device's post-quantum reply is already 4,945 bytes (`pq.rs:66-68`).
 
@@ -228,8 +247,8 @@ copy.
 | `signer_unknown` | the signer is not a live `Device` record in the device's roster (never added, removed, retired, wrong kind) | new | "{device} doesn't know this browser. Approve it from the infraternal app." | none |
 | `roster_behind` | `signer_generation` is above the device's head and the catch-up (§7.2) did not reach it | #893 temporary state | "Can't reach {device} privately. Still trying." | #893 backoff |
 | `device_unpinned` | the device holds no roster pin (it predates the roster and has not re-joined, D498 §9) | new | "{device} needs to re-join before it can open private terminals." | every 5 min, as `no_private_route` |
-| `permission` | the signer's account is not the grant's person, or not the session's owner on attach | #893 `permission` | existing permission copy | none |
-| `account_unconfirmed` | attach to a shell with no owner record on the device (§7.3) | #893, D446 | existing "This terminal started before the update…" (moved to "device") | none |
+| `permission` | the signer's account is not the grant's person, not the signer record's owner, or not the owner of a shell that already runs | #893 `permission` | existing permission copy | none |
+| `account_unconfirmed` | attach to, or open of, a running shell with no owner record on the device (§7.3) | #893, D446 | existing "This terminal started before the update…" (moved to "device") | none |
 | `refused` | anything else: bad length, bad marker, wrong deployment, field mismatch with the grant or link, wrong binding, bad signature, kind 3 before U9 | #893 `refused` | "{device} refused this terminal." | none |
 
 Before the tunnel, the lease may also answer `device_update_needed` (§10.1):
@@ -244,34 +263,55 @@ says otherwise. Nothing offers a path the server can read (D422 amended).
 ### 7.1 Order
 
 All before any shell starts or attaches. Cheap checks first; the signature
-last.
+last. The first failure answers.
 
+0. The device holds a roster pin. If not: `device_unpinned`.
 1. Length, marker, `kind`, `binding_kind`, `os_account` charset, zero
-   `target_detail_len`.
+   `target_detail_len`; the call came on stream 0.
 2. `deployment` equals the device's pinned deployment. `target` equals this
    device's installation ID.
 3. `binding` equals this link's transcript hash (or TLS exporter).
    `open_index` is the next expected.
 4. Against the server's grant (availability data): `session` equals the
    grant's session; `kind` matches `opens`; `account` equals the grant's
-   person; `os_account` equals the grant's account (both empty, or equal).
-   Any mismatch is `refused`. The server cannot widen a signed request.
-5. Roster: `signer` is a `Device` record in the pinned view, not retired; its
-   `owner` equals `account`. A `Host` record or an `AdminRecord` key never
-   signs an open.
-6. Generation: §7.2.
-7. Attach only: the session's owner on this device is `account` (§7.3).
+   person. Any mismatch is `refused`. The server cannot widen a signed
+   request.
+5. OS account. Attach: `os_account` must be empty; the running shell's
+   account is already fixed on the device, and the grant's `account` is not
+   compared. Open: `os_account` must equal the grant's account (both empty, or
+   equal). The client chose it (§7.6), so the server cannot pick another one
+   for it.
+6. Roster, with catch-up:
+   - `signer` retired in the pinned view: `signer_unknown` at once (a
+     catch-up never brings a retired key back).
+   - `signer` absent and `signer_generation` above the device's head: one
+     catch-up (§7.2), then look again. Still absent and still behind:
+     `roster_behind`.
+   - Otherwise `signer` must be a live `Device` record (absent or another
+     kind: `signer_unknown`) whose `owner` equals `account` (else
+     `permission`). A `Host` record or an `AdminRecord` key never signs an
+     open.
+7. Session owner, for **both** kinds. If a shell for `session` already runs
+   on this device (attach, or an open whose shell exists: a lost reply or a
+   restarted infraternal agent, `node_terminals.rs:146-155`), its recorded
+   owner must equal `account` (else `permission`; no owner record:
+   `account_unconfirmed`, §7.3).
 8. Composite verify with `infraternal-sig` under the context above: both
    halves must pass.
 
-Then the link remembers the signer's installation ID, for §7.4.
+Then the link remembers the signer's installation ID, for §7.4. On an open
+grant, `AttachTerm` is served only after this link's own `ssh.session.open`
+succeeded. The fallback to "already attachable" at `browser_peers.rs:820`
+applies to attach grants only.
 
 ### 7.2 Generation floor
 
 - The device never lowers its own floor (U5).
-- If `signer_generation` is above the device's head, the device asks for the
-  missing suffix once, through its normal catch-up, and waits at most 2 s
-  (BUILD: measure). Still behind: `roster_behind`. A hostile server can
+- If `signer_generation` is above the device's head and the signer is not in
+  the device's view, the device asks for the missing suffix once, through its
+  normal catch-up, and waits at most 2 s (BUILD: measure). `signer_generation`
+  is unauthenticated until the signature checks, so concurrent catch-ups are
+  coalesced into one, and a link triggers at most one. Still behind: `roster_behind`. A hostile server can
   withhold the suffix; that is denial of service, which D491 accepts.
 - If the device's head is at or above `signer_generation` and the record is
   present and live, the open passes. A newer roster that still lists the key
@@ -282,12 +322,17 @@ Then the link remembers the signer's installation ID, for §7.4.
 ### 7.3 Who owns a session
 
 Attach today checks only that the shell is live
-(`node_terminals.rs:247-260`). With U12 the device also checks the owner:
+(`node_terminals.rs:247-260`), and an open whose shell already runs returns
+at once, before any account or login check (`node_terminals.rs:146-155`).
+With U12 the device checks the owner in both cases:
 - At open, the device records the signed `account` as the session's owner,
-  next to the person-terminal record it already writes
-  (`crates/infraternal-agent/src/sessions.rs:1405`). BUILD: confirm that
-  record exists for system-install shells too; add it where it doesn't.
-- At attach, the recorded owner must equal `account`. A shell with no owner
+  next to the person record it already keeps for rootless shells
+  (`crates/infraternal-agent/src/sessions.rs:1158-1163`,
+  `rootless_sessions.rs:63-99`). BUILD: a system-install shell has no such
+  record today; S3 adds one. Fail closed: a shell without one is
+  `account_unconfirmed`.
+- At attach, and at an open that finds its shell running, the recorded owner
+  must equal `account`. A shell with no owner
   record (opened before the slice) is `account_unconfirmed`, as D446 already
   answers. The shell keeps running.
 
@@ -299,6 +344,13 @@ Attach today checks only that the shell is live
   `crates/infraternal-protocol/src/lib.rs:31-34`) on the terminal stream,
   then the link. The shell keeps running (D432). This is the cut signal of
   `docs/design/roster-authority.md` "Pins, gossip and offline behavior".
+- **Removing an account must retire its devices.** Today
+  `Operation::RemoveAccount` retires only that account's admin keys, and is
+  refused for an account with none (`crates/infraternal-roster/src/apply.rs:142-152`,
+  `:376-386`). U12 needs U5's IFR2 to make it retire every live `Device`
+  record whose `owner` is that account too, and to accept an account that
+  has devices but no admin keys (still keeping `check_admins_remain`). This
+  is a requirement on U5, listed in §9.
 - A device that never learns of the removal keeps accepting the key: the
   accepted D449 cost, unchanged.
 
@@ -312,6 +364,13 @@ U9's design must:
 - put the display or window ID and "watch only" (D494) in `target_detail`.
 
 ### 7.6 What U12 does not decide
+
+**Choosing the OS account.** The tab sends the OS account the person chose
+(empty for the device's default) in its lease request; the server passes it
+through to the grant unchanged, and the tab signs the same value. A server
+that swaps it fails step 5. Until S4 adds that field, the lease carries no
+account (`browser_mesh.rs:744-754`), so a preferred account kept only on the
+server is not used for signed opens.
 
 The login rules (which OS accounts a person may use on which devices) still
 come from the server's grant until U13. A hostile server can widen a real
@@ -364,6 +423,8 @@ Ed25519 through OpenSSL. Slice S7 replaces it for terminals.
 | Tab roster pin and its anchor (the tab checks the device's key, and its own) | U5, JPIN (#580) | on dev; default-on is U6 (#893 S7) |
 | Device-side roster pin, catch-up and cut signal | U5, JU5-ROLES (`ju5-link-host`, `u5-role-tags.md` §4.1) | not on dev |
 | `Device` records with `owner`, and how a device key is added | U5 device part (D498 Q-U5DEV, D501) | open with the owner |
+| `RemoveAccount` retires the account's `Device` records and works without admin keys (§7.4) | U5 IFR2 | to be added to U5's op list |
+| The extension's roster anchor (extension-auth App. B, "Later stage") | extension lane | not built |
 | Refusal reasons, `MeshRefused`, bridge pass-through, bit 9, the in-tunnel refusal answer | #893 (JNO-SRV-TERM plan r4) | planned, not landed |
 | Apps' terminal path | U8 | not started |
 | Screen transport and its channel binding | U9 (Q5 measurement) | not started |
@@ -392,7 +453,8 @@ server's machine).
 - Bits 8 and up are the plugin lane range: `validate()` accepts any single
   bit at or above bit 8 (`crates/infraternal-plugin-api/src/streams.rs:70-74`).
   So slice S2 adds a `RESERVED_CORE_BITS` mask (bits 9 and 10), refuses it in
-  `validate()`, and extends the bound test
+  `validate()` for `capability`, also refuses leg-A bit 10 for
+  `browser_capability` (today only `cap < 8` is refused, `streams.rs:72-74`), and extends the bound test
   (`crates/infraternal-plugin-api/src/tests.rs:591-608`). The bit 8 alias
   between identity rotation and the desktop lane is pre-existing; it is
   reported on #895 for #893's owners, not fixed here.
@@ -444,6 +506,9 @@ the reason shown and start or attach nothing (count shim spawns and attaches
 | `signer` unknown; a `Host` record; an admin key ID; retired; account removed | `signer_unknown` |
 | `signer_generation` above head, catch-up withheld | `roster_behind` |
 | `signer_generation` below the record's add, record live | passes (control) |
+| `signer_generation` above head, signer absent, catch-up brings it | passes (control) |
+| `signer_generation` above head, catch-up returns a fork or tampered delta | `roster_behind`, fork handling per U5 |
+| `signer` retired, `signer_generation` above head | `signer_unknown`, no catch-up asked |
 | `account` another person; signer owner differs | `permission` |
 | `target` another device | `refused` |
 | `session` another session | `refused` |
@@ -459,6 +524,15 @@ the reason shown and start or attach nothing (count shim spawns and attaches
 | no `terminal.prove`, then `AttachTerm` | `Close 4414` |
 | `terminal.prove` after a successful open | `refused`, link ends |
 | attach to a shell with no owner record | `account_unconfirmed` |
+| `kind` 1 naming another account's live session | `permission`, no attach |
+| `kind` 1 naming a live session with no owner record | `account_unconfirmed` |
+| open grant: `AttachTerm` with no `ssh.session.open` on the link | `Close 4414`, never the fallback attach |
+| attach with non-empty `os_account` | `refused` |
+| `terminal.prove` on stream 1 | link ends |
+| failed `terminal.prove` followed by pipelined `ssh.session.open` and `AttachTerm` | only the `terminal.prove` reason; no shell, no attach |
+| grant `target_host` not this device | `browser_peer.open` refused |
+| node service: server-signed `TerminalOpen` / `TerminalAttach` permit with no statement (S3 to S7) | refused; logs grants unaffected |
+| roster: `RemoveAccount` of a non-admin with devices; of an admin with devices | accepted; every `Device` record retired; live links `Close 4403` |
 | device without a pin | `device_unpinned` |
 | record removed while the terminal runs | `Close 4403`, link ends, shell still runs |
 | a lease with the server's own WireGuard key (forged grant, no statement) | no shell; the link times out or is refused |
@@ -520,13 +594,13 @@ cargo.
 | # | Slice | Needs | Gate |
 |---|---|---|---|
 | S0 | `contracts/signed-open.md` (§4 bytes, reasons, `terminal.prove`, 4414, bits) and vectors; `contracts/wire.md` rows; `untrusted-server.md` §5.3 grant-key and publisher rows say "availability only after U12" | this paper green | `scripts/verify` docs and sleeps rows |
-| S1 | Statement codec and verifier in `infraternal-roster` (`open_proof.rs`): decode, field checks, roster lookup, owner, generation, composite verify; builds for WASM | U5 IFR2 `owner` on `Device` records | `cargo test -p infraternal-roster` (build-std); every §11.1 codec row; JSWIFT rows; WASM size delta reported |
+| S1 | Statement codec and verifier in `infraternal-roster` (`open_proof.rs`): decode, field checks, roster lookup, owner, generation, composite verify; builds for WASM | U5 IFR2 `owner` on `Device` records and the `RemoveAccount` change (§7.4) | `cargo test -p infraternal-roster` (build-std); every §11.1 codec row; JSWIFT rows; WASM size delta reported |
 | S2 | Reserve bits 9 and 10 as core; `SIGNED_OPENS`; `validate()` refusal; bound test | — (rebases on #893 bit 9 if it lands first) | `cargo test -p infraternal-plugin-api` |
-| S3 | Agent: `terminal.prove`, gate `ssh.session.open` and `AttachTerm`, owner record, reasons, 4414, cut on removal, bit 10 on leg B and in the tunnel `Hello`; unsigned path deleted | S1, S2, U5 device pin, #893 refusal answers | agent tests on build-std, every §11.1 device row, shim spawns 0 on refusals; `scripts/verify fast` |
-| S4 | Tab: device key (WASM, sealed in IndexedDB), local checks (§6.1), sign after the reply, pipelined `terminal.prove`, reasons and copy | S1, MQ1, U5 device enrolment | bun tests, tracer `tsc`, browser test; screenshots of each copy from a production mock build at 393 px and desktop, attached to #895 |
-| S5 | Extension: the same in the worker with its device key; reasons through the bridge | S4, extension device key | extension tests, tracer `tsc` |
-| S6 | Server: `device_update_needed` from the lease when bit 10 is absent | S2 | server tests on build-std |
-| S7 | Node service: terminal grants need a statement with the TLS exporter binding; the Ed25519/OpenSSL terminal proof goes; until a client sends it, terminal grants are refused | S1 | agent node-service tests on build-std |
+| S3 | Agent: `terminal.prove`, gate `ssh.session.open` and `AttachTerm`, owner record (system and rootless), reasons, 4414, cut on removal, bit 10 on leg B and in the tunnel `Hello`, transcript kept per link, `target_host` checked; unsigned path deleted. The node service refuses `TerminalOpen` and `TerminalAttach` grants outright until S7 (no first-party client uses them, §2); logs grants unchanged | S1, S2, U5 device pin, #893 refusal answers | agent tests on build-std, every §11.1 device row, shim spawns 0 on refusals; `scripts/verify fast` |
+| S4 | Tab: device key (WASM, sealed in IndexedDB), local checks (§6.1), transcript from the WASM peer, OS account in the lease request, sign after the reply, pipelined `terminal.prove`, reasons and copy | S1, MQ1, U5 device enrolment | bun tests, tracer `tsc`, browser test; screenshots of each copy from a production mock build at 393 px and desktop, attached to #895 |
+| S5 | Extension: the same in the worker with its device key; reasons through the bridge | S4, extension device key, extension roster anchor | extension tests, tracer `tsc` |
+| S6 | Server: `device_update_needed` from the lease when bit 10 is absent; the lease request's OS account passed to the grant unchanged | S2 | server tests on build-std |
+| S7 | Node service: terminal grants come back, each needing a statement with the TLS exporter binding; the Ed25519/OpenSSL terminal proof goes. `ADMISSION_BYTES` (16 KiB) leaves about 1.4 KB after the largest permission (`node_service.rs:70-81`), too small for a statement and signature of about 3.6 KB (7.1 KB as hex): S7 raises it with its compile-time assertion, or replaces the permission | S1, S3, U5 device pin | agent node-service tests on build-std |
 | S8 | Measurements on the std perf harness and the Mac VM: device verify in place (p50/p99), tab signing in WASM per supported browser, time to first terminal byte before and after, bytes added | S3, S4 | numbers reported as baselines with the top consumers, attached to #895 |
 
 Later: apps (U8) sign with their device key once the JSWIFT pick lands;
