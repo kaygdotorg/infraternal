@@ -439,11 +439,13 @@ for (const hash of ["#/secrets/vault/personal", "#/secrets/vault/personal/mail"]
   test(`a link to ${hash} while Secrets is already unavailable lands in Console with no history entry (#830)`, async ({ page }) => {
     await page.setViewportSize({ width: 393, height: 852 });
     await page.goto("about:blank");
+    const blank = await page.evaluate(() => history.length);
     await page.request.post("/__mock/reset");
     await page.goto(`/?mock=1&proto=product&fresh=1&theme=ink&secrets=unavailable${hash}`);
     await expect(page.locator(".sh-root").first()).toBeVisible({ timeout: 20_000 });
     await expect.poll(() => page.evaluate(() => location.hash)).toMatch(/^#\/console/);
-    expect((await historyDepth(page)).shell).toBe(0);
+    // The page load is the only new entry: the move to Console replaced the link instead of pushing past it.
+    expect(await historyDepth(page)).toEqual({ length: blank + 1, shell: 0 });
     await expect(page.getByText("No windows here.")).toBeHidden();
     await expect(page.getByRole("region", { name: /^(Secrets|Personal), / })).toHaveCount(0);
   });
