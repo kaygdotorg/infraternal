@@ -7518,3 +7518,11 @@ access (#341 B19).
        fix we were looking for? because the only vulnerable case right now
        was the web app without the extension right?". This sets the
        direction; the design is not finished.
+     - *Added (owner, 2026-12-11 17:10 IST, #801): no account switcher.*
+       Asked earlier (16:38) "why can't the wasm app switch between
+       accounts/servers too?", kayg then said "ah right, multiple accounts
+       wouldn't work with one address right? so i guess we don't really
+       need an account switcher because they're just different websites?".
+       Each account is its own address and its own website; the web app
+       has no switcher between accounts or servers. Rejected: a switcher in
+       the web app.
