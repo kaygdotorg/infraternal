@@ -6,8 +6,12 @@ license.workspace = true
 publish = false
 description = "WebAssembly and native WireGuard packet core for browser mesh peers (D163, D434)"
 
+# Only an rlib here. The WebAssembly module is the one cdylib this crate needs, and
+# scripts/build-browser-peer-wasm asks for it with `cargo rustc --crate-type cdylib`. Declaring
+# cdylib in the manifest made every native build that depends on the crate (the infraternal
+# agent, and client-ffi for the iPhone and Mac apps, #899 U8-1) link an unused dynamic library.
 [lib]
-crate-type = ["rlib", "cdylib"]
+crate-type = ["rlib"]
 
 [dependencies]
 bytes.workspace = true

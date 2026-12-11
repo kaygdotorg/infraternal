@@ -215,6 +215,19 @@ pub fn initiator_finish(
     reply: &[u8],
     verifier: &impl NodeVerifier,
 ) -> Result<PresharedSecret, PqError> {
+    initiator_finish_with_transcript(binding, kem, reply, verifier).map(|(psk, _)| psk)
+}
+
+/// [`initiator_finish`], also returning the transcript hash the node proof verified over.
+///
+/// The transcript names this exact exchange (both `WireGuard` keys, the target host, the pair
+/// token, the KEM key and ciphertext), so a later signed open can bind to it (U12, #895 §4.2).
+fn initiator_finish_with_transcript(
+    binding: &Binding,
+    kem: &impl KemInitiator,
+    reply: &[u8],
+    verifier: &impl NodeVerifier,
+) -> Result<(PresharedSecret, [u8; 32]), PqError> {
     let (ciphertext, rest) = take_field(reply)?;
     let (proof, rest) = take_field(rest)?;
     if !rest.is_empty() {
@@ -223,7 +236,145 @@ pub fn initiator_finish(
     let transcript = transcript_hash(binding, kem.encapsulation_key(), ciphertext)?;
     verifier.verify(&binding.target_host_id, &transcript, proof)?;
     let shared = kem.decapsulate(ciphertext)?;
-    Ok(derive_psk(&shared, &transcript))
+    Ok((derive_psk(&shared, &transcript), transcript))
+}
+
+/// One attempt of the post-quantum exchange on the side that opens the link: the browser tab
+/// (through `wasm::PqHandshake`, which wraps this type) and the native apps (U8, through
+/// client-ffi). Both run this one implementation.
+///
+/// It owns the attempt's ML-KEM-1024 decapsulation key, the caller's pin of the node, the reply
+/// reassembler and, once the reply verified, the preshared key and the transcript hash. No key
+/// ever leaves it; callers move only fragments in and out.
+///
+/// Use it in this order:
+/// 1. [`Initiator::new`] after relay admission, with the pin from the signed roster.
+/// 2. Send each of [`Initiator::hello_fragments`] as one relay datagram on the link.
+/// 3. Feed each incoming fragment to [`Initiator::receive`] until it returns `true`.
+/// 4. Build the tunnel with [`crate::LocalKey::connect_verified`].
+///
+/// Any error ends the attempt: every later [`Initiator::receive`] fails too, so a caller that
+/// ignores one error still never derives a key from the rest of a bad reply.
+pub struct Initiator {
+    /// The identities bound into the transcript.
+    binding: Binding,
+    /// This attempt's ML-KEM-1024 decapsulation key.
+    kem: providers::MlKem1024Initiator,
+    /// The pinned identity key of the target node.
+    pin: providers::PinnedNodeVerifier,
+    /// Reassembles the node's reply.
+    reply: PqAssembler,
+    /// Where the attempt stands.
+    state: InitiatorState,
+}
+
+/// Where one [`Initiator`] attempt stands.
+enum InitiatorState {
+    /// Waiting for (more of) the node's reply.
+    Waiting,
+    /// The reply verified: the derived key and the transcript it was derived over.
+    Done {
+        /// The `WireGuard` preshared key.
+        psk: PresharedSecret,
+        /// The transcript hash the node proof verified over.
+        transcript: [u8; 32],
+    },
+    /// A fragment or the reply was refused; the attempt is over.
+    Failed,
+}
+
+impl Initiator {
+    /// Start an attempt bound to `binding`, trusting only the caller's pin: `node_host_id` (the
+    /// host the caller means to reach) and `node_identity` (that host's raw composite public key,
+    /// from the signed roster). Neither pin value may come from the lease response.
+    ///
+    /// The transcript binds `binding.target_host_id` (the lease's target), and the node proof only
+    /// verifies when it equals `node_host_id`, so a lease that names another host fails in
+    /// [`Initiator::receive`].
+    ///
+    /// # Errors
+    /// Returns [`PqError::NodeProof`] if `node_identity` does not parse, or [`PqError::Kem`] if
+    /// the platform has no random source.
+    pub fn new(
+        node_host_id: [u8; 16],
+        node_identity: &[u8],
+        binding: Binding,
+    ) -> Result<Self, PqError> {
+        let pin = providers::PinnedNodeVerifier::new(node_host_id, node_identity)?;
+        let kem = providers::MlKem1024Initiator::generate()?;
+        Ok(Self {
+            binding,
+            kem,
+            pin,
+            reply: PqAssembler::new(PQ_KIND_REPLY),
+            state: InitiatorState::Waiting,
+        })
+    }
+
+    /// Return the hello as relay datagrams, each sent as one datagram on the link, in order.
+    ///
+    /// # Errors
+    /// Returns [`PqError::Malformed`] if the key does not fit a message.
+    pub fn hello_fragments(&self) -> Result<Vec<Vec<u8>>, PqError> {
+        fragment(PQ_KIND_HELLO, &initiator_hello(&self.kem)?)
+    }
+
+    /// Feed one reply fragment; return `true` once the reply verified and the key exists.
+    ///
+    /// # Errors
+    /// Returns [`PqError`] on a malformed fragment, a refused node proof or a KEM failure, and
+    /// [`PqError::Malformed`] for any fragment after the attempt completed or failed.
+    pub fn receive(&mut self, datagram: &[u8]) -> Result<bool, PqError> {
+        if !matches!(self.state, InitiatorState::Waiting) {
+            return Err(PqError::Malformed);
+        }
+        let result = self.reply.push(datagram).and_then(|reply| {
+            reply
+                .map(|reply| {
+                    initiator_finish_with_transcript(&self.binding, &self.kem, &reply, &self.pin)
+                })
+                .transpose()
+        });
+        match result {
+            Ok(None) => Ok(false),
+            Ok(Some((psk, transcript))) => {
+                self.state = InitiatorState::Done { psk, transcript };
+                Ok(true)
+            }
+            Err(error) => {
+                self.state = InitiatorState::Failed;
+                Err(error)
+            }
+        }
+    }
+
+    /// The identities this attempt binds.
+    #[must_use]
+    pub const fn binding(&self) -> &Binding {
+        &self.binding
+    }
+
+    /// The verified node `WireGuard` key and the preshared key, once the exchange completed.
+    ///
+    /// The node key is the one in the binding, which the node proof covered, so a caller cannot
+    /// pair a verified exchange with another node key.
+    #[must_use]
+    pub fn completed(&self) -> Option<([u8; 32], &PresharedSecret)> {
+        match &self.state {
+            InitiatorState::Done { psk, .. } => Some((self.binding.node_wg, psk)),
+            InitiatorState::Waiting | InitiatorState::Failed => None,
+        }
+    }
+
+    /// The transcript hash the node proof verified over, once the exchange completed. It is
+    /// public data (both ends compute it); U12 signs opens over it (#895 §4.2).
+    #[must_use]
+    pub const fn transcript(&self) -> Option<&[u8; 32]> {
+        match &self.state {
+            InitiatorState::Done { transcript, .. } => Some(transcript),
+            InitiatorState::Waiting | InitiatorState::Failed => None,
+        }
+    }
 }
 
 /// Split one message into relay datagram fragments of `kind`.
@@ -723,5 +874,86 @@ mod tests {
             Err(PqError::Malformed)
         );
         assert!(!is_pq_datagram(&[1, 0, 0, 0]));
+    }
+
+    /// Answer `initiator`'s hello as the node with `node_key` and return the reply fragments and
+    /// the node's key and transcript.
+    fn node_answers(
+        initiator: &Initiator,
+        node_key: &SecretKey,
+    ) -> (Vec<Vec<u8>>, PresharedSecret, [u8; 32]) {
+        let mut hello = PqAssembler::new(PQ_KIND_HELLO);
+        let mut message = None;
+        for piece in initiator.hello_fragments().unwrap() {
+            message = hello.push(&piece).unwrap();
+        }
+        let hello = message.unwrap();
+        let prover = CompositeNodeProver { key: node_key };
+        let (reply, psk) =
+            responder_reply(initiator.binding(), &hello, &MlKem1024Responder, &prover).unwrap();
+        let (ciphertext, _) = take_field(&reply).unwrap();
+        let transcript = transcript_hash(
+            initiator.binding(),
+            parse_hello(&hello).unwrap(),
+            ciphertext,
+        )
+        .unwrap();
+        (fragment(PQ_KIND_REPLY, &reply).unwrap(), psk, transcript)
+    }
+
+    /// The native initiator derives the node's key through fragments and keeps the transcript the
+    /// node proved over; nothing is available before the last fragment.
+    #[test]
+    fn initiator_completes_and_keeps_the_transcript() {
+        let (node_key, _) = identity();
+        let mut initiator =
+            Initiator::new([3; 16], &node_key.public_key().to_bytes(), binding()).unwrap();
+        let (pieces, node_psk, node_transcript) = node_answers(&initiator, &node_key);
+        let (last, first) = pieces.split_last().unwrap();
+        for piece in first {
+            assert!(!initiator.receive(piece).unwrap());
+            assert!(initiator.completed().is_none());
+            assert!(initiator.transcript().is_none());
+        }
+        assert!(initiator.receive(last).unwrap());
+        let (node_wg, psk) = initiator.completed().unwrap();
+        assert_eq!(node_wg, binding().node_wg);
+        assert_eq!(psk.as_bytes(), node_psk.as_bytes());
+        assert_eq!(initiator.transcript(), Some(&node_transcript));
+        // A completed attempt takes no more fragments.
+        assert_eq!(initiator.receive(last), Err(PqError::Malformed));
+    }
+
+    /// A refused proof ends the attempt for good: no key, no transcript, and every later fragment
+    /// is refused too, even a genuine reply.
+    #[test]
+    fn initiator_fails_closed_after_any_error() {
+        let (node_key, _) = identity();
+        let (impostor_key, _) = identity();
+        let mut initiator =
+            Initiator::new([3; 16], &node_key.public_key().to_bytes(), binding()).unwrap();
+        let (forged, _, _) = node_answers(&initiator, &impostor_key);
+        let (last, first) = forged.split_last().unwrap();
+        for piece in first {
+            assert!(!initiator.receive(piece).unwrap());
+        }
+        assert_eq!(initiator.receive(last), Err(PqError::NodeProof));
+        assert!(initiator.completed().is_none());
+        assert!(initiator.transcript().is_none());
+        let (genuine, _, _) = node_answers(&initiator, &node_key);
+        assert_eq!(initiator.receive(&genuine[0]), Err(PqError::Malformed));
+
+        // A malformed first fragment fails the same way.
+        let mut initiator =
+            Initiator::new([3; 16], &node_key.public_key().to_bytes(), binding()).unwrap();
+        assert_eq!(initiator.receive(&[PQ_TAG]), Err(PqError::Malformed));
+        let (genuine, _, _) = node_answers(&initiator, &node_key);
+        assert_eq!(initiator.receive(&genuine[0]), Err(PqError::Malformed));
+
+        // A pin that does not parse is refused before any key is generated.
+        assert!(matches!(
+            Initiator::new([3; 16], &[0; 10], binding()),
+            Err(PqError::NodeProof)
+        ));
     }
 }

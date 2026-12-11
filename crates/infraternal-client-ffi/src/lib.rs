@@ -26,6 +26,9 @@ uniffi::setup_scaffolding!();
 
 /// The account's look, read from the canvas document on the Console's connection.
 mod look;
+/// The browser peer's Rust core the apps open terminals through (#899 U8). Public, so the core
+/// is linked into every build of this library, Apple targets included, before U8-2 uses it.
+pub mod mesh;
 /// Person sign-in, session persistence and authenticated transport requests.
 mod person;
 /// Which hosts are online, from the mesh watch (#726).

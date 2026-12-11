@@ -19,6 +19,9 @@ bindgen = ["uniffi/cli"]
 
 [dependencies]
 base64.workspace = true
+# The browser peer's Rust core: the post-quantum exchange, relay framing and WireGuard tunnel the
+# apps open terminals through (docs/design/apps-mesh-terminals.md, #899 U8). Pure Rust, no I/O.
+infraternal-browser-peer.workspace = true
 infraternal-search = { version = "0.1.0", path = "../infraternal-search" }
 infraternal-sign-in = { version = "0.1.0", path = "../infraternal-sign-in" }
 infraternal-mesh-node = { version = "0.1.0", path = "../infraternal-mesh-node" }
@@ -32,6 +35,10 @@ uniffi.workspace = true
 url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+# A node identity for the mesh path test (src/mesh.rs); the apps themselves never hold one.
+infraternal-sig.workspace = true
 
 [lints]
 workspace = true
