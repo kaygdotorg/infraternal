@@ -90,6 +90,12 @@ struct AppSearchSheet: View {
     @State private var chosen: (() -> Void)?
     /// The theme whose colours the field and the close button take.
     @Environment(\.appTheme) private var theme
+    /// The account's background, which shows through the field's glass.
+    @Environment(\.appPaint) private var paint
+
+    /// The field's glass, solved for what can be behind it (`SolvedGlass`): its tint and
+    /// the text colours that reach 4.5:1 on it, or the theme's solid card.
+    private var glass: GlassSolver.Solution { SolvedGlass.solution(theme: theme, paint: paint) }
 
     /// The field and the close button, from the same glass parts as the one bar (D487): a
     /// 52 pt capsule and a 52 pt round button.
@@ -102,16 +108,19 @@ struct AppSearchSheet: View {
         GlassEffectContainer(spacing: 10) {
             HStack(spacing: 10) {
                 HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(Color(web: theme.fg2))
+                    Image(systemName: "magnifyingglass").foregroundStyle(Color(web: glass.colours["fg2"] ?? theme.fg2))
                         .accessibilityHidden(true)
                     // The prompt fits the field at 375 pt in the app's face (TASTE: text never
                     // ends in an ellipsis). The web palette's longer prompt lists actions,
                     // which the phone does not find yet.
-                    // The prompt takes the rows' secondary text colour (the theme's text at
-                    // 70%, as the Mesh status detail): the system placeholder grey measured
-                    // 1.65:1 on the light glass and 1.97:1 on the dark.
+                    // The prompt is the text colour at full strength (Q-GLASS-DARK (ii),
+                    // 2026-12-10): the system placeholder grey measured 1.65:1 on the light
+                    // glass and 1.97:1 on the dark, and the theme's text at 70% measured
+                    // 3.06 to 3.46:1 over Aurora in every dark theme. Typed text takes the
+                    // same colour; the glass under both is solved for 4.5:1.
                     TextField("Search", text: $query,
-                              prompt: Text(AppSearchSheet.prompt).foregroundStyle(Color(web: theme.fg).opacity(0.7)))
+                              prompt: Text(AppSearchSheet.prompt).foregroundStyle(Color(web: glass.colours["fg"] ?? theme.fg)))
+                        .foregroundStyle(Color(web: glass.colours["fg"] ?? theme.fg))
                         .focused($focused)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
@@ -120,7 +129,7 @@ struct AppSearchSheet: View {
                         .accessibilityIdentifier("search-field")
                     if !query.isEmpty {
                         Button { query = "" } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(Color(web: theme.fg2))
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(Color(web: glass.colours["fg2"] ?? theme.fg2))
                                 .frame(width: 44, height: 44).contentShape(.rect)
                         }
                         .buttonStyle(.plain)
@@ -130,14 +139,14 @@ struct AppSearchSheet: View {
                 .padding(.leading, 16)
                 .padding(.trailing, query.isEmpty ? 16 : 4)
                 .frame(height: 52)
-                .glassEffect(.regular.interactive(), in: .capsule)
+                .solvedGlass(glass, tint: theme.glassTint, in: .capsule)
                 Button { dismiss() } label: {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 20, weight: .medium))
-                        .foregroundStyle(Color(web: theme.fg))
+                        .foregroundStyle(Color(web: glass.colours["fg"] ?? theme.fg))
                         .frame(width: 52, height: 52)
                 }
-                .glassEffect(.regular.interactive(), in: .circle)
+                .solvedGlass(glass, tint: theme.glassTint, in: .circle)
                 .accessibilityLabel("Close search")
             }
         }

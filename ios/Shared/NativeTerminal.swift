@@ -476,10 +476,14 @@ final class TerminalInputView: MTKView, UIKeyInput {
         if window != nil { draw() }
     }
 
-    /// Install one tap for the keyboard and one pan for scrollback.
+    /// Install one tap for the keyboard and one pan for scrollback. The pan takes one
+    /// finger only: two fingers sideways step between windows on the iPhone (#726,
+    /// Q-PILL-TERM), so a two-finger touch must not also scroll.
     func installInput() {
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(focusTerminal)))
-        addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(scrollTerminal(_:))))
+        let scroll = UIPanGestureRecognizer(target: self, action: #selector(scrollTerminal(_:)))
+        scroll.maximumNumberOfTouches = 1
+        addGestureRecognizer(scroll)
     }
 
     /// Present the keyboard for the touched terminal.

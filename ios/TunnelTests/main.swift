@@ -1706,6 +1706,15 @@ func terminalKeysSendShellBytes() async {
     }
 }
 
+/// ctrl and opt show the control and option symbols, as the web tray does, and are still
+/// spoken as words (kayg, 2026-12-11, #726: the iPhone showed "ctrl" and "opt").
+func modifierKeysShowTheirSymbols() async {
+    report.expect(TerminalKey.control.symbol == "control", "ctrl shows the control symbol, got \(String(describing: TerminalKey.control.symbol))")
+    report.expect(TerminalKey.option.symbol == "option", "opt shows the option symbol, got \(String(describing: TerminalKey.option.symbol))")
+    report.expect(TerminalKey.control.word == nil && TerminalKey.option.word == nil, "ctrl and opt show no word")
+    report.expect(TerminalKey.control.label == "Control" && TerminalKey.option.label == "Option", "spoken as words")
+}
+
 /// ctrl and opt arm for one key, lock on a second tap and release on a third.
 func terminalModifiersArmLockAndRelease() async {
     var held = TerminalModifiers()
@@ -2023,6 +2032,107 @@ func secondaryTextReadsOnEveryThemeAndBackground() async {
                                        over: ["#ffffff", "#f0f0f0"]) == "#000000", "a passing colour is kept")
 }
 
+/// The web's glass solver answers, printed by its own `solveGlass` with `glassSeen`'s
+/// options for every theme over the Aurora and the solid backgrounds (each range padded
+/// by 20 per channel, nominal opacity 0). One line per theme and background: id,
+/// background, opacity, solid (1) or glass (0), then the fg, fg2, fg3, secondary, accent,
+/// ok, danger and warn colours. Generated 2026-12-10 from packages/ui/src at dev
+/// 21dae73e80 with bun (#726, Q-GLASS-DARK); regenerate when the web solver changes.
+let webGlassAnswers = """
+paper aurora 0.74 0 #1d1d1f #49494e #49494e #48484a #1f3cb3 #00560f #990000 #6d3f00
+paper solid 0.00 0 #1d1d1f #4c4c51 #4c4c51 #48484a #2140b7 #005a14 #9e0405 #704200
+ink aurora 0.75 0 #ececee #c9c9cf #c9c9cf #c8c9cb #a6ccff #54e28f #ffb8ac #f2cc60
+ink solid 0.24 0 #ececee #b3b3b9 #b3b3b9 #bfc0c2 #8eb3ff #3ccf7e #ff968b #f2cc60
+latte aurora 0.75 0 #454862 #47485e #464957 #46485e #6600c3 #005600 #990006 #7c3400
+latte solid 0.00 0 #474a64 #494a5f #484b59 #484a60 #6900c7 #005900 #9c000a #7f3600
+mocha aurora 0.70 0 #d7e1ff #d8e1fc #dbe1f9 #d8e1fc #fbd5ff #b3f1ae #ffd5f2 #f9e2af
+mocha solid 0.29 0 #cdd6f4 #c1c9e4 #c3c8e0 #c1c9e4 #e0bbff #a6e3a1 #ffb4d1 #f9e2af
+dawn aurora 0.70 0 #4d476e #4c4865 #4e4a5b #4e4866 #7f3333 #10545f #7e324b #7d3800
+dawn solid 0.00 0 #4f4a71 #504c6a #514d5e #514c69 #843736 #155762 #82364e #813c00
+rosepine aurora 0.67 0 #e0def4 #ddd9f8 #ddd9f9 #dcdaee #ffd2cf #b1e5ee #ffcef0 #ffd78c
+rosepine solid 0.31 0 #e0def4 #c7c3e2 #c7c3e3 #c7c5d9 #ebbcba #9ccfd8 #ffb0d2 #f6c177
+nord aurora 0.69 0 #f3f6fb #eff6ff #e8f8ff #f0f6fc #cbffff #e2ffca #fff2f9 #fff8b7
+nord solid 0.21 0 #eceff4 #dee5f0 #d6e6ff #e0e5eb #b4eeff #d1eeb9 #ffdce3 #ffe2a1
+tokyo aurora 0.68 0 #cad5ff #ccd5fb #cad5ff #cbd5fb #b0dcff #b4e580 #ffc7dd #ffcf87
+tokyo solid 0.31 0 #c0caf5 #b5bde2 #b2bdec #b4bee3 #96c1ff #9ece6a #ffa5bb #e8b66f
+gruvbox aurora 0.65 0 #ffefc5 #feeed1 #fbeee0 #fdefcd #fff471 #f3f76e #ffedd7 #fff388
+gruvbox solid 0.26 0 #ebdbb2 #e5d6b9 #e2d5c7 #e4d6b4 #ffd24b #dadf54 #ffcdb6 #ffd266
+dracula aurora 0.74 0 #f8f8f2 #e5e5f6 #d5e8ff #e5e6e3 #ffdbff #80ffa2 #ffdfd6 #f1fa8c
+dracula solid 0.26 0 #f8f8f2 #d5d5e6 #c4d6ff #d5d6d3 #f2c7ff #50fa7b #ffcac1 #f1fa8c
+solarized-light aurora 0.77 0 #3c5057 #3c5058 #444f4f #414f50 #004d90 #435200 #9f0000 #6d4400
+solarized-light solid 0.00 0 #3d5259 #3f525a #465152 #445253 #005093 #465500 #a40000 #704600
+solarized-dark aurora 0.67 0 #d1e0df #cee1e3 #c9e2e9 #cce1e3 #8cebff #d0e86c #ffd4c4 #ffda70
+solarized-dark solid 0.20 0 #bac9c8 #b6c9cb #b1cad1 #b4c9cb #71d0ff #b9d053 #ffb3a3 #edbf54
+everforest-light aurora 0.75 0 #414f56 #435142 #484f43 #464f50 #455300 #455300 #a00000 #773f00
+everforest-light solid 0.00 0 #45535a #465445 #4c5347 #495253 #485700 #485700 #a60007 #7b4200
+everforest-dark aurora 0.66 0 #fff3d6 #eaf8ed #ebf8e9 #fdf3dd #e3feba #e3feba #fff1f1 #fff6b7
+everforest-dark solid 0.21 0 #ede0c2 #d7e4da #d8e4d6 #e9e0c9 #cfeaa7 #cfeaa7 #ffd7d8 #fcdd9e
+kanagawa-lotus aurora 0.75 0 #484858 #43436c #4a4943 #4a494c #2f4979 #395015 #97002d #504a17
+kanagawa-lotus solid 0.00 0 #484858 #43436c #4a4943 #4a494c #2f4979 #395015 #97002d #504a17
+kanagawa-wave aurora 0.69 0 #e0dbbd #e3dbad #dbdad2 #dfdbc4 #bddeff #c1e695 #ffcdd8 #f9d596
+kanagawa-wave solid 0.29 0 #dcd7ba #ccc496 #c4c3bb #c7c3ac #a4c3ff #aace7e #ffacb7 #e6c384
+ayu-light aurora 0.75 0 #494e53 #4c4e53 #494e56 #4c4e52 #7b3d00 #325700 #a10016 #7b3d00
+ayu-light solid 0.00 0 #4e5358 #505358 #4d535b #505357 #804200 #365c00 #a9031d #804200
+ayu-dark aurora 0.76 0 #cccac3 #c2cbd3 #c3cad6 #cbcac5 #f5c25f #aad94c #ffb8b2 #f5c25f
+ayu-dark solid 0.24 0 #bfbdb6 #adb5bd #adb5c0 #b5b4b0 #e6b450 #aad94c #ff9792 #e6b450
+github-light aurora 0.75 0 #1f2328 #444d58 #434d59 #494c50 #0043b2 #005910 #9d0000 #704100
+github-light solid 0.00 0 #1f2328 #49525d #49525e #4c4f53 #0049b9 #005f18 #a70007 #764600
+github-dark aurora 0.74 0 #e6edf3 #c1c9d2 #c0c9d4 #c3c9cf #81d2ff #6ae175 #ffb7ab #f9bf52
+github-dark solid 0.28 0 #e6edf3 #aab3bc #a9b3be #bbc1c7 #68b8ff #51c95f #ff958a #e2a838
+flexoki-light aurora 0.77 0 #100f0f #4a4945 #4b4942 #403e3c #02488e #3a5000 #941010 #674100
+flexoki-light solid 0.00 0 #100f0f #4e4d49 #4f4d47 #403e3c #0a4d93 #3e5500 #991815 #6c4500
+flexoki-dark aurora 0.77 0 #cecdc3 #c0beb7 #bfbeba #bfbeb5 #80c4ff #b2c767 #ffa897 #e6b839
+flexoki-dark solid 0.26 0 #cecdc3 #acaaa4 #abaaa7 #abaaa2 #6cb0eb #9eb353 #ff8777 #d2a319
+gruvbox-light aurora 0.75 0 #3c3836 #524941 #54483e #4f4a40 #753b00 #514c00 #9a0003 #753b00
+gruvbox-light solid 0.00 0 #3c3836 #544a42 #564a3f #504b42 #773c00 #534d00 #9d0006 #773c00
+tokyo-day aurora 0.70 0 #1b3f9b #35427d #3e4368 #284189 #003da5 #324d0f #910018 #5f4010
+tokyo-day solid 0.12 0 #1a3e9a #34417c #3d4368 #284188 #003ca4 #324d0e #900018 #5e3f0f
+frappe aurora 0.66 0 #e9f3ff #e9f3ff #eaf3ff #e9f3ff #ffedff #d3ffb5 #ffefee #fff3b9
+frappe solid 0.21 0 #d4dfff #d5dfff #d6dffc #d4dfff #ffd1ff #c0eda3 #ffd6d5 #f9dca3
+macchiato aurora 0.66 0 #e0eaff #e0eaff #e3e9ff #e1eaff #ffe0ff #c2f8b1 #ffe2f1 #ffe8b2
+macchiato solid 0.26 0 #cad3f5 #c8d1ef #cad0ed #c8d0f1 #eac3ff #abdf9a #ffc1d0 #eed49f
+owl-light aurora 0.75 0 #403f53 #4b4c64 #484e5d #4d4c5c #1f48a4 #005a38 #a10000 #704400
+owl-light solid 0.00 0 #403f53 #4f5068 #4d5262 #515161 #234da9 #005f3c #a90007 #744800
+owl-night aurora 0.74 0 #d6deeb #c3d3e6 #b4d5f1 #c7d2e1 #abd6ff #b1e06b #ffc3b8 #f3cb93
+owl-night solid 0.26 0 #d6deeb #adbccf #9dbfda #b1bcca #92bcff #addb67 #ffa297 #ecc48d
+"""
+
+/// The ported glass solver gives the web's answer, to the colour, for every theme over
+/// Aurora and Solid (parity: the web is the reference).
+func glassSolverMatchesTheWeb() async {
+    guard let root = try? JSONSerialization.jsonObject(with: Data(webAppearanceJSON.utf8)) as? [String: Any],
+          let themes = root["themes"] as? [[String: Any]] else {
+        report.expect(false, "the theme tokens decode")
+        return
+    }
+    let lines = webGlassAnswers.split(separator: "\n").map { $0.split(separator: " ").map(String.init) }
+    report.expect(lines.count == themes.count * 2, "one web answer per theme and background, got \(lines.count)")
+    var differ: [String] = []
+    for line in lines where line.count == 12 {
+        guard let theme = themes.first(where: { $0["id"] as? String == line[0] }),
+              let tint = theme["glassTint"] as? String, let dark = theme["dark"] as? Bool,
+              let fg = theme["fg"] as? String, let fg2 = theme["fg2"] as? String, let fg3 = theme["fg3"] as? String,
+              let bg = theme["bg"] as? String, let accent = theme["accent"] as? String, let ok = theme["ok"] as? String,
+              let ansi = theme["ansi"] as? [String] else { differ.append("\(line[0]) missing tokens"); continue }
+        var colours = [bg]
+        if line[1] != "solid", let packed = (theme["backgrounds"] as? [[String: Any]])?
+            .first(where: { $0["id"] as? String == line[1] })?["colours"] as? String {
+            let digits = Array(packed)
+            colours = stride(from: 0, to: digits.count - digits.count % 6, by: 6).map { "#" + String(digits[$0..<$0 + 6]) }
+        }
+        guard let range = GlassSolver.range(of: colours) else { differ.append("\(line[0]) no range"); continue }
+        let answer = GlassSolver.solve(tint: tint, nominal: 0, lighter: dark,
+                                       roles: GlassSolver.roles(fg: fg, fg2: fg2, fg3: fg3, bg: bg, accent: accent, ok: ok, ansi: ansi),
+                                       range: range, fills: GlassSolver.fills(fg: fg, accent: accent))
+        let roles = ["fg", "fg2", "fg3", "secondary", "accent", "ok", "danger", "warn"]
+        let mine = [String(format: "%.2f", answer.alpha), answer.solid ? "1" : "0"] + roles.map { answer.colours[$0] ?? "-" }
+        if mine != Array(line[2...]) {
+            differ.append("\(line[0])/\(line[1]) web \(line[2...].joined(separator: " ")) phone \(mine.joined(separator: " "))")
+        }
+    }
+    report.expect(differ.isEmpty, "glass answers differ from the web: \(differ.prefix(4))")
+}
+
 /// A shipped build shows its stamped number and commit; a local one, or a value that
 /// is not a commit, never shows a commit (#726).
 func eachBuildSaysWhichItIs() async {
@@ -2045,6 +2155,7 @@ let tests: [(String, () async -> Void)] = [
     ("the diagnostic journal keeps timed, redacted lines", diagnosticJournalKeepsTimedRedactedLines),
     ("terminal keys send shell bytes", terminalKeysSendShellBytes),
     ("terminal colours resolve the engine's codes", terminalColoursResolveTheEnginesCodes),
+    ("modifier keys show their symbols", modifierKeysShowTheirSymbols),
     ("terminal modifiers arm, lock and release", terminalModifiersArmLockAndRelease),
     ("a restarted relay accepts its first path", aRestartedRelayAcceptsItsFirstPath),
     ("peer facts keep their units", peerFactsKeepTheirUnits),
@@ -2059,6 +2170,7 @@ let tests: [(String, () async -> Void)] = [
     ("the app recognises tunnel reasons", theAppRecognisesTunnelReasons),
     ("VPN errors read as words", vpnErrorsReadAsWords),
     ("secondary text reads on every theme and background", secondaryTextReadsOnEveryThemeAndBackground),
+    ("the glass solver gives the web answer", glassSolverMatchesTheWeb),
     ("a fresh install has no saved sign-in error", aFreshInstallHasNoSavedSignInError),
     ("a stale reason is not shown", aStaleReasonIsNotShown),
     ("a stop waits for a session that retired itself", aStopWaitsForASessionThatRetiredItself),

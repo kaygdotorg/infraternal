@@ -45,10 +45,16 @@ enum AppSection: CaseIterable, Hashable {
 struct ShellPill {
     /// The name shown: the open window, the current host, or the section.
     var title: String
+    /// A second, quieter name after the title: the host a terminal runs on, so the window
+    /// pill reads "Terminal 1bbd0e41  mbp" as one pill (kayg, 2026-12-10: "terminal/mbp
+    /// should also be its own pill"). Nil shows the title alone.
+    var detail: String? = nil
     /// The symbol before the name, as the web's window pill leads with its icon: the
     /// section's own symbol on Mesh and Settings (kayg, 2026-12-10: "the middle pill would
-    /// look better if it showed an icon"), the server or terminal in the Console. Nil
-    /// shows the name alone. Decorative: the name already says it to VoiceOver.
+    /// look better if it showed an icon"), the server in the Console. Nil shows the name
+    /// alone, as on a terminal page: there the keyboard button already says it is a
+    /// terminal, and the session's name and host need the room (kayg, 2026-12-11).
+    /// Decorative: the name already says it to VoiceOver.
     var symbol: String?
     /// The terminals to switch to from the pill's menu; empty makes the pill a label.
     var windows: [(id: String, title: String)] = []
@@ -56,14 +62,37 @@ struct ShellPill {
     var current: String?
     /// Shows a window from the menu.
     var show: (String) -> Void = { _ in }
-    /// Whether the keyboard, previous and next buttons apply (a terminal is in front).
+    /// Whether a terminal is in front: the pill shows the keyboard button and swipes
+    /// sideways through the windows.
     var windowControls = false
     /// Shows the terminal's keyboard.
     var keyboard: () -> Void = {}
-    /// Shows the previous and next window, or nil when there is none.
+    /// Hides the terminal's keyboard; the keyboard button does this while it is up.
+    var hideKeyboard: () -> Void = {}
+    /// Shows the previous window, or nil at the start of the list (the pill's swipe to the
+    /// right).
     var previous: (() -> Void)?
-    /// Shows the next window, or nil when there is none.
+    /// Shows the next window, or nil at the end of the list (the pill's swipe to the left).
     var next: (() -> Void)?
+    /// The window's own actions, listed in the pill's menu under its windows. The terminal
+    /// page has no top bar (D487: the window pill is the page bar), so what its top bar's
+    /// "More" menu held lives here, as Close does on the web.
+    var actions: [ShellPillAction] = []
+}
+
+/// One action in the pill's menu.
+struct ShellPillAction: Identifiable {
+    /// The action's name, unique within one menu.
+    let title: String
+    /// Its system symbol.
+    let symbol: String
+    /// Whether it can run now; a disabled one stays listed.
+    var enabled = true
+    /// Runs it.
+    let run: () -> Void
+
+    /// The name stands in as the id: one menu never lists an action twice.
+    var id: String { title }
 }
 
 /// The shell: sidebar underneath, the page card on top with its bar.
@@ -82,6 +111,11 @@ struct AppShell<Page: View>: View {
 
     /// The account's theme: the sidebar tone, accent and card colours.
     @Environment(\.appTheme) private var theme
+    /// The account's background, which shows through the bar's glass.
+    @Environment(\.appPaint) private var paint
+    /// The bar's glass, solved for what can be behind it: the page, its rows and a
+    /// terminal's colours (`SolvedGlass`, #726 Q-GLASS-DARK).
+    private var barGlass: GlassSolver.Solution { SolvedGlass.solution(theme: theme, paint: paint, terminal: true) }
     /// Reduce Motion: the card moves at once instead of animating.
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// 0 closed, 1 open; between while the finger moves the card.
@@ -92,6 +126,9 @@ struct AppShell<Page: View>: View {
     @State private var keyboardUp = false
     /// Drives the bar's selection haptic.
     @State private var taps = 0
+    /// Where the bar starts, in screen points, while it is shown; handed to the page as
+    /// `shellBarTop`.
+    @State private var barTop: CGFloat?
 
     /// The card's open offset as a share of the width: 73%, a 27% strip in view.
     private static var openShare: CGFloat { 0.73 }
@@ -140,12 +177,21 @@ struct AppShell<Page: View>: View {
         }
     }
 
-    /// The page with the one bar at its foot (hidden while typing: the key row and the
-    /// keyboard take its place).
+    /// The page with the one bar at its foot.
+    ///
+    /// While typing in a field the bar steps away and the keyboard takes its place. In
+    /// front of a terminal it stays and rides on the keyboard, above the key row, as the
+    /// web phone's page bar does (apps/tracer/shell.css, "Keyboard up"): it is the
+    /// terminal's only bar, so the window's name and its menu stay in reach while typing.
     private var card: some View {
         page()
+            .environment(\.shellBarTop, barTop)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if !keyboardUp { bar }
+                if !keyboardUp || pill.windowControls {
+                    bar
+                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { barTop = $0 }
+                        .onDisappear { barTop = nil }
+                }
             }
             .background(Color(web: theme.bg).ignoresSafeArea())
             .accessibilityHidden(progress == 1)
@@ -213,38 +259,50 @@ struct AppShell<Page: View>: View {
                 } label: {
                     Image(systemName: "sidebar.left")
                         .font(.system(size: 20, weight: .medium))
-                        .foregroundStyle(Color(web: theme.accent))
+                        .foregroundStyle(Color(web: barGlass.colours["accent"] ?? theme.accent))
                         .frame(width: 52, height: 52)
                 }
-                .glassEffect(.regular.interactive(), in: .circle)
+                .solvedGlass(barGlass, tint: theme.glassTint, in: .circle)
                 .accessibilityLabel("Sections")
                 .accessibilityValue(progress > 0.5 ? "Open" : "Closed")
                 pillView
-                Button(action: search) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 20, weight: .medium))
-                        .foregroundStyle(Color(web: theme.fg))
-                        .frame(width: 52, height: 52)
+                // Search steps out while the keyboard is up, as on the web phone: the bar
+                // on the keyboard is the window's, and the room goes to its name.
+                if !keyboardUp {
+                    Button(action: search) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 20, weight: .medium))
+                            .foregroundStyle(Color(web: barGlass.colours["fg"] ?? theme.fg))
+                            .frame(width: 52, height: 52)
+                    }
+                    .solvedGlass(barGlass, tint: theme.glassTint, in: .circle)
+                    .accessibilityLabel("Search")
                 }
-                .glassEffect(.regular.interactive(), in: .circle)
-                .accessibilityLabel("Search")
             }
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 6)
     }
 
-    /// The pill: the name of where you are; a menu of windows when there are any; and the
-    /// keyboard, previous and next buttons in front of a terminal.
+    /// The pill: the name of where you are; a menu of windows when there are any; and, in
+    /// front of a terminal, the keyboard button and the sideways swipe between windows.
     private var pillView: some View {
         HStack(spacing: 8) {
-            if pill.windows.isEmpty {
+            if pill.windows.isEmpty && pill.actions.isEmpty {
                 pillLabel
             } else {
                 Menu {
                     ForEach(pill.windows, id: \.id) { window in
                         Button(window.title, systemImage: window.id == pill.current ? "checkmark" : "apple.terminal") {
                             pill.show(window.id)
+                        }
+                    }
+                    if !pill.actions.isEmpty {
+                        Section {
+                            ForEach(pill.actions) { action in
+                                Button(action.title, systemImage: action.symbol, action: action.run)
+                                    .disabled(!action.enabled)
+                            }
                         }
                     }
                 } label: {
@@ -256,28 +314,66 @@ struct AppShell<Page: View>: View {
             }
             Spacer(minLength: 4)
             if pill.windowControls {
-                // 44 pt targets side by side: each stays HIG-sized and the name gets the room.
-                HStack(spacing: 0) {
+                // The keyboard is the pill's only button (Q-PILL-TERM): previous and next
+                // are the pill's sideways swipe, so the name gets the room and no gap
+                // between buttons can come out uneven.
+                if keyboardUp {
+                    pillButton("keyboard.chevron.compact.down", "Hide keyboard", pill.hideKeyboard)
+                } else {
                     pillButton("keyboard", "Show keyboard", pill.keyboard)
-                    pillButton("chevron.backward", "Previous window", pill.previous)
-                    pillButton("chevron.forward", "Next window", pill.next)
                 }
             }
         }
         .padding(.leading, 16)
         .padding(.trailing, pill.windowControls ? 4 : 16)
         .frame(height: 52)
-        .glassEffect(.regular.interactive(), in: .capsule)
+        .solvedGlass(barGlass, tint: theme.glassTint, in: .capsule)
+        // One finger sideways across the pill steps to the next window (left) or the
+        // previous one (right), by the web's rule (`WindowSwipe`); a tap still opens the
+        // menu. VoiceOver gets the same two steps as actions.
+        .pillSwipe(pill.windowControls) { forward in stepWindow(forward) }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("bar-pill")
+        .accessibilityActions {
+            if pill.windowControls {
+                if pill.next != nil { Button("Next window") { stepWindow(true) } }
+                if pill.previous != nil { Button("Previous window") { stepWindow(false) } }
+            }
+        }
+    }
+
+    /// Shows the next window, or the previous one; nothing at either end of the list.
+    private func stepWindow(_ forward: Bool) {
+        guard let step = forward ? pill.next : pill.previous else { return }
+        taps += 1
+        step()
     }
 
     /// The pill's symbol and name.
+    ///
+    /// A name too long for the pill loses its middle, not its end: server names and
+    /// session titles tell apart by both ends (a host prefix, a number at the end), and the
+    /// web shortens names the same way (kayg's HM3 answer; Q-PILL (a), 2026-12-10). Section
+    /// names always fit, so the rule only ever touches server and terminal names.
     private var pillLabel: some View {
         HStack(spacing: 8) {
             if let symbol = pill.symbol {
-                Image(systemName: symbol).foregroundStyle(Color(web: theme.fg2))
+                Image(systemName: symbol).foregroundStyle(Color(web: barGlass.colours["fg2"] ?? theme.fg2))
                     .accessibilityHidden(true)
             }
-            Text(pill.title).canvasFont(semibold: true).foregroundStyle(Color(web: theme.fg)).lineLimit(1)
+            Text(pill.title).canvasFont(semibold: true).foregroundStyle(Color(web: barGlass.colours["fg"] ?? theme.fg))
+                .lineLimit(1).truncationMode(.middle)
+                .accessibilityIdentifier("bar-pill-title")
+            if let detail = pill.detail {
+                // The host stays whole; the window's name gives way, in its middle (kayg,
+                // 2026-12-11: a long session name pushed the host out at 402 pt). Host
+                // names are short; one too long for the pill on its own still keeps its
+                // ends.
+                Text(detail).canvasFont().foregroundStyle(Color(web: barGlass.colours["fg2"] ?? theme.fg2))
+                    .lineLimit(1).truncationMode(.middle)
+                    .layoutPriority(2)
+                    .accessibilityIdentifier("bar-pill-detail")
+            }
         }
         .layoutPriority(1)
     }
@@ -289,13 +385,16 @@ struct AppShell<Page: View>: View {
             action?()
         } label: {
             Image(systemName: symbol).font(.system(size: 18, weight: .medium))
-                .foregroundStyle(Color(web: theme.fg))
+                .foregroundStyle(Color(web: barGlass.colours["fg"] ?? theme.fg))
                 .frame(width: 44, height: 44).contentShape(.rect)
         }
         .buttonStyle(.plain)
         .disabled(action == nil)
         .opacity(action == nil ? 0.35 : 1)
         .accessibilityLabel(label)
+        // The UI tests find the bar's own button by this: with the keyboard up, a query
+        // by the label "Hide keyboard" matched two buttons (#726, round 3).
+        .accessibilityIdentifier("bar-keyboard")
     }
 
     /// The card follows a sideways drag one-to-one, then settles by its velocity.
@@ -425,4 +524,21 @@ struct SidebarPan: UIGestureRecognizerRepresentable {
             return !sideways
         }
     }
+}
+
+private extension View {
+    /// The window pill's sideways swipe, only in front of a terminal. Elsewhere the pill
+    /// has no windows to step through, and a sideways drag on a root page stays the
+    /// sidebar's.
+    @ViewBuilder
+    func pillSwipe(_ enabled: Bool, step: @escaping (Bool) -> Void) -> some View {
+        if enabled { gesture(PillSwipe(step: step)) } else { self }
+    }
+}
+
+extension EnvironmentValues {
+    /// Where the shell's one bar starts, in screen points, or nil while it is not shown.
+    /// A page that cannot rely on the bar's safe-area inset reaching it (the terminal page,
+    /// inside a navigation stack with its bar hidden) keeps its content above this line.
+    @Entry var shellBarTop: CGFloat? = nil
 }
