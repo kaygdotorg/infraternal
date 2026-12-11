@@ -7535,6 +7535,8 @@ access (#341 B19).
        - **Known residual.** A hostile server can stage a reset that new
          devices accept and old devices never see. An optional kit signs a
          reset without the server.
+       - *Reset wait (owner, 2026-12-11 18:10 IST):* "3 days
+         (Recommended)". The reset waits 3 days.
 
 499. **A home box stays optional, and the recovery kit is required at first
      install (owner, 2026-12-11, #830, #801; follows D497, D491, D151):** kayg
