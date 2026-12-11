@@ -313,6 +313,8 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     services.console.inventory.onChange(refreshNavigation),
     mesh.onChange(refreshNavigation),
     services.console.appWindows?.onChange(refreshNavigation),
+    // The Secrets entry shows or hides with its source (secretsVisibility), and its vault rows follow the source's list.
+    services.secrets?.onChange(refreshNavigation),
   ];
   /**
    * The palette's box is read while it is open, for the card that grows out of it once it has closed. A pick made with a

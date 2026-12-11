@@ -4,7 +4,7 @@
  * and the item's field list (D455, D471): a menu per field, Show large and Show as QR behind a Reveal cover, the QR covering
  * itself when the app loses focus, the one-time code, and the edit keys (Escape cancels, Return saves).
  * It runs against the preview build, whose double supplies three invented vaults. A production build has no source and so no Secrets
- * section; the unit test `secrets.test.ts` holds the `unavailable` rule. Every value on screen here is invented.
+ * section; the unit test `secrets-hidden.test.ts` holds the rule that it shows only after a host answered. Every value on screen here is invented.
  */
 import { expect, test, type Page } from "playwright/test";
 
@@ -385,6 +385,21 @@ test("when the vaults stop being ready the item page empties and closes its view
   await page.evaluate(() => window.__tracerSecretsPreviewDouble!.setStatus("ready"));
   await expect(fieldRow(page, "Password")).toContainText("••••••••");
   expect(await pageMarkup(page)).not.toContain("example-mail-9f2c");
+});
+
+test("when the vaults become unavailable the Secrets windows close and the sidebar drops Secrets, with no unavailable page (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  // Each window is a region named by its place: "Secrets, Personal" (the vault) and "Personal, Mail" (the item).
+  const secretsWindows = page.getByRole("region", { name: /^(Secrets|Personal), / });
+  const sidebarSecrets = page.locator(".sh-sidebar").getByRole("treeitem", { name: "Secrets", exact: true });
+  await expect(secretsWindows).toHaveCount(2);
+  await expect(sidebarSecrets).toHaveCount(1);
+  await page.evaluate(() => window.__tracerSecretsPreviewDouble!.setStatus("unavailable"));
+  await expect(secretsWindows).toHaveCount(0);
+  await expect(sidebarSecrets).toHaveCount(0);
+  await expect(page.getByText("not available", { exact: false })).toHaveCount(0);
+  await expect(page.getByText("This secret is unavailable.")).toHaveCount(0);
 });
 
 test("a view already fading out goes at once when the vaults lock (#830)", async ({ page }) => {

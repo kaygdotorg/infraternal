@@ -9,8 +9,11 @@
  *   with Copy, Reveal, Show large, Show as QR, Edit and Delete; Reveal in the window shows every masked value; Edit turns the
  *   fields into inputs with Save and Cancel in the window's actions, on the page on a phone, and on Return and Escape.
  *
- * It reads a {@link VaultSource} only. A source that says `unavailable` hides the section, so a server without
- * vaults shows nothing and no placeholder data (see secrets-source.ts). Nothing here runs on a timer: the pages redraw
+ * It reads a {@link VaultSource} only. The section shows only once its source has said a host stores vaults for this account
+ * (`locked` or `ready`, {@link secretsVisibility}): while the real source still asks, and when it says `unavailable`, there is
+ * no Secrets entry, and a Secrets window already open (a link, a restored layout) closes instead of saying "not available".
+ * So a server without vaults, or one that cannot relay the owner calls yet (#830), shows nothing and no placeholder data
+ * (see secrets-source.ts). Nothing here runs on a timer: the pages redraw
  * when the source tells them it changed (a one-time-code row has its own 30-second clock, only while it is drawn).
  *
  * Secrets on screen: no value of a hidden field is in a list row, and a new item opens with every field masked. A "Show
@@ -38,11 +41,40 @@ import { SecretsMessage, itemByRef, vaultById, type Vault, type VaultItem, type 
 /** True in the preview build only (build.ts `define`); a production build drops every branch it guards. */
 declare const __CLUSTERS_PREVIEW__: boolean;
 
+/**
+ * Whether the Secrets section may show, read each time the shell builds its navigation. It shows from the first time the source
+ * is `locked` or `ready` (a host answered that it stores vaults) and stays while the source loads, locks or errs after that,
+ * so an unlock or a retry does not make the section blink. It never shows before that, so the first `loading` (the source still
+ * asking whether any host stores vaults) cannot flash an entry that then turns out to lead nowhere. It hides whenever the source
+ * says `unavailable`.
+ */
+export function secretsVisibility(source: VaultSource): () => boolean {
+  let answered = false;
+  return () => {
+    const state = source.status();
+    if (state === "locked" || state === "ready") answered = true;
+    return answered && state !== "unavailable";
+  };
+}
+
+/**
+ * Closes a Secrets window when its source says `unavailable`, now or later: the section is hidden then, and a window left open
+ * from a link or a restored layout would only say that Secrets are not available. The close waits for the mount to finish.
+ */
+function closeWhenUnavailable(context: ViewContext, source: VaultSource): () => void {
+  const check = (): void => {
+    if (source.status() === "unavailable") queueMicrotask(() => { if (!context.signal.aborted) context.close(); });
+  };
+  check();
+  return source.onChange(check);
+}
+
 /** Registers the section's three pages and their deep links: `#/secrets`, `#/secrets/vault/<id>`, `#/secrets/vault/<id>/<item>`. */
 export function registerSecrets(registry: WindowRegistry, source: VaultSource, toast: ToastController): void {
+  const visible = secretsVisibility(source);
   registry.register({
     section: "secrets", kind: "vaults", title: "Secrets", icon: lineIcon(ICONS.secrets), route: suffixRoute([]),
-    navigation: () => source.status() === "unavailable" ? undefined : "",
+    navigation: () => visible() ? "" : undefined,
     mount: (context) => mountList(context, source, toast, "vaults", ""),
   });
   registry.register({
@@ -269,7 +301,8 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
     if (kind === "items") { context.setTitle(vault?.name ?? "Vault", "Secrets"); heading(vault?.name ?? "Vault"); }
     status.textContent = state === "loading" ? "Loading your secrets…"
       : state === "locked" ? "Secrets are locked on this device."
-      : state === "unavailable" ? "Secrets are not available for this account."
+      // The window closes at once (closeWhenUnavailable); until then it says nothing.
+      : state === "unavailable" ? ""
         : state === "error" ? "Couldn’t load your secrets. Try again."
           : kind === "items" && !vault ? "This vault is unavailable."
             : kind === "items" && vault?.problem ? vault.problem
@@ -284,6 +317,7 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
     list.mark(!renaming && chosenOpen ? chosen : "");
   };
   const off = source.onChange(() => update());
+  const offUnavailable = closeWhenUnavailable(context, source);
   update();
   return {
     focus: list.focus,
@@ -297,7 +331,7 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
       chosenOpen = after.open;
       update(after.keys);
     },
-    dispose: () => { off(); list.dispose(); },
+    dispose: () => { off(); offUnavailable(); list.dispose(); },
   };
 }
 
@@ -443,7 +477,9 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
     heading(found?.item.name ?? "Secret");
     context.setIcon(lineIcon(found?.item.kind === "note" ? ICONS.note : ICONS.key));
     status.textContent = source.status() === "loading" ? "Loading this secret…"
-      : source.status() === "locked" ? "Secrets are locked on this device." : found ? "" : "This secret is unavailable.";
+      : source.status() === "locked" ? "Secrets are locked on this device."
+        // An unavailable source closes the window (closeWhenUnavailable); until then it says nothing.
+        : found || source.status() === "unavailable" ? "" : "This secret is unavailable.";
     status.hidden = status.textContent === "";
     if (found) {
       // The key is the item's reference, so another item (even one of the same name) starts masked and closes any open view.
@@ -473,11 +509,12 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
       : actions(found));
   }
   const off = source.onChange(render);
+  const offUnavailable = closeWhenUnavailable(context, source);
   render();
   if (draft && current()) {
     fields.startEdit("user");
     // A new login is filled in, not renamed: the caret goes to the username's value, not its field name.
     fields.root.querySelector<HTMLInputElement>(".ui-field-edit input.ui-field-input:not(.ui-field-name)")?.focus({ preventScroll: true });
   }
-  return { dispose: () => { off(); fields.dispose(); facts.dispose(); } };
+  return { dispose: () => { off(); offUnavailable(); fields.dispose(); facts.dispose(); } };
 }
