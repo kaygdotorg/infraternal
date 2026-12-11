@@ -34,14 +34,6 @@ export interface SettingsDependencies extends SettingsPanelContext {
   createSearchIndex?(): SearchIndex;
   open(target: WindowTarget, where?: WindowPlacement): void;
   refreshNavigation?(): void;
-  /** Present only when the shell can configure its phone tab list. */
-  readonly phoneBar?: {
-    readonly choices: readonly { id: string; title: string }[];
-    readonly defaults: readonly string[];
-    get(): readonly string[];
-    set(tabs: readonly string[]): void;
-    onChange?(refresh: () => void): () => void;
-  };
 }
 
 /**
@@ -115,74 +107,12 @@ const THEME_GROUPS = new Map([
   ["windows", "Window materials"], ["accent", "Accent colour"], ["fonts", "Fonts"],
 ]);
 
-/** The most tabs the phone's bar shows beside Settings. */
-const MAX_TABS = 4;
-
-/**
- * The phone's tab bar as two lists, Visible and Hidden (owner, 2026-12-04). A switch moves a place between them; dragging a row does too, and
- * inside Visible it also sets the order the bar shows. Visible holds at most {@link MAX_TABS}: a fifth never drops another silently, the change
- * is refused with one plain line that names a tab to turn off first. Offers only sections this phone bar can open. Built on the shared grouped
- * list (switch rows and touch or mouse drag live there); this function only decides what a move means.
- */
-function mountPhoneTabs(body: HTMLElement, bar: NonNullable<SettingsDependencies["phoneBar"]>): () => void {
-  /** The title of each place the bar can show, read live because a place may appear or go while the page is open. */
-  const titles = (): Map<string, string> => new Map(bar.choices.map(({ id, title }) => [id, title] as const));
-  /** The places in the bar now, in order: only places that exist, none twice, at most {@link MAX_TABS}. */
-  const visible = (): string[] => bar.get().filter((id, index, all) => titles().has(id) && all.indexOf(id) === index).slice(0, MAX_TABS);
-  /** The one plain line that says why a change was refused; empty when the last change went through. */
-  const note = document.createElement("div");
-  note.className = "ui-grouped-empty";
-  note.setAttribute("role", "status");
-  note.hidden = true;
-  /** Shows `line` as the page's one plain message; an empty line hides it. */
-  const say = (line: string): void => { note.textContent = line; note.hidden = line === ""; };
-  /** Says that Visible is full and names the last place in it as the one to turn off first. */
-  const full = (): void => {
-    const last = visible().at(-1);
-    say(`Visible is full. Turn off ${last ? titles().get(last) : "a tab"} first.`);
-  };
-  const list = createGroupedList({
-    label: "Tab bar", stage: body, onSelect() {},
-    onToggle(id, on) {
-      const now = visible();
-      if (on && now.length >= MAX_TABS) { full(); return false; }
-      say("");
-      bar.set(on ? [...now, id] : now.filter((tab) => tab !== id));
-    },
-    onReorder(id, { group, index }) {
-      const now = visible();
-      const rest = now.filter((tab) => tab !== id);
-      if (group === "hidden") { say(""); bar.set(rest); return; }
-      if (!now.includes(id) && rest.length >= MAX_TABS) { full(); return; }
-      say("");
-      bar.set([...rest.slice(0, index), id, ...rest.slice(index)]);
-    },
-  });
-  /** Draws both lists from the bar's current choice. */
-  const draw = (): void => {
-    const shown = visible();
-    const names = titles();
-    /** Builds a tab row with its current visibility and an accessible toggle label. */
-    const item = (id: string) => ({ id, title: names.get(id) ?? id, toggle: { on: shown.includes(id), label: `Show ${names.get(id) ?? id} in the tab bar` } });
-    const hidden = bar.choices.map(({ id }) => id).filter((id) => !shown.includes(id));
-    list.set([
-      { id: "visible", heading: "Visible", items: shown.map(item), empty: "No place is visible. Settings stays." },
-      { id: "hidden", heading: "Hidden", items: hidden.map(item), empty: "Every place is visible." },
-    ], list.selected || shown[0] || hidden[0] || "");
-  };
-  const off = bar.onChange?.(draw);
-  draw();
-  body.append(note, list.root);
-  return () => { off?.(); list.dispose(); note.remove(); };
-}
-
 /** Mounts supported Settings targets and publishes the same targets to the command palette. */
 export function registerSettings(registry: WindowRegistry, deps: SettingsDependencies): () => void {
   /** Reads live visibility from the product source, including account and server capability changes. */
   const available = (): Spot[] => spots(deps.rows.map()).filter(owned);
   let stopMeter: (() => void) | undefined;
   const meterListeners = new Set<() => void>();
-  const tabBarTarget = { section: "settings", kind: "tab-bar", ref: "" };
 
   /** Gives loading and empty states a short, plain reason. */
   const status = (body: HTMLElement, message: string): HTMLElement => {
@@ -238,10 +168,6 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
       }
       definitions.set("developer", developer);
       groups.push({ id: "developer", items: [{ id: "developer", title: "Developer", icon: ICONS.code }] });
-      if (deps.phoneBar) {
-        definitions.set("tab-bar", tabBarTarget);
-        groups.push({ id: "tab-bar", items: [{ id: "tab-bar", title: "Tab bar", icon: ICONS.gear }] });
-      }
       if (filter) filter.set(groups);
       else list.set(groups, list.selected);
     };
@@ -260,17 +186,6 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
     section: "settings", kind: "overview", title: "Settings", icon: ICONS.gear,
     route: suffixRoute([]), navigation: () => "", order: 0, mount: overview,
   });
-  if (deps.phoneBar) {
-    const bar = deps.phoneBar;
-    registry.register({
-      section: tabBarTarget.section, kind: tabBarTarget.kind, title: "Tab bar", icon: ICONS.gear, order: 95, phoneOnly: true,
-      route: suffixRoute(["tab-bar"]), navigation: () => "",
-      mount(context) {
-        context.setTitle("Tab bar", "Settings");
-        return { dispose: mountPhoneTabs(context.body, bar) };
-      },
-    });
-  }
   // What belongs to this device alone. The Home Screen guide is here for good: the nudge in an iPhone Safari tab can be dismissed, this cannot go away.
   registry.register({
     section: "settings", kind: "device", title: "This device", icon: ICON.device, order: 70,
@@ -423,7 +338,6 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
       ...(deps.extraPages ?? []).map((page) => entry(page.title, page.icon, page.target, "Settings")),
       entry("Developer", ICONS.code, { section: "settings", kind: "developer", ref: "" }, "Frame rate meter"),
       entry("Browser mesh peer", ICONS.code, { section: "settings", kind: "developer", ref: "" }, "Developer"),
-      ...(deps.phoneBar ? [entry("Tab bar", ICONS.gear, tabBarTarget, "Phone navigation")] : []),
     ];
   });
   /** Refreshes an open palette from the same source as the Settings overview. */

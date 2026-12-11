@@ -108,21 +108,9 @@ impl Software {
         data.extend_from_slice(&self.counter.to_be_bytes());
         data
     }
-    /// The ceremony a browser holding this authenticator runs: `options`, or the host's
-    /// `fallback_options` when only that one is for `rp_id` (as a browser refusing the parent
-    /// would). Fixtures made for the host keep registering on servers that offer the parent.
-    fn offer<'a>(&self, start: &'a Value) -> std::borrow::Cow<'a, Value> {
-        let rp = |options: &Value| options["publicKey"]["rp"]["id"] == self.rp_id;
-        if !rp(&start["options"]) && rp(&start["fallback_options"]) {
-            std::borrow::Cow::Owned(json!({"options": start["fallback_options"].clone()}))
-        } else {
-            std::borrow::Cow::Borrowed(start)
-        }
-    }
-    /// Answer a registration start from `origin` like a browser would: the offer for this
-    /// authenticator's RP ID, user verification as `uv` says, no attestation.
+    /// Answer a registration start from `origin` like a browser would: user verification as
+    /// `uv` says, no attestation, bound to this authenticator's RP ID.
     fn registration(&self, start: &Value, origin: &str, uv: bool) -> Value {
-        let start = &*self.offer(start);
         assert_eq!(
             start["options"]["publicKey"]["authenticatorSelection"]["residentKey"],
             "required"
@@ -4754,11 +4742,12 @@ async fn a_session_slide_and_a_socket_renewal_tell_the_extension_observer() {
     );
 }
 
-/// A parent passkey domain (D416 UI1, #580): the server at `a.example.test` registers and
-/// signs in passkeys for `example.test`, keeps that domain after a restart without the flag,
-/// and still refuses a ceremony whose page was another origin under the same domain.
+/// A parent passkey domain pinned by an earlier build (D416 UI1 before kayg's 2026-12-10
+/// own-address rule) keeps working, so nobody is locked out: the server at `a.example.test`
+/// signs in passkeys for `example.test` after a restart, and still refuses a ceremony whose
+/// page was a sibling address under the same domain (`b.example.test`).
 #[tokio::test]
-async fn a_parent_passkey_domain_signs_in_on_the_exact_origin_only() {
+async fn a_parent_pin_from_an_earlier_build_keeps_signing_in_and_refuses_siblings() {
     const A: &str = "https://a.example.test";
     let pool = SqlitePoolOptions::new()
         .test_before_acquire(false)
@@ -4766,9 +4755,8 @@ async fn a_parent_passkey_domain_signs_in_on_the_exact_origin_only() {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    let auth = Auth::for_server(pool.clone(), A, Some("example.test"))
-        .await
-        .unwrap();
+    // The fixed-RP-ID constructor stands in for the earlier build that offered the parent.
+    let auth = Auth::new(pool.clone(), "example.test", A).await.unwrap();
     *auth.key_prune.anchor.lock().unwrap() = (NOW, Instant::now());
     let token = auth.issue_setup_token(NOW).await.unwrap().to_string();
     let start = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
@@ -4787,8 +4775,12 @@ async fn a_parent_passkey_domain_signs_in_on_the_exact_origin_only() {
     )
     .await
     .unwrap();
+    sqlx::query("UPDATE server_settings SET passkey_rp_id='example.test' WHERE id=1")
+        .execute(&pool)
+        .await
+        .unwrap();
 
-    // Restarted without the flag: the first passkey froze `example.test`.
+    // Restarted by today's server: the pin keeps `example.test`.
     let auth = Auth::for_server(pool.clone(), A, None).await.unwrap();
     let start = auth.login_start(&user, NOW + 1).await.unwrap();
     assert_eq!(start["options"]["publicKey"]["rpId"], "example.test");
@@ -4827,8 +4819,7 @@ async fn a_parent_passkey_domain_signs_in_on_the_exact_origin_only() {
 }
 
 /// Start the owner's first registration on a fresh server at `origin` with no
-/// `--passkey-domain` (D416 UI1, "Browser decides"), returning the auth, the setup start and
-/// the owner's id and recovery words.
+/// `--passkey-domain`, returning the auth, the pool and the setup start.
 async fn unsettled_setup(origin: &str) -> (Auth, SqlitePool, Value) {
     let pool = SqlitePoolOptions::new()
         .test_before_acquire(false)
@@ -4872,93 +4863,106 @@ async fn stored_pin(pool: &SqlitePool) -> Option<String> {
         .unwrap()
 }
 
-/// A fresh server offers the parent first and the host as the fallback, under one ceremony.
-/// The browser takes the parent: the server pins it, drops the fallback, and signs in with
-/// it now and after a restart.
+/// A fresh server registers its first passkey for its own address and nothing else (kayg
+/// 2026-12-10), pins it, and signs in with it now and after a restart. Self-hosted and hosted
+/// addresses behave the same; neither start carries a second ceremony.
 #[tokio::test]
-async fn the_browser_takes_the_parent_and_the_server_pins_it() {
-    const A: &str = "https://a.example.test";
-    let (auth, pool, start) = unsettled_setup(A).await;
-    assert_eq!(start["options"]["publicKey"]["rp"]["id"], "example.test");
-    assert_eq!(
-        start["fallback_options"]["publicKey"]["rp"]["id"],
-        "a.example.test"
-    );
-    assert_eq!(stored_pin(&pool).await, None);
-    let mut software = Software::new();
-    software.rp_id = "example.test";
-    finish_owner(&auth, &start, &start, &software, A)
-        .await
-        .unwrap();
-    assert_eq!(stored_pin(&pool).await.as_deref(), Some("example.test"));
-    assert_eq!(
-        auth.offered_passkey_domains(),
-        ("example.test".to_owned(), None)
-    );
-
-    let user = str_field(&start, "user_id").to_owned();
-    for auth in [auth, Auth::for_server(pool.clone(), A, None).await.unwrap()] {
-        let login = auth.login_start(&user, NOW + 1).await.unwrap();
-        assert_eq!(login["options"]["publicKey"]["rpId"], "example.test");
-        let proof = software.login(&login, A, true);
-        auth.login_finish(str_field(&login, "ceremony"), proof, "phone", NOW + 1)
+async fn a_fresh_server_registers_for_its_own_address_and_pins_it() {
+    for (origin, host) in [
+        ("https://ssh.example.test", "ssh.example.test"),
+        (
+            "https://kayg.my.infraternal.cloud",
+            "kayg.my.infraternal.cloud",
+        ),
+    ] {
+        let (auth, pool, start) = unsettled_setup(origin).await;
+        assert_eq!(start["options"]["publicKey"]["rp"]["id"], host);
+        assert!(start.get("fallback_options").is_none(), "{start}");
+        assert_eq!(stored_pin(&pool).await, None);
+        let mut software = Software::new();
+        software.rp_id = host;
+        finish_owner(&auth, &start, &start, &software, origin)
             .await
             .unwrap();
+        assert_eq!(stored_pin(&pool).await.as_deref(), Some(host));
+        assert_eq!(auth.passkey_domain(), host);
+
+        let user = str_field(&start, "user_id").to_owned();
+        for auth in [
+            auth,
+            Auth::for_server(pool.clone(), origin, None).await.unwrap(),
+        ] {
+            let login = auth.login_start(&user, NOW + 1).await.unwrap();
+            assert_eq!(login["options"]["publicKey"]["rpId"], host);
+            let proof = software.login(&login, origin, true);
+            auth.login_finish(str_field(&login, "ceremony"), proof, "phone", NOW + 1)
+                .await
+                .unwrap();
+        }
     }
 }
 
-/// The browser refused the parent (a public suffix, say) and used the fallback with no extra
-/// tap: the server pins the host and signs in with it now and after a restart.
+/// kayg 2026-12-10: "passkeys are tied to the server's address and its childern". A server at
+/// `ssh.kayg.org` gets RP ID `ssh.kayg.org` (not `kayg.org`), and a ceremony whose page is a
+/// child (`a.ssh.kayg.org`) verifies, for a new passkey and for a sign-in. The parent, a
+/// sibling and a look-alike are refused.
 #[tokio::test]
-async fn the_browser_falls_back_to_the_host_and_the_server_pins_it() {
-    const A: &str = "https://a.example.test";
-    let (auth, pool, start) = unsettled_setup(A).await;
-    let fallback = json!({"options": start["fallback_options"]});
+async fn child_origins_are_accepted_and_parents_and_siblings_refused() {
+    const SERVER: &str = "https://ssh.kayg.org";
+    const CHILD: &str = "https://a.ssh.kayg.org";
+    let (auth, pool, start) = unsettled_setup(SERVER).await;
+    assert_eq!(start["options"]["publicKey"]["rp"]["id"], "ssh.kayg.org");
+    assert_eq!(auth.passkey_domain(), "ssh.kayg.org");
     let mut software = Software::new();
-    software.rp_id = "a.example.test";
-    finish_owner(&auth, &start, &fallback, &software, A)
+    software.rp_id = "ssh.kayg.org";
+    // The owner's passkey is made on a child page.
+    finish_owner(&auth, &start, &start, &software, CHILD)
         .await
         .unwrap();
-    assert_eq!(stored_pin(&pool).await.as_deref(), Some("a.example.test"));
-    assert_eq!(
-        auth.offered_passkey_domains(),
-        ("a.example.test".to_owned(), None)
-    );
-
+    assert_eq!(stored_pin(&pool).await.as_deref(), Some("ssh.kayg.org"));
     let user = str_field(&start, "user_id").to_owned();
-    for auth in [auth, Auth::for_server(pool.clone(), A, None).await.unwrap()] {
-        let login = auth.login_start(&user, NOW + 1).await.unwrap();
-        assert_eq!(login["options"]["publicKey"]["rpId"], "a.example.test");
-        let proof = software.login(&login, A, true);
-        auth.login_finish(str_field(&login, "ceremony"), proof, "phone", NOW + 1)
-            .await
-            .unwrap();
+    let mut at = NOW;
+    for (origin, accepted) in [
+        (SERVER, true),
+        (CHILD, true),
+        ("https://b.a.ssh.kayg.org", true),
+        ("https://kayg.org", false),
+        ("https://other.kayg.org", false),
+        ("https://badssh.kayg.org", false),
+        ("http://a.ssh.kayg.org", false),
+        ("https://a.ssh.kayg.org:8443", false),
+    ] {
+        at += 1;
+        let login = auth.login_start(&user, at).await.unwrap();
+        let proof = software.login(&login, origin, true);
+        let result = auth
+            .login_finish(str_field(&login, "ceremony"), proof, "phone", at)
+            .await;
+        assert_eq!(result.is_ok(), accepted, "{origin}");
     }
 }
 
-/// A proof bound to neither offered domain, or answering neither offered challenge, pins
-/// nothing and creates no account.
+/// A proof bound to the parent (what "immediate parent" used to offer) or to a sibling hosted
+/// account is refused: it pins nothing and creates no account.
 #[tokio::test]
-async fn a_proof_for_neither_offered_domain_is_refused() {
-    const A: &str = "https://a.example.test";
-    let (auth, pool, start) = unsettled_setup(A).await;
-    let mut software = Software::new();
-    software.rp_id = "other.test";
-    assert!(
-        finish_owner(&auth, &start, &start, &software, A)
-            .await
-            .is_err()
-    );
-    // Right domain, but the challenge of the other ceremony (no fallback to pick from).
-    let (auth, pool2, start2) = unsettled_setup(A).await;
-    software.rp_id = "a.example.test";
-    let primary_only = json!({"options": start2["options"].clone()});
-    assert!(
-        finish_owner(&auth, &start2, &primary_only, &software, A)
-            .await
-            .is_err()
-    );
-    for pool in [pool, pool2] {
+async fn a_proof_for_a_parent_or_sibling_domain_is_refused() {
+    for (origin, other) in [
+        ("https://ssh.example.test", "example.test"),
+        ("https://kayg.my.infraternal.cloud", "my.infraternal.cloud"),
+        (
+            "https://kayg.my.infraternal.cloud",
+            "not-kayg.my.infraternal.cloud",
+        ),
+    ] {
+        let (auth, pool, start) = unsettled_setup(origin).await;
+        let mut software = Software::new();
+        software.rp_id = other;
+        assert!(
+            finish_owner(&auth, &start, &start, &software, origin)
+                .await
+                .is_err(),
+            "{origin} {other}"
+        );
         assert_eq!(stored_pin(&pool).await, None);
         let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
             .fetch_one(&pool)
@@ -4968,30 +4972,40 @@ async fn a_proof_for_neither_offered_domain_is_refused() {
     }
 }
 
-/// A server with an owner-named domain, or a two-label host, offers one domain only.
+/// `--passkey-domain` may restate the server's own host and nothing wider: a hosted server
+/// told to use the hosted zone does not start.
 #[tokio::test]
-async fn a_named_domain_or_two_label_host_offers_no_fallback() {
-    let (_, _, named) = {
-        let pool = SqlitePoolOptions::new()
+async fn the_flag_cannot_widen_the_passkey_domain() {
+    const KAYG: &str = "https://kayg.my.infraternal.cloud";
+    let fresh = || async {
+        SqlitePoolOptions::new()
             .test_before_acquire(false)
             .max_connections(1)
             .connect("sqlite::memory:")
             .await
-            .unwrap();
-        let auth = Auth::for_server(
-            pool.clone(),
-            "https://a.example.test",
-            Some("a.example.test"),
-        )
+            .unwrap()
+    };
+    let auth = Auth::for_server(fresh().await, KAYG, Some("kayg.my.infraternal.cloud"))
         .await
         .unwrap();
-        let token = auth.issue_setup_token(NOW).await.unwrap().to_string();
-        let start = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
-        (auth, pool, start)
-    };
-    assert_eq!(named["options"]["publicKey"]["rp"]["id"], "a.example.test");
-    assert!(named.get("fallback_options").is_none());
-    let (_, _, short) = unsettled_setup("https://example.test").await;
-    assert_eq!(short["options"]["publicKey"]["rp"]["id"], "example.test");
-    assert!(short.get("fallback_options").is_none());
+    assert_eq!(auth.passkey_domain(), "kayg.my.infraternal.cloud");
+    for named in ["my.infraternal.cloud", "infraternal.cloud"] {
+        assert!(matches!(
+            Auth::for_server(fresh().await, KAYG, Some(named)).await,
+            Err(Error::PasskeyDomain(
+                PasskeyDomainRefusal::NotOwnAddress { .. }
+            ))
+        ));
+    }
+    assert!(matches!(
+        Auth::for_server(
+            fresh().await,
+            "https://ssh.example.test",
+            Some("example.test")
+        )
+        .await,
+        Err(Error::PasskeyDomain(
+            PasskeyDomainRefusal::NotOwnAddress { .. }
+        ))
+    ));
 }

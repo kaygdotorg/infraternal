@@ -14,8 +14,6 @@ enum TerminalKey: CaseIterable, Hashable {
     var word: String? {
         switch self {
         case .escape: "esc"
-        case .control: "ctrl"
-        case .option: "opt"
         case .pipe: "|"
         case .tilde: "~"
         case .slash: "/"
@@ -24,10 +22,14 @@ enum TerminalKey: CaseIterable, Hashable {
         }
     }
 
-    /// The system symbol the key shows when it has no word.
+    /// The system symbol the key shows when it has no word. ctrl and opt show the control
+    /// and option symbols (the web tray's glyphs), at the same size as every other symbol key;
+    /// their labels still speak the words (kayg, 2026-12-11, #726).
     var symbol: String? {
         switch self {
         case .tab: "arrow.right.to.line"
+        case .control: "control"
+        case .option: "option"
         case .up: "arrow.up"
         case .down: "arrow.down"
         case .left: "arrow.left"

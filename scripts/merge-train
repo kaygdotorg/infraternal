@@ -66,8 +66,12 @@ ISSUE = re.compile(r"(?<![\w/])#(\d+)\b")
 # `docs/operations/nix-package.md`), `contracts/*.md` (read by tests), crate READMEs pulled in with
 # `include_str!`, `THIRD_PARTY_NOTICES.md` (shipped by the tracer build), `docs/PROCESS.md` (read
 # by a script test) and the vendored crates' READMEs. `test-merge-train.py` scans the repository
-# for code that names a Markdown file and fails when one of them matches this list.
-DOCS = re.compile(r"DECISIONS\.md|docs/(design|verification|perf|reviews|proposals|upstream|operations)/.+\.md\Z")
+# for code that names a Markdown file and fails when one of them matches this list. The top-level
+# `CLAUDE.md` and `AGENTS.md` are instructions for AI agents and `research/**/*.md` are papers and
+# reports; nothing builds, tests or lints them. Only those two top-level files count: a file of the
+# same name deeper in the tree is not on the list.
+DOCS = re.compile(r"DECISIONS\.md|CLAUDE\.md|AGENTS\.md|research/.+\.md\Z"
+                  r"|docs/(design|verification|perf|reviews|proposals|upstream|operations)/.+\.md\Z")
 # Build inputs inside the folders above.
 NOT_DOCS = re.compile(r"docs/operations/(deploy|nix-package|app-window-owner-test)\.md\Z")
 

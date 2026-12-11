@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * Three edges of the shared shell that a measured detail pass found off (#580 comment 132910, items 12, 11 and 7; fixed on #691):
- * - on the Solid background the phone drawer is the sidebar's own tone, fully opaque: no page shows through it (D488). The
- *   gradient, shader and picture looks keep their glass;
+ * - the phone's sidebar is the sidebar's own tone, fully opaque: no page shows through it (D488). Since the slide-over (D487) it lies
+ *   under the page on every look, so no look blurs it, and the gradient and shader looks fill it with their opaque base colour: their
+ *   see-through tint let the wallpaper show beside the page card (kayg, 2026-12-11, #691: "wtf is this gap?");
  * - no window passes the edge of its column or of the screen: a terminal beside a page ended at x 1441 in a 1440 px window,
  *   because the seam between columns took a pixel the window did not give back;
  * - a list row that wraps keeps the space above and below that its one-line form has: a rule sentence that wrapped on a phone
@@ -40,11 +41,11 @@ async function pickBackground(page: Page, look: "Solid" | "Gradient"): Promise<v
   }
 }
 
-/** The drawer's fill alpha and backdrop filter, once it is open and its motion has ended. */
+/** The sidebar's fill alpha and backdrop filter, once the slide-over is open and the page has come to rest beside it. */
 async function drawer(page: Page): Promise<{ alpha: number; blur: string }> {
-  await page.getByRole("button", { name: "Show sidebar" }).click({ timeout: 10_000 });
+  await page.locator(".sh-dock").getByRole("button", { name: /^Show sidebar/ }).click({ timeout: 10_000 });
   await expect(page.locator(".sh-root[data-phone-sidebar]")).toBeAttached();
-  await expect.poll(() => page.evaluate(() => getComputedStyle(document.querySelector(".sh-root .sh-sidebar")!).transform)).toBe("none");
+  await expect.poll(() => page.evaluate(() => document.getAnimations().filter((animation) => animation.playState === "running").length)).toBe(0);
   return page.evaluate(() => {
     const style = getComputedStyle(document.querySelector(".sh-root .sh-sidebar")!);
     // A computed colour ends in "/ a)" only when it is not opaque.
@@ -53,17 +54,18 @@ async function drawer(page: Page): Promise<{ alpha: number; blur: string }> {
   });
 }
 
-test("on Solid the phone drawer is the sidebar's tone with nothing showing through, and Gradient keeps its glass", async ({ browser }) => {
+// The slide-over (D487, kayg 2026-12-09) puts the sidebar UNDER the page, not over it: no page can show through, so no look blurs it.
+// Solid is the sidebar's own opaque tone (D488). On Gradient the look's see-through tint let the still wallpaper show beside the page
+// card's moving copy of it, a band that read as a gap (kayg, 2026-12-11, #691), so there it is opaque too: the look's base colour.
+test("the phone's sidebar is opaque with no glass on Solid and on Gradient: it lies under the page", async ({ browser }) => {
   const page = await pageFor(browser, 393, 852);
   await open(page, "#/settings/themes");
   await pickBackground(page, "Solid");
-  expect(await drawer(page), "Solid: an opaque drawer and no blur (D488)").toEqual({ alpha: 1, blur: "none" });
+  expect(await drawer(page), "Solid: an opaque sidebar and no blur (D488)").toEqual({ alpha: 1, blur: "none" });
 
   await open(page, "#/settings/themes");
   await pickBackground(page, "Gradient");
-  const glass = await drawer(page);
-  expect(glass.alpha, "Gradient: the drawer stays glass").toBeLessThan(1);
-  expect(glass.blur).not.toBe("none");
+  expect(await drawer(page), "Gradient: also opaque, with no blur").toEqual({ alpha: 1, blur: "none" });
   await page.context().close();
 });
 

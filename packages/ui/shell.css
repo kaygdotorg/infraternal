@@ -21,6 +21,7 @@
 /* ---- Drag shield (drag-shield.ts): one clear sheet takes the pointer during a drag ------------------------------ */
 .ui-drag-shield { position: fixed; z-index: 2147483647; inset: 0; touch-action: none; -webkit-user-select: none; user-select: none; }
 
+/* @shared grouped-list { */
 /* ---- Grouped list (grouped-list.ts) ---------------------------------------------------------------------------- */
 .ui-grouped-list { display: flex; flex-direction: column; gap: var(--sh-group-gap, 1rem); }
 .ui-grouped-section { display: flex; flex-direction: column; }
@@ -71,6 +72,7 @@
 
 /* ---- One tint under every part of a row (carried over from the J1472 study) ------------------------------------ */
 .ui-list-tint { isolation: isolate; }
+/* } @shared grouped-list */
 
 /* ---- Item capsule (toolbar-capsule.ts): the header's own pill and buttons -------------------------------------- */
 .ui-capsule[hidden] { display: none; }
@@ -82,19 +84,6 @@
 
 /* ---- Flat window: the shared window card without elevation ------------------------------------------------------ */
 .ui-window[data-flat] { box-shadow: none; }
-
-/* ---- Floating tab bar: the capsule tabs across a phone's bar. Every tab is labelled (J1524 section 14). --------- */
-/* Each tab is as wide as its label and shares what is left, with a full touch target; the selected mark behind it
-   glides between them (capsule-tabs.ts). */
-.sh-tabbar .ui-tabs { display: flex; flex: 1; min-width: 0; gap: 0; padding: 0; background: transparent; }
-.sh-tabbar .ui-tabs-capsule { top: 0; bottom: 0; background: color-mix(in oklab, var(--fg) 11%, transparent); box-shadow: none; }
-.sh-tabbar .ui-tab { flex: 1 1 0; flex-direction: column; justify-content: center; height: var(--sh-tab-height, 3rem); min-width: 2.75rem; padding: 0; }
-.sh-tabbar .ui-tabs[data-compact] .ui-tab[aria-selected] { padding: 0; }
-.sh-tabbar .ui-tab svg { width: var(--sh-tab-icon, 1.5rem); height: var(--sh-tab-icon, 1.5rem); stroke-width: 1.5; }
-.sh-tabbar .ui-tab[aria-selected="true"], .sh-tabbar .ui-tab[aria-selected="true"] svg { color: var(--accent); }
-/* Icons only: the name is the tab's accessible name and its tooltip. */
-.sh-tabbar .ui-tab > span { display: none; }
-
 
 /* ---- Accent picker (accent-picker.ts, from the J1472 study) ----------------------------------------------------- */
 .ui-accent { min-inline-size: 0; margin: 0; padding: var(--sh-space-12, 0.75rem); border: 0; }

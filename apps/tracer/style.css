@@ -657,10 +657,21 @@ button { color: inherit; }
 .keybar button { isolation: isolate; }
 .keybar button::before { content: ""; position: absolute; z-index: -1; inset: 0.25rem; border-radius: 50%; background: transparent; transition: background-color var(--t-press) ease; }
 .keybar .key-word { font: var(--fw-title) var(--ui-size-body)/1 var(--font-ui); letter-spacing: 0.01em; }
-/* Armed modifiers use a soft fill; locked modifiers add a small dot as a second cue. */
-.keybar button[data-mod-state="armed"], .keybar button[data-mod-state="locked"] { color: var(--accent); }
-.keybar button[data-mod-state="armed"]::before, .keybar button[data-mod-state="locked"]::before { background: var(--accent-soft); }
-.keybar button[data-mod-state="locked"]::after { content: ""; position: absolute; right: 0.5rem; bottom: 0.5rem; width: 0.3125rem; height: 0.3125rem; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--overlay); }
+/* A held modifier (armed or locked) sits on the app's selected look, the capsule tabs' raised thumb (packages/ui .ui-tabs-capsule:
+   the opaque card fill, a 1 px hairline ring, a soft shadow), with its word in the text colour; a locked one adds a small dot as a
+   second cue. The thumb is inset as the selection layer is (1 px at the sides, 4 px above and below), so it is a pill.
+   kayg, 2026-12-10, on the old accent word on an accent-soft circle: "wtf is that ctrl selection pill?" (#726). */
+.keybar button[data-mod-state="armed"]::before, .keybar button[data-mod-state="locked"]::before {
+  inset: 0.25rem 0.0625rem; border-radius: var(--r-pill); background: var(--overlay-solid);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.14), 0 0 0 1px var(--overlay-line);
+}
+/* ctrl and opt are 56 px wide, not 48, so their held capsule is a pill (54 x 40 px) and not a rounded square: kayg, 2026-12-11,
+   "widen the held capsule into a pill" (#726). The extra 8 px each is the row's only cost; every other key keeps its 48 px slot.
+   Their press layer takes the same pill, so a tap does not flash an oval. */
+.keybar button[data-mod] { width: 3.5rem; border-radius: var(--r-pill); }
+.keybar button[data-mod]::before { border-radius: var(--r-pill); }
+/* The locked dot sits under the word, inside the capsule; at the corner it straddled the capsule's edge. */
+.keybar button[data-mod-state="locked"]::after { content: ""; position: absolute; left: calc(50% - 0.15625rem); bottom: 0.375rem; width: 0.3125rem; height: 0.3125rem; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--overlay); }
 .keybar button[data-pressed="true"] { color: var(--accent); }
 .keybar button[data-pressed="true"]::before { background: var(--accent-soft); }
 /* A canvas-row key that does nothing right now draws its icon in the shared disabled colour (TASTE 56, #853), not a 35% fade

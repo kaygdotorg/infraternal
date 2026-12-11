@@ -77,11 +77,11 @@ test("on a phone a vault's window bar has a + at its right end that starts a new
   await open(page, "#/secrets/vault/personal");
   const add = page.locator(".sh-accessory").getByRole("button", { name: "New login" });
   await expect(add).toBeVisible();
-  // At the right end: nothing visible sits to the right of it except Close, which D487 moves into the pill's menu.
+  // At the right end of the window bar: since D487 moved Close into the pill's menu, nothing in the bar sits to its right.
   const bar = page.locator(".sh-accessory");
   const buttons = await bar.locator("button:visible").evaluateAll((all) => all.map((button) => ({ label: button.getAttribute("aria-label"), right: button.getBoundingClientRect().right })));
   const after = buttons.filter((button) => button.right > buttons.find((entry) => entry.label === "New login")!.right).map((button) => button.label);
-  expect(after).toEqual(["Close window"]);
+  expect(after).toEqual([]);
   await add.tap();
   await expect(page).toHaveURL(/#\/secrets\/item\/personal\/%2Bnew$|#\/secrets\/vault\/personal\/(%2B|\+)new$/);
   await expect(page.getByLabel("Value of Username")).toBeFocused();

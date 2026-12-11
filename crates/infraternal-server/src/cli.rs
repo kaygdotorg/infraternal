@@ -622,7 +622,7 @@ fn server_input_fields() -> Vec<(String, JsonSchema)> {
         (
             "passkey_domain".to_owned(),
             JsonSchema::string(
-                "Domain the passkeys belong to: the address's host or a domain above it, such as example.org for https://ssh.example.org. Every page under it can offer the same passkey. Fixed once the first passkey exists.",
+                "Domain the passkeys belong to. Only the address's own host is accepted, such as ssh.example.org for https://ssh.example.org, which is also what the server uses without it.",
             ),
         ),
         (

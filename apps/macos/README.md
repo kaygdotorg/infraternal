@@ -43,6 +43,19 @@ shows "Signed in · no peer path yet", as on the iPhone.
 - `App/`: the Mac's views, and `MacSystem.swift` for its system calls.
 - `../../ios/Shared/DeviceName.swift`: the host-name rule shared with the iPhone app.
 
+## Another app's identity
+
+Auto-type keys its per-app rules on who an app really is (#888). That identity
+comes from the running code's signature, never from the bundle id in its
+`Info.plist`, which any program can claim. `Core/CodeIdentity.swift` decides it
+and `App/MacCodeIdentity.swift` asks the Security framework: the signature is
+checked against Apple's anchor, then against a Developer ID or Mac App Store
+certificate, and only then are its signing identifier and Team ID read. The
+answer is `apple:<signing id>`, `team:<Team ID>:<signing id>`, or no usable
+identity for unsigned and ad hoc programs, a failed check, a program with no
+bundle and a shared interpreter runtime. `scripts/macos-code-identity-check`
+runs it against real processes on a Mac.
+
 ## The command in Terminal
 
 **Add infraternal to Terminal** links `~/.local/bin/infraternal` to the installed

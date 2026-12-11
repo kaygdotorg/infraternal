@@ -975,6 +975,8 @@ rust_lane_scripts_checks() {
     rust_run_gate "fixed test waits" python3 scripts/verify.d/diff-practices.py sleeps "${VERIFY_QUICK_BASE:-origin/dev}"
     # The owner's standing rule "no middle dots anywhere" (TASTE, 2026-12-09, #691): whole-repo, about a second.
     rust_run_gate "no middle dots" python3 scripts/verify.d/no-middle-dot.py
+    # The first-anchor contract's vectors are the generator's exact output (#897 FA1); stdlib only, under a second.
+    rust_run_gate "first-anchor vectors" python3 contracts/vectors/first-anchor/test_generate.py
     if [[ "$mode" == final ]]; then
         rust_run_gate "nightly browser suite reporter" test_nightly_browser_reporter
         # The nightly `up` join proof on compute01 (#580): its decisions and root-script invariants, no host.

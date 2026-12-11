@@ -102,7 +102,7 @@ enum AccentRepair {
     }
 
     /// A colour in OKLab.
-    private static func oklab(_ c: RGB) -> (l: Double, a: Double, b: Double) {
+    static func oklab(_ c: RGB) -> (l: Double, a: Double, b: Double) {
         let r = linear(Double(c.r) / 255), g = linear(Double(c.g) / 255), b = linear(Double(c.b) / 255)
         let l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
         let m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
@@ -113,7 +113,7 @@ enum AccentRepair {
     }
 
     /// OKLab back to clipped eight-bit sRGB.
-    private static func srgb(l lightness: Double, a: Double, b: Double) -> RGB {
+    static func srgb(l lightness: Double, a: Double, b: Double) -> RGB {
         let l = pow(lightness + 0.3963377774 * a + 0.2158037573 * b, 3)
         let m = pow(lightness - 0.1055613458 * a - 0.0638541728 * b, 3)
         let s = pow(lightness - 0.0894841775 * a - 1.291485548 * b, 3)

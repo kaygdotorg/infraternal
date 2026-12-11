@@ -536,3 +536,79 @@ private struct WindowStyle: UIViewRepresentable {
         }
     }
 }
+
+/// Glass whose text reads at 4.5:1 over whatever the app can put behind it, from the web's
+/// shared solver (`GlassSolver`, #726 Q-GLASS-DARK).
+///
+/// TASTE (taste/look.md, owner 2026-11-20, #448): contrast on glass comes from the text
+/// colour first, then from more tint inside the look's range, and glass that still cannot
+/// reach 4.5:1 is the theme's solid card. The system glass alone does not hold that: over
+/// the default Aurora it showed the gradient's bright colours, and even full-strength text
+/// measured 3.19 to 4.42:1 in 15 of the 16 dark themes.
+///
+/// What can be behind a surface at the top of a page is the account's background and the
+/// app's own rows scrolling under it (their card overlay over that background). The range
+/// covers both, so one answer holds at every scroll position: nothing is sampled while
+/// scrolling, and nothing can flicker. The answer only changes with the theme or the
+/// background, and then it cross-fades.
+enum SolvedGlass {
+    /// Answers by theme and background: the solver walks opacities and lightness, which is
+    /// too much to redo on each keystroke that redraws the field.
+    @MainActor private static var answers: [String: GlassSolver.Solution] = [:]
+
+    /// The glass for a surface over `paint` in `theme`, starting from no tint of our own
+    /// (the system glass as it is). `terminal` adds what a terminal can put behind it (the
+    /// bar floats over terminal pages): the web's `themedBackdrop`, the page colour and each
+    /// of the theme's text and terminal colours as a block covering a fifth of the glass.
+    @MainActor static func solution(theme: AppLook.Theme, paint: BackgroundPaint,
+                                    terminal: Bool = false) -> GlassSolver.Solution {
+        let colours = paint.colours
+        let key = theme.id + "|" + theme.accent + "|" + (terminal ? "t|" : "") + colours.joined()
+        if let known = answers[key] { return known }
+        let rows = SecondaryText.surfaces(overlay: theme.card.overlay, over: colours)
+        let blocks = terminal
+            ? [theme.bg] + ([theme.fg] + theme.ansi + theme.bright).map { GlassSolver.mix(theme.bg, $0, 0.2) }
+            : []
+        let answer: GlassSolver.Solution
+        if let range = GlassSolver.range(of: colours + rows + blocks) {
+            answer = GlassSolver.solve(
+                tint: theme.glassTint, nominal: 0, lighter: theme.dark,
+                roles: GlassSolver.roles(fg: theme.fg, fg2: theme.fg2, fg3: theme.fg3, bg: theme.bg,
+                                         accent: theme.accent, ok: theme.ok, ansi: theme.ansi),
+                range: range, fills: GlassSolver.fills(fg: theme.fg, accent: theme.accent))
+        } else {
+            answer = GlassSolver.Solution(alpha: 0, colours: [:], solid: false)
+        }
+        if answers.count > 64 { answers.removeAll() }
+        answers[key] = answer
+        return answer
+    }
+}
+
+/// Draws a surface as solved glass: the theme's tint at the solved opacity over the
+/// system glass, so the colour under the text is what the solver measured. The solid
+/// answer is the same fill at full opacity, which covers the glass completely; it is one
+/// view either way, so a field keeps its focus and the change cross-fades.
+struct SolvedGlassSurface<S: Shape>: ViewModifier {
+    /// The solver's answer.
+    let solution: GlassSolver.Solution
+    /// The theme's glass tint, `#rrggbb`.
+    let tint: String
+    /// The surface's outline.
+    let shape: S
+
+    /// The tint under the content, then the interactive system glass behind both.
+    func body(content: Content) -> some View {
+        content
+            .background(shape.fill(Color(web: tint).opacity(solution.alpha)))
+            .glassEffect(.regular.interactive(), in: shape)
+            .animation(.easeInOut(duration: 0.2), value: solution)
+    }
+}
+
+extension View {
+    /// Draws this view on glass solved for 4.5:1 (`SolvedGlass`), in `shape`.
+    func solvedGlass<S: Shape>(_ solution: GlassSolver.Solution, tint: String, in shape: S) -> some View {
+        modifier(SolvedGlassSurface(solution: solution, tint: tint, shape: shape))
+    }
+}

@@ -12,6 +12,7 @@
 /// another host is not in the census, so the app remembers which host it opened it on for
 /// as long as the app runs.
 
+import os
 import SwiftUI
 
 /// Where the Console's navigation stack can go.
@@ -75,7 +76,10 @@ struct PhoneConsole: View {
             .canvasTitle("Console")
             .navigationDestination(for: ConsoleRoute.self) { route in
                 switch route {
-                case .terminal(let id): PhoneTerminal(model: model, places: places, keys: keys, wanted: id)
+                case .terminal(let id):
+                    PhoneTerminal(model: model, keys: keys, wanted: id) { forward in
+                        if let next = model.neighbour(of: model.selected, forward: forward) { path = [.terminal(next)] }
+                    }
                 }
             }
         }
@@ -212,26 +216,30 @@ struct PhoneConsole: View {
     }
 }
 
-/// One terminal, full screen: the session's name over its host in the title, and the
-/// system keyboard with the terminal's own traits.
+/// One terminal, full screen, with the system keyboard and the terminal's own traits. Its
+/// name, host and actions are in the one bar's window pill (`terminalPage`).
 struct PhoneTerminal: View {
     /// The signed-in Console that owns the connection and the screen.
     @ObservedObject var model: NativeConsoleModel
-    /// Which host each terminal was opened on, for the title.
-    @ObservedObject var places: ConsolePlaces
     /// The key row on the keyboard, with its held modifiers.
     let keys: TerminalKeys
     /// The session this page was opened for; nil shows whichever the server selects next.
     let wanted: String?
+    /// Steps to the next window (true) or the previous one (false), from the terminal's
+    /// two-finger swipe.
+    let step: (Bool) -> Void
     /// The theme's page colour behind the terminal.
     @Environment(\.appTheme) private var theme
+    /// The two-finger swipe on the terminal, kept for the view's life.
+    @State private var swipe = TwoFingerWindowSwipe(step: { _ in })
 
-    /// The terminal view with its insets, title and key row.
+    /// The terminal view with its insets and key row.
     var body: some View {
-        let server = consoleServerName(model.origin)
         let id = model.selected
         NativeTerminalSurface(screen: model.screen, input: model.input, resize: model.resize) { view in
             keys.attach(to: view, theme: theme)
+            swipe.step = step
+            swipe.attach(to: view)
             // The theme's page, text and sixteen ANSI colours, as the web terminal draws them.
             view.clearColor = AppLook.metalColour(theme.bg)
             view.colours = TerminalColours(ink: AppLook.inkColour(theme.fg), page: AppLook.inkColour(theme.bg),
@@ -263,50 +271,32 @@ struct PhoneTerminal: View {
                 // part way leaves the shown terminal as it was.
                 if let wanted, model.selected != wanted { model.select(wanted) }
             }
-            .navigationTitle(id.map(consoleSessionName) ?? "Terminal")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .principal) {
-                    // The session's name over its host: two lines, never one joined string.
-                    VStack(spacing: 0) {
-                        Text(id.map(consoleSessionName) ?? "Terminal").canvasFont(semibold: true)
-                        if let id {
-                            Text(places.host(of: id, server: server)).canvasFont(.footnote)
-                                .secondaryText()
-                        }
-                    }
-                    .lineLimit(1)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityAddTraits(.isHeader)
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu("More", systemImage: "ellipsis") {
-                        if model.sessions.count > 1 {
-                            Section(heading: "Terminals on \(server)") {
-                                ForEach(model.sessions, id: \.self) { other in
-                                    Button(consoleSessionName(other), systemImage: other == id ? "checkmark" : "terminal") {
-                                        model.select(other)
-                                    }
-                                }
-                            }
-                        }
-                        Button("New terminal", systemImage: "plus") {
-                            places.opening(on: server)
-                            model.open(host: nil)
-                        }
-                        .disabled(!model.connected)
-                        Button("Paste", systemImage: "doc.on.clipboard") {
-                            if let text = UIPasteboard.general.string { model.input(Data(text.utf8)) }
-                        }
-                        .disabled(!model.ready)
-                    }
-                    .tint(nil)
-                }
-            }
+            .terminalPage(title: id.map(consoleSessionName) ?? "Terminal")
     }
 }
 
 extension View {
+    /// A terminal page's chrome: no top bar at all (#726, D487).
+    ///
+    /// kayg, 2026-12-10: "why is the top area a band instead of it being just pills/buttons
+    /// floating over text?" The page had the system navigation bar with the session's name
+    /// and host as a title and a More menu. D487 already makes the one bottom bar's window
+    /// pill the page bar, as on the web phone, which has no top bar: the pill shows the
+    /// session and its host, its menu holds the other terminals and what More held, and
+    /// it rides on the keyboard while typing. Back is the system's back swipe, or the
+    /// pill menu's Back to Console. The title stays for VoiceOver and the back gesture's
+    /// label. A row of floating controls on top (D487's rejected C) would be a change to
+    /// the decision, so it is not drawn here.
+    ///
+    /// The page keeps its rows clear of the bar (KEEP_CLEAR, as on the web): it measures how
+    /// far it reaches under the bar and adds that much to its own safe area, so the bar's
+    /// inset does not have to reach it through the navigation stack (round 1 measured that
+    /// it does not: the rows ran 58 pt under the bar, 50 with the keyboard up). Measured,
+    /// not a constant, so the padding falls to 0 if the inset ever does arrive.
+    func terminalPage(title: String) -> some View {
+        modifier(TerminalPageChrome(title: title))
+    }
+
     /// Runs the Console's connection while the app is active, the same lifecycle the
     /// shared `NativeConsole` gives the Mac: restore and keep the session, follow the
     /// network route, relink when this iPhone’s enrollment changes (D427), and keep the
@@ -325,5 +315,153 @@ extension View {
         .task(id: phase == .active) {
             if phase == .active { await model.monitorPath() }
         }
+    }
+}
+
+/// Keeps the system's edge swipe back on a page whose navigation bar is hidden (#726).
+///
+/// A navigation controller refuses its interactive pops while its bar is hidden, so the
+/// terminal page (`terminalPage`, no top bar) lost the way back that every other pushed
+/// page has. Placed behind such a page, this invisible view stands a proxy in as the
+/// delegate of both pop gestures (from the edge, and from anywhere on the page) while the
+/// page is in a window, letting a swipe begin whenever there is a page to go back to, and
+/// gives each gesture its own delegate back when the last such page leaves. Nothing else
+/// about the gestures changes: the system still runs
+/// the pop, its animation and its cancel.
+///
+/// A view, not a controller: a view always learns when it joins or leaves a window, and
+/// finds the navigation controller up its responder chain (checked on the Simulator: the
+/// chain runs through NavigationStackHostingController to the stack's
+/// UINavigationController). A page swapped for the next window (Q-PILL-TERM) can join
+/// before the old one leaves, so pages share one proxy and count themselves in and out.
+///
+/// Rejected: a transparent, empty navigation bar (it still takes the top of the page and
+/// its back button would float there, D487's rejected C), and a swipe of our own (it
+/// would not match the system's tracking or its cancel).
+private struct BackSwipeKeeper: UIViewRepresentable {
+    /// The invisible view.
+    func makeUIView(context: Context) -> Keeper { Keeper() }
+    /// Nothing to update.
+    func updateUIView(_ view: Keeper, context: Context) {}
+
+    /// Joins the pop gesture's proxy while the page is in a window.
+    final class Keeper: UIView {
+        /// The gestures this page counted itself into, while it is in a window.
+        private var joined: [UIGestureRecognizer] = []
+
+        /// Clear, and lets every touch through to the page.
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+        }
+
+        /// Not built from a storyboard.
+        required init?(coder: NSCoder) { nil }
+
+        /// In a window: join the proxy. Out of one: leave it.
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window == nil {
+                joined.forEach(PopSwipeProxy.leave)
+                joined = []
+            } else if joined.isEmpty {
+                guard let navigation = sequence(first: self as UIResponder, next: \.next)
+                    .lazy.compactMap({ $0 as? UINavigationController }).first else {
+                    Self.log.error("no navigation controller above the terminal page; its back swipe stays off")
+                    return
+                }
+                // Both of the system's back swipes: the one from the edge, and the one that
+                // starts anywhere on the page. With the edge one alone proxied, a swipe from
+                // the edge never reached the proxy and the page stayed; with both, it goes
+                // back (Simulator, round 4).
+                joined = [navigation.interactivePopGestureRecognizer, navigation.interactiveContentPopGestureRecognizer]
+                    .compactMap { $0 }
+                for gesture in joined { PopSwipeProxy.join(gesture, navigation: navigation) }
+            }
+        }
+
+        /// Says when the page cannot find its navigation controller.
+        private static let log = Logger(subsystem: "org.kayg.infraternal", category: "back-swipe")
+    }
+}
+
+/// The pop gesture's stand-in delegate while pages without a bar are shown.
+@MainActor
+private final class PopSwipeProxy: NSObject, UIGestureRecognizerDelegate {
+    /// The gesture's own delegate, given back when the last page leaves.
+    private weak var original: UIGestureRecognizerDelegate?
+    /// The stack the gesture pops.
+    private weak var navigation: UINavigationController?
+    /// How many pages without a bar are in a window.
+    private var pages = 0
+
+    /// The proxy standing in for each gesture now. One stack, so one entry in practice.
+    private static var standing: [ObjectIdentifier: PopSwipeProxy] = [:]
+
+    /// A page joins: the first one puts the proxy in place.
+    static func join(_ gesture: UIGestureRecognizer, navigation: UINavigationController?) {
+        let key = ObjectIdentifier(gesture)
+        let proxy = standing[key] ?? PopSwipeProxy()
+        if standing[key] == nil {
+            proxy.original = gesture.delegate
+            proxy.navigation = navigation
+            standing[key] = proxy
+            gesture.delegate = proxy
+        }
+        proxy.pages += 1
+    }
+
+    /// A page leaves: the last one gives the gesture its own delegate back.
+    static func leave(_ gesture: UIGestureRecognizer) {
+        let key = ObjectIdentifier(gesture)
+        guard let proxy = standing[key] else { return }
+        proxy.pages -= 1
+        guard proxy.pages <= 0 else { return }
+        if gesture.delegate === proxy { gesture.delegate = proxy.original }
+        standing[key] = nil
+    }
+
+    /// A swipe back begins whenever there is a page under this one.
+    ///
+    /// The proxy answers nothing else, and passes nothing on to the gesture's own
+    /// delegate: with every other call forwarded to it (dbaaac247c), it still refused the
+    /// swipe while the bar was hidden. Measured on the Simulator by hand, with both
+    /// gestures proxied: forwarding on, the page stayed; forwarding off, it went back.
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        (navigation?.viewControllers.count ?? 0) > 1
+    }
+
+}
+
+/// `terminalPage`'s chrome: no navigation bar, the edge swipe back kept, and the rows
+/// clear of the shell's bar.
+private struct TerminalPageChrome: ViewModifier {
+    /// The page's title, for VoiceOver and the back gesture's label.
+    let title: String
+    /// Where the shell's bar starts, in screen points; nil while it is not shown.
+    @Environment(\.shellBarTop) private var barTop
+    /// Where the page ends, in screen points.
+    @State private var bottom: CGFloat = 0
+
+    /// The page with its padding, title and keeper.
+    func body(content: Content) -> some View {
+        content
+            .safeAreaPadding(.bottom, max(0, bottom - (barTop ?? bottom)))
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { bottom = $0 }
+            .navigationTitle(title)
+            .toolbar(.hidden, for: .navigationBar)
+            // Hiding the bar also stops UIKit's edge swipe back; this keeps it.
+            .background(BackSwipeKeeper())
+    }
+}
+
+extension NativeConsoleModel {
+    /// The terminal one step from `id` in the server's list: the next one, or the
+    /// previous one. Nil at either end, since stepping never wraps (the web's window step,
+    /// Q-PILL-TERM), and nil for an id the list does not hold.
+    func neighbour(of id: String?, forward: Bool) -> String? {
+        guard let id, let at = sessions.firstIndex(of: id) else { return nil }
+        let to = at + (forward ? 1 : -1)
+        return sessions.indices.contains(to) ? sessions[to] : nil
     }
 }

@@ -156,9 +156,9 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     /// Public HTTPS origin used for `WebAuthn` and CSRF checks.
     pub public_origin: String,
-    /// The owner's choice of passkey domain (`--passkey-domain`): the origin's host or a
-    /// domain above it. `None` lets the server choose. Pinned once a passkey exists
-    /// (D416 UI1, see `auth::passkey_domain`).
+    /// The owner's `--passkey-domain`. Only the origin's own host is accepted, which is also
+    /// what `None` uses: passkeys always belong to the server's own address (D416 UI1, kayg
+    /// 2026-12-10, see `auth::passkey_domain`).
     pub passkey_domain: Option<String>,
     /// Optional static web build directory.
     pub web_root: Option<PathBuf>,

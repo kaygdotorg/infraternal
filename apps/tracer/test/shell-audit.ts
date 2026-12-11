@@ -155,7 +155,7 @@ const ROWS: Row[] = [
   { name: "phone-mesh-110", query: "state=mesh&size=110", hash: "#/mesh", phone: true, size: 110 },
   { name: "phone-bar-single", query: "state=containers&bar=single", missing: "D417 and D427: the bar design that the owner did not choose", phone: true },
   { name: "phone-settings", query: "state=themes", hash: "#/settings", phone: true, async mock(page) { await page.getByRole("tab", { name: "Settings" }).tap(); } },
-  { name: "phone-tabbar", query: "state=themes&at=settings/tabbar:appearance", hash: "#/settings/tab-bar", phone: true },
+  { name: "phone-tabbar", query: "state=themes&at=settings/tabbar:appearance", missing: "D487: the phone has no tab bar, and kayg removed its Settings page (2026-12-11, #691)", phone: true },
   { name: "phone-winbar-a", query: "state=workspace&winbar=a", missing: "D427: a window bar study that the owner did not choose", phone: true },
   { name: "phone-winbar-b", query: "state=workspace&winbar=b", missing: "D427: a window bar study that the owner did not choose", phone: true },
   { name: "phone-winbar-b-open", query: "state=workspace&winbar=b", missing: "D427: a window bar study that the owner did not choose", phone: true },

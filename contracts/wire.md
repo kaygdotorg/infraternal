@@ -218,6 +218,12 @@ the account it runs as was recorded cannot be checked against the rules, so it
 is refused with "This terminal started before the update, so its access can't be
 confirmed. Open a new terminal on this machine." The code stays 4403.
 
+Code 4414 on a terminal stream (reason `open not proven`, U12, #895) is sent
+by a device inside the end-to-end tunnel for `AttachTerm` on a link that has
+no verified `terminal.prove` statement, or on an open link before its own
+`ssh.session.open` succeeded. It is final for that link. The statement, the
+`terminal.prove` call and its reasons are in `contracts/signed-open.md`.
+
 The embedded infraternal agent sends a complete `Event` on control stream 0
 with `sub_id: 0` and `{"type":"terminal.sessions.snapshot","session_ids":[UUID...]}`
 once after connect/reconnect discovery and thereafter only when its live-shim
@@ -402,6 +408,17 @@ frames are binary, because they carry each keystroke and each output chunk.
 `Hello.version` is 1. New features use `caps` bits. A side sends a new frame
 type only if the peer announced the matching cap. Frames `0xF0–0xFF` never
 change.
+
+### Signed opens (U12, #895, D491)
+
+Inside a browser peer tunnel, the first leg-A call after `Hello` on stream 0
+is `Call(0, "terminal.prove", {"statement","signature"})`, pipelined before
+`ssh.session.open` or `AttachTerm`. A failed proof answers
+`Result{ok:false, reason}` and ends the link. A device that enforces this sets
+the core capability bit `SIGNED_OPENS = 1 << 61` in its leg-B Hello and in its
+in-tunnel leg-A Hello (bits 8 to 55 are native plugin lanes, 62 is the browser
+peer, 63 identity rotation, 60 private screen links). Bytes, checks, reasons and vectors: `contracts/signed-open.md`;
+kind 3 (screens): `contracts/private-screen.md`.
 
 ### Native leg-B parked fallback (#129, D215)
 
@@ -734,6 +751,24 @@ Neither delivery mode has a default: opening selects it explicitly for measureme
 | 0x46 | VideoPressure | u16 waited_ms, u32 kbit_s (leg B only, server to host; a 2-byte body from an older server decodes with kbit_s 0) |
 | 0x47 | AttachAccepted | 16-byte attachment ID (leg B, source to relay on the reliable lane) |
 | 0x48 | NativeVideoFragment | 16-byte session UUID, 16-byte attachment ID, remaining fields as in VideoFragment (leg B datagrams) |
+| 0x49 | VideoChunk | u64 sequence, u64 capture_ns, u8 keyframe, u32 total, u32 offset, chunk bytes (at most 992). Private screen links inside the browser peer tunnel only, stream 1, device to viewer (`contracts/private-screen.md` §6) |
+
+**Private screen links (U9, #902, D491).** Inside a browser peer tunnel, a
+screen link is a leg-A link to the device itself, proved by a `terminal.prove`
+statement of kind 3 (`contracts/signed-open.md`, `target_detail` in
+`contracts/private-screen.md` §3). It carries one screen stream, id 1:
+`AttachDesktop` (reliable only, `session_id` = the proved session), `Credit`,
+`VideoSize`, `VideoRepair` and, on a control link holding the lease,
+`VideoInput` kinds 0 to 4. Video travels only as `VideoChunk` (0x49), each
+chunk exactly one 1,024-byte tunnel segment (stride 992, frame at most 1,021
+bytes), paced by `Credit` in units of 1,024 per chunk within a 96-chunk window.
+`Video`, `VideoFragment`, `VideoPressure`, `AttachAccepted` and
+`NativeVideoFragment` never appear on a screen link. On a screen stream, Close
+4414 means "not permitted on this link" (no verified statement, `VideoInput`
+on a watch link, a viewer `Control` input, a bad `Credit`). A device that serves
+screen links sets the core capability bit `PRIVATE_SCREEN_CAPABILITY = 1 << 60`
+on leg B, and `DESKTOP_VIDEO` (bit 4) with `SIGNED_OPENS` in its in-tunnel
+`Hello`. Calls, events, reasons and vectors: `contracts/private-screen.md`.
 
 The relay chooses a fresh opaque ID for each leg B Attach. The node echoes it
 only after the matching private Start or Resume has made capture ready. The

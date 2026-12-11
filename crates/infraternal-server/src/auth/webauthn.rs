@@ -1,6 +1,6 @@
 //! Single-use registration/login ceremonies, verified metadata and writer-locked counters [24,28].
 use super::{
-    Auth, Authority, B64, CEREMONY, Engine, Error, Login, LoginState, Offer, Passkey, Pending,
+    Auth, Authority, B64, CEREMONY, Engine, Error, Login, LoginState, Passkey, Pending,
     PublicKeyCredential, RegisterPublicKeyCredential, Registration, Result, Row, TapAction, Uuid,
     Value, Wrap, action_tap, constant_prf_input, hash, insert_session, json, passkey_domain,
     prf_salt, put_wrap, random, require_tap_tx, setup::valid_username,
@@ -20,9 +20,8 @@ struct VerifiedLogin {
 
 #[allow(clippy::missing_errors_doc)]
 impl Auth {
-    /// Start a passkey registration for `user` under `authority` with the verifiers of the current
-    /// address, and return the options the browser passes to the authenticator, plus
-    /// `fallback_options` for the host before a server's first passkey.
+    /// Start a passkey registration for `user` under `authority`, with the verifier of the current
+    /// address, and return the options the browser passes to the authenticator.
     pub(super) async fn registration(
         &self,
         user: String,
@@ -39,37 +38,23 @@ impl Auth {
         if matches!(authority, Authority::Add(_)) && self.current_passkey_count(&user).await? >= 2 {
             return Err(Error::Denied);
         }
-        let user_id = Uuid::parse_str(&user).map_err(|_| Error::Invalid)?;
-        let exclude: Vec<_> = keys.iter().map(|k| k.cred_id().clone()).collect();
         let addresses = self.addresses();
-        // Before a server's first passkey the host is offered beside the parent, as a second
-        // ceremony with its own challenge: the page uses it only when the browser refuses
-        // the parent (a public suffix), with no extra tap (kayg 2026-12-09 "Browser decides").
-        let mut offered = vec![(addresses.rp_id.clone(), addresses.verifier.clone())];
-        offered.extend(addresses.fallback.clone());
-        let mut offers = Vec::with_capacity(offered.len());
-        let mut all_options = Vec::with_capacity(offered.len());
-        for (rp_id, verifier) in offered {
-            let (options, state) = verifier
-                .start_passkey_registration(user_id, username, display_name, Some(exclude.clone()))
-                .map_err(|_| Error::Webauthn)?;
-            let mut options = serde_json::to_value(options)?;
-            // Residence and PRF support are browser properties, not signed security claims.
-            // UV, RP, origin, challenge, signature and counters are enforced by webauthn-rs.
-            options["publicKey"]["authenticatorSelection"]["residentKey"] = json!("required");
-            options["publicKey"]["authenticatorSelection"]["requireResidentKey"] = json!(true);
-            options["publicKey"]["extensions"]["prf"] =
-                json!({"eval":{"first":constant_prf_input()}});
-            all_options.push(options);
-            offers.push(Offer {
-                state,
-                rp_id,
-                verifier,
-            });
-        }
-        let mut all_options = all_options.into_iter();
-        let options = all_options.next().ok_or(Error::Webauthn)?;
-        let fallback_options = all_options.next();
+        let verifier = addresses.verifier.clone();
+        let rp_id = addresses.rp_id.clone();
+        let (options, state) = verifier
+            .start_passkey_registration(
+                Uuid::parse_str(&user).map_err(|_| Error::Invalid)?,
+                username,
+                display_name,
+                Some(keys.iter().map(|k| k.cred_id().clone()).collect()),
+            )
+            .map_err(|_| Error::Webauthn)?;
+        let mut options = serde_json::to_value(options)?;
+        // Residence and PRF support are browser properties, not signed security claims.
+        // UV, RP, origin, challenge, signature and counters are enforced by webauthn-rs.
+        options["publicKey"]["authenticatorSelection"]["residentKey"] = json!("required");
+        options["publicKey"]["authenticatorSelection"]["requireResidentKey"] = json!(true);
+        options["publicKey"]["extensions"]["prf"] = json!({"eval":{"first":constant_prf_input()}});
         // Recovery entropy is generated only by the browser. Legacy fixtures inject
         // an old hash explicitly in tests; no production ceremony creates words.
         let recovery_hash = None;
@@ -84,7 +69,9 @@ impl Auth {
         pending.registrations.insert(
             id.clone(),
             Registration {
-                offers,
+                state,
+                verifier,
+                rp_id,
                 pins: self.pins_passkey_domain,
                 user: user.clone(),
                 username: username.into(),
@@ -97,11 +84,9 @@ impl Auth {
                 order,
             },
         );
-        let mut response = json!({"ceremony":id,"user_id":user,"options":options,"recovery_words":null,"recovery_version":2});
-        if let Some(fallback_options) = fallback_options {
-            response["fallback_options"] = fallback_options;
-        }
-        Ok(response)
+        Ok(
+            json!({"ceremony":id,"user_id":user,"options":options,"recovery_words":null,"recovery_version":2}),
+        )
     }
 
     /// Finish registration and atomically install mandatory passkey/recovery envelopes.
@@ -154,7 +139,7 @@ impl Auth {
         if registration.expires <= now {
             return Err(Error::Denied);
         }
-        let (key, aaguid, rp_id) = Self::validated_registration(
+        let (key, aaguid) = Self::validated_registration(
             &registration,
             proof,
             &passkey_wrap,
@@ -163,10 +148,11 @@ impl Auth {
         let version = registration.install_verifier(&self.kdf, verifier).await?;
         // A move may have started or ended since this ceremony began (D478). Its passkey belongs
         // to the RP ID it was made for, and is stored as one of the current address only while
-        // that RP ID is still offered there. The read guard keeps the move's commit and its new
-        // addresses together until this transaction ends and the first passkey's settle below.
+        // that is still the current RP ID. The read guard keeps the move's commit and its new
+        // addresses together until this transaction ends.
         let _addresses_settled = self.address_change.read().await;
-        if !self.addresses().offers(&rp_id) {
+        let rp_id = registration.rp_id.clone();
+        if *self.addresses().rp_id != *rp_id {
             return Err(Error::Conflict);
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -273,24 +259,20 @@ impl Auth {
         } else {
             tx.commit().await?;
         }
-        if registration.pins {
-            self.settle_passkey_domain(&rp_id);
-        }
         if setup_consumed {
             self.setup_consumed.send_replace(());
         }
         Ok(token)
     }
 
-    /// Validate proof and envelope shapes before any database mutation. Returns the passkey,
-    /// its AAGUID and the offered RP ID the proof verified against (each offer carries its
-    /// own verifier, so this needs nothing from `Auth`).
+    /// Validate proof and envelope shapes before any database mutation, against the verifier
+    /// the ceremony started with. Returns the passkey and its AAGUID.
     fn validated_registration(
         registration: &Registration,
         proof: Value,
         passkey_wrap: &Wrap,
         recovery_wrap: Option<&Wrap>,
-    ) -> Result<(Passkey, Option<String>, Arc<str>)> {
+    ) -> Result<(Passkey, Option<String>)> {
         reject_prf(&proof)?;
         passkey_wrap.validate()?;
         if let Some(w) = recovery_wrap {
@@ -303,21 +285,13 @@ impl Auth {
         if proof.type_ != "public-key" {
             return Err(Error::Denied);
         }
-        // Each offer has its own challenge and RP ID, so at most one can accept the proof.
-        let (key, rp_id) = registration
-            .offers
-            .iter()
-            .find_map(|offer| {
-                let key = offer
-                    .verifier
-                    .finish_passkey_registration(&proof, &offer.state)
-                    .ok()?;
-                Some((key, offer.rp_id.clone()))
-            })
-            .ok_or(Error::Webauthn)?;
+        let key = registration
+            .verifier
+            .finish_passkey_registration(&proof, &registration.state)
+            .map_err(|_| Error::Webauthn)?;
         // Metadata is projected only from a proof the verifier has already accepted.
         let aaguid = registration_aaguid(&proof)?;
-        Ok((key, aaguid, rp_id))
+        Ok((key, aaguid))
     }
 
     /// How many passkeys `user` has for the current address (old-address ones excluded).

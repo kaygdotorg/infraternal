@@ -1,6 +1,6 @@
 /** The compact shell's window controls, one-page motion and touch navigation. */
 import { KEEP_CLEAR, type AnchoredPopover } from "../../../../packages/ui/src/anchored-popover";
-import { createCapsuleTabs, type CapsuleTab, type CapsuleTabs } from "../../../../packages/ui/src/capsule-tabs";
+import type { CapsuleTab } from "../../../../packages/ui/src/capsule-tabs";
 import { ICONS } from "../../../../packages/ui/src/icons";
 import { EASE_OUT } from "../../../../packages/ui/src/motion";
 import { watchScrollFade } from "../../../../packages/ui/src/scroll-fade";
@@ -9,6 +9,9 @@ import type { WindowMenuItem } from "../../../../packages/ui/src/window-menu.on-
 import { lineIcon } from "../canvas/views/icons";
 import { bindPhoneSwipes } from "./phone-swipes";
 import { shellButton } from "./sidebar";
+
+/** The sidebar's slide-over ships in this chunk with the bar that opens it; the product shell mounts it in phone layout. */
+export { mountSlideOver } from "./phone-slide-over";
 
 /** The input source controls whether a frequent action needs an animation. */
 type Source = "pointer" | "keyboard";
@@ -25,10 +28,8 @@ export interface PhoneHost {
   focused(): string | null;
   shown(): HTMLElement | undefined;
   isTerminal(target: Element): boolean;
-  go(section: string, source: Source): void;
   focus(id: string): void;
   step(forward: boolean): boolean;
-  close(): void;
   toggleSidebar(): void;
   search(): void;
   sidebarOpen(): boolean;
@@ -39,7 +40,7 @@ export interface PhoneHost {
   quickPeek?(progress: number): void;
   quickSettle?(open: boolean, velocity: number): void;
   actions?(): readonly CapsuleAction[];
-  /** The rows of the window menu, as a desktop window's title pill opens them: the machine pill opens the same menu. */
+  /** The rows of the window menu, as a desktop window's title pill opens them: the window pill opens the same menu. */
   menuItems?(): WindowMenuItem[];
   resized?(px: number): void;
 }
@@ -47,22 +48,14 @@ export interface PhoneHost {
 /** Update after projection or live metadata changes. Dispose before removing the shell. */
 export interface PhoneChrome { readonly root: HTMLElement; update(source?: Source): void; dispose(): void }
 
-/** How far down a page goes, in pixels, before the two bottom rows merge into one; a scroll up of {@link EXPAND_RUN} undoes it. */
-const COLLAPSE_RUN = 28;
-/** The scroll up that brings the second row back: shorter than the way down, so the bar is there when a person reaches for it. */
-const EXPAND_RUN = 16;
-/** The page must be this far from its top before the rows merge. */
-const COLLAPSE_FROM = 56;
-
-/** The page actions that stay in the bar's strip: they change how input works, like a terminal's keyboard button. The rest are in the machine pill's menu (J1751). */
+/** The page actions that stay in the bar's strip: they change how input works, like a terminal's keyboard button. The rest are in the window pill's menu (J1751). */
 const STRIP_ACTIONS: ReadonlySet<string> = new Set(["all-keys", "controls"]);
 
 /**
  * The page actions that get a round + at the right end of the page bar, next to Close: making a new thing in the window on
  * screen (Secrets: New login in a vault, D495; New vault in the vaults list). A window offers at most one of them. The same
  * action stays in the window's actions, so search still lists it.
- * D487 (one tab bar: the window bar) moves Close into the pill's menu, which leaves this + as the right-most button; the
- * bar is not rebuilt for D487 yet, so it sits at the right end of today's page bar.
+ * D487 (one tab bar: the window bar) moved Close into the pill's menu, so this + is the window bar's right-most button.
  */
 const ADD_ACTIONS: ReadonlySet<string> = new Set(["new-login", "new-vault"]);
 
@@ -73,37 +66,37 @@ function dockButton(label: string, icon: string, run: () => void): HTMLButtonEle
   return button;
 }
 
-/** Mount the phone bar, with a separate action for Search and a picker for all window names. */
+/**
+ * Mount the phone's one bar (D487, #691): `[section button] [the window bar] [Search]` in one row at the bottom of the page.
+ * - The round **section button** at the left shows the open section's icon and opens the sidebar, which lists every section and the
+ *   Inbox (D459); on a phone the sidebar is a slide-over (`phone-slide-over.ts`). Its name is the desktop toggle's, "Show sidebar".
+ * - The **window bar** in the middle is the window pill (its menu holds the window's actions, Close among them), then the strip of ways
+ *   to move and input toggles, then the window's add action when it has one.
+ * - **Search** is the round button at the right.
+ * With the keyboard up (D447) the two round buttons step out and the window bar sits on the keyboard (shell.css).
+ */
 export function mountShellPhone(host: PhoneHost): PhoneChrome {
   const root = document.createElement("div");
   root.className = "sh-dock";
   const accessory = document.createElement("div");
   accessory.className = "sh-float sh-accessory";
-  /** The window's name as a pill with its mark: the page bar's and the merged bar's are two of the same. */
-  const makePill = (className: string): { button: HTMLButtonElement; mark: HTMLElement; name: HTMLElement } => {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = className;
-    button.setAttribute("aria-haspopup", "menu");
-    button.setAttribute("aria-expanded", "false");
-    const mark = document.createElement("span");
-    mark.className = "sh-dock-mark";
-    mark.setAttribute("aria-hidden", "true");
-    const name = document.createElement("span");
-    name.className = "sh-dock-name";
-    button.append(mark, name);
-    return { button, mark, name };
-  };
-  const main = makePill("sh-dock-pill");
-  const merged = makePill("sh-merged-pill");
-  const pills = [main, merged];
-  const pill = main.button;
+  /** The window's name as a pill with its mark; a tap opens the window menu. */
+  const pill = document.createElement("button");
+  pill.type = "button";
+  pill.className = "sh-dock-pill";
+  pill.setAttribute("aria-haspopup", "menu");
+  pill.setAttribute("aria-expanded", "false");
+  const mark = document.createElement("span");
+  mark.className = "sh-dock-mark";
+  mark.setAttribute("aria-hidden", "true");
+  const name = document.createElement("span");
+  name.className = "sh-dock-name";
+  pill.append(mark, name);
   const capsule = createToolbarCapsule("Item actions");
   const previous = dockButton("Previous window", ICONS.previous, () => { host.step(false); });
   const next = dockButton("Next window", ICONS.next, () => { host.step(true); });
-  const close = dockButton("Close window", ICONS.close, () => host.close());
-  // The page bar (owner, 2026-12-03): the sidebar button and the window's name stay fixed at the left, Close at the right, and every other action
-  // of the window sits in ONE strip between them that scrolls sideways (no overflow menu), with a short fade only on the side that has more.
+  // The strip (owner, 2026-12-03): the window's ways to move and its input toggles, in ONE strip after the pill that scrolls sideways
+  // (no overflow menu), with a short fade only on the side that has more.
   const quick = dockButton("Quick terminal", ICONS.terminal, () => host.quickTerminal?.());
   quick.hidden = !host.quickTerminal;
   const actionsStrip = document.createElement("div");
@@ -116,37 +109,33 @@ export function mountShellPhone(host: PhoneHost): PhoneChrome {
     action?.run(add, add.matches(":focus-visible") ? "keyboard" : "pointer");
   });
   add.hidden = true;
-  accessory.append(dockButton("Show sidebar", ICONS.sidebar, () => host.toggleSidebar()), pill, actionsStrip, add, close);
+  accessory.append(pill, actionsStrip, add);
+  /** A round button of the bar's row, the size of Search. */
+  const roundButton = (label: string, className: string, run: () => void): HTMLButtonElement => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `sh-float sh-tab-search ${className}`;
+    button.setAttribute("aria-label", label);
+    button.dataset.tip = label;
+    button.addEventListener("click", run);
+    return button;
+  };
+  const sectionButton = roundButton("Show sidebar", "sh-section-button", () => host.toggleSidebar());
+  sectionButton.innerHTML = lineIcon(ICONS.sidebar);
+  const search = roundButton("Search", "sh-search-button", () => host.search());
+  search.innerHTML = lineIcon(ICONS.search);
   const row = document.createElement("div");
   row.className = "sh-bar-row";
-  const bar = document.createElement("div");
-  bar.className = "sh-float sh-tabbar";
-  const search = document.createElement("button");
-  search.type = "button";
-  search.className = "sh-float sh-tab-search";
-  search.setAttribute("aria-label", "Search");
-  search.innerHTML = lineIcon(ICONS.search);
-  row.append(bar, search);
-  // The two layers of the one-row bar (shell-workspaces.css, "the one-row bar"): pre-sized and laid out at their places in the tab row, they are shown
-  // by opacity and transform only, so the merge never changes a box's size or the dock's height.
-  const roundTab = document.createElement("button");
-  roundTab.type = "button";
-  roundTab.className = "sh-float sh-merge sh-round-tab";
-  roundTab.setAttribute("aria-label", "Show all places");
-  roundTab.inert = true;
-  const mergedBar = document.createElement("div");
-  mergedBar.className = "sh-float sh-merge sh-merged-bar";
-  mergedBar.inert = true;
-  mergedBar.append(merged.button);
-  root.append(accessory, row, roundTab, mergedBar);
-  // The page bar and the tab bar float over the page: a list or menu opened in a window ends above them and never runs under them.
-  for (const floating of [accessory, row, mergedBar]) floating.setAttribute(KEEP_CLEAR, "");
+  row.append(sectionButton, accessory, search);
+  root.append(row);
+  // The bar floats over the page: a list or menu opened in a window ends above it and never runs under it.
+  row.setAttribute(KEEP_CLEAR, "");
 
   const events = new AbortController();
   const { signal } = events;
   const reduced = matchMedia("(prefers-reduced-motion: reduce)");
-  let tabs: CapsuleTabs | undefined;
-  let tabSignature = "";
+  /** The open section's icon in the section button, so it is written only when it changes. */
+  let sectionIcon: string | undefined;
   let controlSignature = "";
   let openMenu: AnchoredPopover | undefined;
   let opening = false;
@@ -169,21 +158,11 @@ export function mountShellPhone(host: PhoneHost): PhoneChrome {
     } finally { opening = false; }
   }
 
-  /** The machine pill opens the window menu, the same one a desktop window's title pill opens: the machine first, then the window's actions. The bar itself holds only ways to move. */
+  /** The window pill opens the window menu, the same one a desktop window's title pill opens: the host first, then the window's actions. The bar itself holds only ways to move. */
   function windowMenu(event: MouseEvent): void {
     void menu(event.currentTarget as HTMLElement, host.menuItems?.() ?? [], event.detail ? "pointer" : "keyboard", "Window");
   }
-  for (const { button } of pills) button.addEventListener("click", windowMenu, { signal });
-  search.addEventListener("click", () => host.search(), { signal });
-  /** The tab that was open when the press began: a tap on it shows what is under it. */
-  let pressed: string | undefined;
-  bar.addEventListener("pointerdown", () => { pressed = tabs?.selected; }, { signal, capture: true });
-  bar.addEventListener("click", (event) => {
-    const tab = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-tab]") : null;
-    if (!tab || !event.detail || tab.dataset.tab !== pressed) return;
-    if (tab.dataset.tab === "settings") host.go("settings", "pointer");
-    else host.toggleSidebar();
-  }, { signal });
+  pill.addEventListener("click", windowMenu, { signal });
 
   /** The strip holds ways to move and the input-mode toggles; with one window there is nowhere to step to, so the step buttons leave rather than sit greyed. */
   function syncControls(item: PhoneWindow, index: number, count: number): void {
@@ -200,24 +179,12 @@ export function mountShellPhone(host: PhoneHost): PhoneChrome {
     if (adder) { add.setAttribute("aria-label", adder.label); add.dataset.tip = adder.label; add.dataset.action = adder.id; }
   }
 
-  /** Only top-level places are in the bar, with Settings always last when available. */
-  function syncTabs(section: string | undefined, source: Source): void {
-    const all = host.sections();
-    const list = [...all.filter(({ id }) => id !== "settings").slice(0, 4), ...all.filter(({ id }) => id === "settings")];
-    const selected = list.some(({ id }) => id === section) ? section! : "";
-    const next = JSON.stringify(list.map(({ id, label, icon }) => [id, label, icon]));
-    if (next !== tabSignature) {
-      tabs?.dispose();
-      tabs = list.length ? createCapsuleTabs(list, selected, (id, input) => host.go(id, input), "Places", true) : undefined;
-      if (tabs) {
-        for (const button of tabs.root.querySelectorAll<HTMLButtonElement>("[data-tab]")) button.dataset.tip = button.getAttribute("aria-label") ?? "";
-        bar.replaceChildren(tabs.root);
-      }
-      bar.hidden = !tabs;
-      tabSignature = next;
-    }
-    // Another place means a new page: the bar opens again.
-    if (tabs && tabs.selected !== selected) { tabs.select(selected, source === "keyboard"); setCollapsed(false); }
+  /** The section button shows the open section's icon (the sidebar's icon when no section is open), written only when it changes. */
+  function syncSection(id: string | undefined): void {
+    const icon = host.sections().find((item) => item.id === id)?.icon ?? "";
+    if (icon === sectionIcon) return;
+    sectionIcon = icon;
+    sectionButton.innerHTML = icon ? `<svg viewBox="0 0 24 24" aria-hidden="true">${icon}</svg>` : lineIcon(ICONS.sidebar);
   }
 
   /** Present a page change as a short compositor animation, after focus already changed. */
@@ -240,66 +207,18 @@ export function mountShellPhone(host: PhoneHost): PhoneChrome {
   /** Respond to changes in layout, focus or window metadata. */
   function update(source: Source = "pointer"): void {
     const section = host.activeSection();
-    syncTabs(section, source);
+    syncSection(section);
     const windows = host.windows();
     const index = windows.findIndex(({ id }) => id === host.focused());
     const item = windows[index];
     accessory.hidden = !item;
     if (!item) { animation?.cancel(); shown = undefined; return; }
-    for (const { button, mark, name } of pills) {
-      if (name.textContent !== item.name) name.textContent = item.name;
-      if (mark.dataset.icon !== item.icon) { mark.dataset.icon = item.icon; mark.innerHTML = item.icon.startsWith("<svg") ? item.icon : lineIcon(item.icon); }
-      button.setAttribute("aria-label", `${item.name}, window ${index + 1} of ${windows.length}`);
-    }
+    if (name.textContent !== item.name) name.textContent = item.name;
+    if (mark.dataset.icon !== item.icon) { mark.dataset.icon = item.icon; mark.innerHTML = item.icon.startsWith("<svg") ? item.icon : lineIcon(item.icon); }
+    pill.setAttribute("aria-label", `${item.name}, window ${index + 1} of ${windows.length}`);
     syncControls(item, index, windows.length);
-    if (collapsed && !mergeable()) setCollapsed(false);
     movePage({ section, id: item.id, index }, source);
   }
-
-  // ---- the one-row bar (owner, 2026-12-03) ------------------------------------------------------------------------------
-  // On a scroll down the page bar and the tab bar's row become ONE row: the open tab as a round button, the page bar in the middle, Search as a
-  // round button. A scroll up, the top of the page, a tap on the round tab or another place brings the second row back. The morph is a CSS
-  // transition of transform and opacity on four pre-sized layers (`data-collapsed`); this code only decides WHEN, from the direction of the scroll,
-  // with a hysteresis so a jitter does not flicker it. It writes one attribute per change and puts the open tab's icon in the round tab once, before
-  // the morph starts. It runs on passive scroll events and does nothing at rest: no timer, no frame loop, no measuring.
-  let collapsed = false;
-  /** Whether the bar may merge now: the page bar is showing. */
-  const mergeable = (): boolean => !accessory.hidden;
-  function setCollapsed(on: boolean): void {
-    if (on === collapsed || (on && !mergeable())) return;
-    if (on) {
-      const icon = tabs?.root.querySelector('[aria-selected="true"] svg');
-      roundTab.innerHTML = icon ? icon.outerHTML : "";
-    }
-    collapsed = on;
-    root.toggleAttribute("data-collapsed", on);
-    // What is out of sight cannot be reached by keyboard or by assistive technology either.
-    bar.inert = accessory.inert = on;
-    roundTab.inert = mergedBar.inert = !on;
-  }
-  /** The last place of each scrolled box, and the travel since the direction last changed. */
-  const seen = new WeakMap<object, number>();
-  let run = 0;
-  document.addEventListener("scroll", (event) => {
-    const target = event.target;
-    const box = target instanceof Document ? target.scrollingElement : target instanceof Element ? target : null;
-    if (!box || root.contains(box) || !(box === document.scrollingElement || box.matches(".sh-content, .sh-live-body"))) return;
-    // A rubber band shows as an offset below 0 or above the maximum: it is no direction, and it is not remembered either (the way back from the
-    // band would read as a scroll up and flip the bar).
-    const max = box.scrollHeight - box.clientHeight;
-    if (box.scrollTop < 0 || box.scrollTop > max) return;
-    const y = box.scrollTop;
-    const dy = y - (seen.get(box) ?? y);
-    seen.set(box, y);
-    if (!mergeable()) { if (collapsed) setCollapsed(false); return; }
-    if (y <= 8) { run = 0; setCollapsed(false); return; }
-    if (!dy) return;
-    run = Math.sign(run) === Math.sign(dy) ? run + dy : dy;
-    if (run >= COLLAPSE_RUN && y > COLLAPSE_FROM) setCollapsed(true);
-    else if (run <= -EXPAND_RUN) setCollapsed(false);
-  }, { capture: true, passive: true, signal });
-  // A tap on the round tab opens the bar again and goes no further: the first tap is the way back, not a choice of place.
-  roundTab.addEventListener("click", () => setCollapsed(false), { signal });
 
   const stopSwipe = bindPhoneSwipes(host, () => root.offsetHeight > 0, reduced, () => animation?.cancel());
   const measure = host.resized ? new ResizeObserver(([entry]) => {
@@ -311,7 +230,6 @@ export function mountShellPhone(host: PhoneHost): PhoneChrome {
     stopSwipe();
     animation?.cancel();
     openMenu?.close();
-    tabs?.dispose();
     stopFade();
     measure?.disconnect();
     root.remove();

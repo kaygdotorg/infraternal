@@ -53,17 +53,22 @@ for (const from of ["first", "last"] as const) {
   });
 }
 
-test("on a phone the sidebar is a panel over the page with a strip of the page left, and a tap on the page closes it", async ({ browser }) => {
+test("on a phone the sidebar is a slide-over: the page moves aside and leaves a strip, and a tap on the strip closes it", async ({ browser }) => {
   const context = await browser.newContext({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
   const page = await context.newPage();
   await page.goto("about:blank");
   await page.request.post("/__mock/reset");
   await page.goto("/?mock=1&proto=product&fresh=1&theme=ink#/secrets");
   await expect(page.locator(".sh-root[data-phone]")).toBeVisible({ timeout: 20_000 });
-  await page.getByRole("button", { name: /sidebar/i }).first().tap();
+  await page.locator(".sh-dock").getByRole("button", { name: /^Show sidebar/ }).tap();
   await expect(page.locator(".sh-root[data-phone-sidebar]")).toBeVisible();
+  // D487 and kayg's slide-over (2026-12-09): the sidebar lies still under the page, as wide as the page's travel, 73 % of the screen;
+  // the page keeps a 27 % strip at the right.
+  const travel = Math.round(390 * 0.73);
+  await expect.poll(() => page.evaluate(() => document.querySelector<HTMLElement>(".sh-root[data-phone] > .sh-main")!.getBoundingClientRect().left)).toBeCloseTo(travel, 0);
   const panel = await page.locator(".sh-root[data-phone] .sh-sidebar").boundingBox();
-  expect(panel!.width, "the panel leaves a strip of the page (56 px)").toBeCloseTo(390 - 56, 0);
+  expect(panel!.x).toBe(0);
+  expect(panel!.width, "the sidebar reaches the strip").toBeCloseTo(travel, 0);
   await page.touchscreen.tap(375, 400);
   await expect(page.locator(".sh-root[data-phone-sidebar]")).toHaveCount(0);
   await context.close();

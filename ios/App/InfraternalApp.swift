@@ -1192,8 +1192,9 @@ private struct ContentView: View {
         return items
     }
 
-    /// The bar's middle: the terminal in front with its window buttons, else the
-    /// Console's server, else the section's name. Its menu lists the open terminals.
+    /// The bar's middle: the terminal in front with its host, window buttons and actions,
+    /// else the Console's server, else the section's name. Its menu lists the open
+    /// terminals.
     private var pill: ShellPill {
         guard tab == .console else { return ShellPill(title: tab.title, symbol: tab.symbol) }
         let server = consoleServerName(console.origin)
@@ -1205,16 +1206,28 @@ private struct ContentView: View {
         guard !consolePath.isEmpty, let current = console.selected else {
             return ShellPill(title: server, symbol: "server.rack", windows: windows, current: console.selected, show: show)
         }
-        // Previous and next walk the server's list, wrapping; nothing when it has one terminal.
-        let index = ids.firstIndex(of: current)
-        let step: (Int) -> (() -> Void)? = { offset in
-            guard ids.count > 1 else { return nil }
-            let target = ids[((index ?? 0) + offset + ids.count) % ids.count]
-            return { consolePath = [.terminal(target)] }
+        // Previous and next are one step through the server's list, with no wrap, as the
+        // web steps through its windows (Q-PILL-TERM); nil at either end.
+        let step: (Bool) -> (() -> Void)? = { forward in
+            console.neighbour(of: current, forward: forward).map { target in { consolePath = [.terminal(target)] } }
         }
-        return ShellPill(title: consoleSessionName(current), symbol: "apple.terminal", windows: windows,
+        // What the terminal page's top bar used to hold (its More menu), now that the pill
+        // is the page's only bar (`terminalPage`).
+        let actions = [
+            ShellPillAction(title: "New terminal", symbol: "plus", enabled: console.connected) {
+                places.opening(on: server)
+                console.open(host: nil)
+            },
+            ShellPillAction(title: "Paste", symbol: "doc.on.clipboard", enabled: console.ready) {
+                if let text = UIPasteboard.general.string { console.input(Data(text.utf8)) }
+            },
+            ShellPillAction(title: "Back to Console", symbol: "chevron.backward") { consolePath = [] },
+        ]
+        return ShellPill(title: consoleSessionName(current), detail: places.host(of: current, server: server),
+                         windows: windows,
                          current: current, show: show, windowControls: true,
-                         keyboard: keys.showKeyboard, previous: step(-1), next: step(1))
+                         keyboard: keys.showKeyboard, hideKeyboard: keys.hideKeyboard,
+                         previous: step(false), next: step(true), actions: actions)
     }
 
     /// Use the same row content for the live form and the expanded screenshot.

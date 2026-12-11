@@ -171,7 +171,7 @@ Call { action_id: "terminal.prove", input_json: {"statement": "<base64>", "signa
 - **Old devices.** A pre-U12 device answers `terminal.prove` as unknown and
   then runs the pipelined `ssh.session.open`. That opens the shell the
   person asked for, on the person's own lease, exactly as before U12; the
-  tab then sees `Hello` without bit 10 and stops with
+  tab then sees `Hello` without bit 61 and stops with
   `device_update_needed`. S6's lease check normally stops the tab before
   that. A server that lies about the bit already controls old devices fully
   (§10.2), so waiting a round trip for `Hello` would buy nothing.
@@ -440,7 +440,7 @@ Ed25519 through OpenSSL. Slice S7 replaces it for terminals.
 | `Device` records with `owner`, and how a device key is added | U5 device part (D498 Q-U5DEV, D501) | open with the owner |
 | `RemoveAccount` retires the account's `Device` records and works without admin keys (§7.4) | U5 IFR2 | to be added to U5's op list |
 | The extension's roster anchor (extension-auth App. B, "Later stage") | extension lane | not built |
-| Refusal reasons, `MeshRefused`, bridge pass-through, bit 9, the in-tunnel refusal answer | #893 (JNO-SRV-TERM plan r4) | planned, not landed |
+| Refusal reasons, `MeshRefused`, bridge pass-through, `BROWSER_PEER_CAPABILITY` (bit 62), the in-tunnel refusal answer | #893 (JNO-SRV-TERM plan r4) | planned, not landed |
 | Apps' terminal path | U8 | not started |
 | Screen transport and its channel binding | U9 (Q5 measurement) | not started |
 | Admin-signed login rules | U13 | not started |
@@ -457,27 +457,28 @@ server's machine).
 
 ### 10.1 Capability bit
 
-- **Leg B.** Core bits 0 to 7 are all used, and bit 8 is used twice:
-  `LIVE_IDENTITY_ROTATION` and `MIN_NATIVE_STREAM_CAPABILITY`
-  (`crates/infraternal-plugin-api/src/channel.rs:33`, `:64`), which is also
-  the desktop lane (`crates/infraternal-protocol/src/desktop.rs:31`). #893
-  plans bit 9 (`BROWSER_PEER_CAPABILITY`, not on dev). **U12 takes bit 10:
-  `SIGNED_OPENS = 1 << 10`.** No leg-A or leg-B code on dev uses bit 10; the only `1 << 10` in
-  `crates/` is the shim's own capability set (`SESSION_LABEL`,
-  `crates/infraternal-shim/src/frame.rs:40`), a separate protocol.
-- Bits 8 and up are the plugin lane range: `validate()` accepts any single
-  bit at or above bit 8 (`crates/infraternal-plugin-api/src/streams.rs:70-74`).
-  So slice S2 adds a `RESERVED_CORE_BITS` mask (bits 9 and 10), refuses it in
-  `validate()` for `capability`, also refuses leg-A bit 10 for
-  `browser_capability` (today only `cap < 8` is refused, `streams.rs:72-74`), and extends the bound test
-  (`crates/infraternal-plugin-api/src/tests.rs:591-608`). The bit 8 alias
-  between identity rotation and the desktop lane is pre-existing; it is
-  reported on #895 for #893's owners, not fixed here.
-- The agent sets bit 10 in `hello_capabilities`
+- **Amended 2026-12-11 (#895, JU12-S0).** This section first gave U12 bit 10
+  and #893 bit 9. That was wrong: core bits and plugin lanes share one Hello
+  caps word, and bits 8 to 55 are the native plugin-lane range
+  (`MAX_NATIVE_STREAM_CAPABILITY = 1 << 56` on #893's `jno-srv-term`). #893
+  put `BROWSER_PEER_CAPABILITY` at `1 << 62`, and #898 (JCAPBIT) moves
+  `LIVE_IDENTITY_ROTATION` from bit 8 to `1 << 63`. Free core bits are 56 to
+  61. **U12 takes bit 61: `SIGNED_OPENS = 1 << 61`** (orchestrator, #895).
+  The text below says 61 throughout.
+- **Leg B.** Core bits 0 to 7 are all used. Bits 8 to 55 are plugin lanes.
+  Bit 62 is the browser peer (#893), bit 63 identity rotation (#898).
+  **U12 takes bit 61: `SIGNED_OPENS = 1 << 61`.**
+- `validate()` must refuse a plugin lane at or above the native-lane bound,
+  which #893 S1 already does for `capability`. Slice S2 adds `SIGNED_OPENS`
+  to the core bits that bound test lists, also refuses leg-A bit 61 for
+  `browser_capability`, and extends the bound test
+  (`crates/infraternal-plugin-api/src/tests.rs`). The bit 8 alias between
+  identity rotation and the desktop lane is #898's fix, not this paper's.
+- The agent sets bit 61 in `hello_capabilities`
   (`crates/infraternal-agent/src/daemon_writer.rs:44-63`) only in builds that
   enforce. A server lease for a device without it answers
   `device_update_needed` and does not call `browser_peer.open`.
-- **Leg A, inside the tunnel.** The device's `Hello` sets caps bit 10 too
+- **Leg A, inside the tunnel.** The device's `Hello` sets caps bit 61 too
   (today `caps: 0`, `browser_peers.rs:652-656`; leg-A bits 0 to 5 are used,
   `contracts/wire.md`). This copy is end to end. A tab that gets a device
   `Hello` without it stops with `device_update_needed`, whatever the lease
@@ -488,7 +489,7 @@ server's machine).
 There is no compatibility path (D491 Q6, D422 amended):
 - A new device refuses every unsigned open. The unsigned path is deleted, not
   kept behind a flag.
-- A new tab refuses an old device (no bit 10), with the update copy.
+- A new tab refuses an old device (no bit 61), with the update copy.
 - Old devices are exposed until they update; lockstep updates (D17) close
   that.
 - Close code `4414` (open not proven) is new. In use: 4403, 4404, 4410 and
@@ -562,12 +563,12 @@ Positive controls: open, attach, attach after a reconnect on a new link.
   reverse. A Swift row joins when the JSWIFT pick lands.
 - **Tab (bun, cargo-free).** No lease without a key; no lease when the key is
   missing from the verified roster; each reason maps to its copy; unknown
-  reason maps to `unavailable`; `Hello` without bit 10 stops with
+  reason maps to `unavailable`; `Hello` without bit 61 stops with
   `device_update_needed`; `page-rules` copy checks ("device", never "host").
 - **Extension.** The same reasons through the content bridge (#893 r4 §4).
-- **Capability.** A plugin descriptor on bit 9 or 10 fails `validate()`; the
-  leg-B bound test lists bits 9 and 10 as core.
-- **Server.** A device without bit 10 gets `device_update_needed` and no
+- **Capability.** A plugin descriptor on bit 61 fails `validate()`; the
+  leg-B bound test lists bit 61 as core.
+- **Server.** A device without bit 61 gets `device_update_needed` and no
   `browser_peer.open` call.
 
 ## 12. Morning questions (#895 U12)
@@ -611,11 +612,11 @@ cargo.
 |---|---|---|---|
 | S0 | `contracts/signed-open.md` (§4 bytes, reasons, `terminal.prove`, 4414, bits) and vectors; `contracts/wire.md` rows; `untrusted-server.md` §5.3 grant-key and publisher rows say "availability only after U12" | this paper green | `scripts/verify` docs and sleeps rows |
 | S1 | Statement codec and verifier in `infraternal-roster` (`open_proof.rs`): decode, field checks, roster lookup, owner, generation, composite verify; builds for WASM | U5 IFR2 `owner` on `Device` records and the `RemoveAccount` change (§7.4) | `cargo test -p infraternal-roster` (build-std); every §11.1 codec row; JSWIFT rows; WASM size delta reported |
-| S2 | Reserve bits 9 and 10 as core; `SIGNED_OPENS`; `validate()` refusal; bound test | — (rebases on #893 bit 9 if it lands first) | `cargo test -p infraternal-plugin-api` |
-| S3 | Agent: `terminal.prove`, gate `ssh.session.open` and `AttachTerm`, owner record (system and rootless), reasons, 4414, cut on removal, bit 10 on leg B and in the tunnel `Hello`, transcript kept per link, `target_host` checked; unsigned path deleted. The node service refuses `TerminalOpen` and `TerminalAttach` grants outright until S7 (no first-party client uses them, §2); logs grants unchanged | S1, S2, U5 device pin, #893 refusal answers | agent tests on build-std, every §11.1 device row, shim spawns 0 on refusals; `scripts/verify fast` |
+| S2 | `SIGNED_OPENS = 1 << 61` as a core bit; `validate()` refusal; bound test | — (rebases on #893's bit 62 and #898's bit 63 if they land first) | `cargo test -p infraternal-plugin-api` |
+| S3 | Agent: `terminal.prove`, gate `ssh.session.open` and `AttachTerm`, owner record (system and rootless), reasons, 4414, cut on removal, bit 61 on leg B and in the tunnel `Hello`, transcript kept per link, `target_host` checked; unsigned path deleted. The node service refuses `TerminalOpen` and `TerminalAttach` grants outright until S7 (no first-party client uses them, §2); logs grants unchanged | S1, S2, U5 device pin, #893 refusal answers | agent tests on build-std, every §11.1 device row, shim spawns 0 on refusals; `scripts/verify fast` |
 | S4 | Tab: device key (WASM, sealed in IndexedDB), local checks (§6.1), transcript from the WASM peer, OS account in the lease request, sign after the reply, pipelined `terminal.prove`, reasons and copy | S1, MQ1, U5 device enrolment | bun tests, tracer `tsc`, browser test; screenshots of each copy from a production mock build at 393 px and desktop, attached to #895 |
 | S5 | Extension: the same in the worker with its device key; reasons through the bridge | S4, extension device key, extension roster anchor | extension tests, tracer `tsc` |
-| S6 | Server: `device_update_needed` from the lease when bit 10 is absent; the lease request's OS account passed to the grant unchanged. BUILD: `browser_terminal` stops calling `preferred_accounts::resolve` for leases, checks a non-empty account with `allows_account` and the §4.1 charset, and drops the "no account and not any-account" refusal (`session_permit.rs:285-305`), which sent such opens to the deleted server route; the device's login check decides instead. Fail closed: until then those opens are refused | S2 | server tests on build-std |
+| S6 | Server: `device_update_needed` from the lease when bit 61 is absent; the lease request's OS account passed to the grant unchanged. BUILD: `browser_terminal` stops calling `preferred_accounts::resolve` for leases, checks a non-empty account with `allows_account` and the §4.1 charset, and drops the "no account and not any-account" refusal (`session_permit.rs:285-305`), which sent such opens to the deleted server route; the device's login check decides instead. Fail closed: until then those opens are refused | S2 | server tests on build-std |
 | S7 | Node service: terminal grants come back, each needing a statement with the TLS exporter binding; the Ed25519/OpenSSL terminal proof goes. `ADMISSION_BYTES` (16 KiB) leaves about 1.4 KB after the largest permission (`node_service.rs:70-81`), too small for a statement and signature of about 3.6 KB (7.1 KB as hex): S7 raises it with its compile-time assertion, or replaces the permission | S1, S3, U5 device pin | agent node-service tests on build-std |
 | S8 | Measurements on the std perf harness and the Mac VM: device verify in place (p50/p99), tab signing in WASM per supported browser, time to first terminal byte before and after, bytes added | S3, S4 | numbers reported as baselines with the top consumers, attached to #895 |
 
