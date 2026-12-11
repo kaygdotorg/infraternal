@@ -6444,6 +6444,18 @@ access (#341 B19).
        Recommend the built-in SSH, VNC and app windows where available.
      - **Rejected:** a weaker setting, retaining ring as the TLS provider,
        the FIPS build for this slice, and a separate PQ core per protocol.
+     - *Amended (owner, 2026-12-11, #801): passkeys stay, and ML-DSA
+       passkeys are accepted.* kayg (17:30 IST): "1password already does,
+       no? https://1password.com/blog/post-quantum-passkeys but yes google
+       and apple do not, this is why i am half bent on removing passkeys and
+       adding plain logins or going OIDC only". Offered the choice (17:45
+       IST), kayg chose "Passkeys + accept ML-DSA (Recommended)".
+       - Sign-in stays with passkeys (D24). The server also accepts
+         passkeys that sign with ML-DSA, for providers that offer them.
+       - The WebAuthn library in use today offers only ES256 and RS256.
+         Which verifier adds ML-DSA is a foundational choice for kayg; a
+         job measures the candidates first and picks none.
+       - **Not chosen:** plain password logins; OIDC only.
 
 435. **Infraternal proves the person's identity for its own servers (owner,
      2026-12-03, #580, #146, #223; extends D197, D235, D293 and D431):**
