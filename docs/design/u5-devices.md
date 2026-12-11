@@ -4,7 +4,7 @@
 
 **Job:** JU5-DEVICE-PLAN. **Issue:** #801 (U5), for #895 (U12). **Decisions:** D434, D437,
 D449 (amended 12-11: admins sign with device keys), D491, D498 (Q-U5DEV), D500 to D503.
-**Status:** plan r3, 2026-12-11 (answers Neon r1 and r2). Nothing here is built. kayg decides every **M** item (§6).
+**Status:** plan r5, 2026-12-11 (answers Neon r1 to r5). Nothing here is built. kayg decides every **M** item (§6).
 
 **Bases.** dev `c6daefd12d`; IFR2 roster on `ju5-link-host` `a0e2ba2848` (carries `jroster-own`'s
 `owner` and person keys; neither is on dev); JU5F rotation on `ju5-rotation` `a9888c1b77`;
@@ -175,10 +175,10 @@ against the keeper or is a signature or tag of fixed width.
 |---|---|---|---|
 | `device-start` | new device: same session, or the extension's token | 4 KiB (offer about 2.1 KB + tag) | creates it, state `offered`, expiry 600 s from now |
 | `device-offer` | approver (rule above) | `{code}` | none; returns the offer |
-| `device-answer` | approver (rule above) | 8 KiB (pin, digest, proposal about 5.6 KB, tag) | allowed in `offered` or `stale`; stores the proposal, state `answered`, proposal count + 1; a 4th proposal is `409 proposal_cap` |
-| `device-wait` | new device: same session or the extension token that started it; `Prefer: wait=10` | `{code}` | never deletes; parks in `offered` and in `stale` until a new proposal arrives or the entry ends; returns the current proposal while `answered`, then `committed` or `stale` |
-| `device-proof` | new device: same session or token | 4 KiB (`subject_sig` 3,373 B) | only in `answered`, and single-flight: the server moves the entry to `proving` before it hands the change to the keeper, and any other proof gets `409 proof_in_flight`. Ordered: `committed`, which is terminal and never changes again. Head moved: `stale` |
-| `device-status` | approver (rule above), long-poll `Prefer: wait=10` | `{code}` | none; returns `waiting_proof`, `stale` or `committed` |
+| `device-answer` | approver (rule above) | 8 KiB (pin, digest, proposal about 5.6 KB, tag) | allowed in `offered` or `stale` (while not ended); stores the proposal, state `answered`, proposal count + 1; a 4th proposal (including on an ended 3rd-`stale` entry) is `409 proposal_cap`; in `answered`, `proving` or `committed`, `409` (wrong state) |
+| `device-wait` | new device: same session or the extension token that started it; `Prefer: wait=10` | `{code}` | never deletes; parks in `offered`, `stale` (while not ended) and `proving` until a new proposal arrives, the entry ends, or the 10 s poll times out (returning the current state); returns the current proposal while `answered`, then `committed` (with the ordered change) or `stale` |
+| `device-proof` | new device: same session or token | 4 KiB (`subject_sig` 3,373 B) | only in `answered`, and single-flight: the server moves the entry to `proving` before it hands the change to the keeper. A concurrent proof while `proving` gets `409 proof_in_flight`; a proof in `offered`, `stale` or `committed` gets `409` (wrong state). Ordered: `committed` (terminal, never changes again), with the ordered change. Head moved: `proving` to `stale`, which counts toward the 3-stale cap. The keeper call runs in a task detached from HTTP request cancellation (bounded by the keeper timeout and the 600 s expiry). That task owns `proving` and holds a panic or abort drop guard. If the HTTP handler is dropped mid-call, the task still records `committed` (with the ordered change) if the keeper committed, `stale` if the head moved, or `answered` on an invalid proof (`400`), a keeper error or timeout (`503`), or a task panic or abort before commit. A handler drop guard reverts `proving` to `answered` only if the handler drops before it spawns that task. At most 3 invalid proofs (`400`) per entry; the 3rd returns `400` and deletes the entry, waking any parked `device-wait` or `device-status` with `404`. Never wedges past the 600 s expiry; a server restart drops the memory-only store (fail closed) |
+| `device-status` | approver (rule above), long-poll `Prefer: wait=10` | `{code}` | none; parks in `offered`, `answered` and `proving` until `stale` or `committed`, or the 10 s poll times out (returning `waiting_proof`); then returns `stale` or `committed` |
 
 **Lifecycle.**
 - The entry is created at `device-start` and survives every wait and status read.
@@ -186,8 +186,17 @@ against the keeper or is a signature or tag of fixed width.
   `committed` or at the 3rd `stale`. Keeping a 3rd-`stale` entry for those 60 s lets a 4th
   `device-answer` get `409 proposal_cap` rather than `404`, and lets `device-status` report
   `stale` to the approver.
-- At most one entry per starting session or token, and at most 8 pending per account. Over that
-  is `429`. The whole store is capped at 1,024 entries, about 20 KB each at most.
+- At most one pending (not ended) entry per starting session or token, and at most 8 pending per
+  account. Over that is `429`. Ended entries still count toward the store cap of 1,024 entries,
+  about 20 KB each at most.
+- Measure in the build (D9a; each default fails closed):
+  - a detached task that finishes after the entry expired or was deleted writes nothing and never
+    re-inserts it; its run is bounded by the keeper timeout and the entry's remaining life;
+  - the handler's guard from before the spawn is disarmed as soon as the task is spawned;
+  - the detached task, not the handler, deletes the entry on the 3rd invalid proof, even if the
+    client has gone;
+  - deleting an entry signals its notifier, so a parked `device-wait` or `device-status` gets `404`
+    at once.
 
 **Extension (proposed App. C amendment, routed via TRAIN in D0, not edited here).** Add this row
 to the `extension-auth.md` Appendix C table, after "extension admin key":
@@ -292,7 +301,7 @@ Rust runs on build-std through the runner, never on hd01. Sizes are guesses, not
 | D2 | Pinned view: `device()` lookup, `devices_of(account)`, retired-signer diff between two views | `cargo test -p infraternal-roster` host_pin rows; zero signature checks per lookup | D1 | D3, U12 S1, S3 |
 | D3 | infraternal agent (Linux): `watch()` subscriber with `Close 4403` and a local peer-gate re-apply; host-asked catch-up | infraternal agent tests on build-std: removal mid-terminal ends the link in one view change, shell alive; the retired WireGuard peer is evicted with no configuration chunk sent; catch-up coalesced | D2, `ju5-link-host` landed | U12 S3, S7 |
 | D4 | `IJD1` offer, tags and the step 4 checks in order, a `join_link` sibling module; WASM export | vectors byte-exact; forged tag, kind 1 offer, System mode, non-zero `state_digest`, corrupted `approver_sig` (caught by `check_proposal`), proposal with other fields refused; no `subject_sig` is made on any refusal | D0, FA2 | D5 to D8, D9a |
-| D9a | Server: `device-*` routes (§2.2 carrier) beside FA3's, which stay unchanged | server tests on build-std: `same_user_answer_accepted`, `roster_admin_answers_other_user`, `account_role_admin_without_roster_key_404`, `other_user_404`; cookie-only answer `401`; extension token accepted on wait and proof; pin checks (`state_digest_nonzero`, future generation `409`, head not `head_at(g)` `409`, genesis `g = 0` accepted); wait does not delete, proof after wait succeeds; stale head then re-propose, a 4th proposal `409 proposal_cap`; `device-status` reports `stale` and `committed`; caps `429`; expiry and 60 s cleanup after `committed` and after the 3rd `stale`; a concurrent second `device-proof` gets `409 proof_in_flight` and `committed` never turns `stale` | D4, FA3 | D5 to D8 |
+| D9a | Server: `device-*` routes (§2.2 carrier) beside FA3's, which stay unchanged | server tests on build-std: `same_user_answer_accepted`, `roster_admin_answers_other_user`, `account_role_admin_without_roster_key_404`, `other_user_404`; cookie-only answer `401`; extension token accepted on wait and proof; pin checks (`state_digest_nonzero`, future generation `409`, head not `head_at(g)` `409`, genesis `g = 0` accepted); wait does not delete, proof after wait succeeds; stale head then re-propose, a 4th proposal `409 proposal_cap`; `device-status` reports `stale` and `committed`; caps `429`; expiry and 60 s cleanup after `committed` and after the 3rd `stale`; a concurrent second `device-proof` gets `409 proof_in_flight` and `committed` never turns `stale`; an invalid proof, a keeper error or a dropped `device-proof` that does not commit returns `proving` to `answered` (never wedged), while a dropped `device-proof` whose keeper call commits still moves to `committed`; a 3rd invalid `device-proof` returns `400` and deletes the entry (parked wait and status wake with `404`); `device-wait` parks in `stale` and `proving`, and `device-status` parks in `proving` (`waiting_proof` on timeout); a new start in the same session right after a 3rd `stale` is accepted | D4, FA3 | D5 to D8 |
 | D5 | CLI: device key, (B) self-add, (A) approver | integration test against a local keeper and the D9a routes; argv refused | D4, D9a, FA5 | U14 |
 | D6 | Tab: key in WASM, (A) in the FA4 sheet; the answer anchors the tab | e2e: one scan anchors and enrols; no `/v1/ws` in the flow; screenshots at 393 px and desktop from a production build | D4, D9a, FA4 | U12 S4 |
 | D7 | Extension: device key (App. C row), (A) after pairing | extension tests incl. the storage-spy run after enrolment; tracer `tsc` | D4, D9a, FA8, App. C row landed | U12 S5 |
