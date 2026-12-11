@@ -6669,6 +6669,13 @@ access (#341 B19).
      - **Rejected:** a renewal-only signer on the coordinator plus setup
        keys (more parts, and a key on the coordinator); keeping D168 (the
        CA stays locked after a cold start until a passkey tap).
+     - *Amended (owner, 2026-12-11 18:10 IST, #801): admins sign with
+       device keys.* Part of "Adopt, kit optional" (D499). Genesis,
+       admission and removal are signed with the admin's own composite
+       device key (D434) on an app or the CLI (D501). They no longer use a
+       signing seed unwrapped by the passkey's PRF, or a passkey tap per
+       removal. With web-only setup, genesis waits for the first app or
+       CLI.
 
 450. **Terminal permits in an outage, permit audit, and wiping proxy
      plaintext (owner, 2026-12-04, #580, #609; answers D426 and extends
