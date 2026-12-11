@@ -7505,3 +7505,9 @@ access (#341 B19).
        web-first paper's V2, approved 14:19 IST the same day and replaced
        by this answer); a second-domain zone for UI served by any device
        (the UI-anywhere paper's (a)).
+     - *Added (owner, 2026-12-11 15:51 IST, #801): the web app is a full
+       peer.* Offered a way to shrink what a tab can reach (option (d) of
+       the web-code-trust paper), kayg said "no the problem is that we want
+       to make the wasm/browser app a full fledged client/peer". The web
+       app keeps the same reach as the other clients for use. Rejected:
+       scoped-down keys for the tab.
