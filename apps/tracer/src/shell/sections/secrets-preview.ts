@@ -110,11 +110,12 @@ const seed = (): Vault[] => [
 
 /**
  * How the preview starts, read from `?secrets=` so each state can be shown on its own: `locked` (after a reload; Unlock
- * brings the invented vaults), `empty` (an account with no vault yet) or, by default, unlocked with the invented vaults.
+ * brings the invented vaults), `empty` (an account with no vault yet), `unavailable` (no device stores vaults, as on a
+ * server without the owner relay, #830) or, by default, unlocked with the invented vaults.
  */
-const previewStart = (): "locked" | "empty" | "ready" => {
+const previewStart = (): "locked" | "empty" | "unavailable" | "ready" => {
   const value = typeof location === "undefined" ? null : new URLSearchParams(location.search).get("secrets");
-  return value === "locked" || value === "empty" ? value : "ready";
+  return value === "locked" || value === "empty" || value === "unavailable" ? value : "ready";
 };
 
 /** A short random id for something the preview makes; it only has to be unique inside this page. */
@@ -129,7 +130,7 @@ const newId = (prefix: string): string => `${prefix}-${crypto.getRandomValues(ne
 export function createPreviewVaultSource(): PreviewVaultSource {
   const start = previewStart();
   let vaults: Vault[] = start === "empty" ? [] : seed();
-  let status: VaultSourceStatus = start === "locked" ? "locked" : "ready";
+  let status: VaultSourceStatus = start === "locked" || start === "unavailable" ? start : "ready";
   let failing = false;
   /** The words of a refused save, when a spec gave them. */
   let failingWith: string | undefined;

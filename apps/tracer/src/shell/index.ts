@@ -490,12 +490,19 @@ export function mountShell(options: ShellOptions): Shell {
     else edit({ type: "maximise", id });
   };
 
-  /** Removes one window and returns focus to the layout's chosen neighbour. */
-  const close = (id: string): void => {
+  /**
+   * Removes one window and returns focus to the layout's chosen neighbour. With `replace` the close adds no history entry: the
+   * neighbour's focus is held back from writing its own address, and the one write replaces the current entry.
+   */
+  const close = (id: string, replace = false): void => {
     if (!edit({ type: "close", id })) return;
     const next = layout.active().focus;
-    if (next) focus(next);
-    writeAddress();
+    if (next) {
+      const outer = applyingRoute;
+      if (replace) applyingRoute = true;
+      try { focus(next); } finally { applyingRoute = outer; }
+    }
+    writeAddress(replace);
   };
 
   /** Back to the windows a section starts with. A workspace is the person's own, so it has nothing to go back to. */
@@ -572,7 +579,7 @@ export function mountShell(options: ShellOptions): Shell {
       const icon = definition.icon.startsWith("<svg") ? definition.icon : lineIcon(definition.icon);
       const frame = createWindowFrame(core.stage, { ...definition, icon }, {
         id: item.id, target: item.target, focus: () => focus(item.id),
-        close: () => close(item.id), open, link,
+        close: (replace) => close(item.id, replace), open, link,
         replaceTarget(target) {
           const next = registry.get(target);
           if (slots.get(item.id)?.frame !== frame || !next?.route) return;
@@ -821,6 +828,8 @@ export function mountShell(options: ShellOptions): Shell {
     root, open, link, focus, refreshNavigation,
     go(section) { if (goAddress({ section })) writeAddress(); },
     goInstead(section) {
+      // A leave queued before sign-out can arrive after the shell is gone.
+      if (signal.aborted) return;
       // Opening the section writes addresses of its own as windows open; held back here so the one write replaces the entry.
       const outer = applyingRoute;
       applyingRoute = true;

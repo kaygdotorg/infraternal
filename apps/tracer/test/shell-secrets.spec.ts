@@ -419,6 +419,36 @@ test("a person left in Secrets when it becomes unavailable lands in Console, nev
   await expect(page.getByRole("button", { name: "Open the default windows" })).toBeHidden();
 });
 
+/** The browser's history length and the shell's own depth (what its Back gesture reads: none at 0). */
+const historyDepth = (page: Page) => page.evaluate(() => ({ length: history.length, shell: (history.state as { shellDepth?: number } | null)?.shellDepth ?? 0 }));
+
+for (const hash of ["#/secrets/vault/personal", "#/secrets/vault/personal/mail"]) {
+  test(`a link to ${hash} lands in Console with no history entry when Secrets turns unavailable later (#830)`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await open(page, hash);
+    await expect(page.getByRole("region", { name: /^(Secrets|Personal), / }).first()).toBeVisible();
+    const before = await historyDepth(page);
+    expect(before.shell).toBe(0);
+    await page.evaluate(() => window.__tracerSecretsPreviewDouble!.setStatus("unavailable"));
+    await expect.poll(() => page.evaluate(() => location.hash)).toMatch(/^#\/console/);
+    // The automatic closes and the move replace the address; nothing is left for Back to return to.
+    expect(await historyDepth(page)).toEqual(before);
+    await expect(page.getByText("No windows here.")).toBeHidden();
+  });
+
+  test(`a link to ${hash} while Secrets is already unavailable lands in Console with no history entry (#830)`, async ({ page }) => {
+    await page.setViewportSize({ width: 393, height: 852 });
+    await page.goto("about:blank");
+    await page.request.post("/__mock/reset");
+    await page.goto(`/?mock=1&proto=product&fresh=1&theme=ink&secrets=unavailable${hash}`);
+    await expect(page.locator(".sh-root").first()).toBeVisible({ timeout: 20_000 });
+    await expect.poll(() => page.evaluate(() => location.hash)).toMatch(/^#\/console/);
+    expect((await historyDepth(page)).shell).toBe(0);
+    await expect(page.getByText("No windows here.")).toBeHidden();
+    await expect(page.getByRole("region", { name: /^(Secrets|Personal), / })).toHaveCount(0);
+  });
+}
+
 test("a view already fading out goes at once when the vaults lock (#830)", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await open(page, "#/secrets/vault/personal/mail");

@@ -66,7 +66,8 @@ export function secretsVisibility(source: VaultSource): () => boolean {
  */
 function closeWhenUnavailable(context: ViewContext, source: VaultSource): () => void {
   const check = (): void => {
-    if (source.status() === "unavailable") queueMicrotask(() => { if (!context.signal.aborted) context.close(); });
+    // The close replaces the address instead of adding one: Back must not lead to a window that only closes again.
+    if (source.status() === "unavailable") queueMicrotask(() => { if (!context.signal.aborted) context.close(true); });
   };
   check();
   return source.onChange(check);
@@ -97,8 +98,12 @@ export function leaveHiddenSecrets(shell: SecretsExitShell, source: VaultSource)
     if (pending || !stranded()) return;
     pending = true;
     queueMicrotask(() => {
-      pending = false;
-      if (stranded()) shell.goInstead(SECRETS_EXIT_SECTION);
+      // Cleared whatever the move does, so a move that throws cannot stop every later check.
+      try {
+        if (stranded()) shell.goInstead(SECRETS_EXIT_SECTION);
+      } finally {
+        pending = false;
+      }
     });
   };
 }

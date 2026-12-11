@@ -39,7 +39,12 @@ export interface ViewContext {
   setStatus(status: WindowStatus): void;
   setActions(actions: readonly CapsuleAction[]): void;
   focus(): void;
-  close(): void;
+  /**
+   * Closes this window. A close the person asked for adds a history entry, so Back reopens the place they left. With
+   * `replace` the address takes the place of the current entry instead: for a close the app makes on its own (a Secrets
+   * window whose source became unavailable, #830), which Back must not undo.
+   */
+  close(replace?: boolean): void;
   replaceTarget(target: WindowTarget): void;
   open(target: WindowTarget, where?: WindowPlacement): void;
   link(target: WindowTarget): string | undefined;
