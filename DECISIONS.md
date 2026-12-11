@@ -7484,3 +7484,24 @@ access (#341 B19).
        lose every vault.
      - **Rejected.** A Settings reminder after setup instead of a required
        step (the web-first paper's draft); recording K1 a second time.
+
+500. **One address: the server serves the web app, and devices sit under
+     it (owner, 2026-12-11, #801; builds on D477 and D491):** kayg rejected
+     the two-domain design (15:12 IST): "i really don't agree with the two
+     domain design, it's very very confusing for the normal user and
+     incovenient. I think we can't protect against a hijacked server? maybe
+     we have to trust the server to serve the web app? how does tailscale do
+     this? we need a way better and simpler design because having:
+     kayg.my.infraternal.cloud and devices being in
+     *.kayg.my.infraternal.cloud is very simple and easy to use."
+     - An account has one address, for example `kayg.my.infraternal.cloud`.
+       The server at that address serves the web app. The account's devices
+       get names under it (`*.kayg.my.infraternal.cloud`).
+     - There is no second domain for the app.
+     - **Limit.** The server chooses the code a tab runs, so a tab can do
+       whatever that code does with what the tab holds. What a tab may
+       vouch for is limited separately.
+     - **Rejected.** The separate publisher address for the web app (the
+       web-first paper's V2, approved 14:19 IST the same day and replaced
+       by this answer); a second-domain zone for UI served by any device
+       (the UI-anywhere paper's (a)).
