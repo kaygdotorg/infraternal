@@ -839,7 +839,8 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
         },
         ...(identity?.username ? { person: { name: identity.display_name ?? "", username: identity.username } } : {}),
         // Reload/reconnect regressions can select the real server store while retaining preview-only probes.
-        // The preview build has invented vaults to try the Secrets section with; a production build has no source, so no section.
+        // The preview build has invented vaults to try the Secrets section with; a production build that carries the vault
+        // module gets the real source in canvas/product.ts (#830), and any other build has no Secrets section.
         ...(__CLUSTERS_PREVIEW__ && previewSourcesPromise ? await (async () => {
           const [vaults, records] = await previewSourcesPromise;
           const secrets = vaults.createPreviewVaultSource();

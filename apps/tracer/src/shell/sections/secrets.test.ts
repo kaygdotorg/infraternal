@@ -66,9 +66,11 @@ test("a save keeps the fields as given (order, names, types, deletions), says wh
   const next = [{ ...before[1]!, value: "new-secret" }, { ...before[0]!, key: "SSID" }, { id: "added", key: "Router", type: "url" as const, value: "router.example.com" }];
   await source.save!("personal", "wifi", next);
   const item = itemByRef(source, "personal/wifi")!.item;
+  // The list keeps the secret out (as the real source does); reveal reads what was stored.
   expect(item.fields.map((field) => [field.key, field.type, field.value])).toEqual([
-    ["Passphrase", "hidden", "new-secret"], ["SSID", "text", "example-home"], ["Router", "url", "router.example.com"],
+    ["Passphrase", "hidden", ""], ["SSID", "text", "example-home"], ["Router", "url", "router.example.com"],
   ]);
+  expect(source.reveal!("personal", "wifi", before[1]!.id)).toBe("new-secret");
   expect(item.changed).toBe("Today");
   expect(heard).toBe(1);
 });

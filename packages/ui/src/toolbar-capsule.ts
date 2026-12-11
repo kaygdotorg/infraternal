@@ -17,6 +17,11 @@ export interface CapsuleAction {
   pressed?: boolean;
   /** Drawn in the danger colour. */
   danger?: boolean;
+  /**
+   * Shown but not pressable now (an Unlock while its passkey prompt is open). Other places that list the window's actions
+   * may still offer it, so `run` must ignore a press it cannot take.
+   */
+  disabled?: boolean;
   run(button: HTMLButtonElement, source: "pointer" | "keyboard"): void;
 }
 
@@ -44,6 +49,7 @@ export function createToolbarCapsule(label: string, actions: readonly CapsuleAct
       button.dataset.action = action.id;
       if (action.danger) button.dataset.tone = "danger";
       if (action.pressed !== undefined) button.setAttribute("aria-pressed", String(action.pressed));
+      if (action.disabled) button.disabled = true;
       button.setAttribute("aria-label", action.label);
       button.dataset.tip = action.label;
       button.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${action.icon}</svg>`;

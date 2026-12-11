@@ -27,7 +27,7 @@
  * A `wide` row has no key: its value spans the row, left-aligned. With `press` it is a link (a quiet chevron at the end,
  * for "What's new"); without it, a plain line of text that belongs under a group's title.
  */
-import { copyTextInPlace } from "./copy-feedback";
+import { confirmInPlace, copyTextInPlace } from "./copy-feedback";
 import { ICONS } from "./icons";
 
 /** One fact in a shared list, with optional copy text, action, or detail panel. */
@@ -98,14 +98,20 @@ interface Entry {
  *
  * A cell's copy text is its `data-copy`, unless `copyOf` answers for it. `copyOf` is for text that must never be written into
  * the page (a secret that is masked on screen): it is read from the caller's memory at the moment of the press, so no
- * attribute holds it. `undefined` from `copyOf` falls back to `data-copy`.
+ * attribute holds it. `undefined` from `copyOf` falls back to `data-copy`; `null` means the value exists but cannot be read
+ * now, so nothing is copied and the cell says "Couldn't copy".
  */
 export function installCopyCells(
   root: HTMLElement,
   pressOf: (cell: HTMLElement) => ((cell: HTMLElement) => void) | undefined,
-  copyOf?: (cell: HTMLElement) => string | undefined,
+  copyOf?: (cell: HTMLElement) => string | null | undefined,
 ): () => void {
-  const copy = (cell: HTMLElement, instant: boolean): void => { void copyTextInPlace(cell, copyOf?.(cell) ?? cell.dataset.copy ?? "", instant); };
+  const copy = (cell: HTMLElement, instant: boolean): void => {
+    const text = copyOf?.(cell);
+    // null: the value exists but could not be read now, so nothing is copied and the cell says so.
+    if (text === null) { confirmInPlace(cell, "Couldn't copy", false, instant); return; }
+    void copyTextInPlace(cell, text ?? cell.dataset.copy ?? "", instant);
+  };
   let lastTap: { cell: HTMLElement; time: number; x: number; y: number } | undefined;
   const pointerup = (event: PointerEvent): void => {
     if (event.pointerType !== "touch") return;
