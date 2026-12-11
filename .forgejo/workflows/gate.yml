@@ -36,7 +36,11 @@ name: Gate
 
 on:
   push:
-    branches: ['**']
+    # Every branch except `wip/**`. Those are worktree save points (a snapshot of
+    # unfinished work so it survives a lost machine), not candidates to land, so
+    # gating them only queues jobs ahead of real branches: on 2026-12-12 one batch
+    # of 54 save pushes put 162 jobs in front of the night's land branches.
+    branches: ['**', '!wip/**']
 
 # One gate per branch: a newer push cancels that branch's older run, whether it
 # is still queued or already running, because only the newest commit's verdict
