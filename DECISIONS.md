@@ -6233,6 +6233,13 @@ access (#341 B19).
        files first.
      - **Extension.** Firefox from our site; Chrome through a private store
        listing now. Clipboard: "should be automatically on".
+     - *Amended (owner, 2026-12-11 16:38 IST, #801): store links only.*
+       kayg chose "Yes, store links only (Recommended)". The extension is
+       installed only from the browsers' store listings, and the server
+       links to them. This replaces "Firefox from our site" above. Whether
+       the Chrome listing stays private is not settled by this answer.
+       Until a listing exists, the ZIP the server offers is the only
+       install path.
      - **Rules.** The word is "rule". An action is picked first. No duplicates:
        "we must not allow adding dupes". Whoever may edit a rule edits its note.
        End dates are Community; requests are Enterprise.
