@@ -1,0 +1,108 @@
+/**
+ * The transfer budget for the WebAssembly the tracer ships (#882), next to the JavaScript (D188) and font (D175)
+ * budgets in `transfer-budget.ts`.
+ *
+ * Every `.wasm` file in the build output must match exactly one row below, and every row must match exactly one file.
+ * A WebAssembly file nobody budgeted fails the gate, the same rule as a font family without a budget: a new module
+ * cannot ship unseen. Each row is limited on the wire, gzip and Brotli. The sizes come from the `.gz` and `.br` copies
+ * `precompress.ts` writes (gzip 9, Brotli 11), or the file itself when an encoding would not save bytes. The size as
+ * written is reported, not limited.
+ *
+ * Each row says who pays for the file: every signed-in user, or only someone who asks for its feature. That is what
+ * the number costs, so a reviewer weighing a raise can see it.
+ */
+import { readdir, stat } from "node:fs/promises";
+
+/** Bytes in a kibibyte. */
+const KIB = 1024;
+
+/** Who downloads a WebAssembly file: every signed-in user, or only someone who opens its feature. */
+export type WasmLoad = "every signed-in user" | "on demand";
+
+/** One budgeted WebAssembly file. */
+export interface WasmBudget {
+  /** A short name for the log and for errors. */
+  label: string;
+  /** Matches the file's path below the build output (`/` separators), content hash included. */
+  path: RegExp;
+  /** Who downloads it, and when. */
+  loads: WasmLoad;
+  /** The largest gzip size allowed, in bytes. */
+  gzip: number;
+  /** The largest Brotli size allowed, in bytes. */
+  brotli: number;
+}
+
+/**
+ * The budgets. Each limit is the size on origin/dev when the gate was added (2026-12-11, base 68be8b99a7),
+ * rounded up to a whole KiB, plus 4 KiB: the margin the deferred JavaScript budget uses. 4 KiB lets a dependency
+ * patch or a compiler update through and stops anything that adds a feature's worth of code; the measured sizes are
+ * in each row's comment and in #882. Raising a limit is a reviewed change to this table.
+ */
+export const WASM_BUDGETS: readonly WasmBudget[] = [
+  {
+    // The terminal engine (#573). Measured 205,143 B gzip / 148,700 B Brotli (702,900 B as written).
+    label: "terminal engine",
+    path: /^ghostty-vt-[0-9a-z]{8}\.wasm$/,
+    loads: "every signed-in user",
+    gzip: 205 * KIB,
+    brotli: 150 * KIB,
+  },
+  {
+    // The browser mesh peer (#580): fetched only when the Developer switch turns the browser into a mesh peer
+    // (browser-peer.on-demand.ts). Measured 314,884 B gzip / 230,184 B Brotli (943,163 B as written).
+    label: "browser peer",
+    path: /^infraternal_browser_peer_bg-[0-9a-z]{8}\.wasm$/,
+    loads: "on demand",
+    gzip: 312 * KIB,
+    brotli: 229 * KIB,
+  },
+  {
+    // Search (search-wire.ts): loaded by the search worker on the first search. Measured 88,745 B gzip /
+    // 72,393 B Brotli (200,151 B as written).
+    label: "search",
+    path: /^search\/infraternal_search_bg\.wasm$/,
+    loads: "on demand",
+    gzip: 91 * KIB,
+    brotli: 75 * KIB,
+  },
+];
+
+/** What {@link checkWasm} found: one log line per file, and every reason the gate fails (empty when it passes). */
+export interface WasmReport {
+  /** One line per budgeted file, with its sizes and limits. */
+  lines: string[];
+  /** Why the gate fails; empty when every file is budgeted, present and within its limits. */
+  failures: string[];
+}
+
+/**
+ * Measures every `.wasm` file under `dist` against `budgets`. Never throws for a size or a missing budget; the
+ * caller decides (transfer-budget.ts fails the build when `failures` is not empty).
+ */
+export async function checkWasm(dist: string, budgets: readonly WasmBudget[] = WASM_BUDGETS): Promise<WasmReport> {
+  const lines: string[] = [];
+  const failures: string[] = [];
+  const files = (await readdir(dist, { recursive: true }))
+    .map((name) => name.split("\\").join("/"))
+    .filter((name) => name.endsWith(".wasm"))
+    .sort();
+  const seen = new Map<WasmBudget, string[]>(budgets.map((budget) => [budget, []]));
+  for (const name of files) {
+    const matches = budgets.filter((budget) => budget.path.test(name));
+    if (matches.length !== 1) {
+      failures.push(matches.length === 0 ? `${name} has no WebAssembly transfer budget` : `${name} matches more than one WebAssembly budget`);
+      continue;
+    }
+    const budget = matches[0]!;
+    seen.get(budget)!.push(name);
+    const identity = (await stat(`${dist}/${name}`)).size;
+    const gzip = await stat(`${dist}/${name}.gz`).then((file) => file.size).catch(() => identity);
+    const brotli = await stat(`${dist}/${name}.br`).then((file) => file.size).catch(() => identity);
+    lines.push(`WebAssembly ${budget.label} ${name} (${budget.loads}): identity=${identity} gzip=${gzip}/${budget.gzip} brotli=${brotli}/${budget.brotli} bytes`);
+  }
+  for (const [budget, names] of seen) {
+    if (names.length !== 1) failures.push(`WebAssembly budget ${budget.label} matched ${names.length} files: ${names.join(", ") || "none"}`);
+  }
+  return { lines, failures };
+}
