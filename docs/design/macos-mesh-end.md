@@ -6,7 +6,8 @@
 and #897). **Decisions:** D422 and D491 as amended on 2026-12-11 ("cut it
 now, accept the outage"), D434, D436, D449, D491 Q3 and Q6, D498, D500 to
 D503, D203 C2 (user mode is the macOS default), D335 (Darwin shell
-placement). **Status:** design paper, r1. Nothing here is built. Code
+placement), D354 (root logins need systemd). **Status:** design paper,
+r2 (answers Neon r1). Nothing here is built. Code
 anchors are on `origin/dev` `c6daefd12d` unless a line names a branch.
 
 ## 1. In plain words
@@ -35,7 +36,9 @@ only when it can give every guarantee a Linux device gives.
 | The browser end module is Linux-only. | `crates/infraternal-agent/src/lib.rs:33` (`cfg(all(feature = "remote", target_os = "linux"))`) |
 | So are the node terminal service it opens shells through, and the direct node listener. | `lib.rs:69` `node_service`, `lib.rs:75` `node_terminals` |
 | The daemon builds the browser peer table once per authenticated leg-B link, only for a non-embedded agent. Dropping it ends every link. | `crates/infraternal-agent/src/daemon.rs:1654-1658` |
-| Leg-B frames for the end: relay datagrams and the three control calls. All Linux-gated. | `daemon.rs:2036` (`Frame::BrowserPeer`), `daemon.rs:2042-2049` (`browser_peer.open`, `.close`, `.identity`) |
+| Leg-B frames for the end: relay datagrams in, the three control calls, and datagrams out. All Linux-gated. | `daemon.rs:2036` (`Frame::BrowserPeer`), `daemon.rs:2042-2054` (`browser_peer.open`, `.close`, `.identity`), `daemon.rs:1797-1809` (`next_outbound` to `Message::BrowserPeer`); `daemon_writer.rs:86-90` (the `Message::BrowserPeer` variant) and `:561-566` (its writer arm) |
+| The browser identity key is loaded lazily, at the first `browser_peer.open` or `.identity`, not when leg B says `Hello`. | `browser_peers.rs:332-345` |
+| The pre-sent QUIC greeting and the daemon greeting must serialize identically. | `daemon_writer.rs:42-44`, `remote_client.rs:690-696` |
 | How a link works: the coordinator's grant, one post-quantum hello answered with an ML-KEM-1024 ciphertext and a composite ML-DSA-65 + Ed25519 proof, then a private `Tunn` per link. It is not a peer of the mesh TUN device, so a rootless device can serve it. | `crates/infraternal-agent/src/browser_peers.rs:1-44`, `run_link` `:429-488` |
 | Bounds: 64 links, 512 queued datagrams per link, 2 responder computations at once, 10 s for the hello, 64 queued terminal frames per link. | `browser_peers.rs:77-88` |
 | The tunnel runs its timers only when a datagram arrives; an idle link wakes nothing. | `browser_peers.rs:611-621` (`tick` after each receive) |
@@ -59,6 +62,8 @@ only when it can give every guarantee a Linux device gives.
 | The `remote` feature already pulls `infraternal-browser-peer` and `infraternal-sig` on every target. | `crates/infraternal-agent/Cargo.toml:19` |
 | User mode (the default, D203 C2): a LaunchAgent `kayg.infraternal.agent` runs `agent run --data --state` with `RunAtLoad`, `KeepAlive` and `ProcessType Interactive`. | `crates/plugins/mesh/src/macos_user_mode.rs:950-975`; installed by `crates/infraternal/src/up_macos_user.rs` |
 | Root mode: a LaunchDaemon. Root work in user mode goes through the on-demand mesh helper. | `crates/plugins/mesh/src/macos_service.rs`, `macos_helper.rs:1-57` |
+| A root agent opens a person's login only when systemd answers its probe (D354). On macOS the probe always answers `Detached`, so a root-mode Mac refuses **every** person login with `NoSystemd`, on any path. | `crates/infraternal-agent/src/logins.rs:406`, `:677-689`; `sessions.rs:157-161` |
+| That refusal's copy names systemd and says "host"; it was written for Linux. | `apps/tracer/src/terminal-refusal.ts:43-46` |
 | The Mac app embeds no agent. It drives the bundled CLI (`infraternal __app <verb>`) and shares one host record and one enrollment with `infraternal up`. It holds no identity key and has no terminal or mesh code. | `crates/infraternal/src/up_macos_app.rs:1-8`; `apps/macos/README.md`; `apps/macos/App/CanvasArea.swift:5`, `:32-42` (its Console area opens the browser) |
 | The Mac's WireGuard key is a root-only file; the old System keychain store was dropped as unsafe (J135, #265). | `crates/plugins/mesh/src/macos_key.rs:1-19`, `:343-388` |
 
@@ -76,6 +81,7 @@ only when it can give every guarantee a Linux device gives.
 | Capability bit | `BROWSER_PEER_CAPABILITY`, Linux only (#893 r3 NEW-5; `1 << 62` in S1 `eb34f24bd4`) | never set | this paper, M5 |
 | launchd lifecycle | systemd unit | LaunchAgent or LaunchDaemon already run the agent | nothing new (§4.5) |
 | Login records | systemd login units with PAM and utmp (`logins.rs:438-466`) | no PAM, no utmpx; D335 placement instead | unchanged (§4.6) |
+| Root-mode person logins | systemd scopes prove a revoked login is gone (D354) | refused (`NoSystemd`) | not this paper: a root-mode Mac stays without terminals (§4.6, MQ-M3) |
 
 The direct node listener (`node_service`, port 7445) stays Linux-only and
 out of scope. It is off in every shipping build (`direct_lane_enabled`,
@@ -101,8 +107,11 @@ fork the code:
   the permission-cell expiry tied to `node_permission`) stays in
   `node_terminals.rs`, Linux-only. `node_service::now()` moves to a small
   portable helper both use.
-- `daemon::open_direct_shell` and the daemon wiring at `:1654` and
-  `:2036-2049` take the same two-system gate.
+- `daemon::open_direct_shell`, the daemon wiring at `:1654`, `:1797-1809`
+  and `:2036-2054`, and `Message::BrowserPeer` with its writer arm
+  (`daemon_writer.rs:86-90`, `:561-566`) take the same two-system gate.
+  M1's gate test lists every `cfg` that names `browser_peers` and fails
+  if one still says Linux only.
 - Platform-specific behaviour stays where it already lives, behind the
   existing per-file splits: shell launch in `sessions.rs` and
   `rootless_sessions.rs`, placement in the shim's `session_shell.rs`,
@@ -120,7 +129,7 @@ both systems in one commit, with one set of tests, run on both.
   (`crates/infraternal/src/remote.rs`, the `cfg(target_os = "linux")` at
   `ju5-link-host :1695` goes). User mode keeps its data in
   `~/Library/Application Support/infraternal/agent`
-  (`up_macos_app.rs:398`), root mode in its LaunchDaemon data folder. The
+  (`crates/infraternal/src/up_macos_user.rs:7`, `remote.rs:256-262`). The
   owner, mode and `O_NOFOLLOW` checks are unchanged and run on APFS in M2.
 - **Which key.** The one key Linux uses: the composite ML-DSA-65 +
   Ed25519 key (D434), made and used by `infraternal-sig` in Rust. This is
@@ -140,10 +149,12 @@ both systems in one commit, with one set of tests, run on both.
   this Mac to browsers. Rootless Linux devices have the same residual
   today. Such a process can already act as the person on this Mac; what it
   gains is reach to browser opens meant for this Mac. FileVault protects
-  the file at rest. Root mode has no such residual.
+  the file at rest. (Root-mode Macs serve no terminals at all, §4.6.)
 - **Fail closed.** A key file that fails any check is refused, as on Linux.
-  The Mac then does not advertise the end (§4.4), so the tab shows the
-  "can't open private terminals yet" state, never a fallback.
+  The key is loaded eagerly when the agent works out its readiness (§4.4),
+  not lazily at the first open, so a bad file means the Mac does not
+  advertise the end and the tab shows the "can't open private terminals
+  yet" state, never a fallback.
 
 ### 4.3 The roster on a Mac
 
@@ -173,24 +184,44 @@ terminal. That is #876's to design.
 
 ### 4.4 When a Mac says it can open private terminals
 
-The coordinator asks the device: no capability bit means
-`no_private_route` (#893 r3 NEW-5). On macOS the agent sets the bit only
-when all of these hold, checked when it builds its leg-B `Hello`
-(`daemon_writer.rs:44-64`) and again whenever one changes:
+Bits are named, never numbered here. `BROWSER_PEER_CAPABILITY` is #893's
+(`1 << 62` in S1 `eb34f24bd4`); `SIGNED_OPENS` is U12's. Plugin lanes
+own bits 8 to 55 (`MAX_NATIVE_STREAM_CAPABILITY = 1 << 56` in S1), so
+U12's bit must sit in the core range at or above `1 << 56`, not at the
+`1 << 10` its paper drafted. That is a note for #895, not a choice here.
+
+The coordinator asks the device: no `BROWSER_PEER_CAPABILITY` means
+`no_private_route` (#893 r3 NEW-5). On macOS the agent is **ready** only
+when all of these hold:
 
 - it is an enrolled remote device with an identity home, and the key
-  loaded;
+  loaded and passed its checks (loaded eagerly here, §4.2);
+- it runs in user mode: a root-mode Mac refuses every person login
+  (D354, §4.6), so it never advertises an end it cannot serve;
 - it holds a verified roster pin (#876);
-- it enforces signed opens, so it also sets U12's `SIGNED_OPENS` bit.
+- it enforces signed opens.
 
-On macOS the two bits are set together or not at all. This is the
-fail-closed default for MQ-M1. It differs from Linux on purpose for one
-window only: Linux devices serve unsigned opens until U12 S3 lands, and a
-Mac never does. Once U12 S3 enforces on Linux, the two rules are the same.
+Ready sets `BROWSER_PEER_CAPABILITY` and `SIGNED_OPENS` on leg B together;
+not ready sets neither. `SIGNED_OPENS` also goes in the leg-A `Hello`
+inside the tunnel (`browser_peers.rs:652-656`, U12 §10.1);
+`BROWSER_PEER_CAPABILITY` is leg B only. This is the fail-closed default
+for MQ-M1. It differs from Linux on purpose for one window only: Linux
+devices serve unsigned opens until U12 S3 lands, and a Mac never does.
 
-The bit changes only by reconnecting leg B (the server reads it from
-`Hello`). When the pin first verifies, the agent reconnects leg B once, as
+**One snapshot per leg-B connection.** Readiness is computed once before
+the agent dials, and the same value feeds the pre-sent QUIC greeting and
+the daemon greeting (`client_greeting`, `hello_capabilities`), which must
+match byte for byte (`daemon_writer.rs:42-44`, `remote_client.rs:690-696`).
+It is never recomputed mid-connection. When readiness changes (the pin
+first verifies, the pin is lost through `roster.genesis_reset`, the key
+fails), the agent drops leg B and reconnects with the new snapshot, as
 identity rotation already does.
+
+**The bit is not the guard.** A hostile server can ignore a missing bit.
+So `browser_peer.open` and `browser_peer.identity` on a not-ready Mac
+answer `{"error":"no_private_route"}` and open nothing, checked against
+the same snapshot. The table is still built, so the refusal has somewhere
+to come from.
 
 ### 4.5 launchd lifecycle
 
@@ -202,9 +233,9 @@ So nothing changes for launchd, Local Network privacy or the firewall.
 |---|---|---|
 | Agent crash or update | launchd restarts it (`KeepAlive`, 5 s throttle). Leg B drops, every link ends; shells keep running in their detached shims. | The temporary state, then the tab re-leases as an attach (#893 r6 §2) and the terminal resumes. |
 | Mac sleeps | Leg B drops on the network change; links end. | "Can't reach {device} privately. Still trying." with #893's backoff. |
-| Mac wakes | `network_watch` reconnects leg B. | Next retry attaches. M6 measures wake to first byte. |
+| Mac wakes | The mesh underlay's power notices (`infraternal-power-events`, published by `macos_node::underlay` onto the `network_watch` bus, `network_watch.rs:14-18`) or a route change reconnect leg B; without either, the transport keepalive does. | Next retry attaches. M6 measures wake to first byte with and without the underlay. |
 | Person logs out (user mode) | The LaunchAgent stops with the GUI session; whether launchd also ends the detached shims is measured in M6. | The temporary state. If shims end, the window shows "Session ended" (`session_gone`). |
-| No one logged in (user mode) | No agent runs. | The temporary state. Root mode serves this case. |
+| No one logged in (user mode) | No agent runs. | The temporary state. |
 | App Nap, timer coalescing | `ProcessType Interactive` already set; idle links run no timers (§2.1). | Nothing. M6 counts wakeups. |
 
 ### 4.6 Shells and login semantics
@@ -220,12 +251,19 @@ opener, same shim, same placement. Nothing here is new behaviour.
   statement naming another account gets `permission`, with the existing
   copy. The named session id comes from #893 r4 §1 through
   `rootless_sessions::launch`; M3 proves its macOS branch.
-- **Root mode.** The shim places the shell with `launchctl asuser` and
-  `__session-shell` (D335): inside the person's GUI login when there is
-  one (their keychain, agent socket and privacy grants), else a plain
-  session whose audit user is the person. An open with no account resolves
-  the agent's own account, root, and is refused unless the rule allows
-  root, exactly as on a root Linux device.
+- **Root mode: no terminals.** A root agent opens a person's login only
+  under systemd, which proves a revoked login is gone (D354). On macOS the
+  manager probe always answers `Detached` (`sessions.rs:157-161`), so
+  `root_login_manager` refuses with `NoSystemd` (`logins.rs:406`,
+  `:677-689`) before any shim starts. The D335 placement in
+  `session_shell.rs` is never reached for a person's login. This was
+  already so on the server path before the cut. A root-mode Mac is
+  therefore not ready (§4.4): the window shows "{device} can't open
+  private terminals yet. It keeps trying.", and never the Linux-worded
+  `no_systemd` copy. Giving root-mode Macs terminals needs a Darwin way to
+  prove a revoked login is gone, which is a D354 question for kayg
+  (MQ-M3), not this paper's to design tonight. User mode is the macOS
+  default (D203 C2).
 - **No PAM, no utmpx.** macOS shells were never registered there, before
   or after the cut, so `who` and `last` do not list them. Linux gets these
   from systemd login units (`logins.rs:438-466`). Adding them on macOS is
@@ -241,6 +279,11 @@ from the app and one installed with `infraternal up` behave the same. The
 app ships the CLI inside its bundle; when the app updates, the agent
 updates in lockstep (D17), and the bit appears with the version that
 carries it.
+
+The agent's key in §4.2 is this Mac's identity as a terminal target. It
+is not the Mac app's own device key, which signs opens when the app is the
+client (#899, U8: a Keychain seed with an enclave wrap). The two never
+share a seed.
 
 The Mac app as a **client** that opens terminals on other devices is U8,
 not this paper. The app's copy for that ("This app can't open terminals
@@ -263,7 +306,7 @@ No new reason, close code, wire field or copy string is added.
 | Case | Result | Copy (from #893 or U12) |
 |---|---|---|
 | The Mac is not in the roster | the tab stops before the lease | the tab's identity refusal |
-| The Mac has no pin, no key, a bad key file, or no signed-open enforcement | no bit, so `no_private_route` | "{device} can't open private terminals yet. It keeps trying." |
+| The Mac has no pin, no key, a bad key file, no signed-open enforcement, or runs in root mode | no bit, so `no_private_route`; a server that calls `browser_peer.open` anyway gets `no_private_route` and no shell | "{device} can't open private terminals yet. It keeps trying." |
 | The Mac runs an older agent | no bit | the same |
 | The key file was replaced | the composite proof fails the tab's pinned key | the identity refusal; never a fallback |
 | Asleep, logged out (user mode), offline | the lease or the relay fails | "Can't reach {device} privately. Still trying." |
@@ -299,12 +342,19 @@ only.
 ### 8.1 Negative (each on macOS, on the std macOS VM)
 
 - A user-mode open naming another account: `permission`, 0 shells.
-- A root-mode open with no account and no rule for root: `permission`.
+- A root-mode Mac: no bits in either greeting; a forced `browser_peer.open`
+  answers `no_private_route` with 0 shims started.
+- A not-ready user-mode Mac (no pin, or a bad key): a forced
+  `browser_peer.open` and `browser_peer.identity` answer
+  `no_private_route`; 0 shells, 0 links.
+- Readiness flips during a connection (pin lost): leg B reconnects; the
+  QUIC and daemon greetings of each connection are identical.
 - Key directory 0755, key file 0644, key owned by another user, key a
   symlink, key of the wrong length: the key is refused and the bit is not
   set.
-- No pin: no bit 9 and no bit 10 in `Hello`. Pin but no enforcement:
-  neither bit. All three: both bits.
+- No pin: neither `BROWSER_PEER_CAPABILITY` nor `SIGNED_OPENS`. Pin but
+  no enforcement: neither. Ready: both on leg B, `SIGNED_OPENS` on the
+  leg-A `Hello`.
 - A forged `browser_peer.open` with no statement: no shell (U12 rows).
 - Named-id open twice: the second refused; a coordinator timeout leaves 0
   shells after the task ends; `terminal.end` before the socket binds
@@ -335,11 +385,11 @@ runner has no Darwin test lane, M1 adds one first (BUILD).
 | # | Slice | Depends on | Gate | Build host |
 |---|---|---|---|---|
 | M0 | This paper; `untrusted-server.md` §7 and the §5.1 "Native clients" row point here; `ARCHITECTURE.md` "Mesh data plane" says where the macOS end lives | green review | docs and sleeps rows (cargo-free) | hd01 |
-| M1 | Two-system gates for `browser_peers`, `open_direct_shell` and the daemon wiring; `browser_terminals.rs` split out of `node_terminals.rs`; portable `now()`; the `target_os` gate test. macOS still sets no bit, so reach does not change. | #893 S2 landed (it rewrites the same code) | `scripts/verify fast` on build-std; `cargo test -p infraternal-agent --features remote` on the std macOS VM, with `browser_peers_tests` counted (N > 0) | build-std, std macOS |
-| M2 | `set_identity_home` on macOS; key permission tests on APFS; uninstall removes the key (`macos_uninstall.rs`) | U5 host lane landed; #876 key slice | the §8.1 key rows on macOS | std macOS |
+| M1 | Two-system gates for `browser_peers`, `open_direct_shell`, the daemon wiring (`:1654`, `:1797-1809`, `:2036-2054`) and `Message::BrowserPeer` (`daemon_writer.rs:86-90`, `:561-566`); `browser_terminals.rs` split out of `node_terminals.rs`; portable `now()`; the `target_os` gate test. macOS still sets no bit, so reach does not change. | #893 S2 landed (it rewrites the same code) | `scripts/verify fast` on build-std; `cargo test -p infraternal-agent --features remote` on the std macOS VM, with `browser_peers_tests` counted (N > 0) | build-std, std macOS |
+| M2 | `set_identity_home` on macOS; eager key load; key permission tests on APFS; a full uninstall removes the key and `--keep-enrollment` keeps it with the enrollment (`crates/infraternal/src/uninstall.rs`) | U5 host lane landed; #876 key slice | the §8.1 key rows on macOS | std macOS |
 | M3 | Rootless named session ids proved on macOS (#893 r4 §1 and r7) | #893 S2 | the named-id and cancel rows on macOS | std macOS |
 | M4 | U12's device rows (#895 §11.1) run on macOS | #895 S3, #876 pin | every row green on macOS | std macOS |
-| M5 | The macOS readiness rule (§4.4): bits 9 and 10 together; leg-B reconnect when the pin first verifies | M1 to M4 | the bit rows; server: a Mac `Hello` without the bits gets `no_private_route` with 0 `browser_peer.open` calls | std macOS, build-std |
+| M5 | The macOS readiness rule (§4.4): one snapshot per leg-B connection feeding both greetings; both bits together; root mode never ready; reconnect when readiness changes; `browser_peer.open` and `.identity` refuse when not ready | M1 to M4 | the bit rows; server: a Mac `Hello` without the bits gets `no_private_route` with 0 `browser_peer.open` calls | std macOS, build-std |
 | M6 | Measurements (§7) | M5 | numbers attached to #900 | std macOS (perf), mac01 |
 | M7 | End to end (§8.2) and screenshots of each strip state for a Mac, from a production build at 393 px and desktop | M5, #893 S7, #897 FA4 | e2e green; screenshots attached to #900 | std macOS, mac01 |
 
@@ -367,10 +417,23 @@ Also appended to `~/orch/MORNING-QUESTIONS.md` under "#900 macOS mesh end".
   from Linux. Root mode stays on the file.
 - **Default: (a)**. It is what ships, and it keeps one code path.
 
+**MQ-M3. Should root-mode Macs get terminals?**
+- (a) **Not now.** A root-mode Mac stays without terminals; user mode,
+  the macOS default (D203 C2), has them. Cost: people who installed with
+  `up --system` on a Mac must reinstall in user mode for terminals, as
+  they already had to on the server path (D354 refused them there too).
+- (b) Design a Darwin way to prove a revoked root login is gone (a
+  process-group or audit-session check standing in for systemd's scope)
+  and amend D354 for macOS. Cost: a new lane with its own strict review;
+  until it lands, the same as (a).
+- **Default: (a)**, fail closed.
+
 ## 11. Not verified
 
 - Whether launchd ends user-mode detached shims at logout (M6).
 - Composite signing time on a Mac (M6).
 - Whether the runner has a Darwin Rust test lane (M1).
+- Whether any Mac in use runs root mode (`up --system`); if none, MQ-M3
+  can wait.
 - `set_identity_home` and `host_roster` line numbers are on unmerged U5
   branches and will move when they land.
