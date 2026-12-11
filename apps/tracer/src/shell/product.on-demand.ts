@@ -5,7 +5,7 @@ import type { WindowMenuItem } from "../../../../packages/ui/src/window-menu.on-
 import { triggeredByKeyboard } from "../../../../packages/ui/src/input-source";
 import { bindingLabel } from "../../../../packages/ui/src/shortcuts";
 import type { MorphAnchor } from "../../../../packages/ui/src/follow-terminal";
-import { readLocal, writeLocal } from "../../../../packages/ui/src/local-pref";
+import { removeLocal } from "../../../../packages/ui/src/local-pref";
 import type { CoreScreen, PaletteEntry } from "../core-screen";
 import type { MuxConnection } from "../connection";
 import { createSearchIndex } from "../search";
@@ -141,10 +141,9 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   const layout = createShellLayout();
   let shell: Shell | undefined;
   let quick: QuickTerminalController | undefined;
-  const defaultTabs = ["console", "mesh", "app-windows", "docs"];
-  const savedTabs = readLocal("tracer.shell.phone-tabs");
-  let tabs = savedTabs === null ? defaultTabs : savedTabs.split(",").filter((id) => /^[a-z-]+$/.test(id)).slice(0, 4);
-  const tabListeners = new Set<() => void>();
+  // The phone's tab bar and its Settings > Tab bar page are gone (D487; kayg, 2026-12-11: "yup remove"): the choice it stored on this device is
+  // forgotten once, with nothing to migrate to.
+  removeLocal("tracer.shell.phone-tabs");
   let settleWorkspace: (() => void) | undefined;
   let canSave = false;
   const restored = services.workspace ? new Promise<void>((resolve) => { settleWorkspace = resolve; }) : undefined;
@@ -187,14 +186,6 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     ...(move ? { extraPages: [{ id: "move-address", title: "Move to a new address", icon: ICONS.publish, target: move.moveTarget("address") }] } : {}),
     open: (target, where) => shell?.open(target, where),
     refreshNavigation: () => shell?.refreshNavigation(),
-    phoneBar: {
-      // Only places that have a live entry in the shell can be in the bar, so only those are offered.
-      get choices() { return (shell?.sections() ?? []).filter(({ id }) => id !== "settings").map(({ id, label }) => ({ id, title: label })); },
-      defaults: defaultTabs,
-      get: () => tabs,
-      set(next) { tabs = [...next]; writeLocal("tracer.shell.phone-tabs", tabs.join(",")); for (const redraw of tabListeners) redraw(); },
-      onChange(refresh) { tabListeners.add(refresh); return () => tabListeners.delete(refresh); },
-    },
   });
   registerConnection(registry, services.connectionSource);
 
@@ -271,8 +262,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     ...mounted,
     isTerminal: (target) => Boolean(target.closest(".terminal-host")),
     search: () => core.showPalette(),
-    // The section button shows the open section's icon, whichever section it is: the bar has no section tabs since D487, so every
-    // section counts, not only the ones Settings > Tab bar lists (that page's future is Q-ONEBAR1 on #691).
+    // The section button shows the open section's icon, whichever section it is (D487: the bar has no section tabs).
     sections: () => mounted.sections(),
     get quickTerminal() { return quick?.available() ? () => quick?.toggle("pointer") : undefined; },
     menuItems() {
@@ -299,7 +289,6 @@ export async function mountProductShell(services: ProductShellServices, isCurren
       stopSlide = mountSlideOver({ root: mounted.root, dock: phone.root, sidebarOpen: mounted.sidebarOpen, toggleSidebar: mounted.toggleSidebar, onChange: mounted.onChange, canGoBack: mounted.canGoBack });
     } else if (!mounted.phone() && stopSlide) { stopSlide(); stopSlide = undefined; }
   };
-  tabListeners.add(drawPhone);
   const stopPhone = mounted.onChange(drawPhone);
   drawPhone();
   /** The phone and palette read the latest navigation model only after a data event. */
@@ -397,7 +386,6 @@ export async function mountProductShell(services: ProductShellServices, isCurren
       for (const off of offNavigation) off?.();
       stopPhone();
       stopSlide?.();
-      tabListeners.clear();
       phone.dispose();
       quick?.dispose();
       stopSettings();
