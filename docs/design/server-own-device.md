@@ -237,14 +237,20 @@ migration, and the person's `up`.
   step 4, and is recorded in the journal so a rerun skips or repeats it:
   - Root K1 is gone by then, so its shims belong to init. The step finds
     them by their sockets under `/run/infraternal` (opened with
-    `O_NOFOLLOW`, regular sockets only, owned by root).
+    `O_DIRECTORY | O_NOFOLLOW`, then each entry checked with
+    `fstatat(AT_SYMLINK_NOFOLLOW)`: a socket, owned by root; the shims sit
+    at `/run/infraternal/sessions/<id>.sock`, `sessions.rs:561-563`). It
+    connects through the directory descriptor, not by path.
   - For each socket it connects, checks `SO_PEERCRED` (uid 0, a live pid)
     and opens a `pidfd` for that pid while still connected, so a reused pid
     can't be hit. It extends the uid check an agent already makes when it
     connects to a shim (`sessions.rs:505-509`) with the pid and the
     `pidfd`.
-  - It sends the same close frame `sessions::end_terminal` sends
-    (`Frame::CloseSession`, `sessions.rs:364-365`) and waits at most 5 s,
+  - It opens the `pidfd` before reading the shim's hello and checks the
+    socket is still alive after; on EOF or an error it skips that shim
+    without signalling. It then sends the same sequence
+    `sessions::end_terminal` sends (attach for close, read-from,
+    `Frame::CloseSession`, `sessions.rs:352-365`) and waits at most 5 s,
     all shims in parallel, for `Frame::Exited`, the socket closing or the
     `pidfd` reporting exit. `end_terminal` itself is not reused: it waits
     with no deadline (`sessions.rs:350-374`).
@@ -395,7 +401,7 @@ for every other root agent or server unit.
   only when the server is unprivileged, Devices shows one row for it:
   "{name}, where your server runs" with the value "Not set up, set it up"
   in the amber concern style (TASTE "A concern is stated in the value
-  itself"), the same sheet as §6.2, and "It's {device}" which opens the
+  itself"), the same sheet as §6.2, and "Already set up" which opens the
   device chooser. Choosing a device removes the row. It is a reminder, not
   a fact: a server that hides it hides only a reminder.
 
@@ -466,8 +472,10 @@ computer, once, by choosing it in the device chooser from §6.2 or §6.4.
   It grants nothing: every open still goes to the device id the person
   taps, through the roster-pinned key. A wrong choice opens a terminal on
   the device chosen, which the person picked.
-- **When it is cleared.** When that device leaves Devices (removed or
-  forgotten), the choice is dropped and the reminder comes back.
+- **When it is cleared or changed.** When that device leaves Devices
+  (removed or forgotten), the choice is dropped and the reminder comes
+  back. §6.2's third row also offers "Choose another device", which opens
+  the chooser again.
 
 **Option (b), not built unless kayg picks it: a same-computer tag.** D and
 K1 each report `sameComputerTag` in `host.facts`, and the server sets
@@ -600,7 +608,7 @@ changes none of them.
   computer. On build-std it runs the server as an ordinary user; the unit
   form is proved on the real-root VM (§10.3).
 - `shared_base` accepts #892's exact entries and refuses each wrong owner
-  or mode; `up` refuses while the migration journal or lock exists; the CLI
+  or mode; `up` refuses while the migration journal exists or its lock is held; the CLI
   link to `releases/current/infraternal` is accepted, not journaled, and
   survives `up --uninstall`.
 - §6.3's text for the running and for the stopped root server.
