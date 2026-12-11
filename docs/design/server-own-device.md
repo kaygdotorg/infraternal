@@ -149,9 +149,16 @@ others go away on their own.
   - `tls/`: root, group `infraternal-server`, 0750;
   - `host-firewall-server.json`: root, 0600, as today.
 
-  Anything else, any other owner or mode, refuses as today. `up` also
-  refuses while `/var/lib/infraternal/.unpriv-migration.json` or its lock
-  exists: a migration in progress or rolled back must finish first (§5.4).
+  - `.unpriv-migration.lock`: root, regular file, 0600. #892 keeps it after
+    a finished migration (step 9 deletes only the journal, and deleting a
+    lock file others may hold would break the lock).
+  - `.unpriv-migration.json`: allowed in the list, but its presence makes
+    `up` refuse (below).
+
+  Anything else, any other owner or mode, refuses as today. `up` refuses
+  while a migration is in progress or rolled back: when
+  `.unpriv-migration.json` exists, or when a non-blocking exclusive lock on
+  `.unpriv-migration.lock` is busy. A finished migration leaves neither.
 - **The CLI link `/usr/local/bin/infraternal` (code change, SD3).** `up`
   refuses unless the link is root-owned and points at
   `/var/lib/infraternal/bin/infraternal` (`up_install.rs:169-178`). #892's
@@ -159,7 +166,9 @@ others go away on their own.
   `/var/lib/infraternal/releases/current/infraternal` (#892 r3 F4
   `commit`). One owner per file: on a #892 server the release helper owns
   the link. `up` accepts a root-owned symlink to exactly that target, leaves
-  it alone, and does not record it in its install journal, so
+  it alone, and does not record it in its install journal (one helper,
+  `allowed_cli_link`, serves both the preflight at `up_install.rs:169-178`
+  and the copy at `:894-903`, BUILD), so
   `up --uninstall` (`up_uninstall.rs:275-293`) never removes it. The
   command a person types then runs the server's release, which carries the
   same CLI; D runs its own binary from its own slots.
@@ -223,16 +232,26 @@ migration, and the person's `up`.
 
 - The #892 migration stops the root server (slice L, step 3), which stops
   root K1.
-- **New step for slice L (SD4).** While the server is stopped, before the
-  units switch, the migration ends every shim root K1 started under
-  `/run/infraternal`:
-  - It sends each shim's shell the hang-up and then the end signal, waits at
-    most 5 s (all shims in parallel, so the step is bounded at about 5 s
-    whatever the count), then kills what is left and reaps it.
-    `sessions::end_terminal` is not reused: it waits for the exit frame with
-    no deadline (`crates/infraternal-agent/src/sessions.rs:350-374`).
+- **New step for slice L (SD4), journal phase `k1_shims_ended`.** It runs
+  after #892's step 3 (the server is stopped and proved quiet) and before
+  step 4, and is recorded in the journal so a rerun skips or repeats it:
+  - Root K1 is gone by then, so its shims belong to init. The step finds
+    them by their sockets under `/run/infraternal` (opened with
+    `O_NOFOLLOW`, regular sockets only, owned by root).
+  - For each socket it connects, checks `SO_PEERCRED` (uid 0, a live pid)
+    and opens a `pidfd` for that pid while still connected, so a reused pid
+    can't be hit. It extends the uid check an agent already makes when it
+    connects to a shim (`sessions.rs:505-509`) with the pid and the
+    `pidfd`.
+  - It sends the same close frame `sessions::end_terminal` sends
+    (`Frame::CloseSession`, `sessions.rs:364-365`) and waits at most 5 s,
+    all shims in parallel, for `Frame::Exited`, the socket closing or the
+    `pidfd` reporting exit. `end_terminal` itself is not reused: it waits
+    with no deadline (`sessions.rs:350-374`).
+  - It sends `SIGKILL` through the `pidfd` to what is left. It does not
+    reap: init does.
   - It then removes K1's remaining files under `/run/infraternal`,
-    idempotently, so a rerun from the journal does the same.
+    idempotently.
   - It writes nothing to SQLite. #892 keeps the database untouched during
     migration, and a root write would leave root-owned `-wal`/`-shm` files.
     The rows close by themselves: the unprivileged K1's first census reports
@@ -254,8 +273,8 @@ migration, and the person's `up`.
 - Same as §4.1 step 3. There is no automatic cutover and no trust on first
   use, matching join-link §9 for every pre-roster host.
 - **Saved windows on the server's computer.** A canvas window whose target
-  is K1 (no `hostId`, or `"embedded"`) shows §6.2's state. When a device the
-  server marks as the same computer (§7.4) is in Devices, the state's button
+  is K1 (no `hostId`, or `"embedded"`) shows §6.2's state. Once the person has
+  chosen which device is the server's computer (§7.4), the state's button
   reads "Open on {device}" and opens a new terminal on D by its id. It never
   moves the window silently: the person taps once. Nothing tries to re-attach
   an old session, because K1's sessions ended in §5.2.
@@ -268,15 +287,18 @@ migration, and the person's `up`.
 
 ### 5.4 Rollback and a migration in progress
 
-- **`up` during a migration.** `up` refuses while the #892 journal or its
-  lock exists (§4.2), so D can't be installed between the unit switch and
+- **`up` during a migration.** `up` refuses while the #892 journal exists or
+  its lock is held (§4.2), so D can't be installed between the unit switch and
   the health proof.
 - **Rollback after D exists.** D can only be installed after a migration
   finished and deleted its journal, so #892's `migrate-rollback` unit no
   longer runs for that migration. What remains is a person starting the old
   root unit by hand, or a re-run that rolls back. For any path that starts
   a root server, the guard sits in `migrate-rollback` and in the server's
-  own startup when it runs as root in the system scope: it refuses when
+  own startup. The startup guard applies when `euid == 0` and the server's
+  resolved `--data` is `/var/lib/infraternal` or under it (the system
+  install; `infraternal server` has no scope flag, `main.rs:2612`). It
+  refuses when
   `infraternal-agent.service` is installed, enabled or active, or
   `/var/lib/infraternal/agent` exists, and leaves the server stopped with
   the reason in the journal. Root K1 never starts beside D.
@@ -313,27 +335,35 @@ adds no new shape.
 
 | Case | Copy | Button | Retry |
 |---|---|---|---|
-| The server's computer has no device yet, server unprivileged | "{name} isn't set up as a device yet, so it can't open terminals." | "Set up {name}" opens a sheet with the command and a copy button: `sudo infraternal up {address}`, then "Approve it in the Infraternal app, the CLI or the browser extension on another device." | None. It re-checks when Devices changes. |
+| Server unprivileged, no device chosen for this computer | "Terminals on {name} open on its own device. Set it up once, then open them from there." | "Set up {name}" opens a sheet with the command and a copy button: `sudo infraternal up {address}`, then "Approve it in the Infraternal app, the CLI or the browser extension on another device." A second button, "Open on a device", opens the existing device chooser. | None. It re-checks when Devices changes. |
 | Same, server still root, or not known | "{name} can't open terminals until your server is updated." | "Close window" only. Details names `sudo infraternal server init --system`. | None. It re-checks when the control connection reconnects (a migration restarts the server). |
-| A device on the same computer exists (§7.4, `sameComputer`) | "Terminals on {name} now open on the device {device}." | "Open on {device}" | None. |
+| The person chose a device for this computer (§7.4) | "Terminals on {name} now open on the device {device}." | "Open on {device}" | None. |
 
 `{name}` is the server's computer name; `{device}` is D's device name (often
 the same word; both are shown as given).
 
 **The command in the sheet is built only from the page's own address.**
-`{address}` is `window.location.host`, checked as a host name with an
-optional port (letters, digits, dots, hyphens, then optionally one colon
-and digits). It is never taken from a server answer, so no server text
-reaches a command a person pastes into a root shell. A host that fails the
-check shows the sheet without the command, saying "Run sudo infraternal up
-with your account's address." The page's address is the account's address
-(D500).
+`{address}` is `window.location.host`, accepted only when it is:
+- one or more dot-separated labels, each 1 to 63 of `A-Z a-z 0-9 -`,
+  starting and ending with a letter or digit (so it never starts with `-`
+  and can't read as a flag), 253 characters at most; and
+- optionally `:` and a port from 1 to 65535 with no leading zero.
+
+IPv6 literals (anything with `[`, `]` or a second colon) are refused. It is
+never taken from a server answer, so no server text reaches a command a
+person pastes into a root shell. A host that fails the check shows the
+sheet without the command, saying "Run sudo infraternal up with your
+account's address." The page's address is the account's address (D500).
 
 **Server still root, or not known.** The flag comes from K1's own
 `host.facts.read`, which the web already reads at connect
 (`canvas/product.ts:156-162`, `facts.executionUid`). `executionUid !== 0`
 means unprivileged. A missing answer, an error or `0` means the second row,
-with no sheet and no §6.4 setup row. A page-rules test
+with no sheet and no §6.4 setup row. The flag is three-state on `server()`
+(unknown, root, unprivileged). It starts unknown, is read again on every
+reconnect of the control connection, and notifies its subscribers. Today
+`product.ts:154` asks only once per page (`osAsked`); SD1 resets that on
+disconnect (BUILD). A page-rules test
 checks that none of these strings says host, machine, check, verify or
 confirm.
 
@@ -361,11 +391,13 @@ for every other root agent or server unit.
 ### 6.4 Devices list
 
 - K1 is not listed. D is listed like any device.
-- Until a device on the same computer exists, Devices shows one row for the
-  server's computer: "{name}, where your server runs" with the value "Not set
-  up, set it up" in the amber concern style (TASTE "A concern is stated in
-  the value itself") and the same sheet as §6.2. It is a reminder from the
-  server, not a fact: a server that hides it hides only a reminder (§7.4).
+- Until the person chooses a device for the server's computer (§7.4), and
+  only when the server is unprivileged, Devices shows one row for it:
+  "{name}, where your server runs" with the value "Not set up, set it up"
+  in the amber concern style (TASTE "A concern is stated in the value
+  itself"), the same sheet as §6.2, and "It's {device}" which opens the
+  device chooser. Choosing a device removes the row. It is a reminder, not
+  a fact: a server that hides it hides only a reminder.
 
 ### 6.5 Docs
 
@@ -419,31 +451,43 @@ D's key files as `infraternal-server` and expects `EACCES`. If the layout
 check finds a group or other bit on D's key folders, D refuses to start
 (BUILD, the existing private-file checks).
 
-### 7.4 "Same computer" is a hint, never authority
+### 7.4 Which device is the server's computer: the person says
 
-- **What D reports (SD2).** `host.facts` gains an optional
-  `sameComputerTag`: HMAC-SHA-256 keyed with the deployment ID over the
-  persistent machine ID, read the way `embedded_mesh_state.rs:612-660`
-  reads it (`/etc/machine-id`, then the D-Bus copy; persistent only). It is
-  omitted when the machine ID isn't persistent, and on macOS. It goes into
-  the facts schema (`crates/plugins/host-facts/src/facts.rs:53`,
-  `:145-205`), which refuses unknown fields today.
-- **What K1 reports.** The same tag, from the same function, in its facts.
-- **Why keyed.** A plain machine-ID hash is the same in every deployment,
-  so it would link one computer across accounts. Keyed by the deployment, it
-  tells the server only "these two nodes run on one computer", which it can
-  already guess from the local source address of D's leg B. It is still new
-  metadata, so SD2 adds it to `docs/design/untrusted-server.md` §3.
-- **What the web gets.** The host inventory entry gains
-  `sameComputer: boolean`, set by the server when the two tags are equal
-  (`remote_inventory.rs` stores D's tag; nothing else reads it). A missing
-  tag gives `false`.
-- **What it does.** It only chooses §6.2's third row and hides §6.4's setup
-  row. A hostile server can lie: the worst case is a wrong reminder or a
-  missing "Open on {device}" button. It can't open a terminal on anything:
-  every open still goes to a device id the person taps, through the
-  roster-pinned key. A cloned computer (two computers, one machine ID) gets
-  a wrong hint, nothing more.
+**Default built tonight (morning question 4, (a)): the server learns
+nothing new.** The person tells the web app which device is the server's
+computer, once, by choosing it in the device chooser from §6.2 or §6.4.
+
+- **Where it is kept.** A per-account setting on the person's own devices,
+  sealed like the other device-side settings (not a server-readable field).
+  Until that store exists for settings, it is kept per browser in the
+  app's IndexedDB settings, which is enough for a reminder. This follows
+  D503's "per device" for preferences.
+- **What it does.** It only chooses §6.2's third row and hides §6.4's row.
+  It grants nothing: every open still goes to the device id the person
+  taps, through the roster-pinned key. A wrong choice opens a terminal on
+  the device chosen, which the person picked.
+- **When it is cleared.** When that device leaves Devices (removed or
+  forgotten), the choice is dropped and the reminder comes back.
+
+**Option (b), not built unless kayg picks it: a same-computer tag.** D and
+K1 each report `sameComputerTag` in `host.facts`, and the server sets
+`sameComputer: true` on D's inventory entry when the two tags are equal.
+The details, so the option can be judged:
+- tag = HMAC-SHA-256(key, `"infraternal same-computer v1" || machine_id`),
+  64 lowercase hex characters, schema pattern `^[0-9a-f]{64}$` in
+  `crates/plugins/host-facts/src/facts.rs:53`;
+- key = SHA-256 of the account's canonical address (lower-case host, no
+  port), which both know without the roster: K1 from `--mesh-server-host`
+  (`embedded.rs:4188`), D from the address given to `up`. So it works
+  before genesis and differs per account;
+- `machine_id` is read the way `embedded_mesh_state.rs:612-660` reads it,
+  persistent IDs only; omitted on macOS and for a non-persistent ID;
+- `HostFactsPlugin` gets the key at construction (`plugins.rs:160-162`
+  passes only the mode today) and the crate gains `hmac`/`sha2`, both
+  already in the workspace;
+- it is new server-visible metadata (that two nodes share a computer, which
+  the server can already guess from D's local leg-B source address), so it
+  needs kayg's yes and a line in `untrusted-server.md` §3 (D491).
 
 ### 7.5 Same names
 
@@ -454,7 +498,9 @@ D's id in the window, not `noAccess`.
 
 ### 7.6 Rollback and a root K1
 
-§5.4: the old root server never starts beside an enabled machine-wide agent.
+§5.4: a root system server never starts while the machine-wide agent is
+installed, enabled or active, or its data folder exists, whether it is
+started by `migrate-rollback` or by hand.
 
 ### 7.7 D offline or missing
 
@@ -532,8 +578,13 @@ changes none of them.
   {device}" tap opens a new terminal on D's id and makes 0 attach calls.
 - The root variant shows "until your server is updated" and no sheet, and
   so does a missing or failed facts answer.
-- The sheet's command uses `window.location.host`; a host with a space, a
-  semicolon or a quote shows no command.
+- The sheet's command uses `window.location.host`; hosts with a space, a
+  semicolon, a quote, a leading `-`, a label over 63 characters, an IPv6
+  literal or a port of 0 or over 65535 show no command.
+- The root flag is unknown until read, read again after a reconnect, and
+  the row changes without a reload.
+- Choosing a device for the server's computer shows the third row and
+  hides the Devices reminder; removing that device brings both back.
 - Window requests for `"embedded"` open and focus nothing.
 - page-rules: the new strings contain no host, machine, check, verify,
   confirm or middle dot.
@@ -553,10 +604,13 @@ changes none of them.
   link to `releases/current/infraternal` is accepted, not journaled, and
   survives `up --uninstall`.
 - §6.3's text for the running and for the stopped root server.
-- Host facts: `sameComputerTag` is keyed by the deployment (two deployments
-  give two tags) and is omitted for a non-persistent machine ID; the schema
-  still refuses other new fields. Inventory: equal tags give
-  `sameComputer: true`; a missing tag gives `false`.
+- `shared_base` accepts a root 0600 `.unpriv-migration.lock` left by a
+  finished migration; `up` refuses when the journal exists or the lock is
+  held.
+- SD4: the `k1_shims_ended` phase with a kill-and-resume test on each side;
+  a shim whose pid was reused before the `pidfd` opened is skipped; the
+  startup guard's predicate (root and system data only; a user-scope root
+  dev server with other data is not stopped).
 - #892 slice L (SD4): the migration ends K1's shims within the bound, even a
   shell that ignores hang-up and end (0 left under `/run/infraternal`); it
   writes no SQLite file; the unprivileged K1's first census closes the rows;
@@ -574,7 +628,10 @@ changes none of them.
    path): it opens; `/v1/ws` is never used (the #893 URL-recording check).
 5. Migration path: a root server with root K1 shells, then the #892
    migration: 0 K1 shims left, then `up` succeeds.
-6. Roll back the migration with D enabled: the old root unit does not start.
+6. With D installed, try each way back to a root server: `migrate-rollback`
+   and starting the old root unit by hand, for each of D installed,
+   enabled, active, and only its data folder present. The root server
+   never starts; the journal names the reason.
 
 ### 10.4 Perf (std, through the runner)
 
@@ -587,17 +644,16 @@ Each slice builds and passes alone. No cargo on hd01.
 
 | # | Slice | Needs | Build host | Gate |
 |---|---|---|---|---|
-| SD1 | Web: drop `"embedded"` from `hosts()` and the name match, and from the ten terminal entry points (§7.1); open by id; §6.2 strip variants and the setup sheet; §6.4 row (reads the hint, shows nothing without it) | #893 S7 | hd01 (TS only) | bun tests §10.1, tracer `tsc`, page-rules, `scripts/verify iterate` TS rows; mock-build screenshots on #901 |
-| SD2 | Agent and server: `sameComputerTag` in host facts (D and K1), `sameComputer` on the inventory entry, the metadata line in `untrusted-server.md` §3 | none | build-std | clippy `-D warnings -D pedantic`, the facts and inventory tests, `verify fast` |
+| SD1 | Web: drop `"embedded"` from `hosts()` and the name match, and from every terminal entry point (§7.1); open by id; `server()` with the three-state root flag; §6.2 strip variants, the setup sheet and the device choice; §6.4 row | #893 S7 | hd01 (TS only) | bun tests §10.1, tracer `tsc`, page-rules, `scripts/verify iterate` TS rows; mock-build screenshots on #901 |
+| SD2 | Only if kayg picks morning question 4 (b): `sameComputerTag` (§7.4), `sameComputer` on the inventory entry, the `untrusted-server.md` §3 line; SD1 then reads it in place of the person's choice | kayg's answer | build-std | clippy `-D warnings -D pedantic`, the facts and inventory tests, `verify fast` |
 | SD3 | CLI: `server init` next step; `shared_base` for #892's layout; the migration-journal refusal; the CLI link rule; §6.3 text in both places; the unprivileged-K1 allow test | #892 B and C (layout, accounts) | build-std | clippy, `up_install::`, `up_inspect::`, `up_uninstall::` and `server init` tests, `verify fast` |
-| SD4 | #892 slice L additions: end K1 shims; rollback refusal with an enabled agent | #892 L | build-std, then the real-root VM | `unpriv_migrate::` tests for both, kill-and-resume between the new step and the next |
+| SD4 | #892 slice L additions: the `k1_shims_ended` phase; the guard in `migrate-rollback` and in root server startup | #892 L | build-std, then the real-root VM | `unpriv_migrate::` and server startup tests (§10.2), kill-and-resume around the new phase |
 | SD5 | Real-root VM proof §10.3 | SD1 to SD4, #892 M | compute KVM (Maintainer) | the VM log attached to #901 |
 | SD6 | Perf §8 | SD5 | std perf VM (runner) | the numbers on #901, baseline and top consumers |
 | SD7 | Docs §6.5 | SD1 to SD3 | hd01 | docs and sleeps diff rows, no-middle-dot |
 
-SD1 and SD2 can run in parallel. SD1 works without SD2: with no
-`sameComputer` field it never shows the third row, and with no root flag it
-shows the root row (§6.2). SD3 needs #892's layout (B, C) to test against.
+SD1 needs no server change: the person's choice drives the third row, and
+with no root flag it shows the root row (§6.2). SD3 needs #892's layout (B, C) to test against.
 SD4 rides with #892 L.
 
 ## 12. Morning questions (#901 server's own device)
@@ -623,6 +679,16 @@ Tonight's design uses each default and fails closed.
    - **(a) Default:** the #892 migration ends them.
    - (b) D adopts them. Cost: shells opened on the server's authority become
      reachable on a private path.
+
+4. **How does the app know which device is the server's computer?**
+   - **(a) Default:** the person chooses it once in the app; the server
+     learns nothing new. Cost: one extra tap after setup, per browser until
+     settings are sealed and shared.
+   - (b) A same-computer tag (§7.4): the new device and the server's own
+     node each report a keyed tag of the computer's ID, and the app knows by
+     itself. Cost: new metadata on the server (that two nodes share a
+     computer), against "the server reads nothing" in spirit, though the
+     server can already guess it from the local connection.
 
 Questions this paper depends on and does not ask again: #892 morning
 question 2 (embedded agent root features), #893 roster-only (web terminals
