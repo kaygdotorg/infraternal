@@ -7558,15 +7558,13 @@ access (#341 B19).
        - *Reset wait (owner, 2026-12-11 18:10 IST):* "3 days
          (Recommended)". The reset waits 3 days.
      - *Added (owner, 2026-12-11 17:55 IST, #801): no "not checked"
-       line.* Shown
-       the planned quiet line for a device whose roster wasn't checked
-       within a day, kayg asked "what will it say? I don't get it" and then
-       "why does the user need to care about this?". The orchestrator's
-       reading, which kayg confirmed at 18:45 IST ("No 'not checked'
-       line"): there is no user-facing
-       "not checked" line or Inbox item. A fork or a newer roster warns at
-       once. The not-checked state is kept in device details and the audit
-       log only.
+       line.* Shown the planned quiet line for a device whose roster wasn't
+       checked within a day, kayg asked "what will it say? I don't get it"
+       and then "why does the user need to care about this?". The
+       orchestrator's reading, which kayg confirmed at 18:45 IST ("No 'not
+       checked' line"): there is no user-facing "not checked" line or Inbox
+       item. A fork or a newer roster warns at once. The not-checked state
+       is kept in device details and the audit log only.
      - *Amended (owner, 2026-12-11 20:10 IST, #801): setup keys are minted
        by installed code, the CLI first.* Asked how to bring up about ten
        VMs at once with a setup key under "web never" (D501), kayg chose
