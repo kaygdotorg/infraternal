@@ -6,6 +6,11 @@
 //! [`TransferGrant`], serialized under a storage lock, and committed via
 //! `0600` temp-file staging, `sync_all`, and atomic `rename` so a dropped write
 //! or process exit never corrupts the previous committed generation.
+//!
+//! A deleted vault leaves a tombstone (`<vault_id>.deleted`) in place of its
+//! file. Every write, stream commit and restore refuses a tombstoned id, so a
+//! relay that kept an old first file (and its proof) cannot bring a deleted
+//! vault back under the same id ([`SecretsNodeStore::tombstone_vault`]).
 
 use crate::{
     auth::{TransferAction, TransferAuthError, TransferAuthority, TransferGrant},
@@ -110,6 +115,9 @@ pub enum StorageError {
     /// Internal storage lock was poisoned.
     #[error("secrets storage lock poisoned")]
     LockPoisoned,
+    /// The vault was deleted on this node. Its id stays used, so it can never be created again.
+    #[error("vault was deleted on this secrets node")]
+    Deleted,
 }
 
 /// Explicit ciphertext-only vault store for a single infraternal node.
@@ -305,7 +313,8 @@ impl SecretsNodeStore {
 
     /// Counts the number of committed encrypted vault files currently stored on this node.
     ///
-    /// Returns `0` when the storage directory does not exist yet.
+    /// Returns `0` when the storage directory does not exist yet. A file whose vault has a tombstone is not counted:
+    /// it is what a crash in the middle of [`Self::tombstone_vault`] left behind.
     ///
     /// # Errors
     /// Returns [`StorageError::Io`] if reading an existing storage directory fails.
@@ -319,7 +328,7 @@ impl SecretsNodeStore {
             if entry
                 .file_name()
                 .to_str()
-                .is_some_and(|name| name.ends_with(".env.json"))
+                .is_some_and(|name| self.live_envelope_name(name))
             {
                 count += 1;
             }
@@ -331,7 +340,7 @@ impl SecretsNodeStore {
     ///
     /// # Errors
     /// Returns [`StorageError::RoleDisabled`], [`StorageError::Unauthorized`],
-    /// or [`StorageError::Io`].
+    /// [`StorageError::Deleted`], or [`StorageError::Io`].
     pub fn head(
         &self,
         grant: &TransferGrant,
@@ -347,25 +356,28 @@ impl SecretsNodeStore {
             None,
             now_unix_secs,
         )?;
-        match self.read_stored_envelope(vault_id)? {
-            Some(env) => Ok(VaultHead {
-                vault_id: env.vault_id,
-                generation: env.generation,
-                ciphertext_sha256: Some(env.ciphertext_sha256),
-            }),
-            None => Ok(VaultHead {
+        // First, so a file a crash left beside its tombstone is never reported, and generation 0 never invites a
+        // create that can never succeed.
+        self.refuse_deleted(vault_id)?;
+        let Some(env) = self.read_stored_envelope(vault_id)? else {
+            return Ok(VaultHead {
                 vault_id: vault_id.clone(),
                 generation: 0,
                 ciphertext_sha256: None,
-            }),
-        }
+            });
+        };
+        Ok(VaultHead {
+            vault_id: env.vault_id,
+            generation: env.generation,
+            ciphertext_sha256: Some(env.ciphertext_sha256),
+        })
     }
 
     /// Downloads the stored encrypted [`VaultEnvelope`] for `vault_id` after verifying `grant`.
     ///
     /// # Errors
     /// Returns [`StorageError::RoleDisabled`], [`StorageError::Unauthorized`],
-    /// [`StorageError::NotFound`], or [`StorageError::Io`].
+    /// [`StorageError::Deleted`], [`StorageError::NotFound`], or [`StorageError::Io`].
     pub fn get(
         &self,
         grant: &TransferGrant,
@@ -381,6 +393,8 @@ impl SecretsNodeStore {
             None,
             now_unix_secs,
         )?;
+        // First, so a file a crash left beside its tombstone is never handed out.
+        self.refuse_deleted(vault_id)?;
         self.read_stored_envelope(vault_id)?
             .ok_or(StorageError::NotFound)
     }
@@ -400,7 +414,8 @@ impl SecretsNodeStore {
     ///
     /// # Errors
     /// Returns [`StorageError::RoleDisabled`], [`StorageError::Unauthorized`],
-    /// [`StorageError::NotFound`], [`StorageError::ConditionalMismatch`], or [`StorageError::Io`].
+    /// [`StorageError::Deleted`], [`StorageError::NotFound`], [`StorageError::ConditionalMismatch`], or
+    /// [`StorageError::Io`].
     pub fn get_chunk_slice(
         &self,
         grant: &TransferGrant,
@@ -418,6 +433,7 @@ impl SecretsNodeStore {
             None,
             now_unix_secs,
         )?;
+        self.refuse_deleted(vault_id)?;
         let path = self.envelope_path(vault_id);
         let mut file = match File::open(&path) {
             Ok(f) => f,
@@ -554,6 +570,7 @@ impl SecretsNodeStore {
             .lock()
             .map_err(|_| StorageError::LockPoisoned)?;
         self.require_role()?;
+        self.refuse_deleted(&envelope.vault_id)?;
 
         let current = self.read_stored_envelope(&envelope.vault_id)?;
         let current_generation = current.as_ref().map_or(0, |env| env.generation);
@@ -609,7 +626,7 @@ impl SecretsNodeStore {
                 if path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.ends_with(".env.json"))
+                    .is_some_and(|name| self.live_envelope_name(name))
                 {
                     let bytes = fs::read(&path)?;
                     let env: VaultEnvelope = serde_json::from_slice(&bytes)
@@ -665,6 +682,8 @@ impl SecretsNodeStore {
         let mut unchanged_vaults = 0usize;
 
         for env in &bundle.envelopes {
+            // A backup taken before a delete must not bring the vault back.
+            self.refuse_deleted(&env.vault_id)?;
             if let Some(existing) = self.read_stored_envelope(&env.vault_id)? {
                 if existing.generation > env.generation {
                     return Err(StorageError::StaleGeneration {
@@ -704,6 +723,81 @@ impl SecretsNodeStore {
             unchanged_vaults,
             unconfirmed_vaults,
         })
+    }
+
+    /// Deletes `vault_id` from this node for good: a tombstone is written and flushed first, then the vault's file is
+    /// removed. From then on every write, stream commit and restore of this id fails with [`StorageError::Deleted`],
+    /// and reads say so too. Deleting a deleted (or never stored) id again is fine and only makes sure of the tombstone.
+    ///
+    /// This is the storage half of a delete. It does not authorise anything: the delete action that calls it must first
+    /// check the owner's delete proof (`write_proof::delete_proof_message`), as writes check theirs. No such
+    /// action exists yet (#830); this is the hook it calls.
+    ///
+    /// Why a tombstone: without it, a relay that kept the vault's first file and its create proof could replay them
+    /// after the delete, and the node, seeing no vault, would create it again with the old key and contents.
+    ///
+    /// # Errors
+    /// [`StorageError::RoleDisabled`], [`StorageError::LockPoisoned`], or [`StorageError::Io`] when the tombstone or the
+    /// removal could not be made durable. A tombstone that was written stays, so a failed delete can only be retried,
+    /// never undone by a crash.
+    pub fn tombstone_vault(&self, vault_id: &VaultId) -> Result<(), StorageError> {
+        self.require_role()?;
+        let _guard = self
+            .inner
+            .write_lock
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        self.require_role()?;
+        self.ensure_vault_dir()?;
+        let tombstone = self.tombstone_path(vault_id);
+        match create_private_file(&tombstone) {
+            Ok(file) => file.sync_all()?,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.into()),
+        }
+        // The tombstone must be on disk before the file goes, or a crash could leave neither.
+        self.flush_dir(&self.inner.root_dir)?;
+        match fs::remove_file(self.envelope_path(vault_id)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        if let Ok(mut cache) = self.inner.meta_cache.lock() {
+            cache.remove(vault_id.as_str());
+        }
+        self.flush_dir(&self.inner.root_dir)?;
+        Ok(())
+    }
+
+    /// Returns the filesystem path of `vault_id`'s tombstone (see [`Self::tombstone_vault`]).
+    fn tombstone_path(&self, vault_id: &VaultId) -> PathBuf {
+        self.inner
+            .root_dir
+            .join(format!("{}.deleted", vault_id.as_str()))
+    }
+
+    /// True when `name` is a vault file (`<id>.env.json`) whose vault has no tombstone. A file beside a tombstone is the
+    /// leftover of a crash inside [`Self::tombstone_vault`]; it is a deleted vault and must not be counted or exported.
+    /// One `stat` per vault file; a tombstone that cannot be checked counts as present, so unsure never exports.
+    fn live_envelope_name(&self, name: &str) -> bool {
+        let Some(id) = name.strip_suffix(".env.json") else {
+            return false;
+        };
+        matches!(
+            fs::symlink_metadata(self.inner.root_dir.join(format!("{id}.deleted"))),
+            Err(err) if err.kind() == io::ErrorKind::NotFound
+        )
+    }
+
+    /// Fails with [`StorageError::Deleted`] when `vault_id` has a tombstone. One `stat` per read, write or restore; it
+    /// runs before the vault's file is read, so a file a crash left beside the tombstone is never served.
+    fn refuse_deleted(&self, vault_id: &VaultId) -> Result<(), StorageError> {
+        match fs::symlink_metadata(self.tombstone_path(vault_id)) {
+            Ok(_) => Err(StorageError::Deleted),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            // Unsure means refuse: a store that cannot tell must not create.
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Returns the filesystem path where `vault_id`'s committed envelope is stored.
@@ -810,6 +904,10 @@ impl SecretsNodeStore {
             .lock()
             .map_err(|_| StorageError::LockPoisoned)?;
         self.require_role()?;
+        if let Err(deleted) = self.refuse_deleted(&envelope.vault_id) {
+            let _ = fs::remove_file(tmp_path);
+            return Err(deleted);
+        }
 
         let current = self.read_stored_envelope(&envelope.vault_id)?;
         let current_generation = current.as_ref().map_or(0, |env| env.generation);

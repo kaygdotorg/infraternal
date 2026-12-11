@@ -92,6 +92,7 @@ Before touching disk, the Secrets node MUST verify:
    - Otherwise: refuse with `StaleGeneration { current: current_generation }` without modifying disk.
 4. **Durability.** An error means the stored file is unchanged. A receipt means the new file is in place; its `durable` field is `false` when flushing the vault directory (or, on the first write, its new parent directories) failed, so a power loss may bring back the previous generation. Sending the same envelope again flushes and confirms. A restore reports such vaults as `unconfirmed_vaults`.
 5. **Leftovers.** Enabling the role removes temp files a crash left behind (`.vault_*.tmp` and unowned `.stream.*.tmp`).
+6. **Deleted vaults stay deleted.** Deleting a vault writes a tombstone, `<vault_id>.deleted` (`0600`, flushed with its directory), and only then removes `<vault_id>.env.json`. A tombstoned `vault_id` is never stored again: every conditional write, stream commit and restore of it fails with `Deleted`, and `head` and `get` answer `Deleted` instead of "generation 0" or "not found". Without this, a relay that kept a vault's first file and its create proof could replay them after the delete and bring the vault back with its old key and contents. A tombstone is never removed; it holds no data, only the id. The delete action itself (authorised by the owner's delete proof, `infraternal/secrets/delete/v1|<vault_id>|<generation>`) is not built yet; it calls the store's tombstone hook once it is. A backup bundle carries no tombstones, so restoring a bundle onto a different node can bring back a vault deleted after the bundle was taken; restoring onto the node that deleted it cannot.
 
 ## 6. Client verification on download
 
@@ -109,7 +110,7 @@ Before decrypting or exposing any vault data, the client MUST verify all of the 
 - **Restore:** Importing a backup bundle onto a target node requires:
   1. Target node has the `secrets` role enabled (`RoleDisabled` otherwise).
   2. Every envelope in the bundle passes structural and `ciphertext_sha256` verification before any file is committed.
-  3. Restore refuses to overwrite an existing local vault whose generation is strictly higher than the backup's generation (`StaleGeneration`).
+  3. Restore refuses to overwrite an existing local vault whose generation is strictly higher than the backup's generation (`StaleGeneration`), and refuses any vault this node deleted (`Deleted`, §5.6).
   4. Each restored envelope is written atomically (`0600` temp file + `sync_all()` + `rename()`), preserving its exact `vault_id`, `generation`, and ciphertext so clients verify and resume cleanly.
 
 ## 8. Plugin descriptor, streams, and actions

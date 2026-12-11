@@ -16,7 +16,7 @@ pub(crate) mod browser_crypto;
 /// Opaque vault IDs, AES-256-GCM encrypted file envelopes, and client download verification.
 pub mod envelope;
 /// KDBX 4.1 vault encoding, item version history, external-change markers, and one-click restore.
-#[cfg(feature = "host")]
+#[cfg(feature = "codec")]
 pub mod kdbx;
 /// Operating-system random bytes for keys, salts and nonces.
 pub(crate) mod os_random;
@@ -58,8 +58,14 @@ pub mod stream;
 pub mod test_support;
 /// Personal vault unlock via passkey PRF, the recovery key and QR unlock.
 pub mod unlock;
+/// A person's open vaults on their own device: items, edits and sealed saves (#830).
+#[cfg(feature = "codec")]
+pub mod vault_client;
 /// Account-encrypted workspace sync shared by clients and the coordinator.
 pub mod workspace;
+/// Per-vault write proofs: only a holder of the vault key can change what a node stores (#830).
+#[cfg(feature = "codec")]
+pub mod write_proof;
 
 pub use auth::{TransferAction, TransferAuthError, TransferAuthority, TransferGrant};
 pub use envelope::{

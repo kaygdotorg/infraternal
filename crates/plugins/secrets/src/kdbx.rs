@@ -7,9 +7,10 @@
 //! encrypted entry custom data, and commits as a single conditional
 //! [`VaultEnvelope`] write to a Secrets storage node.
 
+use crate::envelope::{VaultEnvelope, VaultId, VaultKey, seal_vault_envelope};
+#[cfg(feature = "host")]
 use crate::{
     auth::TransferGrant,
-    envelope::{VaultEnvelope, VaultId, VaultKey, seal_vault_envelope},
     store::{SecretsNodeStore, StorageError, WriteReceipt},
 };
 use keepass::{
@@ -279,6 +280,7 @@ pub enum KdbxError {
     #[error("envelope error: {0}")]
     Envelope(#[from] crate::envelope::EnvelopeError),
     /// Conditional write to the Secrets storage node failed.
+    #[cfg(feature = "host")]
     #[error("storage error: {0}")]
     Storage(#[from] StorageError),
 }
@@ -695,6 +697,7 @@ fn seal_with_full_vault_choice<'db>(
 /// Returns [`KdbxError::SaveWouldNotOpen`] before any write if a reader could not
 /// open the result, or another [`KdbxError`] if sealing or the conditional node
 /// write fails (including `StorageError::StaleGeneration`).
+#[cfg(feature = "host")]
 pub fn commit_kdbx_update(
     store: &SecretsNodeStore,
     grant: &TransferGrant,
@@ -751,7 +754,7 @@ fn trim_and_serialize(
 }
 
 /// Records on `entry` that one more version was replaced since the last save.
-fn mark_unsaved_edit(entry: &mut Entry) {
+pub(crate) fn mark_unsaved_edit(entry: &mut Entry) {
     let replaced = unsaved_replacements(entry).saturating_add(1);
     entry.custom_data.insert(
         UNSAVED_EDIT_KEY.to_owned(),
@@ -828,7 +831,7 @@ fn database_key_from_vault_key(vault_key: &VaultKey) -> DatabaseKey {
 /// The new snapshot goes first. Older ones are ordered newest first by their
 /// modification time (ties keep their place), because a file written elsewhere
 /// may list the oldest version first.
-fn snapshot_entry_into_history(entry: &mut Entry) {
+pub(crate) fn snapshot_entry_into_history(entry: &mut Entry) {
     let mut snapshot = entry.clone();
     // The mark describes the current item, not the version being replaced.
     snapshot.custom_data.remove(UNSAVED_EDIT_KEY);
