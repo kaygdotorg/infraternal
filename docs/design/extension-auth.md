@@ -121,17 +121,19 @@ Writers start from the server's copy, so **any stale writer** re-seals a removed
   - `request_id` is that approval's ID.
 - **Approver:**
   - must hold `AccountDek`, unlocked;
-  - seals `(nonce, generation, digest)` with AEAD under `AccountDek`, AAD `(purpose = "extension-pair-floor/v1", user_id, request_id)`;
+  - seals `(nonce, generation, digest, vault_floors)` with AEAD under `AccountDek`, AAD `(purpose = "extension-pair-floor/v1", user_id, request_id)`, where `vault_floors` is `[(vault_id, min_generation)]`, the approver's own per-vault version floors (presets, #830; D491), one entry per vault it has opened, each `min_generation >= 1`;
   - the server only relays it.
 - **Verification:**
   - **Not at `device-redeem`:** the extension has no `AccountDek` yet. It fetches the wraps, runs its first PRF unlock, opens the payload, and checks that the nonce is its own and the digest matches the served manifest. Only then does it set the floor and pin keys.
-  - **Until then it holds nothing it trusts:** only the API key and ciphertext. It verifies, signs and approves nothing, and presets loosening is refused.
-  - **It never lowers the floor.** A re-pair that keeps the extension's storage takes the higher generation; an equal generation with a different digest keeps the stored one. Only an extension whose storage is gone (a reinstall, a wipe) starts again from the payload, as a first pairing.
+  - **Until then it holds nothing it trusts:** only the API key and ciphertext. It unlocks, verifies, signs and approves nothing, opens no vault, and presets loosening is refused.
+  - **It never lowers the floor.** A re-pair that keeps the extension's storage takes the higher generation; an equal generation with a different digest keeps the stored one. Only an extension whose storage is gone (a reinstall, a wipe, or a confirmed reset) starts again from the payload, as a first pairing.
+  - **Vault floors:** at the same first PRF unlock, after the nonce and digest checks and before any vault envelope is verified or opened, the extension sets each listed vault's floor to `max(intact local floor, approver floor)` in one transaction. It never lowers an intact local floor. A listed vault it has no entry for gets the approver's floor. A malformed list, an entry below 1 or a repeated `vault_id` fails the whole payload closed, changes no floor, and refuses vault opens until a fresh pairing succeeds.
   - **A missing or failed payload fails closed.**
   - **Against a hostile server:** without `AccountDek` it can't forge a payload. Replaying an old one fails the nonce check, and moving one to another request fails the AAD check.
 - **Limits:**
   - hostile web code: a web tab never approves (D501), but one running hostile server-served code can read `AccountDek` and seal a payload the extension cannot tell apart (D498 Limit);
   - a stale approver, whose own floor is old;
+  - a stale approver's `vault_floors` (leaves that vault at the approver's older floor), or a vault the approver has never opened (falls back to `generation >= 1` at its first open in the extension);
   - single-device recovery, where no approver exists;
   - approvers without an unlocked `AccountDek`, such as a locked app or a CLI without Secrets: they must unlock first, or the pairing stays untrusted.
 - **Roster-key signature:** dropped until devices use D498 links. With no pinned anchor, a hostile server can sign with a forged key.
@@ -155,11 +157,14 @@ Content scripts can read and write `storage.local`, and Firefox offers no `setAc
 | a pending pairing's nonce, `request_id`, and the sealed payload if cached | IndexedDB, deleted once the payload is checked |
 | extension admin key (#801, later stage) | IndexedDB; its form is set by that lane (a D434 hybrid key is not a WebCrypto key) |
 | roster anchor (later stage) | IndexedDB |
+| per-vault version floors `(vault_id, min_generation >= 1)` (presets, #830; D491); no entry for a known vault means partial loss, never generation 0 | IndexedDB |
+| per-vault "Ask every time" switches (presets, D503) | IndexedDB |
 
 - `storage.local` and `storage.sync` hold nothing private. `storage.session` (trusted contexts only, the default on Chrome and Firefox) holds only short-lived items, if any, and is never opened to content scripts.
 - On Chrome only, a feature-detected `storage.local.setAccessLevel({accessLevel: "TRUSTED_CONTEXTS"})` adds defence in depth. Chrome forgets it on restart, so it runs at every service-worker start. Nothing relies on it.
 - The extension requests `unlimitedStorage` and calls `navigator.storage.persist()` from an extension page (it is window-only, so not from the service worker). Neither is a promise against eviction; the build checks `navigator.storage.persisted()`.
-- **Fails closed:** if IndexedDB is wiped or evicted, the extension treats itself as unpaired and asks to re-pair; the re-pair is a first pairing (§2 residual: no floor). If it won't open, the extension verifies, signs and approves nothing, shows a storage error, and writes no fresh state over it; an open error is never read as empty. It never keeps working on an empty store or a default floor.
+- **Fails closed:** if IndexedDB is wiped or evicted, the extension treats itself as unpaired and asks to re-pair; the re-pair is a first pairing (§2 residual: no floor). If it won't open, the extension unlocks, verifies, signs and approves nothing, shows a storage error, and writes no fresh state over it; an open error is never read as empty. The only exit (and the exit if the floor store is missing or unreadable while paired, or a recovery re-pair transaction fails) is a reset the person confirms in the extension's own window ("Reset extension storage and pair again"), never automatic and never from a content script or a server message: it deletes the whole database, including the pinned list A and the floor `(generation, digest)`, and the re-pair is a first pairing (§2 residual: no floor; Appendix B `vault_floors` seeds the vault floors). It never keeps working on an empty store or a default floor.
+- **Partial loss (presets, #830):** a vault is known when it has cached ciphertext or a cached `VaultKeyWrap`. A known vault with no floor entry, or an entry that is corrupt or below 1, refuses that vault until a recovery re-pair (other vaults with intact floors keep working). A floor store that is missing or unreadable while paired refuses every vault and offers the confirmed reset above. On a recovery re-pair, only after the Appendix B pairing payload verifies at the next PRF unlock (nonce, AAD, digest and `vault_floors`), the extension in one transaction clears the corrupt or below-1 floor entries and the cached ciphertext and `VaultKeyWrap` of every vault whose floor is missing or cleared, applies `vault_floors` (`max(intact local floor, approver floor)`, never lowering an intact one), and keeps the preset, the switches, and the pinned list A and floor `(generation, digest)` if intact. If the payload is missing or fails, or the transaction aborts, nothing changes and vaults stay refused.
 - Content scripts get only what a background message hands them, never a key, token, pin, floor or preset.
 - **Storage-spy test**, run twice: with a pairing pending, and after pairing, an unlock and a preset loosening (so `signCount` is set):
   - from the extension context, every item above that exists in that state is present in extension-origin IndexedDB, and nothing private is in `storage.local` or `storage.sync`;
