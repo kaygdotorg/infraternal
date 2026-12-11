@@ -15,7 +15,7 @@ import { createVaultSource, type LiveVaultSource } from "./secrets-vault-source"
 
 // The section's modules read `matchMedia` when they load (the shared pointer check); this test has no page, so it answers "no match".
 (globalThis as { matchMedia?: unknown }).matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
-const { registerSecrets, secretsVisibility } = await import("./secrets.on-demand");
+const { leaveHiddenSecrets, registerSecrets, SECRETS_EXIT_SECTION, secretsVisibility } = await import("./secrets.on-demand");
 
 /** True when the Secrets section would be in the sidebar, the dock and the palette's "Go to": some page gives an entry. */
 function sectionShown(views: ReturnType<typeof createWindowRegistry>): boolean {
@@ -100,3 +100,52 @@ test("the registered section follows the same rule, so the shell lists it only a
   expect(sectionShown(views)).toBe(true);
 });
 
+/** A shell double: the section on screen, and every move it was asked for. */
+function stubShell(section: string | undefined) {
+  const moves: string[] = [];
+  return {
+    moves,
+    activeSection: () => section,
+    goInstead(next: string) { moves.push(next); section = next; },
+    show(next: string) { section = next; },
+  };
+}
+
+test("a person in the Secrets section when it becomes unavailable lands in the default section, replacing the address (#830)", async () => {
+  const source = stubSource("ready");
+  const shell = stubShell("secrets");
+  const check = leaveHiddenSecrets(shell, source);
+  check();
+  await Promise.resolve();
+  expect(shell.moves).toEqual([]);
+  source.set("unavailable");
+  // Two changes in the same moment (the source, then the shell's own redraw) move the person once.
+  check();
+  check();
+  expect(shell.moves).toEqual([]);
+  await Promise.resolve();
+  expect(shell.moves).toEqual([SECRETS_EXIT_SECTION]);
+});
+
+test("a later link to #/secrets while it is unavailable is left again, and other sections are never moved (#830)", async () => {
+  const source = stubSource("unavailable");
+  const shell = stubShell("mesh");
+  const check = leaveHiddenSecrets(shell, source);
+  check();
+  await Promise.resolve();
+  expect(shell.moves).toEqual([]);
+  shell.show("secrets");
+  check();
+  await Promise.resolve();
+  expect(shell.moves).toEqual([SECRETS_EXIT_SECTION]);
+});
+
+test("a source that answers before the move runs keeps the person in Secrets (#830)", async () => {
+  const source = stubSource("unavailable");
+  const shell = stubShell("secrets");
+  const check = leaveHiddenSecrets(shell, source);
+  check();
+  source.set("locked");
+  await Promise.resolve();
+  expect(shell.moves).toEqual([]);
+});

@@ -402,6 +402,23 @@ test("when the vaults become unavailable the Secrets windows close and the sideb
   await expect(page.getByText("This secret is unavailable.")).toHaveCount(0);
 });
 
+test("a person left in Secrets when it becomes unavailable lands in Console, never on an empty Secrets page, and a later link does too (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets");
+  await expect(page.getByRole("region", { name: "Secrets", exact: true })).toBeVisible();
+  const depth = await page.evaluate(() => history.length);
+  await page.evaluate(() => window.__tracerSecretsPreviewDouble!.setStatus("unavailable"));
+  await expect.poll(() => page.evaluate(() => location.hash)).toMatch(/^#\/console/);
+  await expect(page.getByText("No windows here.")).toBeHidden();
+  // The move replaced the address: Back has no Secrets entry to return to.
+  expect(await page.evaluate(() => history.length)).toBe(depth);
+  // A link to Secrets afterwards (typed, or from another page) is left the same way.
+  await page.evaluate(() => { location.hash = "#/secrets"; });
+  await expect.poll(() => page.evaluate(() => location.hash)).toMatch(/^#\/console/);
+  await expect(page.getByText("No windows here.")).toBeHidden();
+  await expect(page.getByRole("button", { name: "Open the default windows" })).toBeHidden();
+});
+
 test("a view already fading out goes at once when the vaults lock (#830)", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await open(page, "#/secrets/vault/personal/mail");

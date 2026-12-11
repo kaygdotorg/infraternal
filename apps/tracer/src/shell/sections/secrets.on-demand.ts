@@ -72,6 +72,37 @@ function closeWhenUnavailable(context: ViewContext, source: VaultSource): () => 
   return source.onChange(check);
 }
 
+/** What {@link leaveHiddenSecrets} needs of the shell: where the person is, and a way to take them elsewhere. */
+export interface SecretsExitShell {
+  activeSection(): string | undefined;
+  goInstead(section: string): void;
+}
+
+/** Where a person lands when Secrets goes away under them: the section the shell opens when nothing else is asked for. */
+export const SECRETS_EXIT_SECTION = "console";
+
+/**
+ * Takes the person out of the Secrets section whenever its source says `unavailable` while that section is on screen: a link
+ * to `#/secrets`, a restored layout, or windows that were open when the source changed. The section is hidden then and its
+ * windows close (closeWhenUnavailable), so staying would leave an empty place whose "Open the default windows" opens a
+ * Secrets window that closes again. The move replaces the address, so Back does not return there.
+ *
+ * Returns the check; the caller runs it after every change of the source and of the shell (a later `#/secrets` arrives as a
+ * shell change). The move waits for a microtask, because the check runs inside the shell's own change callback.
+ */
+export function leaveHiddenSecrets(shell: SecretsExitShell, source: VaultSource): () => void {
+  let pending = false;
+  const stranded = (): boolean => source.status() === "unavailable" && shell.activeSection() === "secrets";
+  return () => {
+    if (pending || !stranded()) return;
+    pending = true;
+    queueMicrotask(() => {
+      pending = false;
+      if (stranded()) shell.goInstead(SECRETS_EXIT_SECTION);
+    });
+  };
+}
+
 /** Registers the section's three pages and their deep links: `#/secrets`, `#/secrets/vault/<id>`, `#/secrets/vault/<id>/<item>`. */
 export function registerSecrets(registry: WindowRegistry, source: VaultSource, toast: ToastController): void {
   const visible = secretsVisibility(source);
