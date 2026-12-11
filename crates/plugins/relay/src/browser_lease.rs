@@ -557,6 +557,87 @@ mod tests {
             .unwrap()
     }
 
+    /// Check the relay's side of the browser framing against the vectors the browser peer core
+    /// and the tab also test (contracts/vectors/browser-relay/framing-v1.json, #899 U8-1): the
+    /// admission layout and lease bound, the `Link` request and the notices this relay encodes,
+    /// and the stream frame bounds.
+    #[test]
+    fn browser_framing_matches_the_shared_vectors() {
+        use crate::{
+            stream::DATAGRAM_MAX,
+            wire::{self, LinkId, Notice, Request, Token},
+        };
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../contracts/vectors/browser-relay/framing-v1.json"
+        ))
+        .unwrap();
+        let hex = |key: &str| -> Vec<u8> {
+            let text = doc[key].as_str().unwrap();
+            (0..text.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+                .collect()
+        };
+        let frame = |kind: u8, body: &[u8]| -> Vec<u8> {
+            let mut out = vec![kind];
+            out.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
+            out.extend_from_slice(body);
+            out
+        };
+        let token = Token(hex("pair_token_hex").try_into().unwrap());
+        let id = LinkId(u32::try_from(doc["link_id"].as_u64().unwrap()).unwrap());
+
+        // Admission: [HANDSHAKE_LEASE][u16 BE len][lease][secret], answered by HANDSHAKE_ADMITTED.
+        let (lease, secret) = (hex("signed_lease_hex"), hex("connection_secret_hex"));
+        let mut admission = vec![HANDSHAKE_LEASE];
+        admission.extend_from_slice(&u16::try_from(lease.len()).unwrap().to_be_bytes());
+        admission.extend_from_slice(&lease);
+        admission.extend_from_slice(&secret);
+        assert_eq!(admission, hex("admission_hex"));
+        assert_eq!(
+            proof_commitment(&secret.try_into().unwrap()).to_vec(),
+            hex("commitment_hex")
+        );
+        assert_eq!(
+            doc["max_signed_lease_bytes"].as_u64(),
+            u64::try_from(MAX_SIGNED_LEASE_BYTES).ok()
+        );
+
+        // Control frames carry the same bytes as the QUIC control stream.
+        assert_eq!(
+            frame(0, &Request::Link(token).encode()),
+            hex("link_request_hex")
+        );
+        let (linked, len) = Notice::Linked { token, id }.encode();
+        assert_eq!(frame(0, &linked[..len]), hex("linked_frame_hex"));
+        let (unlinked, len) = Notice::Unlinked { token }.encode();
+        assert_eq!(frame(0, &unlinked[..len]), hex("unlinked_frame_hex"));
+        assert_eq!(
+            doc["max_control_bytes"].as_u64(),
+            u64::try_from(wire::MAX_MESSAGE).ok()
+        );
+
+        // Datagram frames: [u32 BE link id][payload], split by the relay's own parser.
+        let datagram = hex("datagram_frame_hex");
+        let (got_id, payload) = wire::split(&datagram[3..]).unwrap();
+        assert_eq!(got_id, id);
+        assert_eq!(payload, hex("datagram_payload_hex"));
+        assert_eq!(
+            doc["max_datagram_bytes"].as_u64(),
+            u64::try_from(DATAGRAM_MAX).ok()
+        );
+        assert_eq!(
+            hex("relay_stream_hex"),
+            [
+                [HANDSHAKE_ADMITTED].as_slice(),
+                hex("linked_frame_hex").as_slice(),
+                datagram.as_slice(),
+                hex("unlinked_frame_hex").as_slice(),
+            ]
+            .concat()
+        );
+    }
+
     /// Check `proof_commitment` against the fixed vectors the browser also tests
     /// (contracts/vectors/browser-relay/proof-commitment-v2.json), so the relay and the browser
     /// cannot drift apart on the domain or the hash input order.

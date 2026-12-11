@@ -460,6 +460,55 @@ describe("relay proof commitment (#580, D434)", () => {
   });
 });
 
+/** One refusal from contracts/vectors/browser-relay/framing-v1.json. */
+interface FramingRefusal {
+  name: string;
+  stream_hex: string;
+  frame_level: boolean;
+}
+
+describe("relay framing vectors (#899 U8-1)", () => {
+  /** Load the framing vectors the relay and the Rust browser peer core also test. */
+  const load = async () =>
+    (await Bun.file(new URL("../../../contracts/vectors/browser-relay/framing-v1.json", import.meta.url)).json()) as {
+      link_request_hex: string;
+      linked_frame_hex: string;
+      unlinked_frame_hex: string;
+      datagram_frame_hex: string;
+      relay_stream_hex: string;
+      max_control_bytes: number;
+      max_datagram_bytes: number;
+      refusals: FramingRefusal[];
+    };
+
+  test("the tab's parser reads the relay's frames byte for byte", async () => {
+    const doc = await load();
+    expect(doc.max_control_bytes).toBe(MAX_RELAY_CONTROL_BYTES);
+    expect(doc.max_datagram_bytes).toBe(MAX_RELAY_DATAGRAM_BYTES);
+    // The stream starts with the admission byte, which the tab reads before any frame.
+    const stream = fromHex(doc.relay_stream_hex);
+    expect(stream[0]).toBe(0x03);
+    const { frames, remainder } = parseRelayFrames(new Uint8Array(stream.subarray(1)));
+    expect(remainder.length).toBe(0);
+    const whole = [doc.linked_frame_hex, doc.datagram_frame_hex, doc.unlinked_frame_hex];
+    expect(frames.map((frame) => toHex(Uint8Array.of(frame.kind, frame.body.length >> 8, frame.body.length & 0xff, ...frame.body)))).toEqual(whole);
+    // The Link request the tab sends is a control frame of the same layout.
+    const [link] = parseRelayFrames(new Uint8Array(fromHex(doc.link_request_hex))).frames;
+    expect(link?.kind).toBe(0x00);
+    expect(link?.body[0]).toBe(0x01);
+  });
+
+  test("the tab's parser refuses every header-level refusal", async () => {
+    const doc = await load();
+    const headerLevel = doc.refusals.filter((refusal) => refusal.frame_level);
+    expect(headerLevel.length).toBeGreaterThan(0);
+    for (const refusal of headerLevel) {
+      const frames = new Uint8Array(fromHex(refusal.stream_hex).subarray(1));
+      expect(() => parseRelayFrames(frames), refusal.name).toThrow();
+    }
+  });
+});
+
 describe("relay address (#784 U7a)", () => {
   test("the relay is always on the server that issued the lease", () => {
     expect(relaySocketUrl("/v1/mesh/browser-relay", "https://ssh.example.org")).toBe("wss://ssh.example.org/v1/mesh/browser-relay");

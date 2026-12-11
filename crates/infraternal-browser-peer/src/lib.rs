@@ -40,6 +40,9 @@
 /// key exchange plus a composite node identity proof, which together yield the WireGuard
 /// preshared key (D434).
 pub mod pq;
+/// The browser relay's framing for the side that opens a link: admission, `Link`, notices and
+/// datagram frames, with no I/O. The native apps use it through client-ffi (U8).
+pub mod relay;
 /// The tab's roster pin: node identity keys come only from the passkey-signed roster (D449).
 pub mod roster;
 

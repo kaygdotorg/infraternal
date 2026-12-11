@@ -1,0 +1,86 @@
+{
+  "about": "Browser relay framing on the side that opens a link (#580, #899 U8-1): admission, Link, Linked, Unlinked and datagram frames. The relay (crates/plugins/relay), the Rust browser peer core (crates/infraternal-browser-peer/src/relay.rs) and the tab's parser (packages/browser-peer/src/index.ts) test against these bytes. Written by hand-run Python from the layout in relay.rs, independent of all three. Refusals marked frame_level are refused by the frame header alone, which is all the tab's parseRelayFrames checks; the others are refused when the body is read.",
+  "pair_token_hex": "101112131415161718191a1b1c1d1e1f",
+  "connection_secret_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "commitment_hex": "eae5ef09bf4043d91ea73497d29ca6f24e100b757567b6674b763055d54930ba",
+  "signed_lease_hex": "a0a1a2a3a4",
+  "admission_hex": "020005a0a1a2a3a4000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "link_request_hex": "00001101101112131415161718191a1b1c1d1e1f",
+  "link_id": 16909060,
+  "linked_frame_hex": "00001581101112131415161718191a1b1c1d1e1f01020304",
+  "unlinked_frame_hex": "00001182101112131415161718191a1b1c1d1e1f",
+  "datagram_payload_hex": "f1020005abababab",
+  "datagram_frame_hex": "01000c01020304f1020005abababab",
+  "relay_stream_hex": "0300001581101112131415161718191a1b1c1d1e1f0102030401000c01020304f1020005abababab00001182101112131415161718191a1b1c1d1e1f",
+  "max_signed_lease_bytes": 3825,
+  "max_control_bytes": 21,
+  "max_datagram_bytes": 1504,
+  "refusals": [
+    {
+      "name": "first byte is not admitted",
+      "stream_hex": "0400001581101112131415161718191a1b1c1d1e1f01020304",
+      "rust_error": "AdmissionRefused",
+      "frame_level": false
+    },
+    {
+      "name": "unknown frame kind",
+      "stream_hex": "0302000100",
+      "rust_error": "MalformedFrame",
+      "frame_level": true
+    },
+    {
+      "name": "empty control frame",
+      "stream_hex": "03000000",
+      "rust_error": "MalformedFrame",
+      "frame_level": true
+    },
+    {
+      "name": "control frame over 21 bytes",
+      "stream_hex": "0300001600000000000000000000000000000000000000000000",
+      "rust_error": "MalformedFrame",
+      "frame_level": true
+    },
+    {
+      "name": "datagram with no payload after the link id",
+      "stream_hex": "0301000401020304",
+      "rust_error": "MalformedFrame",
+      "frame_level": true
+    },
+    {
+      "name": "datagram over 1504 bytes",
+      "stream_hex": "030105e1",
+      "rust_error": "MalformedFrame",
+      "frame_level": true
+    },
+    {
+      "name": "datagram on link id zero",
+      "stream_hex": "030100050000000001",
+      "rust_error": "ZeroLinkId",
+      "frame_level": false
+    },
+    {
+      "name": "linked notice with link id zero",
+      "stream_hex": "0300001581101112131415161718191a1b1c1d1e1f00000000",
+      "rust_error": "ZeroLinkId",
+      "frame_level": false
+    },
+    {
+      "name": "link request echoed by the relay",
+      "stream_hex": "0300001101101112131415161718191a1b1c1d1e1f",
+      "rust_error": "UnexpectedControl",
+      "frame_level": false
+    },
+    {
+      "name": "linked notice one byte short",
+      "stream_hex": "0300001481101112131415161718191a1b1c1d1e1f000001",
+      "rust_error": "UnexpectedControl",
+      "frame_level": false
+    },
+    {
+      "name": "unlinked notice with a link id",
+      "stream_hex": "0300001582101112131415161718191a1b1c1d1e1f00000001",
+      "rust_error": "UnexpectedControl",
+      "frame_level": false
+    }
+  ]
+}
