@@ -279,8 +279,10 @@ def statement_vectors(keys):
           refuse("refused", 4), overrides=attach_grant)
     b.add("attach statement on an open grant", "kind attach, grant open",
           base_fields(kind=KIND["attach"], os_account=b""), refuse("refused", 4), overrides={"grant.os_account": ""})
-    b.add("account another person", "account is account b, the grant names account a",
-          base_fields(account=ACCOUNT_B), refuse("permission", 4))
+    # Signed by account b's own device so the owner check at step 6 would pass: only step 4 can refuse it.
+    b.add("account another person", "account is account b, signed by b's device; the grant names account a",
+          base_fields(account=ACCOUNT_B, signer=roster_entry("device_b")["id"]), refuse("permission", 4),
+          signed_with="device_b")
 
     # Step 5: the OS account.
     b.add("os_account differs from the grant", "os_account ops, grant dev", base_fields(os_account=b"ops"),
@@ -354,7 +356,7 @@ def signer_vectors(keys):
         ("signed by another device", "statement names device a, signed by device b's key",
          keys["device_b"].sign(CONTEXT, statement), "device_b"),
         ("truncated signature", "last signature byte removed (3,372 bytes)", good[:-1], "device_a"),
-        ("signature one byte long", "one byte appended (3,374 bytes)", good + b"\x00", "device_a"),
+        ("signature one byte too long", "one byte appended (3,374 bytes)", good + b"\x00", "device_a"),
         ("empty signature", "zero bytes", b"", "device_a"),
     ]
     for name, change, signature, signer in cases:

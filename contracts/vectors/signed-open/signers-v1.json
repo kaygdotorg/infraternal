@@ -258,7 +258,7 @@
       }
     },
     {
-      "name": "signature one byte long",
+      "name": "signature one byte too long",
       "change": "one byte appended (3,374 bytes)",
       "statement_hex": "494f50310101051ae656d97b87e59542177fcd2571f75e6aaff1f47c682c697629acbeac95abbc103d8d512d91ccc7aa3bb6c1b6fc8c000000000000000570efc98e2af85dc04d446c9d25820bd6f45c54cc3a4cc92c9e81efd88aec0e1ad2ae0e5fc47792b9e21be7212023a88000000000f5a4d858a30db0faa968a1ee331b673866f47409dca039b02008df9e4a1cf8bb036465760000",
       "signed_with": "device_a",

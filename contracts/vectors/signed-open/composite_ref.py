@@ -19,7 +19,7 @@ Invariants and limits.
 - Vectors sign ML-DSA with all-zero randomness (the deterministic variant FIPS 204 allows) so every vector can
   be re-derived byte for byte. The product signs with fresh randomness; a verifier cannot tell the difference.
 - This is slow, unhardened, variable-time Python. It never touches a real key and never ships. Verification in
-  the product is Rust only (contracts/signed-open.md section 6).
+  the product is Rust only (contracts/signed-open.md section 3).
 - `self_test()` pins this code to the public known answers in crates/infraternal-sig/tests/vectors.
 """
 
