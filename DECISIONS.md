@@ -7071,6 +7071,21 @@ access (#341 B19).
          naming the new address, not a silent redirect.
        - **M5, two taps:** one owner passkey tap to start the move and one to
          end it.
+     - *Amended (owner, 2026-12-11 14:36 IST, #801): how passkeys move.*
+       kayg answered "agreed" to "(ii) recovery words typed in the app,
+       where words exist. Otherwise (i), one last unlock on the old
+       address", with the account key rotated afterwards (the V2 decision
+       paper, row 4).
+       - The account's old passkey wrap opens with the recovery words where
+         the person has them (the kit is optional, D499). Otherwise it opens
+         with one last unlock on the old address, which shows the account
+         key to that address once. Then the person creates the new passkey,
+         and the account key is rotated.
+       - Related Origin Requests with PRF, which the first sign-in above
+         relies on, is unverified; the words or the last unlock are the
+         paths that don't need it.
+       - Our own move from ssh.kayg.org to `kayg.my.infraternal.cloud` uses
+         this.
 479. **Jumbo tunnel MTU gets a later study (owner, 2026-12-07, #787):**
      "agreed" to J1970 Q3. A larger tunnel MTU gave +44% (MTU 8920: 9.0
      against 6.24 Gbit/s on the perf VM), but only where the path carries
