@@ -1358,10 +1358,10 @@ mod tests {
         let origin = "https://ssh.example.org";
         let without = render_unit(&args, "infraternal", origin, true).unwrap();
         assert!(!without.contains("--passkey-domain"), "{without}");
-        args.passkey_domain = Some("example.org".to_owned());
+        args.passkey_domain = Some("ssh.example.org".to_owned());
         let with = render_unit(&args, "infraternal", origin, true).unwrap();
         assert!(
-            with.contains("\"--passkey-domain\" \"example.org\""),
+            with.contains("\"--passkey-domain\" \"ssh.example.org\""),
             "{with}"
         );
     }

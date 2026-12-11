@@ -1,194 +1,149 @@
-//! Tests for the passkey domain rules (D416 UI1, #580; kayg 2026-12-09: "Browser decides",
-//! "Immediate parent"): the parent candidate, the host fallback the browser may need, the
-//! owner's `--passkey-domain`, and the pin that freezes the choice at the first passkey.
+//! Tests for the passkey domain rules (D416 UI1, #580; kayg 2026-12-10: a server's passkeys
+//! belong to its own address, covering it and everything under it, never a parent or a
+//! sibling): the RP ID, the owner's `--passkey-domain`, and the pin that freezes it at the
+//! first passkey.
 use super::*;
 use crate::auth::Auth;
 use sqlx::sqlite::SqlitePoolOptions;
 
-/// A choice with the parent offered first and the host as the browser's fallback.
-fn offered(parent: &str, host: &str) -> Choice {
-    Choice {
-        rp_id: parent.to_owned(),
-        fallback: Some(host.to_owned()),
-    }
+/// The hosted account in the owner's rule.
+const KAYG: &str = "kayg.my.infraternal.cloud";
+/// A sibling hosted account that `KAYG`'s passkey must never reach.
+const SIBLING: &str = "not-kayg.my.infraternal.cloud";
+
+/// Whether a page at `page` may ask the browser for a passkey of RP ID `rp_id`: the page's
+/// host is the RP ID or under it (the WebAuthn rule the owner's words describe).
+fn page_can_use(page: &str, rp_id: &str) -> bool {
+    is_at_or_above(page, rp_id)
 }
 
-/// A choice with one RP ID and nothing to fall back to.
-fn only(rp_id: &str) -> Choice {
-    Choice {
-        rp_id: rp_id.to_owned(),
-        fallback: None,
-    }
+/// The RP ID a fresh server at `host` uses, with no flag and no passkeys yet.
+fn fresh(host: &str) -> String {
+    decide(host, None, None, false).unwrap()
 }
 
-/// `ssh.example.org` shares with everything under `example.org`.
+/// A self-hosted server keeps its own address, not its parent: `ssh.kayg.org` keeps
+/// `ssh.kayg.org`, so `kayg.org`'s other services cannot use its passkey.
 #[test]
-fn the_parent_of_a_three_label_host_is_its_domain() {
-    assert_eq!(
-        parent_candidate("ssh.example.org").as_deref(),
-        Some("example.org")
-    );
-    assert_eq!(
-        parent_candidate("a.example.test").as_deref(),
-        Some("example.test")
-    );
-}
-
-/// A deeper host only climbs one label, never to a wider domain (Q-RP2 "Immediate parent").
-#[test]
-fn only_the_immediate_parent_is_taken() {
-    assert_eq!(
-        parent_candidate("ssh.lab.example.org").as_deref(),
-        Some("lab.example.org")
-    );
-}
-
-/// A two-label host already is the widest RP ID a browser can accept; nothing to offer.
-#[test]
-fn a_two_label_host_keeps_itself() {
-    assert_eq!(parent_candidate("example.org"), None);
-    assert_eq!(
-        decide("example.org", None, None, false).unwrap(),
-        only("example.org")
-    );
-}
-
-/// No suffix list ships (Q-RP1 "Browser decides"): a public-suffix parent is still offered
-/// first, with the host as the fallback the browser takes when it refuses the parent.
-#[test]
-fn a_public_suffix_parent_is_offered_with_the_host_as_fallback() {
-    for host in ["foo.github.io", "example.co.uk", "bucket.s3.amazonaws.com"] {
-        let parent = host.split_once('.').unwrap().1;
-        assert_eq!(
-            decide(host, None, None, false).unwrap(),
-            offered(parent, host),
-            "{host}"
-        );
-    }
-}
-
-/// Internationalised names work in their punycode form, whichever form came in.
-#[test]
-fn idn_hosts_are_compared_as_punycode() {
-    // `url` hands the server `ssh.xn--bcher-kva.example` for `ssh.bücher.example`.
-    assert_eq!(
-        parent_candidate("ssh.xn--bcher-kva.example").as_deref(),
-        Some("xn--bcher-kva.example")
-    );
-    assert_eq!(
-        parent_candidate("ssh.bücher.example").as_deref(),
-        Some("xn--bcher-kva.example")
-    );
-    // `ssh.пример.рф`.
-    assert_eq!(
-        parent_candidate("ssh.xn--e1afmkfd.xn--p1ai").as_deref(),
-        Some("xn--e1afmkfd.xn--p1ai")
-    );
-}
-
-/// Local and IP hosts keep themselves with no fallback (no server passkey for a local UI, UI1).
-#[test]
-fn ip_addresses_and_localhost_never_get_a_parent() {
+fn a_self_hosted_server_keeps_its_own_address() {
     for host in [
-        "127.0.0.1",
-        "10.1.2.3",
-        "[::1]",
-        "[fd00::1]",
-        "localhost",
-        "ui.localhost",
-        "a.b.localhost",
+        "ssh.kayg.org",
+        "ssh.example.org",
+        "ssh.lab.example.org",
+        "example.org",
     ] {
-        assert_eq!(parent_candidate(host), None, "{host}");
-        assert_eq!(
-            decide(host, None, None, false).unwrap(),
-            only(host),
-            "{host}"
-        );
+        assert_eq!(fresh(host), host);
     }
+    assert!(!page_can_use("kayg.org", &fresh("ssh.kayg.org")));
+    assert!(!page_can_use("mail.kayg.org", &fresh("ssh.kayg.org")));
 }
 
-/// Odd DNS spellings are not guessed at.
+/// The owner's rule, verbatim (kayg 2026-12-10): the `kayg.my.infraternal.cloud` passkey
+/// applies to that address and everything under it, and NOT to `NOT-KAYG.my.infraternal.cloud`
+/// or anything under it. Before this rule, "immediate parent" offered `my.infraternal.cloud`.
 #[test]
-fn a_trailing_dot_or_empty_label_is_left_alone() {
-    assert_eq!(parent_candidate("ssh.example.org."), None);
-    assert_eq!(parent_candidate("ssh..example.org"), None);
+fn a_hosted_account_reaches_itself_and_below_never_a_sibling() {
+    let rp_id = fresh(KAYG);
+    assert_eq!(rp_id, KAYG);
+    assert!(page_can_use(KAYG, &rp_id));
+    assert!(page_can_use("x.kayg.my.infraternal.cloud", &rp_id));
+    assert!(page_can_use("a.b.kayg.my.infraternal.cloud", &rp_id));
+    assert!(!page_can_use(SIBLING, &rp_id));
+    assert!(!page_can_use("x.not-kayg.my.infraternal.cloud", &rp_id));
+    assert!(!page_can_use("my.infraternal.cloud", &rp_id));
+    // And the other way round: the sibling's passkey never reaches kayg's pages.
+    let sibling = fresh(SIBLING);
+    assert!(!page_can_use(KAYG, &sibling));
+    assert!(!page_can_use("x.kayg.my.infraternal.cloud", &sibling));
 }
 
-/// Case never changes the answer.
+/// A server on a sub-address keeps that sub-address too: its passkey covers it and what is
+/// under it, never the account's address above it.
 #[test]
-fn upper_case_is_folded() {
+fn a_server_on_a_sub_address_keeps_the_sub_address() {
+    let host = "x.kayg.my.infraternal.cloud";
+    assert_eq!(fresh(host), host);
+    assert!(!page_can_use(KAYG, &fresh(host)));
+}
+
+/// Internationalised and mixed-case hosts arrive from `url` in ASCII lower case and stay
+/// themselves; the flag may spell the host any way that folds to it.
+#[test]
+fn idn_and_case_spellings_name_the_same_host() {
     assert_eq!(
-        parent_candidate("SSH.Example.ORG").as_deref(),
-        Some("example.org")
+        fresh("ssh.xn--bcher-kva.example"),
+        "ssh.xn--bcher-kva.example"
     );
-}
-
-/// `--passkey-domain` accepts the host or any parent, in any spelling, and offers no
-/// fallback: the owner's explicit choice is never silently replaced.
-#[test]
-fn the_owner_may_name_the_host_or_a_domain_above_it() {
-    let host = "ssh.lab.example.org";
-    for (named, expected) in [
-        ("example.org", "example.org"),
-        ("lab.example.org", "lab.example.org"),
-        ("ssh.lab.example.org", "ssh.lab.example.org"),
-        ("Example.ORG", "example.org"),
-    ] {
+    for named in ["ssh.bücher.example", "SSH.xn--bcher-kva.EXAMPLE"] {
         assert_eq!(
-            decide(host, Some(named), None, false).unwrap(),
-            only(expected)
-        );
-    }
-    assert_eq!(
-        decide(
+            decide("ssh.xn--bcher-kva.example", Some(named), None, false).unwrap(),
             "ssh.xn--bcher-kva.example",
-            Some("bücher.example"),
-            None,
-            false
-        )
-        .unwrap(),
-        only("xn--bcher-kva.example")
-    );
+            "{named}"
+        );
+    }
 }
 
-/// `--passkey-domain` refuses domains a browser would refuse or that do not cover the host.
+/// Local and IP hosts keep themselves, as every host does.
 #[test]
-fn the_owner_cannot_name_an_unrelated_or_unsafe_domain() {
-    let host = "ssh.example.org";
-    for (named, refusal) in [
-        ("badexample.org", PasskeyDomainRefusal::NotAbove),
-        ("other.org", PasskeyDomainRefusal::NotAbove),
-        ("a.ssh.example.org", PasskeyDomainRefusal::NotAbove),
-        ("org", PasskeyDomainRefusal::TopLevel),
-        ("localhost", PasskeyDomainRefusal::Local),
-        ("app.localhost", PasskeyDomainRefusal::Local),
-        ("127.0.0.1", PasskeyDomainRefusal::Local),
-        ("[::1]", PasskeyDomainRefusal::Local),
-        ("", PasskeyDomainRefusal::NotADomain),
-        ("example.org.", PasskeyDomainRefusal::NotADomain),
-        ("exa mple.org", PasskeyDomainRefusal::NotADomain),
-        ("https://example.org", PasskeyDomainRefusal::NotADomain),
+fn ip_addresses_and_localhost_keep_themselves() {
+    for host in ["127.0.0.1", "[::1]", "localhost", "ui.localhost"] {
+        assert_eq!(fresh(host), host);
+        assert_eq!(decide(host, Some(host), None, false).unwrap(), host);
+    }
+}
+
+/// `--passkey-domain` accepts only the server's own host. A parent (the old "domain above
+/// it"), the hosted zone, a sibling, a sub-address or anything else is refused, with or
+/// without passkeys.
+#[test]
+fn the_flag_accepts_only_the_own_address() {
+    let own = |host: &str| PasskeyDomainRefusal::NotOwnAddress {
+        host: host.to_owned(),
+    };
+    for (host, named) in [
+        ("ssh.kayg.org", "kayg.org"),
+        ("ssh.example.org", "example.org"),
+        ("ssh.example.org", "badexample.org"),
+        ("ssh.example.org", "a.ssh.example.org"),
+        ("ssh.example.org", "localhost"),
+        ("ssh.example.org", "127.0.0.1"),
+        (KAYG, "my.infraternal.cloud"),
+        (KAYG, "infraternal.cloud"),
+        (KAYG, SIBLING),
+        ("x.kayg.my.infraternal.cloud", KAYG),
     ] {
+        for has_passkeys in [false, true] {
+            assert_eq!(
+                decide(host, Some(named), Some(host), has_passkeys),
+                Err(own(host)),
+                "{host} {named} {has_passkeys}"
+            );
+        }
+    }
+    for named in ["", "exa mple.org", "https://example.org"] {
         assert_eq!(
-            decide(host, Some(named), None, false),
-            Err(refusal),
+            decide("ssh.example.org", Some(named), None, false),
+            Err(PasskeyDomainRefusal::NotADomain),
             "{named:?}"
         );
     }
+    assert_eq!(
+        decide(KAYG, Some("KAYG.my.infraternal.cloud"), None, false).unwrap(),
+        KAYG
+    );
 }
 
-/// Once passkeys exist, only the pinned domain is accepted, with no fallback.
+/// Once passkeys exist the pin decides. A pin an earlier build set to a parent is kept, so
+/// nobody is locked out; the flag on such a deployment is refused, never "set it to the
+/// parent", which the flag no longer accepts.
 #[test]
 fn passkeys_freeze_the_pinned_domain() {
     let host = "ssh.example.org";
+    assert_eq!(decide(host, None, Some(host), true).unwrap(), host);
+    assert_eq!(decide(host, Some(host), Some(host), true).unwrap(), host);
     assert_eq!(
         decide(host, None, Some("example.org"), true).unwrap(),
-        only("example.org")
-    );
-    assert_eq!(decide(host, None, Some(host), true).unwrap(), only(host));
-    assert_eq!(
-        decide(host, Some("example.org"), Some("example.org"), true).unwrap(),
-        only("example.org")
+        "example.org"
     );
     assert_eq!(
         decide(host, Some(host), Some("example.org"), true),
@@ -204,58 +159,25 @@ fn passkeys_freeze_the_pinned_domain() {
     );
 }
 
-/// A flag that can never be valid is refused for what it is, not with a hint to set it to a
-/// local pin: `Pinned` would otherwise suggest `--passkey-domain localhost`, which startup
-/// refuses too.
-#[test]
-fn an_invalid_flag_on_a_pinned_deployment_says_what_is_wrong_with_it() {
-    for (host, named, refusal) in [
-        ("localhost", "localhost", PasskeyDomainRefusal::Local),
-        ("127.0.0.1", "127.0.0.1", PasskeyDomainRefusal::Local),
-        ("ssh.example.org", "org", PasskeyDomainRefusal::TopLevel),
-        (
-            "ssh.example.org",
-            "exa mple.org",
-            PasskeyDomainRefusal::NotADomain,
-        ),
-        (
-            "ssh.example.org",
-            "other.org",
-            PasskeyDomainRefusal::NotAbove,
-        ),
-    ] {
-        assert_eq!(
-            decide(host, Some(named), Some(host), true),
-            Err(refusal),
-            "{named:?}"
-        );
-    }
-}
-
 /// A deployment with passkeys and no pin keeps its host (UI1: existing deployments keep theirs).
 #[test]
 fn a_deployment_from_before_the_pin_keeps_its_host() {
     let host = "ssh.example.org";
-    assert_eq!(decide(host, None, None, true).unwrap(), only(host));
-    assert_eq!(
-        decide(host, Some("example.org"), None, true),
-        Err(PasskeyDomainRefusal::Pinned {
-            pinned: host.to_owned()
-        })
-    );
+    assert_eq!(decide(host, None, None, true).unwrap(), host);
+    assert_eq!(decide(host, Some(host), None, true).unwrap(), host);
 }
 
-/// Before the first passkey a stale pin means nothing: the choice is made afresh.
+/// Before the first passkey a stale pin means nothing: the host is used.
 #[test]
 fn before_the_first_passkey_a_stale_pin_is_ignored() {
     let host = "ssh.example.org";
     assert_eq!(
-        decide(host, None, Some(host), false).unwrap(),
-        offered("example.org", host)
+        decide(host, None, Some("example.org"), false).unwrap(),
+        host
     );
     assert_eq!(
         decide(host, Some(host), Some("example.org"), false).unwrap(),
-        only(host)
+        host
     );
 }
 
@@ -305,8 +227,8 @@ async fn settle_stores_nothing_before_the_first_passkey() {
         .execute(&pool)
         .await
         .unwrap();
-    let choice = settle(&pool, "ssh.example.org", None).await.unwrap();
-    assert_eq!(choice, offered("example.org", "ssh.example.org"));
+    let rp_id = settle(&pool, "ssh.example.org", None).await.unwrap();
+    assert_eq!(rp_id, "ssh.example.org");
     assert_eq!(pinned(&pool).await, None);
 }
 
@@ -315,27 +237,27 @@ async fn settle_stores_nothing_before_the_first_passkey() {
 async fn settle_pins_the_host_of_an_existing_deployment() {
     let pool = migrated_pool().await;
     add_passkey(&pool).await;
-    let choice = settle(&pool, "ssh.example.org", None).await.unwrap();
-    assert_eq!(choice, only("ssh.example.org"));
+    let rp_id = settle(&pool, "ssh.example.org", None).await.unwrap();
+    assert_eq!(rp_id, "ssh.example.org");
     assert_eq!(pinned(&pool).await.as_deref(), Some("ssh.example.org"));
     assert!(matches!(
         settle(&pool, "ssh.example.org", Some("example.org")).await,
-        Err(Error::PasskeyDomain(PasskeyDomainRefusal::Pinned { ref pinned })) if pinned == "ssh.example.org"
+        Err(Error::PasskeyDomain(PasskeyDomainRefusal::NotOwnAddress { ref host })) if host == "ssh.example.org"
     ));
 }
 
 /// The first registration pins its RP ID; later registrations of the same RP ID pass, and
-/// one of the other RP ID (the loser of a race between the two offered) is refused.
+/// one for another RP ID is refused.
 #[tokio::test]
 async fn the_first_registration_pins_and_the_pin_never_moves() {
     let pool = migrated_pool().await;
     let mut tx = pool.begin().await.unwrap();
-    pin_first(&mut tx, "example.org").await.unwrap();
-    pin_first(&mut tx, "example.org").await.unwrap();
+    pin_first(&mut tx, "ssh.example.org").await.unwrap();
+    pin_first(&mut tx, "ssh.example.org").await.unwrap();
     assert!(matches!(
-        pin_first(&mut tx, "ssh.example.org").await,
+        pin_first(&mut tx, "new.example.org").await,
         Err(Error::Webauthn)
     ));
     tx.commit().await.unwrap();
-    assert_eq!(pinned(&pool).await.as_deref(), Some("example.org"));
+    assert_eq!(pinned(&pool).await.as_deref(), Some("ssh.example.org"));
 }
