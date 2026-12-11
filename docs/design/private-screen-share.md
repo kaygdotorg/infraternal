@@ -6,7 +6,7 @@
 **Decisions:** D491 (Q5, and the 2026-12-11 amendments "server reads nothing"
 and "the server path goes before its replacements"), D422 as amended
 2026-12-11 ("cut it now, accept the outage"), D436, D498, D500 to D503, D431,
-D432, D494, D254, D232, D309, D292. **Status:** design paper r0. Nothing here
+D432, D494, D254, D232, D309, D292. **Status:** design paper r1 (answers Neon r1). Nothing here
 is built. Code anchors are on `origin/dev` `d849b5612c` unless a line names
 another ref.
 
@@ -76,7 +76,7 @@ A4 refuses every `desktop.*` call on a server link.
 | Device side: `MAX_LINKS` 64; `LINK_QUEUE` 512 inbound per link (full removes the link); one 512-entry outbound queue shared by all links; `MAX_PQ_IN_FLIGHT` 2. | `crates/infraternal-agent/src/browser_peers.rs:77-90`, `:189`, `:301-303` |
 | Leg A inside the tunnel: the device answers `Hello` with `caps: 0`, serves only `ssh.session.open` and one `AttachTerm`; any other control frame is an error. | `browser_peers.rs:652-656`, `:695-699`, `:746`, `:816-858` |
 | **`browser_peers` is Linux only**, and so are `node_service` and `node_terminals`. Every screen source is a Mac. | `crates/infraternal-agent/src/lib.rs:30-34`, `:68-75` |
-| The extension carries tunnel bytes worker → page by transfer (no copy), page → worker by copy. Limits: worker 32 terminals, page 8. | `apps/browser-extension/src/content-bridge.ts:22`, `:65`, `:78`; `tab.ts:144-149`; `background.ts:61` |
+| The extension carries tunnel bytes worker → content script over a `runtime.Port` (structured clone, a copy), then content script → page by `ArrayBuffer` transfer; page → worker is copied. Limits: worker 32 terminals, page 8. | `apps/browser-extension/build.ts:39-40`; `src/content-bridge.ts:22`, `:65`, `:78`; `tab.ts:144-149`; `background.ts:61` |
 | No measurement exists of the real browser path (WASM, relay WebSocket, device): no bytes/s, RTT or echo numbers. The nearest is native loopback: 8.4/25.0 µs echo p50/p99, about 4.7 KB per tunnel. | `research/agent-tunnel/REPORT.md:150-185` |
 | No native screen viewer exists in the Mac or iPhone app; the Mac Console opens the web app. | `apps/macos/App/CanvasArea.swift:32-33`; `ios/` (none found) |
 
@@ -97,7 +97,8 @@ A4 refuses every `desktop.*` call on a server link.
 | Browser receive to decode (p50) | 0.7 to 2.9 ms | #146 (co-located replay) |
 | Production relay, capture request to decode (960×600, p50/p95/p99) | 205.7/237.1/263.2 ms, ±99 ms clock uncertainty | #146 live-latency-partial |
 | QUIC under 150 ms RTT, 8 KiB units at 30 fps, p50/p95 | reliable 0%: 76.4/79.5; 3%: 76.5/228.9. Datagram 3%: 76.3/78.3 | #146 transport table |
-| Ten moving sessions on the Mac | 248.9 MiB and 6.94% of one core per session (OS and GPU excluded) | #146 slice 1 |
+| Ten moving sessions on the Mac | 248.9 MiB in total (24.9 MiB per session) and 6.94% of one core per session (OS and GPU excluded) | #146 slice 1 |
+| Wire facts that constrain the mesh path | `Attach` (0x40) is 17 bytes with no credit field; `Pressure` (0x46) and `AttachAccepted` (0x47) are leg B only and unknown to the TypeScript codec; `Input` (0x43) has no lease field; viewer-origin `Input::Control` (kind 5) is refused; `Fragment` (0x45) carries at most 1,024 B plus a 41 B header, and the browser ignores it | `contracts/wire.md:726-736`, `:760-766`, `:808-814`; `crates/infraternal-protocol/src/desktop.rs:290-297`, `:360-367`; `appwin/stream.ts:440` |
 | Keyframe at 1.56 Mpx | 249 to 251 KB; a sharp refresh keyframe 446 to 610 KB, delta passes 124 to 224 KB | J1078; `CaptureState.swift:172-177` |
 
 ## 3. The model
@@ -118,9 +119,10 @@ A4 refuses every `desktop.*` call on a server link.
   with `kind = 3` (screen), carrying the source and the mode in
   `target_detail` (§5). The device starts nothing before it passes.
 - **Paced by the device.** The tunnel has no congestion control and a full
-  relay queue kills the link (§2.3), so the device sends video only within a
-  byte credit the viewer returns as it consumes (§6). The credit also gives
-  the encoder its link estimate, through the existing "measured link" path.
+  relay queue kills the link (§2.3), so the device sends video as chunks of
+  exactly one tunnel segment each, only within a credit the viewer returns as
+  chunks arrive (§6). The credit also gives the encoder its link estimate,
+  through the existing "measured link" path.
 - **What stays with the server.** The lease, the relay pairing, and the
   metadata `untrusted-server.md` §3 already lists: which person opens a
   screen on which device, and when. No pixels, no titles, no app names, no
@@ -137,9 +139,9 @@ viewer (tab, extension, app)          server (ciphertext only)          source d
  4  relay WSS + PQ hello + WireGuard ═══════════════ ciphertext ═══════════════ responder
  5  Hello ──────────────────────────────────────────────────────────────────▶
     terminal.prove {kind 3, op, source, binding} ───────────────────────────▶ checks §5.2
-    Desktop Attach {delivery: Reliable, credit} (pipelined) ───────────────▶ starts or joins capture
- 6  ◀── Hello{caps: bit 4}, prove ok, AttachAccepted, keyframe, deltas, tiles (paced, §6)
- 7  Input, Size, Repair, Pressure, Credit ──────────────────────────────────▶
+    AttachDesktop {session, Reliable}, then Credit (pipelined) ─────────────▶ starts or joins capture
+ 6  ◀── Hello{caps: bit 4}, prove ok, keyframe, deltas, tiles as VideoChunk (paced, §6)
+ 7  Input (controller only), VideoSize, VideoRepair, Credit; stream-0 calls (§5.3) ──▶
 ```
 
 - Steps 1 to 4 are #893's terminal lifecycle unchanged: the async socket
@@ -149,8 +151,12 @@ viewer (tab, extension, app)          server (ciphertext only)          source d
   `op = list` (§5.1). Its link stays open while the picker is open and ends
   when it closes. It is never kept warm.
 - Step 5 is pipelined in one flight, as U12 §4.3 does for terminals: no extra
-  round trip. A failed prove answers its reason, drops every queued frame and
-  ends the link; nothing is captured.
+  round trip. A failed first prove answers its reason, drops every queued
+  frame and ends the link; nothing is captured.
+- `AttachDesktop` keeps its 17-byte leg-A body (`contracts/wire.md:728`).
+  The initial window travels as the existing `Credit` frame right after it,
+  not as a new field. `AttachAccepted` and `Pressure` stay leg B only and
+  never appear on a mesh link (§2.4).
 - Reconnect: a dropped link re-leases and re-proves. The device keeps the
   capture for `REATTACH_GRACE` (15 s, `source_worker.rs:113`) and sends the
   cached keyframe on return. Held keys and buttons are released at the drop,
@@ -169,45 +175,91 @@ defines it. Fixed width, big endian, 10 bytes; any other length is refused.
 | 1 | 1 | `source_kind` | 0 for `op = 1`; 1 = display, 2 = app window |
 | 2 | 8 | `source_id` | 0 for `op = 1`; display ID or window ID as the device listed it |
 
-- The statement's `session` is the screen session ID from the lease.
-  `os_account` must be empty: the screen is the console user's, fixed on the
-  device (§5.2 step 4).
+- The statement's `session` is the lease's ID for this link. `os_account`
+  must be empty: the screen is the console user's, fixed on the device.
 - `op = 3` (control) includes watching. "Watch only" (D494) is `op = 2`.
-  A viewer switches between them by a new prove on the same link with the
-  next `open_index` (U12 §4.2 rule "strictly rising per tunnel"). Asking for
-  control never widens a link silently.
 
-### 5.2 The device's checks
+### 5.2 Changing mode on a live link (`open_index` above 0)
 
-U12 §7.1 steps 0 to 8 run unchanged (pin, codec, deployment, target,
-binding, grant fields, roster with catch-up, signature). For kind 3 the
-device adds, before the signature (cheap first):
+U12 §4.2 lets a link carry further statements with a strictly rising
+`open_index`. For kind 3 only these are allowed:
 
-1. `target_detail` decodes as §5.1.
-2. Screen sharing is on for this device (§8.1). Else `screen_off`.
+- **Only 2 → 3 and 3 → 2.** `op = 1` links never change op, and a watch or
+  control link never becomes a list link. Anything else ends the link.
+- **Same everything else.** `source_kind`, `source_id`, `signer`, `account`
+  and `session` must equal the link's first statement. Else the link ends.
+- **3 → 2** releases the controller lease if this link holds it, and
+  releases held keys and buttons on the device first.
+- **A refused 2 → 3 keeps the watch link.** If the new statement's signature
+  checks but a live check fails (for example `os_permission` for
+  Accessibility), the device answers `Result{ok:false, reason}` and the link
+  stays a watch link. This narrows U12 §4.3's "a failed prove ends the link"
+  to the first statement and to statements whose syntax or signature fails;
+  those still end the link.
+
+### 5.3 The device's checks, in order
+
+Cheap and public checks first, **device state only after the signature**.
+Otherwise a hostile server could send a statement with a garbage signature
+and learn from the reason whether the screen is locked, whether a window
+exists or whether sharing is on.
+
+1. U12 §7.1 steps 0 to 6 (pin, codec, deployment, target, binding, grant
+   fields, roster with catch-up). These use only the device's pin and the
+   public roster.
+2. `target_detail` decodes as §5.1; `os_account` is empty; for
+   `open_index` above 0, §5.2's rules.
 3. The signer's account may view this device's screen. **Default: only the
    account that owns this device in the roster** (U5 IFR2 `owner` on host
-   records). Else `permission`. Server rules widen nothing until U13 (MQ2).
-4. A console user is signed in and the screen is unlocked. Else
-   `screen_locked`.
-5. For `op` 2 and 3: the source exists now. Else `source_gone`. For `op` 3:
-   Accessibility is granted. Else `os_permission`. For any op: Screen
-   Recording is granted. Else `os_permission`.
-6. Viewer count for this source is below 5. Else `viewers_full`.
+   records). Else `permission`. This reads the public roster only, so it
+   leaks nothing the server doesn't have. Server rules widen nothing until
+   U13 (MQ2).
+4. U12 §7.1 step 8: the composite signature. Else `refused`.
+5. Only now, live device state, first failure answers:
+   1. Screen sharing is on for this device (§8.1). Else `screen_off`.
+   2. A console user is signed in and the screen is unlocked. Else
+      `screen_locked`.
+   3. Screen Recording is granted; for `op = 3` also Accessibility. Else
+      `os_permission`.
+   4. For `op` 2 and 3: the source exists now. Else `source_gone`.
+   5. Viewers of this source are below 5. Else `viewers_full`.
 
-Session owner (U12 §7.3) means: the first prover of a screen session is its
-owner; a later prover on a new link joins only with the same `account`.
+### 5.4 How sessions are keyed on the device
 
-### 5.3 What a link may do after the prove
+The server mints the lease `session` per link and never learns `source_id`,
+so the device does not trust it to group viewers:
 
-| Link proved with | May send | Anything else |
-|---|---|---|
-| `op = 1` | `desktop.source.windows`, `desktop.source.icon` calls on stream 0 | ends the link (`refused`) |
-| `op = 2` | Desktop `Attach`, `Size` (viewer size only), `Repair`, `Pressure`, `Credit` | `Input` ends the stream with Close 4414 ("open not proven", U12 §4.3) |
-| `op = 3` | all of `op = 2`, plus `Input` and `take control` | — |
+- A capture, its keyframe cache and its `REATTACH_GRACE` are keyed on the
+  device by `(account, source_kind, source_id)`. Two links of the same
+  account on the same source share one capture; a link of another account
+  never joins it (with MQ2 (a) there is only one account anyway).
+- The lease `session` is per link. A second live link presenting a
+  `session` already in use on the device is refused (`refused`).
+- The owner rule of U12 §7.3 becomes: a link joins a running capture only
+  with the same `account` as the key above.
 
-The `source_id` a link proved is the only source it can attach. An `Attach`
-naming another source ends the link.
+### 5.5 What a link may do after the prove
+
+Leg-A frames on the link's screen stream (one odd stream per link) and calls
+on stream 0. Anything not in the row ends the link with `refused`, except
+where the last column says otherwise.
+
+| Link proved with | Screen stream (viewer → device) | Stream 0 calls and events | Otherwise |
+|---|---|---|---|
+| `op = 1` | none | calls `desktop.source.windows`, `desktop.source.icon` | link ends |
+| `op = 2` | `AttachDesktop` (its proved source only), `VideoSize` (the viewer's size; resizes the source only for the controller), `VideoRepair`, `Credit` | calls `desktop.session.status`, `desktop.session.clock`, `desktop.session.stop` (this link only), `desktop.session.control {ask}`; events `desktop.session.pointer` (shape and hotspot), `desktop.session.controller` (who controls, a handover request) | `VideoInput` closes the stream with 4414 |
+| `op = 3` | all of `op = 2`, plus `VideoInput` kinds 0 to 4 | all of `op = 2`, plus `desktop.session.control {take, give, keep}` | `VideoInput` kind 5 (`Control`) closes the stream with 4414 (`contracts/wire.md:763-766`) |
+
+- **Input from the controller only.** `VideoInput` has no lease field
+  (`desktop.rs:327-351`), so the device accepts input only from the one link
+  that currently holds the controller lease; input from any other `op = 3`
+  link is dropped and counted. The lease is device state, never named by
+  the viewer.
+- The call and event names reuse today's server action names so the web
+  code keeps its shapes; on a mesh link they are served by the device, and
+  their inputs and outputs are defined in P0's contract.
+- The `source_id` a link proved is the only source it can attach. An
+  `AttachDesktop` for another source ends the link.
 
 ## 6. Transport inside the tunnel
 
@@ -218,69 +270,99 @@ The tunnel is ordered and reliable end to end because WSS and leg B are. So:
 - **Delivery is Reliable only.** The existing `Datagram` mode (skip a lost
   frame, repair with a keyframe) cannot ride this tunnel: the reassembler
   errors on a gap (`lib.rs:662-701`), and the WSS relay never loses one.
-  The device refuses `Attach{delivery: Datagram}` on a mesh link.
+  The device refuses `AttachDesktop` with delivery 1 (datagram) on a mesh link.
 - **Loss means head-of-line delay, not a skip.** On a lossy last mile the
   TCP under the browser's WSS retransmits, and every later frame waits. The
   closest number is #146's reliable QUIC at 3% loss: p95 229 ms against 78
   ms for datagrams. The browser has no UDP, so every browser path crosses
   the WSS relay until a different transport is chosen (MQ1).
 
-### 6.2 Credit and pacing (new, required)
+### 6.2 Chunks, credit and pacing (new, required)
 
-Two facts force the device to pace: a full relay queue to the browser
-**unlinks the pair** (256 datagrams, `browser_mesh.rs:320-326`,
-`:1173-1184`), and the relay's per-pair budget is 256 KiB counted in 1 KiB
-units plus 128 B per entry (`relay.rs:46-54`), about 128 full segments.
-A 446 KB sharp-refresh keyframe sent at once would kill the link.
+Three queues on the path count datagrams or small units, and two of them end
+the link when they fill:
 
-- **Window.** The viewer's `Attach` carries an initial byte credit; the
-  device clamps it to `SCREEN_WINDOW_MAX` = 128 KiB of video payload in
-  flight per link (BUILD: measure 64, 96 and 128 KiB; the value must keep
-  both relay limits unhit, with control traffic counted).
-- **Return.** The viewer returns credit with the existing leg-A `Credit`
-  frame (`0x14`, `contracts/wire.md:334-348`) on the screen stream after
-  each unit is handed to the decoder, not after paint, so a slow paint never
-  stalls the link. Credit returns are coalesced to at most one per 8 ms.
-- **Fragmenting.** The device sends a large video unit as the existing
-  `Fragment` messages (tag 0x45, at most 1,024 B of payload each,
-  `desktop.rs:33`), each within credit, so control frames from the device
-  (pointer shape, controller changes, refusals) interleave between
-  fragments instead of waiting behind a 446 KB keyframe. Header overhead is
-  41 B per fragment, about 4% (BUILD: measure against a new larger fragment
-  tag; a new tag needs its own contract row).
-- **No assembly deadline on mesh links.** The 250 ms deadline
-  (`media.rs:61`) exists because datagrams can be lost. A mesh link loses
-  nothing, and a 446 KB keyframe at 7 Mbit/s takes about 0.5 s, so the
-  deadline would drop every large keyframe. On a mesh link the viewer keeps
-  one unit in assembly at a time, bounded by `MAX_VIDEO_BYTES`, with no
-  time limit; a newer keyframe replaces it.
+| Queue | Limit | When full | Where |
+|---|---|---|---|
+| Server relay, node → browser, per pair | 256 datagrams | **unlinks the pair** | `browser_mesh.rs:320-326`, `:1173-1184` |
+| Relay byte budget, per pair | 256 KiB in 1 KiB units, each datagram charged `ceil((len + 128) / 1024)` units | waits | `relay.rs:46-54`, `:404-409` |
+| Device outbound, shared by all links | 512 datagrams | waits | `browser_peers.rs:189` |
+
+So the unit of pacing is the **datagram**, and every video datagram must be
+full. That rules out the existing `Fragment` (0x45): its 1,024 B of payload
+plus a 41 B body header and the frame and stream headers exceed one 1,024 B
+tunnel segment, so every fragment would become two datagrams, one of them a
+runt (Neon r1 finding 2).
+
+- **A new single-segment chunk.** P0 adds `VideoChunk` (tag 0x49, mesh
+  links only) with the body: u64 sequence, u64 capture_ns, u8 keyframe,
+  u32 total, u32 offset, chunk bytes. Its stride is fixed in the contract so
+  that the whole leg-A frame (length varint, stream id, tag, 25-byte header,
+  bytes) is at most `MAX_SEGMENT_PAYLOAD` (1,024 B, `lib.rs:74`); the
+  expected stride is 992 B. A test asserts one tunnel segment and one
+  WireGuard datagram per chunk. Tiles and small deltas that fit one chunk
+  are one chunk. 0x45 stays leg-B datagram only.
+- **Datagram size and charge.** One chunk is one data message of about
+  1,104 B on the wire (1,060 B inner packet padded to 16 plus 32 B of
+  WireGuard overhead), charged 2 relay units (BUILD: the test pins the exact
+  size and units).
+- **Window, in chunks.** `SCREEN_WINDOW_CHUNKS` = 96 per link. That holds
+  at most 96 of the browser queue's 256 datagrams, 192 of the pair's 256
+  relay units and 96 of the device's 512 shared entries, leaving room for
+  control frames, input replies and keepalives in every queue (BUILD:
+  measure 64, 96 and 128; fail closed: never above what leaves 25% of each
+  queue free).
+- **Credit.** Today's `Credit` frame (0x14) carries bytes
+  (`contracts/wire.md:132`). On a screen stream the device charges 1,024
+  per chunk and the viewer returns 1,024 per chunk. The first `Credit` right
+  after `AttachDesktop` sets the window; the device clamps any grant to the
+  window, so a viewer can't ask for more.
+- **Credit is returned on receipt, not on decode.** The viewer returns
+  credit as each chunk is copied into its assembly buffer, coalesced to one
+  `Credit` per 8 ms or per 16 chunks. A unit larger than the window (a
+  250 KB keyframe is about 252 chunks) therefore keeps flowing: no unit
+  waits on its own completion for credit (Neon r1 finding 1). The only
+  thing that withholds credit is the decode handoff being full
+  (`MAX_HANDOFF_UNITS` = 32 at `stream.ts:41`, or the worker's 32 pending
+  units at `decode.worker.on-demand.ts:91`). The decoder drains those
+  without credit, so there is no cycle.
+- **One unit in assembly, no deadline.** The viewer assembles one unit at a
+  time, bounded by `MAX_VIDEO_BYTES`. The 250 ms assembly deadline
+  (`media.rs:61`) exists because datagrams can be lost; a mesh link loses
+  nothing, and a large keyframe can take longer than 250 ms on a slow path,
+  so mesh links have no deadline. Chunks must arrive in order with
+  `offset` rising by the stride; anything else ends the stream.
+- **Interleaving.** The device sends device-to-viewer control frames
+  (pointer shape, controller events, call results) between chunks, at most
+  one chunk late, so they never wait behind a whole keyframe.
 - **Age-bounded backlog.** Units waiting for credit sit in the device's
   existing backlog (100 ms age, `backlog.rs:40`). Older deltas are dropped
-  and the next unit sent is a keyframe or long-term refresh, as the owner
-  decided after J1078 ("age-bounded delta queue ~100 ms").
-- **Rate feedback.** The device measures goodput as credit returned per
-  second and feeds it to the encoder's "measured link" path (85% of the
-  link, `CaptureState.swift:341-399`). A credit stall longer than 100 ms
-  raises `Congested` to the helper, as a slow write does today
-  (`source_worker.rs:1012-1016`). The viewer's `Pressure` frame keeps its
-  meaning.
-- **Throughput ceiling.** Window over round trip: 128 KiB at 50 ms RTT is
-  about 21 Mbit/s, at 150 ms about 7 Mbit/s, at 300 ms about 3.5 Mbit/s.
-  Today's average rate is w×h×3 bit/s: 4.7 Mbit/s at 1.56 Mpx, 12 Mbit/s at
-  4 Mpx. So a 4 Mpx screen over a 150 ms relay path runs below its nominal
-  rate. The encoder adapts down through the measured link; text stays sharp
-  through the settle refresh. Raising the window needs larger relay queues;
-  that is a measured option on the morning list (MQ3), not a default.
-- **Device outbound fairness.** All links share one 512-entry outbound queue
-  (`browser_peers.rs:189`). With the window, a screen link holds at most
-  about 128 entries there. The device admits at most 2 screen links per
-  64-link node in the first slice, or gives screen links their own queue
-  (BUILD: pick by measurement; fail closed: over the budget answers
-  `unavailable`, never a dropped terminal link).
+  and the next unit sent is a keyframe or a refresh, as the owner decided
+  after J1078 ("age-bounded delta queue ~100 ms"). A unit already started
+  is always finished.
+- **Rate feedback on the device.** `Pressure` is leg B only (§2.4), so the
+  device measures goodput itself as credit returned per second and feeds it
+  to the encoder's "measured link" path (85% of the link,
+  `CaptureState.swift:341-399`). A credit stall longer than 100 ms raises
+  `Congested` to the helper, as a slow write does today
+  (`source_worker.rs:1012-1016`).
+- **Throughput ceiling.** Window over round trip, with 96 chunks of 992 B
+  (about 93 KiB): about 15 Mbit/s at 50 ms RTT, 5.1 Mbit/s at 150 ms and
+  2.5 Mbit/s at 300 ms. Today's average rate is w×h×3 bit/s: 4.7 Mbit/s at
+  1.56 Mpx, 12 Mbit/s at 4 Mpx. So a large screen over a far relay runs
+  below its nominal rate. The encoder adapts down through the measured
+  link, and text stays sharp through the settle refresh. Raising the window
+  needs larger relay queues: a measured option (MQ3), not a default.
+- **Device outbound fairness.** With 96 entries per screen link, the device
+  admits at most 2 screen links at once in the first slice (192 of 512
+  shared entries), so terminals keep 320. A third screen link answers
+  `unavailable` before any capture (BUILD: a per-link outbound queue may
+  replace the cap if P7 shows terminals unaffected; fail closed: never a
+  dropped terminal link).
 - **Input is never paced behind video.** Input flows viewer to device, the
   opposite direction, on queues video does not use. On the device, input is
-  read off the link before video frames are encoded, and posted to the
-  helper's input channel directly.
+  read off the link before video work and posted to the helper's input
+  channel directly.
 
 ### 6.3 Direct paths
 
@@ -297,10 +379,15 @@ direct path (measure in P8).
   screen link inside the tunnel. Each is 1 to 18 bytes; the browser outbox
   joins writes made in the same microtask (`index.ts:121`, `:722-756`).
 - **Who controls.** The controller lease moves to the device with the
-  session. Only an `op = 3` link can take control. A take on a busy session
-  follows D294's handover (ask, Give or Keep, an idle controller loses
-  control after 5 minutes). Taking control bumps the lease; input with an old
-  lease is dropped.
+  capture. Only an `op = 3` link can take control, through the stream-0
+  `desktop.session.control` call (§5.5). A take on a busy capture follows
+  D294's handover (ask, Give or Keep; an idle controller loses control after
+  5 minutes), with the device sending `desktop.session.controller` events.
+  The device accepts `VideoInput` only from the link holding the lease and
+  drops it from every other link; the lease never travels in an input frame.
+- **Control indicator.** `VideoInput` kind 5 (`Control`) from a viewer
+  closes the stream with 4414: only the device's own lease changes show or
+  hide the Mac's control indicator (`contracts/wire.md:763-766`).
 - **Release on every end.** Link drop, controller change, roster removal of
   the signer (U12 §7.4, Close 4403), local Stop, local use of the Mac
   (2 s pause, `Input.swift:258-281`): each releases held keys and buttons on
@@ -308,8 +395,9 @@ direct path (measure in P8).
 - **Text.** Typed characters stay one scalar per event; paste and clipboard
   sync (D432) are a later slice, born end to end (`untrusted-server.md` §8).
 - **Pointer.** The pointer is drawn locally from the shape the device sends
-  (J1118); its shape reports move from `desktop.session.clock` polling to a
-  device push on the screen link when the shape changes.
+  (J1118); its shape reports move from `desktop.session.clock` polling to
+  the `desktop.session.pointer` event on stream 0, sent when the shape
+  changes.
 
 ## 8. Failing closed
 
@@ -345,13 +433,19 @@ grill before it ships.
 | `unverified` | tab | no roster anchor (#893 r5 §4, #897) | "{device} can't share its screen in this browser yet." | on anchor change |
 | `signer_unknown` | device | this browser's key is not in the roster (U12) | "{device} doesn't know this browser. Approve it from the infraternal app." | none |
 | `roster_behind`, `device_unpinned` | device | U12 §6.2 | U12's copy, with "share its screen" for "open private terminals" | U12 |
-| `permission` | device | the signer's account may not view this screen (§5.2 step 3) | "You can't view {device}'s screen." | none |
+| `permission` | device | the signer's account may not view this screen (§5.3 step 3) | "You can't view {device}'s screen." | none |
 | `screen_off` | device | Screen sharing is off on the device | "Screen sharing is off on {device}. Turn it on in the infraternal app there." | none, re-asks on "Try again" |
 | `os_permission` | device | Screen Recording, or for control Accessibility, not allowed | "{device} needs permission to share its screen. Allow it in the infraternal app there." | none |
 | `screen_locked` | device | no console user, or the screen is locked | "{device} is locked." | every 30 s |
 | `source_gone` | device | the window or display is gone; Close 4410 mid-stream | "This window closed on {device}." | none |
 | `viewers_full` | device | 5 viewers on this source | "{device} is already sharing this with 5 people." | none |
-| `refused` | device | any other check, including a datagram attach | "{device} refused to share its screen." | none |
+| `refused` | device | any other check, including a datagram attach, a bad signature, a duplicate `session` | "{device} refused to share its screen." | none |
+
+Close codes on a live screen stream map to the same list: 4410 (window
+closed) → `source_gone`; 4411 (console user changed) → `screen_locked`;
+4412 (session lost) → `unavailable`, which re-leases and re-proves; 4403
+(access ended) → `signer_unknown`; 4414 → `refused`. Any other code reads
+`unavailable`.
 
 A refusal stops automatic retries except where the table says otherwise.
 Nothing offers a path the server can read (D422 amended). The screen window
@@ -364,11 +458,13 @@ reuses the #893 strip (`unreachableStrip` with `calm: true`); no new shapes
 |---|---|---|
 | Server swaps the device's WireGuard key | the tab's roster check fails before any lease (U5/JPIN); `unverified` or identity stop | the tab sends input or decodes frames from an unverified key |
 | Server makes a lease with its own WireGuard key | no valid kind-3 prove exists for that link; the device captures nothing | a capture starts before the prove |
+| Server sends a statement with a garbage signature to probe the device | §5.3 runs every device-state check after the signature, so the answer is `refused` whatever the device's state | a lock, window or setting oracle |
+| Server gives two links the same lease `session` | the second is refused; captures are keyed by account and source (§5.4) | one viewer joining another's capture on server say-so |
 | Server replays an old prove | the binding is the link's transcript; it fails on any other link | — |
-| Server widens rules to another account | §5.2 step 3 allows only the device's roster owner until U13 | another person's screen view on server say-so |
+| Server widens rules to another account | §5.3 step 3 allows only the device's roster owner until U13 | another person's screen view on server say-so |
 | Server drops or delays relay traffic | credit stalls; the encoder backs off; the viewer shows `unavailable` after the link drops | a fallback to `/v1/ws` |
-| Viewer stops reading | credit stops; the device holds at most one window per link; deltas age out | a full relay queue; a dropped terminal link |
-| Viewer grants a huge credit | the device clamps to `SCREEN_WINDOW_MAX` | more than the window in flight |
+| Viewer stops reading | credit stops; the device holds at most one window (96 chunks) per link; deltas age out | a full relay queue; a dropped terminal link |
+| Viewer grants a huge credit | the device clamps to `SCREEN_WINDOW_CHUNKS` | more than the window in flight |
 | Link drops while controlling | held keys and buttons released at once | a stuck key on the Mac |
 | Signer removed from the roster mid-stream | Close 4403, input released, capture parks if no viewer remains | frames to a removed key |
 | Hidden tab | the stream is released after 30 s off screen (`stream.ts:43-74`); the link closes on hide (D422); 0 timers | capture for nobody |
@@ -381,8 +477,10 @@ reuses the #893 strip (`unreachableStrip` with `calm: true`); no new shapes
 - **Leg B (device to server):** a new high core bit, `PRIVATE_SCREEN_CAPABILITY`,
   set only where the agent serves screen links (macOS with the desktop
   feature, once the macOS tunnel end exists). Allocated in the high core
-  range #893 S1 opened (`1 << 62` is taken; this paper proposes `1 << 60`,
-  leaving `1 << 61` for U12, which must move its planned bit 10 there too:
+  range #893 S1 opened (`1 << 62` is taken by `BROWSER_PEER_CAPABILITY`,
+  and #898 plans `1 << 63` for identity rotation; this paper proposes
+  `1 << 60`, leaving `1 << 61` for U12, which must move its planned bit 10
+  there too:
   bits 8 and up are plugin lanes, and #893 S1 now bounds lanes below
   `1 << 56`). No bit means `no_private_route`, with no `browser_peer.open`.
 - **Leg A (inside the tunnel):** the device's `Hello` sets the existing
@@ -431,18 +529,20 @@ Lease, PQ hello (one ML-KEM-1024 encapsulation and a composite signature on
 the device), WireGuard handshake, prove (one composite verify, 58 to 68 µs
 p50, U12 §8), attach, first keyframe. The terminal mesh open has no
 measured number yet (#893 measures it). Budget: join at most 300 ms p95 at
-50 ms RTT, cold; the keyframe at 1.56 Mpx (about 250 KB) needs two windows,
-so join time grows by about one RTT per 128 KiB of keyframe.
+50 ms RTT, cold. The first keyframe at 1.56 Mpx (about 250 KB, 252 chunks)
+spans about 2.6 windows, so it adds about 2 RTT beyond its transfer time:
+about 100 ms at 50 ms RTT. A warm rejoin within the 15 s grace sends the
+cached keyframe the same way. P7 reports both, with the RTT.
 
 ### 10.3 Memory per session
 
 | Where | Bound | Note |
 |---|---|---|
 | Device, session state | keyframe cache at most 4 MiB (typical 250 to 610 KB) + recent at most 1 MiB | moved from the server; same bounds (`session.rs`, `backlog.rs`) |
-| Device, per viewer link | tunnel ~4.7 KB + window 128 KiB + tunnel reassembly of viewer messages (input, at most 64 B each) + 64-entry command queue | new |
-| Device, per session total | at most about 5.7 MiB with 5 viewers, typical under 1.5 MiB | plus capture and encode, unchanged: #146 measured 24.9 MiB per moving session including IOSurfaces |
+| Device, per viewer link | tunnel ~4.7 KB + at most 96 queued datagrams (~104 KiB) + reassembly of viewer messages (input, at most 64 B each) + 64-entry command queue | new |
+| Device, per session total | at most about 5.6 MiB with 5 viewers, typical under 1.5 MiB | plus capture and encode, unchanged: #146 measured 24.9 MiB per moving session including IOSurfaces |
 | Server, per screen link | relay queue at most 256 datagrams (~384 KiB) and 256 KiB relay budget, ciphertext | was a frame cache of up to 1 MiB + 4 MiB keyframe per session; now 0 content |
-| Browser, per stream | WASM tunnel + window 128 KiB + one unit in assembly (typical 250 to 610 KB for a keyframe, at most `MAX_VIDEO_BYTES`) + decoder queues (2 decoding, 32 pending) | **renderer and WASM heap unmeasured**; P7 measures |
+| Browser, per stream | WASM tunnel + one unit in assembly (typical 250 to 610 KB for a keyframe, at most `MAX_VIDEO_BYTES`) + decoder queues (2 decoding, 32 pending) | **renderer and WASM heap unmeasured**; P7 measures |
 
 Expected scale: the owner's 1 to 2 sessions; tests at 5 viewers on one
 source and 10 sources on one Mac (#146's run). No 50-session claim.
@@ -481,22 +581,34 @@ Each must give the reason shown, and start no capture and post no input
 
 | Change | Result |
 |---|---|
-| no `terminal.prove`, then Desktop `Attach` | Close 4414, no capture |
+| no `terminal.prove`, then `AttachDesktop` | Close 4414, no capture |
 | prove `kind` 3 with `target_detail_len` 0, 9, 11 | `refused` |
 | `op` 0, 4; `source_kind` 3; `op = 1` with a non-zero source | `refused` |
-| `op = 2` link sends `Input` | stream Close 4414, 0 input posts |
+| `op = 2` link sends `VideoInput` | stream Close 4414, 0 input posts |
+| `op = 3` link sends `VideoInput` kind 5 (`Control`) | stream Close 4414, indicator unchanged |
+| `op = 3` link that does not hold the controller lease sends input | dropped and counted, 0 input posts |
+| `open_index` 1 changes `op` 1 → 2, or 2 → 1 | link ends |
+| `open_index` 1 with another `source_id`, `signer` or `session` | link ends |
+| `open_index` 1, 2 → 3, valid signature, Accessibility missing | `os_permission`; the watch link stays and keeps receiving frames |
+| `open_index` 1, 3 → 2 while holding control | lease released, held keys released, then watch only |
+| bad signature while the screen is locked, sharing is off or the window is gone | `refused` in every case (no state oracle) |
+| second live link with the same lease `session` | `refused` |
 | `op = 2` or `3` link attaches a different `source_id` | link ends, no capture of that source |
-| `op = 1` link sends `Attach` | `refused`, link ends |
+| `op = 1` link sends `AttachDesktop` | `refused`, link ends |
+| a stream-0 call outside §5.5's row for the link's op | `refused`, link ends |
 | non-empty `os_account` | `refused` |
 | signer account is not the device's roster owner | `permission` |
 | Screen sharing off on the device | `screen_off` |
 | Screen Recording not granted; Accessibility not granted with `op = 3` | `os_permission` |
 | console locked or no user | `screen_locked` |
 | sixth viewer | `viewers_full` |
-| `Attach{delivery: Datagram}` | `refused` |
+| `AttachDesktop` with delivery 1 (datagram) | `refused` |
+| `VideoChunk` with a falling or skipped `offset` (device or viewer side) | stream ends; no partial unit decoded |
 | a lease with the server's own WireGuard key and no statement | 0 captures; link refused or times out |
 | replayed prove from another link | `refused` |
-| viewer grants 16 MiB of credit | at most `SCREEN_WINDOW_MAX` in flight (counted on the device) |
+| viewer grants 16 MiB of credit | at most `SCREEN_WINDOW_CHUNKS` in flight (counted on the device) |
+| a 600 KB keyframe with a 96-chunk window | delivered whole; credit never reaches 0 for longer than one RTT plus decode handoff |
+| a third screen link to one device | `unavailable`, 0 captures; terminal echo on that device unchanged |
 | viewer stops returning credit for 10 s | the relay pair is never unlinked; deltas age out; the terminal link on the same device keeps its echo |
 | signer removed mid-stream | Close 4403, held keys released, 0 frames after |
 | link drop while a key is held | key released on the device within one loop tick |
@@ -506,8 +618,9 @@ Each must give the reason shown, and start no capture and post no input
 | device `Hello` without bit 4 | `device_update_needed` |
 
 Positive controls: watch, control, switch watch to control on one link,
-reattach within 15 s gets the cached keyframe, two viewers share one
-capture.
+reattach within 15 s gets the cached keyframe, two links of one account on
+one source share one capture, every `VideoChunk` is exactly one tunnel
+segment and one WireGuard datagram.
 
 ### 11.2 Other tests
 
@@ -554,8 +667,9 @@ share". Every default below is what gets built.
 - **Default: (a)**, fail closed.
 
 **MQ3. Raise the relay queues so a screen can use a larger window?**
-- (a) **Keep 128 KiB per link.** Cost: about 7 Mbit/s at 150 ms RTT; a 4
-  Mpx screen runs below its nominal rate on far relays.
+- (a) **Keep 96 single-segment chunks (about 93 KiB) per link.** Cost:
+  about 5 Mbit/s at 150 ms RTT; a screen above about 1.7 Mpx runs below its
+  nominal rate on far relays.
 - (b) Raise the browser relay queue and the per-pair budget for screen links
   only, measured. Cost: more server memory per pair (ciphertext).
 - **Default: (a)**; (b) only with P7's numbers.
@@ -596,14 +710,14 @@ Swift builds on the Mac VM under its lock.
 
 | # | Slice | Needs | Gate | Build host |
 |---|---|---|---|---|
-| P0 | `contracts/private-screen.md` (§5 bytes, §5.3 link rules, §6.2 credit and fragment rules, reasons, bits); `contracts/wire.md` rows; `untrusted-server.md` §5.1 screen rows point here | this paper green | `diff-practices.py docs` and `sleeps`, `no-middle-dot.py` | hd01 |
-| P1 | The session on the device: move session, viewers, controller lease and keyframe cache from the desktop crate's `server` feature into a `source` session module; the server feature is deleted | #893 S4 | `cargo test -p infraternal-desktop --features source`; §11.1 session rows | build-std |
-| P2 | Screen links in `browser_peers`: kind-3 prove, §5.3 link rules, Desktop frames on odd streams, credit, 1 KiB fragments with no assembly deadline, outbound fairness, reasons, leg-A bit 4, leg-B bit; the replay test source behind `cfg(test)` | P1, U12 S1 and S3, #893 S2 | agent tests on build-std, every §11.1 device row, 0 captures on refusals; `scripts/verify fast` | build-std |
-| P3 | The same on macOS, wired to the real `SourceBridge` | P2, macOS tunnel end | Mac VM tests; one live watch and control walk with screenshots attached to #902 | Mac VM |
+| P0 | `contracts/private-screen.md` (§5.1 bytes, §5.2 mode changes, §5.5 link rules and the stream-0 calls and events, §6.2 `VideoChunk` (0x49) stride and credit rules, reasons and close codes, bits); `contracts/wire.md` rows; `untrusted-server.md` §5.1 screen rows point here | this paper green | `diff-practices.py docs` and `sleeps`, `no-middle-dot.py` | hd01 |
+| P1 | The session on the device: move viewers, controller lease and keyframe cache from the desktop crate's `server` feature into a `source` session module keyed by `(account, source_kind, source_id)` (§5.4); the server feature is deleted | #893 S4 | `cargo test -p infraternal-plugin-desktop --features source`; §11.1 session rows | build-std |
+| P2 | Screen links in `browser_peers`: kind-3 prove with §5.3's order, §5.2 mode changes, §5.5 link rules and stream-0 calls, Desktop frames on odd streams, `VideoChunk` and credit, the 2-link cap, reasons, leg-A bit 4, leg-B bit; the replay test source behind `cfg(test)` | P1, U12 S1 and S3, #893 S2 | agent tests on build-std, every §11.1 device row, 0 captures on refusals; `scripts/verify fast` | build-std |
+| P3 | The same on macOS, wired to the real `SourceBridge`; the Screen sharing setting row in the Mac app (off by default) | P2, macOS tunnel end | Mac VM tests; one live watch and control walk with screenshots attached to #902 | Mac VM |
 | P4 | Server: lease `purpose: "screen"`, bit check, no session rows beyond the §3 metadata; route walk and canary | P2 | server tests on build-std | build-std |
-| P5 | Web: screen windows and the picker on the mesh source, credit return in the decode worker, reasons and copy, server switch row deleted, device setting row in the Mac app | P2, P4, #893 S6/S7 | bun tests, tracer `tsc`; screenshots of each copy from a production mock build at 393 px and desktop, attached to #902 | hd01 (TS), std (browser test) |
+| P5 | Web: screen windows and the picker on the mesh source; `VideoChunk` in `packages/protocol` and a one-unit assembler with credit on receipt; stream-0 calls and events; reasons, close-code mapping and copy; server switch row deleted | P2, P4, #893 S6/S7 | bun tests, tracer `tsc`; screenshots of each copy from a production mock build at 393 px and desktop, attached to #902 | hd01 (TS), std (browser test) |
 | P6 | Extension: screen route through the worker, limits, reasons through the bridge | P5, #893 S8 | extension tests, tracer `tsc` | hd01 |
-| P7 | Measurements (§10.4), base and mesh | P2, P5 | numbers with top consumers attached to #902; the §10.1 gate | std, Mac VM, `mba` |
+| P7 | Measurements (§10.4), base and mesh | std replay rows: P2, P4, P5; Mac VM and `mba` rows: P3 | numbers with top consumers attached to #902; the §10.1 gate | std, Mac VM, `mba` |
 | P8 | Native viewers in the Mac and iPhone apps | U8 | later | Mac VM |
 | P9 | MQ1 (b) or (c) measurements, only if kayg asks | MQ1 | — | Mac VM, std |
 
