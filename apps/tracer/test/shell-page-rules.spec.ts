@@ -11,8 +11,8 @@
  *   list: "can we not reduce this space? generally i mean");
  * - no page has a bare button standing on its own in the page, and no button says Refresh or Reload
  *   (owner: "why is the refresh button there? refresh is anti-UX. anyways a lone butotn like that beolgs in a pill?");
- * - in the phone layout the sticky row's blur band is the row plus a short tail that scales with the viewport, and the row is only as
- *   tall as its words need (owner: "i feel like at this width the progressive blur is too vertically long? can we reduce its length?").
+ * - in the phone layout the sticky row's blur band ends 8 px under the words (#839), and the row is only as tall as its words need
+ *   (owner: "i feel like at this width the progressive blur is too vertically long? can we reduce its length?").
  * Terminals, shared screens and the add-host flow are interactive and have no visible heading (D424); Docs draws its own document heading.
  * `src/shell/page-rules.test.ts` holds the same rules in the source.
  */
@@ -172,9 +172,10 @@ for (const [label, width, height, touch] of [["desktop", 1440, 900, false], ["ph
   });
 }
 
-for (const [label, width, height, touch, line] of [["phone", 393, 852, true, 44], ["narrow window", 560, 900, false, 36]] as const) {
+for (const [label, width, height, touch, line, words] of [["phone", 393, 852, true, 44, 17], ["narrow window", 560, 900, false, 36, 13]] as const) {
   // Owner, 2026-12-09 (#691, Settings → Colour in a narrow window): "i feel like at this width the progressive blur is too vertically long? can we reduce its length?"
-  test(`the sticky row's blur band is the row plus a short tail, on the ${label}`, async ({ browser }) => {
+  // kayg, 2026-12-10 (#839, R5): "the blur band is still vertically long": the band now ends 8 px under the words' em box, inside the row.
+  test(`the sticky row's blur band ends 8 px under the words, on the ${label}`, async ({ browser }) => {
     const page = await pageFor(browser, touch);
     await open(page, width, height, "#/settings/themes");
     const body = page.locator(".sh-column > .ui-window:visible .sh-content").first();
@@ -185,13 +186,13 @@ for (const [label, width, height, touch, line] of [["phone", 393, 852, true, 44]
     const m = await page.evaluate(() => {
       const row = [...document.querySelectorAll<HTMLElement>(".sh-compact-title")].find((n) => n.getClientRects().length)!;
       const band = row.querySelector<HTMLElement>(".sh-compact-band")!;
-      return { row: row.getBoundingClientRect().height, band: band.getBoundingClientRect().height, viewport: innerHeight };
+      return { row: row.getBoundingClientRect().height, band: band.getBoundingClientRect().height };
     });
     // No safe area here and no Safari edge (that 18 px gap is for an iPhone Safari tab only): a 6 px gap and the words' line.
     expect(m.row, "the row is a 6 px gap and the words' line").toBeLessThanOrEqual(6 + line + 0.5);
-    const tail = m.band - m.row;
-    expect(tail, "the band's tail is 1.5 % of the viewport, 6 to 20 px").toBeLessThanOrEqual(Math.min(20, Math.max(6, m.viewport * 0.015)) + 0.5);
-    expect(tail).toBeGreaterThanOrEqual(5.5);
+    // The gap, the line's upper half, the lower half of the words' em box, and 8 px.
+    expect(m.band, "the band is the gap, half the line, half the words and 8 px").toBeCloseTo(6 + (line + words) / 2 + 8, 0);
+    expect(m.band, "the band ends inside the row").toBeLessThan(m.row);
     await page.context().close();
   });
 }
