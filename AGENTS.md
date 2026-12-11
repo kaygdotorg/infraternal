@@ -18,10 +18,11 @@ Decisions are referenced by their number. Only the owner (kayg) can change one.
 - License: AGPL-3.0-only. Every crate and package states it. Commercial code
   lives in its own repository, `kayg/infraternal-enterprise` (D277), never in
   this one. Dependencies must be compatible with AGPL.
-- Vocabulary: "infraternal agent" means the host daemon. "AI agent" means
-  Claude, Codex and similar tools. Never use "agent" alone in user-facing text
-  when it could mean either. A computer a person manages is a "host", never a
-  "machine" (owner, 2026-12-07); see docs/design/TASTE.md.
+- Vocabulary: "infraternal agent" means the daemon on a device. "AI agent"
+  means Claude, Codex and similar tools. Never use "agent" alone in user-facing
+  text when it could mean either. In user-facing text a computer a person
+  manages is a "device", never a "host" or "machine" (owner, 2026-12-11,
+  D469 as amended); code names such as `host` stay. See docs/design/TASTE.md.
 - Reuse first. Before you create a component or helper, look for an existing
   one in `packages/ui` and extend it. Do not create basic UI from nothing.
   bits-ui is for headless primitives only. Use sveltebits.xyz only as a

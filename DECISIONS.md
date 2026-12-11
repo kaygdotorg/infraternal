@@ -6873,6 +6873,16 @@ access (#341 B19).
      host/hosts. API scopes stay hosts:*. "infraternal agent" stays the name
      of the host daemon.
      - **Rejected:** "Machines" (D465, reversed the same day by the owner).
+     - *Amended (owner, 2026-12-11, #801): "devices" replaces "hosts".*
+       "please use devices, hosts is a very vague word for normies", then
+       "Everywhere (amend D469)" (kayg, 2026-12-11 15:06 IST). Every
+       user-facing text in the web app, CLI output and help, TUI, iOS and
+       macOS apps and docs says device/devices for a computer a person
+       manages. Code identifiers, API and protocol field names and scopes
+       (`hosts:*`) stay as they are. "Machine" stays out of user copy.
+       "infraternal agent" stays the name of the daemon on a device.
+       Existing copy changes in its own lane after this amendment lands.
+       Rejected: keeping "hosts" in user copy.
 470. **Feedback voice notes are sent as text only (owner, 2026-12-07,
      #773):** "ofc, agreed". The recording becomes editable text on the
      device and the sound is discarded. The review step says "Voice is sent
