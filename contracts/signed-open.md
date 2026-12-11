@@ -160,18 +160,19 @@ Before the tunnel, a lease for a device that does not advertise the capability
 
 ## 8. Capability bit
 
-One new core capability bit, `SIGNED_OPENS`, set only by builds that enforce
+One new core capability bit, `SIGNED_OPENS = 1 << 61`, set only by builds that enforce
 this contract. Leg B (`hello_capabilities`) and the device's in-tunnel leg-A
 `Hello` both carry it, with the same value. A server lease for a device
 without it answers `device_update_needed`. A client that gets a device `Hello`
 without it stops with `device_update_needed`, whatever the lease said.
 
-**Which bit.** The next free core bit above the native-lane bound
-(`MAX_NATIVE_STREAM_CAPABILITY`, `1 << 56`), chosen in S2 against #893's
-allocation (`BROWSER_PEER_CAPABILITY = 1 << 62` on `jno-srv-term`) and #898's
-fix of the doubled bit 8. The paper's "#893 takes bit 9, U12 takes bit 10"
-(`signed-opens.md` §10.1) is stale: #893 did not use bit 9, and bits 8 to 55
-are native lanes.
+**Why 61.** Core bits and plugin lanes share one Hello caps word. Bits 0 to 7
+are core, bits 8 to 55 are native plugin lanes (`MAX_NATIVE_STREAM_CAPABILITY
+= 1 << 56`), bit 62 is `BROWSER_PEER_CAPABILITY` (#893) and bit 63 is
+`LIVE_IDENTITY_ROTATION` after #898's fix of the doubled bit 8. Bits 56 to 61
+are the free core bits, and U12 takes 61 (orchestrator, #895). `validate()`
+refuses a plugin lane on it (S2). The paper first said bit 10; it is amended
+(`signed-opens.md` §10.1).
 
 ## 9. Close code
 

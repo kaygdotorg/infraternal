@@ -415,9 +415,9 @@ Inside a browser peer tunnel, the first leg-A call after `Hello` on stream 0
 is `Call(0, "terminal.prove", {"statement","signature"})`, pipelined before
 `ssh.session.open` or `AttachTerm`. A failed proof answers
 `Result{ok:false, reason}` and ends the link. A device that enforces this sets
-the core capability bit `SIGNED_OPENS` in its leg-B Hello and in its in-tunnel
-leg-A Hello. The bit is the next free core bit above the native-lane bound,
-chosen in S2. Bytes, checks, reasons and vectors: `contracts/signed-open.md`.
+the core capability bit `SIGNED_OPENS = 1 << 61` in its leg-B Hello and in its
+in-tunnel leg-A Hello (bits 8 to 55 are native plugin lanes, 62 is the browser
+peer, 63 identity rotation). Bytes, checks, reasons and vectors: `contracts/signed-open.md`.
 
 ### Native leg-B parked fallback (#129, D215)
 
