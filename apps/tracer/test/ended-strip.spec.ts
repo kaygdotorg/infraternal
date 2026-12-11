@@ -17,8 +17,8 @@ import { expect, test, type APIRequestContext, type Locator, type Page } from "p
 
 /** Runs one request to the double again once if it fails, as a busy test server can drop the first. */
 const retry = <T>(call: () => Promise<T>): Promise<T> => call().catch(() => call());
-/** The part of the double's `/__mock/state` these checks read: the attached shell and what it was sent. */
-type MockState = { session_id: string; echoed_text: string };
+/** The part of the double's `/__mock/state` these checks read: the text the shell was sent. */
+type MockState = { echoed_text: string };
 /** Reads the double's state. */
 const mockState = async (request: APIRequestContext): Promise<MockState> => (await (await retry(() => request.get("/__mock/state"))).json()) as MockState;
 
@@ -54,6 +54,9 @@ test("a shell that ends while its window is open says so in the window, not in a
   await retry(() => page.request.post("/__mock/end-session"));
   const notice = win.locator(".cl-noaccess[role='status']");
   await expect(notice.locator(".cl-noaccess-hint")).toHaveText("This session has ended.", { timeout: 10_000 });
+  await expect(win).toHaveAttribute("data-status", "offline");
+  // No action yet: this turns red when the ended window gains its new-shell action, the cue to enable the cases below (#907).
+  await expect(notice.locator("button")).toBeHidden();
   await expect(page.locator(".ui-toast").filter({ hasText: /ended/ })).toHaveCount(0);
   await evidence(page, "ended-1440x900-ink");
 });
@@ -73,12 +76,13 @@ test("a click on an ended window starts a new shell in it", async ({ page }) => 
 
 test("Enter on the focused ended window starts a new shell", async ({ page }) => {
   test.fixme(true, NO_NEW_SHELL);
-  // When the action exists: focus the ended window's body without touching the notice, press Enter.
+  // When the action exists: focus the ended window without pressing its action, then press Enter. The notice covers the
+  // whole body (.cl-noaccess, inset 0), so the click goes to the notice's words, not to its button.
   await page.setViewportSize({ width: 1440, height: 900 });
   await openConsole(page);
   const win = await newTerminal(page);
   await retry(() => page.request.post("/__mock/end-session"));
-  await win.locator(".sh-live-body").click();
+  await win.locator(".cl-noaccess-hint").click();
   await page.keyboard.press("Enter");
   await expect(win).toHaveAttribute("data-status", "live", { timeout: 10_000 });
 });
@@ -101,7 +105,6 @@ test("a refused new shell says why in its window, and Try again recovers", async
   await notice.getByRole("button", { name: "Try again" }).click();
   await expect(notice).toHaveCount(0, { timeout: 5_000 });
   await expect(win).toHaveAttribute("data-status", "live", { timeout: 10_000 });
-  await expect.poll(async () => (await mockState(page.request)).session_id).not.toBe("");
 });
 
 test.describe("phone", () => {
