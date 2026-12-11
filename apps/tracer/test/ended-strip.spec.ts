@@ -15,8 +15,11 @@ import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test, type APIRequestContext, type Locator, type Page } from "playwright/test";
 
+/** Runs one request to the double again once if it fails, as a busy test server can drop the first. */
 const retry = <T>(call: () => Promise<T>): Promise<T> => call().catch(() => call());
+/** The part of the double's `/__mock/state` these checks read: the attached shell and what it was sent. */
 type MockState = { session_id: string; echoed_text: string };
+/** Reads the double's state. */
 const mockState = async (request: APIRequestContext): Promise<MockState> => (await (await retry(() => request.get("/__mock/state"))).json()) as MockState;
 
 /** Why the cases that start a new shell from an ended window cannot run in the shell yet. */
