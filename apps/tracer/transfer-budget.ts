@@ -10,11 +10,15 @@
  *
  * Which chunk is which comes from the build graph (`chunks.json`, written by build.ts from the bundler's own
  * metafile), never from a list of chunk names. A chunk the graph did not classify fails the gate.
+ *
+ * WebAssembly is outside the JavaScript classes and has a budget per file (`wasm-budget.ts`, #882): every shipped
+ * `.wasm` must have one, and each states who loads it.
  */
 import { readdir, readFile, stat } from "node:fs/promises";
 import { brotliCompressSync, gzipSync } from "node:zlib";
 import { SEARCH_LOADER_PATH, SEARCH_WASM_PATH } from "./src/search-wire";
 import { FINGERPRINTED_NAME } from "./fingerprint";
+import { checkWasm } from "./wasm-budget";
 
 /** The build output folder to measure; `TRACER_DIST`, default `dist`. */
 const dist = process.env.TRACER_DIST ?? "dist";
@@ -37,18 +41,17 @@ const limits = {
   onDemand: { gzip: 22 * KIB, brotli: 19 * KIB },
 };
 /**
- * The terminal engine's wasm is a file of its own, outside the JavaScript budget (#573). It is gated here: the file must
- * carry the content-hashed name the server caches for good, and its Brotli size is reported. The base64 copy this
- * replaced cost 133 KB of the terminal chunk's Brotli against 99 KB for the raw wasm.
+ * The WebAssembly files, each against its own budget (wasm-budget.ts, #882). The terminal engine's wasm is a file of
+ * its own (#573): its budget row only matches the content-hashed name the server caches for good, so a plain name
+ * fails as unbudgeted. The base64 copy it replaced cost 133 KB of the terminal chunk's Brotli against 99 KB for the
+ * raw wasm.
  */
-const engineFiles = (await readdir(dist)).filter((name) => /^ghostty-vt-[0-9a-z]{8}\.wasm$/.test(name));
-if (engineFiles.length !== 1) throw new Error(`expected one content-hashed engine wasm (ghostty-vt-<hash>.wasm) in ${dist}, found ${engineFiles.length}`);
-console.log(`terminal engine ${engineFiles[0]}: identity=${(await stat(`${dist}/${engineFiles[0]}`)).size} brotli=${await stat(`${dist}/${engineFiles[0]}.br`).then((file) => file.size).catch(() => "none")} bytes`);
-/** Search WASM stays outside the JavaScript budget and loads on the first search. */
+const wasm = await checkWasm(dist);
+for (const line of wasm.lines) console.log(line);
+if (wasm.failures.length > 0) throw new Error(wasm.failures.join("; "));
+/** Search WASM encodings are all required in the production distribution (the budget alone would accept identity). */
 const searchWasm = `${dist}/${SEARCH_WASM_PATH}`;
-/** Search WASM encodings are all required in the production distribution. */
-const searchSizes = await Promise.all([searchWasm, `${searchWasm}.gz`, `${searchWasm}.br`].map(async (path) => (await stat(path)).size));
-console.log(`onDemand search WASM ${SEARCH_WASM_PATH}: identity=${searchSizes[0]} gzip=${searchSizes[1]} brotli=${searchSizes[2]} bytes`);
+await Promise.all([`${searchWasm}.gz`, `${searchWasm}.br`].map((path) => stat(path)));
 /** The chunk lists the build wrote to `chunks.json`. */
 const classes = JSON.parse(await readFile(`${dist}/chunks.json`, "utf8")) as { critical: string[]; deferred: string[]; onDemand: string[] };
 /** The compressed size of each on-demand chunk, checked one by one. */

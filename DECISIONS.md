@@ -6074,6 +6074,19 @@ access (#341 B19).
      - **Hidden tab.** A hidden tab sleeps and reconnects when the person
        returns ("agreed, please extensively measure battery. our resource
        footprint should be as minimal as possible").
+     - *Amended (owner, 2026-12-11, #801): no server-readable path.* Asked
+       about the silent fallback above, kayg said "that path should not
+       exist, it should not be possible for the server to read anything?"
+       - The terminal path that the server ends and can read is removed
+         entirely, along with the fallback to it. Terminal and canvas
+         streams only ever travel end to end between the person's own
+         devices: directly, or through a relay that carries only ciphertext.
+       - When no private path works, the app says it can't reach the device
+         privately and keeps retrying. It never falls back to a path the
+         server can read, and there is no switch to allow one (protection
+         is always on).
+       - Replaces the "Fallback" answer above. The "Hidden tab" answer
+         stands.
 
 423. **App shell headers and answers, admin window, browser peer (owner,
      2026-12-02, #691, #686, #580):** the owner agreed to the recommended
@@ -6453,6 +6466,27 @@ access (#341 B19).
      when both run on one machine. The server reaches its own machine
      through that machine's enrolled infraternal agent.
      - **Rejected:** running the infraternal agent inside the server service.
+     - *Amended (owner, 2026-12-11, #801): least privilege.* Asked why the
+       server runs as root, kayg said "i think we should run things as least
+       priv as possible, why does the server need root?", then agreed to the
+       plan: "agreed but how do we automate this? we must have some methods
+       of deployment right? what you're describing is basically a curl | sh
+       system install, what about a podman/docker rootless image?"
+       - The server and the app file server each run as their own
+         unprivileged OS account, separate from each other and from the
+         infraternal agent. Neither holds root. The app file server serves
+         the web app's files from a folder the server's account can't write.
+       - Each runs under a hardened unit: no new privileges, a read-only
+         system, only its own state folder writable, and at most the one
+         capability needed to answer on port 443 (none with socket
+         activation).
+       - Root work stays with the infraternal agent's own unit (logins as
+         other users, network devices, firewall, cgroups) or a small root
+         helper that installs releases. A service never rewrites its own
+         binary.
+       - How this is deployed (an installer that writes these units, a
+         rootless container image, or both) is open; the comparison is in
+         #801.
 
 437. **A device proves its ID with its enrolment key (owner, 2026-12-03,
      #580; extends D427 and applies D434):** when a client binds a Console
