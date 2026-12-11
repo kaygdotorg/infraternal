@@ -511,6 +511,9 @@ fn relay_endpoint(relay: &ActiveRelay, peer: HostId) -> Option<String> {
 /// One installed peer's path, for the phone's diagnostic list.
 #[derive(uniffi::Record)]
 pub struct DevicePeerPath {
+    /// The peer's mesh node id, which the app matches against the server's presence
+    /// list to tell an offline host from one it has no path to (#726).
+    pub node: u64,
     /// The peer's mesh IPv4 address.
     pub address: String,
     /// The name the coordinator granted this device in its mesh snapshot.
@@ -541,6 +544,7 @@ impl DeviceMeshSession {
             peer_paths(config, &counters, now)
                 .into_iter()
                 .map(|path| DevicePeerPath {
+                    node: path.node.0,
                     address: path.address.to_string(),
                     name: config.peer_names.get(&path.node).cloned(),
                     endpoint: relays

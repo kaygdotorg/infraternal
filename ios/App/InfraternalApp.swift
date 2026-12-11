@@ -70,7 +70,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     /// The latest join or link state shown on screen.
     @Published var status = "Not joined"
     /// A short explanation of the current state.
-    @Published var detail = "This device's key stays inside the VPN extension."
+    @Published var detail = "Join to reach your devices from this iPhone."
     /// Whether an approval and join operation is in progress.
     @Published var busy = false
     /// The request the server is holding for approval, while there is one.
@@ -79,6 +79,10 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     @Published var kept: KeptJoin?
     /// Whether the system reports the tunnel up or coming up.
     @Published var tunnelUp = false
+    /// Whether another VPN looks connected while this iPhone's mesh connection is off, so
+    /// the Connect row can say that connecting turns it off (#726, Q-V1). An inference
+    /// from the network (`NetworkReading.anotherTunnelUp`); iOS names no other VPN.
+    @Published private(set) var otherVPN = false
     /// The extension's latest word on its server link and mesh peers.
     @Published var report: MeshReport?
     /// Whether the join is being erased.
@@ -119,10 +123,14 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         return .notEnrolled
     }
 
-    /// Read the server connection separately from the peer list.
-    var linkTitle: String {
-        guard standing == .on else { return status }
-        return report?.headline ?? "Checking the server connection"
+    /// Read the server connection separately from the peer list. Until the extension
+    /// reports, the title is the status words for where the tunnel is ("Connecting to
+    /// your mesh", "Reconnecting to your mesh"), not one fixed line for all of them.
+    var linkTitle: String { shownLink.title }
+
+    /// The row's title and the line under it, exactly as the screen shows them.
+    var shownLink: (title: String, detail: String?) {
+        MeshReport.shown(standing: standing, report: report, status: status, detail: detail)
     }
 
     /// The app-owned VPN profile currently loaded from Network Extension.
@@ -179,9 +187,16 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         // otherwise stay under a working connection.
         forgetFailure = nil
         serverKeptDevice = false
-        status = "Connecting"
-        detail = "Starting the VPN."
+        (status, detail) = MeshReport.words(at: .connecting)
         let phase = journal.begin("connect.start")
+        // Diagnostics only (#726 Q-V1): what the network looked like as Connect was
+        // pressed, to learn how another VPN shows. Off the Connect path, so it adds no wait.
+        let notes = self.journal
+        let ours = manager.map { "\(TunnelStart.Status($0.connection.status))" } ?? "no profile"
+        Task.detached(priority: .utility) {
+            let reading = await NetworkReading.report(context: "at Connect, our VPN \(ours)")
+            notes.note(reading.replacingOccurrences(of: "\n", with: "; "))
+        }
         do {
             let profile = try await SavedTunnelStart.prepare(profileID: saved.profile) {
                 try await NETunnelProviderManager.loadAllFromPreferences()
@@ -197,17 +212,17 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             phase.end("VPN \(TunnelStart.Status(session.status))")
         } catch is SavedTunnelStart.MissingProfile {
             phase.end("the VPN profile is missing")
-            status = "VPN off"
-            detail = "The saved VPN profile is missing. Check VPN in iPhone Settings."
+            status = MeshReport.offWords.title
+            detail = "Infraternal is missing from this iPhone’s VPN settings. Check Settings → VPN."
         } catch {
             let failure = error as NSError
             if failure.domain == NEVPNErrorDomain {
                 logger.notice("J687_CONNECT_FAILED vpn_code=\(failure.code, privacy: .public)")
             }
             phase.end("failed: \(failure.domain) \(failure.code)")
-            status = "VPN off"
+            status = MeshReport.offWords.title
             let reason = JoinFailure.words(for: error, simulator: Self.isSimulator)
-                ?? "The VPN could not start. Try Connect again."
+                ?? "This iPhone couldn’t connect to your mesh. Try Connect again."
             detail = "\(reason) Your approval is saved."
         }
     }
@@ -218,8 +233,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         journal.note("disconnect asked")
         manager.connection.stopVPNTunnel()
         report = nil
-        status = "VPN off"
-        detail = "Connect to reach your devices. No new approval is needed."
+        (status, detail) = MeshReport.offWords
     }
 
     /// Asks the extension about its link and peers while the tunnel is up.
@@ -284,7 +298,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
               let data = try? await sendProviderMessage(session, command: "diagnostics"),
               let latest = try? JSONDecoder().decode(ExtensionDiagnostics.self, from: data),
               session === manager?.connection, session.status == .connected else {
-            diagnosticsFeedback = "The VPN could not send measurements. Check the connection and try again."
+            diagnosticsFeedback = "This iPhone's mesh connection could not send measurements. Check the connection and try again."
             return
         }
         if diagnostics?.instance != latest.instance { idleSample = nil }
@@ -297,7 +311,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
                 idleSample = latest.idleSample(since: start)
                 idleStart = nil
                 if idleSample == nil {
-                    diagnosticsFeedback = "The VPN restarted. Start a new idle sample."
+                    diagnosticsFeedback = "This iPhone's mesh connection restarted. Start a new idle sample."
                 }
             } else {
                 idleSample = nil
@@ -311,7 +325,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
 #endif
 
     /// Builds the "Share diagnostics" zip (#726): a summary of what the screen shows,
-    /// the app's journal and system log, and the VPN extension's journal, system log,
+    /// the app's journal and system log, the network reading, and the VPN extension's journal, system log,
     /// Rust record and state when it is running. Everything is redacted again as it is
     /// written. Nil when the zip could not be made.
     func diagnosticsArchive() async -> URL? {
@@ -325,13 +339,15 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             "summary.txt": diagnosticsSummary(),
             "app-journal.txt": journal.contents(),
             "app-system-log.txt": await Task.detached { LogExport.recent() }.value,
+            "network.txt": await NetworkReading.report(
+                context: "at share, our VPN " + (manager.map { "\(TunnelStart.Status($0.connection.status))" } ?? "no profile")),
         ]
         if let session = manager?.connection as? NETunnelProviderSession, Self.isUp(session.status),
            let bytes = try? await sendProviderMessage(session, command: DiagnosticsBundle.command, timeout: .seconds(30)),
            let bundle = try? JSONDecoder().decode(DiagnosticsBundle.self, from: bytes) {
             files.merge(bundle.files) { mine, _ in mine }
         } else {
-            files["tunnel-not-included.txt"] = "The VPN was not running or did not answer, so its own record is not "
+            files["tunnel-not-included.txt"] = "This iPhone's mesh connection was not running or did not answer, so its own record is not "
                 + "here. Its journal is kept: connect, then share again to include it.\n"
         }
         do {
@@ -351,16 +367,13 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
 
     /// What the screen shows and the facts around it, for the top of the zip.
     private func diagnosticsSummary() -> String {
-        let bundle = Bundle.main
-        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
-        let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
         let device = UIDevice.current
         let vpn = manager.map { "\(TunnelStart.Status($0.connection.status))" } ?? "no profile"
         return [
             "time: \(Date().formatted(.iso8601)) (time zone \(TimeZone.current.identifier))",
-            "app: \(version) build \(build)",
+            "app: \(AppBuild.current.summary)",
             "system: \(device.systemName) \(device.systemVersion) on \(device.model)",
-            "screen: \(status). \(detail)",
+            "screen: \(shownLink.title)" + (shownLink.detail.map { ". \($0)" } ?? ""),
             "standing: \(standing), VPN \(vpn), joining \(busy)",
             "server: \(kept?.server ?? server), device name \(kept?.deviceName ?? deviceName)",
             "link: \(report.map { $0.headline } ?? "no report"), \(report?.peers?.count ?? 0) peers listed",
@@ -463,6 +476,20 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         }
     }
 
+    /// Reads again whether another VPN looks connected. Only while ours is off: our own
+    /// tunnel would look the same.
+    func refreshOtherVPN() {
+        let seen = standing == .off && NetworkReading.anotherTunnelUp()
+        guard seen != otherVPN else { return }
+        journal.note(seen ? "another VPN looks connected" : "no other VPN seen")
+        otherVPN = seen
+    }
+
+    /// Reads it again on every network change, for as long as the app runs.
+    func watchNetwork() async {
+        for await _ in NetworkReading.pathChanges() { refreshOtherVPN() }
+    }
+
     /// Shows why the tunnel ended whenever the extension takes it down itself.
     func watchTunnel() async {
         for await change in NotificationCenter.default.notifications(named: .NEVPNStatusDidChange) {
@@ -472,10 +499,12 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             let status = TunnelStart.Status(connection.status)
             journal.note("VPN status \(status)")
             report = MeshReport.current(report, at: status)
-            if kept != nil, !busy, let words = MeshReport.words(at: status) {
+            if kept != nil, !busy {
+                let words = MeshReport.words(at: status)
                 self.status = words.title
                 detail = words.detail
             }
+            refreshOtherVPN()
             showTunnelEnd(of: connection)
         }
     }
@@ -521,16 +550,13 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             profileLoaded = true
             guard let connection = manager?.connection else { return }
             tunnelUp = Self.isUp(connection.status)
-            if tunnelUp {
-                status = "VPN on"
-                detail = "Asking the VPN for its state."
-            } else if kept != nil {
-                status = "VPN off"
-                detail = "Connect to reach your devices. No new approval is needed."
+            if kept != nil || tunnelUp {
+                (status, detail) = MeshReport.words(at: TunnelStart.Status(connection.status))
             }
+            refreshOtherVPN()
             showTunnelEnd(of: connection)
         } catch {
-            detail = "The VPN profile could not be loaded."
+            detail = "This iPhone’s mesh setup couldn’t be read. Open the app again."
         }
     }
 
@@ -569,7 +595,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             let approval = try join.onStart(reply: started)
             guard let link = URL(string: approval.approvalUrl) else { throw JoinFlowError.badURL }
             status = "Waiting for approval"
-            detail = "The VPN connects after the approval."
+            detail = "This iPhone connects to your mesh after the approval."
             waiting = WaitingApproval(link: link, words: approval.matchWords)
             phase = phase.next("join.approval", "expires in \(approval.expiresInSeconds) s")
 
@@ -598,7 +624,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             authSession?.cancel()
             authSession = nil
             status = "Joining"
-            detail = "Approved. Connecting to the server."
+            detail = "Approved. Connecting to your mesh."
             let result = try await sendProviderMessage(tunnel, invitation: invitation)
             let payload = try JSONDecoder().decode(JoinResult.self, from: result)
             // Forgetting may have begun while the extension finished this join.
@@ -640,8 +666,8 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
                     .flatMap { try? JSONDecoder().decode(MeshReport.self, from: $0) }?.hostId
                 rememberJoin(hostId: existingHostId ?? report?.hostId)
                 tunnelUp = true
-                status = "VPN on"
-                detail = "This device is already joined."
+                status = MeshReport.words(at: .connected).title
+                detail = "This iPhone is already joined."
             } else {
                 status = "Join failed"
                 // System errors arrive as a domain and a number; say them in words (#804).
@@ -994,6 +1020,23 @@ private struct ContentView: View {
     @State private var consolePath: [ConsoleRoute] = []
     /// The terminal's key row and keyboard, shared with the section bar.
     @StateObject private var keys: TerminalKeys
+    /// Whether Search is open, from the bar's round button (D487).
+    @State private var searching = false
+
+    /// One journal line for what the Console heard of the account's look, so a Share
+    /// diagnostics zip shows whether the look arrived and which accent it carried (#726:
+    /// an accent that didn't follow while signed in). Only ids and colours, nothing that
+    /// identifies the account.
+    static func lookNote(_ state: AccountLookState) -> String {
+        switch state {
+        case .unheard: "look unheard"
+        case .signedOut: "look dropped: signed out"
+        case .account(nil): "look heard: none this version can read, defaults shown"
+        case let .account(look?):
+            "look heard: theme \(look.colors) chosen=\(look.themeChosen) background \(look.background) "
+                + "accent \(look.accent.isEmpty ? "theme's" : look.accent) fonts \(look.interfaceFont)/\(look.headingsFont)/\(look.numbersFont)"
+        }
+    }
 
     /// Starts the Console with the joined server's address and this iPhone's enrollment.
     init(model: JoinModel) {
@@ -1009,7 +1052,7 @@ private struct ContentView: View {
     /// who knows one finds the same place in the other; the web's other sections are
     /// not in the app yet.
     var body: some View {
-        AppShell(section: $tab, canGoBack: canGoBack, pill: pill) {
+        AppShell(section: $tab, canGoBack: canGoBack, pill: pill, search: { searching = true }) {
             switch tab {
             // Console uses a person session that ends when this enrolled device is removed (D427).
             case .console:
@@ -1026,13 +1069,13 @@ private struct ContentView: View {
                                     // The approval form scrolls below the navigation
                                     // bar. Keep its cancel action in reach throughout.
                                     Button("Stop", role: .destructive, action: model.stop)
-                                        .font(.canvas())
+                                        .canvasFont()
                                 }
                             }
                         }
                         .navigationDestination(for: String.self) { address in
                             if let peer = model.report?.peers?.first(where: { $0.address == address }) {
-                                PeerDetails(peer: peer)
+                                PeerDetails(peer: peer, state: peer.state(presence: console.hostPresence))
                             } else {
                                 ContentUnavailableView("Peer unavailable", systemImage: "network")
                                     .canvasTitle(address)
@@ -1043,7 +1086,7 @@ private struct ContentView: View {
                 DeviceSettings(model: model, path: $settingsPath)
             }
         }
-        .font(.canvas())
+        .canvasFont()
         .background {
             MeshScreenshot { width in
                 guard tab == .mesh, meshPath.isEmpty else { return nil }
@@ -1055,10 +1098,15 @@ private struct ContentView: View {
             .allowsHitTesting(false)
             .accessibilityHidden(true)
         }
+        .sheet(isPresented: $searching) {
+            AppSearchSheet(items: searchItems)
+                .appLook(for: colorScheme, account: accountLook)
+        }
         .consoleLifecycle(console, enrollment: model.consoleEnrollment, joinedServer: model.kept?.server,
                           phase: scenePhase)
         .appLook(for: colorScheme, account: accountLook)
         .onChange(of: console.accountLook) { _, state in
+            model.journal.note(Self.lookNote(state))
             switch state {
             case .unheard:
                 return
@@ -1074,6 +1122,7 @@ private struct ContentView: View {
         }
         .task { await model.loadExistingProfile() }
         .task { await model.watchTunnel() }
+        .task { await model.watchNetwork() }
         .task(id: scenePhase) {
             if scenePhase == .active { await model.watchMesh() }
         }
@@ -1088,10 +1137,65 @@ private struct ContentView: View {
         }
     }
 
+    /// Everything Search can go to now: the sections, the hosts that can start a terminal,
+    /// the server's open terminals, the mesh peers and the Settings pages. Built when the
+    /// sheet opens, so it lists what is true at that moment.
+    private var searchItems: [SearchItem] {
+        var items: [SearchItem] = []
+        func add(_ title: String, _ detail: String?, _ symbol: String, _ group: SearchGroup,
+                 _ keywords: String, enabled: Bool = true, _ go: @escaping () -> Void) {
+            items.append(SearchItem(id: UInt32(items.count), title: title, detail: detail, symbol: symbol,
+                                    group: group, keywords: keywords, enabled: enabled, go: go))
+        }
+        for section in AppSection.allCases {
+            add(section.title, nil, section.symbol, .sections, "section page") { tab = section }
+        }
+        let server = consoleServerName(console.origin)
+        if console.hasCredential {
+            // Offline hosts stay listed but cannot be chosen, as on the Console page.
+            add(server, console.connected ? "New terminal on the server" : "Offline", "server.rack", .hosts,
+                "host terminal shell new", enabled: console.connected) {
+                places.opening(on: server)
+                console.open(host: nil)
+                tab = .console
+                consolePath = [.terminal(nil)]
+            }
+            for host in console.hosts {
+                let online = console.connected && host.online
+                add(host.name, online ? "New terminal" : "Offline", "desktopcomputer", .hosts,
+                    "host terminal shell new", enabled: online) {
+                    places.opening(on: host.name)
+                    console.open(host: host.id)
+                    tab = .console
+                    consolePath = [.terminal(nil)]
+                }
+            }
+            for id in console.sessions {
+                add(consoleSessionName(id), places.host(of: id, server: server), "apple.terminal", .terminals,
+                    "terminal session window open") {
+                    tab = .console
+                    consolePath = [.terminal(id)]
+                }
+            }
+        }
+        for peer in model.report?.peers ?? [] {
+            add(peer.label, peer.state(presence: console.hostPresence).rawValue, "network", .peers,
+                "peer host mesh \(peer.address)") {
+                tab = .mesh
+                meshPath = [peer.address]
+            }
+        }
+        add("Font licences", "Settings", "doc.text", .settings, "fonts notices licence license") {
+            tab = .settings
+            settingsPath = [.fontLicence]
+        }
+        return items
+    }
+
     /// The bar's middle: the terminal in front with its window buttons, else the
     /// Console's server, else the section's name. Its menu lists the open terminals.
     private var pill: ShellPill {
-        guard tab == .console else { return ShellPill(title: tab.title, symbol: nil) }
+        guard tab == .console else { return ShellPill(title: tab.title, symbol: tab.symbol) }
         let server = consoleServerName(console.origin)
         let ids = console.sessions
         let windows = ids.map { (id: $0, title: consoleSessionName($0)) }
@@ -1119,7 +1223,7 @@ private struct ContentView: View {
         // The address is asked only while a join can start. Later the
         // kept join, or the request that waits, takes the top of the screen.
         if model.standing.mayJoin {
-            Section("Server") {
+            Section(heading: "Server") {
                 if exporting {
                     Text(model.server.isEmpty ? "https://server.example" : model.server)
                     Text(model.deviceName.isEmpty ? "Device name" : model.deviceName)
@@ -1134,13 +1238,13 @@ private struct ContentView: View {
                 }
             }
         }
-        Section("This iPhone") {
+        Section(heading: "This iPhone") {
             Label(
                 model.linkTitle,
                 systemImage: model.report?.signedIn == true ? "checkmark.circle.fill" : "network"
             )
-            if model.standing != .on {
-                Text(model.detail).font(.canvas(.footnote)).foregroundStyle(.secondary)
+            if let line = model.shownLink.detail {
+                SecondaryLine(text: line)
             }
         }
 #if INFRATERNAL_RELAY_DIAGNOSTICS
@@ -1170,8 +1274,19 @@ private struct ContentView: View {
                 case .joining:
                     EmptyView()
                 case .off:
-                    Button("Connect") { Task { await model.connect() } }
-                        .disabled(model.preparingConnect)
+                    Button { Task { await model.connect() } } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Connect")
+                            // kayg chose this place, inside the Connect row (Q-V1), and
+                            // these words as the base (2026-12-10).
+                            if model.otherVPN {
+                                // The status detail's colour, not a tint of the button: it
+                                // is a note, not part of the label.
+                                SecondaryLine(text: "Another VPN is currently connected. Pressing Connect will turn it off and connect this iPhone to your mesh.")
+                            }
+                        }
+                    }
+                    .disabled(model.preparingConnect)
                 case .forgetting:
                     Button("Forgetting") {}.disabled(true)
                 case .on:
@@ -1186,7 +1301,7 @@ private struct ContentView: View {
     private func peerSections(_ peers: [PeerLine], exporting: Bool) -> some View {
         let groups = MeshPeerGroups(peers: peers, query: peerQuery)
         Section {
-            Text(groups.summary).font(.canvas(.footnote, semibold: true))
+            Text(groups.summary).canvasFont(.footnote, semibold: true)
             if !peers.isEmpty {
                 if exporting {
                     if !peerQuery.isEmpty { Text(peerQuery) }
@@ -1196,7 +1311,7 @@ private struct ContentView: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                     } icon: {
-                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        Image(systemName: "magnifyingglass").secondaryText()
                     }
                 }
             }
@@ -1204,11 +1319,13 @@ private struct ContentView: View {
         if !groups.reachable.isEmpty {
             peerGroup("Reachable", peers: groups.reachable, exporting: exporting)
         }
-        if !groups.noPath.isEmpty {
-            peerGroup("No path", peers: groups.noPath, exporting: exporting)
+        if !groups.unreachable.isEmpty {
+            // Its rows say why (Offline, Waiting, No path), so the heading names only the
+            // group and repeats none of them (COPY.md §2 rule 8).
+            peerGroup("Not reachable", peers: groups.unreachable, exporting: exporting)
         }
-        if !peers.isEmpty && groups.reachable.isEmpty && groups.noPath.isEmpty {
-            Section { Text("No matching peers").foregroundStyle(.secondary) }
+        if !peers.isEmpty && groups.reachable.isEmpty && groups.unreachable.isEmpty {
+            Section { Text("No matching peers").secondaryText() }
         }
     }
 
@@ -1216,18 +1333,19 @@ private struct ContentView: View {
     private func peerGroup(_ title: String, peers: [PeerLine], exporting: Bool) -> some View {
         Section {
             ForEach(peers, id: \.address) { peer in
+                let state = peer.state(presence: console.hostPresence)
                 if exporting {
-                    PeerRow(peer: peer)
+                    PeerRow(peer: peer, state: state)
                 } else {
                     Button { meshPath.append(peer.address) } label: {
-                        PeerRow(peer: peer)
+                        PeerRow(peer: peer, state: state)
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("peer-\(peer.address)")
                 }
             }
         } header: {
-            Text("\(title) (\(peers.count))").textCase(nil)
+            SectionHeading("\(title) (\(peers.count))").textCase(nil)
         }
     }
 
@@ -1236,19 +1354,19 @@ private struct ContentView: View {
     private var diagnosticsRows: some View {
         Group {
             if let reading = model.diagnostics {
-                LabeledContent("Current memory", value: ExtensionDiagnostics.memoryLabel(reading.footprint))
-                LabeledContent("Peak memory", value: ExtensionDiagnostics.memoryLabel(reading.peakFootprint))
+                LabeledContent("Current memory") { ValueText(ExtensionDiagnostics.memoryLabel(reading.footprint)) }
+                LabeledContent("Peak memory") { ValueText(ExtensionDiagnostics.memoryLabel(reading.peakFootprint)) }
             }
             if let sample = model.idleSample {
-                LabeledContent("Idle sample", value: "\(sample.seconds) s")
-                LabeledContent("Interrupt wakeups", value: ExtensionIdleSample.countLabel(sample.interruptWakeups))
-                LabeledContent("Platform idle wakeups", value: ExtensionIdleSample.countLabel(sample.platformIdleWakeups))
+                LabeledContent("Idle sample") { ValueText("\(sample.seconds) s") }
+                LabeledContent("Interrupt wakeups") { ValueText(ExtensionIdleSample.countLabel(sample.interruptWakeups)) }
+                LabeledContent("Platform idle wakeups") { ValueText(ExtensionIdleSample.countLabel(sample.platformIdleWakeups)) }
             }
             if model.idleStart == nil {
                 Button("Read measurements") { Task { await model.measure(.refresh) } }
             } else {
-                Text("Leave the VPN connected and the phone idle. Return here to finish the sample.")
-                    .font(.canvas(.footnote)).foregroundStyle(.secondary)
+                Text("Leave this iPhone's mesh connection on and the phone idle. Return here to finish the sample.")
+                    .canvasFont(.footnote).secondaryText()
                     .fixedSize(horizontal: false, vertical: true)
             }
             Button(model.idleStart == nil ? "Start idle sample" : "Finish idle sample") {
@@ -1263,7 +1381,7 @@ private struct ContentView: View {
                 }
             }
             if let feedback = model.diagnosticsFeedback, feedback != "Report copied" {
-                Text(feedback).font(.canvas(.footnote)).foregroundStyle(.secondary)
+                Text(feedback).canvasFont(.footnote).secondaryText()
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -1272,10 +1390,35 @@ private struct ContentView: View {
 #endif
 }
 
+/// A footnote line under a row's title, in the theme's contrast-checked secondary colour
+/// (`Theme.secondaryText`). Measured on the glass rows (#726, 2026-12-10, WCAG on glyph
+/// cores): the system's secondary label gave 3.2:1 to 3.9:1 on light rows, and the
+/// theme's `fg2` 4.15:1 on dark ones; the theme's text at 70 % then measured about 2.5:1
+/// on Solarized Light (Neon review). The rows are translucent over the account's
+/// background, so the colour is worked out against that background (`SecondaryText`).
+private struct SecondaryLine: View {
+    /// The words.
+    let text: String
+    /// The account's theme, for its secondary text colour.
+    @Environment(\.appTheme) private var theme
+
+    /// The line, wrapping as needed.
+    var body: some View {
+        Text(text)
+            .canvasFont(.footnote)
+            .foregroundStyle(Color(web: theme.secondaryText))
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 /// A peer's name and one marked state in a row that fits the phone.
 private struct PeerRow: View {
     /// Latest facts for this peer.
     let peer: PeerLine
+    /// The peer's state with the server's presence applied.
+    let state: PeerPathState
+    /// The account's theme, for the contrast-checked secondary colour.
+    @Environment(\.appTheme) private var theme
 
     /// Reserve enough space for the state before shortening a long machine name.
     var body: some View {
@@ -1284,13 +1427,13 @@ private struct PeerRow: View {
                 .lineLimit(1)
             Spacer(minLength: 0)
             HStack(spacing: 5) {
-                Image(systemName: peer.path.reachable ? "circle.fill" : "circle")
+                Image(systemName: state.reachable ? "circle.fill" : "circle")
                     .font(.system(size: 7))
                     .foregroundStyle(mark)
                     .accessibilityHidden(true)
-                Text(peer.path.rawValue)
-                    .font(.canvas(.footnote))
-                    .foregroundStyle(.secondary)
+                Text(state.rawValue)
+                    .canvasFont(.footnote)
+                    .secondaryText()
             }
             .fixedSize(horizontal: true, vertical: false)
         }
@@ -1301,10 +1444,10 @@ private struct PeerRow: View {
 
     /// The text still identifies the state when the marks have the same colour.
     private var mark: Color {
-        switch peer.path {
+        switch state {
         case .direct: .green
         case .relay: .blue
-        case .waiting, .noPath: .secondary
+        case .waiting, .offline, .noPath: Color(web: theme.secondaryText)
         }
     }
 }
@@ -1313,17 +1456,19 @@ private struct PeerRow: View {
 private struct PeerDetails: View {
     /// The selected peer from the latest report.
     let peer: PeerLine
+    /// The peer's state with the server's presence applied.
+    let state: PeerPathState
 
     /// Keep counters out of the list and put right-aligned values here.
     var body: some View {
         Form {
             Section {
-                LabeledContent("Path", value: peer.path.rawValue)
-                LabeledContent("Relay", value: peer.relay ?? "—")
-                LabeledContent("Handshake", value: peer.handshakeLabel)
-                LabeledContent("Sent", value: peer.sentLabel)
-                LabeledContent("Received", value: peer.receivedLabel)
-                LabeledContent("Address", value: peer.address)
+                LabeledContent("Path") { ValueText(state.rawValue) }
+                LabeledContent("Relay") { ValueText(peer.relay ?? "—") }
+                LabeledContent("Handshake") { ValueText(peer.handshakeLabel) }
+                LabeledContent("Sent") { ValueText(peer.sentLabel) }
+                LabeledContent("Received") { ValueText(peer.receivedLabel) }
+                LabeledContent("Address") { ValueText(peer.address) }
             }
             .appRow()
         }
@@ -1361,10 +1506,18 @@ private struct DeviceSettings: View {
         NavigationStack(path: $path) {
             Form {
                 Group {
-                Section("This device") {
-                    LabeledContent("Name", value: model.kept?.deviceName ?? model.deviceName)
+                Section(heading: "This device") {
+                    LabeledContent("Name") { ValueText(model.kept?.deviceName ?? model.deviceName) }
                     if let kept = model.kept {
-                        LabeledContent("Server", value: kept.server)
+                        LabeledContent("Server") { ValueText(kept.server) }
+                    }
+                }
+                // Which build this is, so two builds on the phone or in a shared zip are
+                // never mistaken for each other (#726).
+                Section(heading: "This app") {
+                    LabeledContent("Version") { ValueText(AppBuild.current.versionText) }
+                    if let commit = AppBuild.current.commit {
+                        LabeledContent("Commit") { ValueText(commit) }
                     }
                 }
                 Section {
@@ -1390,7 +1543,7 @@ private struct DeviceSettings: View {
                     Text(diagnosticsFailed
                          ? "The diagnostics file couldn't be made. Try again."
                          : "Logs from the last day, as one file to send. Keys and sign-in details are left out.")
-                        .font(.canvas(.footnote))
+                        .canvasFont(.footnote)
                 }
                 if model.standing == .off || model.standing == .on {
                     Section {
@@ -1401,7 +1554,7 @@ private struct DeviceSettings: View {
                         }
                         .disabled(model.preparingConnect)
                         if let failure = model.forgetFailure {
-                            Text(failure).font(.canvas(.footnote)).foregroundStyle(.secondary)
+                            Text(failure).canvasFont(.footnote).secondaryText()
                         }
                     }
                     if model.serverKeptDevice {
@@ -1414,7 +1567,7 @@ private struct DeviceSettings: View {
                             .disabled(model.preparingConnect)
                         } footer: {
                             Text("The server keeps listing this iPhone until you remove it on the web.")
-                                .font(.canvas(.footnote))
+                                .canvasFont(.footnote)
                         }
                     }
                 } else if model.standing == .forgetting {
@@ -1490,13 +1643,13 @@ private struct ApprovalSections: View {
                     Text(word)
                 }
             }
-            .font(.canvas(.title3, semibold: true))
+            .canvasFont(.title3, semibold: true)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 4)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Match words: \(waiting.words.joined(separator: ", "))")
         } header: {
-            Text("Match words")
+            SectionHeading("Match words")
         } footer: {
             Text("Approve only if the approval page shows these words.")
         }
@@ -1520,7 +1673,7 @@ private struct ApprovalSections: View {
                     .accessibilityLabel("QR code of the approval link")
             }
         } header: {
-            Text("Approve")
+            SectionHeading("Approve")
         } footer: {
             Text("A server owner or admin can approve with a passkey. The link ends after 10 minutes.")
         }

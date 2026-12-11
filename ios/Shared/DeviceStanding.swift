@@ -69,16 +69,45 @@ extension MeshReport {
         status == .connected ? report : nil
     }
 
-    /// What the screen says at `status` until the extension reports, or nil when
-    /// the status says nothing new.
-    static func words(at status: TunnelStart.Status) -> (title: String, detail: String)? {
+    /// What the screen says about this iPhone's own mesh connection at `status`, until
+    /// the extension reports.
+    ///
+    /// Every status has words, the stopped ones too. iOS stops this tunnel without a reason
+    /// when another VPN connects (only one runs at a time), and the extension then has no
+    /// end to report. With no words for "disconnected", the row kept saying the tunnel was
+    /// on above a Connect button (#726, 2026-12-10). The extension's reason, when it has
+    /// one, still replaces these words after the stop.
+    ///
+    /// The words name whose connection it is. kayg found a bare "VPN on" misleading on
+    /// 2026-12-10: it read as this app's connection while another VPN was the one
+    /// connected (the owner's words are in TASTE). Never a bare "VPN on" or "VPN off".
+    static func words(at status: TunnelStart.Status) -> (title: String, detail: String) {
         switch status {
-        case .connected: ("VPN on", "Asking the VPN for its state.")
-        case .connecting: ("Connecting", "Starting the VPN.")
-        case .reasserting: ("Reconnecting", "The VPN is coming back.")
-        case .disconnected, .disconnecting, .invalid: nil
+        case .connected: ("Connecting to your mesh", "Waiting for the server to sign this iPhone in.")
+        case .connecting: ("Connecting to your mesh", "This iPhone is joining your mesh.")
+        case .reasserting: ("Reconnecting to your mesh", "The connection is coming back.")
+        case .disconnected, .disconnecting, .invalid: offWords
         }
     }
+
+    /// What the "This iPhone" row shows: its title, and the line under it, or nil when
+    /// the row shows none.
+    ///
+    /// While the tunnel is up, the extension's report decides the title ("Connected to your
+    /// mesh") and no line is shown; `status` and `detail` then still hold the words set
+    /// when the tunnel came up, which only stand in until the first report. Diagnostics
+    /// use this too: they quoted the raw fields and said "Waiting for the server to sign
+    /// this iPhone in" for an iPhone the screen showed as connected (#726, kayg's
+    /// diagnostics 2026-12-10).
+    static func shown(standing: DeviceStanding, report: MeshReport?, status: String,
+                      detail: String) -> (title: String, detail: String?) {
+        guard standing == .on else { return (status, detail) }
+        return (report?.headline ?? status, nil)
+    }
+
+    /// The words while this iPhone keeps a join and its mesh connection is off.
+    static let offWords: (title: String, detail: String) =
+        ("Not connected to your mesh", "Connect to reach your devices.")
 }
 
 /// The join this app knows the extension keeps. It holds no secret: the key and

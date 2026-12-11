@@ -421,7 +421,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     handshakeAgeSeconds: path.handshakeAgeSecs,
                     receivedBytes: path.receivedBytes,
                     sentBytes: path.sentBytes,
-                    name: path.name
+                    name: path.name,
+                    node: path.node
                 )
             }
             completionHandler(try? JSONEncoder().encode(
