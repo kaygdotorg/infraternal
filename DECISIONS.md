@@ -7749,3 +7749,32 @@ access (#341 B19).
        once, against D498); allowing the extension's origin on today's
        routes; a local copy only; renewing the key forever (a D337
        exception).
+
+503. **Secrets unlock presets are per device, and the Firefox extension
+     needs Firefox 153 (owner, 2026-12-11, #830; follows D452, D491 and
+     D502):** the presets paper (`docs/design/secrets-unlock-presets.md`)
+     asked kayg its last open questions.
+     - **Per device.** Asked whether a loosening that arrives by sync should
+       need a tap on each app, kayg said "that would be extremely annoying,
+       make the preset per device then". Each device (the iPhone app, the
+       Mac app, a web tab, the extension) keeps its own preset, chosen on
+       that device, and nothing syncs. A new device starts on Balanced,
+       with no setup question (kayg's earlier answer, "Balanced, no setup
+       question"). The per-vault "Ask every time" switch is per device too.
+     - **What a stolen device keeps.** It keeps whatever preset it had. The
+       remedy is ending that device's sign-in (D502's hard end for the
+       extension). The question of building the extension's own check of
+       synced changes before launch falls away; kayg agreed it is "invalid
+       because of my last answer".
+     - **Firefox 153.** "Yes, require 153." The extension's Firefox minimum
+       is 153, which identifies frames by `documentId`, so the extension
+       does not ask for `webNavigation` and nobody sees the "browsing
+       activity" install warning.
+     - **Rejected.** A synced, signed preset (kayg's earlier answer of the
+       same day, "Synced, signed", superseded here): it needed a signed
+       floor no hostile server could get under, a key for preset records,
+       conflict handling between devices and a tap per device for any
+       synced loosening. Also rejected: a synced preset that loosens with
+       no tap on the other devices (a hostile server or a stolen device
+       could loosen every device); keeping Firefox 150 with the
+       `webNavigation` permission and its install warning.
