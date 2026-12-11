@@ -7682,6 +7682,15 @@ access (#341 B19).
          no roster removal.
        - The web app stays a full peer for use (D500), and the passkey
          Remove of a device or a join key above stays.
+     - *Superseded in part (owner, 2026-12-11, #801): T1, "Passkey alone,
+       no wait".* Earlier the same day (14:19 IST), on the web-first paper,
+       kayg chose "Passkey alone, no wait (Recommended)": a passkey tap in
+       the app page approved an add, with no waiting period. B+C (15:41)
+       and web never (18:20) replace who approves: an add is signed with
+       the admin's device key in an app, the CLI or the extension (D449),
+       never by a passkey in a web page. "No wait" stands: an add has no
+       waiting period. Only the reset after losing every admin device waits
+       (3 days, D498).
 
 502. **How the browser extension signs in and proves an action (owner,
      2026-12-11 17:55 IST, #801, #830; follows D337, D434, D449 and D501):**
