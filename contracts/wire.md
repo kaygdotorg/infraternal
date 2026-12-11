@@ -218,6 +218,18 @@ the account it runs as was recorded cannot be checked against the rules, so it
 is refused with "This terminal started before the update, so its access can't be
 confirmed. Open a new terminal on this machine." The code stays 4403.
 
+Code 4409 on a terminal stream (reason `no private path`) means the attach
+reached a path the server ends. Since D422 as amended on 2026-12-11 (with D491,
+#893), no such path carries terminals: terminal bytes travel only end to end
+between the person's own devices, over the mesh or through a relay that carries
+only ciphertext. The server sends 4409 for every `AttachTerm` on `/v1/ws`, and
+the infraternal agent sends it for every `AttachTerm` that arrives over a server
+link (leg B, the embedded `--fd` link and the SSH session bridge). Neither
+touches a shim first. A viewer that receives 4409 never falls back to another
+path and offers no switch: it says the device can't be reached privately and
+asks again on the private path. 4409 is final for the path that sent it, not for
+the session, which keeps running on its device.
+
 Code 4414 on a terminal stream (reason `open not proven`, U12, #895) is sent
 by a device inside the end-to-end tunnel for `AttachTerm` on a link that has
 no verified `terminal.prove` statement, or on an open link before its own

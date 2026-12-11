@@ -1,42 +1,49 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * The extension's terminal opener (#784 U7a): it gives one terminal port an end-to-end encrypted mesh link to the host
- * the terminal runs on.
+ * The extension's terminal opener (#784 U7a, #893): it gives one terminal port an end-to-end encrypted mesh link to
+ * the device the terminal runs on, or refuses with one reason from the shared list (`refusal.ts`).
  *
  * The extension, not the server's page, holds the WireGuard key and runs the browser peer WASM, which is packaged
- * inside the extension. The server only relays ciphertext (D427, D432). Each open does three things:
+ * inside the extension. The server only relays ciphertext (D427, D432). Each open does three things, in this order:
  *
- * 1. It pins the host's identity key with `POST /v1/mesh/browser-extension/pin`. The node must later prove that key
- *    in the post-quantum exchange, so the server cannot swap in another node. The reply has to name the host the tab
- *    asked for. The worker keeps the first pin per server and host ({@link FirstPins}, as each tab does), so a later
- *    open of the same host, such as a reconnect after a hidden tab, skips this step.
- * 2. It asks for a lease at `POST /v1/mesh/browser-lease`.
+ * 1. It takes the device's identity key from this browser's roster check ({@link OpenerDeps.rosterKey}). The node
+ *    must later prove that key in the post-quantum exchange. The key never comes from the server: a key the server
+ *    names could be swapped by an active server, which would then read the terminal (D491). The extension has no
+ *    roster check yet (D502), so the worker passes none and every open refuses `unverified` here, before it asks the
+ *    server for anything. Nothing falls back to a server-named key, and nothing falls back to the server path
+ *    (D422 as amended).
+ * 2. It asks for a lease at `POST /v1/mesh/browser-lease`. A refused lease ends the open with the reason the
+ *    browser-peer package read from the answer (`MeshRefused`, through the shared list), so server text never reaches
+ *    the tab and both routes read a refusal the same way.
  * 3. It joins the relay. The browser-peer package does that part.
  *
  * Every request to the server carries the tab's one-use ticket and the installation key's proof over the action and
  * the exact body (`profile.ts` `sign`). None carries cookies. The socket's fetch can reach only the packaged WASM and
  * the lease, so the peer code cannot be steered to any other address with the ticket.
  */
-import { FirstPins, type MeshPeerOptions, type NodePin } from "../../../packages/browser-peer/src/index";
-import { isUuid, record } from "./channel";
+import { MeshRefused, NodeIdentityRefusedError, type MeshPeerOptions, type NodePin } from "../../../packages/browser-peer/src/index";
+import { isUuid } from "./channel";
 import type { PeerSocket } from "./peer";
+import { OpenRefused } from "./refusal";
 
-/** What the tab asks for: its one-use ticket, the host the terminal runs on, and a session only when re-attaching. */
+/** What the tab asks for: its one-use ticket, the device the terminal runs on, and a session only when re-attaching. */
 export interface OpenTerminal {
   /** The one-use ticket the server gave the tab for this terminal. */
   ticket: string;
-  /** The host the terminal runs on, as a lower-case UUID. */
+  /** The device the terminal runs on, as a lower-case UUID. */
   host: string;
   /** The terminal session to re-attach, or none for a new shell. */
   session?: string;
 }
 
-/** Signs one action over its exact body with the linked installation's key. */
-export type Prove = (action: "pin" | "lease", body: string) => Promise<string>;
+/** Signs one action over its exact body with the linked installation's key. The opener signs only the lease. */
+export type Prove = (action: "lease", body: string) => Promise<string>;
 
 /**
  * An opener must abort any pending fetch or relay handshake, close an in-flight relay socket, and release its keys
- * when the signal fires. It may resolve only once the authenticated tunnel to the host can carry mux frames.
+ * when the signal fires. It may resolve only once the authenticated tunnel to the device can carry mux frames. It
+ * rejects with {@link OpenRefused} when it knows why it failed, and with anything else (read as `unavailable`)
+ * when it doesn't.
  */
 export type OpenExtensionPeer = (
   origin: string,
@@ -44,6 +51,13 @@ export type OpenExtensionPeer = (
   prove: Prove,
   signal: AbortSignal,
 ) => Promise<PeerSocket>;
+
+/**
+ * The device key a roster check vouches for. It resolves with the key the browser's own roster lists for `host` on
+ * `origin`, and rejects when the device isn't listed or the roster fails its check. It must never ask the server
+ * which key to use.
+ */
+export type RosterKey = (origin: string, host: string, signal: AbortSignal) => Promise<NodePin>;
 
 /** What the opener needs from its surroundings. The worker passes the real ones, and tests pass stand-ins. */
 export interface OpenerDeps {
@@ -53,63 +67,19 @@ export interface OpenerDeps {
   openSocket: (options: MeshPeerOptions) => Promise<PeerSocket>;
   /** Where the packaged browser peer WASM is, inside the extension. */
   wasmUrl: string;
-  /** How long the pin may take; tests shorten it. Defaults to {@link PIN_TIMEOUT_MS}. */
-  pinTimeoutMs?: number;
-  /** The pins this worker keeps; the worker passes one for its whole life. Defaults to a store for this opener only. */
-  pins?: FirstPins;
+  /**
+   * The roster check that names the device's key. Absent until the extension checks rosters itself (D502); without
+   * it every open refuses `unverified` and asks the server for nothing.
+   */
+  rosterKey?: RosterKey;
 }
 
-/** The pin route. Only the extension uses it; the tab's in-page peer reads `GET /v1/mesh/browser-pin` with its cookie. */
-const PIN_PATH = "/v1/mesh/browser-extension/pin";
 /** The lease route, shared with the in-page peer. */
 const LEASE_PATH = "/v1/mesh/browser-lease";
 /** A host id is 16 bytes, the size the browser peer checks too. */
 const HOST_ID_BYTES = 16;
 /** A node's composite identity key is 1,984 bytes (ML-DSA-65 plus Ed25519), the size the browser peer checks too. */
 const IDENTITY_BYTES = 1_984;
-
-/**
- * How long the worker waits for a pin. The socket bounds its own steps (10 s), but the pin comes first, and without a
- * deadline here a stalled server would hold the port's terminal place until the tab gave up.
- */
-const PIN_TIMEOUT_MS = 10_000;
-/** The most a pin reply may be. A real one is about 2.7 kB; anything larger is refused unread. */
-const MAX_PIN_BYTES = 8_192;
-
-/** Decode base64 from a server reply, or throw. */
-function fromBase64(encoded: unknown): Uint8Array {
-  try {
-    if (typeof encoded !== "string") throw new TypeError("not text");
-    return Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
-  } catch {
-    throw new Error("Browser extension pin is malformed");
-  }
-}
-
-/** Read at most {@link MAX_PIN_BYTES} of a pin reply as JSON, and always let go of the body. */
-async function readPin(response: Response): Promise<Record<string, unknown>> {
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error("Browser extension pin is malformed");
-  try {
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > MAX_PIN_BYTES) throw new Error("Browser extension pin is too large");
-      chunks.push(value);
-    }
-    const bytes = new Uint8Array(size);
-    let at = 0;
-    for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.byteLength; }
-    const pin = record(JSON.parse(new TextDecoder().decode(bytes)));
-    if (!pin) throw new Error("Browser extension pin is malformed");
-    return pin;
-  } finally {
-    void reader.cancel().catch(() => {});
-  }
-}
 
 /** The 16 bytes of a lower-case UUID, the form the channel accepts (`channel.ts` `isUuid`). */
 function uuidBytes(uuid: string): Uint8Array {
@@ -135,73 +105,36 @@ function signedInit(ticket: string, proof: string, body: string, signal?: AbortS
 }
 
 /**
- * Pin `host`'s identity key on `origin` with a signed request, and check that the reply is for that host.
- *
- * Shared by every open that asks for the same server and host until it settles, so it ends only at its own deadline,
- * never at one open's cancel: another open may be waiting on it, and a pin that finishes is kept for the next one.
- * Each open waits on it under its own signal ({@link untilAborted}).
+ * Ask the roster check for `host`'s key, and check that it names that host with a key of the right size. No check,
+ * a refusal, or a wrong-shaped key all end the open as `unverified`; only a cancel is passed on as it is.
  */
-async function pinHost(deps: OpenerDeps, origin: string, ticket: string, host: string, prove: Prove): Promise<NodePin> {
-  const pinBody = JSON.stringify({ host_id: host });
-  const pinSignal = AbortSignal.timeout(deps.pinTimeoutMs ?? PIN_TIMEOUT_MS);
-  const pinProof = await prove("pin", pinBody);
-  pinSignal.throwIfAborted();
-  const pinned = await deps.fetch(new URL(PIN_PATH, origin).toString(), signedInit(ticket, pinProof, pinBody, pinSignal));
-  if (!pinned.ok) {
-    void pinned.body?.cancel().catch(() => {});
-    throw new Error(`Browser extension pin refused (${pinned.status})`);
+async function rosterPin(deps: OpenerDeps, origin: string, host: string, signal: AbortSignal): Promise<NodePin> {
+  if (!deps.rosterKey) throw new OpenRefused("unverified");
+  let pin: NodePin;
+  try {
+    pin = await deps.rosterKey(origin, host, signal);
+  } catch (error) {
+    signal.throwIfAborted();
+    throw new OpenRefused("unverified", error);
   }
-  const pin = await readPin(pinned);
-  const nodeHostId = fromBase64(pin.host_id);
-  const nodeIdentity = fromBase64(pin.identity);
-  if (nodeHostId.length !== HOST_ID_BYTES || nodeIdentity.length !== IDENTITY_BYTES || !sameBytes(nodeHostId, uuidBytes(host))) {
-    throw new Error("Browser extension pin is malformed");
+  signal.throwIfAborted();
+  if (pin.nodeHostId.length !== HOST_ID_BYTES || pin.nodeIdentity.length !== IDENTITY_BYTES || !sameBytes(pin.nodeHostId, uuidBytes(host))) {
+    throw new OpenRefused("unverified");
   }
-  return { nodeHostId, nodeIdentity };
-}
-
-/**
- * Settle with `work`, or reject with the abort as soon as `signal` fires. `work` keeps running for whoever else waits
- * on it; its later failure is handled here so it never surfaces as unhandled.
- */
-function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
-  work.catch(() => undefined);
-  if (signal.aborted) return Promise.reject(signal.reason);
-  let onAbort: () => void = () => undefined;
-  const aborted = new Promise<never>((_, reject) => {
-    onAbort = () => reject(signal.reason);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-  return Promise.race([work, aborted]).finally(() => signal.removeEventListener("abort", onAbort));
+  return pin;
 }
 
 /** Build an opener from its dependencies. */
 export function createOpener(deps: OpenerDeps): OpenExtensionPeer {
-  const pins = deps.pins ?? new FirstPins();
   return async (requestedOrigin, { ticket, host, session }, prove, signal) => {
     signal.throwIfAborted();
-    // One spelling per server, so the kept pin is found however the caller wrote the address.
+    // One spelling per server, so requests go where the roster check looked.
     const origin = new URL(requestedOrigin).origin;
     // The channel already checks both; the opener checks again because it turns them into bytes and signed bodies.
     if (!isUuid(host) || (session !== undefined && !isUuid(session))) throw new Error("Browser extension open is malformed");
-    // 1. The host's key: the one this worker pinned first on this server, or a new signed pin. An open that joined
-    // another open's pin and saw it fail tries once more with its own ticket: the other ticket may have been refused.
-    const key = `${origin} ${host}`;
-    const pinOnce = async (): Promise<{ pin: NodePin } | { failed: unknown; mine: boolean }> => {
-      let mine = false;
-      try {
-        const pin = await untilAborted(pins.get(key, () => { mine = true; return pinHost(deps, origin, ticket, host, prove); }), signal);
-        return { pin };
-      } catch (failed) {
-        signal.throwIfAborted();
-        return { failed, mine };
-      }
-    };
-    let pinned = await pinOnce();
-    if ("failed" in pinned && !pinned.mine) pinned = await pinOnce();
-    if ("failed" in pinned) throw pinned.failed;
-    const { nodeHostId, nodeIdentity } = pinned.pin;
-    signal.throwIfAborted();
+    // 1. The device's key, from the roster and nowhere else. A refusal here means the lease is never asked for, so
+    // the server opens no shell for a device this browser couldn't confirm.
+    const { nodeHostId, nodeIdentity } = await rosterPin(deps, origin, host, signal);
 
     // 2 and 3. The socket fetches the WASM and the lease through this fetch, and nothing else.
     const leaseUrl = new URL(LEASE_PATH, origin).toString();
@@ -221,18 +154,29 @@ export function createOpener(deps: OpenerDeps): OpenExtensionPeer {
       const proof = await prove("lease", body);
       signal.throwIfAborted();
       requestSignal.throwIfAborted();
+      // A refused answer goes to the socket as it came: the browser-peer package reads its reason (one parser).
       return deps.fetch(leaseUrl, signedInit(ticket, proof, body, requestSignal));
     }) as typeof fetch;
-    return deps.openSocket({
-      serverOrigin: origin,
-      wasmUrl: deps.wasmUrl,
-      credentials: "omit",
-      fetchImpl,
-      signal,
-      targetHostId: host,
-      ...(session ? { sessionId: session } : {}),
-      nodeHostId,
-      nodeIdentity,
-    });
+    try {
+      return await deps.openSocket({
+        serverOrigin: origin,
+        wasmUrl: deps.wasmUrl,
+        credentials: "omit",
+        fetchImpl,
+        signal,
+        targetHostId: host,
+        ...(session ? { sessionId: session } : {}),
+        nodeHostId,
+        nodeIdentity,
+      });
+    } catch (error) {
+      signal.throwIfAborted();
+      // A refused lease, read by the browser-peer package's one parser (`refusalFrom`): its reason as it is, so a 410
+      // for an ended session reads `session_gone` and never turns into a retry (#893).
+      if (error instanceof MeshRefused) throw new OpenRefused(error.reason, error);
+      // The node could not prove the roster's key: this browser can't confirm the device, so no retry helps.
+      if (error instanceof NodeIdentityRefusedError) throw new OpenRefused("unverified", error);
+      throw new OpenRefused("unavailable", error);
+    }
   };
 }

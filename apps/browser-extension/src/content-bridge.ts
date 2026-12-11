@@ -1,7 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-/** Route one approved page operation through its own extension port. */
+/**
+ * Route one approved page operation through its own extension port.
+ *
+ * When the worker ends a terminal port with a reason, the bridge passes that reason to the page, read again through
+ * the shared list (`refusal.ts`), so the window learns why the open failed (#893).
+ */
 import type { Port } from "./browser";
 import { EXTENSION_CHANNEL, isMuxBuffer, isProfileId, readRequest, record, requestLane } from "./channel";
+import { readRefusalReason, type MeshRefusalReason } from "./refusal";
+
+/**
+ * How many ports of each kind one page may hold at once. `terminal` matches the worker's own cap (`background.ts`)
+ * and the server's private terminal limit per account (32). A port over the cap is refused as `unavailable`, so the
+ * window backs off and tries again rather than failing for good.
+ */
+export const BRIDGE_LIMITS = { terminal: 32, control: 2, stop: 2 } as const;
 
 /**
  * Attach the bridge to the approved top-level page only, then tell the page it is there.
@@ -19,7 +32,7 @@ export function installContentBridge(
   origin: string | undefined,
 ): boolean {
   if (!origin || pageWindow.location.origin !== origin || pageWindow !== pageWindow.top) return false;
-  const limits = { terminal: 8, control: 2, stop: 2 };
+  const limits = BRIDGE_LIMITS;
   const active = { terminal: 0, control: 0, stop: 0 };
   pageWindow.addEventListener("message", (event: MessageEvent<unknown>) => {
     if (event.source !== pageWindow || event.origin !== origin || record(event.data)?.channel !== EXTENSION_CHANNEL) return;
@@ -28,7 +41,7 @@ export function installContentBridge(
     const initial = readRequest(record(event.data)?.request);
     const lane = initial && requestLane(initial);
     if (!initial || !lane || active[lane] >= limits[lane] || (pageDocument.hidden && initial.type !== "signed-out")) {
-      page.postMessage({ type: "closed" });
+      page.postMessage({ type: "closed", reason: "unavailable" });
       page.close();
       return;
     }
@@ -39,14 +52,17 @@ export function installContentBridge(
     // knowing the extension is there, instead of mistaking a slow wake for "not installed".
     page.postMessage({ type: "bridged" });
     let live = true;
-    /** Drop both bridges and their listeners when the terminal no longer has a visible tab. */
-    const close = (disconnect = true) => {
+    /**
+     * Drop both bridges and their listeners when the terminal no longer has a visible tab. `reason` is the worker's
+     * refusal for a failed open; the page sees it on its `closed` message.
+     */
+    const close = (disconnect = true, reason?: MeshRefusalReason) => {
       if (!live) return;
       live = false;
       active[lane]--;
       pageDocument.removeEventListener("visibilitychange", visibility);
       pageWindow.removeEventListener("pagehide", exitPage);
-      page.postMessage({ type: "closed" });
+      page.postMessage(reason ? { type: "closed", reason } : { type: "closed" });
       page.close();
       if (disconnect) port.disconnect();
     };
@@ -65,7 +81,7 @@ export function installContentBridge(
           page.postMessage({ type: "bytes", bytes: message.bytes }, [message.bytes]);
         }
       } else if (message?.type === "closed") {
-        close(false);
+        close(false, message.reason === undefined ? undefined : readRefusalReason(message.reason));
       } else {
         page.postMessage(value);
       }

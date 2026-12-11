@@ -32,6 +32,10 @@ import { expect, test, type Page } from "playwright/test";
 import { d375Row, FRAME_MS, latencyDisplay } from "../test/latency-targets";
 import { personName, startRealServer, type RealServer } from "./server";
 import { humanGaps, paintAfterMessage, percentile, scoreRepetition, TRACES, type RecordedKey, type RecordedOutput, type RecordedOverlay, type TypingTrace } from "./typing-model";
+import { knownRedUntilFirstAnchor } from "./known-red";
+
+// Terminals need the private path and a first roster anchor (#897); see known-red.ts.
+knownRedUntilFirstAnchor();
 
 /** One-way delay the bridge adds; the round trip is twice this. */
 const ONE_WAY_MS = Number(process.env.REAL_ONE_WAY_MS ?? 150);

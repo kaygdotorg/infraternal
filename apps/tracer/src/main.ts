@@ -755,11 +755,14 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   performanceProbe = undefined;
   const query = new URLSearchParams(location.search);
   const uiFont = uiFontPreference(activeUserId);
-  const mockMode = query.get("mock") === "1";
+  // The test double's page and the latency probe open a terminal over the server's `/v1/ws`, which D422 rules out for a
+  // real terminal: they exist only in preview and test builds (INFRATERNAL_CLUSTERS_PREVIEW=1). A production build ignores
+  // both queries and always starts the shell, whose terminals run privately (#893, D491).
+  const mockMode = __CLUSTERS_PREVIEW__ && query.get("mock") === "1";
   // Browser regressions can exercise the real product screen over the test-double PTY.
   const proto = query.get("proto");
   const productTestMode = __CLUSTERS_PREVIEW__ && mockMode && proto === "product";
-  const probeMode = query.get("probe") === "1";
+  const probeMode = __CLUSTERS_PREVIEW__ && query.get("probe") === "1";
   const predictiveEcho = predictiveEchoEnabled(query.get("predict"));
   // The app shell is the product screen. The test double's plain page and the latency probe keep the single
   // terminal screen: the terminal specs and the probe drive that one terminal.
@@ -866,6 +869,8 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
     }
     return;
   }
+  // Only the preview build's test-double page and probe get here; a production build has dropped everything below (#893).
+  if (!__CLUSTERS_PREVIEW__) return;
   if (probeMode) {
     // The latency probe is a measuring tool for `?probe=1` pages, so its code loads only for them and stays off the first-screen budget.
     const { mountPerformanceProbe } = await onDemand(() => import("./perf-probe.on-demand"));

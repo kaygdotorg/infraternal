@@ -103,6 +103,13 @@ export interface HostEntry {
    * for a terminal. The service keeps such entries out of {@link SessionService.hosts}; only {@link SessionService.devices} lists them.
    */
   device?: true;
+  /**
+   * What this browser last learned about opening a private terminal on the host (#893, D422, D491): `not-yet` when it
+   * can't serve private terminals yet (the server's own device always), `unverified` when this browser can't open
+   * terminals on it yet. Absent when a terminal can open, is only waiting out a passing failure, or nothing is known.
+   * The Console list dims "New terminal" while it is set.
+   */
+  privatePath?: "not-yet" | "unverified";
 }
 
 /** What the canvas asks of the sessions: bind a window to a session, make a model for a new shell, and list hosts. Implemented by the live service and by the mock. */

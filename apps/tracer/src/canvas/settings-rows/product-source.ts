@@ -13,7 +13,6 @@
 import type { SettingsSource } from "../views/settings-body.on-demand";
 import { onDemand } from "../../on-demand";
 import { createRowsSource } from "./source";
-import { appWindowsBacking, type FeatureLink } from "./server-features";
 import { lookBridge } from "../themes/controller";
 
 /** Durations are held in minutes (packages/ui/src/setting-value.ts); the server stores whole days. */
@@ -51,12 +50,13 @@ const data: NonNullable<SettingsSource["data"]> = (component, group) => componen
   : undefined;
 
 /**
- * The rows of Settings with what the product can store. `admin` is whether the viewer sees the administrator rows; `features`
- * reaches the server's feature switches (App Windows) over the canvas connection, and without it those rows show no control.
+ * The rows of Settings with what the product can store. `admin` is whether the viewer sees the administrator rows.
+ *
+ * The server-wide Screen Sharing switch (the server's `desktop` feature, `server-features.ts`) is not backed any more: screen
+ * sharing can't run until it has a private path (#893, D422, D491), so its window shows a note instead of a switch.
  */
-export const createProductRows = (admin: () => boolean, features?: FeatureLink, people = false) => {
-  const appWindows = features ? appWindowsBacking(features) : undefined;
-  const backing: NonNullable<SettingsSource["backing"]> = (id) => id === "app-key" ? keyLifetime : id === "admin-window" ? adminWindow : id === "app-windows" ? appWindows : undefined;
+export const createProductRows = (admin: () => boolean, people = false) => {
+  const backing: NonNullable<SettingsSource["backing"]> = (id) => id === "app-key" ? keyLifetime : id === "admin-window" ? adminWindow : undefined;
   return createRowsSource({ admin, backing, data, value: liveValue, ...(people ? { people: renderPeople } : {}) });
 };
 

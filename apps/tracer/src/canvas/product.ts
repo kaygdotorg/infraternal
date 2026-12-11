@@ -14,7 +14,7 @@ import type { SettingsSource } from "./views/settings-body.on-demand";
 import { onDemand, whenIdle } from "../on-demand";
 import { ensureHostMarks, hostPlatformFromOs, type HostPlatform } from "../../../../packages/ui/src/host-icons";
 import { setLinkRoundTrip } from "../../../../packages/ui/src/window-card";
-import { ConnectionPool, MuxConnection } from "../connection";
+import { MuxConnection } from "../connection";
 import { isCanonicalUuid } from "../identifiers";
 import type { CoreScreen } from "../core-screen";
 import type { TerminalClient, TerminalHooks } from "../terminal";
@@ -176,8 +176,6 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
     const { status, path } = shellLink;
     updateShellLink({ status, ...(path ? { path } : {}), ...(ms !== undefined ? { roundTrip: ms } : {}) });
   });
-  // More windows than one socket takes (the server allows 32 attachments per socket) open on further sockets.
-  const pool = new ConnectionPool(connection);
   const inventory = createLiveInventory({
     accountId: options.accountId,
     host: options.host.name,
@@ -189,7 +187,7 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
   let offHosts: (() => void) | undefined;
   const startupHints = createStartupHints(connection, core.toast);
   const sessions = createLiveSessions({
-    core, connection, pool, host: embedded,
+    core, connection, host: embedded,
     onStartupSession: (session, hostId, name) => { void startupHints.inspect(session, hostId, name); },
     ...(options.predictiveEcho ? { predictiveEcho: true } : {}),
     ...(options.firstHooks ? { firstHooks: options.firstHooks } : {}),
@@ -317,7 +315,7 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
   /** Ends the takeover toast and its listeners (both teardown paths). */
   const disposeTakeover = (): void => { offTakeoverWelcome(); document.removeEventListener("visibilitychange", onTakeoverVisibility); takeover.dispose(); };
   if (options.isCurrent?.() === false) {
-    disposed = true; disposeTakeover(); offPending?.(); pendingWatch.dispose(); pendingNotice.dispose(); store.dispose?.(); offRoundTrip(); offSessionInventory(); offAuthorityWelcome(); authority.dispose(); disposeInbox(); inventory.dispose(); sessions.dispose(); pool.dispose(); connection.dispose();
+    disposed = true; disposeTakeover(); offPending?.(); pendingWatch.dispose(); pendingNotice.dispose(); store.dispose?.(); offRoundTrip(); offSessionInventory(); offAuthorityWelcome(); authority.dispose(); disposeInbox(); inventory.dispose(); sessions.dispose(); connection.dispose();
     throw Error("The signed-in screen changed while layout was loading.");
   }
   // Positions the person pinned in the Mesh graph come back from the canvas document (D180).
@@ -368,12 +366,8 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
   };
   // The Browser Extension window asks for the same passkey sheet when linking a browser needs the admin window (#580, J1879).
   const unregisterExtensionConfirm = registerExtensionConfirm(() => confirmAndReconnect());
-  // App Windows is the server's `desktop` feature switch (#146): a refusal asks for the passkey once, then reconnects so
-  // the socket carries the fresh sign-in the server wants for an owner switch.
-  const productRows = createProductRows(() => options.peopleAdmin !== false, {
-    call: (actionId, input) => connection.call(actionId, input),
-    confirmAndReconnect: () => confirmAndReconnect(),
-  }, options.peopleAdmin === true);
+  // Screen Sharing has no switch while it has no private path (#893): its Settings window shows a note instead.
+  const productRows = createProductRows(() => options.peopleAdmin !== false, options.peopleAdmin === true);
   // Desktop streams and their icon calls have their own lazy socket. A video
   // frame already queued in TCP cannot hold a terminal reply behind it.
   const appWindows = createAppWindowsAdapter(connection, () => new MuxConnection({
@@ -413,7 +407,7 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
     disposeTakeover(); offPending?.(); pendingWatch.dispose(); pendingNotice.dispose();
     offRoundTrip(); offSessionInventory(); offAuthorityWelcome(); authority.dispose();
     disposeInbox(); startupHints.dispose();
-    appWindows.dispose(); mesh.dispose(); inventory.dispose(); sessions.dispose(); pool.dispose(); connection.dispose();
+    appWindows.dispose(); mesh.dispose(); inventory.dispose(); sessions.dispose(); connection.dispose();
     linkListeners.clear(); setupPendingHostIds.clear();
   };
   startHosts = () => {

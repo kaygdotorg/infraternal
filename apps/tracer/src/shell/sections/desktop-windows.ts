@@ -56,9 +56,8 @@ async function mountDesktop(context: ViewContext, sessions: SessionService, adap
   const { Machines, STALE_MS } = await import("../../canvas/appwin/machines");
   if (context.signal.aborted) return { dispose() {} };
   if (!adapter.available()) {
-    context.body.textContent = adapter.serverCan()
-      ? "Screen sharing is off. Turn it on in Settings, then open this window again."
-      : "This server does not offer screen sharing.";
+    // No private path for screens yet, and the server never carries one (#893, D422, D491): no switch, no retry.
+    context.body.textContent = "Screen sharing is off until it can run privately.";
     return { dispose() {} };
   }
   const machines = new Machines(adapter.connection, () => sessions.hosts().filter((host) => !host.state));

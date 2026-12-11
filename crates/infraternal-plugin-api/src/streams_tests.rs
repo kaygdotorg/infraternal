@@ -89,6 +89,25 @@ fn native_declarations_refuse_core_tags_ambiguous_capabilities_and_unbounded_adm
         .is_ok()
     );
 }
+/// #893: a native lane may take any single bit from the lowest lane bit up to, but not
+/// including, [`crate::channel::MAX_NATIVE_STREAM_CAPABILITY`]. The high core range above it
+/// holds [`crate::channel::BROWSER_PEER_CAPABILITY`], so a plugin that declared that bit (or
+/// any bit at or above the bound) is refused at load and can never be negotiated as a lane.
+#[test]
+fn native_lanes_stop_below_the_high_core_range() {
+    use crate::channel::{
+        BROWSER_PEER_CAPABILITY, MAX_NATIVE_STREAM_CAPABILITY, MIN_NATIVE_STREAM_CAPABILITY,
+    };
+    let lane = |capability| WireStreamDef {
+        capability,
+        ..VALID
+    };
+    assert!(lane(MIN_NATIVE_STREAM_CAPABILITY).validate().is_ok());
+    assert!(lane(MAX_NATIVE_STREAM_CAPABILITY >> 1).validate().is_ok());
+    assert!(lane(MAX_NATIVE_STREAM_CAPABILITY).validate().is_err());
+    assert!(lane(BROWSER_PEER_CAPABILITY).validate().is_err());
+    assert!(lane(1 << 63).validate().is_err());
+}
 #[test]
 fn absent_wire_metadata_preserves_legacy_json_and_denied_authority_is_never_live() {
     let stream = crate::StreamDef {

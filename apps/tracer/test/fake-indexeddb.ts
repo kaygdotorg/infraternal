@@ -10,11 +10,24 @@
  * real one, transactions run one at a time in creation order, requests answer in order, and a
  * transaction commits once it has no request left (requests placed in `onsuccess` keep it open).
  * `onRequest` sees each request as it runs, for tests that check what was stored and when.
+ *
+ * The returned `wipe` plays the browser clearing the origin's storage (site data cleared, eviction,
+ * a `Clear-Site-Data` answer): every store is emptied and open handles get their `close` event, so
+ * the next open starts from an empty database.
  */
-export function installFakeIndexedDb(onRequest?: (kind: "get" | "put" | "delete", key: string) => void): void {
+export function installFakeIndexedDb(onRequest?: (kind: "get" | "put" | "delete", key: string) => void): { wipe(): void } {
   const stores = new Map<string, Map<string, unknown>>();
   let queue: Promise<void> = Promise.resolve();
-  const db = {
+  const db: {
+    onclose: (() => void) | null;
+    onversionchange: (() => void) | null;
+    close(): void;
+    createObjectStore(name: string): void;
+    transaction(name: string): unknown;
+  } = {
+    onclose: null,
+    onversionchange: null,
+    close() {},
     createObjectStore: (name: string) => { stores.set(name, new Map()); },
     transaction: (name: string) => {
       const map = stores.get(name)!;
@@ -50,6 +63,12 @@ export function installFakeIndexedDb(onRequest?: (kind: "get" | "put" | "delete"
       const request: { result: typeof db; onupgradeneeded?: () => void; onsuccess?: () => void } = { result: db };
       setTimeout(() => { if (stores.size === 0) request.onupgradeneeded?.(); request.onsuccess?.(); }, 0);
       return request;
+    },
+  };
+  return {
+    wipe() {
+      stores.clear();
+      db.onclose?.();
     },
   };
 }

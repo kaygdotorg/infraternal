@@ -21,6 +21,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { personName, startRealServer, type RealServer } from "./server";
 import { WebSocketFrameDecoder } from "../../../packages/protocol/src/codec";
 import { hiddenActivity, QUIET_HIDDEN_WORK, watchHiddenWork } from "./hidden-work";
+import { NO_FIRST_ANCHOR_YET } from "./known-red";
 
 const strict = process.env.TRACER_MEASURE_ONLY !== "1";
 const linkOnly = process.env.TRACER_BACKGROUND_LINK_ONLY === "1";
@@ -314,12 +315,14 @@ async function exerciseBackgroundTab(browser: Browser, check: "idle" | "resume")
   }
 }
 
-test("a settled hidden tab has no recurring app work", async ({ browser }) => {
+// Needs a live terminal: the private path and a first roster anchor (#897); see known-red.ts.
+test.fixme("a settled hidden tab has no recurring app work", { annotation: { type: "fixme", description: NO_FIRST_ANCHOR_YET } }, async ({ browser }) => {
   test.setTimeout(180_000);
   await exerciseBackgroundTab(browser, "idle");
 });
 
-test("a frozen background tab answers its first key promptly on return", async ({ browser }) => {
+// Needs a live terminal: the private path and a first roster anchor (#897); see known-red.ts.
+test.fixme("a frozen background tab answers its first key promptly on return", { annotation: { type: "fixme", description: NO_FIRST_ANCHOR_YET } }, async ({ browser }) => {
   test.setTimeout(120_000 + hiddenDurations.reduce((sum, ms) => sum + ms + 30_000, 0));
   await exerciseBackgroundTab(browser, "resume");
 });

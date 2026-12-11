@@ -56,6 +56,31 @@ pub fn terminal_retry_delay(attempt: u8, online: bool) -> Option<u32> {
     [1, 2, 4, 8].get(usize::from(attempt)).copied()
 }
 
+/// The refusal an action result carries when the server no longer opens terminals on
+/// this connection (D422 as amended 2026-12-11, D491, #893). The server may put it in
+/// `reason` or in `error`; either one means the same thing.
+const NO_PRIVATE_PATH_REFUSAL: &str = "no_private_path";
+
+/// Seconds to wait before asking again for a terminal that has no private path yet.
+///
+/// The app counts its attempts from 0 and passes the count here: the first waits are
+/// 2, 4, 8 and 16 seconds, and every later one is 30 seconds, for as long as the app
+/// stays in the foreground. It never gives up, because the missing path is expected to
+/// appear (U8, the apps over the mesh) and the person shouldn't have to come back and
+/// press anything. This is separate from [`terminal_retry_delay`], whose four quick
+/// tries are for a dropped connection, not for a terminal the server refuses to carry.
+/// Coming back to the foreground asks at once, without waiting for this delay.
+#[uniffi::export]
+pub fn no_private_path_retry_delay(attempt: u32) -> u32 {
+    match attempt {
+        0 => 2,
+        1 => 4,
+        2 => 8,
+        3 => 16,
+        _ => 30,
+    }
+}
+
 /// An operation the client could not safely apply.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum TerminalError {
@@ -119,6 +144,16 @@ pub enum TerminalEvent {
         /// What to tell the person: the standard words, or the written next step.
         reason: String,
     },
+    /// The terminal can't reach its device over a private path yet. The server no
+    /// longer carries terminals (Close 4409 on an attach, or a `no_private_path`
+    /// refusal of a new terminal; D422 as amended, D491, #893), and this app has no
+    /// other path until it joins the mesh. Unlike [`TerminalEvent::AccessEnded`] this
+    /// is not final: the shell keeps running and nothing the person did is wrong. The
+    /// app says so, keeps asking on [`no_private_path_retry_delay`]'s schedule by
+    /// selecting or opening again, and never offers another path. The attachment is
+    /// dropped and the control socket stays, so a reconnect does not attach again on
+    /// its own.
+    NoPrivatePath,
     /// The new-terminal action was refused by the server.
     OpenRefused,
     /// The socket must be reopened, possibly after checking session authority.
@@ -640,6 +675,18 @@ impl State {
             });
             return Ok(());
         }
+        // No private path is final for this path but not for the shell: drop the
+        // attachment like access ended, so a reconnect doesn't ask the server again on
+        // its own, and keep the control socket. The app asks again on its own schedule.
+        if let Frame::Close {
+            code: infraternal_protocol::CLOSE_NO_PRIVATE_PATH,
+            ..
+        } = frame
+        {
+            self.attachment = None;
+            update.events.push(TerminalEvent::NoPrivatePath);
+            return Ok(());
+        }
         if attachment.receive(frame, self.grid, &mut self.resize_pace_counter, update)? {
             self.attachment = None;
         }
@@ -739,6 +786,8 @@ impl State {
                 if ok {
                     let result: Open = parse(json)?;
                     self.select(uuid(&result.session_id)?, update)?;
+                } else if refused_for_no_private_path(json) {
+                    update.events.push(TerminalEvent::NoPrivatePath);
                 } else {
                     update.events.push(TerminalEvent::OpenRefused);
                 }
@@ -1123,6 +1172,29 @@ fn uuid(value: &str) -> Result<Uuid, TerminalError> {
     Uuid::parse_str(value).map_err(|_| TerminalError::InvalidFrame)
 }
 
+/// The words of a refused action result, as far as this client reads them. Both are
+/// optional: a refusal with neither is an ordinary refusal. They are owned strings so
+/// an escaped character elsewhere in the reply can't make it unreadable.
+#[derive(Deserialize)]
+struct Refusal {
+    /// The short error the server sent.
+    #[serde(default)]
+    error: Option<String>,
+    /// The machine-readable reason, when the server sent one.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// Whether a refused open says the server no longer carries terminals. Unreadable JSON
+/// is an ordinary refusal, never this state, so a broken reply can't start the retry
+/// loop.
+fn refused_for_no_private_path(json: &[u8]) -> bool {
+    serde_json::from_slice::<Refusal>(json).is_ok_and(|refusal| {
+        refusal.reason.as_deref() == Some(NO_PRIVATE_PATH_REFUSAL)
+            || refusal.error.as_deref() == Some(NO_PRIVATE_PATH_REFUSAL)
+    })
+}
+
 /// Checks the wire cursors at the same boundary used by Apple.
 #[cfg(test)]
 mod tests {
@@ -1261,6 +1333,113 @@ mod tests {
             )),
             "the ended attachment is not sent again"
         );
+    }
+
+    /// Close 4409 is its own state, not access ended and not a disconnect: the attachment
+    /// is dropped so a reconnect doesn't attach on its own, the socket stays, and a
+    /// fresh select asks again (D422 as amended, D491, #893).
+    #[test]
+    fn no_private_path_close_is_its_own_state_and_keeps_the_socket() {
+        let client = TerminalClient::new();
+        client.select(SHELL.into()).unwrap();
+        client.connect().unwrap();
+        welcome(&client, 1);
+        let update = receive(
+            &client,
+            1,
+            &Frame::Close {
+                code: infraternal_protocol::CLOSE_NO_PRIVATE_PATH,
+                reason: infraternal_protocol::NO_PRIVATE_PATH_REASON,
+            },
+        );
+        assert!(matches!(
+            update.events.as_slice(),
+            [TerminalEvent::NoPrivatePath]
+        ));
+        assert!(update.messages.is_empty(), "nothing is sent back");
+        // A real reconnect: greet again, then a fresh writer's welcome.
+        client.connect().unwrap();
+        let next = welcome(&client, 2);
+        assert!(
+            next.events
+                .iter()
+                .any(|e| matches!(e, TerminalEvent::Connected)),
+            "the reconnect itself works"
+        );
+        assert!(
+            next.messages.iter().all(|message| !matches!(
+                decode_muxed_frame(message).unwrap().frame,
+                Frame::AttachTerm { .. }
+            )),
+            "a reconnect does not ask again on its own"
+        );
+        let retry = client.select(SHELL.into()).unwrap();
+        assert!(
+            retry.messages.iter().any(|message| matches!(
+                decode_muxed_frame(message).unwrap().frame,
+                Frame::AttachTerm { .. }
+            )),
+            "the app's retry attaches again"
+        );
+    }
+
+    /// A refused open that names `no_private_path`, in `error` or in `reason`, is the
+    /// no-private-path state; any other refusal, or an unreadable one, stays an ordinary
+    /// refusal.
+    #[test]
+    fn no_private_path_refusal_of_an_open_is_its_own_state() {
+        let cases: [(&[u8], bool); 5] = [
+            (br#"{"error":"no_private_path"}"#, true),
+            (
+                br#"{"error":"terminal unavailable","reason":"no_private_path"}"#,
+                true,
+            ),
+            (
+                br#"{"error":"terminal unavailable","reason":"invalid"}"#,
+                false,
+            ),
+            (br#"{"error":"permission"}"#, false),
+            (b"not json", false),
+        ];
+        for (json, private) in cases {
+            let client = TerminalClient::new();
+            client.connect().unwrap();
+            welcome(&client, 1);
+            client.open(None).unwrap();
+            let update = receive(
+                &client,
+                0,
+                &Frame::Result {
+                    call_id: 1,
+                    ok: false,
+                    json,
+                },
+            );
+            if private {
+                assert!(matches!(
+                    update.events.as_slice(),
+                    [TerminalEvent::NoPrivatePath]
+                ));
+            } else {
+                assert!(matches!(
+                    update.events.as_slice(),
+                    [TerminalEvent::OpenRefused]
+                ));
+            }
+            // Either way the open is over, so the app's retry can open again.
+            client.open(None).unwrap();
+        }
+    }
+
+    /// The no-private-path schedule is 2, 4, 8, 16, then 30 seconds for good; it never
+    /// runs out the way the reconnect burst does.
+    #[test]
+    fn no_private_path_retry_backs_off_then_holds_at_thirty_seconds() {
+        assert_eq!(
+            (0..7).map(no_private_path_retry_delay).collect::<Vec<_>>(),
+            [2, 4, 8, 16, 30, 30, 30]
+        );
+        assert_eq!(no_private_path_retry_delay(u32::MAX), 30);
     }
 
     /// A new writer keeps the output cursor but must never send uncertain input.

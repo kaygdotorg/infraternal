@@ -2,6 +2,7 @@
 /** Exercise the extension's stop guarantees independently of relay timing. */
 import { expect, test } from "bun:test";
 import { ExtensionPeer, type PeerSocket } from "./peer";
+import { OpenRefused } from "./refusal";
 
 /** Track close and send without loading the mesh engine in unit tests. */
 function socket() {
@@ -55,4 +56,25 @@ test("admission errors close once and return control to the tab", async () => {
   await peer.open();
   peer.stop();
   expect(events).toEqual(["closed"]);
+});
+
+test("a refused open tells the tab why; any other failure reads unavailable; the owner's stop gives no reason (#893)", async () => {
+  const refused: unknown[] = [];
+  await new ExtensionPeer(async () => { throw new OpenRefused("session_gone"); }, (event) => refused.push(event)).open();
+  expect(refused).toEqual([{ type: "closed", reason: "session_gone" }]);
+
+  const broken: unknown[] = [];
+  await new ExtensionPeer(async () => { throw new Error("relay dropped"); }, (event) => broken.push(event)).open();
+  expect(broken).toEqual([{ type: "closed", reason: "unavailable" }]);
+
+  const notOpen: unknown[] = [];
+  const closed = { ...socket().peer, readyState: 3 };
+  await new ExtensionPeer(async () => closed, (event) => notOpen.push(event)).open();
+  expect(notOpen).toEqual([{ type: "closed", reason: "unavailable" }]);
+
+  const owned: unknown[] = [];
+  const live = new ExtensionPeer(async () => socket().peer, (event) => owned.push(event));
+  await live.open();
+  live.stop();
+  expect(owned).toEqual([{ type: "ready" }, { type: "closed" }]);
 });

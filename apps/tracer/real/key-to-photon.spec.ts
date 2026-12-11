@@ -26,6 +26,10 @@
 import { expect, test, type Page } from "playwright/test";
 import { writeFile } from "node:fs/promises";
 import { personName, startRealServer, type Bridge, type RealServer } from "./server";
+import { knownRedUntilFirstAnchor } from "./known-red";
+
+// Terminals need the private path and a first roster anchor (#897); see known-red.ts.
+knownRedUntilFirstAnchor();
 
 /** One-way delay the bridge adds, in milliseconds; the round trip is twice this. */
 const ONE_WAY_MS = Number(process.env.REAL_ONE_WAY_MS ?? 0);

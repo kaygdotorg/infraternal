@@ -17,6 +17,10 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { expect, test, type Page } from "playwright/test";
 import { tracerEvidencePath } from "../test/evidence-path";
 import { personName, startRealServer, type RealServer } from "./server";
+import { knownRedUntilFirstAnchor } from "./known-red";
+
+// Terminals need the private path and a first roster anchor (#897); see known-red.ts.
+knownRedUntilFirstAnchor();
 
 /** Creates the account with a virtual passkey and waits for the shell. */
 async function enrol(page: Page, server: RealServer): Promise<void> {

@@ -26,7 +26,7 @@ export interface SessionUi {
   closeManager(): void;
   /** A window was pointed at another session: its name slides in and its frame lights up. */
   arrived(rec: WinRec): void;
-  /** The host refused a window's shell: its strip says why. False when no strip claims it (the caller shows a toast). */
+  /** The device refused a window's shell or its shown terminal: its strip says why (#893). False only when the strip's code can't claim it, and the caller shows a toast. */
   refused(rec: WinRec, message: string, action?: RefusalAction, calm?: boolean): boolean;
   /** A window has been connecting too long (`message`), or connects again (undefined): its strip says so. */
   unreachable(rec: WinRec, message: string | undefined): void;
@@ -102,9 +102,8 @@ export function createSessionHooks(cx: Ctx): SessionUi {
     arrived(rec) { part?.arrived(rec); },
     refused(rec, message, action, calm) {
       if (part) return part.refused(rec, message, action, calm);
-      // The strip's code is not here yet: a window with no session claims its refusal now and shows it once the code
-      // arrives. If it cannot load, the refusal still reaches the person, as a toast, rather than being lost.
-      if (rec.model.sessionId) return false;
+      // The strip's code is not here yet: the window claims its refusal now and shows it once the code arrives, with or
+      // without a session (#893). If it cannot load, the refusal still reaches the person, as a toast, rather than being lost.
       void load().then((p) => {
         if (p) p.refused(rec, message, action, calm);
         else cx.toast.show({ message, ...(calm ? { icon: ICON_INFO } : { tone: "error" as const }), duration: Math.max(4200, message.length * 70) });

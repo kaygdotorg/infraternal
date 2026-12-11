@@ -2,6 +2,9 @@
 /** Console targets carry the admitted host identity so duplicate machine names never misroute a terminal. */
 import { isCanonicalUuid } from "../../identifiers";
 import type { WindowRoute, WindowTarget } from "../registry";
+import type { ListItem } from "../../../../../packages/ui/src/grouped-list";
+import type { HostEntry } from "../../canvas/sessions/adapter";
+import { ICONS } from "../../../../../packages/ui/src/icons";
 
 /** Whether an ID is the coordinator itself or a known shape for an admitted host ID. */
 export const isConsoleHostId = (id: string): boolean => id === "embedded" || isCanonicalUuid(id);
@@ -35,3 +38,15 @@ export const terminalRoute: WindowRoute = {
   format: (ref) => ["terminal", ref],
   parse: (parts) => parts.length === 2 && parts[0] === "terminal" && terminalIdentity(parts[1] ?? "") ? parts[1] : undefined,
 };
+
+/**
+ * The "New terminal" row of a device in the Console list (#893, D422, D491). It is dimmed, with the reason as its detail,
+ * while the device can't open private terminals yet or this browser can't open terminals on it yet: a new window could
+ * only be refused again. A passing failure ("Still trying") keeps it enabled, since the next try may work.
+ */
+export function newTerminalItem(host: HostEntry): ListItem {
+  const item: ListItem = { id: `new:${host.id}`, title: "New terminal", icon: ICONS.plus };
+  if (host.privatePath === "not-yet") return { ...item, disabled: true, detail: "Can't open private terminals yet" };
+  if (host.privatePath === "unverified") return { ...item, disabled: true, detail: "Can't open terminals in this browser yet" };
+  return item;
+}

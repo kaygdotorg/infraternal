@@ -2,7 +2,7 @@
 /** Exercise enrollment recovery and sign-out through the product tab. */
 import { expect, test } from "bun:test";
 import type { Request } from "./channel";
-import { requestBrowserProfile } from "./tab";
+import { ExtensionTerminalSocket, requestBrowserProfile } from "./tab";
 
 /** Receive the tab's outgoing port without creating a real browser or network request. */
 function productPortFixture() {
@@ -170,3 +170,20 @@ test("no acknowledgement within the bridge deadline means no extension on this p
     fixture.restore();
   }
 }, 10_000);
+
+test("a refused terminal socket closes with the extension's reason word, and only a listed one (#893)", async () => {
+  const fixture = productPortFixture();
+  try {
+    for (const [sent, seen] of [["permission", "permission"], ["links_full", "unavailable"], [7, "unavailable"], [undefined, ""]] as const) {
+      const socket = new ExtensionTerminalSocket("p".repeat(43), "t".repeat(43), "0b7c2f3e-5a1d-4c8e-9f60-1d2e3f4a5b6c");
+      const { worker } = fixture.next();
+      const closed = Promise.withResolvers<CloseEvent>();
+      socket.onclose = (event) => closed.resolve(event);
+      worker.postMessage(sent === undefined ? { type: "closed" } : { type: "closed", reason: sent });
+      expect((await closed.promise).reason).toBe(seen);
+      worker.close();
+    }
+  } finally {
+    fixture.restore();
+  }
+});
