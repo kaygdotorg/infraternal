@@ -6505,6 +6505,13 @@ access (#341 B19).
        - How this is deployed (an installer that writes these units, a
          rootless container image, or both) is open; the comparison is in
          #801.
+       - *Deployment (owner, 2026-12-11 17:30 IST, #801):* kayg chose
+         "Service now, image later (Recommended)". An installer writes the
+         hardened units now. The server takes its port from a system socket
+         unit, so it keeps each client's source address, which its rate
+         limits need. A rootless container image comes later. Not chosen:
+         the image first (its rootless port forwarding hides the client's
+         address).
 
 437. **A device proves its ID with its enrolment key (owner, 2026-12-03,
      #580; extends D427 and applies D434):** when a client binds a Console
