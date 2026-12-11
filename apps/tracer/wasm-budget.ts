@@ -100,6 +100,9 @@ export async function checkWasm(dist: string, budgets: readonly WasmBudget[] = W
     const gzip = await stat(`${dist}/${name}.gz`).then((file) => file.size).catch(() => identity);
     const brotli = await stat(`${dist}/${name}.br`).then((file) => file.size).catch(() => identity);
     lines.push(`WebAssembly ${budget.label} ${name} (${budget.loads}): identity=${identity} gzip=${gzip}/${budget.gzip} brotli=${brotli}/${budget.brotli} bytes`);
+    if (gzip > budget.gzip || brotli > budget.brotli) {
+      failures.push(`${name} exceeds its WebAssembly transfer budget (${budget.loads}): gzip=${gzip}/${budget.gzip} brotli=${brotli}/${budget.brotli} bytes`);
+    }
   }
   for (const [budget, names] of seen) {
     if (names.length !== 1) failures.push(`WebAssembly budget ${budget.label} matched ${names.length} files: ${names.join(", ") || "none"}`);
