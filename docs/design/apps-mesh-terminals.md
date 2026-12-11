@@ -8,7 +8,7 @@ D437, D449, D498, D500, D501, D502, D503. **Builds on:** #893's GREEN plan
 (Neon r7, "JNO-SRV-TERM final plan"), the #580 pin audit
 (`JU5-ROLES/evidence/tab-pin-audit.md`), #897 (`docs/design/first-anchor.md`
 on `jdoc-first-anchor` @ 532093b3bc) and #895 (`docs/design/signed-opens.md`
-on `jdoc-signed-opens` @ fb59f1aca2). **Status:** design paper, r1. Nothing
+on `jdoc-signed-opens` @ fb59f1aca2). **Status:** design paper, r2 (answers Neon r1). Nothing
 here is built. Code anchors are on `origin/dev` `c6fdb1ee6b` unless a line
 names another ref.
 
@@ -104,11 +104,11 @@ crypto library is chosen here.
 - **Sans-I/O, as client-ffi already is.** A new UniFFI object,
   `MeshTerminal`, owns one link: the X25519 key, the ML-KEM key, the pin, the
   preshared key, the WireGuard state, the segment reassembler and a
-  `TerminalClient` for the leg-A protocol inside the tunnel. Swift feeds it
-  relay bytes and timer ticks; it returns bytes to send, a next timer
-  deadline and terminal events. No private key, preshared key or plaintext
-  WireGuard payload crosses to Swift; Swift sees only ciphertext frames and
-  decoded terminal events (the same events `TerminalClient` gives today).
+  terminal-only leg-A client for the protocol inside the tunnel (§3.1.1).
+  Swift feeds it relay bytes and timer ticks; it returns bytes to send, a
+  next timer deadline and terminal events. No private key, preshared key or
+  plaintext WireGuard payload crosses to Swift; Swift sees only ciphertext
+  frames and decoded terminal events.
 - **A native handshake wrapper.** Slice U8-1 adds `pq::Initiator`, the
   native twin of `wasm::PqHandshake`, in `infraternal-browser-peer`. The
   WebAssembly wrapper is rewritten on top of it, so the tab and the apps run
@@ -124,6 +124,33 @@ crypto library is chosen here.
 - **Independent of the packet tunnel.** Terminals do not go through the
   iPhone's Network Extension or GotaTun device, so they work with the VPN
   off, and the extension's memory budget (20 MiB) is untouched.
+
+#### 3.1.1 Splitting `TerminalClient` in two
+
+Today one `TerminalClient` drives both the terminal and the app's control
+traffic over `/v1/ws`. On `Welcome` it subscribes to `terminal.sessions`,
+asks `hosts.list`, and subscribes to `canvas.layout` and `mesh`
+(`crates/infraternal-client-ffi/src/terminal.rs:680-706`). Inside a device
+tunnel those calls make no sense: the device answers `hosts.list` with
+`ok: false` (`crates/infraternal-agent/src/browser_peers.rs:673-687`), which
+would empty the app's device list. It also waits for `Welcome` before `open`
+or `select` (`terminal.rs:350`, `:574`), folds every refused open into one
+bare `OpenRefused` (`:742-744`), and passes the server's close text into
+`AccessEnded { reason }` (`:632-641`). U8-2 splits it:
+
+- **`ControlClient`** keeps the `/v1/ws` control half: sessions, devices,
+  look and presence. It has no `open`, `select`, `input`, `resize` or
+  `AttachTerm` path, so it cannot carry a terminal byte.
+  `PersonSession::control_request()` replaces `terminal_request()` as the
+  only `/v1/ws` builder. A test asserts that no terminal frame is ever
+  encoded on it.
+- **`TunnelTerminal`** is the leg-A client inside `MeshTerminal`: `Hello`,
+  (after U12) `terminal.prove`, then `ssh.session.open` or `AttachTerm`,
+  encoded in one flight without waiting for `Welcome`; input, resize,
+  output, snapshot and resume as today. It subscribes to nothing. Every
+  `Result{ok:false}` and every close code goes through the typed
+  `MeshRefusal` allowlist (§3.6); no server or device text reaches an event.
+  The resume and writer-budget logic moves here unchanged, with its tests.
 
 Why not the alternatives:
 - **Through the packet tunnel to the device's mesh address** (the node
@@ -156,8 +183,8 @@ All steps run only while the app is in the foreground (§3.7).
 6. **Inside the tunnel,** in one flight: leg-A `Hello`, then (after U12)
    `terminal.prove` with the app's signed statement, then `ssh.session.open`
    or `AttachTerm` (#895 §4.3).
-7. **Running.** Input, output, resize and resume use `TerminalClient`
-   unchanged. Predictive echo stays where it is today.
+7. **Running.** Input, output, resize and resume run in `TunnelTerminal`
+   with the resume logic moved from `TerminalClient` (§3.1.1). Predictive echo stays where it is today.
 
 ### 3.3 The app's roster anchor
 
@@ -170,42 +197,83 @@ cannot choose it (#897 §1).
 | Case | How | Taps |
 |---|---|---|
 | The app makes the account's genesis (D449 amended: with web-only setup, genesis waits for the first app or CLI) | it signed genesis, so it stores the anchor from what it signed; no network trust | 0 extra |
-| Another installed client of the person is anchored (an app, the CLI or the extension) | **join by link.** The new app shows "Set up this app": a QR code and a Copy link button with `<origin>/#anchor=<code>&k=<b64u(s)>`. The anchored approver scans it (iPhone camera, the in-app scanner of `ju5-link-native`) or pastes it (Mac app, CLI prompt, extension). It answers with #897's `anchor_record` and an HMAC tag over it under `s`. The new app verifies the roster from genesis up to the record's generation and saves it. | new app 1, approver 1 (scan or paste) |
+| Another installed client of the person is anchored (an app, the CLI or the extension) | **anchor link.** The new app shows "Set up this app": a QR code and a Copy link button with `<origin>/#app-anchor=<code>&k=<b64u(s)>`. The anchored approver scans it (the in-app scanner of `ju5-link-native`) or pastes it (Mac app, CLI prompt, extension). It answers with #897's `anchor_record` and an HMAC tag over it under `s`. The new app adopts it by #897's rules (below). | new app 1, approver 1 (scan or paste) |
 | Every admin device is lost and there is no kit | D498's reset: the new app trusts the server once, after the 3-day wait | as D498 |
 
 - **The record and tag are #897's,** with one label of its own so a browser
   answer can't stand in for an app answer:
   `"infraternal/first-anchor/app/v1"` in place of `.../browser/v1`. Everything
   else (record bytes, secret rules, `origin_digest`, the vectors) is #897's
-  FA1. U8 asks FA1 to reserve the label; it adds no second format.
+  FA1. U8 asks FA1 to reserve the label and the fragment key; it adds no
+  second format.
+- **The kind is in the link, never from the server.** The fragment key names
+  it: `#anchor=` is a browser, `#app-anchor=` is an app. The approver picks
+  the tag label only from the text it scanned or pasted. A server that
+  relabels a request cannot change which label the approver signs under; a
+  browser answer fails the app's tag check and the reverse.
+- **Adopting it (#897 §3, "checked at arrival").** The new app (1) checks the
+  record's genesis digest against the genesis the roster fetch returns, (2)
+  verifies the chain from genesis up to at least `pin.generation`, (3)
+  checks that the head **at** `pin.generation` equals `pin.head`, so a fork
+  from the same genesis that never passed through the approver's head is
+  refused, and (4) sets the floor to max(any intact local floor for this
+  origin, the record's). A stale approver below an existing local floor
+  changes nothing.
 - **The secret stays in Rust,** as `JoinLink` does on `ju5-link-native`: drawn
   in Rust, shown to Swift only as the finished link text for the QR and the
   pasteboard, wiped when the request ends.
-- **Approver side.** The approve screen of `ju5-link-native` gains this link
-  kind. With M2 of #897 ("no confirm tap"), scanning answers at once: the
-  answer is public data.
+- **Approver side.** The approve screen of `ju5-link-native` gains the
+  `#app-anchor=` kind. With M2 of #897 ("no confirm tap"), scanning answers
+  at once, because the answer is only the public `anchor_record` and grants
+  nothing. An anchor link that carries any offer field is refused.
 - **Where the anchor lives.** A Keychain item of the app,
-  `WhenUnlockedThisDeviceOnly`, not synchronizable, no access group, holding
-  the anchor, the saved roster copy and the floor (`TabRoster::saved`). The
-  server cannot clear it, unlike a browser's site data. Deleting the app
-  loses it; reinstalling asks for a link again. iOS may keep Keychain items
-  across a reinstall; the app treats a found item as valid only if its
-  deployment matches the signed-in server, and verifies it like any saved
-  copy.
+  `WhenUnlockedThisDeviceOnly`, not synchronizable, no access group, keyed
+  by the server's canonical origin (the one the person typed once, D500, and
+  that `PersonSession` already stores), holding that origin, the anchor, the
+  saved roster copy and the floor (`TabRoster::saved`). The item is found by
+  origin, never by a deployment ID the server reports. For the same origin, a
+  roster with another deployment or genesis is a **fork warning** and refuses
+  terminals; it never makes the app forget its anchor and fall back to
+  "set up".
+- **The server can't wipe it.** Sign-in state and anchor state are separate.
+  A 401 or a sign-out clears the session cookie only
+  (`NativeConsole.swift:371-374` today calls `clearSession()`; U8-4 keeps
+  that function away from the anchor, floor and device key). Only the
+  person's own "Forget this server" in the app removes them. Deleting the
+  app loses them; iOS may keep Keychain items across a reinstall, and a
+  found item is verified like any saved copy.
 - **Keeping it fresh.** On each foreground and before each lease, the app
-  fetches `POST /auth/roster {after}` and runs `TabRoster::open` with the
-  saved copy. The floor only rises. A fork (another genesis digest) or a
-  newer generation that fails to verify warns; there is no "not checked"
-  line (D498, 2026-12-11).
+  fetches `POST /auth/roster {after}`, looping while a page holds the full
+  `ROSTER_PAGE` (256) changes (`crates/infraternal-server/src/auth/roster.rs:30-33`),
+  and runs `TabRoster::open` with the saved copy. Roster pages get their own
+  response cap (4 MiB); today's `ConsoleNetwork.post` caps every reply at
+  16 KiB (`NativeConsole.swift:105-113`), which a roster page exceeds. Auth
+  and lease replies keep 16 KiB. The floor only rises. A fork or a newer
+  generation that fails to verify warns; there is no "not checked" line
+  (D498, 2026-12-11).
 
-**When the app also needs a device key (U12).** The same link carries the
-app's composite public key as a join-link §5 offer of kind `Device`, and the
-approver's answer adds it to the roster in the same step (D501: apps, the CLI
-and the extension may approve an add). Whether device joins use the link
-scheme is the owner's open Q-U5DEV (D498); for the apps it is morning
-question A2, default yes, because D498 already removed words. Until it is
-answered, the slice that builds the link (U8-5) carries the anchor only, and
-the device-key half lands in U8-6.
+**When the app also needs a device key (U12): a separate join link.**
+Adding a key grants authority (it can sign opens as the person), so it never
+rides the no-tap anchor answer. It is the join-link contract's own flow with
+kind `Device`:
+
+- The new app shows `<origin>/#join=<code>&k=<b64u(s)>` and sends the
+  contract's offer (installation ID, the composite public key's digest, kind
+  `Device`, mode) with `HMAC(s, offer)` (join-link §5, §6).
+- The approver checks the offer tag, then shows an **Approve** step that
+  names what is being added ("Add {name}, an iPhone app, to your devices?").
+  No add happens on scan alone.
+- Its answer is the contract's tag over `offer ‖ its verified anchor ‖
+  origin_digest` (D498), plus the signed roster change that adds the
+  `Device` record with `owner` (U5 IFR2). The new app pins the anchor only
+  when that tag checks, and then adopts it by the four rules above.
+- So a person setting up an app after U8-6 scans **one** link (`#join=`),
+  which both anchors and enrols; `#app-anchor=` stays for anchor-only use
+  before U8-6 and for apps whose device key is already listed.
+- Whether device joins use the link scheme is the owner's open Q-U5DEV
+  (D498); for the apps it is morning question A2, default yes, because D498
+  already removed words. Until it is answered, U8-5 builds the anchor link
+  only and the join half lands in U8-6.
 
 ### 3.4 The app's device key
 
@@ -219,16 +287,30 @@ the device-key half lands in U8-6.
   is randomized and never byte-equal to the Rust signer. The owner's pending
   JSWIFT signer pick may change the library later; until then nothing else is
   linked.
-- **At rest.** The seed is stored in the Keychain,
-  `WhenUnlockedThisDeviceOnly`, not synchronizable, encrypted to a Secure
-  Enclave P-256 key-agreement key (ECIES with the enclave key), so a Keychain
-  copy taken off the device is useless. The enclave key is made with no user
-  presence flag: D491 Q3 signs each open with no tap. Morning question A3
-  asks about Macs without an enclave.
-- **In use.** Unwrapped on the first open after the app comes to the
-  foreground, expanded in Rust, kept in a `Zeroizing` buffer while the app is
-  active, wiped when the scene leaves `.active`. Swift never holds the seed:
-  the ECIES output goes straight into a Rust call that takes ownership.
+- **At rest.** The seed is sealed in Rust with AES-256-GCM under a key
+  derived (HKDF) from an ECDH between a Secure Enclave P-256 key and a
+  one-time P-256 key made at sealing. The sealed seed, the one-time public
+  key and the enclave key's handle (`dataRepresentation`) are Keychain items,
+  `WhenUnlockedThisDeviceOnly`, not synchronizable, no access group. A
+  Keychain copy taken off the device is useless without that enclave. The
+  enclave key is made with no user presence flag: D491 Q3 signs each open
+  with no tap. Morning question A3 asks about Macs without an enclave.
+- **In use.** On the first open after the app comes to the foreground, Swift
+  asks the enclave for the ECDH shared secret
+  (`SecKeyCopyKeyExchangeResult`) and passes those 32 bytes into a Rust call
+  that derives the key, opens the seed and expands the signing key into a
+  `Zeroizing` buffer. Swift never holds the seed. The shared secret is the
+  only secret Swift touches: it lives in one `Data` that is overwritten with
+  zeros (`resetBytes` inside `withUnsafeMutableBytes`) right after the call,
+  before it is dropped. The expanded key is wiped when the app leaves the
+  foreground (§3.7).
+- **Builds without an enclave or entitlements.** The Simulator has no
+  enclave, and an unsigned or ad-hoc Mac build gets `errSecMissingEntitlement`
+  from the data-protection Keychain. Those builds (Debug and test only) use a
+  software P-256 key, as `ios/Tunnel/DeviceIdentity.swift:8-14` already does
+  for the Simulator, and are marked so in device details. A Release build
+  that can't reach the enclave or the Keychain makes no key and shows the
+  local refusal (§3.5); it never stores the seed in plain.
 - **Not in the extension.** The packet tunnel extension keeps its own P-256
   key for enrolment and TLS. The terminal key lives in the app process,
   because terminals run there.
@@ -259,7 +341,8 @@ never reaches copy; an unknown value is `unavailable`.
 | `no_private_route` | lease | "{device} can't open private terminals yet. It keeps trying." | 5 min, plus the immediate asks |
 | `unavailable`, network error, relay drop, PQ error other than the proof, `links_full` | lease or tunnel | "Can't reach {device} privately. Still trying." (a state icon in the pill, §4) | 2, 4, 8, 16, then 30 s |
 | `session_gone` | lease or tunnel | existing "Session ended" with "New shell" | none |
-| `account_unconfirmed`, `permission`, `host_memory_low`, `no_systemd`, `no_login`, `resource_unavailable` | lease or tunnel | the existing refusal copy, "device" wording | none |
+| `account_unconfirmed` | lease or tunnel | "This terminal started before the update. Open a new terminal on this device." (#893's line without "confirmed") | none |
+| `permission`, `host_memory_low`, `no_systemd`, `no_login`, `resource_unavailable` | lease or tunnel | the existing refusal copy, "device" wording | none |
 | `signer_unknown` | tunnel (U12) | "{device} doesn't know this app yet. Approve it from another of your devices." | none |
 | `roster_behind` | tunnel (U12) | the temporary state | backoff |
 | `device_unpinned`, `device_update_needed` | tunnel or lease (U12) | "{device} needs to re-join before it can open private terminals." / "{device} needs an update before it can open private terminals." | 5 min |
@@ -272,51 +355,70 @@ never reaches copy; an unknown value is `unavailable`.
   end and D436's separate agent land (#893 §7 items 4 and 5). This includes
   the Mac app opening a terminal on its own Mac.
 - **No `/v1/ws` terminal, ever.** `terminal_request()` and the terminal half
-  of `NativeConsole`'s socket are deleted (U8-4). Control traffic the apps
-  still need from `/v1/ws` (sessions, hosts, look, presence) keeps its own
-  socket with no terminal messages, as #893 keeps `/v1/ws` for actions and
-  events.
+  of `TerminalClient` are removed (§3.1.1). The control traffic the apps
+  still need from `/v1/ws` (sessions, devices, look, presence) runs on
+  `ControlClient`, which cannot encode a terminal frame, as #893 keeps
+  `/v1/ws` for actions and events.
 - **The S9 loop goes.** `NoPrivatePath` and its schedule from #893 S9 are
   replaced by the table above; the schedule function moves into the shared
   reason mapping.
 
 ### 3.7 Lifecycle
 
-**iPhone.**
-- **Foreground only.** Leases, relays and timers exist only while the scene
-  is `.active`, as today's `watch()` does. This mirrors D422's hidden tab.
-- **Leaving the foreground.** On `.inactive` the app does nothing (Control
-  Center, a notification banner, the app switcher peek). On `.background` it
-  takes one `beginBackgroundTask` and keeps terminals live for a short grace
-  (default 10 s, measured in U8-8), so a quick switch to copy something does
-  not reconnect. When the grace ends, or iOS calls the expiration handler, it
-  sends a WebSocket close on every relay, frees the Rust links, wipes the
-  signing key, ends the task. Shells keep running on the devices; each window
-  keeps its `session_id`.
-- **A suspended or killed app** that never sent the close: the server relay
-  gets a ping (U8-3, BUILD: 20 s ping, closed after 2 missed), so the
-  account's stream slot and the device's link are freed within about 60 s
-  instead of at the OS's TCP timeout.
-- **Coming back.** On `.active` every visible window reconnects at once, in
-  parallel: roster refresh (one request, shared), then an attach lease per
-  window. The device's `MAX_PQ_IN_FLIGHT = 2` serialises the PQ replies; with
-  many windows on one device, the window on screen goes first.
+Today one `.task(id: phase == .active)` runs `watch()` and `monitorPath()`
+for both apps (`NativeConsole.swift:730-735`, `ios/App/PhoneConsole.swift:322-327`),
+so any change of `scenePhase` cancels the terminal at once. U8-4 replaces it
+with one driver per platform.
+
+**iPhone** (`onChange(of: scenePhase)`):
+- **Foreground only.** Leases, relays and timers exist only while the app is
+  in the foreground. This mirrors D422's hidden tab.
+- **`.inactive` does nothing** (Control Center, a notification banner, the
+  app switcher peek): terminals stay live.
+- **`.background`:** the app takes one `beginBackgroundTask` and keeps
+  terminals live for a short grace (default 10 s, measured in U8-8), so a
+  quick switch to copy something does not reconnect. When the grace ends, or
+  iOS calls the expiration handler, it sends a WebSocket close on every
+  relay, frees the Rust links, wipes the expanded signing key and ends the
+  task. Shells keep running on the devices; each window keeps its
+  `session_id`. A Keychain read that fails during this teardown because the
+  phone locked (`errSecInteractionNotAllowed`) is ignored: teardown reads
+  nothing from the Keychain.
+- **Back to `.active` within the grace:** the grace timer is cancelled, the
+  background task ended, and nothing reconnects.
+- **Back to `.active` after it:** every visible window reconnects at once,
+  in parallel: one shared roster refresh, then an attach lease per window.
+  The device's `MAX_PQ_IN_FLIGHT = 2` serialises the PQ replies; the window
+  on screen goes first.
+
+**Mac** (no `scenePhase` gating; a Mac window that loses focus is still in
+use):
+- Terminals stay live while the app runs, including in background, hidden
+  or minimised windows.
+- **System sleep** (`NSWorkspace.willSleepNotification`) closes every relay
+  cleanly and wipes the expanded signing key; **wake** (`didWakeNotification`)
+  reconnects visible windows at once and others when shown.
+- **Quit** (`NSApplication.willTerminateNotification`) closes every relay
+  before the process ends.
+- Screen lock does nothing.
+
+**Both:**
 - **Network changes.** `NWPathMonitor` (already in `monitorPath()`): a new
   path closes the relays that ran on the old one and reconnects at once,
   instead of waiting for TCP to fail. Offline: no attempts until a path is
   back.
 - **Timers.** No periodic timer, as in the tab: a one-shot deadline from Rust
   (`next_timer_ms`, the rekey and handshake retries), scheduled with
-  tolerance so iOS can coalesce it. No WireGuard keepalive: the relay is TCP,
-  and the device needs none (`browser_peers.rs:563-567`).
-
-**Mac.**
-- Terminals stay live while the app runs, including in hidden or minimised
-  windows (a Mac app is expected to keep its state).
-- **System sleep** (`NSWorkspace.willSleepNotification`) closes every relay
-  cleanly; **wake** (`didWakeNotification`) reconnects visible windows at
-  once and others when shown. Screen lock does nothing.
-- The same `NWPathMonitor` rule applies.
+  tolerance so the OS can coalesce it. No WireGuard keepalive: the relay is
+  TCP, and the device needs none (`browser_peers.rs:563-567`).
+- **A suspended or killed app** that never sent the close: the server relay
+  gets an **idle-only** ping (U8-3, BUILD): only after 120 s with no frame in
+  either direction, reset by any frame, so a busy terminal never sees one;
+  the stream closes after 2 unanswered pings. Today `WsByteStream` drops
+  `Pong` (`crates/infraternal-server/src/browser_mesh.rs:1655`); U8-3 counts
+  it. A dead client's slot and device link are freed within about 6 min
+  instead of at the OS's TCP timeout. 120 s matches the rekey check, so an
+  idle foreground terminal still wakes at most about once per 120 s (§6).
 
 ### 3.8 What U8 removes
 
@@ -347,9 +449,15 @@ shell preview before it ships. The sentences reuse #893's and #895's, with
   devices, or paste the link there." On the Mac, the same sheet as a window
   sheet. The QR code is rendered with Core Image's built-in generator; no new
   dependency.
-- **Words.** "device", never "host" or "machine". `{device}` is the device's
-  name, or "this device". No "check", "verify" or "confirm" in a terminal
-  state (#893's `page-rules` rule, applied to the Swift strings by a test).
+- **Words.** "device", never "host", "machine" or "server" in a terminal
+  state. `{device}` is the device's name, or "this device". No "check",
+  "verify" or "confirm" in a terminal state (#893's `page-rules` rule). A
+  Swift test checks every string in the terminal-state table and in
+  `NativeConsole`'s status lines. Today's lines that fail it are reworded in
+  U8-4: "Check your last input. The server didn't confirm it."
+  (`NativeConsole.swift:721`) becomes "Your last input may not have reached
+  {device}." and the two "Server" lines (`:644`, `:689`) say "device" or are
+  removed with the `/v1/ws` terminal.
 - **Haptics and motion.** The state icon changes with the shared ease-out
   (at most 300 ms). No haptic on reconnects; a light haptic when the setup
   sheet completes.
@@ -361,6 +469,10 @@ shell preview before it ships. The sentences reuse #893's and #895's, with
 | Failure | What happens | Never |
 |---|---|---|
 | No anchor, anchor deleted, Keychain item unreadable | `unverified`, no lease | ask `/v1/mesh/browser-pin` or use any server-named key |
+| 401 or sign-out from the server | the session cookie is cleared; anchor, floor and device key stay | delete the anchor, floor or key |
+| Same origin, the server reports another deployment or genesis | fork warning, terminals refused | treat it as "no anchor" and offer setup |
+| Anchor answer whose head at `pin.generation` is not `pin.head`, or below the local floor | refused, or the local floor kept | adopt a lower floor |
+| Device-join link scanned | the approver shows Approve with the name; nothing is added without the tap | add a key on scan |
 | Saved roster below the floor, tampered, or another genesis | fork warning; terminals refused | lower the floor or adopt the new genesis |
 | Roster fetch fails or is withheld | the saved copy is used as is; a device added after it stays `unverified` until a fetch succeeds | treat "no answer" as "no change" for a device not in the copy |
 | Device's PQ proof fails against the pinned key | identity stop, no retry | retry the same lease or fall back |
@@ -385,7 +497,7 @@ Nothing here is measured yet.
 | Signing, per open (after U12) | hidden under the WireGuard round trip. Rust composite sign on the Mac: p50 191 µs, p99 891 µs (JSWIFT, rust-sig); enclave unwrap of the seed once per foreground | std Mac VM; iPhone once a signing identity is unlocked |
 | Rust memory per terminal | at most 256 KiB steady (one `Tunn` is 4.6 to 4.8 KB, `REPORT.md:180-187`; the reassembler buffer is the rest); 0 after close | `phys_footprint` on the Simulator and the Mac at 1, 3 and 6 terminals |
 | Background | 0 timers, 0 sockets, 0 wakeups after the grace | Instruments energy log on the Simulator; `powermetrics` on the Mac |
-| Foreground idle terminal | at most one wakeup per 120 s per terminal (the rekey check) | same |
+| Foreground idle terminal | at most one wakeup per 120 s per terminal (the rekey check; the server's idle ping fires on the same 120 s idle window, so the two coincide or the ping is skipped by the rekey's traffic) | same |
 | App size | report the stripped arm64 delta of client-ffi with the browser peer. `infraternal-sig` and libcrux are new to the app's static library; JSWIFT measured rust-sig alone at +590 KB on iOS | `scripts/ios/build-xcframework` `sizes.txt`, before and after |
 
 If 6 terminals regress latency or memory past the base, per-device
@@ -418,6 +530,16 @@ Each must start no lease, open no `/v1/ws` socket and show the stated state.
 | Seed item copied to another app's Keychain (Simulator) | unwrap fails; the app asks to be set up again |
 | Swift-side API surface | no function returns a private key, seed, preshared key or `s` (a client-ffi test over the UniFFI exports) |
 | After U12: no `Device` record | the local refusal, 0 leases |
+| Server answers 401 | session cleared; anchor, floor and key intact; signing in again to the same origin with a lower generation or another genesis is refused |
+| Anchor answer with the right genesis but a different head at `pin.generation` | refused |
+| Stale approver: record generation below the app's intact local floor | local floor kept |
+| `#app-anchor=` link answered with the browser label; `#anchor=` link answered with the app label | refused on the new side |
+| An anchor link carrying an offer field | refused by the approver |
+| `#join=` link with a bad offer tag | no Approve offered |
+| `#join=` link scanned, Approve not tapped | no roster change |
+| A `ControlClient` asked to encode `AttachTerm`, `Input` or `ssh.session.open` | impossible by type; a test over the encoder's frames |
+| `TunnelTerminal` receives a close with server text | only the allowlisted reason reaches the event |
+| Roster longer than one page (300 changes) | the app loops pages and verifies; a 16 KiB-capped reply is never used for roster pages |
 
 ### 7.2 Other tests
 
@@ -449,11 +571,11 @@ checks only.
 |---|---|---|---|---|
 | U8-0 | `contracts/first-anchor.md` reserves the app label (with #897 FA1); `untrusted-server.md` §5.1 "Native clients" row points here | this paper green | `scripts/verify` docs and sleeps rows | hd01 |
 | U8-1 | browser peer native: `pq::Initiator` (WebAssembly wrapper on top of it), relay framing in Rust, transcript kept; Apple targets build | #893 landed | `cargo test -p infraternal-browser-peer`; vectors byte-equal; WebAssembly size within the budget; `cargo check` for aarch64-apple-ios, -ios-sim and -darwin; ios-dependency-guard (no ring) | build-std |
-| U8-2 | client-ffi `MeshTerminal`: lease build and parse, typed `MeshRefusal`, relay, PQ, WireGuard, `TerminalClient` inside, roster-only gate, request recorder; `AppRoster` over `TabRoster` with saved copy and floor | U8-1 | client-ffi tests incl. §7.1 rows that need no Swift; `scripts/verify fast` | build-std |
-| U8-3 | server: relay WebSocket ping and close after 2 missed; a native lease test (Origin + cookie from a native session) | #893 S4/S5 | server tests: killed client frees the slot in 60 s; native lease accepted, wrong Origin refused | build-std |
-| U8-4 | Swift: `NativeConsole` on `MeshTerminal` for iPhone and Mac; Keychain anchor store; lifecycle §3.7; reason table and copy; `terminal_request` and S9's loop deleted | U8-2, U8-3, the D452 grill of the states | XCFramework build; Swift unit tests; UI tests with the mock; screenshots from a Release build at 393 pt and on the Mac attached to #899 | std, mac01 |
-| U8-5 | first anchor for the apps: "Set up this app" sheet (new app side) and the approver answering app links (extends `ju5-link-native`) | #897 FA1 to FA3, `ju5-link-native` landed | vectors; tag, label and shape negatives; e2e "fresh app ends anchored by a CLI paste"; screenshots | build-std, std |
-| U8-6 | device key: seed, enclave wrap, Keychain, Rust signer; the offer of kind `Device` in the link; the add on the approver | A2, A3, U5 device part (`owner` on `Device` records) | key-at-rest negatives; the add verified by the device's roster code | std, build-std |
+| U8-2 | client-ffi: the `TerminalClient` split (§3.1.1) into `ControlClient` and `TunnelTerminal`; `MeshTerminal` (lease build and parse, typed `MeshRefusal`, relay, PQ, WireGuard, roster-only gate, request recorder); `AppRoster` over `TabRoster` with saved copy, floor, page loop and #897's arrival rules | U8-1 | client-ffi tests incl. §7.1 rows that need no Swift; `scripts/verify fast` | build-std |
+| U8-3 | server: idle-only relay ping (120 s idle, close after 2 missed, `Pong` counted); a native lease test (Origin + cookie from a native session) | #893 S4/S5 | server tests: a silent client frees its slot within 6 min; a busy stream never pinged; native lease accepted, wrong Origin refused | build-std |
+| U8-4 | Swift: `NativeConsole` on `ControlClient` and `MeshTerminal` for iPhone and Mac; Keychain anchor store keyed by origin, kept across 401; roster page cap; lifecycle drivers §3.7; reason table and copy, old strings reworded; `terminal_request` and S9's loop deleted | U8-2, U8-3, the D452 grill of the states | XCFramework build; Swift unit tests; UI tests with the mock; screenshots from a Release build at 393 pt and on the Mac attached to #899 | std, mac01 |
+| U8-5 | first anchor for the apps: "Set up this app" sheet with `#app-anchor=` (new app side) and the approver answering it (extends `ju5-link-native`) | #897 FA1 to FA3 and FA5 (CLI approver), `ju5-link-native` landed | vectors; tag, label, kind and shape negatives; e2e "fresh app ends anchored by an app scan" and, with FA5, "by a CLI paste"; screenshots | build-std, std |
+| U8-6 | device key and join: seed sealed in Rust under an enclave ECDH, Keychain items, Rust signer; the `#join=` link with a `Device` offer; the approver's Approve step and signed add | A2, A3, U5 device part (`owner` on `Device` records), the join-link contract's `Device` kind | key-at-rest negatives; no add without the tap; the add verified by the device's roster code | std, build-std |
 | U8-7 | signed opens in the apps | #895 S1, S3; U8-6 | #895 §11.1 rows that apply to a client; pipelined `terminal.prove` | build-std, std |
 | U8-8 | measurements of §6 | U8-4 (U8-7 for signing) | numbers on #899 as baselines with top consumers | std perf harness, Mac VM |
 | U8-9 | docs: `ARCHITECTURE.md` mesh section, user terminal pages for the apps | U8-4 | docs rows | hd01 |
@@ -516,3 +638,14 @@ hardware numbers; the right background grace; whether `SecureEnclave.P256`
 key agreement works with no user presence from a scene that just became
 active; which Macs supported by the app lack an enclave; whether iOS keeps
 the app's Keychain items across a delete and reinstall on today's release.
+
+## 11. Review
+
+- **Neon r1 (2026-12-11): RED.** DESIGN P1: the device-key add rode the
+  no-tap anchor answer; the link carried no kind; the anchor was found by a
+  server-reported deployment and could be wiped by a 401; `TerminalClient`
+  mixed control and terminal traffic. DESIGN P2: #897's head rule and max
+  floor, the relay ping against the wakeup budget, per-platform lifecycle.
+  BUILD: roster pages, Swift-side secret handling, copy test scope. All fixed
+  in r2 (§3.1.1, §3.3, §3.4, §3.7, §4, §5, §7.1, §8). Evidence:
+  `~/.cache/codex-scratch/JU8-PLAN/evidence/review-r1.md`.
