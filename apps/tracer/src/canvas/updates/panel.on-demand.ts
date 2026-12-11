@@ -19,6 +19,7 @@
  */
 import { createKeyValueList, type KeyValueRow } from "../../../../../packages/ui/src/kv-list";
 import { createSettingRow } from "../../../../../packages/ui/src/setting-row";
+import { createButton } from "../../../../../packages/ui/src/button-label";
 import { heading } from "../../../../../packages/ui/src/settings-panels";
 import type { SettingValue, ValueSpec } from "../../../../../packages/ui/src/setting-value";
 import { mountConfirmTip } from "../../../../../packages/ui/src/tooltip";
@@ -38,11 +39,7 @@ const HISTORY_SHOWN = 8;
 
 /** Makes a button of the shared button style with a plain verb as its label. */
 function button(label: string, kind: "primary" | "secondary"): HTMLButtonElement {
-  const b = el("button", "ui-button cl-up-button");
-  b.type = "button";
-  b.dataset.button = kind;
-  b.textContent = label;
-  return b;
+  return createButton(label, kind, "cl-up-button");
 }
 
 /** Draws the Updates window into `pane`. Returns the cleanup. */

@@ -1249,7 +1249,7 @@ async fn device_packet_flows_keep_their_relay_when_control_disconnects() {
     proxy.paused.store(false, Ordering::Release);
     let peer =
         infraternal_mesh_node::relay_peers::label(infraternal_mesh_node::policy::model::NodeId(2));
-    tokio::time::timeout(Duration::from_secs(15), async {
+    let answered = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             a_flow
                 .submit_packets(vec![tcp(true, 0x18, 143, 201, b"probe return")])
@@ -1266,8 +1266,11 @@ async fn device_packet_flows_keep_their_relay_when_control_disconnects() {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
     })
-    .await
-    .expect("replacement relay paths must receive a fresh direct probe answer");
+    .await;
+    assert!(
+        answered.is_ok(),
+        "replacement relay paths must receive a fresh direct probe answer"
+    );
 
     tokio::join!(left.shutdown(), right.shutdown());
     drop(a);

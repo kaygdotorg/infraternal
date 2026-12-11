@@ -187,7 +187,6 @@ test("shared secondary and disabled text tokens pass on page, card, and default 
   for (const [id, theme] of Object.entries(THEMES)) {
     const surfaces = [["page", theme.bg], ["card", cardSurface(theme)]] as const;
     const secondary = oklabMix(theme.fg, theme.bg, 0.8);
-    const disabledFill = oklabMix(theme.fg, theme.bg, 0.12);
     for (const [surfaceName, surface] of surfaces) {
       const secondaryRatio = contrast(secondary, surface);
       expect(secondaryRatio, `${id}: --ui-text-secondary on ${surface}`).toBeGreaterThanOrEqual(4.5);
@@ -203,19 +202,28 @@ test("shared secondary and disabled text tokens pass on page, card, and default 
       const secondaryButtonRatio = contrast(theme.fg, secondaryFill);
       expect(secondaryButtonRatio, `${id}: secondary button text on its 6% fill over ${surface}`).toBeGreaterThanOrEqual(4.5);
       if (id === "ink" || id === "paper") addRatio(id, `${surfaceName} button fill ${secondaryFill}`, "secondary button label", secondaryButtonRatio);
+      // A disabled button (styles.css, #853) has no fill: its label is `--fg-2` straight on the surface, and its 1 px edge is
+      // `--fg-3` against the surface around it. The label is text (4.5:1); the edge is a control boundary (3:1). It used to be
+      // `--fg` on a 12% fill, which the stylesheet then faded by opacity, so the token passed while the page did not.
+      const disabledRatio = contrast(theme.fg2, surface);
+      expect(disabledRatio, `${id}: disabled label --fg-2 on ${surface}`).toBeGreaterThanOrEqual(4.5);
+      if (id === "ink" || id === "paper") addRatio(id, `${surfaceName} ${surface}`, "disabled label", disabledRatio);
+      const edgeRatio = contrast(theme.fg3, surface);
+      expect(edgeRatio, `${id}: disabled edge --fg-3 against ${surface}`).toBeGreaterThanOrEqual(3);
+      if (id === "ink" || id === "paper") addRatio(id, `${surfaceName} ${surface}`, "disabled edge", edgeRatio);
     }
-    const disabledRatio = contrast(theme.fg, disabledFill);
-    expect(disabledRatio, `${id}: disabled text on its shared 12% fill`).toBeGreaterThanOrEqual(4.5);
-    if (id === "ink" || id === "paper") addRatio(id, `disabled fill ${disabledFill}`, "disabled label", disabledRatio);
   }
   for (const id of ["ink", "paper"] as const) {
     const theme = THEMES[id]!;
     const glass = glassFor(theme, DEFAULT_CARD);
     const backdrop = themedBackdrop(theme);
-    const disabledFill = oklabMix(glass.colours.fg!, theme.bg, 0.12);
-    const disabledRatio = contrast(glass.colours.fg!, disabledFill);
-    expect(disabledRatio, `${id}: disabled text on glass`).toBeGreaterThanOrEqual(4.5);
-    addRatio(id, "disabled button fill over glass", "disabled label", disabledRatio);
+    // On glass the disabled label is the solved `fg2` and its edge the solved `fg3`, both over the bare glass.
+    const disabledRatio = worstRatio(glass.colours.fg2!, hexToRgb(glassTint(theme)), glass.alpha, backdrop);
+    expect(disabledRatio, `${id}: disabled label over glass`).toBeGreaterThanOrEqual(4.5);
+    addRatio(id, "glass over themed backdrop", "disabled label", disabledRatio);
+    const edgeRatio = worstRatio(glass.colours.fg3!, hexToRgb(glassTint(theme)), glass.alpha, backdrop);
+    expect(edgeRatio, `${id}: disabled edge over glass`).toBeGreaterThanOrEqual(3);
+    addRatio(id, "glass over themed backdrop", "disabled edge", edgeRatio);
     for (const { role, need = 4.5 } of glassRoles(theme)) {
       // The disabled button's 11% foreground wash is the same fill state as `chip` in glassFills.
       const colour = glass.colours[role]!;

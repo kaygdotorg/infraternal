@@ -192,6 +192,35 @@ export async function fetchNodePin(
   return { nodeHostId, nodeIdentity };
 }
 
+/**
+ * The node identity pins one page or one extension worker has seen, by host (D449 interim, #580, #784).
+ *
+ * The first pin for a host wins for the life of its holder: a tab keeps it until it reloads, the extension's worker
+ * until the browser stops it. A later answer can never swap a node key under a terminal, and a reconnect needs no new
+ * pin request (owner, Q-EXT3). Asks that overlap share one fetch. A failed fetch is forgotten, so the next ask tries
+ * again. The keys are public; nothing here is secret.
+ */
+export class FirstPins {
+  /** The kept pin, or the fetch in flight, for each key. */
+  readonly #pins = new Map<string, Promise<NodePin>>();
+
+  /**
+   * The pin kept for `key`, or the one `fetchPin` gets when there is none yet. `key` names everything the pin depends
+   * on: the host, and for a holder that serves more than one server, the server too.
+   */
+  get(key: string, fetchPin: () => Promise<NodePin>): Promise<NodePin> {
+    let pin = this.#pins.get(key);
+    if (!pin) {
+      pin = fetchPin();
+      this.#pins.set(key, pin);
+      pin.catch(() => {
+        if (this.#pins.get(key) === pin) this.#pins.delete(key);
+      });
+    }
+    return pin;
+  }
+}
+
 /** Non-secret performance and memory telemetry for an active browser mesh peer tunnel. */
 export interface MeshPeerMetrics {
   /** Time spent fetching the signed lease from the server in milliseconds. */
@@ -259,6 +288,23 @@ export interface MeshPeerOptions {
    * open with that same error, at once. Used instead of the two fields above.
    */
   nodePin?: Promise<NodePin>;
+}
+
+/**
+ * The WebSocket address of the relay named by a lease reply's `relay_path`, on `serverOrigin`.
+ *
+ * The path is resolved against the server that issued the lease and must stay on its scheme, host and port: a reply
+ * that names another place is refused, so a lease (and the one-time secret revealed after it) never goes anywhere but
+ * the server it came from (#784 U7a review). `https` becomes `wss` and `http` becomes `ws`.
+ */
+export function relaySocketUrl(relayPath: string, serverOrigin: string): string {
+  const server = new URL(serverOrigin);
+  const relay = new URL(relayPath, server);
+  if (relay.origin !== server.origin || (relay.protocol !== "https:" && relay.protocol !== "http:")) {
+    throw new Error("Browser mesh lease names a relay on another server");
+  }
+  relay.protocol = relay.protocol === "https:" ? "wss:" : "ws:";
+  return relay.toString();
 }
 
 /**
@@ -972,9 +1018,7 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
 
     // 2. Connect to the WSS relay: lease admission, Link, post-quantum exchange, WireGuard handshake.
     const relayStart = performance.now();
-    const relayHttpUrl = new URL(leaseData.relay_path, origin || location.href);
-    relayHttpUrl.protocol = relayHttpUrl.protocol === "https:" ? "wss:" : "ws:";
-    ws = new WebSocket(relayHttpUrl.toString());
+    ws = new WebSocket(relaySocketUrl(leaseData.relay_path, origin || location.origin));
     ws.binaryType = "arraybuffer";
 
     const key = localKey;

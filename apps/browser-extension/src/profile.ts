@@ -99,7 +99,7 @@ export async function saveProfile(profile?: Profile, signal?: AbortSignal): Prom
 }
 
 /** Bind the action, deployment, single-use ticket and exact request body to the installation key. */
-export async function sign(profile: Profile, origin: string, action: "redeem" | "lease", ticket: string, body: string): Promise<string> {
+export async function sign(profile: Profile, origin: string, action: "redeem" | "pin" | "lease", ticket: string, body: string): Promise<string> {
   await loadSigner();
   const { wrapKey, nonce, ciphertext } = profile.key;
   const seed = new Uint8Array(await crypto.subtle.decrypt({

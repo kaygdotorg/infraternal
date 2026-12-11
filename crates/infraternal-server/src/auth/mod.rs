@@ -62,8 +62,13 @@ mod passkey_domain;
 /// Account retirement and durable host login cleanup.
 #[cfg(feature = "remote")]
 mod people_removal;
-pub(crate) use extension_profiles::{ExtensionProfileRoute, extension_profile_route};
-pub(crate) use http::{AdmittedBrowserSession, refresh_api_cookie};
+#[cfg(test)]
+pub(crate) use extension_profiles::test_extension_proof;
+pub(crate) use extension_profiles::{
+    ExtensionProfileRoute, ExtensionRelay, TerminalUse, extension_profile_route,
+    extension_profile_scope, extension_proof_headers_well_formed,
+};
+pub(crate) use http::{AdmittedBrowserSession, no_store, refresh_api_cookie};
 pub use passkey_domain::PasskeyDomainRefusal;
 /// The signed-in browser's push notification routes (#770).
 mod push_settings;

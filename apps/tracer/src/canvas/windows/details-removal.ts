@@ -22,6 +22,7 @@
  */
 import { EASE_OUT } from "../../../../../packages/ui/src/motion";
 import { triggeredByKeyboard } from "../../../../../packages/ui/src/input-source";
+import { setButtonLabel } from "../../../../../packages/ui/src/button-label";
 import type { RemovalOutcome } from "../context";
 
 /** Whether the machine can be reached for removal right now: `offline` still allows it (the uninstall waits), `gone` does not. */
@@ -92,8 +93,8 @@ export function createRemovalFoot(action: DetailsAction): RemovalFoot {
   const keep = ask.querySelector<HTMLButtonElement>("[data-keep]")!;
   const yes = ask.querySelector<HTMLButtonElement>("[data-yes]")!;
   question.textContent = `Remove ${action.subject}?`;
-  keep.textContent = "Keep";
-  yes.textContent = "Remove";
+  setButtonLabel(keep, "Keep");
+  setButtonLabel(yes, "Remove");
   root.append(row, ask);
 
   let phase: Phase = "row";
@@ -135,7 +136,7 @@ export function createRemovalFoot(action: DetailsAction): RemovalFoot {
     if (phase !== "asking") return;
     phase = "row";
     say("");
-    yes.textContent = "Remove";
+    setButtonLabel(yes, "Remove");
     row.hidden = false;
     ask.hidden = true;
   }
@@ -165,7 +166,7 @@ export function createRemovalFoot(action: DetailsAction): RemovalFoot {
     if (phase !== "asking") return;
     phase = "row";
     say("");
-    yes.textContent = "Remove";
+    setButtonLabel(yes, "Remove");
     show(false, instant, true);
   };
   keep.addEventListener("click", () => back(triggeredByKeyboard()));
@@ -181,7 +182,7 @@ export function createRemovalFoot(action: DetailsAction): RemovalFoot {
     say("Removing…");
     yes.disabled = true;
     keep.disabled = true;
-    yes.textContent = "Removing…";
+    setButtonLabel(yes, "Removing…");
     ask.setAttribute("aria-busy", "true");
     // A disabled button gives up the focus; the question itself keeps it, so the screen reader and the keyboard stay here.
     ask.focus({ preventScroll: true });
@@ -190,19 +191,19 @@ export function createRemovalFoot(action: DetailsAction): RemovalFoot {
       if (outcome.state === "removed" || outcome.state === "pending") {
         phase = "done";
         say(outcome.message);
-        yes.textContent = "Remove";
+        setButtonLabel(yes, "Remove");
       } else if ((action.status?.() ?? "ready") === "gone") {
         // It failed, but the host left the list meanwhile: nothing is left to try again, so the answers stay disabled.
         phase = "done";
         say(`${action.subject} is already removed.`);
-        yes.textContent = "Remove";
+        setButtonLabel(yes, "Remove");
       } else {
         // Failed or never started: the reason stays in the panel, and the person may try again or keep the host.
         phase = "asking";
         say(outcome.message, true);
         yes.disabled = false;
         keep.disabled = false;
-        yes.textContent = "Try again";
+        setButtonLabel(yes, "Try again");
         yes.focus({ preventScroll: true });
       }
       foot.onOutcome?.(outcome);

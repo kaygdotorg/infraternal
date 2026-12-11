@@ -25,17 +25,16 @@
  * the extension's arrival started, already showed.
  */
 import { onExtensionPresent, requestBrowserProfile, type ProfileRequest } from "../../browser-extension/src/tab";
+import { readLinkRecord, RECORD_KEY, type LinkRecord } from "./browser-extension-link";
 import type { ExtensionActions, ExtensionController, ExtensionProblem, ExtensionState } from "./browser-extension-row";
+
+// The record now lives in `browser-extension-link.ts`, which terminals read too; the controller's tests name it here.
+export { RECORD_KEY };
 
 /** The path prefix of the server's profile routes (`extension_profiles.rs`). */
 const ROUTE = "/v1/mesh/browser-extension";
-/** Where this device remembers which browser it linked, and when. */
-export const RECORD_KEY = "infraternal.browser-extension";
 /** Where the unpacked build is explained: the docs page of this server (the zip is pinned to one server, so none is served). */
 export const STEPS_URL = "/docs/you/browser-extension/";
-
-/** What this device remembers about its link. */
-interface LinkRecord { id: string; at: number; browser: string }
 
 /** Everything the controller touches outside itself, so a unit test can stand in for the page. */
 export interface ConnectDeps {
@@ -109,12 +108,7 @@ export function createExtensionConnect(deps: ConnectDeps): ExtensionController &
     method: "POST", credentials: "same-origin", redirect: "error", cache: "no-store",
     signal: AbortSignal.timeout(8000), headers: { "content-type": "application/json" }, body: JSON.stringify(body),
   });
-  const record = (): LinkRecord | undefined => {
-    try {
-      const raw = objectOf(JSON.parse(deps.storage.getItem(RECORD_KEY) ?? "null"));
-      return typeof raw?.id === "string" && typeof raw.at === "number" && typeof raw.browser === "string" ? { id: raw.id, at: raw.at, browser: raw.browser } : undefined;
-    } catch { return undefined; }
-  };
+  const record = (): LinkRecord | undefined => readLinkRecord(deps.storage);
 
   /** What the extension and the server say now, without showing it: missing, ready, connected or an error. */
   const probe = async (): Promise<ExtensionState> => {

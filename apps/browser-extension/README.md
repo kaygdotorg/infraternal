@@ -1,8 +1,12 @@
 # Browser extension peer
 
 J1601 defines the extension side of the account peer in [#580](https://git.kayg.org/kayg/infraternal/issues/580).
-The target machine ends the tunnel. The current build refuses terminal
-admission until the shared engine and terminal caller connect to the extension.
+The host ends the tunnel. For one terminal, the worker pins the host's key and
+asks for a lease, both signed with the installation key and the tab's one-use
+ticket. It then runs the packaged browser peer WASM over the server's
+ciphertext-only relay (`src/opener.ts`, #784 U7a). The server routes it needs
+(U7a-1) and the tab's caller (U7a-3) land separately. Until both are there, an
+open is refused and the terminal stays on its server connection.
 
 ## Build
 

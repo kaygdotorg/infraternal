@@ -25,7 +25,9 @@ scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
 (cd "$root/apps/tracer" && bun install --frozen-lockfile >&2 && TRACER_DIST="$scratch/web" bun run build >&2)
 [[ -f "$scratch/web/index.html" ]] || { printf 'the web build has no index.html\n' >&2; exit 1; }
-(cd "$root/apps/browser-extension" && bun run build.ts --server "$scratch/extension" >&2)
+# The extension's signer WASM is always built here from this checkout: a folder named in the
+# environment (a developer's shortcut for local builds) must never reach the signed release tar.
+(cd "$root/apps/browser-extension" && env -u INFRATERNAL_EXTENSION_SIGNATURE_ASSETS bun run build.ts --server "$scratch/extension" >&2)
 mkdir "$scratch/web/downloads"
 for browser in chromium firefox; do
     package="infraternal-browser-extension-$browser.zip"

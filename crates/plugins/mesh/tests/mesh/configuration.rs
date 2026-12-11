@@ -532,7 +532,8 @@ fn revoking_a_node_grant_removes_its_name_from_the_next_snapshot_and_chunk() {
     assert_eq!(removed_names, [NodeId(3).0]);
 }
 
-#[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+/// A DNS query for `name` in wire form, for the agent-side answer tests above.
+#[cfg(all(feature = "agent", feature = "mesh-dns", target_os = "linux"))]
 fn query(name: &str) -> Vec<u8> {
     let mut wire = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
     for label in name.split('.') {

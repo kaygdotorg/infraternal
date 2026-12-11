@@ -77,7 +77,7 @@ pub fn writer_id(client_key: &[u8; 32], session: Uuid) -> u32 {
 
 /// A fixed refusal that is also logged: it carries nothing the client sent.
 fn refused(reason: &'static str) -> io::Error {
-    eprintln!("Direct terminal refused: {reason}");
+    infraternal_plugin_api::log_line!("Direct terminal refused: {reason}");
     io::Error::new(io::ErrorKind::PermissionDenied, reason)
 }
 
@@ -191,7 +191,10 @@ impl Terminals {
             )
             .await
             .inspect_err(|error| {
-                eprintln!("Direct terminal open failed: {:?}", error.kind());
+                infraternal_plugin_api::log_line!(
+                    "Direct terminal open failed: {:?}",
+                    error.kind()
+                );
             })
         })
         .await?;

@@ -440,7 +440,10 @@
   transition: background-color var(--t-press) var(--ease-out), border-color var(--t-press) var(--ease-out), color var(--t-press) var(--ease-out), transform var(--t-press) var(--ease-out);
 }
 .sh-root .ui-btn:active:not(:disabled) { transform: scale(var(--ui-press-scale, 0.97)); }
-.sh-root .ui-btn:disabled { opacity: 0.45; cursor: default; }
+/* Disabled buttons use the shared disabled tokens (styles.css, TASTE 56, #853): the label at 4.5:1, the edge at 3:1, never
+   dimmed by opacity. A quiet button has no edge or fill when enabled, so it only changes its label colour. */
+.sh-root .ui-btn:disabled { color: var(--ui-disabled-text); cursor: default; }
+.sh-root :is(.ui-btn-primary, .ui-btn-secondary, .ui-btn-danger, .ui-btn-danger-quiet):disabled { border-color: var(--ui-disabled-edge); background: var(--ui-disabled-fill); }
 [data-focus-ring="on"] .sh-root .ui-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .sh-root .ui-btn-primary { background: var(--accent); color: var(--accent-fg, var(--bg)); }

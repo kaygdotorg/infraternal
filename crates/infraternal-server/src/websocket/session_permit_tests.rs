@@ -582,9 +582,15 @@ async fn a_mesh_open_records_its_account_so_a_named_account_person_can_reattach(
         .await
         .unwrap();
     let person = fixture.person.to_string();
-    let opened = browser_terminal(&fixture.state, &person, TOKEN, fixture.host, None)
-        .await
-        .unwrap();
+    let opened = browser_terminal(
+        &fixture.state,
+        &person,
+        &crate::auth::hash(TOKEN),
+        fixture.host,
+        None,
+    )
+    .await
+    .unwrap();
     assert!(opened.opens);
     assert_eq!(opened.account.as_deref(), Some("kayg"));
     let ends = fixture.hosts.grant_keys().ends();
@@ -603,7 +609,7 @@ async fn a_mesh_open_records_its_account_so_a_named_account_person_can_reattach(
     let attached = browser_terminal(
         &fixture.state,
         &person,
-        TOKEN,
+        &crate::auth::hash(TOKEN),
         fixture.host,
         Some(opened.session),
     )

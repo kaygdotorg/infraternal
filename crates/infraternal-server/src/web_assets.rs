@@ -97,7 +97,8 @@ async fn missing_file_is_not_found(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-/// Sets cache, framing and validator headers on every response from the file service.
+/// Sets cache, framing, type and validator headers on every response from the file service, and marks downloads as
+/// attachments.
 ///
 /// For a mutable file the service's own `Last-Modified` and `If-Modified-Since` handling is switched off (the file
 /// time is the same for every release, so it would always say "unchanged"), and its `ETag` is wrapped as
@@ -108,6 +109,8 @@ async fn headers(
     next: Next,
 ) -> Response {
     let immutable = immutable_name(request.uri().path());
+    // The extension packages under `/downloads/` are for saving and loading by hand, never for opening in the tab.
+    let download = request.uri().path().starts_with("/downloads/");
     // Taken out of the request so the file service never decides "not modified" on its (time, size) validators. A
     // chunk is fetched without validators in normal use (it is cached for a year), so answering it in full is fine.
     request.headers_mut().remove(header::IF_MODIFIED_SINCE);
@@ -145,6 +148,19 @@ async fn headers(
         HeaderValue::from_static("frame-ancestors 'none'"),
     );
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    // Every answer is read only as the type it is sent as, so a file in the bundle can never be taken for a script or
+    // a page by a browser that guesses types (#784). A download that exists is saved, not shown; a missing one stays
+    // an ordinary `404`.
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if download && response.status().is_success() {
+        response.headers_mut().insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        );
+    }
     response
 }
 
