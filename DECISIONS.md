@@ -7650,9 +7650,10 @@ access (#341 B19).
        has no switcher between accounts or servers. Rejected: a switcher in
        the web app.
      - *Added (owner, 2026-12-11 14:40 IST, #801): a new device finds its
-       server by its address, typed once.* Asked how a new device finds its
-       server, kayg chose "Type once, remembered (Recommended)". Under this
-       decision, that means the account's address: the person types it
+       server by its address, typed once.* Earlier, on the V2 paper, asked
+       how a new device finds its server, kayg chose "Type once, remembered
+       (Recommended)". Carried over to this decision, that means the
+       account's address: the person types it
        once (for example `kayg.my.infraternal.cloud`), and the app or
        browser remembers it.
 
