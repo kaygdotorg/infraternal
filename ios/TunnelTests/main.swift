@@ -1904,7 +1904,6 @@ func aProminentButtonsTextFollowsItsFill() async {
     }
 }
 
-/// Every test this runner executes, by name, in order.
 /// Each theme's tokens from the generated `WebAppearance.swift`: its id, text colours,
 /// row overlay and every colour each of its backgrounds can put behind a row.
 func webThemesForContrast() -> [(id: String, fg: String, fg2: String, overlay: String, backgrounds: [(String, [String])])] {
@@ -1956,6 +1955,7 @@ func secondaryTextReadsOnEveryThemeAndBackground() async {
                                        over: ["#ffffff", "#f0f0f0"]) == "#000000", "a passing colour is kept")
 }
 
+/// Every test, by the name it prints.
 let tests: [(String, () async -> Void)] = [
     ("diagnostics redact secrets", diagnosticsRedactSecrets),
     ("the diagnostic journal keeps timed, redacted lines", diagnosticJournalKeepsTimedRedactedLines),
