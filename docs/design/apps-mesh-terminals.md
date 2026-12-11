@@ -8,7 +8,7 @@ D437, D449, D498, D500, D501, D502, D503. **Builds on:** #893's GREEN plan
 (Neon r7, "JNO-SRV-TERM final plan"), the #580 pin audit
 (`JU5-ROLES/evidence/tab-pin-audit.md`), #897 (`docs/design/first-anchor.md`
 on `jdoc-first-anchor` @ 532093b3bc) and #895 (`docs/design/signed-opens.md`
-on `jdoc-signed-opens` @ fb59f1aca2). **Status:** design paper, r2 (answers Neon r1). Nothing
+on `jdoc-signed-opens` @ fb59f1aca2). **Status:** design paper, r3 (Neon r2 GREEN-FOR-DESIGN, its follow-ups applied). Nothing
 here is built. Code anchors are on `origin/dev` `c6fdb1ee6b` unless a line
 names another ref.
 
@@ -294,15 +294,16 @@ kind `Device`:
   `WhenUnlockedThisDeviceOnly`, not synchronizable, no access group. A
   Keychain copy taken off the device is useless without that enclave. The
   enclave key is made with no user presence flag: D491 Q3 signs each open
-  with no tap. Morning question A3 asks about Macs without an enclave.
+  with no tap. A Mac without an enclave makes no key (morning question A3,
+  default fail closed).
 - **In use.** On the first open after the app comes to the foreground, Swift
-  asks the enclave for the ECDH shared secret
-  (`SecKeyCopyKeyExchangeResult`) and passes those 32 bytes into a Rust call
-  that derives the key, opens the seed and expands the signing key into a
-  `Zeroizing` buffer. Swift never holds the seed. The shared secret is the
-  only secret Swift touches: it lives in one `Data` that is overwritten with
-  zeros (`resetBytes` inside `withUnsafeMutableBytes`) right after the call,
-  before it is dropped. The expanded key is wiped when the app leaves the
+  asks the enclave for the ECDH shared secret with CryptoKit
+  (`SecureEnclave.P256.KeyAgreement.PrivateKey`, restored from its
+  `dataRepresentation`, `sharedSecretFromKeyAgreement(with:)`) and passes the
+  32 bytes into a Rust call through `SharedSecret.withUnsafeBytes`, with no
+  extra `Data` copy. Rust derives the key, opens the seed and expands the
+  signing key into a `Zeroizing` buffer. Swift never holds the seed; the
+  shared secret is the only secret it touches, inside that one closure. The expanded key is wiped when the app leaves the
   foreground (§3.7).
 - **Builds without an enclave or entitlements.** The Simulator has no
   enclave, and an unsigned or ad-hoc Mac build gets `errSecMissingEntitlement`
@@ -345,6 +346,7 @@ never reaches copy; an unknown value is `unavailable`.
 | `permission`, `host_memory_low`, `no_systemd`, `no_login`, `resource_unavailable` | lease or tunnel | the existing refusal copy, "device" wording | none |
 | `signer_unknown` | tunnel (U12) | "{device} doesn't know this app yet. Approve it from another of your devices." | none |
 | `roster_behind` | tunnel (U12) | the temporary state | backoff |
+| roster fork or rollback (`PinError::Tampered`, `PinError::Rollback`, another genesis for this origin) | app, at roster refresh | a fork warning; no terminals and no "Set up this app" button. Copy through the D452 grill | none until a roster that verifies arrives |
 | `device_unpinned`, `device_update_needed` | tunnel or lease (U12) | "{device} needs to re-join before it can open private terminals." / "{device} needs an update before it can open private terminals." | 5 min |
 
 - **Immediate asks** (#893 r2 §4): the app returns to the foreground, the
@@ -380,8 +382,11 @@ with one driver per platform.
   quick switch to copy something does not reconnect. When the grace ends, or
   iOS calls the expiration handler, it sends a WebSocket close on every
   relay, frees the Rust links, wipes the expanded signing key and ends the
-  task. Shells keep running on the devices; each window keeps its
-  `session_id`. A Keychain read that fails during this teardown because the
+  task. It also closes `ControlClient`'s `/v1/ws` socket, so nothing stays
+  open (§6). Shells keep running on the devices; each window keeps its
+  `(target_host_id, session_id)` in its saved state, because the lease needs
+  the device (`browser_mesh.rs:479-481`) and the `terminal.sessions` list
+  can't supply a remote device's id (`crates/infraternal-server/src/websocket.rs:1644`). A Keychain read that fails during this teardown because the
   phone locked (`errSecInteractionNotAllowed`) is ignored: teardown reads
   nothing from the Keychain.
 - **Back to `.active` within the grace:** the grace timer is cancelled, the
@@ -526,7 +531,7 @@ Each must start no lease, open no `/v1/ws` socket and show the stated state.
 | Anchor link pasted into the app for another server | the §3 refusal |
 | `s` in a log, a Swift string after parsing, a URL query or a request body | never (scan test, as `ju5-link-native`) |
 | Background past the grace | every relay sent a close; 0 links in client-ffi; key wiped |
-| App killed without a close (server test) | the relay ping closes the stream within 60 s; the account's slot and the device's link are freed |
+| App killed without a close (server test) | the idle relay ping closes the stream within 6 min (simulated clock); the account's slot and the device's link are freed |
 | Seed item copied to another app's Keychain (Simulator) | unwrap fails; the app asks to be set up again |
 | Swift-side API surface | no function returns a private key, seed, preshared key or `s` (a client-ffi test over the UniFFI exports) |
 | After U12: no `Device` record | the local refusal, 0 leases |
@@ -571,7 +576,7 @@ checks only.
 |---|---|---|---|---|
 | U8-0 | `contracts/first-anchor.md` reserves the app label (with #897 FA1); `untrusted-server.md` §5.1 "Native clients" row points here | this paper green | `scripts/verify` docs and sleeps rows | hd01 |
 | U8-1 | browser peer native: `pq::Initiator` (WebAssembly wrapper on top of it), relay framing in Rust, transcript kept; Apple targets build | #893 landed | `cargo test -p infraternal-browser-peer`; vectors byte-equal; WebAssembly size within the budget; `cargo check` for aarch64-apple-ios, -ios-sim and -darwin; ios-dependency-guard (no ring) | build-std |
-| U8-2 | client-ffi: the `TerminalClient` split (§3.1.1) into `ControlClient` and `TunnelTerminal`; `MeshTerminal` (lease build and parse, typed `MeshRefusal`, relay, PQ, WireGuard, roster-only gate, request recorder); `AppRoster` over `TabRoster` with saved copy, floor, page loop and #897's arrival rules | U8-1 | client-ffi tests incl. §7.1 rows that need no Swift; `scripts/verify fast` | build-std |
+| U8-2 | client-ffi: the `TerminalClient` split (§3.1.1) into `ControlClient` and `TunnelTerminal`; `MeshTerminal` (lease build and parse, typed `MeshRefusal`, relay, PQ, WireGuard, roster-only gate, request recorder); `AppRoster` over `TabRoster` with saved copy, floor, page loop and #897's arrival rules. `TerminalClient` and `terminal_request()` stay until U8-4 moves `NativeConsole` over and deletes them | U8-1, #897 FA2 (`TabRoster` checks the head at `pin.generation`) | client-ffi tests incl. §7.1 rows that need no Swift; `scripts/verify fast` | build-std |
 | U8-3 | server: idle-only relay ping (120 s idle, close after 2 missed, `Pong` counted); a native lease test (Origin + cookie from a native session) | #893 S4/S5 | server tests: a silent client frees its slot within 6 min; a busy stream never pinged; native lease accepted, wrong Origin refused | build-std |
 | U8-4 | Swift: `NativeConsole` on `ControlClient` and `MeshTerminal` for iPhone and Mac; Keychain anchor store keyed by origin, kept across 401; roster page cap; lifecycle drivers §3.7; reason table and copy, old strings reworded; `terminal_request` and S9's loop deleted | U8-2, U8-3, the D452 grill of the states | XCFramework build; Swift unit tests; UI tests with the mock; screenshots from a Release build at 393 pt and on the Mac attached to #899 | std, mac01 |
 | U8-5 | first anchor for the apps: "Set up this app" sheet with `#app-anchor=` (new app side) and the approver answering it (extends `ju5-link-native`) | #897 FA1 to FA3 and FA5 (CLI approver), `ju5-link-native` landed | vectors; tag, label, kind and shape negatives; e2e "fresh app ends anchored by an app scan" and, with FA5, "by a CLI paste"; screenshots | build-std, std |
@@ -611,10 +616,12 @@ apps)?**
 - Words are not an option (D498).
 
 **A3. A Mac without a Secure Enclave.**
-- **(a) Default:** the seed stays in the Keychain without the enclave wrap,
-  and device details say so. Cost: a copy of the Keychain taken from that Mac
-  carries a usable key.
-- (b) Refuse terminals on such Macs. Cost: those Macs have no app terminals.
+- **(a) Default, fail closed:** no device key on such Macs, so the app shows
+  the local refusal and opens no terminals there. Cost: those Macs have no
+  app terminals.
+- (b) Keep the seed in the Keychain without the enclave wrap, and say so in
+  device details. Cost: a Keychain copy taken from that Mac carries a usable
+  key.
 - Which Macs this covers is unverified (§10).
 
 Existing questions U8 depends on, not asked again: the native signer library
@@ -649,3 +656,9 @@ the app's Keychain items across a delete and reinstall on today's release.
   BUILD: roster pages, Swift-side secret handling, copy test scope. All fixed
   in r2 (§3.1.1, §3.3, §3.4, §3.7, §4, §5, §7.1, §8). Evidence:
   `~/.cache/codex-scratch/JU8-PLAN/evidence/review-r1.md`.
+- **Neon r2 (2026-12-11): GREEN-FOR-DESIGN.** Every r1 finding fixed. New:
+  one DESIGN P3 (A3's default stored the seed in plain; flipped to fail
+  closed) and BUILD items (U8-2 needs #897 FA2 and keeps `TerminalClient`
+  until U8-4; a fork state row in §3.6; the 6 min ping test; CryptoKit key
+  agreement; windows keep the device id). All applied in r3. Evidence:
+  `~/.cache/codex-scratch/JU8-PLAN/evidence/review-r2.md`.
