@@ -59,3 +59,23 @@ test("writing the list puts it first in the worker and in precache.json", async 
   // A second build step that lists again must not list its own output.
   expect((await precacheFor(dist)).paths).toEqual(report.paths);
 });
+
+test("a font kept under its hashed and its plain name is listed once, under the hashed name the page fetches", async () => {
+  const dist = await bundle();
+  await writeFile(join(dist, "fonts", "a.0123456789.woff2"), "font");
+  const report = await precacheFor(dist);
+  expect(report.paths).toEqual(["/", "/docs/start/index.html", "/fonts/a.0123456789.woff2", "/main.0123456789.js"]);
+  expect(report.totalBytes).toBe("<!doctype html>".length + "<p>docs</p>".length + "font".length + "console.log(1)".length);
+});
+
+test("no file is listed twice under two names, and a plain twin that differs from its hashed copy fails the build", async () => {
+  const dist = await bundle();
+  await mkdir(join(dist, "fonts", "b"), { recursive: true });
+  await writeFile(join(dist, "fonts", "b", "roman.latin.woff2"), "face");
+  await writeFile(join(dist, "fonts", "b", "roman.latin.abcdef0123.woff2"), "face");
+  const { paths } = await precacheFor(dist);
+  const plain = paths.map((path) => path.replace(/\.[0-9a-f]{10}(\.[a-z0-9]+)$/, "$1"));
+  expect(new Set(plain).size).toBe(paths.length);
+  await writeFile(join(dist, "fonts", "b", "roman.latin.woff2"), "other face");
+  await expect(precacheFor(dist)).rejects.toThrow("precache: fonts/b/roman.latin.woff2 and its hashed copy fonts/b/roman.latin.abcdef0123.woff2 differ");
+});

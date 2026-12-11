@@ -2,7 +2,7 @@
 import { expect, test } from "bun:test";
 import { mkdtemp, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { FINGERPRINTED_NAME, contentHash, fingerprintAssets, hashedName, withHashedReferences } from "./fingerprint";
+import { FINGERPRINTED_NAME, contentHash, fingerprintAssets, hashedName, plainName, withHashedReferences } from "./fingerprint";
 
 /** A small output folder: one sheet with a font, one plain sheet, the entry and the font. */
 async function folder(sheet = '@font-face { src: url("./fonts/a/f.woff2") format("woff2"); }'): Promise<string> {
@@ -51,4 +51,10 @@ test("the page follows the renames and refuses a preloaded font that no sheet us
   expect(page).toContain(`src="./${names.get("main.js")}"`);
   expect(page).toContain('href="./icons/x.svg"');
   expect(() => withHashedReferences("", names, ["fonts/a/missing.woff2"])).toThrow("not renamed");
+});
+
+test("the plain name undoes the hash, and a name without one stays as it is", () => {
+  expect(plainName(hashedName("fonts/a/roman.latin.woff2", "0123456789"))).toBe("fonts/a/roman.latin.woff2");
+  expect(plainName("fonts/nerd-symbols.woff2")).toBe("fonts/nerd-symbols.woff2");
+  expect(plainName("chunk-ab12cd34.js")).toBe("chunk-ab12cd34.js");
 });

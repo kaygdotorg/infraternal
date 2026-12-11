@@ -43,6 +43,15 @@ export function hashedName(path: string, hash: string): string {
   return `${path.slice(0, dot)}.${hash}${path.slice(dot)}`;
 }
 
+/**
+ * The name `path` had before {@link hashedName} added a content hash, or `path` itself when it carries none.
+ * @param path a path or file name, for example `fonts/a/roman.latin.0123456789.woff2`
+ * @returns for example `fonts/a/roman.latin.woff2`
+ */
+export function plainName(path: string): string {
+  return path.replace(new RegExp(`\\.[0-9a-f]{${FINGERPRINT_DIGITS}}(\\.(?:js|css|woff2|wasm))$`), "$1");
+}
+
 /** The result of {@link fingerprintAssets}: old name to new name, both relative to the output folder. */
 export type FingerprintMap = ReadonlyMap<string, string>;
 

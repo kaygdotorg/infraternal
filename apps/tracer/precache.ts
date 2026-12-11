@@ -16,6 +16,13 @@
  * file, so any change to any file of the release changes the worker, and the new worker installs the new files in the
  * background. Nothing has to poll for updates.
  *
+ * One file, one entry: when the build keeps a font under its content-hashed name *and* its plain name (fingerprint.ts copies
+ * the page's fonts, because the font registry and the font probes address them by the plain name), only the hashed copy
+ * is listed. That is the name the page's style sheet fetches, so it is the one the offline page asks for. Listing both
+ * kept the same bytes twice (#830: the 223,748-byte Nerd Font symbols, 393,112 B in all for four fonts), and a plain
+ * twin whose bytes differ from its hashed name fails the build, because the page would load one font and the rest
+ * of the app another.
+ *
  * Never listed: the compressed copies (`.br`, `.gz`, which the server picks by itself), the build's own bookkeeping
  * (`chunks.json`, `precache.json`) and the worker itself. Account data never comes from a file, so nothing here can
  * hold any (`/auth`, `/v1` and `/remote` are requests, not files in `dist/`).
@@ -23,6 +30,7 @@
 import { createHash } from "node:crypto";
 import { readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
+import { FINGERPRINTED_NAME, plainName } from "./fingerprint";
 
 /** The largest the offline shell may be, in bytes of the files as built (not compressed): 8 MiB. */
 export const SHELL_BUDGET_BYTES = 8 * 1024 * 1024;
@@ -73,6 +81,26 @@ async function filesUnder(root: string, dir: string): Promise<string[]> {
   return found;
 }
 
+/**
+ * Leaves out every plain-named file whose content-hashed copy is also in `files`, so each font is kept once.
+ * @param files paths relative to `dist`
+ * @param read reads one of them
+ * @returns the files to list
+ * @throws when a plain twin's bytes differ from its hashed copy's: the build renamed one file and changed the other
+ */
+async function withoutPlainTwins(files: readonly string[], read: (file: string) => Promise<Uint8Array>): Promise<string[]> {
+  const listed = new Set(files);
+  const twins = new Set<string>();
+  for (const file of files) {
+    if (!FINGERPRINTED_NAME.test(file)) continue;
+    const plain = plainName(file);
+    if (plain === file || !listed.has(plain)) continue;
+    if (!Buffer.from(await read(file)).equals(Buffer.from(await read(plain)))) throw new Error(`precache: ${plain} and its hashed copy ${file} differ`);
+    twins.add(plain);
+  }
+  return files.filter((file) => !twins.has(file));
+}
+
 /** The URL path the browser asks for to get `relativePath`: `index.html` at the top is the page at `/`. */
 export function urlPath(relativePath: string): string {
   return relativePath === "index.html" ? "/" : `/${relativePath}`;
@@ -83,12 +111,13 @@ export function urlPath(relativePath: string): string {
  * @throws when the shell is larger than `budget` bytes, naming the largest files so the cause is plain.
  */
 export async function precacheFor(dist: string, budget = SHELL_BUDGET_BYTES): Promise<PrecacheReport> {
-  const files = (await filesUnder(dist, dist)).filter((path) => !excluded(path)).sort();
+  const read = (file: string): Promise<Uint8Array> => readFile(join(dist, file));
+  const files = await withoutPlainTwins((await filesUnder(dist, dist)).filter((path) => !excluded(path)).sort(), read);
   if (!files.includes("index.html")) throw new Error(`precache: ${dist} has no index.html`);
   const digest = createHash("sha256");
   const entries: PrecacheEntry[] = [];
   for (const file of files) {
-    const bytes = await readFile(join(dist, file));
+    const bytes = await read(file);
     const path = urlPath(file);
     digest.update(path).update("\0").update(bytes).update("\0");
     entries.push({ path, bytes: bytes.byteLength });
