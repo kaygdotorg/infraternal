@@ -1,0 +1,135 @@
+{
+  "about": "browser_peer.open request bodies (contracts/private-screen.md section 2.2). expect.purpose is the link the device reserves.",
+  "vectors": [
+    {
+      "name": "terminal grant without purpose",
+      "request_json": "{\"person\":\"6f1c2d3e-0000-4000-8000-00000000000a\",\"session\":\"6f1c2d3e-0000-4000-8000-000000000001\",\"opens\":true,\"account\":\"dev\",\"login\":{\"any_account\":false,\"accounts\":[\"dev\"],\"own_username\":null},\"browser_wg\":\"9gazYMG/Nfore8mEcRH45i6v6cJ3vUAeHa+m1E3oDG8=\",\"target_host\":\"6f1c2d3e-0000-4000-8000-0000000000d1\",\"pair_token\":\"lc+b8qzUZZSzNkb6XBBcRg==\",\"browser_ipv4\":\"100.96.0.2\",\"node_ipv4\":\"100.96.0.1\"}",
+      "expect": {
+        "result": "accept",
+        "purpose": "terminal"
+      }
+    },
+    {
+      "name": "terminal grant with purpose terminal",
+      "request_json": "{\"purpose\":\"terminal\",\"person\":\"6f1c2d3e-0000-4000-8000-00000000000a\",\"session\":\"6f1c2d3e-0000-4000-8000-000000000001\",\"opens\":true,\"account\":\"dev\",\"login\":{\"any_account\":false,\"accounts\":[\"dev\"],\"own_username\":null},\"browser_wg\":\"9gazYMG/Nfore8mEcRH45i6v6cJ3vUAeHa+m1E3oDG8=\",\"target_host\":\"6f1c2d3e-0000-4000-8000-0000000000d1\",\"pair_token\":\"lc+b8qzUZZSzNkb6XBBcRg==\",\"browser_ipv4\":\"100.96.0.2\",\"node_ipv4\":\"100.96.0.1\"}",
+      "expect": {
+        "result": "accept",
+        "purpose": "terminal"
+      }
+    },
+    {
+      "name": "terminal grant on the execution account",
+      "request_json": "{\"person\":\"6f1c2d3e-0000-4000-8000-00000000000a\",\"session\":\"6f1c2d3e-0000-4000-8000-000000000001\",\"opens\":true,\"login\":{\"any_account\":false,\"accounts\":[\"dev\"],\"own_username\":null},\"browser_wg\":\"9gazYMG/Nfore8mEcRH45i6v6cJ3vUAeHa+m1E3oDG8=\",\"target_host\":\"6f1c2d3e-0000-4000-8000-0000000000d1\",\"pair_token\":\"lc+b8qzUZZSzNkb6XBBcRg==\",\"browser_ipv4\":\"100.96.0.2\",\"node_ipv4\":\"100.96.0.1\"}",
+      "expect": {
+        "result": "accept",
+        "purpose": "terminal"
+      }
+    },
+    {
+      "name": "screen grant",
+      "request_json": "{\"purpose\":\"screen\",\"person\":\"6f1c2d3e-0000-4000-8000-00000000000a\",\"session\":\"6f1c2d3e-0000-4000-8000-000000000001\",\"browser_wg\":\"9gazYMG/Nfore8mEcRH45i6v6cJ3vUAeHa+m1E3oDG8=\",\"target_host\":\"6f1c2d3e-0000-4000-8000-0000000000d1\",\"pair_token\":\"lc+b8qzUZZSzNkb6XBBcRg==\",\"browser_ipv4\":\"100.96.0.2\",\"node_ipv4\":\"100.96.0.1\"}",
+      "expect": {
+        "result": "accept",
+        "purpose": "screen"
+      }
+    },
+    {
+      "name": "screen grant with opens",
+      "request_json": "{\"purpose\":\"screen\",\"person\":\"6f1c2d3e-0000-4000-8000-00000000000a\",\"session\":\"6f1c2d3e-0000-4000-8000-000000000001\",\"browser_wg\":\"9gazYMG/Nfore8mEcRH45i6v6cJ3vUAeHa+m1E3oDG8=\",\"target_host\":\"6f1c2d3e-0000-4000-8000-0000000000d1\",\"pair_token\":\"lc+b8qzUZZSzNkb6XBBcRg==\",\"browser_ipv4\":\"100.96.0.2\",\"node_ipv4\":\"100.96.0.1\",\"opens\":true}",
+      "expect": {
+        "result": "refuse"
+      }
+    },
+    {
+      "name": "screen grant with account",
+      "request_json": "{\"purpose\":\"screen\",\"person\":\"6f1c2d3e-0000-4000-8000-00000000000a\",\"session\":\"6f1c2d3e-0000-4000-8000-000000000001\",\"browser_wg\":\"9gazYMG/Nfore8mEcRH45i6v6cJ3vUAeHa+m1E3oDG8=\",\"target_host\":\"6f1c2d3e-0000-4000-8000-0000000000d1\",\"pair_token\":\"lc+b8qzUZZSzNkb6XBBcRg==\",\"browser_ipv4\":\"100.96.0.2\",\"node_ipv4\":\"100.96.0.1\",\"account\":\"dev\"}",
+      "expect": {
+        "result": "refuse"
+      }
+    },
+    {
+      "name": "screen grant with login",
+      "request_json": "{\"purpose\":\"screen\",\"person\":\"6f1c2d3e-0000-4000-8000-00000000000a\",\"session\":\"6f1c2d3e-0000-4000-8000-000000000001\",\"browser_wg\":\"9gazYMG/Nfore8mEcRH45i6v6cJ3vUAeHa+m1E3oDG8=\",\"target_host\":\"6f1c2d3e-0000-4000-8000-0000000000d1\",\"pair_token\":\"lc+b8qzUZZSzNkb6XBBcRg==\",\"browser_ipv4\":\"100.96.0.2\",\"node_ipv4\":\"100.96.0.1\",\"login\":{\"any_account\":false,\"accounts\":[\"dev\"],\"own_username\":null}}",
+      "expect": {
+        "result": "refuse"
+      }
+    },
+    {
+      "name": "screen grant without purpose",
+      "request_json": "{\"person\":\"6f1c2d3e-0000-4000-8000-00000000000a\",\"session\":\"6f1c2d3e-0000-4000-8000-000000000001\",\"browser_wg\":\"9gazYMG/Nfore8mEcRH45i6v6cJ3vUAeHa+m1E3oDG8=\",\"target_host\":\"6f1c2d3e-0000-4000-8000-0000000000d1\",\"pair_token\":\"lc+b8qzUZZSzNkb6XBBcRg==\",\"browser_ipv4\":\"100.96.0.2\",\"node_ipv4\":\"100.96.0.1\"}",
+      "expect": {
+        "result": "refuse"
+      }
+    },
+    {
+      "name": "screen grant without session",
+      "request_json": "{\"purpose\":\"screen\",\"person\":\"6f1c2d3e-0000-4000-8000-00000000000a\",\"browser_wg\":\"9gazYMG/Nfore8mEcRH45i6v6cJ3vUAeHa+m1E3oDG8=\",\"target_host\":\"6f1c2d3e-0000-4000-8000-0000000000d1\",\"pair_token\":\"lc+b8qzUZZSzNkb6XBBcRg==\",\"browser_ipv4\":\"100.96.0.2\",\"node_ipv4\":\"100.96.0.1\"}",
+      "expect": {
+        "result": "refuse"
+      }
+    },
+    {
+      "name": "terminal fields with purpose screen",
+      "request_json": "{\"purpose\":\"screen\",\"person\":\"6f1c2d3e-0000-4000-8000-00000000000a\",\"session\":\"6f1c2d3e-0000-4000-8000-000000000001\",\"opens\":true,\"account\":\"dev\",\"login\":{\"any_account\":false,\"accounts\":[\"dev\"],\"own_username\":null},\"browser_wg\":\"9gazYMG/Nfore8mEcRH45i6v6cJ3vUAeHa+m1E3oDG8=\",\"target_host\":\"6f1c2d3e-0000-4000-8000-0000000000d1\",\"pair_token\":\"lc+b8qzUZZSzNkb6XBBcRg==\",\"browser_ipv4\":\"100.96.0.2\",\"node_ipv4\":\"100.96.0.1\"}",
+      "expect": {
+        "result": "refuse"
+      }
+    },
+    {
+      "name": "terminal grant without opens",
+      "request_json": "{\"person\":\"6f1c2d3e-0000-4000-8000-00000000000a\",\"session\":\"6f1c2d3e-0000-4000-8000-000000000001\",\"account\":\"dev\",\"login\":{\"any_account\":false,\"accounts\":[\"dev\"],\"own_username\":null},\"browser_wg\":\"9gazYMG/Nfore8mEcRH45i6v6cJ3vUAeHa+m1E3oDG8=\",\"target_host\":\"6f1c2d3e-0000-4000-8000-0000000000d1\",\"pair_token\":\"lc+b8qzUZZSzNkb6XBBcRg==\",\"browser_ipv4\":\"100.96.0.2\",\"node_ipv4\":\"100.96.0.1\"}",
+      "expect": {
+        "result": "refuse"
+      }
+    },
+    {
+      "name": "purpose \"Screen\"",
+      "request_json": "{\"person\":\"6f1c2d3e-0000-4000-8000-00000000000a\",\"session\":\"6f1c2d3e-0000-4000-8000-000000000001\",\"browser_wg\":\"9gazYMG/Nfore8mEcRH45i6v6cJ3vUAeHa+m1E3oDG8=\",\"target_host\":\"6f1c2d3e-0000-4000-8000-0000000000d1\",\"pair_token\":\"lc+b8qzUZZSzNkb6XBBcRg==\",\"browser_ipv4\":\"100.96.0.2\",\"node_ipv4\":\"100.96.0.1\",\"purpose\":\"Screen\"}",
+      "expect": {
+        "result": "refuse"
+      }
+    },
+    {
+      "name": "purpose \"video\"",
+      "request_json": "{\"person\":\"6f1c2d3e-0000-4000-8000-00000000000a\",\"session\":\"6f1c2d3e-0000-4000-8000-000000000001\",\"browser_wg\":\"9gazYMG/Nfore8mEcRH45i6v6cJ3vUAeHa+m1E3oDG8=\",\"target_host\":\"6f1c2d3e-0000-4000-8000-0000000000d1\",\"pair_token\":\"lc+b8qzUZZSzNkb6XBBcRg==\",\"browser_ipv4\":\"100.96.0.2\",\"node_ipv4\":\"100.96.0.1\",\"purpose\":\"video\"}",
+      "expect": {
+        "result": "refuse"
+      }
+    },
+    {
+      "name": "purpose \"\"",
+      "request_json": "{\"person\":\"6f1c2d3e-0000-4000-8000-00000000000a\",\"session\":\"6f1c2d3e-0000-4000-8000-000000000001\",\"browser_wg\":\"9gazYMG/Nfore8mEcRH45i6v6cJ3vUAeHa+m1E3oDG8=\",\"target_host\":\"6f1c2d3e-0000-4000-8000-0000000000d1\",\"pair_token\":\"lc+b8qzUZZSzNkb6XBBcRg==\",\"browser_ipv4\":\"100.96.0.2\",\"node_ipv4\":\"100.96.0.1\",\"purpose\":\"\"}",
+      "expect": {
+        "result": "refuse"
+      }
+    },
+    {
+      "name": "purpose null",
+      "request_json": "{\"person\":\"6f1c2d3e-0000-4000-8000-00000000000a\",\"session\":\"6f1c2d3e-0000-4000-8000-000000000001\",\"browser_wg\":\"9gazYMG/Nfore8mEcRH45i6v6cJ3vUAeHa+m1E3oDG8=\",\"target_host\":\"6f1c2d3e-0000-4000-8000-0000000000d1\",\"pair_token\":\"lc+b8qzUZZSzNkb6XBBcRg==\",\"browser_ipv4\":\"100.96.0.2\",\"node_ipv4\":\"100.96.0.1\",\"purpose\":null}",
+      "expect": {
+        "result": "refuse"
+      }
+    },
+    {
+      "name": "purpose 3",
+      "request_json": "{\"person\":\"6f1c2d3e-0000-4000-8000-00000000000a\",\"session\":\"6f1c2d3e-0000-4000-8000-000000000001\",\"browser_wg\":\"9gazYMG/Nfore8mEcRH45i6v6cJ3vUAeHa+m1E3oDG8=\",\"target_host\":\"6f1c2d3e-0000-4000-8000-0000000000d1\",\"pair_token\":\"lc+b8qzUZZSzNkb6XBBcRg==\",\"browser_ipv4\":\"100.96.0.2\",\"node_ipv4\":\"100.96.0.1\",\"purpose\":3}",
+      "expect": {
+        "result": "refuse"
+      }
+    },
+    {
+      "name": "unknown member",
+      "request_json": "{\"purpose\":\"screen\",\"person\":\"6f1c2d3e-0000-4000-8000-00000000000a\",\"session\":\"6f1c2d3e-0000-4000-8000-000000000001\",\"browser_wg\":\"9gazYMG/Nfore8mEcRH45i6v6cJ3vUAeHa+m1E3oDG8=\",\"target_host\":\"6f1c2d3e-0000-4000-8000-0000000000d1\",\"pair_token\":\"lc+b8qzUZZSzNkb6XBBcRg==\",\"browser_ipv4\":\"100.96.0.2\",\"node_ipv4\":\"100.96.0.1\",\"source_id\":10811}",
+      "expect": {
+        "result": "refuse"
+      }
+    },
+    {
+      "name": "purpose twice",
+      "request_json": "{\"purpose\":\"screen\",\"person\":\"6f1c2d3e-0000-4000-8000-00000000000a\",\"session\":\"6f1c2d3e-0000-4000-8000-000000000001\",\"browser_wg\":\"9gazYMG/Nfore8mEcRH45i6v6cJ3vUAeHa+m1E3oDG8=\",\"target_host\":\"6f1c2d3e-0000-4000-8000-0000000000d1\",\"pair_token\":\"lc+b8qzUZZSzNkb6XBBcRg==\",\"browser_ipv4\":\"100.96.0.2\",\"node_ipv4\":\"100.96.0.1\",\"purpose\":\"terminal\"}",
+      "expect": {
+        "result": "refuse"
+      }
+    }
+  ]
+}
