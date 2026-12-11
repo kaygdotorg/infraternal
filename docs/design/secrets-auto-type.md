@@ -181,8 +181,11 @@ the clipboard.
 
 ### The press: a glass card (macOS)
 
-kayg's answer 3 sets the shape. A press opens **one native macOS card**, drawn
-with the system glass material, as a **non-activating panel**: the target app
+kayg's answer 3 sets the shape, and kayg's review of the first mockup
+(2026-12-11, below) refines it. A press opens **one native macOS card**, drawn
+with the system glass material, as the content of a **small window with its
+close button** and **wider than tall, in two columns**, in a **non-activating
+panel**: the target app
 stays frontmost, the card takes key-window focus only for its own keys (arrows,
 Tab, Return, Escape, search typing) and **returns focus to the target when it
 closes**, which step 5 re-checks. Typing starts only when the person picks a row.
@@ -191,8 +194,8 @@ closes**, which step 5 re-checks. Typing starts only when the person picks a row
   readable**. Where the platform or the missing Accessibility grant hides the
   title, the title is left out and only what is known is shown. The title is
   the window's own claim and is labelled as such ("the window says").
-- **Entries.** Below, the matching entries by name and user name, **never a
-  password**. An entry linked to this window or tab by an association rule
+- **Entries.** In the left column, the matching entries by icon, name and user
+  name, **never a password**. An entry linked to this window or tab by an association rule
   (section 4), or otherwise the best match, is listed **first**. **One rule
   decides preselection, everywhere in this paper:** only **a reviewed
   extension-verified tab rule (or an extension-verified match on the entry's own
@@ -202,13 +205,18 @@ closes**, which step 5 re-checks. Typing starts only when the person picks a row
   preselected. An **unverified title match** is listed
   at the top marked "title only, unverified" with **no row preselected**. An
   **unreviewed imported or shared rule** is listed low and never preselected.
-  Return on a preselected row types its default sequence (or the rule's one
-  field).
-- **Tab opens an entry.** Tab expands the selected entry into **indented key and
-  value rows**: its fields (user name, password, URL, named fields, the
-  one-time code) and its sequences, the default first. The person picks **exactly
-  what to type**: one field, or a whole sequence. Tab again closes the entry.
-  The arrow keys move, Return types the highlighted row, Escape cancels.
+  Return on a preselected entry types its default sequence; a qualifying rule
+  bound to one field preselects that field's row instead.
+- **The right column shows the entry's rows.** It lists what the selected entry
+  can type as **key and value rows**: its sequences, the default first, and its
+  fields (user name, password, URL, named fields, the one-time code). The
+  person picks **exactly what to type**: one field, or a whole sequence. Up and
+  Down move inside a column, Right or Tab goes from an entry to its rows, Left
+  or Shift-Tab goes back, Return types the highlighted entry or row, Escape
+  cancels.
+- **Header actions.** The header ends in icons: associate this window (section
+  4), open the selected entry in the Secrets app, and the Shortcuts settings.
+  None of them types.
 - **Values stay masked.** The card shows field names and masked values, never a
   secret in clear. **The default is no reveal in the card** (a default to
   confirm with kayg, section 6).
@@ -748,9 +756,9 @@ chose. "Match" means the same idea in our language, "skip" means we leave it out
 | `{REF:...}`, `{T-CONV:...}`, `{T-REPLACE-RX:...}`, `{URL:HOST}` and other reference placeholders | **Skip** | `{REF}` reads another entry, which we forbid, and the regular-expression replace is a regular expression. `{URL:HOST}` and similar may come later. |
 | A sequence per window title, and a default for the whole database inherited by child groups | **Match** | Our associations carry a sequence, and a group default is inherited (section 4). |
 | Wildcard `*` in a title, and a title between double slashes as a regular expression | **Match the wildcard, skip the regular expression** | kayg's answer 6: a simple glob, no regular expressions. |
-| A blank title offers extra sequences for every window | **Skip** | A rule needs an exact app and a pattern. The card's Tab expansion already lists every sequence of an entry. |
+| A blank title offers extra sequences for every window | **Skip** | A rule needs an exact app and a pattern. The card's rows column already lists every sequence of an entry. |
 | A selection dialog when there is no match, several or "always ask" | **Match, and always** | Our card opens on every press. |
-| Type only the user name, password or code from a menu | **Match** | They are rows in the card's Tab expansion, and shortcuts of their own (section 5). Copying to the clipboard is skipped: nothing here uses the clipboard. |
+| Type only the user name, password or code from a menu | **Match** | They are rows in the card's rows column, and shortcuts of their own (section 5). Copying to the clipboard is skipped: nothing here uses the clipboard. |
 | Entry-level auto-type into the previous window | **Skip** | They warn it can type into the wrong window. Ours always starts from the window in front. |
 | Start delay and inter-key delay settings | **Match** | Settings with caps. |
 | Remember the last used entry between presses | **Skip for now** | The card already puts the associated entry first. A remembered entry would only reorder, and can be added later. |
@@ -810,15 +818,15 @@ and obvious. It starts from the card, as kayg asked, and has no separate
 settings screen to find first:
 
 1. **Start.** On the window, press the card's shortcut (or the Associate
-   shortcut, section 5). The last row of the card is always **"Associate this
-   window with..."**, and the Associate shortcut opens the card in this mode
-   directly.
+   shortcut, section 5). The card's header always has an **"Associate this
+   window with..."** action, and the Associate shortcut opens the card in this
+   mode directly.
 2. **Pick the entry.** The card changes its heading to "Associate Safari, 'GitHub'
    with...". It shows the same list and the same search box, with the best
    guess first (the cursor starts there, and nothing is saved until Return). Type
    to filter, Return to pick.
-3. **Optional: pick one field.** Tab expands the entry exactly as in a normal
-   press. Picking a field row binds the rule to that field ("type the user name
+3. **Optional: pick one field.** Right or Tab moves to the entry's rows in the
+   right column, exactly as in a normal press. Picking a field row binds the rule to that field ("type the user name
    only here"). Picking the entry row binds the whole entry.
 4. **See the rule in plain words, and fix it if needed.** A single line reads
    "When Safari shows a window titled 'GitHub*', offer 'GitHub login' first." The
@@ -1277,7 +1285,14 @@ Not asked again.
    up for me, and it's a native macos thing anyways". So every press opens a
    native glass card, and picking is how typing starts. Section 1 describes it.
    A native SwiftUI mockup is being built in `apps/macos` behind a preview flag
-   (#888), and its screenshots will be attached to the issue.
+   (#888), and its screenshots will be attached to the issue. On the first
+   mockup (2026-12-11, 20:40) kayg added: "it would be nice if the glass window
+   had the traffic light icons basically the current glass window as a card
+   within the macos window container and I suppose you could give it more love
+   by making use of columns, header actions, icons, etc? it should be more wide
+   than long i feel". So the card is the content of a small window with its
+   close button, two columns replace the indented rows, and the header carries
+   the card's actions.
 4. **Title trust (2026-12-11).** kayg: "yes it should be able to associate
    windows/tabs with auto-type entries (even fields)". So a window or a browser
    tab can be linked to an entry, and optionally to one field of it. Section 4
@@ -1497,8 +1512,8 @@ Positive:
   extension-verified tab rule or a rule both trusted and reviewed, and Return then
   types its default sequence. An unverified title match is listed at the top with
   no row preselected, and an unreviewed imported or shared rule is listed low and
-  never preselected. Tab on an entry shows indented key and value rows, and Return
-  on one field types only that field. The card shows the app and, where it is
+  never preselected. Right or Tab on an entry moves to its key and value rows in
+  the right column, and Return on one field types only that field. The card shows the app and, where it is
   readable, the window title, and omits the title otherwise. Values stay masked.
 - A rule bound to a field preselects that field's row only under that same rule,
   still opens the card, never types without a pick, and a field rule ignores any
