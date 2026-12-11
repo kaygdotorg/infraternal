@@ -1,0 +1,503 @@
+# The server's own device: reached like any other device
+
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+
+**Job:** JSRVDEV-PLAN. **Issue:** #901 (follows #893 and #892). **Decisions:**
+D436 (as amended 2026-12-11), D422 and D491 (as amended 2026-12-11, "cut it
+now, accept the outage"), D498, D500, D501, D502, D503, D41, D395, D469.
+**Status:** design paper. Nothing here is built. Code anchors are on
+`origin/dev` `d849b5612c` unless a line names another ref.
+
+## 1. In plain words
+
+Today the server starts its own infraternal agent as a child process and
+serves the terminal of the computer it runs on through itself. This paper
+calls that child **K1**, as `contracts/join-link.md` §9 does (not D497's K1,
+which is a different item). After #893
+that path is gone: K1 refuses every terminal and screen request, and the web
+app answers "can't open private terminals" for the server's computer. After
+#892 (D436) the server and K1 run as an unprivileged account, so K1 could not
+open a login for another user anyway.
+
+This paper makes the server's computer an ordinary device:
+
+- The person installs the infraternal agent on that computer with the normal
+  `sudo infraternal up <address>`, as on any other Linux computer.
+- It joins the roster through the normal join link, approved in an app, the
+  CLI or the extension (D498, D501). The server can't enrol it.
+- Its terminals travel client, mesh, device, with its roster-pinned key, as
+  for every other device (#893). Nothing ends in the server's process.
+- K1 stays, with its coordinator roles only (relay, roster keeper). It is
+  never a device in the app and never a terminal target.
+
+D436 already says this in its first sentence: "The server reaches its own
+machine through that machine's enrolled infraternal agent." This paper is the
+build plan for that sentence, sequenced after #893 and #892.
+
+## 2. What exists today
+
+| Fact | Where |
+|---|---|
+| The server spawns K1 itself: `agent --fd <socketpair>`, plus `--mesh-state` and `--mesh-server-host`, and never `--state`. It picks the executable and every path. | `crates/infraternal-server/src/embedded.rs:4156-4204` (args `:4183-4188`); executable and mesh folder `runtime.rs:824-854`; spawn call `runtime.rs:890` |
+| K1 runs as the server's own user (root today): nothing in the spawn changes it, and its `execution_uid` is the effective UID. | `embedded.rs:2255` |
+| No option turns K1 off; only tests inject a supplied agent. | `runtime.rs:152-171`, `:821-823` |
+| K1 runs the agent's daemon in `ExecutionMode::Embedded`. | `crates/infraternal-agent/src/daemon.rs:1362-1379`, `plugins.rs:42-47` |
+| On the K1 lane branch (not on dev), K1's identity key lives under the server's data, `<server data>/host`, passed as `--identity-data`. | `ju5b-k1:crates/infraternal-server/src/embedded.rs:4172-4207`, `ju5b-k1:crates/infraternal-server/src/server_host.rs:1-28` |
+| K1 is also the host mesh node (`infraternal0`, `dataplane_host='server'`) and runs the relay on UDP 443, in the agent process, never the server (D402, D436). Host facts, proxy and logs plugins run in it too. | `embedded_mesh_state.rs:779-787`, `relay_role.rs:1-15`, `plugins.rs:151-207` |
+| K1's mesh identity binds to this computer's machine ID, kept only as a domain-separated hash. | `embedded_mesh_state.rs:595-700` |
+| The server's computer has no host row and no UUID. Login rules store it as an empty key (`HostRef::Embedded`); its terminal rows have `remote_host_id IS NULL`. | `login_access.rs:13-24`, `terminal_census.rs:47-50` |
+| The web app lists it as a host with the fixed id `"embedded"` and the session's host name; its windows carry no `hostId`, so the browser mesh path skips them. | `apps/tracer/src/canvas/sessions/live.ts:553`, `:519-526`, `:332-344` |
+| Opening a terminal by name picks K1 when the name equals the server's host name. If an enrolled device has the same name, the open resolves to neither and the window gets `noAccess`. | `live.ts:518-523` |
+| Ten more places special-case `"embedded"` in the web app. | `canvas/product.ts:246`, `appwin/machines.ts:62`, `sessions/privilege-hosts.ts:15`, `toolbar/palette-hosts.on-demand.ts:62`, `toolbar/row-actions.on-demand.ts:113,118`, `toolbar/palette-host-detail.ts:50`, `shell/host-palette.ts:59`, `shell/sections/console-targets.ts:7`, `host-note.ts:22`, `browser-peer.on-demand.ts:121` (all under `apps/tracer/src`) |
+| The machine-wide agent installs as `infraternal-agent.service`, binary `/var/lib/infraternal/bin/infraternal`, data `/var/lib/infraternal/agent`. | `crates/infraternal/src/up.rs:94-107`, unit text `:1990` |
+| `sudo infraternal up` refuses: (1) a running root agent with `--fd` and no `--state` that shares `/run/infraternal`, which is exactly today's root K1; (2) an existing `infraternal0` interface, which root K1 owns; (3) a running process whose `--data` is under `/var/lib/infraternal` but outside `server/`; (4) an installed `infraternal-agent.service`. | `crates/infraternal/src/up_inspect.rs:270-279`, `:124-137`, `:184-191` and `:255-260`, `:1004-1007` |
+| The coexistence rules: one machine-wide agent; a server with its own data and listeners may run beside it; "A root server's embedded infraternal agent counts as a root mesh node when it owns the host mesh." | `docs/design/multiple-installs.md:9-12` |
+| Browser peers end in a bare `Tunn` per link, not a peer of the mesh TUN, so they need no root and no TUN. | `crates/infraternal-agent/src/browser_peers.rs:18-20` |
+| The browser lease and relay go to the target device's leg-B actor; the server forwards ciphertext only and does not use K1's WireGuard for it. | `crates/infraternal-server/src/browser_mesh.rs:1-7`, `:661-700` |
+| Idle agent budget: under 15 MB RSS (D41). Last measured idle agent RSS 4,024 KiB, without the mesh engine. GotaTun idle is about 12 MiB across both ends of a tunnel. | `docs/PROCESS.md:287`, `docs/S1-VT-GHOSTTY.md:203`, `docs/design/gotatun-architecture.md:17` |
+| K1 keeps coordinator roles only; terminals on the server's own host move to a separate infraternal agent (D436). | `docs/design/untrusted-server.md:135`, `:157-162` |
+| The genesis holds the admins, the keeper delegation and the server's own host (K1). K1 takes its genesis over its inherited local socket only. | `contracts/join-link.md` §9 on `origin/ju5-contract` (frozen at `0225e8b031`) |
+
+What lands before this work (not on `origin/dev` yet, cited by plan section):
+
+- **#893 (JNO-SRV-TERM, GREEN r7).** K1 refuses `AttachTerm`, `terminal.open`,
+  `terminal.startup`, `Viewer::Coordinator` and `desktop.*` on every server
+  link (plan r2 §1 A1 to A5). In the web, a window whose `hostId` is undefined
+  (K1) goes straight to `no_private_route` with no lease call (r2 §3). A
+  device without `BROWSER_PEER_CAPABILITY` is `no_private_route` too (r3
+  NEW-5). The web is roster-only (r5 §4): an unanchored browser shows
+  "{device} can't open terminals in this browser yet."
+- **#892 (JSRV-UNPRIV, GREEN r7).** The layout (plan r2): `/var/lib/infraternal`
+  root 0711 holds the agent's files; `/var/lib/infraternal/server` is
+  `infraternal-server` 0700 and the server unit's only writable path. The
+  unprivileged system server hands K1 an explicit `--state <data>/sessions`
+  and skips `/run/infraternal` (r2 N2, r3 F10, r4 G5). K1's root features
+  fail closed (morning question 2, default (a)). Slices A to M.
+
+## 3. The model: two nodes on one computer, one of them a device
+
+| | K1 (the server's node) | The server's device (call it D here) |
+|---|---|---|
+| Started by | the server, as its child | its own systemd unit, `infraternal up` |
+| OS account | `infraternal-server` (after #892) | root, the agent's own unit (D436: "Root work stays with the infraternal agent's own unit") |
+| State | `/var/lib/infraternal/server/...`, `--state <data>/sessions` (#892) | `/var/lib/infraternal/agent`, binary `/var/lib/infraternal/bin/infraternal`, `/run/infraternal` |
+| Identity key | made and held under the server's account | made by D, root-owned, never readable by `infraternal-server` |
+| Roster | genesis member with K1 roles (relay, keeper), join-link §9 | `AddMachine` through a join link (§7 of the contract) or a setup key (§8) |
+| Terminals, screens | never (#893 A1 to A5) | yes, browser peers, mesh only |
+| Host mesh (TUN, routes, DNS, firewall) | today yes (`infraternal0`); after #892 no, it holds no network device | yes, it is the machine-wide agent |
+| Other roles | relay on UDP 443, roster keeper, host facts, proxy, logs (unchanged by this paper; #892 owns how they run unprivileged) | everything an ordinary device does |
+| In the app | not listed as a device | listed by its name, like any device |
+
+**Why a second node and not "K1 becomes the device".** K1's keys are made and
+held by the server's account, so a compromised server holds them. A device
+key the server ever held can't be the key D491 Q3 and #893 pin. A fresh key
+made by D under root, in a folder the server's account can't read (D436's
+separate accounts, #892's layout), is the only kind that meets D491.
+
+**Why not reuse K1's roster record.** The record pins K1's key. Moving it to
+D would be a `ReplaceMachineKey`, which the contract allows only through the
+§7 link flow, and it would also move K1's coordinator roles to the device.
+Keeping two records keeps the roles where they are and makes D an ordinary
+`AddMachine`. Nothing new is added to the roster vocabulary.
+
+**Leg B.** D connects to the server like any other device, over QUIC with the
+TCP fallback, to the account's address (D500). On the same computer that is a
+loopback or local-address round trip. The server carries only control and
+ciphertext (#893 r2 §2 "Kept").
+
+## 4. Install and enrolment on the server's computer
+
+### 4.1 Order on a new install
+
+1. `sudo infraternal server init --system` (#892 slice K) installs the
+   unprivileged server, the sockets, the app file server and the release
+   helper. K1 starts under `infraternal-server`.
+2. The person signs in on the web, makes a passkey, and sets up their first
+   app or the CLI on another device. Genesis happens there (join-link §9).
+3. On the server's computer the person runs
+   `sudo infraternal up kayg.my.infraternal.cloud`. This is the ordinary
+   Linux install. It prints the join link and QR, the person approves it in
+   the app, the CLI or the extension (D501), and D pins the anchor from the
+   approver's tag (D498).
+4. D appears in Devices under its name. Its terminals open over the mesh.
+
+`server init` does not run `up` itself (morning question 1, default (a)):
+step 3 needs an approver that exists only after step 2, and `up`'s link mode
+is interactive. `server init` ends with the next step instead (§6.1).
+
+### 4.2 What lets `up` run beside the server
+
+- `up_inspect` refuses today because root K1 shares `/run/infraternal`
+  (`up_inspect.rs:270-279`). After #892 slice H, K1 runs as
+  `infraternal-server` with `--state <data>/sessions`, so the root-agent test
+  no longer matches. No `up_inspect` change is needed for the allowed case;
+  §10 adds a test that pins it.
+- The server's data is `/var/lib/infraternal/server`, which `data_conflicts`
+  already allows (`up_inspect.rs:184-190`).
+- `up` also refuses while `infraternal0` exists (`up_inspect.rs:124-137`).
+  Root K1 owns it today. After #892, K1 holds no network device, so the
+  interface is gone once the unprivileged server runs. D then owns the host
+  mesh, as any machine-wide agent does. The mesh UDP port follows D391: the
+  default falls back if taken; an explicit port must bind exactly. K1's relay
+  keeps UDP 443 (D391, `relay_role.rs`); D never binds it.
+- **What K1's mesh node becomes without a network device** (the coordinator's
+  route to the server node, `plugins/mesh/src/store.rs:2483-2484`, and DNS
+  through the coordinator name) is #892's scope, not this paper's. This
+  paper needs only that K1 no longer creates `infraternal0`; §10.2 pins it.
+- D's identity, enrolment and mesh keys live under `/var/lib/infraternal/agent`
+  with root 0700 folders. `infraternal-server` has traverse-only on the base
+  (0711, #892 r2 layout) and no read on D's folders. §10 tests this as
+  `infraternal-server` on the real-root VM.
+
+### 4.3 When `up` runs on a server that is still root
+
+Before #892 lands on a given server (or if its migration rolled back), K1 is
+root and `up` refuses. The refusal text changes from today's generic one to
+the plain next step (§6.3). Nothing else is attempted: no per-user agent is
+installed in its place (morning question 2, default (a)).
+
+### 4.4 The address `up` uses
+
+`up` takes the account's address as its argument, as on any computer. It does
+not read the server's config to guess it: that file is writable by the
+server's account. A wrong address fails anyway, because the approver's tag
+covers the origin digest (D498), but the person never needs the guess.
+
+### 4.5 Approver limits
+
+Unchanged from D498 and D501: a plain web tab never approves; the approver's
+own code is the trust boundary. Running the approver on the same computer
+(the CLI as an admin on D's machine) is allowed only after D's link is shown;
+it is the same rule as any device.
+
+## 5. Migration for existing installs
+
+Existing servers run root today, with root K1 serving the computer's
+terminals. Three events reach them in order: the #893 cut, the #892
+migration, and the person's `up`.
+
+### 5.1 After the #893 cut, before the #892 migration
+
+- K1 refuses every terminal. The server's computer shows §6.2's "not set up"
+  state with the "update first" variant (the server knows it is root).
+- Shells K1 started before the cut keep running in their shims under
+  `/run/infraternal`, but no one can attach: K1 refuses `AttachTerm` (#893 A1),
+  and the server path is gone. Their sidebar rows stay until they end.
+
+### 5.2 The #892 migration ends K1's old shells
+
+- The #892 migration stops the root server (slice L, step 3), which stops
+  root K1.
+- **New step for slice L (or a follow-up slice right after it):** before the
+  units switch, the migration ends every shell root K1 started, through the
+  existing `sessions::end_terminal` path, and records them ended so the
+  sidebar rows close through the existing terminal-ended path.
+- **Why end, not adopt:** these shells were opened on the server's authority,
+  under a grant D never checked. D adopting them would let a server-started
+  shell reach a private path. Ending them is the fail-closed answer (morning
+  question 3, default (a)).
+- **Why it matters for `up`:** leftover shims in `/run/infraternal` would sit
+  in the runtime D is about to own. After this step that runtime holds
+  nothing of K1's.
+
+### 5.3 After the migration: the person runs `up`
+
+- Same as §4.1 step 3. There is no automatic cutover and no trust on first
+  use, matching join-link §9 for every pre-roster host.
+- **Saved windows on the server's computer.** A canvas window whose target
+  is K1 (no `hostId`, or `"embedded"`) shows §6.2's state. When a device the
+  server marks as the same computer (§7.4) is in Devices, the state's button
+  reads "Open on {device}" and opens a new terminal on D by its id. It never
+  moves the window silently: the person taps once. Nothing tries to re-attach
+  an old session, because K1's sessions ended in §5.2.
+- **Access rules.** Login rules stored for the server's own host
+  (`HostRef::Embedded`, the empty key, `login_access.rs:13-24`) are not
+  copied to D. D starts with the
+  rules any newly approved device gets. The admin edits them on D's page.
+  Copying would carry server-held rules onto a device the server can't vouch
+  for (D491 Q4, U13).
+
+### 5.4 Rollback
+
+If the #892 migration rolls back, the server is root again and `up` refuses
+again with §6.3's copy. If D was already installed (it can only be installed
+after a migration succeeded), a later rollback would leave root K1 beside
+root D, both owning `/run/infraternal`. Fail closed: #892's rollback unit
+refuses to restart the old root unit while a machine-wide agent unit is
+enabled, and leaves the server stopped with the reason in the journal. This
+is a BUILD item for #892 slice L, raised with that lane (§9).
+
+## 6. Copy
+
+All copy says "device" (D469, TASTE "One word for a computer a person
+manages"), names the device, hands the next step as a button (TASTE
+"Messages hand you the next step") and explains nothing about keys (TASTE
+"Human words, not explanations"). No middle dots.
+
+### 6.1 `server init` (CLI)
+
+The last lines after a successful `server init --system`:
+
+```
+Your server is running at https://kayg.my.infraternal.cloud.
+
+To open terminals on this computer too, set it up as a device
+once you have signed in and approved your first device:
+
+  sudo infraternal up kayg.my.infraternal.cloud
+```
+
+The address is the configured one. Under `--json` this is a `next` field
+with the command, not prose.
+
+### 6.2 The web app, a window on the server's computer
+
+This replaces #893's generic `no_private_route` copy only for K1 windows. It
+reuses the same strip (`unreachableStrip` with `calm: true`, #893 r2 §4) and
+adds no new shape.
+
+| Case | Copy | Button | Retry |
+|---|---|---|---|
+| The server's computer has no device yet, server unprivileged | "{name} isn't set up as a device yet, so it can't open terminals." | "Set up {name}" opens a sheet with the command and a copy button: `sudo infraternal up {address}`, then "Approve it in the Infraternal app or the CLI on another device." | None. It re-checks when Devices changes. |
+| Same, server still root | "{name} can't open terminals until your server is updated." | "Close window" only. Details names the server update. | None. It re-checks on the server version event. |
+| A device on the same computer exists (§7.4) | "Terminals on {name} now open on the device {device}." | "Open on {device}" | None. |
+
+`{name}` is the server's computer name; `{device}` is D's device name (often
+the same word; both are shown as given). The sheet's command is fixed text
+plus the configured address, never a server-made secret. A page-rules test
+checks that none of these strings says host, machine, check, verify or
+confirm.
+
+### 6.3 `up` refused on a root server (CLI)
+
+Replaces the generic text at `up_inspect.rs:275-277` only when the root
+agent found is a server's `--fd` child:
+
+```
+This computer runs your infraternal server, and the server still runs
+as root. Update the server first:
+
+  sudo infraternal server update
+
+Then run this command again.
+```
+
+The generic text stays for every other root agent.
+
+### 6.4 Devices list
+
+- K1 is not listed. D is listed like any device.
+- Until a device on the same computer exists, Devices shows one row for the
+  server's computer: "{name}, where your server runs" with the value "Not set
+  up, set it up" in the amber concern style (TASTE "A concern is stated in
+  the value itself") and the same sheet as §6.2. It is a reminder from the
+  server, not a fact: a server that hides it hides only a reminder (§7.4).
+
+### 6.5 Docs
+
+`docs/user` gets a "Your server's computer" page: why it is set up as a
+device, the one command, and that its terminals are as private as any other
+device's. `ARCHITECTURE.md` "Processes on a host" shows K1 and D side by
+side. `untrusted-server.md` §5.3 and §7 point here.
+
+## 7. Failure modes, each failing closed
+
+### 7.1 K1 is never a terminal target
+
+- The web drops the `"embedded"` entry from `hosts()` (`live.ts:553`) and the
+  name-based K1 match (`live.ts:520-523`). A window opens on a device by id
+  only. A stale `"embedded"` or undefined target shows §6.2.
+- Each of the ten other `"embedded"` special cases (§2) is either removed
+  (Console targets, the palette's and row actions' "open terminal", the
+  privilege host list for terminals) or moved to a separate `server()`
+  accessor for what K1 still serves (status, facts, logs). None of them
+  offers a terminal on K1. A test walks every terminal entry point with the
+  server's computer selected and expects §6.2, never a lease.
+- The server keeps answering `no_private_route` for K1 (#893); this paper
+  adds a test, not a path.
+
+### 7.2 The server can't enrol D
+
+D enters the roster only through a link answered by an app, the CLI or the
+extension, or a setup key made on an admin's device (D498, D501). The server
+has no shortcut for "its own computer". Test: a `browser_peer.identity`
+answer for D that the server forges without a roster record is refused by
+the tab (roster-only, #893 r5 §4).
+
+### 7.3 The server can't read D's keys
+
+D's folders are root 0700 under a 0711 base. A real-root test opens each of
+D's key files as `infraternal-server` and expects `EACCES`. If the layout
+check finds a group or other bit on D's key folders, D refuses to start
+(BUILD, the existing private-file checks).
+
+### 7.4 "Same computer" is a hint, never authority
+
+The server marks a device as being on its own computer when D's reported
+machine-ID hash (the same domain-separated hash `embedded_mesh_state.rs`
+keeps) equals K1's. This only chooses which copy and button §6 shows. A
+hostile server can lie: the worst case is a wrong reminder row or a missing
+"Open on {device}" button. It can't open a terminal on anything: every open
+still goes to a device id the person taps, through the roster-pinned key.
+
+### 7.5 Same names
+
+D usually has the same name as the server's computer. Since every open goes
+by id (§7.1) and K1 is not listed, two equal names never collide. A test
+opens a terminal on D whose name equals the server's host name and expects
+D's id in the window, not `noAccess`.
+
+### 7.6 Rollback and a root K1
+
+§5.4: the old root server never starts beside an enabled machine-wide agent.
+
+### 7.7 D offline or missing
+
+D offline is any device offline: #893's "Can't reach {device} privately.
+Still trying." K1 is never a fallback.
+
+### 7.8 Old shells
+
+§5.2: ended at migration, never adopted.
+
+### 7.9 U12
+
+When U12 lands (#895), D refuses unsigned opens like every device. Nothing
+here is special to D.
+
+## 8. Performance and resource budget
+
+The change adds one process on the server's computer (D) and removes the
+terminal work from K1.
+
+| Item | Budget | Plan |
+|---|---|---|
+| D idle RSS | under 15 MB (D41) | Measure on the std perf VM with the server and D on one VM: idle 10 min, then with 1, 3 and 6 quiet terminals. Expected about 4 MiB agent plus the GotaTun share (about 6 MiB). Report the baseline and the top consumers, not a delta only. |
+| K1 RSS after the cut | lower than base | Same run, K1 before (#893 base) and after. It no longer holds terminal queues or desktop frames. |
+| D idle CPU and wakeups | 0 timers firing per second beyond the mesh keepalive | `perf stat` and wakeups/s over 10 min idle, D and K1 separately. |
+| Keystroke echo on the server's computer | p50/p99 reported against today's K1 path on the base commit | Browser on the perf client, through the relay, leg B over the local address, to D. The base is the old `/v1/ws` path to root K1. The extra hop is one local leg B; the result goes on #901 with both numbers. |
+| Terminal open time | reported | Lease to first byte, 20 runs, D vs base K1. |
+| Disk | one more binary copy | D keeps its own binary at `/var/lib/infraternal/bin/infraternal` and its A/B slots, as on any device; the server's release copy is separate. Reported in bytes. |
+
+If D's RSS goes over budget, the top consumers decide the fix (mesh engine
+buffers first). If the echo p99 regresses past the base, the result goes to
+the owner with the numbers before any change to the path.
+
+## 9. Interplay with JSRV-UNPRIV (#892)
+
+This paper follows #892's GREEN r7 plan and its morning-question defaults. It
+changes none of them.
+
+- **Morning question 2, default (a)** ("root features fail closed now, with
+  'install the infraternal agent on this device'"): this paper is what that
+  sentence points to. The wording in the product follows §6 ("Set up {name}"
+  and the command), which says the same thing in TASTE's terms. If kayg picks
+  (b) (the server stays root until T6), §4.3 and §6.3 apply until #892 lands:
+  `up` refuses beside root K1, and the server's computer has no terminals.
+- **Depends on #892 slices:** H (K1 unprivileged, explicit `--state`, no
+  `/run/infraternal`), K (the hardened units), L (migration). The real-root
+  VM proof (M) gains this paper's rows (§10.3).
+- **Two BUILD items for #892, raised on #892, not designed here:** the
+  migration ends K1's old shells (§5.2), and its rollback refuses to restart
+  a root server beside an enabled machine-wide agent (§5.4).
+- **Layout:** D uses only the agent's paths under `/var/lib/infraternal`
+  (root 0711 base, #892 r2). It never touches `server/`, `releases/`, `tls/`
+  or the migration journal.
+- **Binary:** D keeps the agent's own binary and A/B slots
+  (`/var/lib/infraternal/bin/infraternal`). The server's helper publishes
+  `/usr/local/bin/infraternal` (#892 r3 F4); `up` already handles an existing
+  CLI link. D and the server update separately, as on any device.
+- **K1's other roles** (relay on UDP 443, mesh node without a network device,
+  host facts, proxy, logs) stay #892's design. This paper adds nothing to
+  them and depends only on K1 owning no `infraternal0` and no
+  `/run/infraternal` state.
+
+## 10. Tests
+
+### 10.1 Web (bun, hd01 after grepping for cargo)
+
+- `hosts()` has no `"embedded"` entry; opening by the server's host name with
+  no matching device gives §6.2's state, never a K1 lease.
+- A device named like the server's computer opens by id (§7.5).
+- A saved K1 window: §6.2 state; with a same-computer device, one "Open on
+  {device}" tap opens a new terminal on D's id and makes 0 attach calls.
+- Root server variant shows "until your server is updated" and no sheet.
+- page-rules: the new strings contain no host, machine, check, verify,
+  confirm or middle dot.
+
+### 10.2 Rust (build-std through the runner)
+
+- `up_inspect`: an unprivileged K1 (`--fd`, explicit `--state`, non-zero
+  euid) is allowed; a root K1 still refuses, with §6.3's text when it is a
+  server's child.
+- `server init`: the `next` field and the printed lines.
+- An unprivileged K1 creates no `infraternal0` and writes nothing under
+  `/run/infraternal`, so `up` passes all four checks of §2 on the server's
+  computer (runs with #892 H).
+- Server: the same-computer hint compares the domain-separated hash only,
+  and a device whose hash is absent is not marked.
+- #892 slice L: the migration ends K1's shims (0 left under
+  `/run/infraternal`, rows closed); the rollback refuses with a machine-wide
+  agent enabled.
+
+### 10.3 Real-root VM (compute KVM, through the Maintainer, with #892 M)
+
+1. `server init --system`, sign in, approve a CLI as the first device.
+2. `sudo infraternal up <address>` on the server VM; approve the link from
+   the CLI device.
+3. As `infraternal-server`, try to read every file under D's key folders:
+   all `EACCES`.
+4. Open a terminal on D from a browser with an anchor (or the CLI's private
+   path): it opens; `/v1/ws` is never used (the #893 URL-recording check).
+5. Migration path: a root server with root K1 shells, then the #892
+   migration: 0 K1 shims left, then `up` succeeds.
+6. Roll back the migration with D enabled: the old root unit does not start.
+
+### 10.4 Perf (std, through the runner)
+
+§8's rows. Screenshots of §6.2 and §6.4 from a production mock build at
+393 px and desktop, attached to #901.
+
+## 11. Slices
+
+Each slice builds and passes alone. No cargo on hd01.
+
+| # | Slice | Needs | Build host | Gate |
+|---|---|---|---|---|
+| SD1 | Web: drop `"embedded"` from `hosts()` and the name match, and from the ten terminal entry points (§7.1); open by id; §6.2 strip variants and the setup sheet; §6.4 row (reads the hint, shows nothing without it) | #893 S7 | hd01 (TS only) | bun tests §10.1, tracer `tsc`, page-rules, `scripts/verify iterate` TS rows; mock-build screenshots on #901 |
+| SD2 | Server: same-computer hint (machine-ID hash from D's facts vs K1), `unprivileged` flag in the read-only server status the web already reads | #893 S4 | build-std | clippy `-D warnings`, the hint tests, `verify fast` |
+| SD3 | CLI: `server init` next step; `up_inspect` §6.3 text and the unprivileged-K1 allow test | #892 H | build-std | clippy, `up_inspect::` and `server init` tests, `verify fast` |
+| SD4 | #892 slice L additions: end K1 shims; rollback refusal with an enabled agent | #892 L | build-std, then the real-root VM | `unpriv_migrate::` tests for both, kill-and-resume between the new step and the next |
+| SD5 | Real-root VM proof §10.3 | SD1 to SD4, #892 M | compute KVM (Maintainer) | the VM log attached to #901 |
+| SD6 | Perf §8 | SD5 | std perf VM (runner) | the numbers on #901, baseline and top consumers |
+| SD7 | Docs §6.5 | SD1 to SD3 | hd01 | docs and sleeps diff rows, no-middle-dot |
+
+SD1 and SD2 can run in parallel; SD3 waits on #892 H; SD4 rides with #892 L.
+
+## 12. Morning questions (#901 server's own device)
+
+Tonight's design uses each default and fails closed.
+
+1. **Should `server init` also set the computer up as a device?**
+   - **(a) Default:** no. It prints the next step, and the web shows the
+     setup row. The approver only exists after sign-in, so chaining would
+     leave `server init` waiting on a person. Cost: one more command.
+   - (b) `server init` offers to run `up` at the end and waits for the
+     approval. Cost: a long-running, interactive `server init`, and a second
+     failure point in the server install.
+2. **Before #892 reaches a server, may the person use a per-user agent on
+   the server's computer?**
+   - **(a) Default:** no. The server's computer has no terminals until the
+     server update. Matches "cut it now, accept the outage".
+   - (b) Allow `infraternal up` as an ordinary account beside the root server
+     (the coexistence rules already allow it, and browser peers need no
+     root). Cost: terminals only as that account, a second install to retire
+     later, and a path this paper hasn't tested.
+3. **Shells root K1 started before the cut:**
+   - **(a) Default:** the #892 migration ends them.
+   - (b) D adopts them. Cost: shells opened on the server's authority become
+     reachable on a private path.
+
+Questions this paper depends on and does not ask again: #892 morning
+question 2 (embedded agent root features), #893 roster-only (web terminals
+wait for #897), Q-U5DEV (device joins).
