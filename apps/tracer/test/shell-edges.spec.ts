@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * Three edges of the shared shell that a measured detail pass found off (#580 comment 132910, items 12, 11 and 7; fixed on #691):
- * - the phone's sidebar is the sidebar's own tone, fully opaque: no page shows through it (D488). Since the slide-over (D487)
- *   it lies under the page on every look, so the gradient, shader and picture looks have no glass on it either;
+ * - the phone's sidebar is the sidebar's own tone, fully opaque on the solid look: no page shows through it (D488). Since the
+ *   slide-over (D487) it lies under the page, so no look puts a blur on it; the gradient and shader looks keep their own tint (D488);
  * - no window passes the edge of its column or of the screen: a terminal beside a page ended at x 1441 in a 1440 px window,
  *   because the seam between columns took a pixel the window did not give back;
  * - a list row that wraps keeps the space above and below that its one-line form has: a rule sentence that wrapped on a phone
@@ -53,9 +53,10 @@ async function drawer(page: Page): Promise<{ alpha: number; blur: string }> {
   });
 }
 
-// The slide-over (D487, kayg 2026-12-09) puts the sidebar UNDER the page, not over it: nothing of the page can show through, so on every
-// look it is the sidebar's own opaque tone with no glass. Before, Solid was opaque (D488) and Gradient kept the drawer's glass.
-test("the phone's sidebar is the sidebar's opaque tone with no glass on Solid and on Gradient: it lies under the page", async ({ browser }) => {
+// The slide-over (D487, kayg 2026-12-09) puts the sidebar UNDER the page, not over it: no page can show through, so no look blurs it.
+// Solid is the sidebar's own opaque tone (D488). D488 leaves the gradient and shader looks as they were: their tint lets the look's own
+// background show, as the desktop sidebar does, and stays solid enough to read on (at least 0.7).
+test("the phone's sidebar has no glass: opaque on Solid, the look's own tint on Gradient; it lies under the page", async ({ browser }) => {
   const page = await pageFor(browser, 393, 852);
   await open(page, "#/settings/themes");
   await pickBackground(page, "Solid");
@@ -63,7 +64,9 @@ test("the phone's sidebar is the sidebar's opaque tone with no glass on Solid an
 
   await open(page, "#/settings/themes");
   await pickBackground(page, "Gradient");
-  expect(await drawer(page), "Gradient: also opaque, with no blur").toEqual({ alpha: 1, blur: "none" });
+  const gradient = await drawer(page);
+  expect(gradient.blur, "Gradient: no blur").toBe("none");
+  expect(gradient.alpha, "Gradient: the look's tint, readable").toBeGreaterThanOrEqual(0.7);
   await page.context().close();
 });
 
