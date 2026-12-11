@@ -6464,9 +6464,9 @@ access (#341 B19).
          job measures the candidates first and picks none.
        - **Not chosen:** plain password logins; OIDC only.
      - *Note (2026-12-11 17:55 IST, #801): a passkey tap is a tap proof.* A
-       WebAuthn signature with ES256 or RS256 proves a tap; it is not one of
+       WebAuthn signature with ES256 or RS256 proves a tap. It is not one of
        our own protocols, so the composite-signature rule above doesn't
-       apply to it, and the app shows no "not post-quantum" note for it.
+       apply to it. The app shows no "not post-quantum" note for it.
        kayg gave no separate answer to the extension paper's question on
        this; the orchestrator read it as covered by the ML-DSA answer above.
 
@@ -6516,9 +6516,11 @@ access (#341 B19).
          "Service now, image later (Recommended)". An installer writes the
          hardened units now. The server takes its port from a system socket
          unit, so it keeps each client's source address, which its rate
-         limits need. A rootless container image comes later. Not chosen:
-         the image first (its rootless port forwarding hides the client's
-         address).
+         limits need. A rootless container image comes later, with the
+         same socket activation. Not chosen: the image first (the
+         infraternal agent can't run in a rootless container, so an image
+         covers only the server and the app file server and needs a second
+         install path).
 
 437. **A device proves its ID with its enrolment key (owner, 2026-12-03,
      #580; extends D427 and applies D434):** when a client binds a Console
@@ -6672,7 +6674,8 @@ access (#341 B19).
      - *Amended (owner, 2026-12-11 18:10 IST, #801): admins sign with
        device keys.* Part of "Adopt, kit optional" (D499). Genesis,
        admission and removal are signed with the admin's own composite
-       device key (D434) on an app or the CLI (D501). They no longer use a
+       device key (D434) in code the person installed: an app, the CLI or,
+       for adding devices, the extension (D501). They no longer use a
        signing seed unwrapped by the passkey's PRF, or a passkey tap per
        removal. With web-only setup, genesis waits for the first app or
        CLI.
@@ -7283,8 +7286,8 @@ access (#341 B19).
        server can still read and listed them for kayg with rough costs;
        kayg answered "if you'd asked neon medium to review, it would
        literally tell you this is 1 day's worth of work" (17:20 IST) and
-       removed no item. The decisions summary sent to kayg at 18:00 IST
-       said "Everything the server can still read today becomes
+       removed no item. The orchestrator's decisions summary to kayg at
+       18:00 IST said "Everything the server can still read today becomes
        unreadable: terminal streams, canvas, device names, audit, settings
        and screen share", with no objection.
        - Terminal streams, canvas, device names, the audit log, settings and
@@ -7526,7 +7529,7 @@ access (#341 B19).
        admin device lost and no kit, a new admin app or the CLI may start a
        reset. This is a narrow exception to D491 and to "no cutover anchor
        and no trust on first use" above: the new app trusts the server
-       once. Remote hosts and devices still re-join by link (§9).
+       once. Remote devices still re-join by link (§9).
        - Every genesis started where no anchor is held asks "new account,
          or lost every admin device?" (one tap).
        - The reset waits, and a passkey can cancel it during the wait.
@@ -7584,7 +7587,7 @@ access (#341 B19).
          vaults until device-key wraps exist (D151).
        - K5 above stays.
        - Replaces "The recovery kit is required at first install" and the
-         Rejected line above.
+         rejection of a Settings reminder above.
 
 500. **One address: the server serves the web app, and devices sit under
      it (owner, 2026-12-11, #801; builds on D477 and D491):** kayg rejected
@@ -7636,7 +7639,9 @@ access (#341 B19).
        on their own: the iOS and macOS apps, the CLI, and the browser
        extension. The web app the server serves never signs an add.
      - Remove stays on the web: a person removes a device or a join key
-       there with one tap and a passkey prompt (kayg, 14:36 IST: "agreed").
+       there with one tap and a passkey prompt, and the admin device window
+       works for it too (kayg, 14:36 IST: "agreed but the admin device
+       window should also work").
      - **Why.** The server chooses the code a tab runs (D500), and any
        credential used in a tab is usable by that code.
      - **Rejected.** The web tab approving adds (A); the apps alone (B
@@ -7658,10 +7663,12 @@ access (#341 B19).
      kayg chose the recommended answer to each question in the extension
      paper:
      - **Which passkey keys the extension trusts:** "Sealed list + pairing
-       note (Recommended)". The device that approves a pairing seals the
-       account's complete list of passkey public keys (a generation, and
-       each key's credential ID, public key and RP ID) under the account
-       key, and seals a pairing note the extension checks at its first
+       note (Recommended)". Devices seal the account's complete list of
+       passkey public keys (a generation, and each key's credential ID,
+       public key and RP ID) under the account key whenever a passkey is
+       created, removed, recovered or proved. The device that approves a
+       pairing seals a pairing note (a nonce, the generation and a digest)
+       under the account key, and the extension checks it at its first
        unlock. The extension keeps the highest generation it has seen and
        refuses an older one, or the same one with different contents.
        Pinning these keys in the roster comes later, once the extension
