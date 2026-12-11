@@ -235,7 +235,7 @@ def open_vectors(keys):
     b.add("kind 3 on a terminal grant", "the grant is a terminal open",
           fields(), refuse("refused", 4),
           overrides={"grant": {"purpose": "terminal", "kind": "open", "session_hex": so.SESSION.hex(),
-                               "account_hex": so.ACCOUNT_A.hex(), "os_account": ""}})
+                               "person_hex": so.ACCOUNT_A.hex(), "os_account": ""}})
     b.add("kind 1 on a screen grant", "kind open, os_account empty, no detail",
           so.base_fields(os_account=b""), refuse("refused", 4))
     b.add("kind 2 on a screen grant", "kind attach, no detail",

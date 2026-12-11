@@ -340,16 +340,23 @@ terminals unaffected.
 - **The control indicator is the device's.** A viewer `VideoInput` of kind 5
   (`Control`) closes the screen stream with 4414 and leaves the indicator as
   it was. Only the device's own lease changes show or hide it (`wire.md` §9).
-- **Handover (D294).** `take` gives the lease to this link when nobody holds
-  it, and answers `{"controller": true}`. When another link holds it, `take`
-  and `ask` both record a request, send that link a controller event with
-  `request: "pending"`, and answer `{"controller": false, "asked": true}`.
-  The holder answers with `give` (the lease moves to the latest asker if that
-  link is `op = 3`; to a watch asker it is released, and the asker takes it
-  after its 2 → 3 statement) or `keep` (the asker gets `request:
-  "declined"`). A holder idle for 5 minutes with a request pending loses the
-  lease. `give` and `keep` from a link that does not hold the lease are
-  `refused`.
+- **Handover (D294).** Every accepted `desktop.session.control` answers the
+  two-member object of §5.1, as this table says. `controller` is whether this
+  link holds the lease after the call; `asked` is whether the call recorded a
+  request.
+
+  | Call | Lease before | Effect | Answer |
+  |---|---|---|---|
+  | `take` | nobody, or this link | this link holds the lease | `{"controller": true, "asked": false}` |
+  | `take` or `ask` | another link | a request is recorded and the holder gets a controller event with `request: "pending"` | `{"controller": false, "asked": true}` |
+  | `ask` | nobody | nothing; the asker may `take` (after its 2 → 3 statement if it watches) | `{"controller": false, "asked": false}` |
+  | `ask` | this link | nothing | `{"controller": true, "asked": false}` |
+  | `give` | this link | the lease moves to the latest asker if that link is `op = 3`; otherwise, or with no request pending, it is released and a watch asker takes it after its 2 → 3 statement | `{"controller": false, "asked": false}` |
+  | `keep` | this link | a pending request is declined (the asker gets `request: "declined"`); with none pending, nothing | `{"controller": true, "asked": false}` |
+  | `give` or `keep` | nobody, or another link | none | `refused` |
+
+  A holder idle for 5 minutes with a request pending loses the lease, and the
+  asker gets a controller event.
 - **Release on every end.** Link drop, 3 → 2, a handover, the signer's removal
   from the roster (Close 4403), the local Stop and local use of the device:
   each releases held keys and buttons on the device before anything else.
