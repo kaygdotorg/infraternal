@@ -7521,6 +7521,20 @@ access (#341 B19).
      - **Rejected.** Match words (grindable at 3 words, too heavy at 8); PAKE
        (the person types a code, and it needs a new library); trusting the
        server at join (breaks D491).
+     - *Amended (owner, 2026-12-11 18:10 IST, #801): a reset after losing
+       every admin device.* Part of "Adopt, kit optional" (D499). With every
+       admin device lost and no kit, a new admin app or the CLI may start a
+       reset. This is a narrow exception to D491 and to "no cutover anchor
+       and no trust on first use" above: the new app trusts the server
+       once. Remote hosts and devices still re-join by link (§9).
+       - Every genesis started where no anchor is held asks "new account,
+         or lost every admin device?" (one tap).
+       - The reset waits, and a passkey can cancel it during the wait.
+       - An old device that sees a foreign roster head says "a reset you
+         didn't approve". Heads that the server withholds stay unseen.
+       - **Known residual.** A hostile server can stage a reset that new
+         devices accept and old devices never see. An optional kit signs a
+         reset without the server.
 
 499. **A home box stays optional, and the recovery kit is required at first
      install (owner, 2026-12-11, #830, #801; follows D497, D491, D151):** kayg
