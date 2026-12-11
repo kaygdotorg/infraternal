@@ -31,13 +31,13 @@ test("legacy refusals still work and malformed counters never reach the message"
 test("product copy names the host and counters and never renders untrusted server text", async () => {
   const { terminalRefusal } = await import("../../terminal-refusal");
   expect(terminalRefusal(new ActionRefused(undefined, "unavailable"), "code")).toEqual({
-    message: "code is offline or cannot reach this server. Check its network, then try again.", sessionList: false, action: "retry",
+    message: "code can't open a shell right now.", sessionList: false, action: "retry",
   });
   expect(terminalRefusal(await refusal({ reason: "host_memory_low", available_mib: 180, session_count: 212 }), "monitor01")).toEqual({
     message: "monitor01 is low on memory (180 MiB free, 212 sessions running). Close sessions you no longer need.", sessionList: true, action: "sessions",
   });
   expect(terminalRefusal(new ActionRefused(undefined, "internal input: do not render"), "monitor01")).toEqual({
-    message: "Couldn't open this terminal. Check your connection and try again.", sessionList: false, action: "retry",
+    message: "Couldn't open this terminal. Check your connection.", sessionList: false, action: "retry",
   });
   expect(terminalRefusal(new ActionRefused(undefined, "invalid")).sessionList).toBe(false);
 });
@@ -47,11 +47,11 @@ test("a rootless server says why it cannot open a shell and what to do (#327)", 
   const permission = terminalRefusal(await refusal({ error: "terminal unavailable", reason: "permission" }), "test");
   const noLogin = terminalRefusal(await refusal({ error: "terminal unavailable", reason: "no_login" }), "test");
   expect(permission).toEqual({
-    message: "This server runs without root, so it can only open shells as its own user. Add a host to work elsewhere.",
+    message: "This server runs without root, so it can only open shells as its own user. Add a device to work elsewhere.",
     sessionList: false, action: "add-host",
   });
   expect(noLogin).toEqual({
-    message: "This server runs without root, so it can only open shells as its own user. Add a host to work elsewhere.",
+    message: "This server runs without root, so it can only open shells as its own user. Add a device to work elsewhere.",
     sessionList: false, action: "add-host",
   });
   // A genuinely malformed request keeps its own wording.
@@ -62,15 +62,15 @@ test("a rootless server says why it cannot open a shell and what to do (#327)", 
 test("a remote user-mode refusal identifies the host and missing account", async () => {
   const { terminalRefusal } = await import("../../terminal-refusal");
   expect(terminalRefusal(await refusal({ reason: "no_login", execution_uid: 501 }), "mac-build", true)).toEqual({
-    message: "mac-build couldn't open a shell as the account with user ID 501. Check the account on mac-build, then try again.",
+    message: "mac-build couldn't open a shell as the account with user ID 501. Check the account on mac-build.",
     sessionList: false, action: "retry",
   });
   expect(terminalRefusal(await refusal({ reason: "no_login", execution_uid: "untrusted text" }), "mac-build", true)).toEqual({
-    message: "mac-build couldn't open a shell as its own account. Check the account on mac-build, then try again.",
+    message: "mac-build couldn't open a shell as its own account. Check the account on mac-build.",
     sessionList: false, action: "retry",
   });
   expect(terminalRefusal(await refusal({ reason: "permission" }), "mac-build", true)).toEqual({
-    message: "mac-build cannot open a shell as the requested account. Check which account runs infraternal on mac-build, then try again.",
+    message: "mac-build can't open a shell as the requested account. Check which account runs infraternal on mac-build.",
     sessionList: false, action: "retry",
   });
 });
@@ -78,7 +78,7 @@ test("a remote user-mode refusal identifies the host and missing account", async
 test("a root host without systemd says why it opens no logins and what works instead (D354)", async () => {
   const { terminalRefusal } = await import("../../terminal-refusal");
   expect(terminalRefusal(await refusal({ error: "terminal unavailable", reason: "no_systemd" }), "build-01")).toEqual({
-    message: "build-01 has no systemd, so infraternal can't open logins there as root. Reinstall infraternal there without root, or add a host with systemd.",
+    message: "build-01 has no systemd, so infraternal can't open logins there as root. Reinstall infraternal there without root, or add a device with systemd.",
     sessionList: false, action: "add-host",
   });
 });
@@ -86,7 +86,7 @@ test("a root host without systemd says why it opens no logins and what works ins
 test("a host too busy to start a shell says so and offers to try again", async () => {
   const { terminalRefusal } = await import("../../terminal-refusal");
   expect(terminalRefusal(await refusal({ error: "terminal unavailable", reason: "probe_timeout" }), "build-01")).toEqual({
-    message: "build-01 is too busy to start a shell. Try again in a moment.", sessionList: false, action: "retry",
+    message: "build-01 is too busy to start a shell right now.", sessionList: false, action: "retry",
   });
 });
 
@@ -113,7 +113,7 @@ test("a host being upgraded to root says it will be back, with no address (D393)
   // Only this self-clearing state is calm; an offline host is still a failure with the red cross.
   expect((await import("../../terminal-refusal")).terminalRefusal(await refusal({ reason: "unavailable" }), "x").calm).toBeUndefined();
   expect(upgrading.message).not.toContain("offline");
-  expect(terminalRefusal(await refusal({ reason: "host_upgrading" })).message).toStartWith("This host is being upgraded");
+  expect(terminalRefusal(await refusal({ reason: "host_upgrading" })).message).toStartWith("This device is being upgraded");
 });
 
 test("a host whose identity doesn't match names the host and offers adding it again, never a retry or approval (#580 JPIN B)", async () => {
@@ -122,7 +122,7 @@ test("a host whose identity doesn't match names the host and offers adding it ag
     message: "Connection stopped: build-01's identity doesn't match. Reinstalled it?",
     sessionList: false, action: "add-again",
   });
-  expect(identityChangedRefusal(" ").message).toBe("Connection stopped: this host's identity doesn't match. Reinstalled it?");
+  expect(identityChangedRefusal(" ").message).toBe("Connection stopped: this device's identity doesn't match. Reinstalled it?");
   // Outcome words only (COPY.md §2a): no mechanism in the sentence.
   expect(identityChangedRefusal("x").message).not.toMatch(/roster|key|sign|seal|certificate|server|approve/i);
 });
@@ -133,6 +133,19 @@ test("a host this browser could not confirm stops with one plain line and nothin
     message: "Connection stopped: couldn't confirm this is the real build-01.",
     sessionList: false, action: "none",
   });
-  expect(identityUnconfirmedRefusal(undefined).message).toBe("Connection stopped: couldn't confirm this is the real host.");
+  expect(identityUnconfirmedRefusal(undefined).message).toBe("Connection stopped: couldn't confirm this is the real device.");
   expect(identityUnconfirmedRefusal("x").message).not.toMatch(/roster|key|sign|seal|certificate|server|approve|mesh/i);
+});
+
+test("a refused window's strip goes once it attaches again to the same session (#893 Neon r1 P1)", async () => {
+  const { refusalStillShows } = await import("../../terminal-refusal");
+  const session = "5b0f9a52-61d2-4f37-9a43-2f7c0d4e8a11";
+  // Refused and still not attached: the strip stays, for a shown session and for a window with none.
+  expect(refusalStillShows(session, session, false)).toBe(true);
+  expect(refusalStillShows(undefined, undefined, undefined)).toBe(true);
+  // An `unverified` window that gained an anchor reconnects to the very same session: the strip goes.
+  expect(refusalStillShows(session, session, true)).toBe(false);
+  // Another session or a new shell: the refusal no longer applies.
+  expect(refusalStillShows(session, "7c1e0b63-72e3-4a48-8b54-3a8d1e5f9b22", false)).toBe(false);
+  expect(refusalStillShows(undefined, session, false)).toBe(false);
 });

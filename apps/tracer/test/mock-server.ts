@@ -18,6 +18,7 @@ import { forDocs, renameDataset } from "../docs-dataset";
 import { createPerfSink } from "./perf-sink";
 import { appwinCall, appwinEnabled, appwinFrame, appwinHosts, appwinHttp, appwinSocketClosed, appwinLayoutFrame, appwinLayoutHold, appwinLayoutRead, appwinLayoutReplace, appwinLayoutReset } from "./appwin-double";
 import { FakeMeshServer, seedMesh, type FakeMeshState } from "../src/canvas/mock/mesh-server";
+import { privatePathControl, privatePathLease, privatePathRelay, privatePathRoster, resetPrivatePath } from "./private-path-double";
 
 /**
  * Run for the docs' figures (`TRACER_DATASET=docs`, #302): every JSON answer carries the plain names of docs-dataset.ts, and the
@@ -215,6 +216,21 @@ server.on("upgrade", (request, socket, head) => {
     });
     return;
   }
+  if (path === "/__mock/private-relay") {
+    // The fake device's end of a private tunnel (private-path-double.ts): it states its device and key, then speaks the
+    // same terminal wire as /v1/ws. One relay connection per lease, for the signed-in owner only.
+    const statement = isAuthenticated(request) ? privatePathRelay(new URL(request.url ?? "/", "http://localhost").searchParams.get("pair")) : undefined;
+    if (!statement) {
+      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    webSockets.handleUpgrade(request, socket, head, (webSocket) => {
+      webSocket.send(statement);
+      webSockets.emit("connection", webSocket, request);
+    });
+    return;
+  }
   if (path !== "/v1/ws") {
     socket.destroy();
     return;
@@ -341,6 +357,17 @@ async function routeHttp(request: IncomingMessage, response: ServerResponse): Pr
   if (url.pathname === "/__perf") return perfSink(request, response);
   // The host-connections CA (see the review knobs above): only its status is answered, and only once a lock is asked for.
   if (url.pathname === "/__mock/ca" && request.method === "POST") { caAnswers = true; caLocked = ((await readJson(request)) ?? {}).locked === true; return sendJson(response, 200, { locked: caLocked }); }
+  // The private terminal path (#893): the page's preview module probes it, specs break one link of it (private-path-double.ts).
+  if (url.pathname === "/__mock/private-path") {
+    const answer = privatePathControl(request.method ?? "GET", request.method === "POST" ? await readJson(request) : undefined);
+    return sendJson(response, answer.status, answer.json);
+  }
+  if (url.pathname === "/v1/mesh/browser-lease") {
+    if (request.method !== "POST") return sendJson(response, 405, { reason: "invalid" });
+    if (!sameOrigin(request) || !isAuthenticated(request)) return sendJson(response, 401, { reason: "denied" });
+    const answer = privatePathLease(await readJson(request));
+    return sendJson(response, answer.status, answer.json);
+  }
   if (url.pathname === "/__mock/remote-hosts" && request.method === "POST") {
     remoteHosts = ((await readJson(request)) ?? {}).hosts as unknown[] | undefined;
     publishRemoteHosts();
@@ -893,6 +920,10 @@ async function authAction(
 ): Promise<void> {
   response.setHeader("Cache-Control", "no-store");
   switch (action) {
+    case "roster":
+      // The signed roster of the private path (private-path-double.ts), for a signed-in owner.
+      if (!isAuthenticated(request)) return sendJson(response, 401, { error: "authorization failed" });
+      return sendJson(response, 200, privatePathRoster(body));
     case "status":
       return sendJson(response, 200, {
         setup_required: !owner,
@@ -1635,6 +1666,7 @@ function resetMockState(): void {
   sessionInventoryAvailable = true;
   remoteHosts = MOCK_REMOTE_HOSTS;
   meshDouble = undefined;
+  resetPrivatePath();
   caLocked = process.env.MOCK_CA_LOCKED === "1";
   caAnswers = caLocked;
   retiredSessions.clear();

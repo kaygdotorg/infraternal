@@ -41,6 +41,8 @@
   font: var(--sh-type-row, var(--ui-type-body)); letter-spacing: var(--ui-tracking); text-align: start; cursor: default; outline: none;
 }
 /* A row with a switch (grouped-list.ts `toggle`): the switch sits after the tap area, so the two never nest. */
+/* A row that can't act now (Console's New terminal on a device with no private path, #893): the shared disabled text colour. */
+.ui-grouped-leaf[aria-disabled="true"] { color: var(--ui-disabled-text); cursor: default; }
 .ui-grouped-row[data-toggle] { display: flex; align-items: center; }
 .ui-grouped-row[data-toggle] > .ui-grouped-leaf { flex: 1; width: auto; min-width: 0; }
 .ui-grouped-row[data-toggle] > .ui-switch { margin-inline-end: var(--sh-row-pad, 0.75rem); }

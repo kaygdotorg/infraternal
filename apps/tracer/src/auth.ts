@@ -1,5 +1,4 @@
 /** Implements the same-origin passkey ceremonies and browser-only key wrapping contract. */
-import { isBrowserMeshPeerEnabled } from "./browser-peer-flag";
 import { onDemand } from "./on-demand";
 import { announceSignedInAgain, retractSignedInAgain, type SignedInAgain } from "./session-lifetime";
 
@@ -496,13 +495,11 @@ export async function logout(): Promise<void> {
 /**
  * Drop the roster pin's sealing key at sign-out, so it never seals for the next account signed in
  * on this browser (#580 JPIN review P2.5). Chained on {@link rosterSignInSettled}, so a sign-in
- * hand-over still running finishes first and cannot store the key again afterwards. Loads the
- * roster module only when this browser could have a key: the Developer switch is on now, or the
- * module already ran in this page. Never rejects; sign-out waits for it so a reload right after
- * cannot cut the delete short.
+ * hand-over still running finishes first and cannot store the key again afterwards. Runs on
+ * every sign-out: every browser's terminals use the roster now (#893), so any browser may hold a
+ * key. Never rejects; sign-out waits for it so a reload right after cannot cut the delete short.
  */
 function forgetRosterKey(): Promise<void> {
-  if (!isBrowserMeshPeerEnabled() && !rosterKeyHandedOver) return Promise.resolve();
   rosterSignIn = rosterSignIn
     .then(() => onDemand(() => import("./roster-anchor.on-demand")))
     .then((roster) => roster.forgetRosterKey())
@@ -868,7 +865,8 @@ async function unlockWithPasskey(
       unlockedKey = await unwrapDek(prf, envelope, userId, "passkey");
       if (unlockedKey.byteLength !== 32) throw new AuthError("Couldn't open your account. Try your passkey again.");
       // Only the HKDF base leaves the unwrapped key, here; it is used after activation succeeds, below.
-      if (isBrowserMeshPeerEnabled()) roster = { base: await rosterKeyBase(unlockedKey), sealed: sealedRosterAnchor(stored) };
+      // Every browser's terminals check device keys against the roster (#893), so every sign-in hands its key over.
+      roster = { base: await rosterKeyBase(unlockedKey), sealed: sealedRosterAnchor(stored) };
       if (!useKey) { unlockedKey.fill(0); unlockedKey = undefined; }
     } catch (error: unknown) {
       // Local unwrap failed before activation, so this page can retract immediately.
@@ -905,9 +903,6 @@ async function unlockWithPasskey(
  */
 let rosterSignIn: Promise<void> = Promise.resolve();
 
-/** Whether a sign-in in this page handed the roster pin a key (the switch may be off again by sign-out). */
-let rosterKeyHandedOver = false;
-
 /** Settles when the last sign-in (or sign-out) finished updating the roster pin's keys and anchor. */
 export function rosterSignInSettled(): Promise<void> {
   return rosterSignIn;
@@ -939,7 +934,6 @@ function sealedRosterAnchor(stored: StoredWrap[]): string | undefined {
  * roster check waits for it through {@link rosterSignInSettled}.
  */
 function keepRosterKey(base: CryptoKey, userId: string, sealed: string | undefined): void {
-  rosterKeyHandedOver = true;
   rosterSignIn = rosterSignIn
     .then(() => onDemand(() => import("./roster-anchor.on-demand")))
     .then((roster) => roster.rememberRosterKey(base, userId, sealed))

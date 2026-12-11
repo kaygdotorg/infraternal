@@ -16,6 +16,10 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { chromium, expect, firefox, test, webkit, type Browser, type Page } from "playwright/test";
 import { tracerEvidencePath } from "../test/evidence-path";
 import { personName, startRealServer, type RealServer } from "./server";
+import { knownRedUntilFirstAnchor } from "./known-red";
+
+// Terminals need the private path and a first roster anchor (#897); see known-red.ts.
+knownRedUntilFirstAnchor();
 
 /** Browser engine under test. */
 const ENGINE = process.env.TRACER_TEST_BROWSER ?? "chromium";

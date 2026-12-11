@@ -19,9 +19,13 @@
  * Post-quantum by construction (D434): no step uses a classical-only signature or key exchange.
  * The relay proof is a hash preimage, the lease signature is ML-DSA-65 + Ed25519 (checked by the
  * relay), and the tunnel always mixes in the KEM-derived preshared key. The node identity key must
- * come from the passkey-signed roster (D449), never from the lease response; without it this
- * module refuses before any network request, and the caller falls back to the server path. Until
- * the roster reaches the tab, {@link fetchNodePin} reads it apart from the lease (#580 U6).
+ * come from the passkey-signed roster (D449), never from the lease response. The pin is settled
+ * before the lease is asked for, so a device that failed its check never gets a shell opened for
+ * it. There is no other path to fall back to (D422 as amended, D491, #893): every failure is a
+ * typed answer, {@link MeshRefused} with a fixed reason, {@link NodeIdentityRefusedError} for a
+ * device that is not the pinned one, or an abort, and the caller decides whether to retry
+ * privately. {@link fetchNodePin} (a key the server names) is kept only for callers that still
+ * use it; the web app does not.
  */
 import initWasm, {
   BrowserPeer,
@@ -30,6 +34,7 @@ import initWasm, {
   type InitOutput,
 } from "../vendor/infraternal_browser_peer";
 import wasmUrl from "../vendor/infraternal_browser_peer_bg.wasm" with { type: "file" };
+import { MESH_REFUSAL_REASONS, readRefusalReason, type MeshRefusalReason } from "../../../apps/browser-extension/src/refusal";
 
 /** Relay handshake tag: browser -> server `[u16 BE lease_len][signed_lease][32-byte secret]`. */
 const HANDSHAKE_LEASE = 0x02;
@@ -68,6 +73,53 @@ export class NodeIdentityRefusedError extends Error {
     super("The node could not prove the pinned identity");
     this.name = "NodeIdentityRefusedError";
   }
+}
+
+/**
+ * Why a private open did not happen: one word from the fixed list the whole product shares (#893, plan r5 §2). The
+ * list lives with the extension (`apps/browser-extension/src/refusal.ts`), which carries the same words from its worker
+ * to the page; the page's own peer reads the server's answers through it too, so both routes give the same reasons.
+ * Anything not on the list reads `unavailable`.
+ */
+export { MESH_REFUSAL_REASONS, readRefusalReason, type MeshRefusalReason };
+
+/**
+ * A private open that was answered with a refusal, or that failed in a way the caller should treat
+ * as one (#893). `reason` is always from {@link MeshRefusalReason}; the message is for logs only.
+ */
+export class MeshRefused extends Error {
+  /** Why, from the fixed list. */
+  readonly reason: MeshRefusalReason;
+
+  /** A refusal for `reason`, keeping the underlying error as `cause` when there is one. */
+  constructor(reason: MeshRefusalReason, cause?: unknown) {
+    super(`Browser mesh refused (${reason})`, cause === undefined ? undefined : { cause });
+    this.name = "MeshRefused";
+    this.reason = reason;
+  }
+}
+
+/** Largest refusal body read; a longer one is not a refusal we know. */
+const MAX_REFUSAL_BODY_BYTES = 4 * 1024;
+
+/**
+ * Read a refused lease or pin answer as a {@link MeshRefused}. The body's `reason` (or `error`) is
+ * checked against the list; a 410 with no readable reason is `session_gone`, as the server sends it
+ * for a session that ended. Every other status, and an unreadable body, is `unavailable`.
+ */
+export async function refusalFrom(response: Response): Promise<MeshRefused> {
+  let word: unknown;
+  try {
+    const text = await response.text();
+    if (text.length <= MAX_REFUSAL_BODY_BYTES) {
+      const body = JSON.parse(text) as { reason?: unknown; error?: unknown } | null;
+      word = body?.reason ?? body?.error;
+    }
+  } catch {
+    word = undefined;
+  }
+  if (word === undefined && response.status === 410) return new MeshRefused("session_gone");
+  return new MeshRefused(readRefusalReason(word));
 }
 
 /** Domain label hashed before the one-time relay connection secret (matches the relay's `PROOF_DOMAIN`). */
@@ -182,7 +234,7 @@ export async function fetchNodePin(
     credentials: options.serverOrigin ? "include" : "same-origin",
     ...(options.signal ? { signal: options.signal } : {}),
   });
-  if (!response.ok) throw new Error(`Browser mesh pin refused (${response.status})`);
+  if (!response.ok) throw await refusalFrom(response);
   const body = (await response.json()) as BrowserPinResponse;
   const nodeHostId = fromBase64(body.host_id);
   const nodeIdentity = fromBase64(body.identity);
@@ -288,6 +340,12 @@ export interface MeshPeerOptions {
    * open with that same error, at once. Used instead of the two fields above.
    */
   nodePin?: Promise<NodePin>;
+  /**
+   * Called with the lease's session once the lease is checked (it names the pinned host), before
+   * the relay connection opens. A caller stores it so that a tunnel that then fails is retried as
+   * an attach to that session, never as a second new shell (#893, plan r6 §2).
+   */
+  onLeaseSession?: (sessionId: string) => void;
 }
 
 /**
@@ -926,9 +984,17 @@ export class MeshPeerSocket {
 
 /**
  * Join the mesh as a browser peer and return an encrypted {@link MeshPeerSocket} ready for
- * `MuxConnection`. Rejects cleanly if the node identity pin is missing, or if WASM, lease
- * issuance, relay admission, the post-quantum exchange, or the WireGuard handshake fails, so the
- * caller can fall back to `/v1/ws`.
+ * `MuxConnection`.
+ *
+ * Order (#893, plan r6 §2): the pin is settled first (given directly, or awaited from `nodePin`),
+ * and only then is the lease asked for, so a device whose check failed never gets a shell opened
+ * for it. Then the lease must name the pinned host, `onLeaseSession` hears the session, and the
+ * relay, post-quantum exchange and WireGuard handshake run.
+ *
+ * Rejects with: the pin's own error; {@link MeshRefused} for a refused lease (its reason), a relay
+ * or transport failure, a malformed post-quantum reply or a timeout (`unavailable`);
+ * {@link NodeIdentityRefusedError} when the lease names another host or the device cannot prove
+ * the pinned key; or the abort. Nothing is left open on a rejection.
  */
 export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise<MeshPeerSocket> {
   // D434/D449: never build a tunnel the node has not proved with its roster key. A pin given
@@ -961,7 +1027,13 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
   try {
     throwIfAborted(signal);
     const fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
-    const wasm = await loadBrowserPeerWasm(options.wasmUrl, fetchFn, signal);
+    // The WebAssembly loads while the pin is checked; it asks the server for nothing.
+    const wasmLoading = loadBrowserPeerWasm(options.wasmUrl, fetchFn, signal);
+    wasmLoading.catch(() => undefined);
+    // The pin gates everything, the lease included: a refused check never reaches the server.
+    const { nodeHostId, nodeIdentity } = checkPin(options.nodePin ? await raceWithSignal(options.nodePin, signal) : options);
+    throwIfAborted(signal);
+    const wasm = await wasmLoading;
     throwIfAborted(signal);
     const origin = options.serverOrigin ?? (typeof location !== "undefined" ? location.origin : "");
     const leasePath = options.leasePath ?? "/v1/mesh/browser-lease";
@@ -992,24 +1064,23 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
       signal,
     });
     if (!leaseResp.ok) {
-      throw new Error(`Browser mesh lease refused (${leaseResp.status})`);
+      throw await raceWithSignal(refusalFrom(leaseResp), signal);
     }
     const leaseData = (await raceWithSignal(leaseResp.json(), signal)) as BrowserLeaseResponse;
     throwIfAborted(signal);
     const leaseMs = performance.now() - leaseStart;
 
-    // The pin gates everything from here on: the relay connection and the post-quantum exchange.
-    const { nodeHostId, nodeIdentity } = checkPin(options.nodePin ? await raceWithSignal(options.nodePin, signal) : options);
-    throwIfAborted(signal);
-
     const signedLease = fromBase64(leaseData.lease);
     const pairToken = fromBase64(leaseData.pair_token);
     const targetHostId = fromBase64(leaseData.target_host_id);
     // The coordinator must not swap the host: the lease has to name the host the caller pinned.
-    // The WASM node proof check enforces this again against the pinned host (D427).
+    // A swap is an identity failure, never a passing one (#893, plan r6 §4). The WASM node proof
+    // check enforces this again against the pinned host (D427).
     if (!bytesEqual(targetHostId, nodeHostId)) {
-      throw new Error("Browser mesh lease names a different host than the pinned one");
+      throw new NodeIdentityRefusedError();
     }
+    // Only a lease for the pinned host names the session the caller keeps (plan r7 §2).
+    if (typeof leaseData.session_id === "string" && leaseData.session_id) options.onLeaseSession?.(leaseData.session_id);
     // The coordinator names the node key, but the PQ exchange only completes if the node proves
     // its pinned identity over a transcript that binds this key (J1689 P1, D427).
     const serverWgPub = fromBase64(leaseData.server_wg_public_key);
@@ -1062,12 +1133,25 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
     } catch {
       // Ignore teardown errors.
     }
-    throw pinError ? pinError.error : error;
+    if (pinError) throw pinError.error;
+    throw privateFailure(error);
   } finally {
     connectionSecret?.fill(0);
     globalThis.clearTimeout(deadlineTimer);
     options.signal?.removeEventListener("abort", onExternalAbort);
   }
+}
+
+/**
+ * The typed form of a failed open: identity refusals, refusals and aborts pass through as they
+ * are; any other failure (a WASM load, a malformed lease, the relay, a timeout, a post-quantum
+ * reply that does not parse) is `unavailable`, which the caller retries privately (#893, plan r6
+ * §4). Nothing here leads to another path.
+ */
+function privateFailure(error: unknown): unknown {
+  if (error instanceof NodeIdentityRefusedError || error instanceof MeshRefused) return error;
+  if (error instanceof DOMException && error.name === "AbortError") return error;
+  return new MeshRefused("unavailable", error);
 }
 
 /** The pin's two parts, checked for size; throws when either is missing (D434, D449). */

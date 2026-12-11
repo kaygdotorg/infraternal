@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Product-side bridge for a terminal action on a signed-in, visible tab. */
 import { EXTENSION_CHANNEL, isMuxBuffer, isProfileId, readRequest, record, type Request } from "./channel";
+import { readRefusalReason } from "./refusal";
 
 /** Configuration and account actions available through the browser profile. */
 export type ProfileRequest = Exclude<Request, { type: "open" }>;
@@ -101,7 +102,12 @@ export async function revokeSignedOutBrowserProfiles(ids: unknown): Promise<void
   if (request?.type === "signed-out" && request.ids) await requestBrowserProfile(request);
 }
 
-/** Open the extension's binary mux channel. A close event follows refusal, worker eviction, or pause. */
+/**
+ * Open the extension's binary mux channel. A close event follows refusal, worker eviction, or pause.
+ *
+ * When the extension refuses the open with a reason, the close event's `reason` is that word from the shared list
+ * (`refusal.ts`), never server text; any other close has an empty or caller-given reason (#893).
+ */
 export class ExtensionTerminalSocket extends EventTarget {
   binaryType: BinaryType = "arraybuffer";
   readyState: number = WebSocket.CONNECTING;
@@ -124,7 +130,7 @@ export class ExtensionTerminalSocket extends EventTarget {
     this.port.onmessage = ({ data }) => {
       const message = record(data);
       if (message?.type === "closed") {
-        this.close();
+        this.close(1000, message.reason === undefined ? "" : readRefusalReason(message.reason));
       } else if (message?.type === "ready" && this.readyState === WebSocket.CONNECTING) {
         clearTimeout(this.deadline);
         this.readyState = WebSocket.OPEN;
@@ -149,7 +155,7 @@ export class ExtensionTerminalSocket extends EventTarget {
     this.port.postMessage({ type: "bytes", bytes });
   }
 
-  /** Release the port and report closure exactly once so the terminal can resume on its fallback. */
+  /** Release the port and report closure exactly once, so the terminal can show why and retry privately. */
   close(code = 1000, reason = ""): void {
     if (this.readyState === WebSocket.CLOSED) return;
     this.readyState = WebSocket.CLOSED;

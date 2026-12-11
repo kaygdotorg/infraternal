@@ -14,6 +14,10 @@
 import { expect, test, type Page } from "playwright/test";
 import { writeFile } from "node:fs/promises";
 import { personName, startRealServer, type RealServer } from "./server";
+import { knownRedUntilFirstAnchor } from "./known-red";
+
+// Terminals need the private path and a first roster anchor (#897); see known-red.ts.
+knownRedUntilFirstAnchor();
 
 test.describe.configure({ mode: "serial" });
 /** The real server this file starts with a 150 ms delay each way; disposed after the test. */

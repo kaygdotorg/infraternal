@@ -42,8 +42,12 @@ function base(byte = 7): Promise<CryptoKey> {
 }
 
 /** A fresh copy of the module with an empty database for each test. */
+/** Wipes the current fake database, as a site-data clear would. */
+let wipe: () => void = () => {};
+
+/** A fresh fake IndexedDB, then the anchor module on it. */
 async function load(): Promise<typeof import("./roster-anchor.on-demand")> {
-  installFakeIndexedDb();
+  ({ wipe } = installFakeIndexedDb());
   posted.length = 0;
   sessionUser = "alice";
   return import(`./roster-anchor.on-demand?fresh=${Math.random()}`);
@@ -163,5 +167,27 @@ describe("roster anchor (#580 JPIN)", () => {
     await roster.keepVerifiedRoster({ anchor: anchor(1, 6), checkpoint: new Uint8Array([1]), pin: new Uint8Array([2]), generation: 6 });
     await roster.sealingSettled();
     expect(posted).toEqual([]);
+  });
+
+  test("anchor lost after full origin wipe: the cached handle is dropped and the anchor reads as missing (#893)", async () => {
+    expect(await roster.adoptAnchor(anchor(1, 4))).toBe(true);
+    expect(await roster.trustedAnchor()).toEqual(anchor(1, 4));
+    wipe();
+    expect(await roster.trustedAnchor()).toBeUndefined();
+  });
+
+  test("gaining or raising the anchor tells listeners; an unchanged or foreign one does not (#893)", async () => {
+    let told = 0;
+    const off = roster.onAnchorChanged(() => { told += 1; });
+    await roster.adoptAnchor(anchor(1, 4));
+    expect(told).toBe(1);
+    await roster.adoptAnchor(anchor(1, 4));
+    await roster.adoptAnchor(anchor(2, 9));
+    expect(told).toBe(1);
+    await roster.adoptAnchor(anchor(1, 6));
+    expect(told).toBe(2);
+    off();
+    await roster.adoptAnchor(anchor(1, 8));
+    expect(told).toBe(2);
   });
 });

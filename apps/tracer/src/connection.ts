@@ -206,8 +206,24 @@ export interface ConnectionConfig {
    * so a person who turns the feature on needs the next connection for it to take effect; the flag is off by default.
    */
   desktop?: () => boolean;
-  /** Optional custom socket factory (used by the opt-in browser mesh peer transport, D163). */
+  /** Optional synchronous socket factory for the page's `/v1/ws` control connection (tests use it too). */
   socketFactory?: (url: string) => WebSocket;
+  /**
+   * An asynchronous source of sockets, used instead of `socketFactory` and `/v1/ws` (D422, D491, #893). A terminal
+   * window's connection gets one that leases a private mesh tunnel to its device for the window's current session.
+   *
+   * The connection asks it at most once at a time (single flight): opening a stream, a page activation, input during a
+   * backoff and `reconnectNow` never start a second ask while one is pending. `signal` aborts when the ask is
+   * superseded (`reconnectNow`, `dispose`, the page hiding); a socket that still resolves after that is closed at once
+   * and never carries a stream. A hidden page never asks: it waits until the page is shown.
+   */
+  socketSource?: (signal: AbortSignal) => Promise<WebSocket>;
+  /**
+   * A `socketSource` ask failed with `error`; `failures` counts the failed asks in a row since the last welcome (1 for
+   * the first). Answer the milliseconds until the next ask, or `undefined` to stop asking until the person acts
+   * (`reconnectNow`, `connectNow`, or a new stream). Without it, the connection asks again after its usual backoff.
+   */
+  onSourceFailure?: (error: unknown, failures: number) => number | undefined;
 }
 
 /**
@@ -306,6 +322,14 @@ export class MuxConnection {
   private readonly writersUsed = new Set<number>();
   /** Streams attached on the current WebSocket; resume retains terminal writers but replaces their attachments. */
   private readonly attachedOnSocket = new Set<number>();
+  /** The pending `socketSource` ask, or undefined. Its controller aborts the ask when it is superseded. */
+  private sourcePending: AbortController | undefined;
+  /** Bumped whenever a pending ask is superseded, so its late answer is recognised and its socket closed. */
+  private connectGen = 0;
+  /** Failed `socketSource` asks in a row since the last welcome; it sets the wait `onSourceFailure` answers. */
+  private sourceFailures = 0;
+  /** `onSourceFailure` said stop: nothing asks again by itself until the person acts or a new stream opens. */
+  private sourceStopped = false;
 
   private readonly onVisibility = (): void => this.pageVisibilityChanged();
 
@@ -325,6 +349,8 @@ export class MuxConnection {
       this.pageWasHidden = true;
       // A hidden page sends no probes and owns no liveness deadline timer.
       this.clearRetryTimer();
+      // Nor does it lease (D422): a pending source ask is dropped and asked again once the page is shown.
+      if (this.sourcePending) { this.abortSource(); this.startRetryHintListeners(); }
       this.resetPings(true);
       if (this.isWelcomed && this.serverVisibility) this.sendVisibility(true);
       return;
@@ -381,6 +407,8 @@ export class MuxConnection {
     const id = this.nextStream;
     this.nextStream += 2;
     this.streams.set(id, handler);
+    // A new stream is a new request (a new shell, another session): a source that stopped asking may ask again.
+    this.sourceStopped = false;
     if (this.writersUsed.size >= WRITER_ROTATE_AT && this.socket) {
       // Forget the resume credentials so the next socket is a new connection with an empty writer table.
       this.credentials?.connectionId.fill(0);
@@ -601,8 +629,62 @@ export class MuxConnection {
   /**
    * Retries a connection that is waiting between attempts now, rather than at the end of its backoff (a person pressed
    * "Try again"). A handshake already in flight is left alone, and a refusal's backoff still counts afterwards.
+   * A `socketSource` that stopped after a refusal has no timer to cut short, so it is asked again here directly.
+   * On a hidden page it asks nothing yet (D422) but arms the visibility hint, so the ask happens once the page is shown;
+   * without the hint `retryNow` would find nothing pending on return and the connection would stay stopped (#893).
    */
-  connectNow(): void { this.retryNow(true); }
+  connectNow(): void {
+    const stopped = this.sourceStopped;
+    this.sourceStopped = false;
+    if (stopped && this.config.socketSource && !this.socket && !this.sourcePending && this.retryTimer === 0) {
+      if (this.closed) return;
+      if (this.pageHidden()) this.startRetryHintListeners();
+      else this.connect();
+      return;
+    }
+    this.retryNow(true);
+  }
+
+  /**
+   * Starts the connection over now: a pending source ask is aborted (its late socket is closed when it arrives), the
+   * current socket is retired, and a fresh connect starts at once. A terminal calls it after changing what its next
+   * lease is for (`retarget`, a new shell) and for "Try again", so the old tunnel never carries the new request.
+   * With a `socketSource` that means exactly one new ask; streams re-attach on the next welcome as after any drop.
+   */
+  reconnectNow(): void {
+    if (this.closed) return;
+    this.abortSource();
+    this.sourceStopped = false;
+    const socket = this.socket;
+    if (socket) {
+      this.disconnect(socket);
+      try { socket.close(1000, "reconnecting"); } catch { /* already closed */ }
+    }
+    this.clearRetryTimer();
+    this.retryAttempt = 0;
+    // A fresh start waits from the first step again: "Try again" after five failures must not wait 30 s (#893).
+    this.sourceFailures = 0;
+    this.connect();
+  }
+
+  /**
+   * Starts over for a request the caller is changing: `reconnectNow` first, then `change` (which may close and reopen
+   * streams, such as a terminal's `retarget` or `openNewSession`). The streams it reopens find the fresh ask already
+   * pending, so a `socketSource` is asked exactly once. The other order asks twice: the reopened stream starts an ask,
+   * and `reconnectNow` aborts it and starts another (#893).
+   */
+  reconnectFor(change: () => void): void {
+    this.reconnectNow();
+    change();
+  }
+
+  /** Supersedes a pending `socketSource` ask: it is aborted, and a socket it still produces is closed on arrival. */
+  private abortSource(): void {
+    this.connectGen += 1;
+    const pending = this.sourcePending;
+    this.sourcePending = undefined;
+    pending?.abort(new DOMException("Connection attempt superseded", "AbortError"));
+  }
 
   /**
    * A key or tap while the connection waits out a reconnect backoff: retry now instead of at its end (up to 7.5 s
@@ -649,11 +731,13 @@ export class MuxConnection {
     try { socket?.close(4002, "invalid tracer frame"); } catch { socket?.close(); }
   }
 
+  /** Ends the connection for good: its socket, any pending ask, its timers and listeners. Streams get no more frames. */
   dispose(): void {
     if (this.closed) return;
     this.closed = true;
     this.capListeners.clear();
     this.clearRetryTimer();
+    this.abortSource();
     globalThis.clearTimeout(this.closeNoteTimer);
     this.closeNoteTimer = undefined;
     this.stopRetryHintListeners();
@@ -676,18 +760,69 @@ export class MuxConnection {
     for (const s of this.streams.values()) s.onStatus(message);
   }
 
-  /** Opens a new socket and sends its Hello (and Resume, while one is still valid); a paused hidden tab waits instead. */
+  /**
+   * Opens a new socket and sends its Hello (and Resume, while one is still valid); a paused hidden tab waits instead.
+   * With a `socketSource` the socket comes from one asynchronous ask; while that ask is pending, every other trigger
+   * returns here without starting another (single flight).
+   */
   private connect(): void {
-    if (this.closed) return;
+    if (this.closed || this.sourcePending) return;
     this.clearRetryTimer();
     // A paused tab waits to be shown; the visibility hint that `scheduleReconnect` installs brings it back.
     if (this.pausedForTakeover && this.pageHidden()) { this.startRetryHintListeners(); return; }
     const resuming = [...this.streams.values()].some((s) => s.hasSession());
     this.status(resuming ? "Connection lost. Reconnecting…" : "Connecting…");
+    if (this.config.socketSource) { this.connectFromSource(this.config.socketSource); return; }
     const protocol = location.protocol === "https:" ? "wss:" : "ws:";
     const traceQuery = this.config.traceMockServer ? "?trace=1" : "";
     const url = `${protocol}//${location.host}/v1/ws${traceQuery}`;
-    const socket = this.config.socketFactory ? this.config.socketFactory(url) : new WebSocket(url);
+    this.useSocket(this.config.socketFactory ? this.config.socketFactory(url) : new WebSocket(url));
+  }
+
+  /**
+   * Asks `source` for a socket, once. A hidden page and a source told to stop ask nothing. The answer is used only if
+   * this ask is still the current one; a late socket from a superseded ask is closed at once.
+   */
+  private connectFromSource(source: (signal: AbortSignal) => Promise<WebSocket>): void {
+    if (this.sourceStopped) return;
+    // A hidden tab never leases (D422); the visibility hint asks again once it is shown.
+    if (this.pageHidden()) { this.startRetryHintListeners(); return; }
+    const gen = ++this.connectGen;
+    const controller = new AbortController();
+    this.sourcePending = controller;
+    let asked: Promise<WebSocket>;
+    try { asked = source(controller.signal); } catch (error) { asked = Promise.reject(error); }
+    asked.then((socket) => {
+      if (gen !== this.connectGen || this.closed || this.sourcePending !== controller) {
+        try { socket.close(1000, "superseded connection attempt"); } catch { /* already closed */ }
+        return;
+      }
+      this.sourcePending = undefined;
+      this.useSocket(socket);
+    }, (error: unknown) => {
+      if (gen !== this.connectGen || this.closed || this.sourcePending !== controller) return;
+      this.sourcePending = undefined;
+      this.sourceFailed(error);
+    });
+  }
+
+  /** Schedules the next ask after a failed one, at the delay `onSourceFailure` names, or stops asking. */
+  private sourceFailed(error: unknown): void {
+    this.sourceFailures += 1;
+    const delay = this.config.onSourceFailure
+      ? this.config.onSourceFailure(error, this.sourceFailures)
+      : reconnectDelay(this.retryAttempt);
+    if (delay === undefined) { this.sourceStopped = true; return; }
+    this.retryAttempt += 1;
+    if (this.pageHidden()) { this.startRetryHintListeners(); return; }
+    this.retryDueAt = performance.now() + delay;
+    this.retryTimer = window.setTimeout(() => { this.retryTimer = 0; this.connect(); }, delay);
+    // Shown again, back online: ask at once instead of at the end of the wait.
+    this.startRetryHintListeners();
+  }
+
+  /** Makes `socket` the connection's current route and wires its events: Hello on open, frames, errors and close. */
+  private useSocket(socket: WebSocket): void {
     socket.binaryType = "arraybuffer";
     this.socket = socket;
     this.decoder = new WebSocketFrameDecoder();
@@ -970,6 +1105,7 @@ export class MuxConnection {
         };
         if (this.refusalBackoff) this.retryAttempt = 0;
         this.refusalBackoff = false;
+        this.sourceFailures = 0;
         this.welcomed = true;
         if (this.pausedForTakeover) { this.pausedForTakeover = false; this.config.onPausedChange?.(false); }
         this.welcomedAt = performance.now();

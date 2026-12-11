@@ -1,78 +1,76 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * A terminal's mux connection through this browser's extension (#580, #784 U7a, design "JEXT-SHIP S3").
+ * A terminal's mux connection through this browser's extension (#580, #784 U7a, #893).
  *
- * When Settings, Developer, Browser mesh peer is on and this browser's extension is linked, a terminal on an enrolled
- * host rides the extension's WireGuard peer instead of the peer inside the page. The extension keeps the peer's keys
- * and WebAssembly out of the page the server serves. The steps:
+ * When this browser's extension is linked, a terminal could ride the extension's WireGuard peer instead of the peer
+ * inside the page. The extension keeps the peer's keys and WebAssembly out of the page the server serves. An open
+ * takes these steps:
  *
- *   1. ask the server for a one-use ticket bound to this profile, host and (to re-attach) session;
- *   2. check, at the same time, that the extension is here, holds the linked profile and is not paused;
+ *   1. refuse `unverified` at once unless the extension checks device keys against this browser's roster. It can't
+ *      yet (D502), so today every open stops here, before it asks the server or the extension for anything (D491:
+ *      a key the server names is never used);
+ *   2. ask the server for a one-use ticket bound to this profile, device and (to re-attach) session, and check at the
+ *      same time that the extension is here, holds the linked profile and is not paused;
  *   3. open the extension's terminal port with the ticket and wait for the worker to admit it.
  *
- * Every failure becomes an {@link ExtensionRouteError} with a short reason, counted on
- * `window.__infraternalExtensionTerminal` (no ids, no tickets), and the caller falls back to `/v1/ws`. The roster
- * check of the in-page peer (D491, `MeshIdentityStop`) has no meaning here: the extension asks the server for the host
- * key itself (S3 Q1), so nothing on this path can stop a terminal on identity grounds; every failure falls back. For
- * that reason a browser that holds a roster anchor never takes this route ({@link terminalRoute}).
+ * An open ends in one of three ways, and none of them is the server path (D422 as amended):
+ * - it opens: an {@link ExtensionRoute};
+ * - {@link MeshRefused}: a reason from the shared list (`apps/browser-extension/src/refusal.ts`) that the window
+ *   shows as a refusal or a private retry;
+ * - {@link ExtensionAbsent}: the extension is missing, paused or no longer linked, so this connect uses the page's
+ *   own mesh peer instead.
  *
  * Imported only by `browser-peer.on-demand.ts`, so it loads with that chunk and never on the first screen.
  */
 import { ExtensionTerminalSocket, requestBrowserProfile } from "../../browser-extension/src/tab";
+import { MESH_REFUSAL_REASONS, readRefusalReason, type MeshRefusalReason } from "../../browser-extension/src/refusal";
 import type { LinkRecord } from "./browser-extension-link";
 
-/** Which route a new terminal takes: `/v1/ws`, the page's own mesh peer, or the extension's. */
-export type TerminalRoute = "server" | "mesh" | "extension";
+export { MESH_REFUSAL_REASONS, readRefusalReason, type MeshRefusalReason };
 
 /**
- * Choose a new terminal's route from the Developer switch, the extension link this device remembers, and whether this
- * browser holds a roster anchor.
- *
- * The switch off keeps every terminal on the server path, linked or not. With the switch on, a linked extension wins
- * over the in-page peer; whether it is paused is only known by asking it, which {@link openExtensionRoute} does.
- *
- * A browser that holds a roster anchor always keeps the in-page peer. That peer takes a host's key only from the
- * passkey-signed roster and stops the terminal when the check fails (D491). The extension still takes the key from the
- * server (S3 Q1) and falls back to `/v1/ws` on any failure. Letting it win would quietly downgrade a browser that has
- * already moved to the roster, so it waits until the extension checks the roster itself.
+ * A private terminal open that was refused, with one reason from the shared list. It is the one class the page's own
+ * mesh peer throws too (`packages/browser-peer`), so the window handles both routes alike: `session_gone`,
+ * `account_unconfirmed`, `permission` and the device refusals show the refusal with no automatic retry;
+ * `no_private_route` retries slowly; `unavailable` backs off; `unverified` waits for this browser to gain a roster
+ * anchor.
  */
-export function terminalRoute(meshPeerEnabled: boolean, link: LinkRecord | undefined, anchored = false): TerminalRoute {
-  if (!meshPeerEnabled) return "server";
-  return link && !anchored ? "extension" : "mesh";
-}
+export { MeshRefused } from "../../../packages/browser-peer/src/index";
+import { MeshRefused } from "../../../packages/browser-peer/src/index";
 
 /**
- * Why a terminal left the extension's route for `/v1/ws`:
- * - `ticket`: the server gave no ticket (refused, unreachable, or an answer that is not one);
+ * Why the extension can't carry this connect, so the caller uses the page's own mesh peer for it instead (never
+ * `/v1/ws`):
  * - `missing`: the extension did not answer on this page;
  * - `paused`: the person paused the extension;
- * - `unlinked`: the extension holds no profile, or another one than this device remembers;
- * - `closed`: the extension's worker closed the port before it opened (refused, or its admission deadline passed);
- * - `dropped`: an open route closed while the tab was visible.
+ * - `unlinked`: the extension holds no profile or another one than this device remembers, or the server no longer
+ *   knows the profile (it was revoked, or belongs to another session).
  */
-export type ExtensionFallbackReason = "ticket" | "missing" | "paused" | "unlinked" | "closed" | "dropped";
+export type ExtensionAbsence = "missing" | "paused" | "unlinked";
 
-/** An extension open that failed for `reason`; the caller falls back to `/v1/ws`. */
-export class ExtensionRouteError extends Error {
-  /** What failed; a diagnostic, never shown as product copy. */
-  readonly reason: ExtensionFallbackReason;
+/** The extension can't carry this connect (see {@link ExtensionAbsence}); the caller uses the in-page peer. */
+export class ExtensionAbsent extends Error {
+  /** Which way the extension is absent; a diagnostic, never shown as product copy. */
+  readonly reason: ExtensionAbsence;
 
-  /** Fail for `reason`, keeping the underlying error as `cause`. */
-  constructor(reason: ExtensionFallbackReason, cause?: unknown) {
-    super(`Browser extension terminal fell back (${reason})`, cause === undefined ? undefined : { cause });
-    this.name = "ExtensionRouteError";
+  /** Report the extension absent for `reason`, keeping the underlying error as `cause`. */
+  constructor(reason: ExtensionAbsence, cause?: unknown) {
+    super(`Browser extension can't carry this terminal (${reason})`, cause === undefined ? undefined : { cause });
+    this.name = "ExtensionAbsent";
     this.reason = reason;
   }
 }
 
-/** Non-secret counters a headed proof reads from the page: opens that worked and fallbacks by reason. */
+/** Non-secret counters a headed proof reads from the page: opens that worked, and how the others ended. */
 export interface ExtensionTerminalStatus {
   /** Extension routes that opened. */
   opens: number;
-  /** Fallbacks to `/v1/ws`, by reason. */
-  fallbacks: Partial<Record<ExtensionFallbackReason, number>>;
-  /** The most recent fallback reason, if any. */
-  last: ExtensionFallbackReason | undefined;
+  /** Opens that ended refused or with the extension absent, by reason. */
+  ends: Partial<Record<MeshRefusalReason | ExtensionAbsence, number>>;
+  /** Open routes that closed while the tab was visible. */
+  drops: number;
+  /** The most recent reason an open ended, if any. */
+  last: MeshRefusalReason | ExtensionAbsence | undefined;
 }
 
 declare global {
@@ -83,14 +81,19 @@ declare global {
 
 /** The counters on `window`, created on first use. */
 function counters(): ExtensionTerminalStatus {
-  return (window.__infraternalExtensionTerminal ??= { opens: 0, fallbacks: {}, last: undefined });
+  return (window.__infraternalExtensionTerminal ??= { opens: 0, ends: {}, drops: 0, last: undefined });
 }
 
-/** Count one fallback to `/v1/ws` for `reason`. */
-export function noteExtensionFallback(reason: ExtensionFallbackReason): void {
+/** Count one open that ended for `reason`. */
+function noteEnd(reason: MeshRefusalReason | ExtensionAbsence): void {
   const status = counters();
-  status.fallbacks[reason] = (status.fallbacks[reason] ?? 0) + 1;
+  status.ends[reason] = (status.ends[reason] ?? 0) + 1;
   status.last = reason;
+}
+
+/** Count an open extension route that closed while the tab was visible (the connection then leases a fresh one privately). */
+export function noteExtensionDrop(): void {
+  counters().drops += 1;
 }
 
 /** The page-side socket of the extension's terminal port, as `ExtensionTerminalSocket` implements it. */
@@ -107,6 +110,12 @@ export interface TerminalPort {
 
 /** What the extension route touches outside itself, so tests can stand in for the server and the extension. */
 export interface ExtensionRouteDeps {
+  /**
+   * Whether the extension checks each device's key against this browser's roster. False for the real extension
+   * until it can (D502), so every real open refuses `unverified` before any request. Tests set it to exercise the
+   * steps after; it is never a setting.
+   */
+  checksRoster: boolean;
   /** The page's `fetch`: same origin, with the session cookie. */
   fetch(input: string, init: RequestInit): Promise<Response>;
   /** The extension's `status` answer (`{ id, paused }`); rejects when no extension answers on this page. */
@@ -117,6 +126,7 @@ export interface ExtensionRouteDeps {
 
 /** The real server and extension. */
 export const realExtensionDeps: ExtensionRouteDeps = {
+  checksRoster: false,
   fetch: (input, init) => fetch(input, init),
   status: () => requestBrowserProfile({ type: "status" }),
   socket: (id, ticket, host, session) => new ExtensionTerminalSocket(id, ticket, host, session),
@@ -126,17 +136,22 @@ export const realExtensionDeps: ExtensionRouteDeps = {
 const TICKET_ROUTE = "/v1/mesh/browser-extension/terminal";
 /** A ticket is 32 random bytes in URL-safe base64 without padding. */
 const TICKET_SHAPE = /^[A-Za-z0-9_-]{43}$/;
-/** How long the ticket request may take; a slower server means the server path is the better route anyway. */
+/** How long the ticket request may take; a slower server reads as `unavailable` and the window retries. */
 const TICKET_MS = 8000;
 
-/** Whether `error` is a cancellation (hide, dispose, switch-off), which is never a fallback reason. */
+/** Whether `error` is a cancellation (hide, dispose, switch-off), which is never a refusal. */
 function isAbort(error: unknown, signal: AbortSignal): boolean {
   return signal.aborted || (error instanceof DOMException && error.name === "AbortError");
 }
 
 /**
- * Ask the server for a one-use terminal ticket for profile `profileId`, host `hostId` and, when re-attaching,
- * `sessionId`. Throws `ticket` on a refusal, a network failure or an answer that is not a ticket.
+ * Ask the server for a one-use terminal ticket for profile `profileId`, device `hostId` and, when re-attaching,
+ * `sessionId`.
+ *
+ * A 404 means the server no longer knows this profile (revoked, or another session's), so it throws
+ * {@link ExtensionAbsent} `unlinked` and the caller uses the in-page peer. Any other refusal throws
+ * {@link MeshRefused} with the reason in the answer's body (through the shared list, so anything unknown reads
+ * `unavailable`); a network failure or an answer that is not a ticket is `unavailable`.
  */
 export async function requestTerminalTicket(
   fetchImpl: ExtensionRouteDeps["fetch"],
@@ -155,20 +170,23 @@ export async function requestTerminalTicket(
     });
   } catch (error) {
     if (isAbort(error, signal)) throw error;
-    throw new ExtensionRouteError("ticket", error);
+    throw new MeshRefused("unavailable", error);
   }
-  if (!response.ok) {
+  if (response.status === 404) {
     void response.body?.cancel().catch(() => undefined);
-    throw new ExtensionRouteError("ticket");
+    throw new ExtensionAbsent("unlinked");
   }
-  let ticket: unknown;
+  let answer: { ticket?: unknown; reason?: unknown } | null;
   try {
-    ticket = ((await response.json()) as { ticket?: unknown } | null)?.ticket;
+    answer = (await response.json()) as { ticket?: unknown; reason?: unknown } | null;
   } catch (error) {
     if (isAbort(error, signal)) throw error;
-    throw new ExtensionRouteError("ticket", error);
+    throw new MeshRefused("unavailable", error);
   }
-  if (typeof ticket !== "string" || !TICKET_SHAPE.test(ticket)) throw new ExtensionRouteError("ticket");
+  // A refusal is a refusal even when its body happens to look like a ticket.
+  if (!response.ok) throw new MeshRefused(readRefusalReason(answer?.reason));
+  const ticket = answer?.ticket;
+  if (typeof ticket !== "string" || !TICKET_SHAPE.test(ticket)) throw new MeshRefused("unavailable");
   return ticket;
 }
 
@@ -205,14 +223,18 @@ async function checkExtension(deps: ExtensionRouteDeps, profileId: string, signa
     answer = await untilAborted(deps.status(), signal);
   } catch (error) {
     if (isAbort(error, signal)) throw error;
-    throw new ExtensionRouteError("missing", error);
+    throw new ExtensionAbsent("missing", error);
   }
   const local = typeof answer === "object" && answer !== null ? answer as { id?: unknown; paused?: unknown } : {};
-  if (local.id !== profileId) throw new ExtensionRouteError("unlinked");
-  if (local.paused !== false) throw new ExtensionRouteError("paused");
+  if (local.id !== profileId) throw new ExtensionAbsent("unlinked");
+  if (local.paused !== false) throw new ExtensionAbsent("paused");
 }
 
-/** Wait for `port` to open; a close first is `closed`, and an abort closes the port and rethrows the abort. */
+/**
+ * Wait for `port` to open. A close first is a {@link MeshRefused} with the reason the extension gave as the close
+ * reason, read through the shared list (an empty or unknown one is `unavailable`). An abort closes the port and
+ * rethrows the abort.
+ */
 function admitted(port: TerminalPort, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     const onAbort = (): void => {
@@ -229,22 +251,25 @@ function admitted(port: TerminalPort, signal: AbortSignal): Promise<void> {
       port.onclose = null;
       resolve();
     };
-    port.onclose = () => {
+    port.onclose = (event) => {
       signal.removeEventListener("abort", onAbort);
       port.onopen = null;
       port.onclose = null;
-      reject(new ExtensionRouteError("closed"));
+      reject(new MeshRefused(readRefusalReason(event.reason)));
     };
   });
 }
 
 /**
  * Open one terminal route through the extension for profile `profileId` to `hostId`, re-attaching `sessionId` when
- * the terminal already has one. The ticket request and the extension check run side by side, so the check adds no
- * round trip; a ticket minted for a check that then fails is simply never used and lapses on the server.
+ * the terminal already has one.
  *
- * Resolves once the extension's worker admits the port. Rejects with an {@link ExtensionRouteError}, counted, or with
- * the abort when `signal` fires; either way no port is left open.
+ * Without a roster check in the extension it refuses `unverified` first, asking neither the server nor the
+ * extension. Otherwise the ticket request and the extension check run side by side, so the check adds no round trip;
+ * a ticket minted for a check that then fails is simply never used and lapses on the server.
+ *
+ * Resolves once the extension's worker admits the port. Rejects with {@link MeshRefused} or {@link ExtensionAbsent},
+ * counted, or with the abort when `signal` fires; either way no port is left open, and nothing here opens `/v1/ws`.
  */
 export async function openExtensionRoute(
   profileId: string,
@@ -256,6 +281,8 @@ export async function openExtensionRoute(
   try {
     // An open that is already cancelled (a wake invalidated while it read the anchor) asks nothing of anyone.
     if (signal.aborted) throw abortReason(signal);
+    // The extension would take the device's key from the server, which an active server could swap (D491).
+    if (!deps.checksRoster) throw new MeshRefused("unverified");
     const ticket = requestTerminalTicket(deps.fetch, profileId, hostId, sessionId, signal);
     // The ticket's own failure is reported by the await below; this keeps an early one from also being unhandled.
     ticket.catch(() => undefined);
@@ -271,13 +298,13 @@ export async function openExtensionRoute(
       port.close(1000, "terminal open cancelled");
       throw abortReason(signal);
     }
-    if (port.readyState !== ExtensionRoute.OPEN) throw new ExtensionRouteError("closed");
+    if (port.readyState !== ExtensionRoute.OPEN) throw new MeshRefused("unavailable");
     counters().opens += 1;
     return new ExtensionRoute(port);
   } catch (error) {
     if (isAbort(error, signal)) throw error;
-    const failure = error instanceof ExtensionRouteError ? error : new ExtensionRouteError("closed", error);
-    noteExtensionFallback(failure.reason);
+    const failure = error instanceof MeshRefused || error instanceof ExtensionAbsent ? error : new MeshRefused("unavailable", error);
+    noteEnd(failure.reason);
     throw failure;
   }
 }
@@ -287,7 +314,7 @@ export async function openExtensionRoute(
  *
  * The one difference that matters is a hidden tab (D422): {@link sleep} closes the extension's port at once, so a
  * hidden tab keeps no tunnel or worker busy, yet this object stays "open" and silent, so `MuxConnection` does not
- * race to `/v1/ws` while the page is hidden. On return the caller opens a fresh route with a fresh ticket, then
+ * try to reconnect while the page is hidden. On return the caller opens a fresh route with a fresh ticket, then
  * {@link notifyWakeClose} reports this one closed so the connection moves onto the fresh one.
  */
 export class ExtensionRoute {
@@ -342,7 +369,7 @@ export class ExtensionRoute {
     }
   }
 
-  /** Send mux bytes; dropped while asleep or closed. A frame the port refuses ends the route, so the caller falls back. */
+  /** Send mux bytes; dropped while asleep or closed. A frame the port refuses ends the route, and the caller reconnects. */
   send(data: ArrayBuffer | ArrayBufferView<ArrayBuffer>): void {
     if (this.closed || this.sleeping) return;
     try {
@@ -367,7 +394,7 @@ export class ExtensionRoute {
     this.port.close(1000, "tab hidden");
   }
 
-  /** The tab is back and a fresh route is ready (or the fallback is): report this one closed so the connection moves on. */
+  /** The tab is back and a fresh route is ready: report this one closed so the connection moves on. */
   notifyWakeClose(): void {
     this.finish(1000, "tab resumed");
   }

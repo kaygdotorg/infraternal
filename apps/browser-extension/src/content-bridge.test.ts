@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test";
 import type { Port } from "./browser";
 import { EXTENSION_CHANNEL, type Request } from "./channel";
-import { announcePresent, installContentBridge, installOnce } from "./content-bridge";
+import { announcePresent, BRIDGE_LIMITS, installContentBridge, installOnce } from "./content-bridge";
 
 /** Connect a fake page and worker through the real content bridge. */
 function connect(request: Request) {
@@ -23,7 +23,7 @@ function connect(request: Request) {
     postMessage(data: unknown) { announced.push(data); },
   };
   const pageDocument = new EventTarget() as Document;
-  const page = { onmessage: (_event: { data: unknown }) => {}, postMessage: (data: unknown) => received.push(data) };
+  const page = { onmessage: (_event: { data: unknown }) => {}, postMessage: (data: unknown) => received.push(data), close() {} };
   const port: Port = {
     name: EXTENSION_CHANNEL,
     onMessage: { addListener(listener) { reply = listener; } },
@@ -108,4 +108,49 @@ test("an open page hears the extension is back only while it is the chosen serve
   expect(announced).toEqual([]);
   expect(announcePresent(pageWindow as never, origin)).toBe(true);
   expect(announced).toEqual([{ channel: EXTENSION_CHANNEL, present: true }]);
+});
+
+/** A terminal request for the bridge, to the device the terminal runs on. */
+const openRequest = { type: "open", id: "p".repeat(43), ticket: "t".repeat(43), host: "0b7c2f3e-5a1d-4c8e-9f60-1d2e3f4a5b6c" } as const;
+
+test("a worker refusal reaches the page with its reason, read through the shared list (#893)", () => {
+  for (const [sent, seen] of [["session_gone", "session_gone"], ["unverified", "unverified"], ["links_full", "unavailable"], ["anything", "unavailable"]]) {
+    const bridge = connect(openRequest);
+    bridge.reply?.({ type: "closed", reason: sent });
+    expect(bridge.received).toEqual([{ type: "bridged" }, { type: "closed", reason: seen }]);
+  }
+  // A close with no reason (a drop after the open, or a pause) stays without one.
+  const plain = connect(openRequest);
+  plain.reply?.({ type: "closed" });
+  expect(plain.received).toEqual([{ type: "bridged" }, { type: "closed" }]);
+});
+
+test("one page holds up to 32 terminal ports; the next is refused as unavailable (#893)", () => {
+  expect(BRIDGE_LIMITS.terminal).toBe(32);
+  const origin = "https://product.example.test";
+  let incoming: ((event: MessageEvent) => void) | undefined;
+  const pageWindow = {
+    location: { origin },
+    get top() { return this; },
+    addEventListener(type: string, listener: (event: MessageEvent) => void) { if (type === "message") incoming = listener; },
+    removeEventListener() {},
+    postMessage() {},
+  };
+  let connected = 0;
+  const runtime = {
+    connect: (): Port => {
+      connected++;
+      return { name: EXTENSION_CHANNEL, onMessage: { addListener() {} }, onDisconnect: { addListener() {} }, postMessage() {}, disconnect() {} };
+    },
+  };
+  installContentBridge(pageWindow as unknown as Window, new EventTarget() as Document, runtime, origin);
+  const pages = Array.from({ length: 33 }, () => {
+    const received: unknown[] = [];
+    const page = { onmessage: null, postMessage: (data: unknown) => received.push(data), close() {} };
+    incoming?.({ source: pageWindow, origin, data: { channel: EXTENSION_CHANNEL, request: openRequest }, ports: [page] } as unknown as MessageEvent);
+    return received;
+  });
+  expect(connected).toBe(32);
+  expect(pages[31]).toEqual([{ type: "bridged" }]);
+  expect(pages[32]).toEqual([{ type: "closed", reason: "unavailable" }]);
 });

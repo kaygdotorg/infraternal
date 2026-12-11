@@ -98,7 +98,7 @@ test("the owner's map: rows, windows and their order", () => {
     "Terminal: Typing, Hosts, Scrollback, Multiplexer",
     "You: Profile, Passkeys, Admin Window, Recovery, Apps, Browser Extension, Devices",
     "People: Everyone",
-    // Screen sharing: the server switch for Mac app windows (#146, D349).
+    // Screen sharing: a note only while it has no private path (#893).
     "Hosts: New Hosts, Updates, Screen Sharing",
     "Mesh: Keys, Names, Access, Networks, Connections",
     "Sharing: Published Services, Certificates",
@@ -170,10 +170,19 @@ test("a window with nothing to show is hidden, and shows again once its source h
   expect(locate(visibleMap(true, showing()), "mesh.keys")).toBeUndefined();
 });
 
-test("the server's Screen sharing switch says it is for everyone, not for this browser (#580)", () => {
-  // The row is the server's `desktop` feature switch; the per-browser one lives in Terminal › Hosts. JSCREEN-E2E found the
-  // old wording ("in this browser") sent the owner to the wrong switch.
-  const explain = SETTING_DEFS["app-windows"]!.explain;
-  expect(explain).not.toContain("browser");
-  expect(explain).toContain("everyone on this server");
+test("Screen Sharing shows a note, never a switch, and Settings search never offers one (#893, D422, D491)", async () => {
+  const group = spots(SETTINGS_MAP).find((s) => s.comp.id === "hosts" && s.group.id === "app-windows")!.group;
+  expect(group.note).toBe("Screen sharing is off until it can run privately.");
+  expect(group.settings ?? []).toEqual([]);
+  expect(SETTING_DEFS["app-windows"]).toBeUndefined();
+  // The window is shown even when the server backs nothing: the note is its content.
+  const bare = { backed: () => false, hasData: () => false, devices: false };
+  expect(spots(visibleMap(true, bare)).map((s) => `${s.comp.id}.${s.group.id}`)).toContain("hosts.app-windows");
+  // Search finds the window by its name, and offers no switch inside it, whatever the store says.
+  const entries = entriesOf(visibleMap(true), (s) => defaultValue(s.spec), () => true);
+  expect(entries.filter((e) => e.action.startsWith("canvas:settings:hosts.app-windows")).map((e) => e.label)).toEqual(["Hosts › Screen Sharing"]);
+  expect(entries.some((e) => /screen sharing on or off/i.test(e.hint))).toBe(false);
+  // The product's rows store nothing for it either.
+  const { createProductRows } = await import("./product-source");
+  expect(createProductRows(() => true).backing?.("app-windows")).toBeUndefined();
 });

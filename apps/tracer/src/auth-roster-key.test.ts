@@ -50,8 +50,8 @@ async function signIn(activation: "ok" | "refused", then?: () => Promise<void>):
   const savedCredentials = Object.getOwnPropertyDescriptor(navigator, "credentials");
   const original = globalThis.fetch;
   globals.PublicKeyCredential = Credential; globals.AuthenticatorAssertionResponse = Assertion; globals.AuthenticatorAttestationResponse = class {};
-  // The Developer browser mesh switch is on: only then does sign-in hand the roster pin a key.
-  globals.window = { localStorage: { getItem: () => "1" } };
+  // No switch is set: every sign-in hands the roster pin its key (#893, the Developer switch is gone).
+  globals.window = { localStorage: { getItem: () => null } };
   Object.defineProperty(navigator, "credentials", { configurable: true, value: { get: async () => new Credential() } });
   const wraps = [await envelope()];
   const answers: Record<string, unknown> = {

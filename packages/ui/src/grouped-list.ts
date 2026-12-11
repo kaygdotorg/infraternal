@@ -37,6 +37,11 @@ export interface ListItem {
   tone?: "ok" | "warn" | "danger" | "off";
   /** A switch at the end of the row. `label` is what it says to assistive technology ("Show Docs in the tab bar"). */
   toggle?: { on: boolean; label: string };
+  /**
+   * The row can't do anything now: it is drawn in the shared disabled text colour and marked `aria-disabled`, and stays
+   * focusable so its `detail` (which should say why) is read. The owner's `onOpen` still runs; it decides to do nothing.
+   */
+  disabled?: boolean;
 }
 
 /** Rows that share a heading; a group without a heading is a plain card. */
@@ -154,6 +159,7 @@ export function createGroupedList(options: GroupedListOptions): GroupedList {
     leaf.type = "button";
     leaf.className = "ui-grouped-leaf";
     leaf.setAttribute("role", "option");
+    if (item.disabled) leaf.setAttribute("aria-disabled", "true");
     if (item.mark || item.icon) {
       const mark = document.createElement("span");
       mark.className = "ui-grouped-mark";

@@ -100,8 +100,8 @@ describe("browser-peer hardening (#580)", () => {
     expect(pin.nodeHostId.length).toBe(16);
     expect(pin.nodeIdentity.length).toBe(1984);
     await expect(
-      fetchNodePin(host, { serverOrigin: "https://test.example", fetchImpl: answer(403, {}) }),
-    ).rejects.toThrow(/refused \(403\)/);
+      fetchNodePin(host, { serverOrigin: "https://test.example", fetchImpl: answer(403, { reason: "no_private_route" }) }),
+    ).rejects.toMatchObject({ name: "MeshRefused", reason: "no_private_route" });
     await expect(
       fetchNodePin(host, {
         serverOrigin: "https://test.example",
@@ -159,7 +159,8 @@ describe("browser-peer hardening (#580)", () => {
         nodeIdentity,
         nodeHostId,
       }),
-    ).rejects.toThrow(/timed out/i);
+      // A timeout is a passing failure: the caller retries privately (#893).
+    ).rejects.toMatchObject({ name: "MeshRefused", reason: "unavailable", cause: { message: expect.stringMatching(/timed out/i) } });
     expect(observedAbort).toBe(true);
   });
 

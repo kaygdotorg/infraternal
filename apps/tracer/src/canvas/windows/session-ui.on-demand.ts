@@ -42,7 +42,7 @@ import { byFrecency, type SessionRecord, type SessionState } from "../sessions/i
 import { isTerminal } from "../views/body";
 import { ICON, SESSION_ICON } from "../views/icons";
 import { paintLink } from "./link";
-import type { RefusalAction } from "../../terminal-refusal";
+import { refusalStillShows, type RefusalAction } from "../../terminal-refusal";
 import { EASE_OUT } from "../../../../../packages/ui/src/motion";
 
 /** What the on-demand half does; `session-hooks.ts` calls it once it has loaded. */
@@ -51,7 +51,11 @@ export interface SessionUiPart {
   toggleManager(rec: WinRec, anchor: HTMLElement): void;
   closeManager(): void;
   arrived(rec: WinRec): void;
-  /** The host refused this window's shell: the strip says why and offers the one action that helps. False when the window already has a session (the caller shows a toast). */
+  /**
+   * The device refused this window's shell, or the terminal it shows (#893): the strip says why and offers the one action
+   * that helps. A window that shows a session gets the same strip as one that has none, so a refusal always reads the same
+   * way and is never only a toast that goes away. Nothing retries by itself. Always true: the strip claims every refusal.
+   */
   refused(rec: WinRec, message: string, action?: RefusalAction, calm?: boolean): boolean;
   /** The window has been connecting too long (`message`), or connects again (undefined): its strip says so, with a retry. */
   unreachable(rec: WinRec, message: string | undefined): void;
@@ -100,7 +104,11 @@ export function createSessionUi(cx: Ctx): SessionUiPart {
     dismiss: { label: string; run: () => void };
   }
   /** Why the host would not start a shell in a window, in plain words, and the one action that helps, for the strip. */
-  const refusals = new WeakMap<WinRec, { message: string; action: RefusalAction; calm: boolean }>();
+  /**
+   * Each window's refusal. `session` is the session the window showed when it was refused (undefined for a window that had
+   * none): the refusal holds while the window still shows that session, and goes once it shows another one or a new shell.
+   */
+  const refusals = new WeakMap<WinRec, { message: string; action: RefusalAction; calm: boolean; session?: string }>();
   /** Windows that have been connecting too long, with the sentence saying so. Cleared as soon as the window connects again. */
   const unreachables = new WeakMap<WinRec, string>();
   /** Windows that asked for a new shell and have not heard back: they claim a refusal even when they still show a session. */
@@ -123,20 +131,25 @@ export function createSessionUi(cx: Ctx): SessionUiPart {
     };
   };
   const closeStrip = (rec: WinRec): StripView["dismiss"] => ({ label: "Close window", run: () => cx.win.close(rec) });
-  const refusedStrip = (rec: WinRec, message: string, action: RefusalAction, calm: boolean): StripView => ({
+  const refusedStrip = (rec: WinRec, message: string, action: RefusalAction, calm: boolean, session: string | undefined): StripView => ({
     signature: `refused:${action}:${calm ? "calm:" : ""}${message}`, result: "refused", label: message, text: message, ...(calm ? { calm } : {}),
     // One action at most: asking again, or a host that can do what this one cannot. "none" leaves only closing the window.
-    ...(action === "retry" ? { action: { label: "Try again", icon: SESSION_ICON.again, run: () => newShell(rec) } }
-      : action === "add-host" && cx.adapters.addHost ? { action: { label: "Add host", icon: ICON.plus, run: () => cx.adapters.addHost?.() } }
+    // Asking again keeps a shown session: the window attaches to it again, since the shell may still run on its device. A
+    // window with no session starts a new shell, as before.
+    ...(action === "retry" ? { action: { label: "Try again", icon: SESSION_ICON.again, run: () => (session === undefined ? newShell(rec) : askAgain(rec)) } }
+      : action === "add-host" && cx.adapters.addHost ? { action: { label: "Add device", icon: ICON.plus, run: () => cx.adapters.addHost?.() } }
       // A host short of memory asks the person to close sessions: the strip opens that host's list, as the toast's button did.
       : action === "sessions" ? { action: { label: "Sessions", icon: SESSION_ICON.sessions, run: () => cx.sessionUi?.toggleManager(rec, rec.card.root.querySelector<HTMLElement>('[data-action="sessions"]')) } }
       // A host whose identity doesn't match (#580 JPIN B): adding it again is the only way forward; no retry, no override.
       : action === "add-again" && cx.adapters.addHost ? { action: { label: "Add it again", icon: ICON.plus, run: () => cx.adapters.addHost?.() } } : {}),
     dismiss: closeStrip(rec),
   });
-  /** A window that stayed connecting too long: the same strip, with a retry that asks again without dropping its session. */
+  /**
+   * A window that can't reach its device privately and keeps trying (#893, plan r2 §4): the same strip, calm (the info
+   * icon, not the busy mark: it clears by itself), with a retry that asks again at once without dropping its session.
+   */
   const unreachableStrip = (rec: WinRec, message: string): StripView => ({
-    signature: `unreachable:${message}`, result: "unreachable", label: message, text: message,
+    signature: `unreachable:${message}`, result: "unreachable", label: message, text: message, calm: true,
     action: { label: "Try again", icon: SESSION_ICON.again, run: () => { unreachables.delete(rec); rec.binding?.retry?.(); paint(rec); } },
     dismiss: closeStrip(rec),
   });
@@ -155,8 +168,9 @@ export function createSessionUi(cx: Ctx): SessionUiPart {
     const s = recordOf(rec);
     const body = rec.card.body;
     const exited = s?.state === "exited";
-    // The new shell has a session now (or the person moved on): a refusal no longer applies.
-    if (rec.model.sessionId) refusals.delete(rec);
+    // The window shows another session now, or a new shell's, or it attached again: a refusal no longer applies.
+    const held = refusals.get(rec);
+    if (held && !refusalStillShows(held.session, rec.model.sessionId, rec.binding?.connected)) refusals.delete(rec);
     const refusal = refusals.get(rec);
     // Connected again: the "can't reach" notice no longer applies.
     if (rec.binding?.connected !== false) unreachables.delete(rec);
@@ -165,7 +179,7 @@ export function createSessionUi(cx: Ctx): SessionUiPart {
     paintLink(rec, exited, refusal?.message);
     let strip: HTMLElement | null = body.querySelector<HTMLElement>(".cl-sx-strip");
     const view: StripView | undefined = exited && s ? stripOf(rec, s)
-      : refusal && !s ? refusedStrip(rec, refusal.message, refusal.action, refusal.calm)
+      : refusal ? refusedStrip(rec, refusal.message, refusal.action, refusal.calm, refusal.session)
       : unreachable ? unreachableStrip(rec, unreachable) : undefined;
     if (view) {
       if (strip?.dataset.leaving !== undefined) { strip.remove(); strip = null; }
@@ -279,13 +293,27 @@ export function createSessionUi(cx: Ctx): SessionUiPart {
   };
   const dismissSession = (host: string, s: SessionRecord): void => { inventory.dismiss(host, s.id); closeWindowOf(host, s.id); };
   /**
+   * A refused window that shows a session asks for that session again at once, through the same private connection; the
+   * refusal goes until the device answers again (#893).
+   */
+  const askAgain = (rec: WinRec): void => {
+    refusals.delete(rec);
+    rec.binding?.retry?.();
+    paint(rec);
+  };
+  /**
    * An ended window starts a new shell on its host in place: the ended record goes and the strip with it, at once.
    * The host and the login come from the window itself (its binding opens through the same host as before, and the
    * host picks the preferred login), so nothing is chosen here. When the host refuses, `refused` brings the strip
    * back with the reason; a window that cannot start one says so instead of doing nothing.
    */
   const newShell = (rec: WinRec): void => {
-    if (!rec.binding?.openNew) { refusals.set(rec, { message: "This window cannot start a shell. Close it and open a new one.", action: "none", calm: false }); paint(rec); return; }
+    if (!rec.binding?.openNew) {
+      const session = rec.model.sessionId;
+      refusals.set(rec, { message: "This window cannot start a shell. Close it and open a new one.", action: "none", calm: false, ...(session === undefined ? {} : { session }) });
+      paint(rec);
+      return;
+    }
     const s = recordOf(rec);
     refusals.delete(rec);
     asked.add(rec);
@@ -302,9 +330,9 @@ export function createSessionUi(cx: Ctx): SessionUiPart {
    * one that still shows a session claims it only if it asked for the new shell itself.
    */
   const refused = (rec: WinRec, message: string, action: RefusalAction = "retry", calm = false): boolean => {
-    const requested = asked.delete(rec);
-    if (!requested && rec.model.sessionId) return false;
-    refusals.set(rec, { message, action, calm });
+    asked.delete(rec);
+    const session = rec.model.sessionId;
+    refusals.set(rec, { message, action, calm, ...(session === undefined ? {} : { session }) });
     unreachables.delete(rec);
     paint(rec);
     return true;
