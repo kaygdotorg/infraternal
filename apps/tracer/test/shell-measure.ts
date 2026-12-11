@@ -73,7 +73,9 @@ export function measure(page: Page): Promise<Measures> {
     put("dock", first(".sh-dock"), "x bottom right h");
     put("window bar", first(".sh-accessory"), "x right h radius");
     put("window bar name", first(".sh-dock-pill"), `h ${text}`);
-    put("search button", first(".sh-tab-search"), "right w h radius");
+    // D487: the phone's one bar is [section button] [window bar] [Search]; both round buttons share the round-button class.
+    put("section button", first(".sh-section-button"), "x w h radius");
+    put("search button", first(".sh-search-button"), "right w h radius");
     return out;
   });
 }
