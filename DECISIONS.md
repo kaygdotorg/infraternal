@@ -6074,6 +6074,19 @@ access (#341 B19).
      - **Hidden tab.** A hidden tab sleeps and reconnects when the person
        returns ("agreed, please extensively measure battery. our resource
        footprint should be as minimal as possible").
+     - *Amended (owner, 2026-12-11, #801): no server-readable path.* Asked
+       about the silent fallback above, kayg said "that path should not
+       exist, it should not be possible for the server to read anything?"
+       - The terminal path that the server ends and can read is removed
+         entirely, along with the fallback to it. Terminal and canvas
+         streams only ever travel end to end between the person's own
+         devices: directly, or through a relay that carries only ciphertext.
+       - When no private path works, the app says it can't reach the device
+         privately and keeps retrying. It never falls back to a path the
+         server can read, and there is no switch to allow one (protection
+         is always on).
+       - Replaces the "Fallback" answer above. The "Hidden tab" answer
+         stands.
 
 423. **App shell headers and answers, admin window, browser peer (owner,
      2026-12-02, #691, #686, #580):** the owner agreed to the recommended
