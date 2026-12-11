@@ -7415,3 +7415,28 @@ access (#341 B19).
      - **Rejected.** Match words (grindable at 3 words, too heavy at 8); PAKE
        (the person types a code, and it needs a new library); trusting the
        server at join (breaks D491).
+
+499. **A home box stays optional, and the recovery kit is required at first
+     install (owner, 2026-12-11, #830, #801; follows D497, D491, D151):** kayg
+     answered the web-first paper's first batch (#801, 2026-12-11 12:17 IST)
+     with "Yes, record it" and "Required at setup".
+     - **The server's host is the default storing place.** D497 (K1) already
+       records it: at genesis, the separate infraternal agent on the server's
+       own host gets `role:secrets` and stores vaults as ciphertext. This
+       entry adds no new rule there.
+     - **A home box is optional (K5).** "yeah but i am a tinkerer, normies
+       won't have that? that's why we are storing the vault by default on the
+       server by marking it as a secrets role right?" (kayg, #830, 2026-12-10
+       16:38 IST). A person never needs a host of their own that stays
+       online to keep Secrets. Adding a home box as another storing host is
+       an optional extra for people who want one. A ready-made home-box image
+       is parked until after lockstep (#847).
+     - **The recovery kit is required at first install.** Setup isn't
+       finished until the person has saved a recovery kit: the offline copy
+       that reopens the account without the passkey. This holds in whichever
+       F1 design wins (the r15 design or the web-first paper's publisher
+       address, both still open on #801). With a synced passkey as the
+       everyday key, losing the passkey provider's account would otherwise
+       lose every vault.
+     - **Rejected.** A Settings reminder after setup instead of a required
+       step (the web-first paper's draft); recording K1 a second time.
