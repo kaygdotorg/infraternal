@@ -7511,3 +7511,10 @@ access (#341 B19).
        to make the wasm/browser app a full fledged client/peer". The web
        app keeps the same reach as the other clients for use. Rejected:
        scoped-down keys for the tab.
+     - *Added (owner, 2026-12-11 15:51 IST, #801): web code from signed
+       release storage is the direction.* On serving the web app's files
+       from signed release storage, split from what the server controls
+       (option (b) of the same paper), kayg said "okay this is perhaps the
+       fix we were looking for? because the only vulnerable case right now
+       was the web app without the extension right?". This sets the
+       direction; the design is not finished.
