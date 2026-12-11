@@ -31,8 +31,14 @@ export const settled = async (page: Page): Promise<void> => {
   await expect.poll(async () => (await cache(page))?.pending.length, { timeout: 15_000 }).toBe(0);
   await expect(page.getByText("Not saved — keep this tab open", { exact: true })).toHaveCount(0);
 };
-/** Enrolls a private software passkey; refusal specs may select a login absent from the rootless fixture host. */
-export async function enrol(page: Page, server: RealServer, options: { username?: string; refusedShell?: boolean } = {}): Promise<void> {
+/**
+ * Enrolls a private software passkey; refusal specs may select a login absent from the rootless fixture host.
+ *
+ * By default it waits for the first console window. A spec that only needs a signed-in tab with its layout loaded (for
+ * example one that saves a look setting) passes `anyWindows: true`, so it does not depend on a first shell opening on the
+ * fixture host: it waits for the layout and an empty save queue instead.
+ */
+export async function enrol(page: Page, server: RealServer, options: { username?: string; refusedShell?: boolean; anyWindows?: boolean } = {}): Promise<void> {
   const cdp = await page.context().newCDPSession(page);
   await cdp.send("WebAuthn.enable");
   await cdp.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true, hasPrf: true } });
@@ -46,6 +52,11 @@ export async function enrol(page: Page, server: RealServer, options: { username?
   await page.getByRole("heading", { name: "Save your recovery key" }).waitFor();
   await page.locator(".auth-check").click();
   await page.getByRole("button", { name: "Open infraternal" }).click();
+  if (options.anyWindows) {
+    await expect.poll(async () => (await cache(page)).initialized, { timeout: 30_000 }).toBe(true);
+    await expect.poll(async () => (await cache(page)).pending.length, { timeout: 15_000 }).toBe(0);
+    return;
+  }
   await expect(windows(page)).toHaveCount(1, { timeout: 30_000 });
   if (options.refusedShell) {
     await expect(page.locator('.ui-window[data-kind="terminal"] .cl-sx-strip-text')).toContainText("This server runs without root", { timeout: 30_000 });

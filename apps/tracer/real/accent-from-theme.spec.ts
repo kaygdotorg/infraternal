@@ -22,7 +22,8 @@ test("choosing From theme for the accent is saved and survives a reload", async 
   const context = await browser.newContext({ ignoreHTTPSErrors: true, serviceWorkers: "block" });
   try {
     const page = watchLayout(await context.newPage());
-    await enrol(page, server);
+    // Only a signed-in tab is needed; the fixture host need not open a first shell.
+    await enrol(page, server, { anyWindows: true });
     /** The accent the server holds for the account, read from its own layout snapshot. */
     const savedAccent = async (): Promise<unknown> => {
       const { value } = await request(server, context, "", {}, true);
