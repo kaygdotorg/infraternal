@@ -7540,3 +7540,14 @@ access (#341 B19).
        credential used in a tab is usable by that code.
      - **Rejected.** The web tab approving adds (A); the apps alone (B
        without the extension).
+     - *Amended (owner, 2026-12-11 18:20 IST, #801): the web never
+       vouches.* kayg had asked "can we not make the web tab equally as
+       secure?" (17:45). Told that signed release storage (D500) would help
+       but that a page can't pin or check its own code, kayg said "why
+       does the web app redonwload everytime? and if the web app really
+       can't be secure then web never".
+       - A tab never vouches, even after web code comes from signed release
+         storage: it signs no roster add, no re-join or anchor answer, and
+         no roster removal.
+       - The web app stays a full peer for use (D500), and the passkey
+         Remove of a device or a join key above stays.
