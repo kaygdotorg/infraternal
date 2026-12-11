@@ -23,10 +23,13 @@ export AR_wasm32_unknown_unknown=false
 export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS='--cfg getrandom_backend="wasm_js"'
 export CARGO_INCREMENTAL=0
 
-cargo build \
+# The manifest declares only an rlib, so native builds that depend on the crate never link a
+# dynamic library (#899 U8-1); this build alone asks for the cdylib that becomes the module.
+cargo rustc \
   --manifest-path "$repo_root/Cargo.toml" \
   --package infraternal-browser-peer \
   --lib \
+  --crate-type cdylib \
   --release \
   --target wasm32-unknown-unknown \
   --locked \
