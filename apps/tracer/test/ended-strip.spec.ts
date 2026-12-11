@@ -32,9 +32,15 @@ async function openConsole(page: Page): Promise<void> {
   await page.goto("/?mock=1&proto=product&fresh=1&theme=ink#/console");
 }
 
-/** Opens a new terminal from the Console list and returns its window. */
+/**
+ * Opens a new terminal from the Console list and returns its window. The row stays dimmed (`aria-disabled`) until the
+ * device's private path is known (#893), so wait for it to be offered before the click: a slow answer then fails here,
+ * by name, rather than as a bare click timeout.
+ */
 async function newTerminal(page: Page): Promise<Locator> {
-  await page.locator(".sh-root").getByRole("option", { name: "New terminal", exact: true }).first().click();
+  const row = page.locator(".sh-root").getByRole("option", { name: "New terminal", exact: true }).first();
+  await expect(row).not.toHaveAttribute("aria-disabled", "true", { timeout: 30_000 });
+  await row.click();
   return page.locator(".ui-window[data-interactive]:visible").first();
 }
 
