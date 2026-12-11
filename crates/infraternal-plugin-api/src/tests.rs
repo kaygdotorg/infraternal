@@ -607,6 +607,20 @@ fn native_lanes_start_above_every_core_leg_b_bit() {
     assert!(MIN_NATIVE_STREAM_CAPABILITY > core);
 }
 
+/// #893: the browser-peer core bit sits in the high core range, above every bit a native
+/// plugin lane may take, so a peer that only meant "I end browser tunnels" can never be read
+/// as negotiating a plugin lane, and the reverse.
+#[test]
+fn browser_peer_bit_sits_above_every_native_lane() {
+    use crate::channel::{
+        BROWSER_PEER_CAPABILITY, MAX_NATIVE_STREAM_CAPABILITY, MIN_NATIVE_STREAM_CAPABILITY,
+    };
+    assert_eq!(BROWSER_PEER_CAPABILITY.count_ones(), 1);
+    assert_eq!(MAX_NATIVE_STREAM_CAPABILITY.count_ones(), 1);
+    assert!(MIN_NATIVE_STREAM_CAPABILITY < MAX_NATIVE_STREAM_CAPABILITY);
+    assert!(BROWSER_PEER_CAPABILITY >= MAX_NATIVE_STREAM_CAPABILITY);
+}
+
 /// D333 reframes J137 P2-2: a key never starts a per-action-tap action, and a destructive
 /// action reaches a key only with a required dry run.
 #[test]

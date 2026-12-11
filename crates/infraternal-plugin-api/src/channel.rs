@@ -62,3 +62,21 @@ pub const REMOTE_PATH_PROOF: u64 = 1 << 7;
 /// Native plugin lanes cannot alias the reserved leg-B core capability bits 0–7.
 /// A new core bit must stay below this one (`native_lanes_start_above_every_core_leg_b_bit`).
 pub const MIN_NATIVE_STREAM_CAPABILITY: u64 = 1 << 8;
+
+/// The infraternal agent ends browser mesh peers itself, so the coordinator may lease a
+/// private terminal to it (D422 as amended 2026-12-11, D491, #893).
+///
+/// A leg-B core bit, set in the agent's Hello only where `browser_peers` exists (Linux
+/// with the `remote` feature, outside the session-only image). A coordinator that does
+/// not see it answers a browser lease with "no private route" before calling any
+/// `browser_peer.*` action, so a device that cannot end the tunnel is never asked to.
+///
+/// It sits at the top of the word, above every native plugin lane: bits 0–7 are the
+/// low core bits and plugin lanes are allocated upward from
+/// [`MIN_NATIVE_STREAM_CAPABILITY`], so a high core bit is the one place a new core
+/// bit cannot alias a lane. [`MAX_NATIVE_STREAM_CAPABILITY`] keeps lanes below it.
+pub const BROWSER_PEER_CAPABILITY: u64 = 1 << 62;
+
+/// Native plugin lanes must stay below this bit, which starts the high core range
+/// ([`BROWSER_PEER_CAPABILITY`] and any later high core bit).
+pub const MAX_NATIVE_STREAM_CAPABILITY: u64 = 1 << 56;

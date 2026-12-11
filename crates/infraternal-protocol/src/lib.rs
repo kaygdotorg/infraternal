@@ -36,6 +36,20 @@ pub const ACCESS_ENDED_REASON: &str = "access ended, sign in again";
 /// there is nothing to sign in again for, and a new terminal records its account.
 pub const ACCESS_UNCONFIRMED_REASON: &str = "This terminal started before the update, so its access can't be confirmed. Open a new terminal on this host.";
 
+/// `Close` code on a terminal stream meaning the stream reached a path that the
+/// server ends, which no longer carries terminals (D422 as amended 2026-12-11,
+/// D491, #893). Terminals travel only end to end between a person's own devices:
+/// over the mesh, or through a relay that carries only ciphertext. The infraternal
+/// agent sends it for every terminal attach that arrives over a server link, and
+/// the server sends it for every attach on `/v1/ws`.
+///
+/// A viewer never falls back to another path and never offers a switch: it says
+/// the device can't be reached privately and asks again on the private path. It
+/// is final for the path that sent it, not for the session.
+pub const CLOSE_NO_PRIVATE_PATH: u16 = 4409;
+/// The reason sent with [`CLOSE_NO_PRIVATE_PATH`]; logs read it, people never do.
+pub const NO_PRIVATE_PATH_REASON: &str = "no private path";
+
 const MAX_VARINT_BYTES: usize = 5;
 
 /// Leg B control close sent before Hello by the authenticated server for a retired installation.
