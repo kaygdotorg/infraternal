@@ -1043,6 +1043,15 @@ private struct ContentView: View {
         _model = ObservedObject(wrappedValue: model)
         let console = NativeConsoleModel(origin: model.kept?.server ?? model.server,
                                          enrollment: model.consoleEnrollment)
+        #if DEBUG
+        // Debug builds can open on a terminal waiting for a private path, for screenshots
+        // of that state (#893, NativeConsoleModel.showNoPrivatePathSample). Back shows the
+        // Console list with the same note.
+        if NativeConsoleModel.noPrivatePathSampleRequested {
+            console.showNoPrivatePathSample()
+            _consolePath = State(initialValue: [.terminal(nil)])
+        }
+        #endif
         _console = StateObject(wrappedValue: console)
         _keys = StateObject(wrappedValue: TerminalKeys(send: { [weak console] bytes in console?.input(bytes) }))
     }
