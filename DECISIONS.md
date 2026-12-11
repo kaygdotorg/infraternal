@@ -7526,3 +7526,17 @@ access (#341 B19).
        Each account is its own address and its own website; the web app
        has no switcher between accounts or servers. Rejected: a switcher in
        the web app.
+
+501. **Who may vouch for a new device: the apps, the CLI and the extension
+     (owner, 2026-12-11, #801; follows D449, D491, D498 and D500):** asked
+     who may approve a new device under one address, kayg chose "B+C: apps,
+     CLI, extension (Recommended)" (15:41 IST).
+     - A device is added to the roster only from code the person installed
+       on their own: the iOS and macOS apps, the CLI, and the browser
+       extension. The web app the server serves never signs an add.
+     - Remove stays on the web: a person removes a device or a join key
+       there with one tap and a passkey prompt (kayg, 14:36 IST: "agreed").
+     - **Why.** The server chooses the code a tab runs (D500), and any
+       credential used in a tab is usable by that code.
+     - **Rejected.** The web tab approving adds (A); the apps alone (B
+       without the extension).
