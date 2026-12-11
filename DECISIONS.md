@@ -6463,12 +6463,14 @@ access (#341 B19).
          Which verifier adds ML-DSA is a foundational choice for kayg; a
          job measures the candidates first and picks none.
        - **Not chosen:** plain password logins; OIDC only.
-     - *Note (2026-12-11 17:55 IST, #801): a passkey tap is a tap proof.* A
+     - *Note (owner, 2026-12-11 17:55 IST, #801): a passkey tap is a tap
+       proof.* A
        WebAuthn signature with ES256 or RS256 proves a tap. It is not one of
        our own protocols, so the composite-signature rule above doesn't
        apply to it. The app shows no "not post-quantum" note for it.
-       kayg gave no separate answer to the extension paper's question on
-       this; the orchestrator read it as covered by the ML-DSA answer above.
+       The orchestrator first read this as covered by the ML-DSA answer
+       above; kayg confirmed it on 2026-12-11 at 18:45 IST ("Taps outside
+       PQ rule").
 
 435. **Infraternal proves the person's identity for its own servers (owner,
      2026-12-03, #580, #146, #223; extends D197, D235, D293 and D431):**
@@ -7291,8 +7293,9 @@ access (#341 B19).
        unreadable: terminal streams, canvas, device names, audit, settings
        and screen share", with no objection.
        - Terminal streams, canvas, device names, the audit log, settings and
-         screen share all become unreadable to the server. This list is the
-         orchestrator's reading, which kayg did not object to.
+         screen share all become unreadable to the server. This list was
+         the orchestrator's reading; kayg confirmed it on 2026-12-11 at
+         18:45 IST ("Server reads nothing").
        - This goes further than Q7, which only minimised metadata.
      - *Added (owner, 2026-12-11, #801): no on/off switch.* Asked whether
        a mode that trusts the server should be the default, with protection
@@ -7540,11 +7543,13 @@ access (#341 B19).
          reset without the server.
        - *Reset wait (owner, 2026-12-11 18:10 IST):* "3 days
          (Recommended)". The reset waits 3 days.
-     - *Added (2026-12-11 17:55 IST, #801): no "not checked" line.* Shown
+     - *Added (owner, 2026-12-11 17:55 IST, #801): no "not checked"
+       line.* Shown
        the planned quiet line for a device whose roster wasn't checked
        within a day, kayg asked "what will it say? I don't get it" and then
        "why does the user need to care about this?". The orchestrator's
-       reading, told to kayg with no objection: there is no user-facing
+       reading, which kayg confirmed at 18:45 IST ("No 'not checked'
+       line"): there is no user-facing
        "not checked" line or Inbox item. A fork or a newer roster warns at
        once. The not-checked state is kept in device details and the audit
        log only.
