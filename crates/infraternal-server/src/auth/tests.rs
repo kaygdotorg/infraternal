@@ -4976,6 +4976,7 @@ async fn a_proof_for_a_parent_or_sibling_domain_is_refused() {
 /// told to use the hosted zone does not start.
 #[tokio::test]
 async fn the_flag_cannot_widen_the_passkey_domain() {
+    const KAYG: &str = "https://kayg.my.infraternal.cloud";
     let fresh = || async {
         SqlitePoolOptions::new()
             .test_before_acquire(false)
@@ -4984,7 +4985,6 @@ async fn the_flag_cannot_widen_the_passkey_domain() {
             .await
             .unwrap()
     };
-    const KAYG: &str = "https://kayg.my.infraternal.cloud";
     let auth = Auth::for_server(fresh().await, KAYG, Some("kayg.my.infraternal.cloud"))
         .await
         .unwrap();
