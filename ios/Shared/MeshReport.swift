@@ -18,6 +18,9 @@ struct PeerLine: Codable, Equatable {
 
     /// The admitted coordinator name, when the snapshot includes it.
     var name: String?
+    /// The peer's mesh node id, matched against the server's presence list (#726). Absent
+    /// in reports from tunnels built before it.
+    var node: UInt64?
 
     /// A quiet session still renews within three minutes on a working path.
     static let freshHandshakeSeconds: UInt64 = 180
@@ -38,6 +41,16 @@ struct PeerLine: Codable, Equatable {
             return .noPath
         }
         return endpoint.hasPrefix(Self.relayPrefix) ? .relay : .direct
+    }
+
+    /// The row's state once the server's presence list is known: a peer with no working
+    /// path whose host the server sees offline is Offline, which explains the missing path
+    /// better than "No path" or "Waiting". A working path always wins: traffic this phone
+    /// sees is first-hand, and the server's view can lag it by a poll.
+    func state(presence: [UInt64: Bool]) -> PeerPathState {
+        let own = path
+        guard !own.reachable, let node, presence[node] == false else { return own }
+        return .offline
     }
 
     /// Pull the relay host out of a linked or waiting relay label.
@@ -92,8 +105,12 @@ struct MeshReport: Codable, Equatable {
         self.hostId = hostId
     }
 
-    /// The server connection and the peer summary are two separate facts.
-    var headline: String { signedIn ? "Connected to the server" : "Connecting to the server" }
+    /// The status row's title once the extension reports. It says whose connection it is,
+    /// like every status word (#726, TASTE "Status never says a bare VPN on"): this
+    /// iPhone counts as in its mesh once the server has signed it in, because the server
+    /// hands out the peers. The peer summary below stays a separate fact, so a peer list
+    /// without a sign-in still reads "Connecting".
+    var headline: String { signedIn ? "Connected to your mesh" : "Connecting to your mesh" }
 }
 
 /// States that fit on a single peer row.
@@ -102,6 +119,8 @@ enum PeerPathState: String, Equatable {
     case relay = "Relay"
     /// Relayed by this phone, still waiting for the peer to join (#837).
     case waiting = "Waiting"
+    /// The server sees the peer's host offline: asleep, off or away from a network (#726).
+    case offline = "Offline"
     case noPath = "No path"
 
     /// Whether packets reach the peer now.
@@ -112,12 +131,14 @@ enum PeerPathState: String, Equatable {
 struct MeshPeerGroups {
     /// Matching peers with a recent handshake.
     private(set) var reachable: [PeerLine] = []
-    /// Matching peers without a proven path.
-    private(set) var noPath: [PeerLine] = []
+    /// Matching peers without a proven path: offline, waiting, or no path.
+    private(set) var unreachable: [PeerLine] = []
     /// The summary of all peers, even while the filter is on.
     let summary: String
 
     /// Keep the coordinator order within each group and match the name or address.
+    /// `presence` only changes a row's words, never its group: an offline peer had no
+    /// path either.
     init(peers: [PeerLine], query: String) {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         var reachableCount = 0
@@ -127,7 +148,7 @@ struct MeshPeerGroups {
             guard query.isEmpty || peer.label.localizedStandardContains(query)
                     || peer.address.localizedStandardContains(query) else { continue }
             if online { reachable.append(peer) }
-            else { noPath.append(peer) }
+            else { unreachable.append(peer) }
         }
         summary = "\(reachableCount) of \(peers.count) reachable"
     }

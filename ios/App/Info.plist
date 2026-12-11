@@ -19,7 +19,9 @@
 	<key>CFBundleShortVersionString</key>
 	<string>0.1</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>InfraternalCommit</key>
+	<string>$(INFRATERNAL_COMMIT)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>
@@ -33,6 +35,38 @@
 		<string>MapleMono-NF-SemiBold.ttf</string>
 		<string>MapleMono-NF-SemiBoldItalic.ttf</string>
 		<string>VictorMono-Bold.ttf</string>
+		<string>Web/geist-mono-var.ttf</string>
+		<string>Web/jetbrains-mono-var.ttf</string>
+		<string>Web/commit-mono-400.ttf</string>
+		<string>Web/commit-mono-700.ttf</string>
+		<string>Web/monaspace-neon-var.ttf</string>
+		<string>Web/ibm-plex-mono-var.ttf</string>
+		<string>Web/cascadia-code-var.ttf</string>
+		<string>Web/fira-code-var.ttf</string>
+		<string>Web/source-code-pro-var.ttf</string>
+		<string>Web/iosevka-400.ttf</string>
+		<string>Web/iosevka-700.ttf</string>
+		<string>Web/victor-mono-400.ttf</string>
+		<string>Web/departure-mono-400.ttf</string>
+		<string>Web/openmono-400.ttf</string>
+		<string>Web/openmono-700.ttf</string>
+		<string>Web/recursive-mono-var.ttf</string>
+		<string>Web/martian-mono-var.ttf</string>
+		<string>Web/intel-one-mono-400.ttf</string>
+		<string>Web/intel-one-mono-700.ttf</string>
+		<string>Web/fantasque-sans-mono-400.ttf</string>
+		<string>Web/fantasque-sans-mono-700.ttf</string>
+		<string>Web/hack-400.ttf</string>
+		<string>Web/hack-700.ttf</string>
+		<string>Web/inconsolata-var.ttf</string>
+		<string>Web/0xproto-400.ttf</string>
+		<string>Web/0xproto-700.ttf</string>
+		<string>Web/lilex-var.ttf</string>
+		<string>Web/paper-mono-var.ttf</string>
+		<string>Web/monaspace-argon-var.ttf</string>
+		<string>Web/monaspace-xenon-var.ttf</string>
+		<string>Web/monaspace-radon-var.ttf</string>
+		<string>Web/monaspace-krypton-var.ttf</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>

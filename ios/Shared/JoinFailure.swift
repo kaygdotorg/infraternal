@@ -38,9 +38,9 @@ enum JoinFailure {
         case 2:
             return "The Infraternal VPN is turned off. Turn it on in Settings → VPN, then try again."
         case 3:
-            return "The VPN couldn’t connect. Check this iPhone’s network, then try again."
+            return "This iPhone couldn’t connect to your mesh. Check its network, then try again."
         case 4:
-            return "The VPN settings changed while they were being saved. Try again."
+            return "This iPhone’s VPN settings changed while Infraternal was saving them. Try again."
         case 5 where simulator:
             // The Simulator answers "IPC failed": it has no VPN entitlement to save with.
             return "This build can’t create a VPN setup (unsigned build). Join from a signed build on an iPhone."
@@ -50,7 +50,7 @@ enum JoinFailure {
         case 6:
             return "iPhone doesn’t recognise the Infraternal VPN setup. Remove it in Settings → VPN, then join again."
         default:
-            return "The VPN couldn’t start. Try again; if it keeps failing, restart this iPhone."
+            return "Infraternal couldn’t start. Try again; if it keeps failing, restart this iPhone."
         }
     }
 

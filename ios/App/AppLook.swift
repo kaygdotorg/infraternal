@@ -16,8 +16,12 @@
 /// The headings' Victor Mono Bold is the web's `apps/tracer/fonts/victor-mono/roman-700.latin.woff2`
 /// decompressed to TrueType (fontTools), shipped with its OFL notice.
 ///
-/// For review captures, `-AppearanceTheme <id>` and `-AppearanceBackground <id>` pick
-/// any other look at launch.
+/// The accent override is repaired to 4.5:1 against the theme's page colour before it
+/// is handed down, exactly as the web does (`AccentRepair`), so a pale or dark pick stays
+/// readable on every theme and the phone draws the same colour as the web.
+///
+/// For review captures, `-AppearanceTheme <id>`, `-AppearanceBackground <id>` and
+/// `-AppearanceAccent <#rrggbb>` pick any other look at launch.
 
 import MetalKit
 import SwiftUI
@@ -95,6 +99,14 @@ struct AppLook: Decodable {
         let backgrounds: [Background]
         /// The solid backgrounds the web offers this scheme, besides its own `bg`.
         let solids: [Solid]
+        /// The secondary text colour checked against the background in effect, set by
+        /// `appLook(for:account:)`; absent from the tokens, so it decodes as nil.
+        var secondary: String?
+
+        /// The colour for secondary lines on rows: `fg2` moved until it reads at 4.5:1 on
+        /// the rows over the account's background (`SecondaryText`). Every secondary line
+        /// uses this, never the system's secondary label or a faded `fg`.
+        var secondaryText: String { secondary ?? fg2 }
     }
 
     /// One solid background: `solid-<role>`, a hue of the scheme's palette in its bg.
@@ -127,14 +139,15 @@ struct AppLook: Decodable {
     }
 
     /// The theme to show: the review argument, else the account's chosen theme, else the
-    /// D390 default for this scheme. An account's accent override replaces the theme's.
+    /// D390 default for this scheme. An account's accent override replaces the theme's,
+    /// repaired to 4.5:1 against the page as on the web.
     func theme(for scheme: ColorScheme, account: AccountAppearance? = nil) -> Theme {
         let fallback = scheme == .dark ? "ink" : "paper"
         let chosen = account.flatMap { $0.themeChosen ? $0.colors : nil }
         let id = Self.argument("-AppearanceTheme") ?? chosen ?? fallback
         var theme = themes.first { $0.id == id } ?? themes.first { $0.id == fallback } ?? themes[0]
-        if let accent = account?.accent, Self.isColour(accent) {
-            theme.accent = accent
+        if let accent = Self.argument("-AppearanceAccent") ?? account?.accent, Self.isColour(accent) {
+            theme.accent = AccentRepair.repair(accent.lowercased(), on: theme.bg)
         }
         return theme
     }
@@ -206,6 +219,15 @@ enum BackgroundPaint: Equatable {
     case palette([String])
     /// The person's own gradient at a CSS angle (0 points up, 90 points right).
     case linear([String], angle: Double)
+
+    /// Every colour this paint can put behind a row: the solid, each sample, each stop.
+    /// A mesh or gradient between them stays between their lightnesses.
+    var colours: [String] {
+        switch self {
+        case let .solid(colour): [colour]
+        case let .grid(colours), let .palette(colours), let .linear(colours, _): colours
+        }
+    }
 }
 
 /// The account's look as the app keeps it: the client core's `AccountLook`, saved so the
@@ -225,6 +247,13 @@ struct AccountAppearance: Codable, Equatable {
     var customAngle: Double
     /// An accent override, or empty to follow the theme.
     var accent: String
+    /// The Interface font id, or empty for the web's default. Optional, as are the two
+    /// below, so a look saved by a build before them still decodes.
+    var interfaceFont: String?
+    /// The Headings font id, or empty for the web's default.
+    var headingsFont: String?
+    /// The Numbers font id, or empty for the web's default.
+    var numbersFont: String?
 
     /// Where the last look is kept on this device.
     private static let key = "account.look"
@@ -238,6 +267,9 @@ struct AccountAppearance: Codable, Equatable {
         customStops = look.customStops
         customAngle = look.customAngle
         accent = look.accent
+        interfaceFont = look.interfaceFont
+        headingsFont = look.headingsFont
+        numbersFont = look.numbersFont
     }
 
     /// The look saved by the last launch, if any.
@@ -380,10 +412,14 @@ extension View {
     /// launched in, and a SwiftUI preferred scheme set back to nil is not reliably
     /// undone. The window's own style is: `.unspecified` follows the device again.
     func appLook(for scheme: ColorScheme, account: AccountAppearance? = nil) -> some View {
-        let theme = AppLook.shared.theme(for: scheme, account: account)
+        var theme = AppLook.shared.theme(for: scheme, account: account)
+        let paint = AppLook.shared.paint(in: theme, account: account)
+        theme.secondary = SecondaryText.colour(fg2: theme.fg2, fg: theme.fg, overlay: theme.card.overlay,
+                                               over: paint.colours + [theme.bg])
         let pinned = AppLook.shared.themePinned(account: account)
         return environment(\.appTheme, theme)
-            .environment(\.appPaint, AppLook.shared.paint(in: theme, account: account))
+            .environment(\.appFonts, AppFonts(account: account))
+            .environment(\.appPaint, paint)
             .tint(Color(web: theme.accent))
             .background {
                 WindowStyle(style: pinned ? (theme.dark ? .dark : .light) : .unspecified)
@@ -401,6 +437,11 @@ extension View {
     /// Gives a list row the web's default card material and separator colour.
     func appRow() -> some View { modifier(AppRow()) }
 
+    /// Draws text in the theme's contrast-checked secondary colour (`Theme.secondaryText`):
+    /// a row's detail, a state, an empty-list line. Never the system's secondary label,
+    /// which is a translucent grey that measured 3.2:1 on light rows.
+    func secondaryText() -> some View { modifier(SecondaryTextColour()) }
+
     /// The room around a terminal's text, from the web's phone terminal (apps/tracer/shell.css):
     /// 16 pt at the sides (`--sh-inset`), 8 pt at the foot, and the web's 12 pt content gap at
     /// the top, where the native navigation bar stands in for the web's 32 pt clearance of
@@ -409,6 +450,45 @@ extension View {
     /// the screen.
     func terminalInsets() -> some View {
         padding(EdgeInsets(top: 12, leading: 16, bottom: 8, trailing: 16))
+    }
+}
+
+/// The theme's contrast-checked secondary colour for the text under it.
+private struct SecondaryTextColour: ViewModifier {
+    /// The account's theme in effect.
+    @Environment(\.appTheme) private var theme
+
+    /// Colours the content.
+    func body(content: Content) -> some View {
+        content.foregroundStyle(Color(web: theme.secondaryText))
+    }
+}
+
+/// The app's prominent button: filled with the accent, its title and symbol in the colour
+/// that reads on the fill actually drawn (`AccentRepair.prominentText`). Every accent-filled
+/// button uses this one, so none can pair a disabled glass fill with accent-ink text.
+///
+/// Put `.disabled(_:)` outside it: the enabled state is read from the environment.
+struct ProminentButton<Title: View>: View {
+    /// What the button does.
+    let action: () -> Void
+    /// The title, usually a `Label`.
+    @ViewBuilder let title: () -> Title
+    /// Whether the button is enabled, set by `.disabled(_:)` around it.
+    @Environment(\.isEnabled) private var enabled
+    /// The theme, for the accent and the glass text colour.
+    @Environment(\.appTheme) private var theme
+
+    /// The system's prominent glass button with the title coloured for its fill.
+    var body: some View {
+        Button(action: action) {
+            title()
+                .foregroundStyle(Color(web: AccentRepair.prominentText(accent: theme.accent, enabled: enabled,
+                                                                       glassText: theme.fg)))
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.glassProminent)
+        .controlSize(.large)
     }
 }
 

@@ -64,3 +64,9 @@ added, superseded and checked. Rows sit under the heading of the round they came
 | Rule | Owner said | Check |
 |---|---|---|
 | **Metadata is structured rows, never a middle-dot string.** Merged into "No middle dots anywhere." (#863). | | |
+
+## Owner additions, 2026-12-10 (#726, the iPhone app on a real iPhone with NetBird connected)
+
+| Rule | Owner said | Check |
+|---|---|---|
+| **Status never says a bare "VPN on" or "VPN off": it names whose connection it is.** This app's own state names this device and its mesh ("Not connected to your mesh", "Connecting to your mesh"). Another app's VPN is called another VPN ("Another VPN is currently connected. Pressing Connect will turn it off and connect this iPhone to your mesh."). A status word never outlives the state it describes: when the system stops the tunnel without a reason, the row says it is off. | "saying "VPN on" is misleading, it makes me feel like our VPN is connected while it's netbird is what's connected. what happened to our UI Copy research? Ideally this should say something like, "Another VPN is currently connected. Pressing Connect below will..."" (owner, 2026-12-10) | Grep every user-visible string for "VPN": each names whose (Infraternal, this iPhone, another VPN, Settings → VPN). On a phone, connect another VPN while ours is on: the row reads "Not connected to your mesh", and the Connect row carries the other-VPN line. |
