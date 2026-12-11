@@ -21,7 +21,7 @@ import { dirname } from "node:path";
 export const FINGERPRINT_DIGITS = 10;
 
 /** Matches a file name that carries a content hash, anywhere in a path. Kept in step with `fingerprinted` in web_assets.rs. */
-export const FINGERPRINTED_NAME = new RegExp(`\\.[0-9a-f]{${FINGERPRINT_DIGITS}}\\.(?:js|css|woff2)$`);
+export const FINGERPRINTED_NAME = new RegExp(`\\.[0-9a-f]{${FINGERPRINT_DIGITS}}\\.(?:js|css|woff2|wasm)$`);
 
 /**
  * The first {@link FINGERPRINT_DIGITS} hex digits of the SHA-256 of `bytes`.

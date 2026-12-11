@@ -56,11 +56,11 @@ export function shellKey(request: ShellRequest, origin: string, listed: Readonly
 /**
  * True when `path` names a file whose name carries a hash of its bytes, so the same name always means the same bytes:
  * Bun's `/chunk-<8 letters or digits>.js`, the terminal engine `/ghostty-vt-<8>.wasm`, and the build's fingerprinted
- * `<stem>.<10 hex digits>.<js|css|woff2>` in any folder. Kept in step with `immutable_name` in
+ * `<stem>.<10 hex digits>.<js|css|woff2|wasm>` in any folder. Kept in step with `immutable_name` in
  * `crates/infraternal-server/src/web_assets.rs` and `FINGERPRINTED_NAME` in `fingerprint.ts`.
  */
 export function hashedName(path: string): boolean {
-  return /^\/chunk-[A-Za-z0-9]{8}\.js$/.test(path) || /^\/ghostty-vt-[A-Za-z0-9]{8}\.wasm$/.test(path) || /\/[^/]+\.[0-9a-f]{10}\.(?:js|css|woff2)$/.test(path);
+  return /^\/chunk-[A-Za-z0-9]{8}\.js$/.test(path) || /^\/ghostty-vt-[A-Za-z0-9]{8}\.wasm$/.test(path) || /\/[^/]+\.[0-9a-f]{10}\.(?:js|css|woff2|wasm)$/.test(path);
 }
 
 /**
