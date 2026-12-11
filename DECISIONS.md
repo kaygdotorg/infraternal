@@ -7537,6 +7537,14 @@ access (#341 B19).
          reset without the server.
        - *Reset wait (owner, 2026-12-11 18:10 IST):* "3 days
          (Recommended)". The reset waits 3 days.
+     - *Added (2026-12-11 17:55 IST, #801): no "not checked" line.* Shown
+       the planned quiet line for a device whose roster wasn't checked
+       within a day, kayg asked "what will it say? I don't get it" and then
+       "why does the user need to care about this?". The orchestrator's
+       reading, told to kayg with no objection: there is no user-facing
+       "not checked" line or Inbox item. A fork or a newer roster warns at
+       once. The not-checked state is kept in device details and the audit
+       log only.
 
 499. **A home box stays optional, and the recovery kit is required at first
      install (owner, 2026-12-11, #830, #801; follows D497, D491, D151):** kayg
