@@ -242,13 +242,15 @@ export function mountSlideOver(host: SlideOverHost): () => void {
     if (speed > 0.05) ms = Math.min(MAX_MS, Math.max(MIN_MS, (CURVE_START * distance) / speed));
     else ms = Math.max(MIN_MS, ms * Math.min(1, distance / Math.max(1, travel) + 0.25));
     const from = x;
-    const timing: KeyframeAnimationOptions = { duration: ms, easing: EASE_OUT };
+    // The duration is the speed's, so the motion gate cannot read it from this call: it holds OPEN_MS, CLOSE_MS, MIN_MS and MAX_MS
+    // instead (motion-speed.test.ts), and both branches above stay inside them.
+    const slideTiming: KeyframeAnimationOptions = { duration: ms, easing: EASE_OUT };
     // The end state goes inline first, so when each animation ends (and drops its effect) the card is already where it stops.
     place(to);
     motion = [
-      main!.animate([{ transform: shift(from) }, { transform: shift(to) }], timing),
-      dock.animate([{ transform: shift(from) }, { transform: shift(to) }], timing),
-      veil.animate([{ opacity: dim(from) }, { opacity: dim(to) }], timing),
+      main!.animate([{ transform: shift(from) }, { transform: shift(to) }], slideTiming),
+      dock.animate([{ transform: shift(from) }, { transform: shift(to) }], slideTiming),
+      veil.animate([{ opacity: dim(from) }, { opacity: dim(to) }], slideTiming),
     ];
     const lead = motion[0]!;
     lead.addEventListener("finish", () => {

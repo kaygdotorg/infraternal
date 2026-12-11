@@ -64,6 +64,9 @@ const ALLOWED: Array<{ file: string; has: string; why: string; within?: string }
   // can make it start slowly, and `linear` is the only easing that keeps the heading exactly under the finger. Any other would make it lag the scroll.
   { file: "apps/tracer/shell.css", has: "animation-timing-function: linear", within: "animation-timeline: --sh-scroll", why: "scroll-linked, not timed: the finger's position is the clock, and linear keeps the heading under it" },
   { file: "apps/tracer/src/canvas/layout/flip.ts", has: "{ duration, easing: css }", why: "duration from flipEasing, checked by its own test and the spring scan" },
+  // The phone sidebar's slide-over (D487, #691) takes its duration from the finger's speed, clamped between MIN_MS and MAX_MS, or from
+  // OPEN_MS and CLOSE_MS for a tap; the call cannot name a constant, so its own test below holds those four bounds.
+  { file: "apps/tracer/src/shell/phone-slide-over.ts", has: "slideTiming", why: "duration from the swipe's speed, clamped; its bounds are checked by their own test" },
   // The windows prototype mock staggers its sections and windows (`delay = index * 45`, `enter(entry, delay)`); each item's
   // own motion is 160-280 ms on EASE_OUT. A stagger offsets items against each other; it is not a slower motion.
   { file: "apps/tracer/src/canvas/mock/windows-proto/canvas.ts", has: "delay, easing: EASE_OUT", why: "stagger offsets in a prototype mock; each item's motion is <= 280 ms" },
@@ -558,6 +561,20 @@ test("every looping CSS animation is on the allow-list", () => {
 
 test("nothing that moves or fades in CSS starts slowly", () => {
   expect(cssSlowOffences(files)).toEqual([]);
+});
+
+/** The slide-over's allowed call (above) is only as short as its bounds: every duration it can pick lies between MIN_MS and the largest of these. */
+test("the phone slide-over's durations stay within 300 ms", () => {
+  const src = files.find((f) => f.rel === "apps/tracer/src/shell/phone-slide-over.ts")!;
+  const bound = (name: string): number => {
+    const c = constExpr(name, src, files);
+    expect(c, `${name} is a constant`).toBeDefined();
+    return Math.max(...valuesOf(c!.expr, c!.src, files).values);
+  };
+  for (const name of ["OPEN_MS", "CLOSE_MS", "MIN_MS", "MAX_MS"]) expect(bound(name), name).toBeLessThanOrEqual(LIMIT_MS);
+  expect(bound("MIN_MS")).toBeLessThanOrEqual(bound("MAX_MS"));
+  // The call uses the product ease-out, never a literal curve.
+  expect(src.text).toContain("{ duration: ms, easing: EASE_OUT }");
 });
 
 test("no Web Animation lasts more than 300 ms or starts slowly", () => {
