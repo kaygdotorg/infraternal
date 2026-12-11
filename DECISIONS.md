@@ -7284,6 +7284,12 @@ access (#341 B19).
          screen share all become unreadable to the server. This list is the
          orchestrator's reading, which kayg did not object to.
        - This goes further than Q7, which only minimised metadata.
+     - *Added (owner, 2026-12-11, #801): no on/off switch.* Asked whether
+       a mode that trusts the server should be the default, with protection
+       opt-in, kayg said "nah, i don't think we should have this on or off,
+       we hsould just make it very secure by default and have it be
+       extremely convenient". Protection has no switch; effort goes into
+       making each step lighter inside the boundary.
 492. **Sidebar: a host's sessions are its children, and a tap on the host
      folds them (owner, 2026-12-08, #691):** on production, "shouldn't shell
      be indented under hd01? if it belongs to it?" and "please make the
