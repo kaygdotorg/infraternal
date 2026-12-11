@@ -571,15 +571,19 @@ class DocsOnlyTests(unittest.TestCase):
     """Which `dev` moves keep a green gate valid. The list fails closed."""
 
     def test_allowlist(self):
-        """Design and operations notes are docs; build inputs and unknown Markdown are not."""
+        """Design and operations notes, research papers and the top-level AI agent instructions are docs;
+        build inputs, unknown Markdown and same-named files deeper in the tree are not."""
         for path in ["DECISIONS.md", "docs/design/TASTE.md", "docs/operations/merge-train.md",
-                     "docs/verification/x/notes.md"]:
+                     "docs/verification/x/notes.md", "CLAUDE.md", "AGENTS.md", "research/x/REPORT.md",
+                     "research/unlock-presets.md"]:
             self.assertTrue(mt.docs_only(path), path)
         for path in ["README.md", "docs/user/index.md", "docs/user/20-terminal/10-multiplexer.md",
                      "docs/CLI.md", "docs/ARCHITECTURE.md", "docs/ENGINEERING.md", "docs/PROCESS.md",
                      "docs/operations/deploy.md", "docs/operations/nix-package.md", "contracts/wire.md",
                      "crates/infraternal-mesh/README.md", "THIRD_PARTY_NOTICES.md", "src/lib.rs",
-                     "docs/design/logo.svg", "research/x/REPORT.md", "vendor/russh/README.md"]:
+                     "docs/design/logo.svg", "vendor/russh/README.md", "research/foo.py", "research/x.md.rs",
+                     "research.md", "research/", "apps/CLAUDE.md", "docs/AGENTS.md", "CLAUDE.md.bak",
+                     "apps/tracer/src/main.ts", "research/x/src/lib.rs"]:
             self.assertFalse(mt.docs_only(path), path)
 
     def test_no_code_reads_an_allowed_markdown_file(self):
