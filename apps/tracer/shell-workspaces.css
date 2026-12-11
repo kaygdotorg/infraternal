@@ -17,6 +17,12 @@
 .sh-window-track > .sh-column > .ui-window { position: absolute; box-sizing: border-box; margin: 0; min-width: 0; min-height: 0; }
 /* Windows sit edge to edge and a hairline parts them (the Lines edges, the only style since 2026-12-08, #803). */
 .sh-main .sh-column > .ui-window { border: 0; border-radius: 0; }
+/* The body clips to the window's own square shape. The shared rule rounds its two lower corners for a rounded window; under a
+   square window that clip cut only content in those corners, and it cost memory: a rounded clip with uneven corners cannot be
+   drawn as a plain clip over a backdrop blur, so the browser gave every blurred layer inside (the heading's progressive blur)
+   a mask layer and an offscreen pass the size of the window. On a phone that was 4 masks, about 1.8 MB of tiles and 5.5 MB of
+   passes (#879). */
+.sh-main .sh-column > .ui-window > .ui-window-body { border-radius: 0; }
 .sh-main .sh-column > .ui-window ~ .ui-window { border-block-start: 1px solid var(--sh-line); }
 /* Between columns the hairline is a line laid over the window's left edge, taking no width from anything. A window is placed at
    its column's full width (window-strip.on-demand.ts): a border on the column pushed the window a pixel right and past the column
