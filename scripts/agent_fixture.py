@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shlex
 import shutil
@@ -28,6 +29,23 @@ def event_object(body):
     """Decode a mux Event after checking its reserved event id."""
     assert body[:4] == bytes(4)
     return json.loads(body[4:])
+
+
+_CSI = re.compile(rb'\x1b\[[0-?]*[ -/]*[@-~]')
+
+
+def visible_text(data):
+    """Return `data` without terminal control sequences, so its text can be searched.
+
+    A viewer's bytes arrive in two shapes: raw shell output, where text is
+    contiguous, and an approximate repaint (#521), where the daemon paints every
+    cell with its own cursor-position and colour sequences, so `24 80` shows up
+    as `2<CSI>4<CSI> <CSI>8<CSI>0`. Which shape a viewer holds depends on
+    whether the repaint reached it before or after the output it covers, and
+    that order changes under load. Search this text, never the raw bytes, when
+    the probe asks what a viewer shows.
+    """
+    return _CSI.sub(b'', bytes(data))
 
 
 def replay_complete_cursor(event, session_id):
