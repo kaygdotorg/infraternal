@@ -2423,9 +2423,11 @@ name = "infraternal-client-ffi"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "infraternal-browser-peer",
  "infraternal-mesh-node",
  "infraternal-protocol",
  "infraternal-search",
+ "infraternal-sig",
  "infraternal-sign-in",
  "rand 0.10.4",
  "serde",
