@@ -7071,6 +7071,21 @@ access (#341 B19).
          naming the new address, not a silent redirect.
        - **M5, two taps:** one owner passkey tap to start the move and one to
          end it.
+     - *Amended (owner, 2026-12-11 14:36 IST, #801): how passkeys move.*
+       kayg answered "agreed" to "(ii) recovery words typed in the app,
+       where words exist. Otherwise (i), one last unlock on the old
+       address", with the account key rotated afterwards (the V2 decision
+       paper, row 4).
+       - The account's old passkey wrap opens with the recovery words where
+         the person has them (the kit is optional, D499). Otherwise it opens
+         with one last unlock on the old address, which shows the account
+         key to that address once. Then the person creates the new passkey,
+         and the account key is rotated.
+       - Related Origin Requests with PRF, which the first sign-in above
+         relies on, is unverified; the words or the last unlock are the
+         paths that don't need it.
+       - Our own move from ssh.kayg.org to `kayg.my.infraternal.cloud` uses
+         this.
 479. **Jumbo tunnel MTU gets a later study (owner, 2026-12-07, #787):**
      "agreed" to J1970 Q3. A larger tunnel MTU gave +44% (MTU 8920: 9.0
      against 6.24 Gbit/s on the perf VM), but only where the path carries
@@ -7634,6 +7649,13 @@ access (#341 B19).
        Each account is its own address and its own website; the web app
        has no switcher between accounts or servers. Rejected: a switcher in
        the web app.
+     - *Added (owner, 2026-12-11 14:40 IST, #801): a new device finds its
+       server by its address, typed once.* Earlier, on the V2 paper, asked
+       how a new device finds its server, kayg chose "Type once, remembered
+       (Recommended)". Carried over to this decision, that means the
+       account's address: the person types it
+       once (for example `kayg.my.infraternal.cloud`), and the app or
+       browser remembers it.
 
 501. **Who may vouch for a new device: the apps, the CLI and the extension
      (owner, 2026-12-11, #801; follows D449, D491, D498 and D500):** asked
@@ -7661,6 +7683,15 @@ access (#341 B19).
          no roster removal.
        - The web app stays a full peer for use (D500), and the passkey
          Remove of a device or a join key above stays.
+     - *Superseded in part (owner, 2026-12-11, #801): T1, "Passkey alone,
+       no wait".* Earlier the same day (14:19 IST), on the web-first paper,
+       kayg chose "Passkey alone, no wait (Recommended)": a passkey tap in
+       the app page approved an add, with no waiting period. B+C (15:41)
+       and web never (18:20) replace who approves: an add is signed with
+       the admin's device key in an app, the CLI or the extension (D449),
+       never by a passkey in a web page. "No wait" stands: an add has no
+       waiting period. Only the reset after losing every admin device waits
+       (3 days, D498).
 
 502. **How the browser extension signs in and proves an action (owner,
      2026-12-11 17:55 IST, #801, #830; follows D337, D434, D449 and D501):**
