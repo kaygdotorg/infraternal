@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from agent_fixture import Binary, cleanup, fixture_state
+from agent_fixture import Binary, cleanup, fixture_state, visible_text
 
 
 class BinaryPathTests(unittest.TestCase):
@@ -68,6 +68,19 @@ class FixtureStateTests(unittest.TestCase):
                     finally:
                         cleanup(state)
                     self.assertFalse(parent.exists())
+
+
+class VisibleTextTests(unittest.TestCase):
+    def test_a_cell_by_cell_repaint_reads_like_the_raw_output(self):
+        # Captured from a loaded run (#878): the repaint reached viewer B after
+        # A's `stty size` output, and paints each cell with its own sequences.
+        repaint = (b'\x1b[5;12H\x1b[0ms\x1b[5;13H\x1b[0mt\x1b[6;1H\x1b[0m2\x1b[6;2H\x1b[0m4'
+                   b'\x1b[6;3H\x1b[0m \x1b[6;4H\x1b[0m8\x1b[6;5H\x1b[0m0\x1b[0m\x1b[?7h\x1b[?25h')
+        raw = b'stty size\r\n\x1b[?2004l24 80\r\n\x1b[?2004hshim-test% '
+        self.assertNotIn(b'24 80', repaint)
+        self.assertIn(b'24 80', visible_text(repaint))
+        self.assertIn(b'24 80', visible_text(raw))
+        self.assertEqual(visible_text(bytearray(b'\x1b[1mhi\x1b[0m')), b'hi')
 
 
 if __name__ == '__main__':
