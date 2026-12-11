@@ -7,7 +7,7 @@ and #897). **Decisions:** D422 and D491 as amended on 2026-12-11 ("cut it
 now, accept the outage"), D434, D436, D449, D491 Q3 and Q6, D498, D500 to
 D503, D203 C2 (user mode is the macOS default), D335 (Darwin shell
 placement), D354 (root logins need systemd). **Status:** design paper,
-r2 (answers Neon r1). Nothing here is built. Code
+r3 (Neon r2 GREEN-FOR-DESIGN; its three P3 notes folded in). Nothing here is built. Code
 anchors are on `origin/dev` `c6daefd12d` unless a line names a branch.
 
 ## 1. In plain words
@@ -208,13 +208,18 @@ inside the tunnel (`browser_peers.rs:652-656`, U12 §10.1);
 for MQ-M1. It differs from Linux on purpose for one window only: Linux
 devices serve unsigned opens until U12 S3 lands, and a Mac never does.
 
-**One snapshot per leg-B connection.** Readiness is computed once before
-the agent dials, and the same value feeds the pre-sent QUIC greeting and
+**One snapshot per leg-B connection.** Readiness is computed once at the
+top of `remote_server_path::session`, before the agent dials, and passed
+to both transports, QUIC and `Connected::Tcp`
+(`remote_server_path.rs:438-473`); a path that gets no snapshot is not
+ready, and the same value feeds the pre-sent QUIC greeting and
 the daemon greeting (`client_greeting`, `hello_capabilities`), which must
 match byte for byte (`daemon_writer.rs:42-44`, `remote_client.rs:690-696`).
 It is never recomputed mid-connection. When readiness changes (the pin
-first verifies, the pin is lost through `roster.genesis_reset`, the key
-fails), the agent drops leg B and reconnects with the new snapshot, as
+first verifies, the pin changes through `roster.sync` or
+`roster.rejoin.*` as published by `host_roster`'s watch, the key fails;
+`roster.genesis_reset` is refused for remote devices on `ju5-link-host`
+and does not apply to a Mac), the agent drops leg B and reconnects with the new snapshot, as
 identity rotation already does.
 
 **The bit is not the guard.** A hostile server can ignore a missing bit.
@@ -386,7 +391,7 @@ runner has no Darwin test lane, M1 adds one first (BUILD).
 |---|---|---|---|---|
 | M0 | This paper; `untrusted-server.md` §7 and the §5.1 "Native clients" row point here; `ARCHITECTURE.md` "Mesh data plane" says where the macOS end lives | green review | docs and sleeps rows (cargo-free) | hd01 |
 | M1 | Two-system gates for `browser_peers`, `open_direct_shell`, the daemon wiring (`:1654`, `:1797-1809`, `:2036-2054`) and `Message::BrowserPeer` (`daemon_writer.rs:86-90`, `:561-566`); `browser_terminals.rs` split out of `node_terminals.rs`; portable `now()`; the `target_os` gate test. macOS still sets no bit, so reach does not change. | #893 S2 landed (it rewrites the same code) | `scripts/verify fast` on build-std; `cargo test -p infraternal-agent --features remote` on the std macOS VM, with `browser_peers_tests` counted (N > 0) | build-std, std macOS |
-| M2 | `set_identity_home` on macOS; eager key load; key permission tests on APFS; a full uninstall removes the key and `--keep-enrollment` keeps it with the enrollment (`crates/infraternal/src/uninstall.rs`) | U5 host lane landed; #876 key slice | the §8.1 key rows on macOS | std macOS |
+| M2 | `set_identity_home` on macOS; eager key load; key permission tests on APFS; a full uninstall removes the key and `--keep-state` keeps it with the enrollment (`crates/infraternal/src/uninstall.rs`) | U5 host lane landed; #876 key slice | the §8.1 key rows on macOS | std macOS |
 | M3 | Rootless named session ids proved on macOS (#893 r4 §1 and r7) | #893 S2 | the named-id and cancel rows on macOS | std macOS |
 | M4 | U12's device rows (#895 §11.1) run on macOS | #895 S3, #876 pin | every row green on macOS | std macOS |
 | M5 | The macOS readiness rule (§4.4): one snapshot per leg-B connection feeding both greetings; both bits together; root mode never ready; reconnect when readiness changes; `browser_peer.open` and `.identity` refuse when not ready | M1 to M4 | the bit rows; server: a Mac `Hello` without the bits gets `no_private_route` with 0 `browser_peer.open` calls | std macOS, build-std |
