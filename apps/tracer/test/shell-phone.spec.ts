@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * The phone's chrome as the owner approved it on 2026-12-03 (#691, TASTE.md "Owner additions"): the sticky header with its
- * scroll-linked hand-off, the one-row bar that a scroll down makes of the two bottom rows, the page bar's strip, the keyboard-up
- * state, no sideways masks and no blur under the bars. Each test names the rule it holds.
+ * The phone's chrome as the owner approved it on 2026-12-03 (#691, TASTE.md "Owner additions") and as D487 made it one bar: the
+ * sticky header with its scroll-linked hand-off, the window bar between the section button and Search with its strip, the keyboard-up
+ * state, no sideways masks and no blur under the bars. Each test names the rule it holds. The one bar itself and the slide-over are
+ * in `shell-one-bar.spec.ts`.
  *
  * It runs on a phone-sized touch viewport over the test double. It cannot judge Safari's own edge or a 120 Hz screen: those are
  * read from the simulator and a real phone (the evidence folder of #691).
@@ -141,62 +142,34 @@ test("a terminal's first row starts below every fade", async ({ browser }) => {
 });
 
 for (const width of [430, 393, 375, 320]) {
-  test(`the page bar keeps the sidebar button and the pill at the left, Close at the right, and its actions in one strip at ${width}`, async ({ browser }) => {
+  test(`the window bar sits between the section button and Search, with the pill at its left and its actions in one strip at ${width}`, async ({ browser }) => {
     const page = await phone(browser);
     await open(page, width, "#/mesh/access-rules");
     const bar = await page.evaluate(() => {
-      const accessory = [...document.querySelectorAll<HTMLElement>(".sh-accessory")].find((el) => el.getClientRects().length)!;
+      const row = [...document.querySelectorAll<HTMLElement>(".sh-bar-row")].find((el) => el.getClientRects().length)!;
       const box = (el: Element | null): { left: number; right: number } | null => { const r = el?.getBoundingClientRect(); return r ? { left: r.left, right: r.right } : null; };
+      const accessory = row.querySelector<HTMLElement>(".sh-accessory")!;
       const strip = accessory.querySelector<HTMLElement>(".sh-actions-strip");
       return {
-        sidebar: box(accessory.querySelector("[aria-label='Show sidebar']")), pill: box(accessory.querySelector(".sh-dock-pill")), strip: box(strip), close: box(accessory.querySelector("[aria-label='Close window']")),
+        section: box(row.querySelector(".sh-section-button")), bar: box(accessory), pill: box(accessory.querySelector(".sh-dock-pill")), strip: box(strip), search: box(row.querySelector(".sh-search-button")),
         overflow: strip ? getComputedStyle(strip).overflowX : "", menuButtons: accessory.querySelectorAll("button[aria-haspopup='menu'][aria-label='Item actions']").length,
         width: document.documentElement.clientWidth, sideways: document.documentElement.scrollWidth - document.documentElement.clientWidth,
       };
     });
     expect(bar.menuButtons, "no overflow menu").toBe(0);
     expect(bar.overflow).toBe("auto");
-    expect(bar.sidebar!.right).toBeLessThanOrEqual(bar.pill!.left + 1);
+    expect(bar.section!.right).toBeLessThanOrEqual(bar.bar!.left + 1);
+    expect(bar.pill!.left).toBeGreaterThanOrEqual(bar.bar!.left);
     expect(bar.pill!.right).toBeLessThanOrEqual(bar.strip!.left + 1);
-    expect(bar.strip!.right).toBeLessThanOrEqual(bar.close!.left + 1);
-    expect(bar.close!.right).toBeLessThanOrEqual(bar.width);
-    expect(bar.strip!.right - bar.strip!.left, "the strip has room for at least one button").toBeGreaterThanOrEqual(44);
+    expect(bar.strip!.right).toBeLessThanOrEqual(bar.bar!.right);
+    expect(bar.bar!.right).toBeLessThanOrEqual(bar.search!.left + 1);
+    expect(bar.search!.right).toBeLessThanOrEqual(bar.width);
+    expect(bar.pill!.right - bar.pill!.left, "the window's name keeps at least 4.5 rem").toBeGreaterThanOrEqual(71);
     expect(bar.sideways).toBe(0);
   });
 }
 
-test("a scroll down merges the two bottom rows with no change of box, and a scroll up opens them", async ({ browser }) => {
-  const page = await phone(browser);
-  await open(page, 390, "#/settings/themes");
-  const dock = async (): Promise<{ height: number; collapsed: boolean; tabbar: number; round: number; merged: number; inertBar: boolean }> => page.evaluate(() => {
-    const d = [...document.querySelectorAll<HTMLElement>(".sh-dock")].find((el) => el.getClientRects().length)!;
-    const opacity = (sel: string): number => Number(getComputedStyle(d.querySelector(sel)!).opacity);
-    return { height: d.getBoundingClientRect().height, collapsed: d.hasAttribute("data-collapsed"), tabbar: opacity(".sh-tabbar"), round: opacity(".sh-round-tab"), merged: opacity(".sh-merged-bar"), inertBar: (d.querySelector(".sh-tabbar") as HTMLElement).inert };
-  });
-  const before = await dock();
-  expect(before.collapsed).toBe(false);
-  for (const to of [20, 60, 100, 160]) { await scrollTo(page, to); }
-  // sleep: the merge is a 340 ms transition; the end state is read after it
-  await page.waitForTimeout(600);
-  const merged = await dock();
-  expect(merged.collapsed).toBe(true);
-  expect(merged.height, "the dock keeps its height").toBe(before.height);
-  expect(merged.tabbar).toBeLessThan(0.05);
-  expect(merged.round).toBeGreaterThan(0.95);
-  expect(merged.merged).toBeGreaterThan(0.95);
-  expect(merged.inertBar, "what is out of sight cannot be reached").toBe(true);
-  // A jitter of 10 px keeps it merged; 16 px up opens it.
-  await scrollTo(page, 150);
-  expect((await dock()).collapsed).toBe(true);
-  await scrollTo(page, 130);
-  expect((await dock()).collapsed).toBe(false);
-  // The top opens it too.
-  await scrollTo(page, 200);
-  await scrollTo(page, 0);
-  expect((await dock()).collapsed).toBe(false);
-});
-
-test("with the keyboard up only the page bar is left, sitting on the keyboard", async ({ browser }) => {
+test("with the keyboard up only the window bar is left, sitting on the keyboard", async ({ browser }) => {
   const page = await phone(browser);
   await open(page, 390, "#/mesh/access-rules");
   await page.evaluate(() => document.querySelector(".sh-root[data-phone]")!.setAttribute("data-keyboard", ""));
@@ -205,10 +178,11 @@ test("with the keyboard up only the page bar is left, sitting on the keyboard", 
   const state = await page.evaluate(() => {
     const d = [...document.querySelectorAll<HTMLElement>(".sh-dock")].find((el) => el.getClientRects().length)!;
     const shown = (sel: string): boolean => d.querySelector<HTMLElement>(sel)!.getClientRects().length > 0;
-    return { row: shown(".sh-bar-row"), accessory: shown(".sh-accessory"), transform: getComputedStyle(d).transform, bottom: d.getBoundingClientRect().bottom, view: window.innerHeight };
+    return { section: shown(".sh-section-button"), search: shown(".sh-search-button"), accessory: shown(".sh-accessory"), transform: getComputedStyle(d).transform, bottom: d.getBoundingClientRect().bottom, view: window.innerHeight };
   });
-  expect(state.row, "the tab bar and Search are out").toBe(false);
-  expect(state.accessory, "the page bar stays").toBe(true);
+  expect(state.section, "the section button is out").toBe(false);
+  expect(state.search, "Search is out").toBe(false);
+  expect(state.accessory, "the window bar stays").toBe(true);
   expect(state.transform).toBe("none");
   expect(state.bottom, "it sits at the bottom of the page, which ends at the keyboard").toBeLessThanOrEqual(state.view + 1);
 });
@@ -243,18 +217,20 @@ const tipShown = (page: Page): Promise<boolean> => page.evaluate(() => {
 });
 
 // J1957 (#691): after a tap on a phone dock button its label stayed on screen. A tap is no hover: no label shows after it, also when
-// the lift never reached the page (a synthetic press), and a finger on the glass ends any label that was up. The dock's place tabs
-// carry labels, so they stand in for every icon button that uses the shared tooltip.
+// the lift never reached the page (a synthetic press), and a finger on the glass ends any label that was up. The section button
+// carries a label, so it stands in for every icon button that uses the shared tooltip.
 test("a tap on a labelled dock button leaves no label behind", async ({ browser }) => {
   const page = await phone(browser);
   await open(page, 390, "#/mesh/access-rules");
-  const tab = page.locator(".sh-dock .sh-tabbar [data-tab][data-tip]:visible").first();
-  await tab.tap();
+  const button = page.locator(".sh-dock .sh-section-button[data-tip]:visible").first();
+  await button.tap();
+  // The tap opened the sidebar; close it again, so the press below lands on the same button at rest.
+  await page.getByRole("button", { name: "Close sidebar" }).click({ timeout: 10_000 });
   // sleep: past the 500 ms long press and the 900 ms hide that follows a held press, so a late label would be up by now
   await page.waitForTimeout(1_200);
   expect(await tipShown(page), "no label after a plain tap").toBe(false);
   await page.evaluate(() => {
-    const button = [...document.querySelectorAll<HTMLElement>(".sh-dock .sh-tabbar [data-tab][data-tip]")].find((el) => el.getClientRects().length)!;
+    const button = [...document.querySelectorAll<HTMLElement>(".sh-dock .sh-search-button[data-tip]")].find((el) => el.getClientRects().length)!;
     // A press whose lift is lost, then its click: before the fix the long-press timer still fired and the label stayed for good.
     button.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch" }));
     button.click();

@@ -130,7 +130,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   const [
     { mountShellAppearance }, { mountShellBackdrop },
     { addHostTarget, registerAddHosts }, { consoleNavigation, registerConsole },
-    { meshNavigation, registerMesh }, { registerSecrets, secretsNavigation }, { registerPublish }, { registerContainers }, { mountQuickTerminal, paletteAnchor }, { registerSettings }, { mountShellPhone }, { mountShellStrip },
+    { meshNavigation, registerMesh }, { registerSecrets, secretsNavigation }, { registerPublish }, { registerContainers }, { mountQuickTerminal, paletteAnchor }, { registerSettings }, { mountShellPhone, mountSlideOver }, { mountShellStrip },
   ] = await loadSections();
   if (isCurrent?.() === false) throw new Error("The signed-in screen changed while the shell was loading.");
   const { core, connection, mesh } = services;
@@ -271,11 +271,9 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     ...mounted,
     isTerminal: (target) => Boolean(target.closest(".terminal-host")),
     search: () => core.showPalette(),
-    // The bar shows the Visible places in the order the user set, and Settings beside them.
-    sections: () => {
-      const all = mounted.sections();
-      return [...tabs.flatMap((id) => all.filter((section) => section.id === id)), ...all.filter((section) => section.id === "settings")];
-    },
+    // The section button shows the open section's icon, whichever section it is: the bar has no section tabs since D487, so every
+    // section counts, not only the ones Settings > Tab bar lists (that page's future is Q-ONEBAR1 on #691).
+    sections: () => mounted.sections(),
     get quickTerminal() { return quick?.available() ? () => quick?.toggle("pointer") : undefined; },
     menuItems() {
       const machine = machineRow();
@@ -292,12 +290,18 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     },
   });
   mounted.root.append(phone.root);
+  /** The sidebar's slide-over, mounted while the shell is in phone layout (D487); undefined on a desktop. */
+  let stopSlide: (() => void) | undefined;
   const drawPhone = (): void => {
     phone.update();
     phone.root.inert = mounted.phone() && mounted.sidebarOpen();
+    if (mounted.phone() && !stopSlide) {
+      stopSlide = mountSlideOver({ root: mounted.root, dock: phone.root, sidebarOpen: mounted.sidebarOpen, toggleSidebar: mounted.toggleSidebar, onChange: mounted.onChange, canGoBack: mounted.canGoBack });
+    } else if (!mounted.phone() && stopSlide) { stopSlide(); stopSlide = undefined; }
   };
   tabListeners.add(drawPhone);
   const stopPhone = mounted.onChange(drawPhone);
+  drawPhone();
   /** The phone and palette read the latest navigation model only after a data event. */
   const refreshNavigation = (): void => { mounted.refreshNavigation(); phone.update(); core.refreshPalette(); };
   quick = mountQuickTerminal({
@@ -392,6 +396,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
       offHosts();
       for (const off of offNavigation) off?.();
       stopPhone();
+      stopSlide?.();
       tabListeners.clear();
       phone.dispose();
       quick?.dispose();

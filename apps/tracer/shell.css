@@ -292,20 +292,31 @@
 .sh-root[data-phone] .sh-body:has(> .sh-h1[hidden]) { --sh-clear: max(var(--sh-space-16), env(safe-area-inset-top)); }
 .sh-root[data-phone] .sh-h1 { padding-top: max(var(--sh-space-16), env(safe-area-inset-top)); }
 .sh-root[data-phone] .sh-body > .sh-content { padding-bottom: calc(var(--sh-dock-height, 8rem) + var(--sh-space-8)); }
-/* The sidebar is a slide-over panel over the page it came from (owner, 2026-12-04: "not a separate full page"): a panel as wide as the
-   screen less a strip of the page (--sh-panel-peek), never wider than --sh-panel-max, over a dimmed scrim that closes it on a tap.
-   The page stays where it is; nothing is pushed aside. */
-.sh-root[data-phone] .sh-sidebar { position: absolute; z-index: var(--z-sidebar); inset: 0 auto 0 0; width: min(calc(100% - var(--sh-panel-peek)), var(--sh-panel-max)); border-right: 1px solid var(--sh-line); background: color-mix(in oklab, var(--bg) 88%, transparent); -webkit-backdrop-filter: blur(var(--sh-bar-blur)); backdrop-filter: blur(var(--sh-bar-blur)); visibility: hidden; transform: translateX(-100%); padding-top: max(var(--sh-sidebar-pad), env(safe-area-inset-top)); transition: transform var(--t-panel) var(--ease-drawer), visibility 0s linear var(--t-panel); }
-/* On a solid background the drawer is the sidebar's second tone (J1960), fully opaque and with no blur: a solid look has no glass, so
-   nothing of the page shows through it (D488; #580 comment 132910 measured 6 % showing at 94 %). The gradient, shader and picture
-   looks (`data-shader-bg`) keep the glass above. */
-.terminal-screen[data-shell]:not([data-shader-bg]) .sh-root[data-phone] .sh-sidebar { background: var(--sh-sidebar-bg); -webkit-backdrop-filter: none; backdrop-filter: none; }
-.sh-root[data-phone-sidebar] .sh-sidebar { visibility: visible; transform: none; transition: transform var(--t-panel) var(--ease-drawer); }
-.sh-root[data-phone]::after { content: ""; position: absolute; z-index: calc(var(--z-sidebar) - 1); inset: 0; background: color-mix(in oklab, #000 38%, transparent); opacity: 0; pointer-events: none; transition: opacity var(--t-panel) var(--ease-out); }
-.sh-root[data-phone-sidebar]::after { opacity: 1; pointer-events: auto; }
+/* ---- The phone's slide-over (phone-slide-over.ts; D487, kayg 2026-12-09: "instead of a a drawer, can we do a slide-over") ------------
+   The sidebar lies still under the page, as wide as the card's travel (--sh-slide-travel, 73 % of the screen; the strip of the page always
+   covers the rest, so no wider layer is kept). The page (.sh-main) and the bar (.sh-dock) slide right over it as one card; a veil dims the
+   covered sidebar and fades as the card leaves it. Only the script's transforms and the veil's opacity change while it moves.
+   - `data-slide-layer`: the page, the bar and the sidebar keep their own layers while the shell is in phone layout, so the first frame of a
+     motion has nothing to build (building them per motion held that frame 250 to 1,000 ms in the iPhone Simulator, #691 c132958). The
+     closed sidebar is therefore drawn at opacity 0, not hidden: a hidden one has no layer to keep. It is inert while closed (index.ts),
+     and the page lies over it, so it takes no taps.
+   - `data-out` on the page: the card is away from rest (its background shows); `data-shown` on the sidebar and veil: they show.
+   - The sidebar is opaque, the sidebar's own tone (D488), with no glass: it lies under the page, so nothing of the page could show through. */
+.sh-root[data-phone] .sh-sidebar { position: absolute; z-index: 1; inset: 0 auto 0 0; width: var(--sh-slide-travel, 73%); background: var(--sh-sidebar-bg); opacity: 0; padding-top: max(var(--sh-sidebar-pad), env(safe-area-inset-top)); }
+.sh-root[data-phone] .sh-sidebar[data-shown] { opacity: 1; }
+.sh-root[data-phone] > .sh-main { z-index: 10; }
+.sh-root[data-phone] > :is(.sh-main, .sh-dock)[data-slide-layer] { will-change: transform; }
+.sh-root[data-phone] > .sh-sidebar[data-slide-layer] { will-change: opacity; }
+.sh-slide-veil { position: absolute; z-index: 2; inset: 0; background: #000; opacity: 0; visibility: hidden; pointer-events: none; }
+.sh-slide-veil[data-shown] { visibility: visible; }
+/* The card's own background, a still copy of the page background set by the script; only it is rounded, the page's content is not clipped. */
+.sh-slide-card { position: absolute; z-index: -1; inset: 0; visibility: hidden; pointer-events: none; box-shadow: inset 0 0 0 1px var(--sh-line); }
+.sh-main[data-out] > .sh-slide-card { visibility: visible; }
+/* The strip of the page left showing: a tap on it, or a swipe from right to left, closes the sidebar. */
+.sh-slide-catch { position: absolute; z-index: 30; top: 0; right: 0; bottom: 0; left: var(--sh-slide-travel, 73%); padding: 0; border: 0; background: none; visibility: hidden; -webkit-tap-highlight-color: transparent; touch-action: none; }
+.sh-slide-catch[data-shown] { visibility: visible; }
 /* The drawer is the desktop sidebar's list: every section, in its order, with the desktop's compact text and the phone's 44 px touch row (owner, 2026-12-06: "why did the sidebar layout completely change on mobile? wtf."). */
 .sh-root[data-phone] :is(.sh-sidebar-edge, .sh-sidebar-open, .sh-tree .bm-marker) { display: none; }
-@media (prefers-reduced-motion: reduce) { .sh-root[data-phone] :is(.sh-sidebar, .sh-main, .sh-dock), .sh-root[data-phone]::after { transition: none; } }
 
 .sh-main { position: relative; min-inline-size: 0; min-block-size: 0; }
 .sh-root[data-phone] :is(.sh-content, .sh-live-body) { overscroll-behavior-x: none; }
@@ -361,15 +372,15 @@
 .sh-nothing .ui-button[hidden] { display: none; }
 .sh-nothing .ui-button { min-height: var(--sh-control); padding-inline: var(--sh-space-16); border: 0; border-radius: var(--r-pill); }
 .sh-main:has(> .sh-nothing:not([hidden])) > .sh-window-strip { display: none; }
-/* Keyboard up (owner, 2026-12-03: "on keyboard up, only the contextual tab bar should be there"): the tab bar and Search step out and the page bar sits on the
-   keyboard. The page shrinks with the keyboard (interactive-widget=resizes-content), so the dock's bottom edge IS the keyboard's top. With no page bar
-   there is nothing to keep, and the whole dock steps out. */
+/* Keyboard up (owner, 2026-12-03: "on keyboard up, only the contextual tab bar should be there"; D447): the section button and Search step
+   out and the window bar sits on the keyboard. The page shrinks with the keyboard (interactive-widget=resizes-content), so the dock's bottom
+   edge IS the keyboard's top. With no window bar there is nothing to keep, and the whole dock steps out. */
 .sh-root[data-phone][data-keyboard] .sh-dock { transform: translateY(100%); pointer-events: none; transition: transform var(--t-panel) var(--ease-drawer); }
-.sh-root[data-phone][data-keyboard] .sh-dock:has(> .sh-accessory:not([hidden])) { transform: none; padding-bottom: var(--sh-space-8); }
-.sh-root[data-phone][data-keyboard] .sh-dock:has(> .sh-accessory:not([hidden])) > :is(.sh-bar-row, .sh-merge) { display: none; }
+.sh-root[data-phone][data-keyboard] .sh-dock:has(.sh-accessory:not([hidden])) { transform: none; padding-bottom: var(--sh-space-8); }
+.sh-root[data-phone][data-keyboard] .sh-dock:has(.sh-accessory:not([hidden])) :is(.sh-section-button, .sh-search-button) { display: none; }
 .sh-root[data-phone][data-keyboard] .sh-body > .sh-content { padding-bottom: var(--sh-space-16); }
-/* The page bar stays on the keyboard, so the page keeps room for it and a focused field scrolls clear of it. */
-.sh-root[data-phone][data-keyboard]:has(.sh-dock > .sh-accessory:not([hidden])) .sh-body > .sh-content { padding-bottom: 5rem; scroll-padding-bottom: 5rem; }
+/* The window bar stays on the keyboard, so the page keeps room for it and a focused field scrolls clear of it. */
+.sh-root[data-phone][data-keyboard]:has(.sh-dock .sh-accessory:not([hidden])) .sh-body > .sh-content { padding-bottom: 5rem; scroll-padding-bottom: 5rem; }
 
 
 /* ---- lists, details and settings inside a window (J1524 sections 6, 7 and 9) ------------------------------------- */

@@ -73,8 +73,6 @@ export function measure(page: Page): Promise<Measures> {
     put("dock", first(".sh-dock"), "x bottom right h");
     put("window bar", first(".sh-accessory"), "x right h radius");
     put("window bar name", first(".sh-dock-pill"), `h ${text}`);
-    put("tab bar", first(".sh-tabbar"), "x h radius");
-    put("tab", first(".sh-tabbar .ui-tab, .sh-tabbar button"), "h");
     put("search button", first(".sh-tab-search"), "right w h radius");
     return out;
   });
