@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Admit only approved product tabs and stop all peer traffic on pause, revoke, or tab departure. */
 import { extension, type Port } from "./browser";
-import { ensureBridge, forgetDeployment, readDeployment, type Deployment } from "./deployment";
-import { EXTENSION_CHANNEL, MAX_REVOKED_PROFILES, isMuxBuffer, isProfileId, readRequest, record, requestLane, type Request } from "./channel";
+import {
+  ensureBridge, forgetCachedDeployment, forgetDeployment, readDeployment, readDeploymentStrict, type Deployment,
+} from "./deployment";
+import { CHOICE_NOTICE, CHOICE_QUERY, EXTENSION_CHANNEL, MAX_REVOKED_PROFILES, isMuxBuffer, isProfileId, readRequest, record, requestLane, type Request } from "./channel";
 import { openExtensionPeer } from "./engine";
 import { ExtensionPeer } from "./peer";
 import { createProfile, readProfile, saveProfile, sign, type Profile } from "./profile";
@@ -15,7 +17,8 @@ const admitted = new Map<() => void, string>();
 
 /**
  * The chosen server's origin as this worker last learned it, kept in step synchronously so every message can be checked
- * without a storage read. `known` turns true on the first read; from then on storage changes are the only writer.
+ * without a storage read. `known` turns true on the first read; from then on choice notices (`choiceNoticed`) and the
+ * worker's own Disconnect are the only writers.
  */
 const chosen: { known: boolean; origin?: string } = { known: false };
 
@@ -119,8 +122,8 @@ async function openProduct(from?: string): Promise<void> {
  * while it is still the chosen server, so a late Disconnect from an old address cannot undo a newer choice.
  *
  * The worker stops treating it as chosen at once, before the first await of the forget: every port admitted for it
- * closes, and a tab of it that connects meanwhile is refused (Neon review of jext-perm2, P2-1). The storage change that
- * follows confirms "none", or names the newer server if one was chosen meanwhile (`forgetDeployment` keeps that one).
+ * closes, and a tab of it that connects meanwhile is refused (Neon review of jext-perm2, P2-1). A newer server chosen
+ * meanwhile keeps its choice (`forgetDeployment` keeps that one), and its setup page's notice names it.
  */
 async function forgetIfChosen(deployment: Deployment): Promise<void> {
   if ((await readDeployment())?.origin !== deployment.origin || !stillChosen(deployment.origin)) return;
@@ -135,8 +138,11 @@ function stopTerminals(id?: string | readonly string[]): void {
   }
 }
 
-/** Handle profile controls without handing the tab a reusable authentication credential. */
-async function control(message: Request, receipt?: EnrollmentReceipt): Promise<unknown> {
+/**
+ * Handle profile controls without handing the tab a reusable authentication credential. `origin` is the chosen server
+ * the request came from; a new link key is made for it (#801).
+ */
+async function control(message: Request, origin: string, receipt?: EnrollmentReceipt): Promise<unknown> {
   let profile = await readProfile();
   switch (message.type) {
     case "status":
@@ -149,7 +155,7 @@ async function control(message: Request, receipt?: EnrollmentReceipt): Promise<u
         profile = undefined;
       }
       if (!profile) {
-        profile = await createProfile();
+        profile = await createProfile(origin);
         await saveProfile(profile);
       }
       return { publicKey: profile.publicKey };
@@ -242,6 +248,8 @@ function accept(port: Port): void {
     port.disconnect();
     return;
   }
+  // A notice the worker could not read yet is read first, so this port is judged against the choice as it is now.
+  const caughtUp = noticeUnread ? choiceNoticed() : undefined;
   const sender = new URL(port.sender.url).origin;
   /** At most a request and its confirm can arrive before admission; more is a misbehaving page. */
   const early: unknown[] = [];
@@ -261,7 +269,8 @@ function accept(port: Port): void {
     else drop();
   });
   port.onDisconnect.addListener(() => { gone = true; release(); onDisconnect?.(); });
-  void readDeployment().then((deployment) => {
+  // Without a missed notice the read starts at once: several flows depend on ports being admitted in arrival order.
+  void (caughtUp ? caughtUp.then(readDeployment) : readDeployment()).then((deployment) => {
     if (gone) return;
     // The first read seeds the synchronous copy; later reads may be an older cached answer, so they never overwrite it.
     if (!chosen.known) { chosen.known = true; chosen.origin = deployment?.origin; }
@@ -433,7 +442,7 @@ function admit(port: Port, deployment: Deployment): void {
     // ordinary close of its tab does not (a sign-out from a closing tab must still apply).
     const change = changeProfile(() => {
       if (!stillChosen(approvedOrigin)) throw new Error("Browser profile changed");
-      return control(request, stoppedReceipt);
+      return control(request, approvedOrigin, stoppedReceipt);
     });
     void change.then(
       (result) => {
@@ -449,7 +458,98 @@ function admit(port: Port, deployment: Deployment): void {
   });
 }
 
-extension.runtime.onConnect.addListener(accept);
+/**
+ * Answers a content script's `CHOICE_QUERY`: the chosen server's origin, told only to a top-level page of exactly that
+ * server (#830). It rides the same `runtime.connect` ports as the page bridge, under its own name, because a query
+ * must not wait for or count against bridge admission (which itself needs the answer). Any other page gets `{}`, so no page learns which server is chosen unless it is that server. The
+ * answer comes from the extension's own database (`readDeployment`), which nothing a page writes can change.
+ */
+function answerChoice(port: Port): void {
+  // Only this extension's own content script in a top-level, non-private tab. `onConnect` never sees ports from other
+  // extensions or pages (they arrive on a separate event, which the worker never accepts); the id check says so explicitly.
+  const from = port.sender;
+  const url = from?.id === extension.runtime.id && from.frameId === 0 && from.tab && !from.tab.incognito ? from.url : undefined;
+  let sender: string | undefined;
+  try { sender = url ? new URL(url).origin : undefined; } catch { sender = undefined; }
+  // A sender that can never be told is refused in this turn, with no database read on its behalf.
+  if (sender === undefined) { replyOnce(port, {}); return; }
+  // A notice the worker missed while the store was down is read before answering: otherwise the newly chosen server's
+  // page, which asks before it opens any bridge port, would be told {} and never attach (Neon r2 P2-1).
+  const caughtUp = noticeUnread ? choiceNoticed() : undefined;
+  void (caughtUp ? caughtUp.then(readDeployment) : readDeployment()).then((deployment) => {
+    const yes = deployment !== undefined && sender === deployment.origin && stillChosen(deployment.origin);
+    replyOnce(port, yes ? { origin: deployment.origin } : {});
+  });
+}
+
+/**
+ * Sends `answer` and closes the port. The page may already have gone (its tab closed or navigated), and then the browser
+ * throws on either call; there is nobody left to answer, so that is ignored.
+ */
+function replyOnce(port: Port, answer: Record<string, string>): void {
+  try { port.postMessage(answer); } catch { /* the page is gone */ }
+  try { port.disconnect(); } catch { /* already closed */ }
+}
+
+/**
+ * A choice notice arrived while the extension's database would not open, so the worker has not seen the new choice.
+ * The next page port (`accept`) or choice query (`answerChoice`) reads it again, and waits for that read, before it is
+ * judged against a choice the worker may have wrong.
+ */
+let noticeUnread = false;
+
+/** Whether a port comes from one of this extension's own pages (the setup page), never from a content script. */
+function fromExtensionPage(port: Port): boolean {
+  const own = extension.runtime.getURL("");
+  return port.sender?.id === extension.runtime.id && typeof port.sender.url === "string" && port.sender.url.startsWith(own);
+}
+
+/**
+ * The setup page saved, changed or forgot the chosen server (`CHOICE_NOTICE`, #830). The notice carries nothing: the
+ * worker reads the choice again from the extension's database. A link key made for one server is never offered to
+ * another, so on a real change it goes, every port of the old server closes, and the bridge follows the new choice.
+ * The same server read again is not a change: the link stays.
+ *
+ * This replaced a `storage.local` change listener: content scripts can write `storage.local`, so a page that took over
+ * its content script could unlink the profile, stop terminals and move the admitted origin (#830 audit). Only an
+ * extension page can send this notice.
+ *
+ * Resolves, never rejects, once the read is applied (or marked unread again), so a port or query waiting on it is
+ * judged against the choice as it is now.
+ */
+function choiceNoticed(): Promise<void> {
+  // Cleared before the read, and set again only if this read fails too, so two ports arriving together do not both
+  // take the retry and a failure is never lost.
+  noticeUnread = false;
+  forgetCachedDeployment();
+  return readDeploymentStrict().then((deployment) => {
+    const next = deployment?.origin;
+    if (chosen.known && chosen.origin === next) return;
+    enrollment?.controller.abort();
+    stopTerminals();
+    choiceChanged(next);
+    void changeProfile(() => saveProfile()).catch(() => {});
+    void ensureBridge().catch(() => {});
+  }, () => {
+    // The database did not open, so the new choice is unknown. That is not "no server" (Appendix C): the link key stays,
+    // because the failure may pass, and nothing is installed. Everything stops, and the notice is read again when the
+    // next page port or choice query arrives (`noticeUnread`); until then a page's own read fails closed too.
+    noticeUnread = true;
+    enrollment?.controller.abort();
+    stopTerminals();
+    for (const stop of [...admitted.keys()]) stop();
+  });
+}
+
+extension.runtime.onConnect.addListener((port) => {
+  if (port.name === CHOICE_QUERY) { answerChoice(port); return; }
+  if (port.name === CHOICE_NOTICE) {
+    port.disconnect();
+    if (fromExtensionPage(port)) void choiceNoticed();
+    return;
+  }
+  accept(port);
+});
 /** A toolbar click may come from any tab: an HTTPS address there is only a suggestion for the setup page. */
 const suggestFrom = (url?: string): string | undefined => {
   try { return url && new URL(url).protocol === "https:" ? new URL(url).origin : undefined; } catch { return undefined; }
@@ -470,17 +570,4 @@ extension.permissions.onRemoved.addListener(() => {
     enrollment?.controller.abort();
     stopTerminals();
   });
-});
-// The setup page chose another server (or forgot this one): a link key made for one server is never offered to
-// another, so it goes, and the bridge follows the new choice.
-extension.storage.onChanged.addListener((changes, area) => {
-  if (area !== "local" || !("deployment" in changes)) return;
-  // Saving the same server again is not a change: the link stays.
-  if (changes.deployment?.oldValue === changes.deployment?.newValue) return;
-  const next = changes.deployment?.newValue;
-  enrollment?.controller.abort();
-  stopTerminals();
-  choiceChanged(typeof next === "string" ? next : undefined);
-  void changeProfile(() => saveProfile()).catch(() => {});
-  void ensureBridge().catch(() => {});
 });

@@ -1,22 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-/** Keep the profile key and its paused state in extension-owned storage. */
+/**
+ * The extension's link key: making it, and signing with it. Where it is kept, and every read and write of it, lives in
+ * `profile-store.ts` (the `profile` store of `extension-db.ts`); this file re-exports that, so the rest of the extension
+ * imports the link key from one place.
+ */
 import init, { generate_profile_key, profile_context, profile_seed_bytes, sign_profile } from "#extension-signature";
 import { extension } from "./browser";
-
-/** The two private seeds stay sealed at rest under an extension-owned Web Crypto key. */
-interface SealedSeed {
-  readonly wrapKey: CryptoKey;
-  readonly nonce: Uint8Array<ArrayBuffer>;
-  readonly ciphertext: ArrayBuffer;
-}
-
-/** A signing key that can prove possession without giving the product tab private material. */
-export interface Profile {
-  readonly key: SealedSeed;
-  readonly publicKey: string;
-  readonly id?: string;
-  readonly paused: boolean;
-}
+import { deploymentOrigin } from "./channel";
+import type { Profile } from "./profile-store";
+export { readProfile, saveProfile, type Profile } from "./profile-store";
 
 /** Encode the proof transcript and the public-key binding for sealed seeds. */
 const encoder = new TextEncoder();
@@ -36,8 +28,12 @@ export function base64url(bytes: Uint8Array): string {
     .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
-/** Create an extension profile identity on explicit enrollment only. */
-export async function createProfile(): Promise<Profile> {
+/**
+ * Create an extension profile identity on explicit enrollment only, for the server `origin` (the chosen server the
+ * request came from). The key is current only while that server stays chosen (`profile-store.ts`, #801).
+ */
+export async function createProfile(origin: string): Promise<Profile> {
+  const server = deploymentOrigin(origin);
   await loadSigner();
   const seed = new Uint8Array(profile_seed_bytes());
   try {
@@ -45,57 +41,10 @@ export async function createProfile(): Promise<Profile> {
     const wrapKey = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
     const nonce = crypto.getRandomValues(new Uint8Array(12));
     const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: encoder.encode(publicKey) }, wrapKey, seed);
-    return { key: { wrapKey, nonce, ciphertext }, publicKey, paused: true };
+    return { key: { wrapKey, nonce, ciphertext }, publicKey, origin: server, paused: true };
   } finally {
     seed.fill(0);
   }
-}
-
-/** Await committed writes and close each database handle before the worker goes idle. */
-async function transaction<T>(
-  mode: IDBTransactionMode,
-  request: (store: IDBObjectStore) => IDBRequest<T>,
-  signal?: AbortSignal,
-): Promise<T> {
-  const db = await new Promise<IDBDatabase>((resolve, reject) => {
-    const opening = indexedDB.open("infraternal-browser-peer-composite", 1);
-    opening.onupgradeneeded = () => opening.result.createObjectStore("profile");
-    opening.onsuccess = () => resolve(opening.result);
-    opening.onerror = () => reject(opening.error);
-  });
-  try {
-    signal?.throwIfAborted();
-    return await new Promise<T>((resolve, reject) => {
-      const tx = db.transaction("profile", mode);
-      const operation = request(tx.objectStore("profile"));
-      const abort = () => {
-        // A completed transaction is final. Its completion callback removes this listener.
-        try { tx.abort(); } catch { /* already finished */ }
-      };
-      signal?.addEventListener("abort", abort, { once: true });
-      tx.oncomplete = () => {
-        signal?.removeEventListener("abort", abort);
-        resolve(operation.result);
-      };
-      tx.onabort = () => {
-        signal?.removeEventListener("abort", abort);
-        reject(tx.error ?? signal?.reason);
-      };
-    });
-  } finally {
-    db.close();
-  }
-}
-
-/** Restore the saved account profile after a background context has been discarded. */
-export function readProfile(): Promise<Profile | undefined> {
-  return transaction("readonly", (store) => store.get("current"));
-}
-
-/** Commit pause, resume, enrollment or sign-out before acknowledging a control action. */
-export async function saveProfile(profile?: Profile, signal?: AbortSignal): Promise<void> {
-  if (profile) await transaction("readwrite", (store) => store.put(profile, "current"), signal);
-  else await transaction("readwrite", (store) => store.delete("current"), signal);
 }
 
 /** Bind the action, deployment, single-use ticket and exact request body to the installation key. */

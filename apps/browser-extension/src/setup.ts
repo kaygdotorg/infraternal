@@ -23,13 +23,18 @@
  */
 import { extension } from "./browser";
 import { suggestedServer } from "./channel";
-import { deploymentFor, ensureBridge, forgetDeployment, parseServerAddress, readDeployment, saveDeployment } from "./deployment";
+import {
+  announceChoice, clearDeployment, deploymentFor, ensureBridge, forgetDeployment, parseServerAddress, readDeploymentStrict,
+  saveDeployment,
+} from "./deployment";
 import { BRAND_MARK } from "../../tracer/src/auth-marks";
 import { createAuthScheme } from "../../../packages/ui/src/auth-scheme";
 import { BACKDROP_START_MS } from "../../../packages/ui/src/backdrop-start";
 import { mountFaultyTerminal, type FaultyTerminal } from "../../../packages/ui/src/faulty-terminal";
 import { installFocusRing } from "../../../packages/ui/src/focus-ring";
-import { connectedServer, openTarget, type SetupApi } from "./setup-view";
+import {
+  STORAGE_ERROR, applyChoice, choiceStatus, connectedServer, openTarget, type ChoiceApi, type SetupApi,
+} from "./setup-view";
 
 // The product's mark on the card, the same glyph as on the sign-in card. A fixed string, never page input.
 document.querySelector("#mark")!.outerHTML = BRAND_MARK;
@@ -50,9 +55,19 @@ setTimeout(() => {
 
 /** The browser calls behind what the page shows and where Open goes (setup-view.ts). */
 const pairing: SetupApi = {
-  read: readDeployment,
+  // Strict: a database that will not open is a storage error here, never "nothing chosen" (Appendix C).
+  read: readDeploymentStrict,
   allowed: (chosen) => extension.permissions.contains(chosen.grant),
   bridge: ensureBridge,
+};
+
+/** The writes behind "Allow and open" (setup-view.ts `applyChoice`). */
+const choosing: ChoiceApi = {
+  read: readDeploymentStrict,
+  clear: clearDeployment,
+  forget: forgetDeployment,
+  save: saveDeployment,
+  announce: announceChoice,
 };
 
 /** The address form; its submit is the press that may ask the browser for access. */
@@ -75,17 +90,21 @@ function say(text: string, tone: "plain" | "ok" | "warn" = "plain"): void {
   status.dataset.tone = tone;
 }
 
-/** Shows which server is chosen now and whether the browser allows it. */
-async function showCurrent(): Promise<void> {
-  const chosen = await readDeployment();
-  if (!chosen) { current.textContent = "No server chosen yet."; return; }
-  const allowed = await extension.permissions.contains(chosen.grant);
+/**
+ * Shows which server is chosen now and whether the browser allows it, or the storage error when the extension's
+ * database will not open. Returns false in that last case, so the caller keeps the Connected view hidden.
+ */
+async function showCurrent(): Promise<boolean> {
+  const now = await choiceStatus(pairing);
+  if (now.kind === "storage-error") { current.textContent = STORAGE_ERROR; say(STORAGE_ERROR, "warn"); return false; }
+  if (now.kind === "none") { current.textContent = "No server chosen yet."; return true; }
   // The address in its own element, as text: it is the person's input, never markup.
   const address = document.createElement("b");
   address.className = "setup-origin";
-  address.textContent = chosen.origin;
-  if (allowed) current.replaceChildren("Works with ", address, ".");
+  address.textContent = now.origin;
+  if (now.kind === "allowed") current.replaceChildren("Works with ", address, ".");
   else current.replaceChildren("Chosen: ", address, ". Not allowed yet: press the button to allow it.");
+  return true;
 }
 
 /** Shows the address form instead of the Connected view. */
@@ -98,9 +117,10 @@ function showForm(): void {
 field.value = suggestedServer(location.hash);
 // Any failure on the way shows the form: the card is never left blank.
 void (async () => {
-  const saved = await readDeployment();
+  // A database that will not open: the storage error and the form, never the Connected view.
+  if (!(await showCurrent())) { showForm(); return; }
+  const saved = await readDeploymentStrict();
   if (!field.value && saved) field.value = saved.origin;
-  await showCurrent();
   // Chosen and allowed, and no other server suggested: this browser is connected. Otherwise, the form.
   const chosen = await connectedServer(pairing, field.value);
   if (!chosen) { showForm(); return; }
@@ -134,19 +154,13 @@ form.addEventListener("submit", (event) => {
   say(`Waiting for your browser to allow ${origin}…`);
   void asked.then(async (allowed) => {
     if (!allowed) { say(`Not allowed. infraternal cannot see ${origin} until you allow it. Nothing changed.`, "warn"); return; }
-    const before = await readDeployment();
-    if (before && before.origin !== origin) {
-      // Keep a grant the new choice still needs (Firefox grants one host across ports).
-      if (before.grant.origins[0] === wanted.grant.origins[0]) await extension.storage.local.remove("deployment");
-      else await forgetDeployment(before);
-    }
-    // The same server again is not a change: saving it would tell the worker the choice changed and drop the link.
-    if (before?.origin !== origin) await saveDeployment(origin);
+    // A database that will not open: nothing is written and the worker is not told (Appendix C).
+    if (await applyChoice(choosing, wanted) === "storage-error") { say(STORAGE_ERROR, "warn"); return; }
     // Register the page script before this tab navigates, so the first infraternal page already has the bridge. The
     // worker does the same on its own; if this attempt fails, the open page still finds the extension when it does.
     await ensureBridge().catch(() => undefined);
     say(`Allowed. Opening ${origin}…`, "ok");
     await showCurrent();
     location.assign(new URL("/?browser-extension", origin).href);
-  }).catch(() => say("Your browser did not answer. Try again.", "warn"));
+  }).catch(() => say("Your browser did not answer, or could not save the choice. Try again.", "warn"));
 });

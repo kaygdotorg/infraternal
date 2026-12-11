@@ -3,6 +3,7 @@
 import { beforeEach, expect, mock, test } from "bun:test";
 import type { Port } from "./browser";
 import type { Profile } from "./profile";
+import { CHOICE_NOTICE, CHOICE_QUERY } from "./channel";
 
 /** The one deployment the mock grants to the worker. */
 const origin = "https://product.example.test";
@@ -10,8 +11,10 @@ const origin = "https://product.example.test";
 const profileId = "p".repeat(43);
 /** The one-use ticket passed in by the initiating tab. */
 const ticket = "t".repeat(43);
-/** The worker starts with a paused installation key. */
-const key = { publicKey: "public", paused: true, key: {} as Profile["key"] };
+/** The worker starts with a paused installation key, made for the chosen server. */
+const key = { publicKey: "public", origin, paused: true, key: {} as Profile["key"] };
+/** The server each new link key was made for (`createProfile`), in order (#801). */
+const createdFor: string[] = [];
 /** Hold the extension-owned profile across simulated page requests. */
 let stored: Profile | undefined;
 /** Capture the worker callback so tests can connect independent ports. */
@@ -37,10 +40,33 @@ let bridgeRuns = 0;
 let accessGranted: ((details: { origins?: string[] }) => void) | undefined;
 /** Holds `readDeployment` until the test settles it, the way a cold worker's first storage read lags. */
 let deploymentRead: Promise<void> = Promise.resolve();
-/** The worker's listener for changes of the chosen server. */
-let choiceChanged: ((changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, area: string) => void) | undefined;
+/** The chosen server as the extension's database holds it: what `readDeployment` answers. */
+let current: string | undefined = origin;
+/** How often the worker dropped its cached read of the choice. */
+let cacheDrops = 0;
+/** Listeners registered on `storage.onChanged`: the worker must register none (#830). */
+const storageListeners: unknown[] = [];
+/** This extension's id, as the browser reports it in a port's sender. */
+const extensionId = "own-extension-id";
+/** The address prefix of this extension's own pages, such as the setup page. */
+const extensionUrl = `chrome-extension://${extensionId}/`;
+/** While true, the extension's database will not open: the strict read rejects and the lenient one reads "none". */
+let storeFails = false;
+/** The strict read of the chosen server, as `deployment.ts` gives it. */
+async function strictRead() {
+  await deploymentRead;
+  if (storeFails) throw new DOMException("The database did not open.", "UnknownError");
+  return current === undefined ? undefined : { origin: current, grant: { origins: [current + "/*"] } };
+}
 mock.module("./deployment", () => ({
-  readDeployment: async () => { await deploymentRead; return { origin, grant: { origins: [origin + "/*"] } }; },
+  readDeploymentStrict: strictRead,
+  // Same number of turns as the strict read: several tests depend on the order in which ports are admitted.
+  readDeployment: async () => {
+    await deploymentRead;
+    if (storeFails) return undefined;
+    return current === undefined ? undefined : { origin: current, grant: { origins: [current + "/*"] } };
+  },
+  forgetCachedDeployment: () => { cacheDrops++; },
   ensureBridge: async () => { bridgeRuns++; return undefined; },
   forgetDeployment: async (deployment: { origin: string }) => { forgotten.push(deployment.origin); await forgetGate; },
 }));
@@ -48,6 +74,8 @@ mock.module("./browser", () => ({
   exactPortGrants: false,
   extension: {
     runtime: {
+      id: extensionId,
+      getURL: (path: string) => extensionUrl + path,
       onConnect: { addListener(fn: typeof accept) { accept = fn; } },
       onInstalled: { addListener() {} },
       onStartup: { addListener() {} },
@@ -59,7 +87,7 @@ mock.module("./browser", () => ({
       onAdded: { addListener(fn: typeof accessGranted) { accessGranted = fn; } },
       onRemoved: { addListener() {} },
     },
-    storage: { onChanged: { addListener(fn: typeof choiceChanged) { choiceChanged = fn; } } },
+    storage: { onChanged: { addListener(fn: unknown) { storageListeners.push(fn); } } },
   },
 }));
 mock.module("./profile", () => ({
@@ -74,7 +102,7 @@ mock.module("./profile", () => ({
       await finalWrite.acknowledge.promise;
     }
   },
-  async createProfile() { return key; },
+  async createProfile(server: string) { createdFor.push(server); return key; },
   async sign() { return "proof"; },
 }));
 mock.module("./engine", () => ({
@@ -251,10 +279,13 @@ test("a matching account-side unlink clears local authority so the installation 
   unlink.send({ type: "signed-out", id: profileId });
   expect(await unlink.response).toEqual({ type: "result", result: {} });
   expect(stored).toBeUndefined();
+  const before = createdFor.length;
   const identity = port();
   identity.send({ type: "identity" });
   expect(await identity.response).toEqual({ type: "result", result: { publicKey: key.publicKey } });
   expect(stored).toEqual(key);
+  // The new key is made for the server the request came from, so it is current only while that server is chosen.
+  expect(createdFor.slice(before)).toEqual([origin]);
 });
 
 test("account sign-out from an unrelated tab clears only a profile named by the server", async () => {
@@ -382,13 +413,42 @@ test("ports still waiting for admission count toward the open-port cap (security
   next.close();
 });
 
+/**
+ * Opens a choice port the way the browser hands it to the worker. `from` decides the sender: the setup page (an
+ * extension page), or a content script in a page of `pageOrigin`; `where` puts it in a subframe or a private tab.
+ * Records what the worker sent and whether it closed.
+ */
+function choicePort(
+  name: string, from: "setup" | "content", pageOrigin = origin, id = extensionId,
+  where: { frameId?: number; incognito?: boolean } = {},
+) {
+  const sent: unknown[] = [];
+  let disconnected = false;
+  const url = from === "setup" ? extensionUrl + "setup.html" : pageOrigin + "/";
+  accept({
+    name,
+    sender: { id, frameId: where.frameId ?? 0, url, tab: { incognito: where.incognito ?? false } },
+    onMessage: { addListener() {} },
+    onDisconnect: { addListener() {} },
+    postMessage(value) { sent.push(value); },
+    disconnect() { disconnected = true; },
+  });
+  return { sent, disconnected: () => disconnected };
+}
+
+/** The setup page tells the worker the choice changed; the database already holds `next`. */
+function noticeChoice(next: string | undefined): void {
+  current = next;
+  choicePort(CHOICE_NOTICE, "setup");
+}
+
 test("choosing the same server again keeps the link; only a real change forgets it (security review #3)", async () => {
-  expect(choiceChanged).toBeDefined();
+  await choose(origin);
   stored = { ...key, id: profileId, paused: false };
-  choiceChanged!({ deployment: { oldValue: origin, newValue: origin } }, "local");
+  noticeChoice(origin);
   await drain();
   expect(stored?.id).toBe(profileId);
-  choiceChanged!({ deployment: { oldValue: origin, newValue: "https://other.example.test" } }, "local");
+  noticeChoice("https://other.example.test");
   await drain();
   expect(stored).toBeUndefined();
 });
@@ -398,9 +458,9 @@ async function settled(promise: Promise<unknown>): Promise<boolean> {
   return Promise.race([promise.then(() => true), drain().then(() => false)]);
 }
 
-/** The chosen server becomes `next`, as the setup page's storage write tells the worker. */
-async function choose(next: string | undefined, before?: string): Promise<void> {
-  choiceChanged!({ deployment: { oldValue: before, newValue: next } }, "local");
+/** The chosen server becomes `next`, as the setup page's notice tells the worker. */
+async function choose(next: string | undefined): Promise<void> {
+  noticeChoice(next);
   await drain();
 }
 
@@ -408,20 +468,20 @@ async function choose(next: string | undefined, before?: string): Promise<void> 
 const moved = "https://moved.example.test";
 
 test("a server change closes the old address's ports that have not named an action yet (review P2)", async () => {
-  await choose(origin, moved);
+  await choose(origin);
   const idle = port();
   await drain();
   expect(await settled(idle.stopped)).toBe(false);
-  await choose(moved, origin);
+  await choose(moved);
   expect(await settled(idle.stopped)).toBe(true);
 });
 
 test("after a server change, a port admitted for the old address cannot send another request (review P2)", async () => {
-  await choose(origin, moved);
+  await choose(origin);
   const tab = port();
   await drain();
   // Forgetting the server altogether ends it the same way.
-  await choose(undefined, origin);
+  await choose(undefined);
   tab.send({ type: "identity" });
   expect(await settled(tab.stopped)).toBe(true);
   expect(await settled(tab.response)).toBe(false);
@@ -429,7 +489,7 @@ test("after a server change, a port admitted for the old address cannot send ano
 });
 
 test("a control from the old address queued behind a profile write cannot act after a server change (review P2)", async () => {
-  await choose(origin, moved);
+  await choose(origin);
   stored = { ...key, id: profileId, paused: true };
   saveGate = Promise.withResolvers<void>();
   const resume = port();
@@ -440,7 +500,7 @@ test("a control from the old address queued behind a profile write cannot act af
   pause.send({ type: "pause", id: profileId });
   await drain();
   writes.length = 0;
-  choiceChanged!({ deployment: { oldValue: origin, newValue: moved } }, "local");
+  noticeChoice(moved);
   saveGate.resolve();
   saveGate = undefined;
   for (let turn = 0; turn < 5; turn++) await drain();
@@ -450,7 +510,7 @@ test("a control from the old address queued behind a profile write cannot act af
 });
 
 test("Disconnect forgets the key, answers the page, then gives back the server's access (#784)", async () => {
-  await choose(origin, moved);
+  await choose(origin);
   stored = { ...key, id: profileId, paused: false };
   forgotten.length = 0;
   const tab = port();
@@ -462,7 +522,7 @@ test("Disconnect forgets the key, answers the page, then gives back the server's
 });
 
 test("Disconnect gives back the access even when the extension holds no key for it (#784)", async () => {
-  await choose(origin, moved);
+  await choose(origin);
   stored = undefined;
   forgotten.length = 0;
   const tab = port();
@@ -473,7 +533,7 @@ test("Disconnect gives back the access even when the extension holds no key for 
 });
 
 test("once Disconnect replied, the server's tabs are cut off before the forget finishes (P2-1)", async () => {
-  await choose(origin, moved);
+  await choose(origin);
   stored = { ...key, id: profileId, paused: false };
   forgotten.length = 0;
   const release = Promise.withResolvers<void>();
@@ -495,7 +555,7 @@ test("once Disconnect replied, the server's tabs are cut off before the forget f
 });
 
 test("a Disconnect queued from an old address cannot forget the newer choice (#784)", async () => {
-  await choose(origin, moved);
+  await choose(origin);
   stored = { ...key, id: profileId, paused: true };
   forgotten.length = 0;
   saveGate = Promise.withResolvers<void>();
@@ -505,10 +565,135 @@ test("a Disconnect queued from an old address cannot forget the newer choice (#7
   const disconnect = port();
   disconnect.send({ type: "disconnect", id: profileId });
   await drain();
-  choiceChanged!({ deployment: { oldValue: origin, newValue: moved } }, "local");
+  noticeChoice(moved);
   saveGate.resolve();
   saveGate = undefined;
   for (let turn = 0; turn < 5; turn++) await drain();
   expect(forgotten).toEqual([]);
 });
 
+
+test("the worker does not listen to storage.local at all, so a content script's write there unlinks nothing (#830)", () => {
+  // A content script can write `storage.local` ("deployment" included). With no listener, that write cannot abort an
+  // enrollment, stop terminals, drop the link key or move the origin ports are admitted for.
+  expect(storageListeners).toEqual([]);
+});
+
+test("a choice notice from a content script is ignored: no unlink, no stop, no change of admitted origin (#830)", async () => {
+  await choose(origin);
+  stored = { ...key, id: profileId, paused: false };
+  const idle = port();
+  await drain();
+  const drops = cacheDrops;
+  // The page took over its content script and "announces" another server, with a database that still says `origin`.
+  const forged = choicePort(CHOICE_NOTICE, "content");
+  current = moved;
+  await drain();
+  current = origin;
+  expect(forged.disconnected()).toBe(true);
+  expect(cacheDrops).toBe(drops);
+  expect(stored?.id).toBe(profileId);
+  expect(await settled(idle.stopped)).toBe(false);
+  // A new port of the chosen server is still admitted and answered.
+  const tab = port();
+  tab.send({ type: "status" });
+  expect(await settled(tab.response)).toBe(true);
+});
+
+test("a page of the chosen server learns its origin from the worker's database read; other pages learn nothing (#830)", async () => {
+  await choose(origin);
+  const own = choicePort(CHOICE_QUERY, "content");
+  const other = choicePort(CHOICE_QUERY, "content", "https://elsewhere.example.test");
+  const foreign = choicePort(CHOICE_QUERY, "content", origin, "another-extension");
+  await drain();
+  expect(own.sent).toEqual([{ origin }]);
+  expect(other.sent).toEqual([{}]);
+  expect(foreign.sent).toEqual([{}]);
+  expect([own, other, foreign].map((p) => p.disconnected())).toEqual([true, true, true]);
+  // No server chosen (or a database that will not open, which reads the same): nobody is told an origin.
+  current = undefined;
+  const none = choicePort(CHOICE_QUERY, "content");
+  await drain();
+  expect(none.sent).toEqual([{}]);
+  current = origin;
+});
+
+test("a notice the worker cannot read keeps the link key and installs nothing, but stops everything (#830 Neon P2-2)", async () => {
+  await choose(origin);
+  stored = { ...key, id: profileId, paused: false };
+  const idle = port();
+  await drain();
+  writes.length = 0;
+  const runs = bridgeRuns;
+  storeFails = true;
+  noticeChoice(moved);
+  for (let turn = 0; turn < 5; turn++) await drain();
+  // Not read as "no server": nothing written or deleted, no bridge, but the open port is closed.
+  expect(writes).toEqual([]);
+  expect(stored?.id).toBe(profileId);
+  expect(bridgeRuns).toBe(runs);
+  expect(await settled(idle.stopped)).toBe(true);
+  // While the store is down, a page of the old server is not admitted either.
+  const tab = port();
+  tab.send({ type: "status" });
+  for (let turn = 0; turn < 5; turn++) await drain();
+  expect(await settled(tab.response)).toBe(false);
+  expect(stored?.id).toBe(profileId);
+  // The store is back: the next page port makes the worker read the notice it missed, and the move drops the link.
+  storeFails = false;
+  port();
+  for (let turn = 0; turn < 5; turn++) await drain();
+  expect(stored).toBeUndefined();
+  current = origin;
+  await choose(origin);
+});
+
+test("a query from another extension is refused at once, without reading the choice (#830 Neon P3-2)", () => {
+  // Checked in the same turn as the connect: no database read happens for a sender that can never be told.
+  const foreign = choicePort(CHOICE_QUERY, "content", origin, "another-extension");
+  expect(foreign.sent).toEqual([{}]);
+  expect(foreign.disconnected()).toBe(true);
+});
+
+test("a refusal to a port that is already gone does not throw (#830 Neon P3-2)", () => {
+  expect(() => accept({
+    name: CHOICE_QUERY,
+    sender: { id: "another-extension", frameId: 0, url: origin + "/", tab: {} },
+    onMessage: { addListener() {} },
+    onDisconnect: { addListener() {} },
+    postMessage() { throw new Error("Attempting to use a disconnected port object"); },
+    disconnect() { throw new Error("Attempting to use a disconnected port object"); },
+  })).not.toThrow();
+});
+
+test("a query from a subframe or a private tab of the chosen server learns nothing (#830 Neon P3-3)", () => {
+  // The address is the chosen server's own, so only the frame and the tab decide the refusal.
+  const subframe = choicePort(CHOICE_QUERY, "content", origin, extensionId, { frameId: 1 });
+  const incognito = choicePort(CHOICE_QUERY, "content", origin, extensionId, { incognito: true });
+  for (const query of [subframe, incognito]) {
+    expect(query.sent).toEqual([{}]);
+    expect(query.disconnected()).toBe(true);
+  }
+});
+
+test("after a missed notice, the new server's first choice query reads it and attaches (#830 Neon r2 P2-1)", async () => {
+  await choose(origin);
+  stored = { ...key, id: profileId, paused: false };
+  storeFails = true;
+  noticeChoice(moved);
+  for (let turn = 0; turn < 5; turn++) await drain();
+  expect(stored?.id).toBe(profileId);
+  // The store is back. The new server's tab loads, and its content script asks before it opens any bridge port: that
+  // query must read the missed notice first, or the worker still thinks the old server is chosen and answers {}.
+  storeFails = false;
+  const query = choicePort(CHOICE_QUERY, "content", moved);
+  for (let turn = 0; turn < 5; turn++) await drain();
+  expect(query.sent).toEqual([{ origin: moved }]);
+  // The move was applied: the old server's link key is gone, and the old server's pages learn nothing now.
+  expect(stored).toBeUndefined();
+  const old = choicePort(CHOICE_QUERY, "content", origin);
+  await drain();
+  expect(old.sent).toEqual([{}]);
+  current = origin;
+  await choose(origin);
+});

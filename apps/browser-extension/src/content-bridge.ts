@@ -6,7 +6,7 @@
  * the shared list (`refusal.ts`), so the window learns why the open failed (#893).
  */
 import type { Port } from "./browser";
-import { EXTENSION_CHANNEL, isMuxBuffer, isProfileId, readRequest, record, requestLane } from "./channel";
+import { CHOICE_QUERY, EXTENSION_CHANNEL, isMuxBuffer, isProfileId, readRequest, record, requestLane } from "./channel";
 import { readRefusalReason, type MeshRefusalReason } from "./refusal";
 
 /**
@@ -131,4 +131,32 @@ export function installOnce(world: Record<symbol, unknown>, marker: symbol, atta
   if (world[marker]) { void again?.().catch(() => {}); return; }
   world[marker] = true;
   void attach().then((attached) => attached, () => false).then((attached) => { if (!attached) delete world[marker]; });
+}
+
+/**
+ * Asks the worker whether this page is the chosen server, and resolves with its origin if it is (#830).
+ *
+ * The chosen server lives in the extension's own database, which a content script cannot open: it runs in the page's
+ * origin, and the page's database is not the extension's (docs/design/extension-auth.md Appendix C). So it asks. The
+ * worker answers `{ origin }` only to a top-level page of exactly the chosen server, and `{}` otherwise; any other
+ * answer, or a port that closes first, means "not chosen". Nothing the page or the content script writes changes what
+ * the worker answers.
+ */
+export function askChosenOrigin(runtime: { connect(details: { name: string }): Port }): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    const port = runtime.connect({ name: CHOICE_QUERY });
+    let done = false;
+    /** Settles once, and closes the port. */
+    const finish = (origin: string | undefined): void => {
+      if (done) return;
+      done = true;
+      resolve(origin);
+      port.disconnect();
+    };
+    port.onMessage.addListener((message) => {
+      const origin = record(message)?.origin;
+      finish(typeof origin === "string" ? origin : undefined);
+    });
+    port.onDisconnect.addListener(() => finish(undefined));
+  });
 }
