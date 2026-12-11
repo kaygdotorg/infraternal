@@ -7539,6 +7539,21 @@ access (#341 B19).
        lose every vault.
      - **Rejected.** A Settings reminder after setup instead of a required
        step (the web-first paper's draft); recording K1 a second time.
+     - *Amended (owner, 2026-12-11, #801): the kit is optional.* kayg
+       (17:30 IST): "I feel like normie admins are going to lose the
+       recovery-kit after first use, which is why i am a bit hesitant on
+       having passwords at all." Then "Optional kit (Recommended)" (17:45
+       IST) and, on the strict-reviewed no-kit paper, "Adopt, kit optional
+       (Recommended)" (18:10 IST).
+       - Saving a recovery kit is an optional setup step. A Settings
+         reminder returns. It nudges sole admins with one admin device,
+         people with one passkey, web-only setups and deployments with
+         several people.
+       - **Accepted cost.** Without a kit, losing every passkey loses the
+         vaults until device-key wraps exist (D151).
+       - K5 above stays.
+       - Replaces "The recovery kit is required at first install" and the
+         Rejected line above.
 
 500. **One address: the server serves the web app, and devices sit under
      it (owner, 2026-12-11, #801; builds on D477 and D491):** kayg rejected
