@@ -130,6 +130,7 @@ fn listed(snapshot: Snapshot) -> Heard {
 /// What the presence reader makes of real and damaged `mesh` events.
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     /// A trimmed copy of a real `mesh` snapshot: the extra fields must be ignored.
@@ -192,8 +193,14 @@ mod tests {
     fn a_list_result_replaces_the_list_and_a_refusal_clears_it() {
         let start = SNAPSHOT.find(r#""snapshot":"#).unwrap() + r#""snapshot":"#.len();
         let bare = &SNAPSHOT[start..SNAPSHOT.len() - 1];
-        assert_eq!(from_list(true, bare.as_bytes()), from_event(SNAPSHOT.as_bytes()));
-        assert_eq!(from_list(false, br#"{"error":"forbidden"}"#), Heard::Presence(Vec::new()));
+        assert_eq!(
+            from_list(true, bare.as_bytes()),
+            from_event(SNAPSHOT.as_bytes())
+        );
+        assert_eq!(
+            from_list(false, br#"{"error":"forbidden"}"#),
+            Heard::Presence(Vec::new())
+        );
         assert_eq!(from_list(true, b"{"), Heard::Nothing);
     }
 
