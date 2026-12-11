@@ -474,8 +474,8 @@ async fn start_tcp_pair() -> (RelayedPair, Vec<watch::Sender<bool>>) {
         let label = u8::try_from(index + 1).unwrap();
         let authority = authority.clone();
         let acceptor = acceptor.clone();
-        let carrier = TcpFallback {
-            open: Arc::new(move || {
+        let carrier = TcpFallback::leaf(
+            Arc::new(move || {
                 let acceptor = acceptor.clone();
                 Box::pin(async move {
                     let (client_half, server_half) = tokio::io::duplex(64 * 1024);
@@ -487,12 +487,12 @@ async fn start_tcp_pair() -> (RelayedPair, Vec<watch::Sender<bool>>) {
                     Ok(Box::new(client_half) as Box<dyn stream::Carrier>)
                 })
             }),
-            credentials: Arc::new(move || {
+            Arc::new(move || {
                 lock(&authority)
                     .issue(Purpose::Host(HostId([label; 16])))
                     .try_into()
             }),
-        };
+        );
         let paths = RelayPaths::start_stream(
             PairSecret::from_private(&secrets[index]).unwrap(),
             wg_port,
@@ -539,6 +539,55 @@ async fn start_tcp_pair() -> (RelayedPair, Vec<watch::Sender<bool>>) {
     // sleep: let initial link-start settle before testing carry-again.
     tokio::time::sleep(Duration::from_millis(100)).await;
     (pair, underlay_txs)
+}
+
+/// A pair registered on a relay that never connects waits; once both ends link it no longer
+/// does, and a peer that was never registered never waits (#837).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registered_pair_waits_until_its_relay_link_forms() {
+    let engine = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let (events, _events) = mpsc::channel(64);
+    let (_underlay, underlay) = watch::channel(true);
+    let unreachable = RelayPaths::start_stream(
+        PairSecret::from_private(&[43; 32]).unwrap(),
+        engine.local_addr().unwrap().port(),
+        "relay.example.org".into(),
+        TcpFallback {
+            open: Arc::new(|| Box::pin(async { Err(io::ErrorKind::ConnectionRefused.into()) })),
+            auth: StreamAuth::Leaf(Arc::new(|| Err(io::ErrorKind::NotConnected.into()))),
+        },
+        events,
+        underlay,
+    );
+    let peer = dataplane::Peer {
+        key: PairSecret::from_private(&[44; 32]).unwrap().public(),
+        previous_key: None,
+        previous_active: false,
+        addresses: crate::policy::model::Addresses {
+            ipv4: Ipv4Addr::new(10, 254, 0, 44),
+            ipv6: "fd01::2".parse().unwrap(),
+        },
+        endpoint: None,
+        candidates: Vec::new(),
+        ipv4_only: false,
+        side_port: false,
+    };
+    unreachable
+        .relay_with_endpoint(&mut Recorder::default(), HostId([44; 16]), &peer)
+        .await
+        .unwrap();
+    assert!(unreachable.waiting(HostId([44; 16])));
+    assert!(!unreachable.waiting(HostId([45; 16])));
+    unreachable.shutdown(false).await;
+
+    let (pair, _underlay_txs) = start_tcp_pair().await;
+    for (end, peer) in pair.ends.iter().zip([2_u8, 1]) {
+        assert!(
+            !end.paths.waiting(HostId([peer; 16])),
+            "a linked pair waits for nothing"
+        );
+    }
+    pair.close().await;
 }
 
 /// A TCP relay (`Session::Tcp`) counts incoming datagrams and notices on `Live::arrived`,

@@ -260,16 +260,39 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
             return (f'<?xml version="1.0" encoding="UTF-8"?><ListBucketResult {ns}><Name>{name}</Name>'
                     f'<Prefix>{prefix}</Prefix><KeyCount>{count}</KeyCount><MaxKeys>10</MaxKeys>'
                     f'<IsTruncated>{truncated}</IsTruncated>{extra}</ListBucketResult>')
+        def entry(key='releases/1/x', etag='&quot;0123456789abcdef0123456789ABCDEF&quot;', size='5', more=''):
+            return f'<Contents><Key>{key}</Key><LastModified>2026-12-09T11:39:00.000Z</LastModified><ETag>{etag}</ETag><Size>{size}</Size><StorageClass>STANDARD</StorageClass>{more}</Contents>'
+        def wide(encoding, doctype='', prefix='releases/1/'):
+            # A well-formed page in another encoding: one declaration, optional DTD.
+            body = page(prefix=prefix)
+            return (f'<?xml version="1.0" encoding="{encoding.upper()}"?>' + doctype + body[body.index('?>') + 2:]).encode(encoding)
         def check(body):
-            return subprocess.run(['python3', str(ROOT / 'scripts/release/response.py'), 's3-empty-prefix', 'infraternal-builds', 'releases/1/'],
-                                  input=body, text=True, capture_output=True)
-        ok = check(page())
-        self.assertEqual((ok.returncode, ok.stdout), (0, ''))
-        more = check(page(extra='<NextContinuationToken>1abc+/=</NextContinuationToken>', truncated='true'))
-        self.assertEqual((more.returncode, more.stdout), (0, '1abc+/=\n'))
+            raw = body if isinstance(body, bytes) else body.encode()
+            result = subprocess.run(['python3', str(ROOT / 'scripts/release/response.py'), 's3-list', 'infraternal-builds', 'releases/1/'],
+                                    input=raw, capture_output=True)
+            return subprocess.CompletedProcess(result.args, result.returncode, result.stdout.decode(), result.stderr.decode())
+        for label, body, out in (
+            ('empty', page(), 'end\n'),
+            ('empty and truncated', page(extra='<NextContinuationToken>1abc+/=</NextContinuationToken>', truncated='true'), 'next 1abc+/=\n'),
+            ('objects', page(extra=entry() + entry('releases/1/components/1/a.tar.gz', '"x-2"', '7'), count='2'),
+             'object 0123456789abcdef0123456789abcdef 5 x\nobject - 7 components/1/a.tar.gz\nend\n'),
+            # An unbalanced quote is not an MD5 ETag (#820 review P3-b).
+            ('leading quote only', page(extra=entry(etag='&quot;0123456789abcdef0123456789abcdef'), count='1'), 'object - 5 x\nend\n'),
+            ('trailing quote only', page(extra=entry(etag='0123456789abcdef0123456789abcdef&quot;'), count='1'), 'object - 5 x\nend\n'),
+            ('bare MD5', page(extra=entry(etag='0123456789abcdef0123456789abcdef'), count='1'), 'object 0123456789abcdef0123456789abcdef 5 x\nend\n'),
+            ('odd name is encoded', page(extra=entry('releases/1/a b%'), count='1'), 'object 0123456789abcdef0123456789abcdef 5 a%20b%25\nend\n'),
+        ):
+            with self.subTest(label):
+                result = check(body)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, out, ''))
         for label, body in (
-            ('object', page(extra='<Contents><Key>releases/1/x</Key></Contents>', count='1')),
-            ('object hidden behind a zero count', page(extra='<Contents><Key>releases/1/x</Key></Contents>')),
+            ('object hidden behind a zero count', page(extra=entry())),
+            ('count above the entries', page(count='2', extra=entry())),
+            ('key outside the prefix', page(extra=entry('releases/2/x'), count='1')),
+            ('the prefix itself', page(extra=entry('releases/1/'), count='1')),
+            ('size not a number', page(extra=entry(size='-1'), count='1')),
+            ('repeated key field', page(extra=entry(more='<Key>releases/1/y</Key>'), count='1')),
+            ('unknown entry field', page(extra=entry(more='<Surprise/>'), count='1')),
             ('folder', page(extra='<CommonPrefixes><Prefix>releases/1/a/</Prefix></CommonPrefixes>')),
             ('duplicate field', page(extra='<KeyCount>0</KeyCount>')),
             ('wrong bucket', page(name='other')),
@@ -278,17 +301,24 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
             ('token on a final page', page(extra='<NextContinuationToken>a</NextContinuationToken>')),
             ('bad token bytes', page(extra='<NextContinuationToken>a&amp;b</NextContinuationToken>', truncated='true')),
             ('unknown element', page(extra='<Surprise/>')),
+            ('encoded keys', page(extra='<EncodingType>url</EncodingType>')),
             ('entity', '<!DOCTYPE x [<!ENTITY e "x">]>' + page()),
+            # Wide encodings hide the markup bytes from a byte search (#820 review P2-c).
+            ('entity in UTF-16', wide('utf-16', '<!DOCTYPE x [<!ENTITY e "releases/1/">]>', '&e;')),
+            ('DTD in UTF-16', wide('utf-16', '<!DOCTYPE x [<!ENTITY e "x">]>')),
+            ('page in UTF-16', wide('utf-16')),
+            ('page in UTF-32', wide('utf-32')),
+            ('not UTF-8', page(extra='<StartAfter>\xff</StartAfter>').encode('latin-1')),
             ('not xml', 'nope'),
             ('json', '{"success":true,"result":[]}'),
             ('wrong root', '<Error><Code>AccessDenied</Code></Error>'),
-            ('too large', page(extra='<Delimiter>' + 'a' * 1_100_000 + '</Delimiter>')),
+            ('too large', page(extra='<StartAfter>' + 'a' * 1_100_000 + '</StartAfter>')),
         ):
             with self.subTest(label):
                 result = check(body)
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stdout, '')
-                self.assertEqual(result.stderr, 'release exists or the release response cannot be verified\n')
+                self.assertEqual(result.stderr, 'the release response cannot be verified\n')
 
     def test_local_publication_is_verified_and_immutable(self):
         self.local_publication(tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version'])
@@ -314,6 +344,61 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
             with self.subTest(name=name):
                 self.local_publication('0.1.0', preexisting=name)
 
+    def test_partial_prefix_of_matching_objects_resumes(self):
+        """Objects a cut-short run left behind are kept and the rest uploaded (#820)."""
+        self.local_publication('edge-20261209T101610Z', scenario='resume')
+
+    def test_partial_prefix_with_a_changed_object_refuses(self):
+        self.local_publication('edge-20261209T101610Z', scenario='mismatch')
+
+    def test_partial_prefix_with_a_foreign_object_refuses(self):
+        self.local_publication('edge-20261209T101610Z', scenario='extra')
+
+    def test_provider_error_mid_upload_then_rerun_completes(self):
+        self.local_publication('edge-20261209T101610Z', scenario='fail-midway')
+
+    def test_multi_page_listing_resumes(self):
+        self.local_publication('edge-20261209T101610Z', scenario='pages')
+
+    def test_listing_longer_than_ten_pages_refuses(self):
+        self.local_publication('edge-20261209T101610Z', scenario='page-cap')
+
+    def test_key_repeated_across_pages_refuses(self):
+        self.local_publication('edge-20261209T101610Z', scenario='page-duplicate')
+
+    def test_signed_release_states(self):
+        self.local_publication('edge-20261209T101610Z', scenario='signed-states')
+
+    def test_final_error_before_any_write_is_not_partial(self):
+        self.local_publication('edge-20261209T101610Z', scenario='not-started')
+
+    def test_unknown_first_upload_outcome_is_not_called_unwritten(self):
+        self.local_publication('edge-20261209T101610Z', scenario='first-upload-unknown')
+
+    def test_whole_prefix_is_revalidated_after_412_and_before_signing(self):
+        self.local_publication('edge-20261209T101610Z', scenario='relist')
+
+    def test_leftover_unsigned_manifest_resumes(self):
+        self.local_publication('edge-20261209T101610Z', scenario='leftover-manifest')
+
+    def test_listing_and_download_retry_transient_failures(self):
+        self.local_publication('edge-20261209T101610Z', scenario='read-retries')
+
+    def test_conditional_upload_race_is_verified(self):
+        self.local_publication('edge-20261209T101610Z', scenario='race')
+
+    def test_large_object_without_a_content_checksum_refuses(self):
+        """A multipart ETag on a file too large to re-download cannot be proven equal."""
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            (folder / 'big').write_bytes(b'\0' * 1_048_577)
+            (folder / 'names').write_text('big\n')
+            (folder / 'listing').write_text('object - 1048577 big\n')
+            result = subprocess.run(['python3', str(ROOT / 'scripts/release/publication_state.py'), 'plan', '1.2.3',
+                                     str(folder), str(folder / 'names'), str(folder / 'listing')], capture_output=True, text=True)
+            self.assertEqual((result.returncode, result.stdout), (1, ''))
+            self.assertIn('big: the stored object cannot be verified', result.stderr)
+
     def test_truncated_empty_list_pages_are_followed(self):
         self.local_publication('0.1.0', truncated_pages=True)
 
@@ -326,7 +411,7 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
         """Reject a new signed bundle before any network request if one notice is absent."""
         self.local_publication('0.1.0', missing_license=LICENSE_NOTICE_PATHS[1])
 
-    def local_publication(self, version, include_sessions=True, verification_only=False, missing_session=None, missing_license=None, include_darwin=False, truncated_pages=False, preexisting=None):
+    def local_publication(self, version, include_sessions=True, verification_only=False, missing_session=None, missing_license=None, include_darwin=False, truncated_pages=False, preexisting=None, scenario=None):
         scratch = Path(os.environ.get('CARGO_TARGET_DIR', Path.home() / '.cache/codex-scratch/release-pipeline/target'))
         scratch.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=scratch) as directory:
@@ -395,6 +480,18 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
             curl_seen = [0]
             curl_leaks = []
             truncated_empty_pages = [truncated_pages]
+            # Injected provider behaviour, consumed in order: (method, object name, action).
+            # "error": answer 500 without storing; "forbidden": a final 403;
+            # "drop": close the connection with no reply (a transport error);
+            # "commit-error": store, then answer 500
+            # (a write whose reply was lost); "foreign": another writer stores other bytes
+            # first, so the PUT meets 412.
+            faults = []
+            # Objects whose listed ETag is a multipart one, which proves nothing about content.
+            multipart = set()
+            # Listing shape: the provider may return fewer keys than max-keys per page
+            # ("page_size"), and "duplicate" repeats a page's last key on the next page.
+            listing = {'page_size': None, 'duplicate': False}
             def sign_store():
                 # Hash the uploaded objects, matching the real signer rather than
                 # assuming the publisher included every locally built artifact.
@@ -438,6 +535,40 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
                         self.respond(400)
                         return
                     name = self.object_name()
+                    fault = next((f for f in faults if f[0] == 'PUT' and version + '/' + f[1] == name), None)
+                    if fault:
+                        faults.remove(fault)
+                        if fault[2] == 'error':
+                            self.respond(500, b'<Error><Code>InternalError</Code></Error>')
+                            return
+                        if fault[2] == 'phantom-412':
+                            # Claims the key exists, but nothing is stored under it.
+                            self.respond(412)
+                            return
+                        if fault[2] == 'stray-then-store':
+                            # Another writer drops an unrelated object; this PUT still succeeds.
+                            store[version + '/intruder'] = b'stray'
+                            store[name] = body
+                            self.respond(200)
+                            return
+                        if fault[2] == 'stray-then-412':
+                            # Another writer stores this very file and an unrelated object.
+                            store[version + '/intruder'] = b'stray'
+                            store[name] = body
+                            self.respond(412)
+                            return
+                        if fault[2] == 'drop':
+                            # Close without any reply: curl sees an empty response (exit 52).
+                            self.close_connection = True
+                            return
+                        if fault[2] == 'forbidden':
+                            self.respond(403)
+                            return
+                        if fault[2] == 'commit-error':
+                            store[name] = body
+                            self.respond(500)
+                            return
+                        store[name] = b'another writer'
                     if name in store:
                         self.respond(412)
                         return
@@ -453,15 +584,34 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
                         self.respond(401)
                         return
                     body = self.rfile.read(int(self.headers['Content-Length']))
+                    if ('POST', 'sign', 'error') in faults:
+                        faults.remove(('POST', 'sign', 'error'))
+                        self.respond(503)
+                        return
                     if json.loads(body) != {'version': version}:
                         error[0] = 'wrong version requested'
                         self.respond(400)
                         return
                     sign_store()
                     self.respond(200, b'{}')
+                def get_fault(self, target):
+                    # A signed GET fault for "list" or an object name: 429, or a dropped connection.
+                    fault = next((f for f in faults if f[0] == 'GET' and f[1] == target), None)
+                    if not fault:
+                        return False
+                    faults.remove(fault)
+                    if fault[2] == 'drop':
+                        self.close_connection = True
+                    else:
+                        self.respond(429)
+                    return True
                 def do_GET(self):
                     requests.append(('GET', self.path))
                     parsed = urllib.parse.urlsplit(self.path)
+                    if parsed.path == '/s3/infraternal-builds' and self.get_fault('list'):
+                        return
+                    if parsed.path.startswith('/s3/infraternal-builds/releases/') and self.get_fault(self.object_name().split('/', 1)[-1]):
+                        return
                     if parsed.path == '/s3/infraternal-builds':
                         self.check_curl_argv()
                         problem = sigv4_problem(self, b'')
@@ -471,22 +621,37 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
                             self.respond(403)
                             return
                         prefix = query['prefix'][0].removeprefix('releases/')
-                        keys = [name for name in store if name.startswith(prefix)]
-                        page = ''
+                        keys = sorted(name for name in store if name.startswith(prefix))
                         token = query.get('continuation-token', [None])[0]
-                        if truncated_empty_pages[0] and token is None:
-                            page = '<NextContinuationToken>tok1</NextContinuationToken>'
-                            truncated, keys = 'true', []
-                        else:
-                            truncated = 'false'
-                        if truncated_empty_pages[0] and token not in (None, 'tok1'):
+                        if truncated_empty_pages[0] and token not in (None, 'tok1') and not token.startswith('after-'):
                             self.respond(403)
                             return
-                        contents = ''.join(f'<Contents><Key>releases/{k}</Key></Contents>' for k in keys[:1])
+                        if truncated_empty_pages[0] and token is None:
+                            keys, token, more = [], None, 'tok1'
+                        else:
+                            # The token uses only bytes the publisher accepts in a real token.
+                            start = int(token.removeprefix('after-')) if token and token.startswith('after-') else 0
+                            limit = min(int(query['max-keys'][0]), listing['page_size'] or 1000)
+                            first = max(start - 1, 0) if listing['duplicate'] and start else start
+                            keys, more = keys[first:start + limit], (f'after-{start + limit}' if len(keys) > start + limit else None)
+                        page = f'<NextContinuationToken>{more}</NextContinuationToken>' if more else ''
+                        def etag(key):
+                            return '"' + (hashlib.md5(b'x' + store[key]).hexdigest() + '-2' if key in multipart else hashlib.md5(store[key]).hexdigest()) + '"'
+                        contents = ''.join(
+                            f'<Contents><Key>releases/{k}</Key><LastModified>2026-12-09T11:39:00.000Z</LastModified>'
+                            f'<ETag>{etag(k).replace(chr(34), "&quot;")}</ETag><Size>{len(store[k])}</Size><StorageClass>STANDARD</StorageClass></Contents>'
+                            for k in keys)
                         self.respond(200, (f'<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
-                                           f'<Name>infraternal-builds</Name><Prefix>releases/{prefix}</Prefix><KeyCount>{min(len(keys), 1)}</KeyCount>'
-                                           f'<MaxKeys>10</MaxKeys><IsTruncated>{truncated}</IsTruncated>{page}{contents}</ListBucketResult>').encode())
+                                           f'<Name>infraternal-builds</Name><Prefix>releases/{prefix}</Prefix><KeyCount>{len(keys)}</KeyCount>'
+                                           f'<MaxKeys>{query["max-keys"][0]}</MaxKeys><IsTruncated>{"true" if more else "false"}</IsTruncated>{page}{contents}</ListBucketResult>').encode())
                         return
+                    if parsed.path.startswith('/s3/'):
+                        self.check_curl_argv()
+                        problem = sigv4_problem(self, b'')
+                        if problem:
+                            signature_problems.append(problem)
+                            self.respond(403)
+                            return
                     body = store.get(self.object_name())
                     self.respond(200 if body is not None else 404, body or b'')
             server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -537,6 +702,11 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(any(m in ('PUT', 'POST') for m, _ in requests), 'an existing object must stop publication before any write')
                     self.assertEqual(signature_problems, [])
+                    self.assertIn('is in conflict and cannot be resumed', result.stderr)
+                    return
+                if scenario:
+                    self.publication_scenario(scenario, version, run, store, requests, faults, multipart, listing,
+                                              {**files, **component_archives}, signature_problems)
                     return
                 for name in ('R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY'):
                     saved = env.pop(name)
@@ -608,6 +778,222 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
                 worker.join()
             self.assertNotEqual(run('verify').returncode, 0)
 
+    def publication_scenario(self, scenario, version, run, store, requests, faults, multipart, listing, bundle, signature_problems):
+        """Drive one re-run case of publish against the loopback bucket (#820).
+
+        `bundle` maps every upload name to its bytes. Each case checks the exit status,
+        the named object in the message, which PUTs were sent, and that a refusal wrote
+        nothing.
+        """
+        component = next(name for name in bundle if name.startswith('components/'))
+        def puts(since=0):
+            return [path.split(f'/releases/{version}/', 1)[-1] for method, path in requests[since:] if method == 'PUT']
+        def keep(*names):
+            for name in names:
+                store[f'{version}/{name}'] = bundle[name]
+        def published(result):
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('Published and verified', result.stdout)
+            for name, body in bundle.items():
+                self.assertEqual(store[f'{version}/{name}'], body, name)
+            self.assertEqual(signature_problems, [])
+        def refused(result, *phrases):
+            self.assertEqual(result.returncode, 1)
+            for phrase in phrases:
+                self.assertIn(phrase, result.stderr)
+            self.assertFalse(any(m in ('PUT', 'POST') for m, _ in requests), 'a refusal writes nothing')
+        if scenario == 'resume':
+            # What the cut-short run of 2026-12-09 left: VERSION, MACOS-BUILD and a tarball.
+            # MACOS-BUILD's ETag is multipart, so it is proven by a signed download.
+            keep('VERSION', 'MACOS-BUILD', component)
+            multipart.add(f'{version}/MACOS-BUILD')
+            result = run('publish')
+            published(result)
+            self.assertIn('is partial but resumable: 3 of', result.stderr)
+            self.assertEqual(sorted(puts()), sorted(set(bundle) - {'VERSION', 'MACOS-BUILD', component}))
+            self.assertIn(('GET', f'/s3/infraternal-builds/releases/{version}/MACOS-BUILD'), requests)
+            multipart.clear()
+            again = run('publish')
+            self.assertEqual(again.returncode, 1)
+            self.assertIn(f'release {version} exists and is complete', again.stderr)
+        elif scenario == 'mismatch':
+            # Same size, other bytes: the single-part ETag disagrees.
+            keep(component)
+            store[f'{version}/VERSION'] = bytes(len(bundle['VERSION']))
+            refused(run('publish'), f'release {version} is in conflict', "VERSION: the stored object's content differs")
+            store[f'{version}/VERSION'] = b'short'
+            refused(run('publish'), 'VERSION: the stored object has 5 bytes')
+            # An unprovable ETag with other bytes is caught by the download.
+            store[f'{version}/VERSION'] = bytes(len(bundle['VERSION']))
+            multipart.add(f'{version}/VERSION')
+            result = run('publish')
+            refused(result, 'VERSION: the stored object differs from the bundle file')
+            # Nothing is called matching before the download proved it (#820 review P3-b).
+            self.assertNotIn('resumable', result.stderr)
+        elif scenario == 'extra':
+            keep('VERSION', 'MACOS-BUILD')
+            for stray in ('infraternal.old', 'components/other/proxy/x.tar.gz', 'SHA256SUMS.csig'):
+                with self.subTest(stray=stray):
+                    store[f'{version}/{stray}'] = b'stray'
+                    refused(run('publish'), f'{stray}: ', 'cannot be resumed')
+                    del store[f'{version}/{stray}']
+        elif scenario == 'fail-midway':
+            # One transient 500 is retried inside the run; three in a row stop it.
+            faults.append(('PUT', 'infraternal', 'error'))
+            faults.extend([('PUT', 'infraternal-web.tar', 'error')] * 3)
+            first = run('publish')
+            self.assertEqual(first.returncode, 1)
+            self.assertIn(f'release {version} is partial: uploading infraternal-web.tar failed (HTTP 500); run publish again to resume', first.stderr)
+            self.assertIn('transient S3 failure (HTTP 500, curl 22), attempt 1 of 3', first.stderr)
+            self.assertFalse(any(m == 'POST' for m, _ in requests), 'a partial release is never signed')
+            stored = {key.split('/', 1)[1] for key in store}
+            self.assertIn('infraternal', stored)
+            self.assertNotIn('infraternal-web.tar', stored)
+            # The re-run uploads only what is missing; then the signer fails once.
+            before = len(requests)
+            faults.append(('POST', 'sign', 'error'))
+            second = run('publish')
+            self.assertEqual(second.returncode, 1)
+            self.assertIn('is partial but resumable', second.stderr)
+            self.assertIn(f'release {version} is uploaded but signing failed', second.stderr)
+            self.assertEqual(sorted(puts(before)), sorted(set(bundle) - stored))
+            # The third run writes no object and resumes at signing.
+            before = len(requests)
+            third = run('publish')
+            published(third)
+            self.assertIn(f'{len(bundle)} of {len(bundle)} objects already stored', third.stderr)
+            self.assertEqual(puts(before), [])
+        elif scenario == 'pages':
+            # Nine stored objects over pages of 4: every page is read and the run resumes.
+            # The complete bundle still fits in 10 pages, as the relist before signing needs.
+            listing['page_size'] = 4
+            kept = sorted(bundle)[:9]
+            keep(*kept)
+            result = run('publish')
+            published(result)
+            self.assertIn('is partial but resumable: 9 of', result.stderr)
+            self.assertEqual(sorted(puts()), sorted(set(bundle) - set(kept)))
+            self.assertGreaterEqual(sum(1 for m, p in requests if m == 'GET' and p.startswith('/s3/infraternal-builds?')), 3)
+        elif scenario == 'page-cap':
+            # Eleven pages of one key: the listing is too long to be a bundle prefix.
+            listing['page_size'] = 1
+            keep(*sorted(bundle)[:11])
+            refused(run('publish'), f'release {version} cannot be verified: its object listing has too many pages')
+        elif scenario == 'page-duplicate':
+            # A key repeated across pages is ambiguous.
+            listing['page_size'] = 2
+            listing['duplicate'] = True
+            keep(*sorted(bundle)[:4])
+            refused(run('publish'), 'the release state cannot be verified')
+        elif scenario == 'signed-states':
+            # A signed release is complete only with its manifest and both signatures (#820 review P2-b).
+            keep(*bundle)
+            signer = {name: b'signer ' + name.encode() for name in ('SHA256SUMS', 'SHA256SUMS.csig', 'SHA256SUMS.sig')}
+            for missing in ('SHA256SUMS', 'SHA256SUMS.csig'):
+                with self.subTest(missing=missing):
+                    for name, body in signer.items():
+                        store[f'{version}/{name}'] = body
+                    del store[f'{version}/{missing}']
+                    refused(run('publish'), f'release {version} is in conflict', f'the release is signed but {missing} is missing')
+            for name, body in signer.items():
+                store[f'{version}/{name}'] = body
+            # Signed, but a bundle object is missing.
+            del store[f'{version}/infraternal-web.tar']
+            refused(run('publish'), 'the release is signed but infraternal-web.tar is missing')
+            keep('infraternal-web.tar')
+            # Signed with an object whose ETag proves nothing: not called complete.
+            multipart.add(f'{version}/MACOS-BUILD')
+            result = run('publish')
+            refused(result, f'release {version} exists and is signed; run scripts/release/verify {version}')
+            self.assertNotIn('complete', result.stderr)
+            multipart.clear()
+            refused(run('publish'), f'release {version} exists and is complete')
+        elif scenario == 'not-started':
+            faults.append(('PUT', 'VERSION', 'forbidden'))
+            result = run('publish')
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(f'release {version} was not written: uploading VERSION failed (HTTP 403)', result.stderr)
+            self.assertNotIn('transient', result.stderr, 'a 403 is final, not retried')
+        elif scenario == 'relist':
+            last = [n for n in bundle if n.startswith('components/')][-1]
+            # A 412 relist validates the whole prefix, not only the refused key (#820 review P2-a).
+            faults.append(('PUT', 'infraternal', 'stray-then-412'))
+            refused_sign = run('publish')
+            self.assertEqual(refused_sign.returncode, 1)
+            self.assertIn('intruder: this object is not part of the bundle', refused_sign.stderr)
+            self.assertFalse(any(m == 'POST' for m, _ in requests), 'never signed with a stray object')
+            for key in [k for k in store if k.startswith(version + '/')]:
+                del store[key]
+            requests.clear()
+            # An object that appears after the last upload is caught by the relist before signing.
+            faults.append(('PUT', last, 'stray-then-store'))
+            result = run('publish')
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('intruder: this object is not part of the bundle', result.stderr)
+            self.assertFalse(any(m == 'POST' for m, _ in requests), 'never signed with a stray object')
+            for key in [k for k in store if k.startswith(version + '/')]:
+                del store[key]
+            requests.clear()
+            # A 412 for a key the relist does not show refuses.
+            faults.append(('PUT', 'VERSION', 'phantom-412'))
+            result = run('publish')
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('VERSION: the upload was refused as existing, but the object is not listed', result.stderr)
+            self.assertFalse(any(m == 'POST' for m, _ in requests))
+        elif scenario == 'leftover-manifest':
+            # The signer's SHA256SUMS without any signature is overwritten when signing: resume.
+            keep('VERSION')
+            store[f'{version}/SHA256SUMS'] = b'stale manifest from a failed signing'
+            result = run('publish')
+            published(result)
+            self.assertIn('is partial but resumable: 1 of', result.stderr)
+        elif scenario == 'read-retries':
+            # 429 and a dropped connection are retried on the listing and on the
+            # signed download that proves a multipart-ETag object.
+            keep('MACOS-BUILD')
+            multipart.add(f'{version}/MACOS-BUILD')
+            faults.extend([('GET', 'list', '429'), ('GET', 'list', 'drop'),
+                           ('GET', 'MACOS-BUILD', '429'), ('GET', 'MACOS-BUILD', 'drop')])
+            result = run('publish')
+            published(result)
+            self.assertEqual(faults, [])
+            self.assertIn('transient S3 failure (HTTP 429, curl 22), attempt 1 of 3', result.stderr)
+            self.assertIn('transient S3 failure (HTTP 000, curl 52), attempt 2 of 3', result.stderr)
+            self.assertEqual(result.stderr.count('attempt 2 of 3'), 2, 'list and download each retried twice')
+            # Three failures in a row on the listing stop before any write.
+            requests.clear()
+            for key in [k for k in store if k.startswith(version + '/')]:
+                del store[key]
+            faults.extend([('GET', 'list', 'drop')] * 3)
+            refused(run('publish'), f'release {version} cannot be verified: listing its objects failed (HTTP 000)')
+        elif scenario == 'first-upload-unknown':
+            # A 5xx or a lost connection on the first PUT says nothing about whether it
+            # committed: never "was not written" (#820 review P2-d).
+            for action, code in (('error', '500'), ('drop', '000')):
+                with self.subTest(action=action):
+                    faults.extend([('PUT', 'VERSION', action)] * 3)
+                    result = run('publish')
+                    self.assertEqual(result.returncode, 1)
+                    self.assertNotIn('was not written', result.stderr)
+                    self.assertIn(f'release {version} may be partial: uploading VERSION failed (HTTP {code}); run publish again to resume', result.stderr)
+        elif scenario == 'race':
+            # Our PUT commits but its reply is lost; the retry meets 412 and is verified.
+            faults.append(('PUT', 'infraternal-x86_64-musl', 'commit-error'))
+            published(run('publish'))
+            self.assertEqual(puts().count('infraternal-x86_64-musl'), 2)
+            # Another writer wins the key with other bytes: that 412 refuses.
+            for key in [k for k in store if k.startswith(version + '/')]:
+                del store[key]
+            requests.clear()
+            faults.append(('PUT', 'infraternal-aarch64-musl', 'foreign'))
+            result = run('publish')
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("infraternal-aarch64-musl: the stored object has", result.stderr)
+            self.assertFalse(any(m == 'POST' for m, _ in requests), 'a conflicted release is never signed')
+        else:
+            self.fail(scenario)
+
+
 class WebArchiveTests(unittest.TestCase):
     """Check what the signed web payload holds besides the web app (#784)."""
 
@@ -630,14 +1016,20 @@ class WebArchiveTests(unittest.TestCase):
                 '  "install --frozen-lockfile") ;;\n'
                 '  "run build") mkdir -p "$TRACER_DIST"; printf "app\\n" > "$TRACER_DIST/index.html" ;;\n'
                 '  "run build.ts --server "*) out="$4"; mkdir -p "$out/chromium" "$out/firefox"\n'
+                '     if [ -n "${INFRATERNAL_EXTENSION_SIGNATURE_ASSETS+set}" ]; then\n'
+                '       printf "signer assets came from outside the build\\n" >&2; exit 8; fi\n'
                 '     printf "unpacked\\n" > "$out/chromium/manifest.json"\n'
                 '     for b in chromium firefox; do printf "zip-%s\\n" "$b" > "$out/infraternal-browser-extension-$b.zip"; done ;;\n'
                 '  *) printf "unexpected bun %s\\n" "$*" >&2; exit 9 ;;\n'
                 'esac\n')
             bun.chmod(0o755)
             output = Path(folder) / 'infraternal-web.tar'
+            # A signer WASM folder left in the environment must not reach the signed release tar: the
+            # extension in it is always built from this checkout, so the archive clears the variable.
+            env = dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}',
+                       INFRATERNAL_EXTENSION_SIGNATURE_ASSETS=str(Path(folder) / 'outside-wasm'))
             result = subprocess.run([str(repo / 'scripts/release/web-archive'), str(output)], text=True,
-                                    capture_output=True, env=dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}'))
+                                    capture_output=True, env=env)
             self.assertEqual(result.returncode, 0, result.stderr)
             with tarfile.open(output) as archive:
                 names = sorted(name.removeprefix('./') for name in archive.getnames())

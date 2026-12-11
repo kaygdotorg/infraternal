@@ -178,6 +178,14 @@ final class NativeConsoleModel: NSObject, ObservableObject {
     /// What the Console knows of the account's look. Apps that draw the account's
     /// Appearance follow this. A disconnect keeps it; only the session ending drops it.
     @Published private(set) var accountLook: AccountLookState = .unheard
+    /// Which mesh nodes the server sees online, by node id (#726). The Mesh list marks a
+    /// peer Offline from this. A node missing here is unknown, never offline. A short
+    /// disconnect keeps the last list, as for the look, so a reconnect doesn't flicker the
+    /// rows; the next Welcome subscribes again and its snapshot replaces it. Once the
+    /// reconnect burst is spent, or there is no network, the list is dropped: nobody is
+    /// watching any more, so it would mark hosts Offline on stale facts (Neon P2). Signing
+    /// out drops it too.
+    @Published private(set) var hostPresence: [UInt64: Bool] = [:]
     /// The shared native screen fed by the Rust transport.
     let screen = NativeTerminalScreen()
 
@@ -321,6 +329,7 @@ final class NativeConsoleModel: NSObject, ObservableObject {
                         try? PersonKeychain.remove()
                         enrollmentCoordinator.didClearSession()
                         accountLook = .signedOut
+                        hostPresence = [:]
                         status = "Sign in again to link Console to this device."
                     } else {
                         person = saved
@@ -330,6 +339,7 @@ final class NativeConsoleModel: NSObject, ObservableObject {
                 } else {
                     // No sign-in survived (a restore, a removed item): no account's look may either.
                     accountLook = .signedOut
+                    hostPresence = [:]
                 }
             } catch {
                 status = "Couldn’t read your saved sign-in."
@@ -343,6 +353,7 @@ final class NativeConsoleModel: NSObject, ObservableObject {
             }
             guard pathAvailable else {
                 status = "Waiting for a network connection…"
+                hostPresence = [:]
                 return
             }
             connectedAt = nil
@@ -369,6 +380,7 @@ final class NativeConsoleModel: NSObject, ObservableObject {
             guard let delay = terminalRetryDelay(attempt: attempt, online: pathAvailable) else {
                 status = "Couldn’t connect to the server."
                 canRetry = true
+                hostPresence = [:]
                 return
             }
             do { try await Task.sleep(for: .seconds(delay)) }
@@ -524,6 +536,7 @@ final class NativeConsoleModel: NSObject, ObservableObject {
         inputUnconfirmed = false
         screen.reset()
         accountLook = .signedOut
+        hostPresence = [:]
         revision += 1
         do {
             try PersonKeychain.remove()
@@ -631,6 +644,8 @@ final class NativeConsoleModel: NSObject, ObservableObject {
             case .openRefused: status = "This server couldn’t open a terminal."
             case .disconnected: socket?.cancel(with: .goingAway, reason: nil)
             case let .look(look): accountLook = .account(look)
+            case let .presence(hosts):
+                hostPresence = Dictionary(hosts.map { ($0.node, $0.online) }) { _, last in last }
             }
         }
         if changed { screen.present?() }

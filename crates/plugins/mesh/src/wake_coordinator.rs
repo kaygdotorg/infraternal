@@ -16,6 +16,10 @@ use tokio::{
 
 /// A node can wake four pairs in a second. Separate pair buckets also suppress duplicate notices.
 const NODE_INTERVAL: Duration = Duration::from_millis(250);
+/// Wakes a node may send at once before the steady rate applies. A node relays all its
+/// unreachable peers in the same moment; a strict interval forwarded the first and dropped
+/// the rest, which left those pairs waiting for good (#837).
+const NODE_BURST: u32 = 4;
 /// Minimum delay between forwarded notices for the same pair.
 const PAIR_INTERVAL: Duration = Duration::from_millis(500);
 /// Number of expiry slots shared among pairs in the rate table.
@@ -40,6 +44,50 @@ impl Default for PairBudget {
             index: RandomState::new(),
             until: [None; BUCKETS],
         }
+    }
+}
+
+/// One node's wake allowance: up to [`NODE_BURST`] at once, refilled one per
+/// [`NODE_INTERVAL`], so the steady rate stays four a second.
+struct NodeBudget {
+    /// Wakes the node may send now.
+    tokens: u32,
+    /// The instant the allowance was last brought up to date.
+    refilled: Instant,
+}
+
+impl NodeBudget {
+    /// A full allowance.
+    fn new(now: Instant) -> Self {
+        Self {
+            tokens: NODE_BURST,
+            refilled: now,
+        }
+    }
+
+    /// Spend one wake if the allowance has one. The clock is read only on a request.
+    fn allow(&mut self, now: Instant) -> bool {
+        let interval = NODE_INTERVAL.as_nanos();
+        let earned = now.saturating_duration_since(self.refilled).as_nanos() / interval;
+        if earned > 0 {
+            let earned = u32::try_from(earned).unwrap_or(u32::MAX);
+            self.tokens = self.tokens.saturating_add(earned).min(NODE_BURST);
+            self.refilled = if self.tokens == NODE_BURST {
+                now
+            } else {
+                self.refilled + NODE_INTERVAL * earned
+            };
+        }
+        if self.tokens == 0 {
+            return false;
+        }
+        if self.tokens == NODE_BURST {
+            // A full allowance earns nothing, so the refill clock starts at this spend;
+            // otherwise time spent full would refill a token right after the burst.
+            self.refilled = now;
+        }
+        self.tokens -= 1;
+        true
     }
 }
 
@@ -68,13 +116,11 @@ impl Coordinator {
             coordinator: &self,
             channel: &channel,
         };
-        let mut next = Instant::now();
+        let mut budget = NodeBudget::new(Instant::now());
         loop {
             match notices.recv().await {
                 Ok(wake) => {
-                    let now = Instant::now();
-                    if now >= next {
-                        next = now + NODE_INTERVAL;
+                    if budget.allow(Instant::now()) {
                         // A slow policy store or recipient must not queue old wakes indefinitely.
                         let _ = timeout(PAIR_INTERVAL, self.forward(&store, &*channel, wake)).await;
                     }
@@ -138,6 +184,43 @@ mod tests {
     //! Time windows apply only when a notice arrives.
 
     use super::*;
+
+    /// Wakes a node sends together all pass, up to the burst, and the steady rate after it
+    /// stays four a second (#837: the phone relayed two peers 2 ms apart).
+    #[test]
+    fn a_burst_of_wakes_passes_and_the_steady_rate_holds() {
+        let start = Instant::now();
+        let mut budget = NodeBudget::new(start);
+        let at = start + Duration::from_millis(2);
+        assert!((0..NODE_BURST).all(|_| budget.allow(at)), "a burst passes");
+        assert!(!budget.allow(at), "past the burst, the node waits");
+        assert!(budget.allow(at + NODE_INTERVAL));
+        assert!(!budget.allow(at + NODE_INTERVAL));
+        let second = at + Duration::from_secs(1) + NODE_INTERVAL;
+        let passed = (0..10).filter(|_| budget.allow(second)).count();
+        assert_eq!(
+            passed, 4,
+            "one second refills four wakes, never more than the burst"
+        );
+    }
+
+    /// Time spent with a full allowance earns nothing: a burst late in an interval is not
+    /// followed by a fifth wake a moment later.
+    #[test]
+    fn an_idle_allowance_never_passes_more_than_the_burst() {
+        let start = Instant::now();
+        let mut budget = NodeBudget::new(start);
+        let late = start + NODE_INTERVAL - Duration::from_millis(1);
+        assert!((0..NODE_BURST).all(|_| budget.allow(late)));
+        assert!(
+            !budget.allow(start + NODE_INTERVAL),
+            "no fifth wake 1 ms later"
+        );
+        assert!(
+            budget.allow(late + NODE_INTERVAL),
+            "one interval after the burst refills one"
+        );
+    }
 
     /// A second notice for a pair cannot extend or bypass its rate window.
     #[test]

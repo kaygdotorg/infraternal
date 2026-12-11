@@ -136,6 +136,32 @@ impl Client {
         Ok(Self::start(stream))
     }
 
+    /// Open a carrier into the relay role of this same process (see
+    /// `StreamAcceptor::serve_own_node`) and wait for its reply to the HELLO. There is no inner
+    /// TLS: the carrier is an in-memory pipe whose far end the relay owns, so nothing on it
+    /// can be read or forged from outside the process.
+    /// # Errors
+    /// Returns the carrier, framing or deadline error.
+    pub async fn connect_own_relay(
+        open: &OpenCarrier,
+        deadline: Duration,
+    ) -> io::Result<(Self, mpsc::Receiver<wire::Notice>)> {
+        let stream = tokio::time::timeout(deadline, async {
+            let mut stream = open().await?;
+            stream.write_all(&tls::HELLO).await?;
+            stream.flush().await?;
+            let mut hello = [0; 4];
+            stream.read_exact(&mut hello).await?;
+            if hello != tls::HELLO {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            io::Result::Ok(stream)
+        })
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)??;
+        Ok(Self::start(stream))
+    }
+
     /// Start bounded, independent send and receive lanes after the server admits this host.
     fn start(
         stream: impl AsyncRead + AsyncWrite + Send + 'static,

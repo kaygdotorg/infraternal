@@ -331,7 +331,7 @@ function admit(port: Port, deployment: Deployment): void {
     lane = nextLane;
     active[lane]++;
     if (request.type === "open") {
-      const { id, ticket } = request;
+      const { id, ticket, host, session } = request;
       terminals.set(stop, id);
       current = new ExtensionPeer(async (signal) => {
         await profileChange;
@@ -341,7 +341,9 @@ function admit(port: Port, deployment: Deployment): void {
           throw new Error("Browser profile is paused or disconnected");
         }
         signal.throwIfAborted();
-        return openExtensionPeer(approvedOrigin, ticket, (body) => sign(profile, approvedOrigin, "lease", ticket, body), signal);
+        // The proof binds this server, the action, the tab's one-use ticket and the exact body (#784 U7a).
+        return openExtensionPeer(approvedOrigin, { ticket, host, ...(session ? { session } : {}) },
+          (action, body) => sign(profile, approvedOrigin, action, ticket, body), signal);
       }, (event) => {
         if (event.type === "closed") {
           if (!closed && lane) active[lane]--;

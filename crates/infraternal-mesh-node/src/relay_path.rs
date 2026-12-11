@@ -1516,11 +1516,43 @@ struct QuicDial {
 }
 
 /// The HTTPS fallback uses the enrolled origin and reads the current host leaf on every dial.
+/// Build one with [`TcpFallback::leaf`]. The leafless form exists only inside
+/// [`RelayPaths::start_own_relay`], so no caller can pair it with a carrier that leaves the
+/// process.
 pub struct TcpFallback {
-    /// Open the WebSocket on the enrolled server.
-    pub open: stream::OpenCarrier,
-    /// Load a fresh leaf and its deployment roots for the inner handshake.
-    pub credentials: Arc<dyn Fn() -> io::Result<ClientCredentials> + Send + Sync>,
+    /// Open the WebSocket on the enrolled server, or the in-process pipe for
+    /// [`StreamAuth::OwnRelay`].
+    pub(crate) open: stream::OpenCarrier,
+    /// How the node proves itself to the relay on each new carrier.
+    pub(crate) auth: StreamAuth,
+}
+
+impl TcpFallback {
+    /// A stream carrier that proves the node with inner mutual TLS. `credentials` loads a
+    /// fresh leaf and its deployment roots for each handshake, so a renewed leaf is used on
+    /// the next dial without restarting the paths.
+    #[must_use]
+    pub fn leaf(
+        open: stream::OpenCarrier,
+        credentials: Arc<dyn Fn() -> io::Result<ClientCredentials> + Send + Sync>,
+    ) -> Self {
+        Self {
+            open,
+            auth: StreamAuth::Leaf(credentials),
+        }
+    }
+}
+
+/// How a stream carrier authenticates the node to the relay. Crate-private: the only way to
+/// get [`StreamAuth::OwnRelay`] is [`RelayPaths::start_own_relay`].
+pub(crate) enum StreamAuth {
+    /// Inner mutual TLS. Loads a fresh leaf and its deployment roots for each handshake.
+    Leaf(Arc<dyn Fn() -> io::Result<ClientCredentials> + Send + Sync>),
+    /// No inner TLS: `open` returns an in-memory pipe into the relay role of this same
+    /// process (`StreamAcceptor::serve_own_node`). Only the server's embedded node uses
+    /// this, because it holds no host leaf. Never pair it with a carrier that leaves the
+    /// process.
+    OwnRelay,
 }
 
 impl Shared {
@@ -1925,6 +1957,32 @@ impl RelayPaths {
             events,
             Some(underlay),
         )
+    }
+
+    /// Start one relay path into the relay role of this same process, for a node that serves
+    /// a relay but holds no host leaf (the server's embedded node). `open` must return an
+    /// in-process pipe into that role (`StreamAcceptor::serve_own_node`); the carrier sends no
+    /// inner TLS, so it must never reach a socket. There is no UDP socket and no underlay to watch: the pipe has no network path that
+    /// could change. The caller runs this on a Tokio runtime with timers and I/O.
+    #[must_use]
+    pub fn start_own_relay(
+        secret: PairSecret,
+        wg_port: u16,
+        name: String,
+        open: stream::OpenCarrier,
+        events: mpsc::Sender<Event>,
+    ) -> Self {
+        let carrier = TcpFallback {
+            open,
+            auth: StreamAuth::OwnRelay,
+        };
+        let relays = vec![RelaySpec {
+            lookup_port: None,
+            address: None,
+            websocket: true,
+            name,
+        }];
+        Self::spawn(secret, wg_port, relays, None, Some(carrier), events, None)
     }
 
     /// Start the configured paths and create a standby slot for dual-carrier relays.
@@ -2364,6 +2422,21 @@ impl RelayPaths {
         read(&self.shared.peers)
             .get(&peer)
             .and_then(|shim| lock(&shim.state).active.map(|(index, _)| index))
+    }
+
+    /// Whether `peer` has a shim that waits for its relay link: registered, not linked, and
+    /// not back on a working direct path. Reports show this as waiting for the peer, rather
+    /// than showing the peer's configured address as if it were a path (#837).
+    #[must_use]
+    pub fn waiting(&self, peer: HostId) -> bool {
+        read(&self.shared.peers).get(&peer).is_some_and(|shim| {
+            let state = lock(&shim.state);
+            state.active.is_none()
+                && !state
+                    .direct
+                    .as_ref()
+                    .is_some_and(PairDirectState::on_direct)
+        })
     }
 
     /// The carrier published to the peer's packet path, with its slot. Reading both
@@ -4538,223 +4611,30 @@ mod review_j375_tests;
 #[path = "relay_path_identity_tests.rs"]
 mod relay_identity_refresh_tests;
 
+/// Who starts a relayed session, and when.
 #[cfg(all(test, feature = "test-support"))]
-mod session_start_rule_tests {
-    //! Who starts a relayed session, and when.
-    #![allow(clippy::unwrap_used)]
-
-    use super::*;
-    use infraternal_plugin_relay::{
-        relay::{Limits, Relay},
-        testing::{Authority, Purpose},
-    };
-
-    /// Records when this end was told to start its session.
-    #[derive(Clone, Default)]
-    struct Starts(Arc<Mutex<Vec<Instant>>>, bool);
-
-    impl EndpointUpdater for Starts {
-        fn starts_from_both_ends(&self) -> bool {
-            !self.1
-        }
-
-        fn handshake_preparer(
-            &self,
-            _peer: &dataplane::Peer,
-        ) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
-            Ok(Arc::new(|| Ok(())))
-        }
-
-        fn handshake_starter(
-            &self,
-            _peer: &dataplane::Peer,
-        ) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
-            let starts = self.0.clone();
-            Ok(Arc::new(move || lock(&starts).push(Instant::now())))
-        }
-
-        fn route_mtu_updater(&self, _peer: &dataplane::Peer) -> RouteMtuUpdater {
-            Arc::new(|_| Ok(()))
-        }
-
-        fn restorer(
-            &self,
-            _peer: &dataplane::Peer,
-        ) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
-            Ok(Arc::new(|| Ok(())))
-        }
-    }
-
-    /// Both ends of one pair are linked through a relay in this process. Each end's
-    /// starts are returned, the lower key's first.
-    async fn linked_pair(kernel: bool) -> (Starts, Starts) {
-        let mut authority = Authority::new();
-        let relay = Relay::start(
-            "127.0.0.1:0".parse().unwrap(),
-            authority.issue(Purpose::Relay("relay.example.org")),
-            Limits::default(),
-            Arc::new(|_| true),
-        )
-        .unwrap();
-        let mut keys = [[11_u8; 32], [12_u8; 32]];
-        keys.sort_by_key(|key| PairSecret::from_private(key).unwrap().public());
-        let mut ends = Vec::new();
-        for (own, other, label) in [(keys[0], keys[1], 1_u8), (keys[1], keys[0], 2)] {
-            let (events, receiver) = mpsc::channel(64);
-            let paths = RelayPaths::start(
-                PairSecret::from_private(&own).unwrap(),
-                9,
-                vec![RelaySpec {
-                    lookup_port: None,
-                    address: Some(relay.local_addr().unwrap()),
-                    websocket: false,
-                    name: "relay.example.org".into(),
-                }],
-                authority.issue(Purpose::Host(HostId([label; 16]))),
-                events,
-            )
-            .unwrap();
-            let mut starts = Starts(Arc::default(), kernel);
-            let peer = dataplane::Peer {
-                key: PairSecret::from_private(&other).unwrap().public(),
-                previous_key: None,
-                previous_active: false,
-                addresses: crate::policy::model::Addresses {
-                    ipv4: "10.254.0.2".parse().unwrap(),
-                    ipv6: "fd01::2".parse().unwrap(),
-                },
-                endpoint: None,
-                candidates: Vec::new(),
-                ipv4_only: false,
-                side_port: false,
-            };
-            paths
-                .relay_with_endpoint(&mut starts, HostId([3 - label; 16]), &peer)
-                .await
-                .unwrap();
-            ends.push((starts, paths, receiver));
-        }
-        // sleep: both ends link and start; the start has no other signal here.
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let starts = (ends[0].0.clone(), ends[1].0.clone());
-        for (_, paths, _) in ends {
-            paths.shutdown(false).await;
-        }
-        relay.close().await;
-        starts
-    }
-
-    /// A peer that kept an old session never starts a new one, so an end that just
-    /// restarted must start it whatever the order of the two keys, and at once.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn both_ends_start_a_relayed_session_at_once() {
-        let (lower, higher) = linked_pair(false).await;
-        let (lower, higher) = (lock(&lower.0).clone(), lock(&higher.0).clone());
-        assert_eq!((lower.len(), higher.len()), (1, 1), "each end starts once");
-        let apart = higher[0]
-            .saturating_duration_since(lower[0])
-            .max(lower[0].saturating_duration_since(higher[0]));
-        assert!(apart < Duration::from_millis(500), "{apart:?}");
-    }
-
-    /// The kernel engine starts a session by resetting the peer, so only the lower key
-    /// does it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn kernel_ends_keep_the_lower_key_rule() {
-        let (lower, higher) = linked_pair(true).await;
-        assert_eq!((lock(&lower.0).len(), lock(&higher.0).len()), (1, 0));
-    }
-}
+#[path = "relay_path_session_start_tests.rs"]
+mod session_start_rule_tests;
 
 /// What a desktop's relay connection does when the host wakes or its network changes.
 #[cfg(all(test, feature = "test-support"))]
 #[path = "relay_path_network_change_tests.rs"]
 mod network_change_tests;
 
+/// Relay work stays bounded while a phone changes networks or cannot get online.
 #[cfg(all(test, feature = "test-support"))]
-mod mobile_retry_tests {
-    //! Keep relay work bounded while a phone changes networks or cannot get online.
-    #![allow(clippy::unwrap_used)]
-
-    use super::*;
-    use infraternal_plugin_relay::testing::{Authority, Purpose};
-    use std::sync::atomic::AtomicUsize;
-    use tokio::sync::watch;
-
-    /// Count real stream open calls. Each attempt fails immediately.
-    fn failing_carrier(attempts: Arc<AtomicUsize>) -> TcpFallback {
-        let authority = Mutex::new(Authority::new());
-        TcpFallback {
-            open: Arc::new(move || {
-                attempts.fetch_add(1, Ordering::Relaxed);
-                Box::pin(async { Err(io::ErrorKind::ConnectionRefused.into()) })
-            }),
-            credentials: Arc::new(move || {
-                authority
-                    .lock()
-                    .unwrap()
-                    .issue(Purpose::Host(HostId([3; 16])))
-                    .try_into()
-            }),
-        }
-    }
-
-    /// An offline phone opens no carrier, and recovery starts a dial without waiting for backoff.
-    #[tokio::test(start_paused = true)]
-    async fn mobile_relay_waits_for_the_underlay() {
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let (available, network) = watch::channel(false);
-        let (events, _) = mpsc::channel(1);
-        let paths = RelayPaths::start_stream(
-            PairSecret::from_private(&[1; 32]).unwrap(),
-            9,
-            "localhost".into(),
-            failing_carrier(attempts.clone()),
-            events,
-            network,
-        );
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(300)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(attempts.load(Ordering::Relaxed), 0);
-        available.send_replace(true);
-        tokio::task::yield_now().await;
-        assert_eq!(attempts.load(Ordering::Relaxed), 1);
-        paths.shutdown(false).await;
-    }
-
-    /// A reachable network with an unreachable relay ramps out to at least one minute.
-    #[tokio::test(start_paused = true)]
-    async fn mobile_relay_stops_retrying_every_five_seconds() {
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let (_available, network) = watch::channel(true);
-        let (events, _) = mpsc::channel(1);
-        let paths = RelayPaths::start_stream(
-            PairSecret::from_private(&[1; 32]).unwrap(),
-            9,
-            "localhost".into(),
-            failing_carrier(attempts.clone()),
-            events,
-            network,
-        );
-        tokio::task::yield_now().await;
-        for _ in 0..60 {
-            tokio::time::advance(Duration::from_secs(5)).await;
-            tokio::task::yield_now().await;
-        }
-        let total = attempts.load(Ordering::Relaxed);
-        assert!(
-            (5..=16).contains(&total),
-            "{total} attempts in five minutes"
-        );
-        paths.shutdown(false).await;
-    }
-}
+#[path = "relay_path_mobile_retry_tests.rs"]
+mod mobile_retry_tests;
 
 /// Two restarted ends of a saved pair, and what moves them back to the direct path.
 #[cfg(all(test, feature = "test-support", feature = "engine"))]
 #[path = "relay_path_direct_tests.rs"]
 mod candidate_return_tests;
+
+/// The server's own node relaying through its own relay role over an in-memory pipe (#837).
+#[cfg(all(test, feature = "test-support"))]
+#[path = "relay_path_own_relay_tests.rs"]
+mod own_relay_tests;
 
 /// Relayed recovery tests covering carry-again handshakes, replaced connections, and TCP counting.
 #[cfg(all(test, feature = "test-support"))]

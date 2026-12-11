@@ -1214,6 +1214,20 @@ func theKeptJoinBelongsToItsProfile() async {
     report.expect(KeptJoin.load(from: defaults, profile: "a") == nil, "not cleared")
 }
 
+/// The "This iPhone" row, and the diagnostics line that quotes it, say what the screen
+/// shows: while up, the report's headline and no line under it; the placeholder words set
+/// when the tunnel came up never show once a report says connected (#726).
+func theRowSaysWhatTheScreenShows() async {
+    let placeholder = MeshReport.words(at: .connected)
+    let up = MeshReport(keepsJoin: true, signedIn: true, peers: nil)
+    let shown = MeshReport.shown(standing: .on, report: up, status: placeholder.title, detail: placeholder.detail)
+    report.expect(shown.title == "Connected to your mesh" && shown.detail == nil, "up: \(shown)")
+    let early = MeshReport.shown(standing: .on, report: nil, status: placeholder.title, detail: placeholder.detail)
+    report.expect(early.title == placeholder.title && early.detail == nil, "before a report: \(early)")
+    let off = MeshReport.shown(standing: .off, report: up, status: MeshReport.offWords.title, detail: MeshReport.offWords.detail)
+    report.expect(off.title == MeshReport.offWords.title && off.detail == MeshReport.offWords.detail, "off: \(off)")
+}
+
 /// Prove that the report counts paths separately from the server connection.
 func peerGroupsSeparateTheServerLink() async {
     let peers = (1...250).map { index in
@@ -1222,15 +1236,15 @@ func peerGroupsSeparateTheServerLink() async {
                  receivedBytes: 0, sentBytes: 148, name: index == 1 ? nil : "machine-\(index)")
     }
     let up = MeshReport(keepsJoin: true, signedIn: true, peers: nil)
-    report.expect(up.headline == "Connected to the server", "the server can answer before peers")
+    report.expect(up.headline == "Connected to your mesh", "the server can answer before peers")
     let down = MeshReport(keepsJoin: true, signedIn: false, peers: peers)
-    report.expect(down.headline == "Connecting to the server", "a peer list does not prove sign-in")
+    report.expect(down.headline == "Connecting to your mesh", "a peer list does not prove sign-in")
     let groups = MeshPeerGroups(peers: peers, query: "")
     report.expect(groups.summary == "1 of 250 reachable", "count all peers")
     report.expect(groups.reachable.map(\.label) == ["machine-250"], "the last reachable peer leads")
-    report.expect(groups.noPath.count == 249, "a configured endpoint is not a working path")
+    report.expect(groups.unreachable.count == 249, "a configured endpoint is not a working path")
     let byName = MeshPeerGroups(peers: peers, query: " MACHINE-250 ")
-    report.expect(byName.reachable.count == 1 && byName.noPath.isEmpty, "filter on a host name")
+    report.expect(byName.reachable.count == 1 && byName.unreachable.isEmpty, "filter on a host name")
     let byAddress = MeshPeerGroups(peers: peers, query: "10.254.0.2")
     report.expect(byAddress.reachable.count == 1, "a named peer also matches its address")
     report.expect(byName.summary == groups.summary, "retain the unfiltered total")
@@ -1543,7 +1557,17 @@ func aReconnectingTunnelShowsNoOldReport() async {
         report.expect(MeshReport.current(old, at: status) == nil, "\(status) kept an old report")
     }
     report.expect(MeshReport.current(old, at: .connected) == old, "a current report was dropped")
-    report.expect(MeshReport.words(at: .reasserting)?.title == "Reconnecting", "no words")
+    report.expect(MeshReport.words(at: .reasserting).title == "Reconnecting to your mesh", "no words")
+    // iOS stops this tunnel without a reason when another VPN connects: the row must
+    // stop claiming it is on (#726, 2026-12-10).
+    for status in [TunnelStart.Status.disconnected, .disconnecting, .invalid] {
+        report.expect(MeshReport.words(at: status) == MeshReport.offWords, "\(status) kept the old words")
+    }
+    for status in [TunnelStart.Status.connected, .connecting, .reasserting, .disconnected, .disconnecting, .invalid] {
+        let words = MeshReport.words(at: status)
+        report.expect(!words.title.contains("VPN") && !words.detail.contains("VPN"),
+                      "\(status) says a bare VPN instead of whose connection it is")
+    }
 }
 
 /// A report that arrives after the tunnel left "connected", for another profile,
@@ -1628,7 +1652,28 @@ func peerFactsKeepTheirUnits() async {
         handshakeAgeSeconds: 181, receivedBytes: 0, sentBytes: 148
     )
     report.expect(quiet.path == .noPath, "a stale handshake is not a usable path")
+    let waiting = PeerLine(
+        address: "10.254.0.9", endpoint: "Waiting for relay via test.ssh.kayg.org",
+        handshakeAgeSeconds: nil, receivedBytes: 0, sentBytes: 888
+    )
+    report.expect(waiting.path == .waiting && waiting.relay == "test.ssh.kayg.org",
+                  "a relayed peer that has not joined waits on its relay")
+    report.expect(MeshPeerGroups(peers: [waiting], query: "").unreachable.count == 1,
+                  "a waiting peer is not reachable yet")
     report.expect(quiet.sentLabel == "148\u{00a0}B", "show small byte counts exactly")
+    // The server's presence list (#726): an offline host explains a missing path, a
+    // working path beats the server's view, and an unlisted node stays as the tunnel says.
+    var asleep = waiting
+    asleep.node = 9
+    report.expect(asleep.state(presence: [9: false]) == .offline, "a waiting peer whose host is offline reads Offline")
+    report.expect(asleep.state(presence: [9: true]) == .waiting, "an online host's waiting peer still waits")
+    report.expect(asleep.state(presence: [:]) == .waiting, "an unlisted node is unknown, not offline")
+    var linked = relay
+    linked.node = 9
+    report.expect(linked.state(presence: [9: false]) == .relay, "a working path wins over the server's view")
+    report.expect(quiet.state(presence: [9: false]) == .noPath, "a report without node ids never reads Offline")
+    report.expect(MeshPeerGroups(peers: [asleep, linked], query: "").unreachable.count == 1,
+                  "an offline peer stays in the not reachable group")
     let legacy = #"{"address":"10.254.0.9","receivedBytes":0,"sentBytes":0}"#
     let decoded = try? JSONDecoder().decode(PeerLine.self, from: Data(legacy.utf8))
     report.expect(decoded?.label == "10.254.0.9", "older reports without names still decode")
@@ -1768,7 +1813,233 @@ func diagnosticJournalKeepsTimedRedactedLines() async {
     report.expect(after.first?.isNumber == true, "the cut falls on a line boundary")
 }
 
-/// Every test this runner executes, by name, in order.
+/// The web's accent repair results for the five swatches and five extremes on six themes,
+/// from `packages/ui/src/theme-audit.ts` `repair(colour, theme.bg, 4.5)` (bun, 2026-12-10):
+/// accent, page, repaired accent, text colour on it.
+let webAccentRepairs: [(String, String, String, String)] = [
+    ("#527cda", "#0d0e10", "#527cda", "#000000"), // ink
+    ("#008686", "#0d0e10", "#0a8989", "#000000"), // ink
+    ("#46813b", "#0d0e10", "#4d8842", "#000000"), // ink
+    ("#a36a18", "#0d0e10", "#a86e1f", "#000000"), // ink
+    ("#ac5278", "#0d0e10", "#b85d83", "#000000"), // ink
+    ("#ff8800", "#0d0e10", "#ff8800", "#000000"), // ink
+    ("#ffff00", "#0d0e10", "#ffff00", "#000000"), // ink
+    ("#000080", "#0d0e10", "#4174eb", "#000000"), // ink
+    ("#ffffff", "#0d0e10", "#ffffff", "#000000"), // ink
+    ("#000000", "#0d0e10", "#000000", "#ffffff"), // ink
+    ("#527cda", "#f6f6f4", "#456dca", "#ffffff"), // paper
+    ("#008686", "#f6f6f4", "#007e7f", "#ffffff"), // paper
+    ("#46813b", "#f6f6f4", "#437e38", "#ffffff"), // paper
+    ("#a36a18", "#f6f6f4", "#9d640d", "#ffffff"), // paper
+    ("#ac5278", "#f6f6f4", "#ac5278", "#ffffff"), // paper
+    ("#ff8800", "#f6f6f4", "#bf4d00", "#ffffff"), // paper
+    ("#ffff00", "#f6f6f4", "#797300", "#ffffff"), // paper
+    ("#000080", "#f6f6f4", "#000080", "#ffffff"), // paper
+    ("#ffffff", "#f6f6f4", "#ffffff", "#000000"), // paper
+    ("#000000", "#f6f6f4", "#000000", "#ffffff"), // paper
+    ("#527cda", "#2e3440", "#6d9afb", "#000000"), // nord
+    ("#008686", "#2e3440", "#41abab", "#000000"), // nord
+    ("#46813b", "#2e3440", "#6eab63", "#000000"), // nord
+    ("#a36a18", "#2e3440", "#cb9046", "#000000"), // nord
+    ("#ac5278", "#2e3440", "#de7ea4", "#000000"), // nord
+    ("#ff8800", "#2e3440", "#ff8800", "#000000"), // nord
+    ("#ffff00", "#2e3440", "#ffff00", "#000000"), // nord
+    ("#000080", "#2e3440", "#09002b", "#ffffff"), // nord
+    ("#ffffff", "#2e3440", "#ffffff", "#000000"), // nord
+    ("#000000", "#2e3440", "#000000", "#ffffff"), // nord
+    ("#527cda", "#fdf6e3", "#456dca", "#ffffff"), // solarized-light
+    ("#008686", "#fdf6e3", "#007e7f", "#ffffff"), // solarized-light
+    ("#46813b", "#fdf6e3", "#437e38", "#ffffff"), // solarized-light
+    ("#a36a18", "#fdf6e3", "#9d650f", "#ffffff"), // solarized-light
+    ("#ac5278", "#fdf6e3", "#ac5278", "#ffffff"), // solarized-light
+    ("#ff8800", "#fdf6e3", "#bf4d00", "#ffffff"), // solarized-light
+    ("#ffff00", "#fdf6e3", "#797300", "#ffffff"), // solarized-light
+    ("#000080", "#fdf6e3", "#000080", "#ffffff"), // solarized-light
+    ("#ffffff", "#fdf6e3", "#ffffff", "#000000"), // solarized-light
+    ("#000000", "#fdf6e3", "#000000", "#ffffff"), // solarized-light
+    ("#527cda", "#011627", "#527cda", "#000000"), // owl-night
+    ("#008686", "#011627", "#148d8d", "#000000"), // owl-night
+    ("#46813b", "#011627", "#508c45", "#000000"), // owl-night
+    ("#a36a18", "#011627", "#ac7224", "#000000"), // owl-night
+    ("#ac5278", "#011627", "#bd6187", "#000000"), // owl-night
+    ("#ff8800", "#011627", "#ff8800", "#000000"), // owl-night
+    ("#ffff00", "#011627", "#ffff00", "#000000"), // owl-night
+    ("#000080", "#011627", "#4578ef", "#000000"), // owl-night
+    ("#ffffff", "#011627", "#ffffff", "#000000"), // owl-night
+    ("#000000", "#011627", "#000000", "#ffffff"), // owl-night
+    ("#527cda", "#f2ecbc", "#3d65c1", "#ffffff"), // kanagawa-lotus
+    ("#008686", "#f2ecbc", "#007676", "#ffffff"), // kanagawa-lotus
+    ("#46813b", "#f2ecbc", "#3b7630", "#ffffff"), // kanagawa-lotus
+    ("#a36a18", "#f2ecbc", "#955d00", "#ffffff"), // kanagawa-lotus
+    ("#ac5278", "#f2ecbc", "#a54b71", "#ffffff"), // kanagawa-lotus
+    ("#ff8800", "#f2ecbc", "#b64500", "#ffffff"), // kanagawa-lotus
+    ("#ffff00", "#f2ecbc", "#ffff2a", "#000000"), // kanagawa-lotus
+    ("#000080", "#f2ecbc", "#000080", "#ffffff"), // kanagawa-lotus
+    ("#ffffff", "#f2ecbc", "#ffffff", "#000000"), // kanagawa-lotus
+    ("#000000", "#f2ecbc", "#000000", "#ffffff"), // kanagawa-lotus
+]
+
+/// The phone repairs the person's accent exactly as the web does, colour for colour, and
+/// picks the same text colour for an accent fill.
+func theAccentIsRepairedAsOnTheWeb() async {
+    for (accent, page, repaired, ink) in webAccentRepairs {
+        let mine = AccentRepair.repair(accent, on: page)
+        report.expect(mine == repaired, "\(accent) on \(page): web \(repaired), phone \(mine)")
+        report.expect(AccentRepair.ink(on: mine) == ink, "text on \(mine): web \(ink)")
+    }
+    // Lightness alone cannot always reach the ratio, on the web too: black on a dark page,
+    // white on a light one, navy on Nord (stops at #09002b) and yellow on Kanagawa Lotus
+    // (#ffff2a). The web's picker warns about these; every other pick clears 4.5:1.
+    let short = webAccentRepairs.filter { AccentRepair.contrast($0.2, $0.1) < 4.5 }.map { "\($0.0) on \($0.1)" }
+    report.expect(short == ["#000000 on #0d0e10", "#ffffff on #f6f6f4", "#000080 on #2e3440", "#000000 on #2e3440",
+                            "#ffffff on #fdf6e3", "#000000 on #011627", "#ffff00 on #f2ecbc", "#ffffff on #f2ecbc"],
+                  "only the known unreachable picks stay under 4.5:1, got \(short)")
+    report.expect(AccentRepair.repair("#527cda", on: "#0d0e10") == "#527cda", "a passing accent is unchanged")
+    report.expect(AccentRepair.repair("red", on: "#0d0e10") == "red", "a non-hex value is left for the caller")
+}
+
+/// A prominent button's text follows the fill actually drawn: accent-ink on the accent
+/// while enabled, the theme's text colour on plain glass while disabled. Yellow and orange
+/// on Ink (dark) and Paper (light), after the web's repair.
+func aProminentButtonsTextFollowsItsFill() async {
+    // theme, page, text colour, picked accent, repaired accent, ink on it
+    let cases = [("Ink", "#0d0e10", "#ececee", "#ffff00", "#ffff00", "#000000"),
+                 ("Ink", "#0d0e10", "#ececee", "#ff8800", "#ff8800", "#000000"),
+                 ("Paper", "#f6f6f4", "#1d1d1f", "#ffff00", "#797300", "#ffffff"),
+                 ("Paper", "#f6f6f4", "#1d1d1f", "#ff8800", "#bf4d00", "#ffffff")]
+    for (theme, page, text, picked, repaired, ink) in cases {
+        let accent = AccentRepair.repair(picked, on: page)
+        report.expect(accent == repaired, "\(picked) on \(theme) repairs to \(repaired), got \(accent)")
+        let enabled = AccentRepair.prominentText(accent: accent, enabled: true, glassText: text)
+        let disabled = AccentRepair.prominentText(accent: accent, enabled: false, glassText: text)
+        report.expect(enabled == ink, "enabled \(picked) on \(theme): \(ink) on the accent, got \(enabled)")
+        report.expect(AccentRepair.contrast(enabled, accent) >= 4.5, "enabled text reads on \(accent)")
+        report.expect(disabled == text, "disabled \(picked) on \(theme): the glass text \(text), got \(disabled)")
+    }
+}
+
+/// The web's `uiSizeAdjust` for every font, in percent, from `packages/ui/src/ui-fonts.ts`
+/// (bun, 2026-12-10). The phone must size each family as the web does.
+let webSizeAdjust: [(String, Double)] = [
+    ("maple-mono-nf", 100), ("geist-mono", 105.7), ("jetbrains-mono", 101.8), ("commit-mono", 103.7),
+    ("monaspace-neon", 107.7), ("ibm-plex-mono", 107.7), ("cascadia-code", 107.7), ("fira-code", 103.7),
+    ("source-code-pro", 114.3), ("iosevka", 107.7), ("victor-mono", 98.2), ("departure-mono", 101.8),
+    ("openmono", 107.7), ("recursive-mono", 100), ("martian-mono", 93.3), ("intel-one-mono", 119.1),
+    ("fantasque-sans-mono", 105.7), ("hack", 101.8), ("inconsolata", 121.7), ("0xproto", 101.8),
+    ("lilex", 107.7), ("paper-mono", 100), ("monaspace-argon", 107.7), ("monaspace-xenon", 107.7),
+    ("monaspace-radon", 103.7), ("monaspace-krypton", 109.8),
+]
+
+/// Every web font is bundled, and each is sized so its lowercase has Maple's height,
+/// to the web's tenth of a percent.
+func everyWebFontIsSizedAsOnTheWeb() async {
+    report.expect(webFonts.map(\.id) == webSizeAdjust.map(\.0), "the bundled fonts are the web's, in order")
+    for (id, percent) in webSizeAdjust {
+        guard let font = WebFont.named(id) else { report.expect(false, "\(id) is not bundled"); continue }
+        report.expect(abs(font.sizeAdjust * 100 - percent) < 0.0001, "\(id): web \(percent)%, phone \(font.sizeAdjust * 100)%")
+        report.expect(!font.faces.isEmpty, "\(id) has a face")
+    }
+}
+
+/// A family of static faces draws the face a browser would pick (CSS Fonts 4), and a
+/// variable one draws the exact weight.
+func aRoleDrawsTheFaceTheWebPicks() async {
+    // wanted weight, available static weights, the browser's pick
+    let cases = [(450, [400, 600], 400), (500, [400, 600], 400), (550, [400, 600], 600), (650, [400, 600], 600),
+                 (600, [400, 700], 700), (450, [400], 400), (300, [400, 700], 400), (450, [300, 500, 700], 500),
+                 (450, [300, 700], 300), (700, [400, 700], 700)]
+    for (wanted, available, pick) in cases {
+        let got = WebFont.match(wanted, in: available)
+        report.expect(got == pick, "\(wanted) from \(available): \(pick), got \(got)")
+    }
+    let maple = WebFont.named("maple-mono-nf")!
+    report.expect(maple.face(for: maple.weights.body).face.postScript == "MapleMono-NF-Regular", "Maple body stays Regular")
+    report.expect(maple.face(for: maple.weights.label).face.postScript == "MapleMono-NF-SemiBold", "Maple labels stay SemiBold")
+    let victor = WebFont.named("victor-mono")!
+    report.expect(victor.face(for: 600).face.postScript == "VictorMono-Bold", "a Victor Mono title draws Bold")
+    let geist = WebFont.named("geist-mono")!
+    let drawn = geist.face(for: 450)
+    report.expect(drawn.face.variable && drawn.axis == 450, "Geist Mono draws 450 on its axis, got \(drawn)")
+}
+
+/// The Numbers font goes only to wholly numeric values, as the web's `NUMERIC_VALUE`.
+func onlyNumericValuesTakeTheNumbersFont() async {
+    for text in ["12 ms", "3.2 MiB", "Today 12:08", "100%", "4 days", "10.0.0.1", " 42 "] {
+        report.expect(WebFont.isNumericValue(text), "\(text) is numeric")
+    }
+    for text in ["jios3-01", "—", "Direct", "12 apples", "v1.2", ""] {
+        report.expect(!WebFont.isNumericValue(text), "\(text) is not numeric")
+    }
+}
+
+/// Each theme's tokens from the generated `WebAppearance.swift`: its id, text colours,
+/// row overlay and every colour each of its backgrounds can put behind a row.
+func webThemesForContrast() -> [(id: String, fg: String, fg2: String, overlay: String, backgrounds: [(String, [String])])] {
+    guard let root = try? JSONSerialization.jsonObject(with: Data(webAppearanceJSON.utf8)) as? [String: Any],
+          let themes = root["themes"] as? [[String: Any]] else { return [] }
+    return themes.compactMap { theme in
+        guard let id = theme["id"] as? String, let fg = theme["fg"] as? String, let fg2 = theme["fg2"] as? String,
+              let bg = theme["bg"] as? String, let card = theme["card"] as? [String: Any],
+              let overlay = card["overlay"] as? String else { return nil }
+        var backgrounds: [(String, [String])] = [("solid", [bg])]
+        for background in theme["backgrounds"] as? [[String: Any]] ?? [] {
+            guard let name = background["id"] as? String, let packed = background["colours"] as? String else { continue }
+            let digits = Array(packed)
+            let colours = stride(from: 0, to: digits.count - digits.count % 6, by: 6).map { "#" + String(digits[$0..<$0 + 6]) }
+            backgrounds.append((name, colours + [bg]))
+        }
+        for solid in theme["solids"] as? [[String: Any]] ?? [] {
+            if let name = solid["id"] as? String, let colour = solid["colour"] as? String { backgrounds.append((name, [colour, bg])) }
+        }
+        return (id, fg, fg2, overlay, backgrounds)
+    }
+}
+
+/// Secondary lines read at 4.5:1 or more on the rows in every theme and over every one of
+/// its backgrounds (Neon review of 585e52984f, P2). The theme's text at 70 %, which they
+/// used, does not: about 2.5:1 on Solarized Light.
+func secondaryTextReadsOnEveryThemeAndBackground() async {
+    let themes = webThemesForContrast()
+    report.expect(themes.count >= 28, "every web theme decodes, got \(themes.count)")
+    var short: [String] = []
+    var oldShort: Set<String> = []
+    for theme in themes {
+        for (background, colours) in theme.backgrounds {
+            let colour = SecondaryText.colour(fg2: theme.fg2, fg: theme.fg, overlay: theme.overlay, over: colours)
+            let worst = SecondaryText.worst(colour, overlay: theme.overlay, over: colours)
+            if worst < SecondaryText.need { short.append("\(theme.id)/\(background) \(colour) \(worst)") }
+            // The old rule for the record: the theme's text at 70 % over each row surface.
+            let old = SecondaryText.surfaces(overlay: theme.overlay, over: colours).map { row in
+                AccentRepair.contrast(SecondaryText.faded(theme.fg, 0.7, over: row), row)
+            }.min() ?? 21
+            if old < SecondaryText.need { oldShort.insert(theme.id) }
+        }
+    }
+    report.expect(short.isEmpty, "secondary text under 4.5:1: \(short.prefix(8))")
+    report.expect(oldShort.contains("solarized-light"),
+                  "the old 70 % text should fail on Solarized Light; it failed on \(oldShort.sorted())")
+    // A theme whose own secondary text already clears every row keeps it unchanged.
+    report.expect(SecondaryText.colour(fg2: "#000000", fg: "#000000", overlay: "rgb(255 255 255 / 0.78)",
+                                       over: ["#ffffff", "#f0f0f0"]) == "#000000", "a passing colour is kept")
+}
+
+/// A shipped build shows its stamped number and commit; a local one, or a value that
+/// is not a commit, never shows a commit (#726).
+func eachBuildSaysWhichItIs() async {
+    let shipped = AppBuild(info: ["CFBundleShortVersionString": "0.1", "CFBundleVersion": "20261210.1003",
+                                  "InfraternalCommit": "3D2ADCBD47"])
+    report.expect(shipped.versionText == "0.1 (20261210.1003)", "version text: \(shipped.versionText)")
+    report.expect(shipped.commit == "3d2adcbd47", "commit: \(String(describing: shipped.commit))")
+    report.expect(shipped.summary == "0.1 build 20261210.1003, commit 3d2adcbd47", "summary: \(shipped.summary)")
+    let local = AppBuild(info: ["CFBundleShortVersionString": "0.1", "CFBundleVersion": "1", "InfraternalCommit": ""])
+    report.expect(local.commit == nil && local.summary == "0.1 build 1, local build", "local: \(local.summary)")
+    for odd in ["$(INFRATERNAL_COMMIT)", "3d2a", "3d2adcbd4g", String(repeating: "a", count: 41)] {
+        report.expect(AppBuild(info: ["InfraternalCommit": odd]).commit == nil, "\(odd) read as a commit")
+    }
+    report.expect(AppBuild(info: [:]).versionText == "? (?)", "an empty Info.plist")
+}
+
+/// Every test, by the name it prints.
 let tests: [(String, () async -> Void)] = [
     ("diagnostics redact secrets", diagnosticsRedactSecrets),
     ("the diagnostic journal keeps timed, redacted lines", diagnosticJournalKeepsTimedRedactedLines),
@@ -1787,6 +2058,7 @@ let tests: [(String, () async -> Void)] = [
     ("a stale enrolment cannot cancel the tunnel", aStaleEnrolmentCannotCancelTheTunnel),
     ("the app recognises tunnel reasons", theAppRecognisesTunnelReasons),
     ("VPN errors read as words", vpnErrorsReadAsWords),
+    ("secondary text reads on every theme and background", secondaryTextReadsOnEveryThemeAndBackground),
     ("a fresh install has no saved sign-in error", aFreshInstallHasNoSavedSignInError),
     ("a stale reason is not shown", aStaleReasonIsNotShown),
     ("a stop waits for a session that retired itself", aStopWaitsForASessionThatRetiredItself),
@@ -1848,6 +2120,13 @@ let tests: [(String, () async -> Void)] = [
     ("an unchanged path keeps the backoff", anUnchangedPathKeepsTheBackoff),
     ("a path change restarts an attempt in flight", aPathChangeRestartsAnAttemptInFlight),
     ("a path change during open discards the connection", aPathChangeDuringOpenDiscardsTheConnection),
+    ("the accent is repaired as on the web", theAccentIsRepairedAsOnTheWeb),
+    ("a prominent button's text follows its fill", aProminentButtonsTextFollowsItsFill),
+    ("every web font is sized as on the web", everyWebFontIsSizedAsOnTheWeb),
+    ("a role draws the face the web picks", aRoleDrawsTheFaceTheWebPicks),
+    ("only numeric values take the numbers font", onlyNumericValuesTakeTheNumbersFont),
+    ("each build says which it is", eachBuildSaysWhichItIs),
+    ("the row says what the screen shows", theRowSaysWhatTheScreenShows),
 ]
 
 /// How many tests failed.

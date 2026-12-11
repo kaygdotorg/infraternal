@@ -20,11 +20,24 @@
  * because that path would show whatever the server chose (D491). Only a browser without an anchor
  * (today every real deployment: no roster genesis and no agent roster keys yet, #801 U5) keeps the
  * first key the server names for the tab, and keeps the D422 fallback, as before.
+ *
+ * Extension route (#784 U7a): when this browser's extension is linked, a terminal rides the extension's peer instead
+ * of the page's (`browser-extension-terminal.ts`). The hidden-tab sleep, the route labels and the fallback below are
+ * shared; only the socket source differs, chosen once per terminal.
  */
 import { MuxConnection } from "./connection";
-import { onBrowserMeshPeerFlagChange } from "./browser-peer-flag";
+import { isBrowserMeshPeerEnabled, onBrowserMeshPeerFlagChange } from "./browser-peer-flag";
+import { readLinkRecord } from "./browser-extension-link";
+import {
+  noteExtensionFallback,
+  openExtensionRoute,
+  terminalRoute,
+  type ExtensionRoute,
+  type ExtensionRouteDeps,
+} from "./browser-extension-terminal";
 import {
   fetchNodePin,
+  FirstPins,
   loadBrowserPeerWasm,
   NodeIdentityRefusedError,
   openMeshPeerSocket,
@@ -69,10 +82,12 @@ export interface BrowserMeshPeerStatus {
   active: boolean;
   /** Current path: `"mesh"`, `"server"` (silent fallback), or `"sleeping"` (hidden tab). */
   path: BrowserMeshPath;
+  /** Whose peer carries the mesh path: the page's own, or this browser's extension (#784 U7a). */
+  via: "page" | "extension";
   /** Last measured time in milliseconds from tab return (`visibilitychange`) to mesh socket ready. */
   lastReturnMs: number | undefined;
-  /** Live metrics for the active or last mesh socket. */
-  metrics(): MeshPeerMetrics;
+  /** Live metrics for the active or last mesh socket; `undefined` on the extension route, whose peer runs in its worker. */
+  metrics(): MeshPeerMetrics | undefined;
   /** Force-drop the current mesh socket to test silent mid-typing fallback to `/v1/ws`. */
   simulateMeshDrop(): void;
 }
@@ -117,6 +132,32 @@ export interface ConnectBrowserMeshOptions {
    * connection is already disposed by then (no fallback to `/v1/ws`); the caller shows the stop.
    */
   onStopped?(stop: MeshIdentityStop): void;
+  /** Stand-ins for tests; production leaves this out and gets the real switch, storage, peer and extension. */
+  deps?: TerminalRouteDeps;
+}
+
+/** What choosing and opening a terminal's route depends on; every field defaults to the real one. */
+export interface TerminalRouteDeps {
+  /** The Developer switch. */
+  enabled?(): boolean;
+  /** Where the extension link record lives. */
+  storage?: Pick<Storage, "getItem">;
+  /** The in-page peer's open. */
+  mesh?: MeshOpenDeps;
+  /** The extension's ticket, check and port. */
+  extension?: ExtensionRouteDeps;
+}
+
+/** A socket one of the two peers hands to `MuxConnection`: the page's own, or the extension's route. */
+type RouteSocket = MeshPeerSocket | ExtensionRoute;
+
+/** The extension link record, or `undefined` when there is none or storage is unavailable. */
+function linkRecord(storage: Pick<Storage, "getItem"> | undefined) {
+  try {
+    return readLinkRecord(storage ?? window.localStorage);
+  } catch {
+    return undefined;
+  }
 }
 
 /** Format the Connection Details reach label for one terminal window given its optional mesh path. */
@@ -172,23 +213,12 @@ export class WakeAttemptGuard<T extends ClosableSocket> {
   }
 }
 
-/**
- * Node identity pins this tab has seen, by host. The first pin wins for the life of the tab, so a
- * later answer cannot swap a node key under an open terminal.
- */
-const pins = new Map<string, Promise<NodePin>>();
+/** Node identity pins this tab has seen, by host: the first one wins for the life of the tab ({@link FirstPins}). */
+const pins = new FirstPins();
 
 /** The pin for `hostId`, fetched once per tab; a failed fetch is forgotten so a later try can retry. */
 function pinFor(hostId: string, signal: AbortSignal): Promise<NodePin> {
-  let pin = pins.get(hostId);
-  if (!pin) {
-    pin = fetchNodePin(hostId, { signal });
-    pins.set(hostId, pin);
-    pin.catch(() => {
-      if (pins.get(hostId) === pin) pins.delete(hostId);
-    });
-  }
-  return pin;
+  return pins.get(hostId, () => fetchNodePin(hostId, { signal }));
 }
 
 /** The roster pin status object on `window`, created on first use. */
@@ -359,13 +389,40 @@ function setWindowRoute(windowId: string, path: BrowserMeshPath | undefined): vo
  * terminal session. Manages hidden-tab sleep/wake, per-terminal route reporting, and silent
  * fallback to `/v1/ws`, except after a {@link MeshIdentityStop}: a first join throws it, and a wake
  * disposes the connection and reports it through `onStopped`.
+ *
+ * The peer is chosen once, here, by {@link terminalRoute}: the extension's when this browser linked it and holds no
+ * roster anchor, else the page's. A first join that fails throws (the caller keeps its `/v1/ws` terminal); the extension route never throws
+ * {@link MeshIdentityStop}, since it has no roster check of its own (see `browser-extension-terminal.ts`).
  */
 export async function connectBrowserMeshMux(options: ConnectBrowserMeshOptions): Promise<{
   connection: MuxConnection;
-  socket: MeshPeerSocket;
+  socket: RouteSocket;
   dispose(): void;
 }> {
   const { windowId, signal } = options;
+  const deps = options.deps ?? {};
+  const link = linkRecord(deps.storage);
+  const enabled = deps.enabled?.() ?? isBrowserMeshPeerEnabled();
+  // The anchor is read only when the extension could win; a roster browser keeps the in-page peer (D491).
+  const anchored = enabled && link !== undefined && (await (deps.mesh ?? realDeps).trustedAnchor()) !== undefined;
+  const route = terminalRoute(enabled, link, anchored);
+  if (route === "server") {
+    // The switch went off between the caller's check and now: the caller keeps its `/v1/ws` terminal.
+    throw new DOMException("Browser mesh peer switched off", "AbortError");
+  }
+  const via = route === "extension" ? "extension" : "page";
+  /**
+   * Open one route socket with this terminal's peer; a wake calls it again for a fresh one. A wake on the extension
+   * route reads the anchor again: a browser that adopted one meanwhile must not reopen without the roster check
+   * (D491), so that open fails and the terminal falls back; its next terminal takes the in-page roster peer.
+   */
+  const openRoute = async (sessionId: string | undefined, routeSignal: AbortSignal): Promise<RouteSocket> => {
+    if (route !== "extension" || !link) return openToHost(options.hostId, sessionId, routeSignal, deps.mesh);
+    if ((await (deps.mesh ?? realDeps).trustedAnchor()) !== undefined) {
+      throw new DOMException("This browser now holds a roster anchor", "NotAllowedError");
+    }
+    return openExtensionRoute(link.id, options.hostId, sessionId, routeSignal, deps.extension);
+  };
   if (typeof document !== "undefined" && document.hidden) {
     throw new DOMException("Browser mesh peer does not join while tab is hidden", "AbortError");
   }
@@ -380,16 +437,16 @@ export async function connectBrowserMeshMux(options: ConnectBrowserMeshOptions):
   };
   document.addEventListener("visibilitychange", onHideDuringJoin, { capture: true });
 
-  let currentSocket: MeshPeerSocket;
+  let currentSocket: RouteSocket;
   try {
-    currentSocket = await openToHost(options.hostId, options.sessionId?.(), joinController.signal);
+    currentSocket = await openRoute(options.sessionId?.(), joinController.signal);
   } finally {
     document.removeEventListener("visibilitychange", onHideDuringJoin, { capture: true });
     signal?.removeEventListener("abort", onExternalAbort);
   }
-  let nextMeshSocket: MeshPeerSocket | undefined = currentSocket;
+  let nextMeshSocket: RouteSocket | undefined = currentSocket;
   let disposed = false;
-  const wakeGuard = new WakeAttemptGuard<MeshPeerSocket>();
+  const wakeGuard = new WakeAttemptGuard<RouteSocket>();
   let lastReturnMs: number | undefined;
 
   const setPath = (path: BrowserMeshPath): void => {
@@ -401,8 +458,9 @@ export async function connectBrowserMeshMux(options: ConnectBrowserMeshOptions):
   const status: BrowserMeshPeerStatus = {
     active: true,
     path: "mesh",
+    via,
     lastReturnMs: undefined,
-    metrics: () => currentSocket.metrics(),
+    metrics: () => ("metrics" in currentSocket ? currentSocket.metrics() : undefined),
     simulateMeshDrop: () => {
       if (status.path === "mesh") {
         currentSocket.close(4006, "simulated mesh drop");
@@ -422,6 +480,9 @@ export async function connectBrowserMeshMux(options: ConnectBrowserMeshOptions):
       // Mesh path failed or timed out while waking: invalidate any late wake attempt so it
       // closes immediately instead of parking behind the healthy `/v1/ws` fallback (D422).
       wakeGuard.invalidate();
+      // An extension route that closed while in use is counted here; a failed open or wake was counted by its opener
+      // and left the path at "server" already.
+      if (via === "extension" && status.path === "mesh") noteExtensionFallback("dropped");
       setPath("server");
       const protocol = location.protocol === "https:" ? "wss:" : "ws:";
       return new WebSocket(`${protocol}//${location.host}/v1/ws`);
@@ -458,7 +519,7 @@ export async function connectBrowserMeshMux(options: ConnectBrowserMeshOptions):
       const { gen, signal: wakeSignal } = wakeGuard.begin();
       const returnStart = performance.now();
       const sleepingSocket = currentSocket;
-      void openToHost(options.hostId, options.sessionId?.(), wakeSignal).then((fresh) => {
+      void openRoute(options.sessionId?.(), wakeSignal).then((fresh) => {
         const eligible = !disposed && !document.hidden && status.path === "sleeping";
         if (!wakeGuard.acceptOrClose(gen, fresh, eligible, "stale wake socket retired")) {
           return;

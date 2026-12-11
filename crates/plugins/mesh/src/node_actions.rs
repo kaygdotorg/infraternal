@@ -261,7 +261,7 @@ fn startup_result<T>(
         }
         Err(error) => {
             if !*failed {
-                eprintln!(
+                infraternal_plugin_api::log_line!(
                     "Mesh node failed phase={phase} kind={:?}; check local mesh permissions and tunnel availability.",
                     error.kind()
                 );
@@ -287,7 +287,7 @@ fn configure_result(result: std::io::Result<bool>, failed: &mut bool) -> Result<
         }
         Err(error) => {
             if !*failed {
-                eprintln!(
+                infraternal_plugin_api::log_line!(
                     "Mesh configuration was refused: {error} (kind={:?}).",
                     error.kind()
                 );
@@ -811,6 +811,11 @@ impl MeshNodePlugin {
         let saved_relays = crate::relay_list::load(path);
         #[cfg(all(feature = "mesh-dns", feature = "relay", target_os = "macos"))]
         let mut node = node;
+        // Tests: the macOS preload below writes the process-wide protected list before the
+        // relay manager (which holds the guard) exists, so hold the guard from here. It is
+        // re-entrant on this thread, so building the manager does not wait on it (#580, #705).
+        #[cfg(all(test, feature = "mesh-dns", feature = "relay", target_os = "macos"))]
+        let _protected_list_test_guard = relay_dns_test_guard();
         #[cfg(all(feature = "mesh-dns", feature = "relay", target_os = "macos"))]
         {
             crate::dns_integration::set_protected_relay_hosts(
@@ -1272,7 +1277,9 @@ impl AgentPlugin for MeshNodePlugin {
                 && let Some(observer) = &self.configuration_observer
                 && let Err(error) = observer(config.clone(), *userspace_filter)
             {
-                eprintln!("Mesh node: the restored configuration could not be published ({error})");
+                infraternal_plugin_api::log_line!(
+                    "Mesh node: the restored configuration could not be published ({error})"
+                );
             }
             drop(owner);
             // The followers may enter Mesh again (the proxy asks for its ingress
@@ -1280,7 +1287,9 @@ impl AgentPlugin for MeshNodePlugin {
             if let (Some((config, userspace_filter)), Some(generation)) = (restored, generation)
                 && let Err(error) = self.follow(generation, config, userspace_filter)
             {
-                eprintln!("Mesh node: the restored configuration could not be followed ({error})");
+                infraternal_plugin_api::log_line!(
+                    "Mesh node: the restored configuration could not be followed ({error})"
+                );
             }
             view.preferred_server
         })();

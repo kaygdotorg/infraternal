@@ -35,7 +35,7 @@ enum ForgetDevice {
     struct NotErased: Error, CustomStringConvertible {
         /// What to do next.
         var description: String {
-            "The VPN could not confirm removal. Try again."
+            "This iPhone couldn’t confirm the removal. Try again."
         }
     }
 

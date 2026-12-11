@@ -40,6 +40,10 @@ export interface StripHost {
 export interface ShellStrip {
   readonly root: HTMLElement;
   update(): void;
+  /**
+   * Brings a window into view: its column to its snap, unless the column is already whole on screen, and the window within its
+   * column. `smooth` glides there (a pointer's choice); without it the move is instant (a key's).
+   */
   reveal(id: string, smooth?: boolean): void;
   bindTitle(element: HTMLElement, id: string): () => void;
   dragTarget(event: PointerEvent, target: ShellTarget, label?: string): void;
@@ -486,7 +490,11 @@ export function mountShellStrip(host: StripHost): ShellStrip {
       const column = frame?.columns.find(({ windows }) => windows.some(({ window }) => window.id === id));
       if (!column) return;
       const behavior = smooth && !reduced.matches ? "smooth" : "instant";
-      root.scrollTo({ left: column.snap, behavior });
+      // A column already whole on screen stays where it is: moving the row to its snap would only push away what is beside it,
+      // such as the list the person is choosing from (#830). Half a pixel covers rounding.
+      const left = root.scrollLeft;
+      const inView = column.rect.x >= left - 0.5 && column.rect.x + column.rect.width <= left + root.clientWidth + 0.5;
+      if (!inView) root.scrollTo({ left: column.snap, behavior });
       const holder = columns.get(column.id);
       const item = column.windows.find(({ window }) => window.id === id);
       if (!holder || !item) return;

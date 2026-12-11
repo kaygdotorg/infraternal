@@ -663,7 +663,9 @@ button { color: inherit; }
 .keybar button[data-mod-state="locked"]::after { content: ""; position: absolute; right: 0.5rem; bottom: 0.5rem; width: 0.3125rem; height: 0.3125rem; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--overlay); }
 .keybar button[data-pressed="true"] { color: var(--accent); }
 .keybar button[data-pressed="true"]::before { background: var(--accent-soft); }
-.keybar button[data-disabled] { opacity: 0.35; }
+/* A canvas-row key that does nothing right now draws its icon in the shared disabled colour (TASTE 56, #853), not a 35% fade
+   that left the icon under the 3:1 a control needs. */
+.keybar button[data-disabled] { color: var(--ui-disabled-text); }
 .keybar button[data-instant] { transition: none; }
 .keybar .dpad[hidden] { display: none !important; }
 .keybar.is-away { transform: translateY(calc(100% + 1rem)); opacity: 0; pointer-events: none; transition-duration: var(--t-pop), var(--t-press); }

@@ -16,8 +16,9 @@
 #      then signs it ad hoc with the targets' entitlements (no keychain needed);
 #   3. exports an ad hoc IPA ("release-testing") with Xcode cloud signing
 #      through the App Store Connect key in ~/.config/asc;
-#   4. checks that the app and tunnel carry the packet-tunnel entitlement and a
-#      profile that lists registered devices;
+#   4. checks that the app and tunnel carry the packet-tunnel entitlement, a
+#      profile that lists registered devices, and this build's own build number
+#      (UTC yyyymmdd.hhmm) and short commit, which Settings and diagnostics show;
 #   5. delivers it.
 #
 # Secrets never pass through argv, logs or the repository:
@@ -142,11 +143,19 @@ printf '==> archive for iPhone (Release, unsigned, then ad hoc signed)\n'
 # cloud signing, which needs no private key on this Mac.
 archive="$out/InfraternalIOS.xcarchive"
 rm -rf "$archive"
+# Every shipped build has its own build number and names its commit (#726): all
+# builds used to say "0.1 (1)", so neither the phone's Settings nor a diagnostics
+# zip could tell them apart. The number is the UTC time of the build, yyyymmdd.hhmm,
+# so a later build always has a higher one. Both Info.plists read it, and the short
+# commit, from these build settings (ios/Shared/AppBuild.swift).
+build_number="$(date -u +%Y%m%d.%H%M)"
+short_commit="${commit:0:10}"
 if ! lockf -k /tmp/infraternal-std-sim.lock xcodebuild archive \
     -project "$repo/ios/Infraternal.xcodeproj" -scheme InfraternalIOS \
     -configuration Release -destination generic/platform=iOS \
     -archivePath "$archive" -derivedDataPath "$out/DerivedData" \
-    DEVELOPMENT_TEAM="$team" CODE_SIGNING_ALLOWED=NO >> "$log" 2>&1; then
+    DEVELOPMENT_TEAM="$team" CODE_SIGNING_ALLOWED=NO \
+    CURRENT_PROJECT_VERSION="$build_number" INFRATERNAL_COMMIT="$short_commit" >> "$log" 2>&1; then
     grep -B2 -A12 'failed' "$log" | grep -vE -- "$team|authenticationKey" | tail -30 >&2
     exit 1
 fi
@@ -201,8 +210,13 @@ for bundle in "$app" "$app"/PlugIns/*.appex; do
     esac
     debug="$(plutil -extract get-task-allow raw - <<<"$ents" 2>/dev/null || echo absent)"
     devices="$(security cms -D -i "$bundle/embedded.mobileprovision" | plutil -extract ProvisionedDevices raw - 2>/dev/null || echo 0)"
-    printf '%s: signature ok, get-task-allow=%s, profile devices=%s\n' \
-        "$name" "$debug" "$devices"
+    # The stamp must survive export and re-signing in every bundle; a build that
+    # says "1" or carries no commit is not shipped.
+    stamped="$(plutil -extract CFBundleVersion raw "$bundle/Info.plist") $(plutil -extract InfraternalCommit raw "$bundle/Info.plist" 2>/dev/null || echo none)"
+    [[ "$stamped" == "$build_number $short_commit" ]] || {
+        printf 'ship-iphone: %s says build %s, expected %s %s\n' "$name" "$stamped" "$build_number" "$short_commit" >&2; exit 1; }
+    printf '%s: signature ok, get-task-allow=%s, profile devices=%s, build %s\n' \
+        "$name" "$debug" "$devices" "$stamped"
 done
 version="$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist") ($(plutil -extract CFBundleVersion raw "$app/Info.plist"))"
 printf 'IPA: %s (%s bytes), version %s, commit %s\n' "$ipa" "$(stat -f %z "$ipa")" "$version" "$commit"
@@ -237,7 +251,7 @@ sf_curl() {
 }
 notes="Commit ${commit:0:10} on ${branch:-dev}.
 Install: open this page in Safari on the iPhone and tap Install."
-body="$(jq -n --arg title "infraternal ${commit:0:10}" --arg notes "$notes" \
+body="$(jq -n --arg title "infraternal ${commit:0:10} (build $build_number)" --arg notes "$notes" \
     --arg branch "${branch:-dev}" --arg commit "$commit" \
     '{title: $title, notes: $notes, deepLink: "infraternal://", branch: $branch, commit: $commit, author: "infraternal-build"}')"
 created="$(sf_curl "$api/builds" -X POST -H 'Content-Type: application/json' --data-binary "$body")"

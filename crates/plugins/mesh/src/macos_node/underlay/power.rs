@@ -143,11 +143,16 @@ impl PowerEvents {
             };
             if let Some(line) = running.next_line().await {
                 if let Some((event, millis)) = PowerEvent::parse(&line) {
-                    eprintln!("Infraternal Mesh power event {event:?} at {millis}");
+                    // The helper's own time for the event, which can be earlier than this
+                    // line's: the agent reads a wake only once it runs again (#843).
+                    infraternal_plugin_api::log_line!(
+                        "Infraternal Mesh power event {event:?} at {}",
+                        infraternal_plugin_api::log_line::Rfc3339Millis::from_unix_millis(millis)
+                    );
                     return event;
                 }
             } else {
-                eprintln!(
+                infraternal_plugin_api::log_line!(
                     "Infraternal Mesh power events helper ended; starting it again in {} s",
                     RESTART_AFTER.as_secs()
                 );

@@ -4,32 +4,20 @@ import SwiftUI
 import UIKit
 
 extension Font {
-    /// Match the canvas face while scaling with the device's text size.
-    static func canvas(_ style: Font.TextStyle = .body, semibold: Bool = false) -> Font {
-        let size: CGFloat
-        switch style {
-        case .footnote: size = 13
-        case .title3: size = 20
-        default: size = 17
-        }
-        return .custom(semibold ? "MapleMono-NF-SemiBold" : "MapleMono-NF-Regular",
-                       size: size, relativeTo: style)
-    }
-
     /// The wordmark's face: the web sidebar's `--sh-type-brand`, italic 600 at the
     /// phone's 17 pt body size, scaling with the person's text size.
     static let brand = Font.custom("MapleMono-SemiBoldItalic", size: 17, relativeTo: .body)
 }
 
 extension View {
-    /// Give the visible title canvas type and retain the title for navigation history.
+    /// Give the visible title the account's headings font and retain the title for navigation history.
     func canvasTitle(_ title: String) -> some View {
         navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .principal) {
                     Text(title)
-                        .font(.canvas(semibold: true))
+                        .appFont(.body, .heading(.title))
                         .lineLimit(1)
                         .accessibilityAddTraits(.isHeader)
                 }
@@ -41,28 +29,42 @@ extension View {
 struct FontLicence: View {
     /// Shows the bundled notices at the user’s chosen text size.
     var body: some View {
+        // One text block per licence, laid out lazily: the web fonts add about 25 licences,
+        // and a single Text of all of them would lay out every line before the first shows.
         ScrollView {
-            Text(licence)
-                .font(.canvas(.footnote))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding()
-                .textSelection(.enabled)
+            LazyVStack(alignment: .leading, spacing: 24) {
+                ForEach(Array(Self.licences.enumerated()), id: \.offset) { _, text in
+                    Text(text)
+                        .canvasFont(.footnote)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+            }
+            .padding()
         }
         // A pushed page keeps its parent's background (#726).
         .background(AppBackground())
         .canvasTitle("Font licence")
     }
 
-    /// Read the original font licence and the included glyph notices.
-    private var licence: String {
-        ["MapleMono-NF-OFL", "MapleMono-NF-Glyphs", "VictorMono-OFL"].map { name in
+    /// Read the original font licences and the included glyph notices: the app's own
+    /// fonts, then each web interface font bundled in `Web` (scripts/ios/gen-fonts). Read
+    /// once: the bundle never changes while the app runs.
+    private static let licences: [String] = {
+        let own = ["MapleMono-NF-OFL", "MapleMono-NF-Glyphs", "VictorMono-OFL"].map { name in
             guard let url = Bundle.main.url(forResource: name, withExtension: "txt"),
                   let text = try? String(contentsOf: url, encoding: .utf8) else {
                 return "The font licence could not be read."
             }
             return text
-        }.joined(separator: "\n\n")
-    }
+        }
+        let web = webFonts.compactMap { font -> String? in
+            guard let url = Bundle.main.url(forResource: "\(font.id)-LICENSE", withExtension: "txt", subdirectory: "Web"),
+                  let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+            return "\(font.label)\n\n\(text)"
+        }
+        return own + web
+    }()
 }
 
 /// Owns the scene's screenshot delegate for the lifetime of the app view.
@@ -116,14 +118,14 @@ enum FullMeshPage {
     ) -> Data? {
         guard width.isFinite, width > 0 else { return nil }
         let page = VStack(alignment: .leading, spacing: 18) {
-            Text("Mesh").font(.canvas(.title3, semibold: true))
+            Text("Mesh").appFont(.title3, .heading(.title))
                 .frame(maxWidth: .infinity)
             ForEach(sections: sections()) { section in
                 VStack(alignment: .leading, spacing: 6) {
                     if !section.header.isEmpty {
                         VStack(alignment: .leading) { section.header }
-                            .font(.canvas(.footnote))
-                            .foregroundStyle(.secondary)
+                            .canvasFont(.footnote)
+                            .secondaryText()
                             .padding(.horizontal, 12)
                     }
                     VStack(alignment: .leading, spacing: 0) {
@@ -139,8 +141,8 @@ enum FullMeshPage {
                                 in: RoundedRectangle(cornerRadius: 16))
                     if !section.footer.isEmpty {
                         VStack(alignment: .leading) { section.footer }
-                            .font(.canvas(.footnote))
-                            .foregroundStyle(.secondary)
+                            .canvasFont(.footnote)
+                            .secondaryText()
                             .padding(.horizontal, 12)
                     }
                 }
@@ -149,7 +151,7 @@ enum FullMeshPage {
         .padding(16)
         .frame(width: width)
         .background(Color(uiColor: .systemGroupedBackground))
-        .font(.canvas())
+        .canvasFont()
         .buttonStyle(.borderless)
         .environment(\.colorScheme, colorScheme)
         .environment(\.dynamicTypeSize, dynamicTypeSize)

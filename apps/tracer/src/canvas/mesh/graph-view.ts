@@ -9,6 +9,7 @@
  */
 import { mountConfirmTip, type ConfirmTipPage } from "../../../../../packages/ui/src/tooltip";
 import { createWindowCard } from "../../../../../packages/ui/src/window-card";
+import { createButton } from "../../../../../packages/ui/src/button-label";
 import { renameHost, takePendingRename } from "./rename.on-demand";
 import { onDoubleActivate } from "../../../../../packages/ui/src/double-activate";
 import { beginInlineRename, placeOverName, type InlineRename } from "../../../../../packages/ui/src/inline-rename.on-demand";
@@ -222,10 +223,7 @@ export function createGraphView(cx: Ctx, source: MeshSource): GraphViewModule {
     const row = el("div", "ui-button-pair cl-node-actions");
     row.hidden = true;
     const make = (label: string, kind: "primary" | "secondary"): HTMLButtonElement => {
-      const b = el("button", "ui-button cl-node-button");
-      b.type = "button";
-      b.dataset.button = kind;
-      b.textContent = label;
+      const b = createButton(label, kind, "cl-node-button");
       // A press on a button is not the start of a pan or a drag of the card.
       b.addEventListener("pointerdown", (e) => e.stopPropagation(), { signal });
       return b;

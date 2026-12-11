@@ -1,6 +1,7 @@
 //! Drive the device's one HTTPS relay without tying it to a control connection.
 
 use crate::{diagnostic_log::diag, mobile_mesh::MobileNode};
+use infraternal_link::device_stream::RelayWake;
 use infraternal_link::join::Joined;
 use infraternal_mesh_node::{
     candidate_walks::active_peer_key,
@@ -11,6 +12,7 @@ use infraternal_mesh_node::{
         EndpointUpdater, PairSecret, RelayPaths, RouteMtuUpdater, TcpFallback, direct_failed,
     },
     relay_peers::{GRACE, Reason, Schedule, label},
+    relay_wake::{WakePacer, pair_selector},
 };
 use infraternal_plugin_relay::{stream::OpenCarrier, tls::ClientCredentials};
 use std::{
@@ -21,7 +23,7 @@ use std::{
     time::SystemTime,
 };
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{broadcast, mpsc, oneshot, watch},
     time::Instant,
 };
 
@@ -111,6 +113,15 @@ struct Driver {
     direct_answers: Option<Arc<tokio::sync::Mutex<mpsc::Receiver<Answer>>>>,
     /// Current paths available to a diagnostic report without an event backlog.
     report: Arc<Mutex<Option<ActiveRelay>>>,
+    /// Asks the other end of each newly relayed pair, through the server, to join the same
+    /// relay pair (#837). A relay links a pair only when both ends ask for it, and a host
+    /// whose own direct check passed would otherwise never ask.
+    wakes: broadcast::Sender<RelayWake>,
+    /// Counts control links that came up. Each new link asks again for every pair that
+    /// still waits, since a wake sent while no link was up went nowhere.
+    links: watch::Receiver<u64>,
+    /// The wakes still owed, spaced so the server's per-node rate never drops one.
+    pacer: WakePacer,
 }
 
 /// Start a current-thread worker with no polling timer. It outlives refreshed control links.
@@ -124,6 +135,8 @@ pub(crate) fn start(
     underlay: watch::Receiver<bool>,
     stopped: watch::Receiver<bool>,
     report: Arc<Mutex<Option<ActiveRelay>>>,
+    wakes: broadcast::Sender<RelayWake>,
+    links: watch::Receiver<u64>,
 ) -> io::Result<std::thread::JoinHandle<()>> {
     let driver = Driver {
         engine: Engine(node),
@@ -136,6 +149,9 @@ pub(crate) fn start(
         paths: None,
         direct_answers: None,
         report,
+        wakes,
+        links,
+        pacer: WakePacer::default(),
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -157,6 +173,10 @@ impl Driver {
             } else {
                 None
             };
+            let owed = self
+                .pacer
+                .next_due(std::time::Instant::now())
+                .map(Instant::from_std);
             tokio::select! {
                 biased;
                 _ = stopped.changed() => break,
@@ -168,7 +188,12 @@ impl Driver {
                     if changed.is_err() { break; }
                     self.recheck_direct();
                 }
+                changed = self.links.changed() => {
+                    if changed.is_err() { break; }
+                    self.ask_again();
+                }
                 () = wake_at(next) => self.judge_due().await,
+                () = wake_at(owed) => self.send_owed_wake(),
             }
         }
         self.stop_paths(false).await;
@@ -218,8 +243,8 @@ impl Driver {
         }) else {
             return;
         };
-        let changed = self.desired != desired;
-        if changed {
+        let retargeted = self.desired != desired;
+        if retargeted {
             diag!(
                 "relay target {:?}",
                 desired.as_ref().map(|(name, _)| name.as_str())
@@ -230,6 +255,7 @@ impl Driver {
         }
         for node in changes.released {
             self.deadlines.remove(&node);
+            self.pacer.remove(node);
             if let Some(paths) = &self.paths {
                 paths.release(label(node)).await;
             }
@@ -241,7 +267,7 @@ impl Driver {
             return;
         }
         let now = Instant::now();
-        if changed {
+        if retargeted {
             for (&node, pair) in &mut self.schedule.pairs {
                 // A previous relay handshake cannot prove that the direct path works.
                 let relay_again = pair.relayed.take().is_some();
@@ -339,20 +365,89 @@ impl Driver {
             {
                 pair.relayed = Some(Reason::NoHandshake);
             }
+            if relayed.is_ok() {
+                self.pacer.push(node);
+            }
         }
+    }
+
+    /// Queue a wake again for every relayed pair that still waits for its link: a new
+    /// control link is up, and wakes sent before it went nowhere.
+    fn ask_again(&mut self) {
+        let Some(paths) = &self.paths else {
+            return;
+        };
+        for (&node, pair) in &self.schedule.pairs {
+            if pair.relayed.is_some() && paths.waiting(label(node)) {
+                self.pacer.push(node);
+            }
+        }
+    }
+
+    /// Send the next owed wake if its pair is still relayed and still waits.
+    fn send_owed_wake(&mut self) {
+        let Some(node) = self.pacer.pop(std::time::Instant::now()) else {
+            return;
+        };
+        let peer = self
+            .schedule
+            .pairs
+            .get(&node)
+            .filter(|pair| pair.relayed.is_some())
+            .map(|pair| pair.peer.clone());
+        let waiting = self
+            .paths
+            .as_ref()
+            .is_some_and(|paths| paths.waiting(label(node)));
+        if let Some(peer) = peer.filter(|_| waiting) {
+            self.wake(node, &peer);
+        }
+    }
+
+    /// Ask the server to wake `peer`'s end of the pair on the current relay. The wake
+    /// carries only the pair selector and the pair's session token for this relay, the
+    /// same values a host sends. The server checks the selector against its policy to find
+    /// the peer (`relay_wake::allowed_peer`); the session token is opaque to the server and
+    /// only the peer host checks it, against its own relays, before it asks for the pair.
+    fn wake(&self, node: NodeId, peer: &Peer) {
+        let Some((name, local)) = self.desired.as_ref() else {
+            return;
+        };
+        let key = active_peer_key(peer);
+        let session = self.engine.with_node(|engine| {
+            let secret = PairSecret::from_private(&engine.node.relay_private_key()?)?;
+            secret
+                .token(&key, name)
+                .map(|token| token.0)
+                .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+        });
+        let Ok(session) = session else {
+            return;
+        };
+        let wake = RelayWake {
+            pair: pair_selector(*local, key),
+            session,
+        };
+        // No control link means no receiver; the next link asks again (`ask_again`).
+        let sent = self.wakes.send(wake).is_ok();
+        diag!(
+            "peer {} asked to join the relay: {}",
+            node.0,
+            if sent { "sent" } else { "no link" }
+        );
     }
 
     /// Begin one HTTPS connection, using the same signer as the authenticated device link.
     fn begin_paths(&mut self) -> Option<Arc<RelayPaths>> {
         let (name, expected_key) = self.desired.as_ref()?;
         let joined = Arc::clone(&self.joined);
-        let carrier = TcpFallback {
-            open: Arc::clone(&self.open),
-            credentials: Arc::new(move || {
+        let carrier = TcpFallback::leaf(
+            Arc::clone(&self.open),
+            Arc::new(move || {
                 let identity = joined.identity.certified_key().map_err(io::Error::other)?;
                 ClientCredentials::with_signer(identity, vec![joined.ca.clone()])
             }),
-        };
+        );
         let (secret, port, probes) = self
             .engine
             .with_node(|node| {
@@ -434,7 +529,9 @@ mod tests {
         DevicePacketFlow, DevicePacketSettings, DevicePacketSettingsCompletion,
         DevicePacketSettingsOwner,
     };
-    use infraternal_mesh_node::{engine::node::Node, policy::model::Addresses};
+    use infraternal_mesh_node::{
+        engine::node::Node, enrolment::Enrolment, policy::model::Addresses,
+    };
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
     /// No-op settings callback so `Engine::direct_move` can be tested with a live `MobileNode`.
@@ -454,7 +551,7 @@ mod tests {
     /// by a live `MobileNode` rather than falling back to `Ok(None)` (#580, J1707 P1, J1716
     /// variant 12).
     #[test]
-    fn engine_overrides_direct_move_instead_of_returning_none() {
+    fn engine_overrides_direct_move_instead_of_returning_none() -> io::Result<()> {
         let peer = Peer {
             key: PublicKey([7; 32]),
             previous_key: None,
@@ -469,18 +566,21 @@ mod tests {
             side_port: false,
         };
         let disconnected = Engine(Weak::new());
-        let error = match disconnected.direct_move(&peer) {
-            Err(error) => error,
-            Ok(_) => panic!("direct_move must go through with_node, not default Ok(None)"),
+        let Err(error) = disconnected.direct_move(&peer) else {
+            panic!("direct_move must go through with_node, not default Ok(None)");
         };
         assert_eq!(error.kind(), io::ErrorKind::NotConnected);
 
         let dir = std::env::temp_dir().join(format!("mobile-relay-direct-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp state dir");
+        // The packet tunnel opens mesh state only for a verified enrollment, in a
+        // directory only its owner can open (0700).
+        std::fs::create_dir_all(&dir)?;
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        let enrolment = Enrolment::new(b"coordinator", "host", b"agent key");
         let (_stop_tx, stop_rx) = watch::channel(false);
         let (open, _ready) = DevicePacketFlow::prepare(Arc::new(DummySettings), stop_rx);
-        let node = Node::restore_with_open(&dir, None, || Ok(open)).expect("open mobile node");
+        let node = Node::restore_with_open(&dir, Some(&enrolment), || Ok(open))?;
         let slot = Arc::new(Mutex::new(Some(MobileNode {
             node,
             relay: None,
@@ -488,14 +588,13 @@ mod tests {
             directory: dir.clone(),
         })));
         let live = Engine(Arc::downgrade(&slot));
-        let mover = live
-            .direct_move(&peer)
-            .expect("live MobileNode direct_move succeeds");
+        let mover = live.direct_move(&peer)?;
         assert!(
             mover.is_some(),
             "Engine::direct_move must return Ok(Some(_)), not Ok(None)"
         );
         drop(slot);
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

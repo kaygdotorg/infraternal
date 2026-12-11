@@ -877,11 +877,11 @@ async fn bind(address: IpAddr, interface: String, userspace_filter: bool) -> Opt
     {
         Ok(Ok(port)) => Some(port),
         Ok(Err(error)) => {
-            eprintln!("Mesh SSH listener was not started: {error}");
+            infraternal_plugin_api::log_line!("Mesh SSH listener was not started: {error}");
             None
         }
         Err(error) => {
-            eprintln!("Mesh SSH listener worker failed: {error}");
+            infraternal_plugin_api::log_line!("Mesh SSH listener worker failed: {error}");
             None
         }
     }

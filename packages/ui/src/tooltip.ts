@@ -215,6 +215,12 @@ export interface ConfirmTipOptions {
   returnFocus?(): void;
   /** A card the confirmation must stay inside (a window), with the same 9 px inset the window's own overlays keep. */
   boundary?: HTMLElement | null;
+  /**
+   * Something the card must not cover, around its anchor: the whole row a switch belongs to, so the row's title and description
+   * stay readable while the question about them is open. The card opens below it, or above it when there is more room there; its
+   * tail still points at the anchor. Without it the card opens below or above the anchor itself.
+   */
+  avoid?: HTMLElement;
 }
 
 export interface ConfirmTipController { close(restoreFocus?: boolean): void }
@@ -393,9 +399,11 @@ export function mountConfirmTip(anchorOrNull: HTMLElement | null, options: Confi
     const minX = box.left, maxX = box.right - width;
     const minY = box.top, maxY = box.bottom - height;
     const left = Math.max(minX, Math.min(maxX, anchorRect.left + anchorRect.width / 2 - width / 2));
-    const below = box.bottom - anchorRect.bottom;
-    const side = below >= height + 18 || below >= anchorRect.top - box.top ? "bottom" : "top";
-    const top = Math.max(minY, Math.min(maxY, side === "bottom" ? anchorRect.bottom + 8 : anchorRect.top - height - 8));
+    // The card stays clear of `avoid` vertically (the row it is about); without it, of the anchor itself.
+    const clear = options.avoid?.isConnected ? options.avoid.getBoundingClientRect() : anchorRect;
+    const below = box.bottom - clear.bottom;
+    const side = below >= height + 18 || below >= clear.top - box.top ? "bottom" : "top";
+    const top = Math.max(minY, Math.min(maxY, side === "bottom" ? clear.bottom + 8 : clear.top - height - 8));
     tip.style.left = `${left}px`;
     tip.style.top = `${top}px`;
     const tail = Math.max(16, Math.min(width - 16, anchorRect.left + anchorRect.width / 2 - left));

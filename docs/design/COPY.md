@@ -78,11 +78,12 @@ Check every new or edited UI string against these eight rules before shipping:
    changes. Multi-step manual fallback instructions belong in Docs or a
    follow-up toast with a copyable command, not a 50-word confirmation block.
 7. **Consistent vocabulary.** Follow `CLAUDE.md` and `TASTE.md`:
-   - `infraternal agent` for the host daemon; `AI agent` for Claude/Codex/etc.
-     (never bare "agent" where it could be ambiguous).
-   - `host` is the one word for a computer a person manages, in the app, the
-     CLI and the docs (owner, 2026-12-07, J1958). Never `machine` for it.
-     Name hosts by their hostname, never internal IDs.
+   - `infraternal agent` for the daemon on a device; `AI agent` for
+     Claude/Codex/etc. (never bare "agent" where it could be ambiguous).
+   - `device` is the one word for a computer a person manages, in the app, the
+     CLI and the docs (owner, 2026-12-11, D469 as amended, #801). Never `host`
+     or `machine` for it in user copy; code names stay. Name devices by their
+     hostname, never internal IDs.
    - Sentence case for sentences, descriptions, error messages, and buttons.
 8. **No redundant captions or repeated labels.** Do not repeat a heading in a
    row, a button label in its hint, or a switch/choice default ("Default On",

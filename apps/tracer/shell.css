@@ -379,6 +379,21 @@
    Only the hidden attribute is seen: a block hidden by a class rule cannot be told apart by a selector, so pages hide with it. */
 .sh-content > .ui-kv .ui-kv-section + .ui-kv-section, .sh-content > :is(:is(.ui-kv, .ui-grouped-section, .ui-grouped-list), :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) + [hidden], :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) + [hidden] + [hidden]) + :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) { margin-top: var(--sh-group-gap); }
 :is(.sh-content, .sh-approval) > .ui-kv .ui-kv-row { min-height: var(--sh-row-one); align-content: center; padding-block: 0; }
+/* A field row (Secrets items) keeps the space a one-line row leaves around its line box above its first text and below its last,
+   so a value wrapped under its label, or a note, sits as far from the row's edges as one-line text does (#830). The shell sets
+   the cells' line height (--sh-lh-row), so the padding and the menu button's negative margins use it; packages/ui styles.css
+   has the same rules in the shared row's own tokens. */
+:is(.sh-content, .sh-approval) > .ui-kv .ui-field:not(.ui-field-edit) { padding-block: calc((var(--sh-row-one) - var(--sh-lh-row)) / 2); }
+:is(.sh-content, .sh-approval) > .ui-kv .ui-field-end > .ui-field-more { margin-block: calc((var(--sh-lh-row) - var(--ui-field-btn)) / 2); }
+/* In an item's field card (New login, Edit) every row keeps the same 0.25rem under its input as between its label and the input,
+   the item's Name row included, so no input sits on the divider below it (#830). The shell zeroes a row's block padding above. */
+:is(.sh-content, .sh-approval) > .ui-kv :is(.ui-kv-rows > .ui-item-name, .ui-field-edit) { padding-block-end: var(--sh-space-4); }
+/* A field that takes its own lines (a note) keeps the space of its one-line form (TASTE): its label's line starts, and its
+   value's last line ends, half a one-line row's slack from the row's edges. The label's press tint pad is drawn, not laid out
+   (packages/ui styles.css, `.ui-field .ui-kv-key > .ui-kv-text`), so the top needs nothing taken back for it. */
+:is(.sh-content, .sh-approval) > .ui-kv .ui-field[data-long] {
+  padding-block: calc((var(--sh-row-one) - var(--sh-lh-row)) / 2);
+}
 .sh-root .ui-row-card > .ui-kv-row { padding-inline: var(--sh-row-pad); }
 .sh-root .ui-kv-key, .sh-root .ui-kv-value { font-size: var(--ui-size-label); line-height: var(--sh-lh-row); }
 /* A value that copies on a press is pressed anywhere in its row's height (28 with a pointer, 44 on touch). */
@@ -390,6 +405,9 @@
 }
 .sh-content > .ui-kv[hidden] { display: none; }
 .sh-root .ui-row-card > .ui-setting { min-height: var(--sh-row-one); align-content: center; padding-block: 0; padding-inline: var(--sh-row-pad); }
+/* A switch row with a description: the title keeps its own one-line row, and the description under it needs room below before the card edge. */
+.sh-root .ui-row-card > .ui-setting[data-help="inside"] { padding-bottom: var(--sh-space-8); }
+.sh-root .ui-setting { --ui-setting-line: var(--sh-row-one); }
 .sh-root .ui-setting-title { min-height: var(--sh-row-one); font: var(--sh-type-row); }
 .sh-root .ui-setting-control { height: auto; }
 /* A segmented choice stays inside its row: a track of the control height holding smaller segments. */
@@ -420,6 +438,9 @@
 .sh-root[data-phone], .sh-root[data-phone] :is(.sh-main, .sh-strip, .sh-track, .sh-column, .ui-window, .ui-window-body, .sh-body, .sh-dock, .sh-compact-title) { touch-action: pan-y; }
 .sh-root[data-phone] .sh-content > * { min-width: 0; max-width: 100%; }
 :root[data-shell-phone], :root[data-shell-phone] body { overscroll-behavior-x: none; }
+/* A phone's notices stand above the dock (window bar and tab bar), never across it: the shared toast keeps its bottom-centre
+   place, lifted by the dock's measured height, the way the old phone layout lifts it above its card (#830). */
+:root[data-shell-phone] .terminal-screen[data-shell] > .ui-toast-stack { bottom: calc(var(--sh-dock-height, 8rem) + var(--sh-space-8) + var(--ui-toast-stack-offset, 0px)); }
 :root[data-shell-type], :root[data-shell-type] body { background: var(--bg); }
 
 /* Line icons keep one width at every size. */
@@ -626,7 +647,10 @@
   color: var(--fg);
 }
 .sh-step-item[data-state="done"] .sh-step-pill { color: var(--fg); }
-.sh-step-pill:disabled { opacity: 0.45; cursor: default; }
+/* A step that cannot be reached yet takes the shared disabled label colour (TASTE 56, #853), never an opacity fade, which put
+   its name at 2.1 to 2.9:1. On a solved glass window the disabled and secondary colours can land within a few hundredths of
+   each other, so the lower emphasis comes from the edge: a step that cannot be reached drops the hairline the others have. */
+.sh-step-pill:disabled { border-color: transparent; color: var(--ui-disabled-text); cursor: default; }
 .sh-step-pane { display: flex; flex-direction: column; gap: var(--sh-space-12); }
 .sh-picker-row {
   display: flex;
@@ -668,9 +692,13 @@
    progressive blur is too vertically long? can we reduce its length?"; it was 82 px, about two list rows, everywhere):
    - `--sh-row-top`, the gap above the words: 6 px, and 18 px only in an iPhone Safari tab (below).
    - `--sh-row-line`, the words' line: a 44 px touch target with a finger, a 36 px desktop control with a mouse (TASTE "Platform-sized controls").
-   - `--sh-band-tail`, how far the blur reaches below the words: 1.5 % of the viewport's height, between 6 and 20 px.
-   On a 900 px tall desktop window that is 6 + 36 + 13.5 = 55.5 px; on an iPhone 15 in Safari 59 + 18 + 44 + 12.8 = 134 px, of which the status bar is 59. */
-.sh-root[data-phone] { --sh-row-top: 0.375rem; --sh-row-line: 2.75rem; --sh-band-tail: clamp(0.375rem, 1.5svh, 1.25rem); --sh-row-h: calc(env(safe-area-inset-top) + var(--sh-row-top) + var(--sh-row-line)); }
+   - `--sh-band-h`, the band: it ends `--sh-band-gap` (8 px) under the words' em box, not under the row. The row's line is a touch target, so
+     its lower half-leading is empty; a band that ran to the row's end and a tail past it reached into the next row (kayg, 2026-12-10, R5:
+     "the blur band is still vertically long", #839). The em box is the line's middle plus half the words' size, a fixed place under the ink
+     that needs no measuring.
+   With a mouse that is 6 + (36 + 13) / 2 + 8 = 38.5 px; with a finger 6 + (44 + 17) / 2 + 8 = 44.5 px; on an iPhone 15 in Safari 59 + 18 + 30.5 + 8
+   = 115.5 px, of which the status bar is 59. The row itself keeps its size, so the words and the tap target do not move. */
+.sh-root[data-phone] { --sh-row-top: 0.375rem; --sh-row-line: 2.75rem; --sh-row-h: calc(env(safe-area-inset-top) + var(--sh-row-top) + var(--sh-row-line)); --sh-band-h: calc(env(safe-area-inset-top) + var(--sh-row-top) + (var(--sh-row-line) + var(--text-body)) / 2 + var(--sh-band-gap)); --sh-band-ramp: calc(var(--text-body) / 2 + var(--sh-band-gap)); }
 @media (pointer: fine) { .sh-root[data-phone] { --sh-row-line: 2.25rem; } }
 /* Why an iPhone Safari tab starts the row 1.125rem (18 px) below the safe area. Safari draws its own soft edge over the top of the page, and in a tab that edge
    reaches about 30 pt below the viewport's top (measured on the iPhone 17 Pro simulator: with our band removed the words at the top of the row still read grey; moved
@@ -680,9 +708,23 @@
 @supports (-webkit-touch-callout: none) { .sh-root[data-phone] { --sh-row-top: 1.125rem; } }
 @media (display-mode: standalone) { .sh-root[data-phone] { --sh-row-top: 0.375rem; } }
 .sh-root[data-phone] .sh-compact-title { position: absolute; top: 0; left: 0; z-index: calc(var(--z-content) + 2); display: block; box-sizing: border-box; width: 100%; height: var(--sh-row-h); margin: 0; padding: 0; border: 0; background: none; color: var(--fg); pointer-events: none; }
-.sh-root .sh-compact-title .sh-compact-band { inset: 0; z-index: 0; visibility: visible; --ui-edge-run: calc((var(--sh-row-h) + var(--sh-band-tail)) / 1.15); --ui-edge-blur: 4px; --ui-edge-wash: 0%; bottom: calc(-1 * var(--sh-band-tail)); } /* 4 px at the strongest and no wash of the page colour: nothing dims the content under the header (owner, 2026-12-06). The band reaches `--sh-band-tail` below the words so the blur starts just under them and fades out. */
+.sh-root .sh-compact-title .sh-compact-band { inset: 0 0 auto; z-index: 0; visibility: visible; height: var(--sh-band-h); --ui-edge-run: var(--sh-band-h); --ui-edge-blur: 4px; --ui-edge-wash: 0%; } /* 4 px at the strongest and no wash of the page colour: nothing dims the content under the header (owner, 2026-12-06). The band ends a short gap under the words (above), and its ramp fades out over that gap. */
 .sh-root .sh-compact-band::after { content: ""; }
 .sh-compact-band > i, .sh-compact-band::after { opacity: 0; transition: opacity var(--t-press) var(--ease-out); }
+/* The sticky band's ramp (#839, owner pick 2026-12-10, "this one"), the same on a phone's sticky row and under a desktop window's header,
+   whose band is just as short (frame.ts). The three layers (1/3, 1 and 4 px, from the shared edge) fade in up from the band's lower end,
+   so the blur grows smoothly toward the top with no step: the 4 px layer eases in over several stops so its fade has no visible line.
+   The stops are measured in `--sh-band-ramp`, the distance from the band's lower end up to the middle of the words, and keep the curve
+   kayg picked: it was drawn in % of a 62.8 px band whose words' middle stood at 55 %, so each stop here is that % / 55 of the ramp. So the
+   rows passing under the words are blurred about 3 px, not left crisp, and the 8 px under the words stays under 0.6 px at its lower end,
+   so the first row under the header reads sharp (TASTE 331). Nothing passes 4 px and no wash is added (TASTE 364).
+   Why not the % stops kept on the shorter band (#839, 2026-12-10): the words' middle falls to 38 % of it, where those stops blur under
+   2 px, and on an iPhone, whose band also holds the status bar, under 1 px. Anchored to the words, the curve stays put under them at
+   every size, and the part of the band above it, the status bar on an iPhone, keeps the full 4 px. The shared edge's run-based masks would
+   leave the 4 px layer above the words only, hence the band's own stops here. `shell-edge-band.spec.ts` measures these masks. */
+.sh-root .sh-compact-title .sh-compact-band > i:nth-child(1), .sh-root .sh-body > .ui-edge[data-side="top"] > i:nth-child(1) { -webkit-mask-image: linear-gradient(to top, rgb(0 0 0 / 0) calc(var(--sh-band-ramp) * 0), rgb(0 0 0 / 1) calc(var(--sh-band-ramp) * 0.4545)); mask-image: linear-gradient(to top, rgb(0 0 0 / 0) calc(var(--sh-band-ramp) * 0), rgb(0 0 0 / 1) calc(var(--sh-band-ramp) * 0.4545)); }
+.sh-root .sh-compact-title .sh-compact-band > i:nth-child(2), .sh-root .sh-body > .ui-edge[data-side="top"] > i:nth-child(2) { -webkit-mask-image: linear-gradient(to top, rgb(0 0 0 / 0) calc(var(--sh-band-ramp) * 0.0909), rgb(0 0 0 / 1) calc(var(--sh-band-ramp) * 0.7273)); mask-image: linear-gradient(to top, rgb(0 0 0 / 0) calc(var(--sh-band-ramp) * 0.0909), rgb(0 0 0 / 1) calc(var(--sh-band-ramp) * 0.7273)); }
+.sh-root .sh-compact-title .sh-compact-band > i:nth-child(3), .sh-root .sh-body > .ui-edge[data-side="top"] > i:nth-child(3) { -webkit-mask-image: linear-gradient(to top, rgb(0 0 0 / 0) calc(var(--sh-band-ramp) * 0.2727), rgb(0 0 0 / 0.25) calc(var(--sh-band-ramp) * 0.5455), rgb(0 0 0 / 0.55) calc(var(--sh-band-ramp) * 0.8182), rgb(0 0 0 / 0.8) calc(var(--sh-band-ramp) * 1.0909), rgb(0 0 0 / 0.95) calc(var(--sh-band-ramp) * 1.3636), rgb(0 0 0 / 1) calc(var(--sh-band-ramp) * 1.6)); mask-image: linear-gradient(to top, rgb(0 0 0 / 0) calc(var(--sh-band-ramp) * 0.2727), rgb(0 0 0 / 0.25) calc(var(--sh-band-ramp) * 0.5455), rgb(0 0 0 / 0.55) calc(var(--sh-band-ramp) * 0.8182), rgb(0 0 0 / 0.8) calc(var(--sh-band-ramp) * 1.0909), rgb(0 0 0 / 0.95) calc(var(--sh-band-ramp) * 1.3636), rgb(0 0 0 / 1) calc(var(--sh-band-ramp) * 1.6)); }
 .sh-compact-title[data-on] .sh-compact-band > i, .sh-compact-title[data-on] .sh-compact-band::after { opacity: 1; }
 .sh-compact-text { position: relative; z-index: 1; display: block; box-sizing: border-box; height: 100%; padding: calc(env(safe-area-inset-top) + var(--sh-row-top)) var(--sh-inset) 0; font: 600 var(--text-body)/var(--sh-row-line) var(--sh-heading-font, var(--font-ui)); letter-spacing: var(--ui-tracking); text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0; transition: opacity var(--t-press) var(--ease-out); }
 .sh-compact-title[data-on] .sh-compact-text { opacity: 1; }

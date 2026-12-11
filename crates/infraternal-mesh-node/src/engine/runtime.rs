@@ -2202,7 +2202,7 @@ pub async fn run_worker<H: HostNet>(
                     .rehandshake_configured(round.number, round.silent_since, &mut memory)
                     .await;
                 round.asked = Some(memory.asked());
-                eprintln!(
+                infraternal_plugin_api::log_line!(
                     "mesh recovery round={} wakes={} waited_ms={} asked={}",
                     round.number, round.wakes, round.waited_ms, asked_count
                 );
@@ -2961,7 +2961,7 @@ mod relay_tests {
     async fn refresh_dns_reapplies_host_dns_for_active_snapshot() {
         let peer_key = [11_u8; 32];
         let peer = Peer {
-            key: peer_key,
+            key: infraternal_mesh::model::PublicKey(peer_key),
             previous_key: None,
             previous_active: false,
             addresses: Addresses {

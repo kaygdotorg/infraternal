@@ -4,8 +4,8 @@ use super::{
     BACKOFF, BACKOFF_MAX, BACKOFF_RECENT_MAX, BACKOFF_WITH_STANDBY_MAX, CONNECT,
     CONNECT_BEFORE_TCP, CONNECT_RECENT, Dialed, Event, Live, MAX_CONNECTED_RELAYS,
     MOBILE_BACKOFF_MAX, Peer, RECENT_HEALTH, RelaySpec, STALE_WINDOW, Session, SessionNotices,
-    Shared, carry, emit, inbound, live, lock, millis, read, request_everywhere, resolve_udp,
-    rotation, settle, slots, stale, stale_backoff, watch_relay_mtu, write,
+    Shared, StreamAuth, carry, emit, inbound, live, lock, millis, read, request_everywhere,
+    resolve_udp, rotation, settle, slots, stale, stale_backoff, watch_relay_mtu, write,
 };
 use infraternal_plugin_relay::{client::Client, stream, wire::Notice};
 use std::{
@@ -411,11 +411,17 @@ async fn connect(
     }
     let fallback = fallback?;
     let registration = shared.https_registrations.acquire(&spec.name).await;
-    let credentials = (fallback.credentials)().ok()?;
-    let (client, notices) =
-        stream::Client::connect_with_signer(&fallback.open, credentials, &spec.name, CONNECT)
+    let (client, notices) = match &fallback.auth {
+        StreamAuth::Leaf(credentials) => {
+            let credentials = credentials().ok()?;
+            stream::Client::connect_with_signer(&fallback.open, credentials, &spec.name, CONNECT)
+                .await
+                .ok()?
+        }
+        StreamAuth::OwnRelay => stream::Client::connect_own_relay(&fallback.open, CONNECT)
             .await
-            .ok()?;
+            .ok()?,
+    };
     Some(Connected {
         client: Session::Tcp(client),
         notices: SessionNotices::Tcp(notices),

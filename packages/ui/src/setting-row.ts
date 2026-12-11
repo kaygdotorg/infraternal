@@ -60,6 +60,12 @@ export interface SettingRowOptions {
    */
   help?: "inside";
   /**
+   * The control is drawn but cannot change right now, for a reason outside the row (the host it acts on is offline). The row's
+   * help must say why: a control that looks dead without a reason is a bug (TASTE "No control looks dead without a reason").
+   * Switch rows only; `setDisabled` changes it later.
+   */
+  disabled?: boolean;
+  /**
    * Called with a valid new value after it is saved. A store that can say no (a server) returns a promise: when it resolves to a
    * sentence, or fails, the row puts the previous value back and shows the sentence as a refusal, so the screen never keeps a
    * value that was not stored.
@@ -77,6 +83,8 @@ export interface SettingRow {
   set(value: SettingValue): void;
   /** Quiet highlight that fades: how ⌘K shows which row it jumped to. */
   found(): void;
+  /** Lets a switch row's control change again, or stops it (see `SettingRowOptions.disabled`). Other kinds ignore it. */
+  setDisabled(disabled: boolean): void;
   dispose(): void;
 }
 
@@ -174,6 +182,8 @@ export function createSettingRow(options: SettingRowOptions): SettingRow {
   /** The control puts `value` on screen without saving it. */
   let paintControl: (value: SettingValue) => void;
   let input: HTMLInputElement | undefined;
+  /** The switch's checkbox, for `setDisabled`; undefined for every other kind. */
+  let switchBox: HTMLInputElement | undefined;
 
   const paintReset = (): void => {
     const changed = saved !== defaultValue(spec);
@@ -245,6 +255,8 @@ export function createSettingRow(options: SettingRowOptions): SettingRow {
     box.setAttribute("aria-label", options.title);
     box.setAttribute("aria-describedby", `ui-setting-${n}-explain`);
     const toggle: UiSwitch = enhanceSwitch(box);
+    box.disabled = options.disabled === true;
+    switchBox = box;
     control.prepend(label);
     paintControl = (value) => toggle.set(value === true);
     const onChange = (): void => save(box.checked);
@@ -274,6 +286,7 @@ export function createSettingRow(options: SettingRowOptions): SettingRow {
     value: () => saved,
     set(value) { saved = value; show(); },
     found,
+    setDisabled(disabled) { if (switchBox) switchBox.disabled = disabled; },
     dispose() {
       window.clearTimeout(foundTimer);
       stopFit?.();

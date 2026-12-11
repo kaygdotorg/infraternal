@@ -51,6 +51,13 @@ export interface MountedView {
   setActive?(active: boolean): void;
   setCapture?(active: boolean): void;
   setVisible?(visible: boolean): void;
+  /**
+   * For a list: its choice, the page of one of its rows. `open` is true while that page shows in a window beside the list; false
+   * when it is only the last one shown (closed, or left with Back on a phone), or `target` is undefined when there has been none.
+   * The shell calls it once the view is mounted and again whenever that changes. A list fills the row only while `open`, so it
+   * never marks a row whose page is gone, and keeps the keys on the row either way, so Tab and the arrows go on from there.
+   */
+  setChosen?(target: WindowTarget | undefined, open: boolean): void;
   focus?(): void;
   dispose(): void;
 }
@@ -68,6 +75,11 @@ export interface WindowDefinition {
   readonly order?: number;
   /** The list whose choice this shows: its row opens the list as well, with this beside it. */
   readonly list?: string;
+  /**
+   * The reference of that list for a choice `ref`, when the list itself is one of several (a vault's items list belongs to one
+   * vault, so the item `personal/mail` shows beside the list `personal`). Without it the list is the section's only one (ref "").
+   */
+  listRef?(ref: string): string;
   /** The page a wide screen opens for the section's own name. Without one, the section's root page opens. */
   readonly landing?: boolean;
   /** A page that only a phone offers (its tab bar's own choices). */

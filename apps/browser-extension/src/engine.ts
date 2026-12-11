@@ -1,21 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-/** The target-machine tunnel owns mesh admission and supplies the ordinary terminal mux socket. */
-import type { PeerSocket } from "./peer";
+/**
+ * The worker's terminal opener, wired to the real network, the browser-peer package and the packaged WASM (#784 U7a).
+ * How an open works, and why, is in `opener.ts`. This module only supplies the real dependencies, so the worker's tests
+ * can replace it whole.
+ */
+import { FirstPins, openMeshPeerSocket } from "../../../packages/browser-peer/src/index";
+import { createOpener, type OpenExtensionPeer } from "./opener";
+
+export type { OpenExtensionPeer, OpenTerminal, Prove } from "./opener";
+
+/** The host keys this worker pinned, kept for its whole life so a reconnect needs no new pin (Q-EXT3). */
+const pins = new FirstPins();
 
 /**
- * An opener must abort any pending fetch or relay handshake, close an in-flight
- * relay socket, and release its keys when the signal fires. It may resolve only
- * once the authenticated target machine tunnel can carry mux frames.
+ * The worker's opener: the network fetch, the browser-peer package and the WASM packaged next to the worker
+ * (`build.ts` names it `infraternal_browser_peer_bg.wasm`). The WASM address is resolved against the worker's own
+ * address, so this module needs no extension API.
  */
-export type OpenExtensionPeer = (
-  origin: string,
-  ticket: string,
-  prove: (requestBody: string) => Promise<string>,
-  signal: AbortSignal,
-) => Promise<PeerSocket>;
-
-/** Refuse extension admission while the independently reviewed target-machine transport is absent. */
-export const openExtensionPeer: OpenExtensionPeer = async (_origin, _ticket, _prove, signal) => {
-  signal.throwIfAborted();
-  throw new Error("Browser extension connection unavailable");
-};
+export const openExtensionPeer: OpenExtensionPeer = (origin, open, prove, signal) =>
+  createOpener({
+    fetch: globalThis.fetch.bind(globalThis),
+    openSocket: openMeshPeerSocket,
+    pins,
+    wasmUrl: new URL("infraternal_browser_peer_bg.wasm", globalThis.location?.href ?? "about:blank").toString(),
+  })(origin, open, prove, signal);

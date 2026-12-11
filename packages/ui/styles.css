@@ -172,11 +172,15 @@
   transition: var(--ui-button-transition, transform var(--t-press) var(--ease-out), background-color var(--ui-tint-time) var(--ease-out), color var(--ui-tint-time) var(--ease-out));
 }
 /* A pair sizes to each label, then wraps a whole button when the row runs out of room. Text stays on one line. The secondary
-   action gets the shared visible outline and a quiet fill, so it reads as a button beside a filled primary action. */
+   action gets the shared visible outline and a quiet fill, so it reads as a button beside a filled primary action.
+   Every button of a pair has the same 1 px border, transparent on the filled one (its fill runs under it), so both kinds
+   have one border box: the icon and the label start the same distance from the outer edge, and the same label makes the
+   same width. Without it the outline pushed the outlined button's content 1 px further in on each side ("alignment,
+   come on!", owner, 2026-12-10, #580). */
 .ui-button-pair { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ui-button-pair-gap, 0.5rem); }
-.ui-button-pair > .ui-button[data-button] { box-sizing: border-box; flex: 0 0 auto; min-width: max-content; max-width: 100%; white-space: nowrap; }
+.ui-button-pair > .ui-button[data-button] { box-sizing: border-box; flex: 0 0 auto; min-width: max-content; max-width: 100%; white-space: nowrap; border: 1px solid transparent; }
 .ui-button-pair > .ui-button[data-button="secondary"] {
-  border: 1px solid var(--ui-button-outline, var(--fg-2, var(--fg)));
+  border-color: var(--ui-button-outline, var(--fg-2, var(--fg)));
   background: var(--ui-button-secondary-background, color-mix(in oklab, var(--fg) 6%, transparent));
   color: var(--ui-button-color, var(--fg));
 }
@@ -190,9 +194,12 @@
    `text-box` keeps today's layout. */
 .ui-button[data-button] > span { text-box: trim-both cap alphabetic; }
 .ui-button[data-button]:active:not(:disabled) { transform: scale(var(--ui-press-scale)); }
-.ui-button[data-button]:disabled { cursor: default; }
-/* Lower emphasis comes from the quiet fill. The label keeps the normal text contrast line over that opaque fill, including on glass. */
-.ui-button[data-button="primary"]:disabled { background: var(--ui-button-disabled-background, color-mix(in oklab, var(--fg) 12%, var(--bg))); color: var(--ui-button-disabled-color, var(--fg)); }
+/* Disabled buttons read the three disabled tokens, declared in the tokens region below (TASTE 56, #853). */
+.ui-button[data-button]:disabled { cursor: default; color: var(--ui-disabled-text); }
+/* A filled primary loses its fill and takes an edge. The edge is an inset shadow, not a border, so
+   the button keeps its size when it turns on or off. */
+.ui-button[data-button="primary"]:disabled { background: var(--ui-disabled-fill); box-shadow: inset 0 0 0 1px var(--ui-disabled-edge); }
+.ui-button-pair > .ui-button[data-button="secondary"]:disabled { border-color: var(--ui-disabled-edge); background: var(--ui-disabled-fill); }
 @media (hover: hover) and (pointer: fine) { .ui-button[data-button="secondary"]:hover:not(:disabled) { color: var(--ui-button-hover-color, var(--fg)); } }
 .ui-source-icon { display: block; width: var(--ui-icon); height: var(--ui-icon); flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 
@@ -561,6 +568,29 @@
 }
 @media (pointer: coarse) {
   :root { --ui-control-h: 2.75rem; --ui-icon: 1.125rem; --ui-size-body: 0.9375rem; --ui-size-button: 0.9375rem; --ui-size-eyebrow: 0.8125rem; --ui-size-title: 1.375rem; --text-body: var(--ui-size-body); --text-secondary: var(--ui-size-body); --text-caption: var(--ui-size-label); --text-input: 1rem; /* ui-literal: D372, iOS never zooms at 16 px */ }
+}
+/* The disabled state of every button (TASTE 56, #671, #853). A disabled label is text, so it keeps 4.5:1 on page, card and
+   glass, and the button's edge keeps 3:1 against what is around it. Lower emphasis comes from colour, fill and edge only: the
+   element is never dimmed by `opacity`, which faded the label to 2.5:1 and, over glass, let the backdrop show through the
+   glyphs. Never blur or glow either (TASTE 58).
+   The three tokens are declared on the disabled element itself, not on the root: a glass surface redeclares `--fg-2` and
+   `--fg-3` with the solver's answer for its own fill (glass-rules.on-demand.ts), and a token computed on the root would keep
+   the page's colours inside the glass.
+   - `--ui-disabled-text` is the label: the second text colour, held at 4.5:1 on the page and card by the theme audit and on
+     glass by the solver.
+   - `--ui-disabled-fill` is no fill. The second text colour sits close to 4.5:1 in many themes, and even a 6% wash of the
+     text colour under it took 11 of the 28 themes below the line (everforest-dark on its card: 3.93:1).
+   - `--ui-disabled-edge` is the third text colour, at least 4.5:1 on every surface, so a 1 px edge clears the 3:1 control line.
+   A button in a stylesheet of its own (an app's) reads these tokens; it never picks a colour for its disabled state. The block
+   is in this shared region so the pages built from it (the browser extension's sign-in card) have the tokens too.
+   The tokens are also declared under `[aria-disabled="true"]` for custom controls that stay focusable while unavailable and
+   style themselves (the keybar's canvas keys, `.keybar button[data-disabled]` in the tracer's style.css). The button rules
+   (`.ui-button`, `.ui-btn`, `.auth-primary`, step pills) match `:disabled` only: every button the product turns off gets the
+   `disabled` attribute, and a button marked only with `aria-disabled` would keep its enabled look and hover. */
+:is(:disabled, [aria-disabled="true"]) {
+  --ui-disabled-text: var(--fg-2, var(--fg));
+  --ui-disabled-fill: transparent;
+  --ui-disabled-edge: var(--fg-3, var(--fg-2, var(--fg)));
 }
 /* } @shared tokens */
 
@@ -1382,22 +1412,34 @@
    own, and never upper-cases a name (a heading's eyebrow style does not reach it) (TASTE "Chips match their text", #580).
 
    Icon, one rule for every kind: the drawn part of the icon is as big as the text's capitals (its longer side is `1cap`,
-   so a wide mark matches a tall one) and its centre sits half a cap above the baseline, the text's optical centre. The
-   stroked glyphs fit an 18-unit square of their 24 (stroke included), so their box is 4/3 cap; an operating-system mark
-   reaches the edges of its 24, so `.ui-entity-mark` insets it by 1/6 cap each side to draw the same size. The icon sits on the baseline with the name, then drops 1/6 cap, the part of its box
-   below the drawn capitals. Centring on the line box instead (`align-items: center`) misses by up to 2 px, because a
-   font's ascent and descent are not equal. The `em` values are the fallback for a browser without the `cap` unit.
+   so a wide mark matches a tall one). The stroked glyphs fit an 18-unit square of their 24 (stroke included), so their
+   box is 4/3 cap; an operating-system mark reaches the edges of its 24, so `.ui-entity-mark` insets it by 1/6 cap each
+   side to draw the same size. Either way the drawn part sits in the middle of the box, so centring the box on the pill
+   (`align-self: center`) centres the ink: as much space above it as below, inside the pill (TASTE "A chip's glyph is
+   centred on the pill by its ink.", kayg 2026-12-10, #863). Placing it from the text's baseline instead (half a cap
+   above it) left the ink 1 px high in a 13 px chip, 3 px above and 5 below, because the pill's line box is not centred
+   on the capitals. The name stays on the baseline, so the chip still sits on the sentence's baseline.
+
+   Whole pixels: the browser paints the pill's background and the glyph each at a whole CSS pixel, rounding each on its
+   own. With a 17.55 px pill and a 12.64 px glyph box the two roundings drift apart by up to half a pixel, so the same
+   rule drew a centred glyph on one line and a glyph 0.67 px high on the next (#863, measured from pixels). So the pill
+   is a whole number of pixels tall (`round(1.35em, 1px)`), and the glyph box is that height less a whole number of
+   pixels on each side; the pill and the glyph then round together wherever the chip falls. The glyph stays within a
+   few percent of 4/3 cap. The plain values before each `round()` are the fallback for a browser without it (or without
+   the `cap` unit), which keeps the half-pixel drift but nothing worse.
    The rules are `.ui-entity > svg.…` on purpose: a container's own `.x svg { width: … }` (the sign-in card, the terminal
    screen) used to outrank a single class and resize the mark to 22 px (#580). */
 .ui-entity {
   display: inline-flex; align-items: baseline; gap: 0.3em; box-sizing: border-box; max-width: 100%; padding: 0 0.55em 0 0.45em;
-  border-radius: var(--r-pill); font-family: var(--font-ui, inherit); font-weight: inherit; line-height: 1.35; white-space: nowrap;
+  border-radius: var(--r-pill); font-family: var(--font-ui, inherit); font-weight: inherit; line-height: 1.35; line-height: round(1.35em, 1px); white-space: nowrap;
   text-shadow: none; text-transform: none; vertical-align: baseline; letter-spacing: 0; transition: none; animation: none;
 }
 .ui-entity-name { min-width: 0; align-self: baseline; overflow: clip; text-overflow: ellipsis; }
 .ui-entity > svg.ui-entity-glyph {
-  position: relative; top: 0.12em; top: calc(1cap / 6); flex: none; align-self: baseline; box-sizing: border-box;
+  flex: none; align-self: center; box-sizing: border-box;
   width: 0.95em; height: 0.95em; width: calc(4cap / 3); height: calc(4cap / 3); padding: 0; margin: 0;
+  width: calc(round(1.35em, 1px) - 2 * round((round(1.35em, 1px) - 4cap / 3) / 2, 1px));
+  height: calc(round(1.35em, 1px) - 2 * round((round(1.35em, 1px) - 4cap / 3) / 2, 1px));
   fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;
 }
 .ui-entity > svg.ui-entity-glyph.ui-entity-fill { fill: currentColor; stroke: none; }
@@ -1555,7 +1597,7 @@
    leave the name a sliver. The field and Reset share one centre line, and Reset keeps its place when it fades, so the field
    never moves when the value changes. */
 .ui-setting-list { display: grid; margin: 0; padding: 0; }
-.ui-setting { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; padding: 0.5rem 0 0.75rem; }
+.ui-setting { --ui-setting-line: var(--ui-control-h, 1.875rem); display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; padding: 0.5rem 0 0.75rem; }
 .ui-setting + .ui-setting { border-top: 1px solid var(--line); }
 .ui-row-card > .ui-setting { padding-inline: 0.75rem; }
 .ui-row-card > .ui-setting + .ui-setting { border-top: 0; }
@@ -1569,19 +1611,22 @@
 .ui-setting[data-layout="inline"][data-stacked] .ui-setting-control { grid-column: 1; grid-row: 2; justify-self: start; width: max-content; }
 .ui-setting[data-layout="inline"][data-stacked] .ui-setting-refusal { grid-row: 3; }
 /* Help inside the row (setting-row.ts, help: "inside"; every switch row): title and help on the left, the control on the right,
-   centred on both. From J1752c's shared row (6b0a8cf71). Narrow (data-stacked), the control stays on the title's line and the help
+   on the title's first line (the help only makes the row taller). From J1752c's shared row (6b0a8cf71). Narrow (data-stacked), the control stays on the title's line and the help
    runs the whole width under both: never a control under its help (owner, 2026-12-08). */
 .ui-setting[data-layout="inline"][data-help="inside"] { padding-block: 0.5rem; row-gap: 0.125rem; }
-.ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-title { min-height: 0; white-space: normal; }
+.ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-title { min-height: var(--ui-setting-line); white-space: normal; }
 .ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-explain { grid-column: 1; grid-row: 2; }
 .ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-explain:empty { display: none; }
-.ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-control { grid-row: 1 / span 2; align-self: center; }
+/* The control belongs to the title's line, not to the title and help together: its centre is the centre of the title's first line, and the help
+   under the title only makes the row taller (owner, 2026-12-09: "the toggle should be aligned to the toggle name and the description should
+   extend the row vertically"). The control's box is one title line high, so a switch in it is centred on that line. */
+.ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-control { grid-row: 1; align-self: start; height: var(--ui-setting-line); margin-block: 0; }
 .ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-refusal { grid-row: 3; }
 .ui-setting[data-layout="inline"][data-help="inside"][data-stacked] { grid-template-columns: minmax(0, 1fr) auto; padding-block: 0.5rem; row-gap: 0.125rem; }
 .ui-setting[data-layout="inline"][data-help="inside"][data-stacked] .ui-setting-control { grid-column: 2; grid-row: 1; justify-self: end; width: auto; }
 .ui-setting[data-layout="inline"][data-help="inside"][data-stacked] .ui-setting-explain { grid-column: 1 / -1; }
 .ui-setting-names { display: contents; }
-.ui-setting-title { grid-row: 1; display: flex; align-items: center; min-width: 0; min-height: var(--ui-control-h, 1.875rem); color: var(--fg); font: var(--ui-type-label); font-weight: var(--fw-label, 500); letter-spacing: var(--ui-tracking); line-height: normal; }
+.ui-setting-title { grid-row: 1; display: flex; align-items: center; min-width: 0; min-height: var(--ui-setting-line); color: var(--fg); font: var(--ui-type-label); font-weight: var(--fw-label, 500); letter-spacing: var(--ui-tracking); line-height: normal; }
 .ui-setting-explain { grid-row: 2; color: var(--ui-text-secondary); font-size: var(--text-secondary); font-weight: var(--fw-secondary, 400); line-height: 1.4; letter-spacing: var(--ui-tracking); text-wrap: pretty; font-variant-ligatures: none; }
 .ui-setting-control { grid-row: 3; display: flex; align-items: center; gap: 0.25rem; margin: 0.375rem 0 0.25rem; height: var(--ui-control-h, 1.875rem); }
 .ui-setting-caption { grid-row: 4; color: var(--fg-3); font-size: var(--text-caption); font-weight: var(--fw-secondary, 400); line-height: 1.4; letter-spacing: var(--ui-tracking); }
@@ -1746,42 +1791,90 @@
 /* ---- Secrets item fields (D455): item-fields.ts, field-view.ts, otp-ring.ts ------------------------------------------------ */
 /* A field row is a fact row with a menu button at its end. The button shows on hover and keyboard focus; a touch screen has no
    hover, so it is always there, and on a touch screen it is the full 44 px target itself (J1911: 36 px buttons were missed). */
-.ui-fields { --ui-field-btn: 1.75rem; }
-@media (pointer: coarse) { .ui-fields { --ui-field-btn: 2.75rem; } }
-.ui-field { align-items: center; }
-.ui-field-end { display: flex; align-items: center; gap: 0.375rem; min-width: 0; margin-inline-start: auto; }
-.ui-field-end > .ui-kv-value { min-width: 0; text-align: end; }
+/* An item's name row on its own (New vault's name) has the same field height as the field card, so it holds the token too. */
+.ui-fields, .ui-item-name { --ui-field-btn: 1.75rem; }
+@media (pointer: coarse) { .ui-fields, .ui-item-name { --ui-field-btn: 2.75rem; } }
+/* A value trails its label while both fit and starts on its own line at the label's left edge when it does not (TASTE
+   "Key/value rows"). The gap between them is a spacer, not `column-gap`: it is at least 1rem and takes nearly all the free
+   space on the label's line (its grow factor dwarfs the value's), so a value that fits ends at the right. A value too long
+   for that line wraps to a line of its own, where the spacer is not, so it starts at the left and grows across the line, and
+   its menu button still ends at the row's edge. An auto margin and end-aligned text did the first half only: a wrapped value
+   was pushed right, its lines ragged on the left (#830). Measuring each row in script was the rejected alternative: it
+   would have to rerun on every resize and font load, which the browser's own line breaking already does. */
+.ui-field { align-items: center; column-gap: 0; }
+/* Every field row has the same space above its first text and below its last, one row or three: the block padding is what a
+   one-line row's centring leaves around its line box, (row height - 1lh) / 2. Edit rows have their own layout and keep it. A wrapped value and a note then sit as far from
+   the row's edges as a one-line row's text does, where before they had 5 px above and 2 px below (#830). The row gap sets
+   the label-to-value distance of a wrapped value and a note alike (about 8 px of space between the words). */
+.ui-field:not(.ui-field-edit) { padding-block: calc((var(--ui-control-h) - 1lh) / 2); row-gap: 0.375rem; }
+/* The label's highlight padding is drawn, not laid out, as in the value cell: the key is a grid, which lays its text span out
+   as a block, so without this its 4 px highlight padding made the label's line 8 px taller than the value's. */
+.ui-field .ui-kv-key > .ui-kv-text { margin-block: -0.25rem; }
+/* The menu button is taller than a line of text on a touch screen (44 px). Its negative block margins keep it out of the line's
+   height, so a value under its label sits one row gap under it, not centred in a 44 px line (19 px down, 12 px of slack below);
+   the button stays centred on its value and its full target overlaps the row's padding. */
+.ui-field-end > .ui-field-more { margin-block: calc(var(--ui-field-btn) / -2 + 0.5lh); }
+/* The spacer between a label and a value that trails it. Only a fact row is a flex line; an edit row is a grid, where this would
+   be one more (empty) grid row and add a row gap under the input (#830). */
+.ui-field:not(.ui-field-edit)::before { content: ""; order: 1; flex: 1000000 0 1rem; }
+.ui-field-end { order: 2; flex: 1 1 auto; display: flex; align-items: center; gap: 0.375rem; min-width: 0; }
+.ui-field-end > .ui-kv-value { flex: 1 1 auto; min-width: 0; text-align: start; }
 .ui-field .ui-kv-value .ui-kv-text { overflow-wrap: anywhere; }
 .ui-field .ui-kv-text[data-mono] { font-family: var(--font-mono, ui-monospace, monospace); font-variant-numeric: slashed-zero tabular-nums; }
 .ui-field .ui-kv-text[data-mono="masked"] { letter-spacing: 0.08em; color: var(--ui-text-secondary); }
-.ui-field .ui-kv-text[data-mono="code"] { font-size: 1.0625em; font-weight: var(--fw-label, 600); letter-spacing: 0.04em; }
+/* The code is a little larger than the row's text; `line-height: 1` keeps it from making its line, and so its row, a pixel
+   taller than the others. */
+.ui-field .ui-kv-text[data-mono="code"] { font-size: 1.0625em; font-weight: var(--fw-label, 600); letter-spacing: 0.04em; line-height: 1; }
 .ui-field .ui-kv-text[data-kind="url"] { color: var(--accent); }
-.ui-field[data-long] { flex-direction: column; align-items: stretch; padding-block: 0.5rem; }
+/* A long field is one column: label, then its value under it at the same left edge. `nowrap` keeps it one flex line, because the
+   key/value row wraps and centres its lines (`align-content: center`), which drew a wrapped column as a narrow line in the
+   middle of the row, its label indented away from the other labels (#830). Its block padding is every field row's (above). */
+.ui-field[data-long] { flex-direction: column; flex-wrap: nowrap; align-items: stretch; }
 .ui-field[data-long] > .ui-field-end { margin-inline-start: 0; align-items: flex-start; }
 .ui-field[data-long] > .ui-field-end > .ui-kv-value { flex: 1; text-align: start; }
 .ui-field[data-long] .ui-kv-text[data-kind="note"] { white-space: pre-wrap; }
-.ui-field-file-size { margin-inline-start: 0.5rem; color: var(--fg-3); }
-.ui-field-more, .ui-field-grip, .ui-field-delete {
+/* A long field is a column: the spacer between label and value would be a 1rem empty line in it. */
+.ui-field[data-long]::before { content: none; }
+/* A size is one short fact ("1.7 KB"): it may follow the name onto a new line but never splits there (TASTE "Key/value rows"). */
+.ui-field-file-size { margin-inline-start: 0.5rem; color: var(--fg-3); white-space: nowrap; }
+.ui-field-more, .ui-field-delete {
   position: relative; flex: none; display: grid; place-items: center; inline-size: var(--ui-field-btn); block-size: var(--ui-field-btn);
   margin: 0; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--fg-3); cursor: pointer;
   transition: background-color var(--ui-tint-time) var(--ease-out), color var(--ui-tint-time) var(--ease-out), opacity var(--t-press) var(--ease-out), transform var(--t-press) var(--ease-out);
   -webkit-tap-highlight-color: transparent;
 }
-.ui-field-more::after, .ui-field-grip::after, .ui-field-delete::after { content: ""; position: absolute; inset: calc((var(--ui-field-btn) - 2.75rem) / 2); }
-.ui-field-more svg, .ui-field-grip svg, .ui-field-delete svg, .ui-field-add svg { inline-size: var(--ui-icon-sm, 0.875rem); block-size: var(--ui-icon-sm, 0.875rem); fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.ui-field-more::after, .ui-field-delete::after { content: ""; position: absolute; inset: calc((var(--ui-field-btn) - 2.75rem) / 2); }
+.ui-field-more svg, .ui-field-delete svg, .ui-field-add svg { inline-size: var(--ui-icon-sm, 0.875rem); block-size: var(--ui-icon-sm, 0.875rem); fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .ui-field-more:active, .ui-field-delete:active { transform: scale(var(--ui-press-scale-soft, 0.96)); }
 .ui-field-more { opacity: 0; }
 .ui-field:hover .ui-field-more, .ui-field:focus-within .ui-field-more, .ui-field-more[aria-expanded="true"] { opacity: 1; }
 @media (hover: none) { .ui-field-more { opacity: 1; } }
-@media (hover: hover) { .ui-field-more:hover, .ui-field-grip:hover, .ui-field-delete:hover { background: var(--hover); color: var(--fg); } .ui-field-delete:hover { color: var(--danger); } }
+@media (hover: hover) { .ui-field-more:hover, .ui-field-delete:hover { background: var(--hover); color: var(--fg); } .ui-field-delete:hover { color: var(--danger); } }
 .ui-otp-ring { flex: none; inline-size: 1.25rem; block-size: 1.25rem; }
 .ui-otp-track, .ui-otp-arc { fill: none; stroke-width: 2.25; }
 .ui-otp-track { stroke: var(--line); }
 .ui-otp-arc { stroke: var(--accent); stroke-linecap: butt; }
-/* Editing: a grip, a name over a value, and a delete button on one row. The name sits over the value so a narrow screen has the same rows. */
-.ui-field-edit { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0.25rem 0.375rem; align-items: center; padding-block: 0.5rem; padding-inline: 0.25rem 0.5rem; touch-action: pan-y; }
-.ui-field-grip { cursor: grab; touch-action: none; }
-.ui-field-edit-body { display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; }
+/* Editing: a name over a value, and a delete button on one row; the name and the empty space drag the row (D495). The name sits over the value so a narrow screen has the same rows. */
+.ui-field-edit { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.25rem 0.375rem; align-items: center; padding-block: 0.5rem; padding-inline: var(--ui-row-separator-inset) 0.5rem; touch-action: pan-y; cursor: grab; -webkit-touch-callout: none; }
+.ui-field-edit .ui-field-input { cursor: text; }
+.ui-field-edit .ui-field-name { cursor: grab; }
+.ui-field-edit .ui-field-name:focus { cursor: text; }
+.ui-fields[data-reordering] { user-select: none; -webkit-user-select: none; cursor: grabbing; }
+.ui-item-name { display: flex; flex-direction: column; align-items: stretch; gap: 0.25rem; padding-block: 0.5rem; padding-inline: var(--ui-row-separator-inset) 0.5rem; }
+/* A name row alone in its card is the whole card: its field sits the row inset in from every edge, the inset that puts a field
+   card's fields in from its left (#830: 0.5rem above and below with the row inset at the sides looked squeezed). */
+.ui-row-card > .ui-item-name:only-child { padding: var(--ui-row-separator-inset); }
+/* The body's two lines (name over value) are the row's own grid rows, so the delete button sits in the value's row and is centred
+   on the value field's centre line, not on the two lines together (TASTE: an icon shares the centre line of what it acts on). */
+.ui-field-edit-body { display: contents; }
+.ui-field-edit > .ui-field-edit-body > * { grid-column: 1; }
+.ui-field-edit > .ui-field-delete { grid-column: 2; grid-row: 2; }
+/* The item's Name row in the field card lines up with the field rows under it: an empty trailing column as wide as their delete
+   button (so every value field ends at one right edge), and its label drawn as a field name is (same type, same box height, and
+   `line-height: normal` as an input's own text uses), so the ink of "Name" starts as far below the row's top as "Username" does. Scoped to the card so a lone name row elsewhere keeps its width. */
+.ui-kv-rows > .ui-item-name { display: grid; grid-template-columns: minmax(0, 1fr) var(--ui-field-btn); gap: 0.25rem 0.375rem; align-items: center; }
+.ui-kv-rows > .ui-item-name > * { grid-column: 1; }
+.ui-kv-rows > .ui-item-name > .ui-field-kind { display: flex; align-items: center; block-size: var(--ui-field-btn); color: var(--ui-text-secondary); font: var(--ui-type-label); font-size: var(--text-input, 1rem); line-height: normal; }
 .ui-field-edit-head { display: flex; align-items: baseline; gap: 0.5rem; min-width: 0; }
 .ui-field-kind { flex: none; color: var(--fg-3); font: var(--ui-type-label); font-size: var(--ui-size-eyebrow); }
 .ui-field-input {

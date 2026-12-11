@@ -49,6 +49,8 @@ pub struct AccountLook {
     pub interface_font: String,
     /// The headings font id, or empty for the product default.
     pub headings_font: String,
+    /// The numbers font id, for numeric values, or empty for the product default.
+    pub numbers_font: String,
     /// The terminal font id of the selected theme.
     pub terminal_font: String,
     /// The selected theme's UI size, 50 to 150 percent.
@@ -97,6 +99,8 @@ struct Shell {
     interface: String,
     #[serde(default)]
     headings: String,
+    #[serde(default)]
+    numbers: String,
     #[serde(default)]
     accent: String,
 }
@@ -165,6 +169,7 @@ fn read(look: Look) -> Option<AccountLook> {
     let shell = look.shell_appearance.unwrap_or(Shell {
         interface: String::new(),
         headings: String::new(),
+        numbers: String::new(),
         accent: String::new(),
     });
     let (custom_stops, custom_angle) = match theme.custom {
@@ -182,6 +187,7 @@ fn read(look: Look) -> Option<AccountLook> {
         &theme.font,
         &shell.interface,
         &shell.headings,
+        &shell.numbers,
         &shell.accent,
     ];
     if texts.iter().any(|text| text.len() > MAX_TEXT)
@@ -214,6 +220,7 @@ fn read(look: Look) -> Option<AccountLook> {
         accent: shell.accent,
         interface_font: shell.interface,
         headings_font: shell.headings,
+        numbers_font: shell.numbers,
         terminal_font: theme.font,
         ui_size,
     })
@@ -239,7 +246,7 @@ mod tests {
         serde_json::json!({
             "v": 1, "selected": "mine", "uiSizeBase": 1, "themeChosen": true,
             "basics": {"colors": "ink", "font": "maple", "uiSize": 100},
-            "shellAppearance": {"interface": "geist-sans", "headings": "victor-mono", "numbers": "", "accent": "#ff8800"},
+            "shellAppearance": {"interface": "geist-sans", "headings": "victor-mono", "numbers": "departure-mono", "accent": "#ff8800"},
             "themes": [
                 {"id": "tinted", "name": "Tinted", "tint": 75, "blur": 25, "grain": 0, "font": "maple", "colors": "ink",
                  "uiSize": 100, "background": "aurora", "customSolid": "#3b4252", "custom": {"stops": ["#7a9cff", "#cba6f7"], "angle": 135}},
@@ -262,6 +269,8 @@ mod tests {
         assert!((read.custom_angle - 270.0).abs() < f64::EPSILON);
         assert_eq!(read.accent, "#ff8800");
         assert_eq!(read.interface_font, "geist-sans");
+        assert_eq!(read.headings_font, "victor-mono");
+        assert_eq!(read.numbers_font, "departure-mono");
         assert_eq!(read.terminal_font, "iosevka");
         assert_eq!(read.ui_size, 112);
     }
@@ -324,6 +333,7 @@ mod tests {
         let read = chosen(from_event(event.to_string().as_bytes()));
         assert!(!read.theme_chosen);
         assert_eq!(read.accent, "");
+        assert_eq!(read.numbers_font, "");
         assert_eq!(read.custom_stops, Vec::<String>::new());
     }
 

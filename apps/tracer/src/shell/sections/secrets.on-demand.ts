@@ -31,7 +31,11 @@ import type { NavigationTarget } from "../index";
 import type { MountedView, ViewContext, WindowRegistry, WindowTarget } from "../registry";
 import { suffixRoute } from "../route";
 import { sectionHeading } from "./section-heading";
+import { DRAFT_ITEM, loginFromDraft, newLoginFields } from "./secrets-new";
 import { itemByRef, vaultById, type Vault, type VaultItem, type VaultSource } from "./secrets-source";
+
+/** True in the preview build only (build.ts `define`); a production build drops every branch it guards. */
+declare const __CLUSTERS_PREVIEW__: boolean;
 
 /** Registers the section's three pages and their deep links: `#/secrets`, `#/secrets/vault/<id>`, `#/secrets/vault/<id>/<item>`. */
 export function registerSecrets(registry: WindowRegistry, source: VaultSource, toast: ToastController): void {
@@ -46,6 +50,8 @@ export function registerSecrets(registry: WindowRegistry, source: VaultSource, t
   });
   registry.register({
     section: "secrets", kind: "item", list: "items", title: "Secret", icon: lineIcon(ICONS.key),
+    // An item's list is its own vault's: the part of its reference before the slash.
+    listRef: (ref) => ref.slice(0, Math.max(0, ref.indexOf("/"))),
     route: {
       format: (ref) => ["vault", ...ref.split("/")],
       parse: (parts) => parts.length === 3 && parts[0] === "vault" && parts[1] && parts[2] ? `${parts[1]}/${parts[2]}` : undefined,
@@ -93,6 +99,34 @@ export function itemListCopyActions(source: VaultSource, itemRef: string, toast:
   return found ? copyActions(found.item, toast) : [];
 }
 
+/**
+ * The row of a Secrets list that `target` shows, or "" when it shows none of them. The vaults list's rows are vaults (an
+ * `items` page names its vault), and a vault's list rows are its items (an `item` page's ref is `<vault>/<item>`), so an item of
+ * another vault is not a row here.
+ */
+export function listRowOf(kind: "vaults" | "items", ref: string, target: WindowTarget): string {
+  if (kind === "vaults") return target.kind === "items" ? target.ref : "";
+  // Only a reference with a vault part before its slash: with none, `slice(0, -1)` would compare a cut-off copy of the reference.
+  const slash = target.ref.indexOf("/");
+  return target.kind === "item" && slash > 0 && target.ref.slice(0, slash) === ref ? target.ref.slice(slash + 1) : "";
+}
+
+/** A list's choice: the row the shell last named, whether its page is open beside the list, and the row holding the keys. */
+export interface ListChoice { chosen: string; open: boolean; keys: string }
+
+/**
+ * What a list does when the shell names the page beside it: `next` is the row that page shows ("" when it shows none of this
+ * list's rows) and `open` whether a page is open there at all. A new choice, or one whose page opens, takes the keys; anything
+ * else leaves them where the person has them now. A page that shows none of the rows keeps the last choice but fills nothing.
+ */
+export function chooseRow(before: ListChoice, next: string, open: boolean): ListChoice {
+  const moved = next !== "" && next !== before.chosen;
+  const chosen = next || before.chosen;
+  const chosenOpen = open && next !== "";
+  // `chosenOpen`, not `open`: a page open beside the list that shows none of its rows is no reason to pull the keys back.
+  return { chosen, open: chosenOpen, keys: moved || chosenOpen ? chosen : before.keys };
+}
+
 /** One list page: every vault, or the items of the vault named by `ref`. A tap on a phone and a press or arrow on a wide screen both open the row beside. */
 function mountList(context: ViewContext, source: VaultSource, toast: ToastController, kind: "vaults" | "items", ref: string): MountedView {
   const { body, signal } = context;
@@ -105,8 +139,14 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
   /** The page a row opens. An item's reference is its vault and its own id, so a row of the items list adds the vault. */
   const child = (id: string): WindowTarget => kind === "vaults" ? { section: "secrets", kind: "items", ref: id } : { section: "secrets", kind: "item", ref: `${ref}/${id}` };
   const open = (id: string): void => context.open(child(id), "follow");
+  const rowOf = (target: WindowTarget): string => listRowOf(kind, ref, target);
+  /** The list's choice as the shell last said (it outranks the first row for the keys), and whether its page is open beside. */
+  let chosen = "";
+  let chosenOpen = false;
   const list = createGroupedList({
     label: kind === "vaults" ? "Vaults" : "Secrets in this vault", stage: context.stage,
+    // A row is filled only while its page is open beside the list (the shell says which through setChosen).
+    fillMarkedOnly: true,
     onSelect: (id, from) => { if (from === "pointer" || !matchMedia("(max-width: 639px)").matches) open(id); },
     onOpen: open, onExit: (direction) => { if (direction === "right" && list.selected) open(list.selected); },
     actions: (id) => {
@@ -114,11 +154,80 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
         ...(kind === "items" ? itemListCopyActions(source, `${ref}/${id}`, toast) : [])];
     },
   });
-  body.append(status, retry, list.root);
-  /** Reads only the source; when the vault goes away its rows go at once. */
-  const update = (): void => {
+  /** Unlock: shown only while Secrets are locked on this device. The passkey tap itself is the source's (D151, D419). */
+  const unlock = el("button", "ui-btn ui-btn-primary", "Unlock");
+  unlock.type = "button";
+  unlock.addEventListener("click", () => {
+    unlock.disabled = true;
+    void source.unlock?.().catch(() => toast.show({ message: "Secrets stay locked.", tone: "error" })).finally(() => { unlock.disabled = false; });
+  }, { signal });
+  /** New vault, when the account has none yet: the only way in, so the window's actions leave it out (TASTE: one door). */
+  const firstVault = el("button", "ui-btn ui-btn-primary", "New vault");
+  firstVault.type = "button";
+  firstVault.addEventListener("click", () => { void startNewVault(); }, { signal });
+  /** Where the name of a new vault is typed, above the list. */
+  const naming = el("div", "sh-secrets-new-vault");
+  naming.hidden = true;
+  let renaming: { finish(commit: boolean): void } | undefined;
+  /**
+   * The vault row the list had selected when New vault opened. While the new vault is being named the list shows no selected row,
+   * so the only choice on the page is the form's own (a tinted vault row beside a chosen host reads as two selections, #830 r2);
+   * the row comes back when the form goes.
+   */
+  let held = "";
+  /** Asks for the new vault's name in place; Enter or leaving the field makes it and opens it, Escape or an empty name does nothing. */
+  async function startNewVault(): Promise<void> {
+    if (!source.createVault || renaming) return;
+    // The S3 mockup (#830, D452): New vault with a "Store on" choice. Preview build only, and only with `?storage=`; the
+    // import sits inside the flag's block so a production build drops it and its chunks.
+    if (__CLUSTERS_PREVIEW__) {
+      if (new URLSearchParams(location.search).has("storage")) {
+        const [{ vaultStoragePreview }, { startNewVaultForm }] = await Promise.all([import("./vault-storage-preview"), import("./new-vault-mockup.on-demand")]);
+        const storage = vaultStoragePreview();
+        if (storage && !signal.aborted && !renaming) {
+          firstVault.hidden = true;
+          held = list.selected;
+          renaming = startNewVaultForm({
+            after: naming, stage: context.stage, storage,
+            create: (name) => source.createVault!(name),
+            created: open,
+            refused: () => toast.show({ message: "Couldn’t make the vault. Nothing changed.", tone: "error" }),
+            openHost: (ref) => context.open({ section: "mesh", kind: "node", ref }, "beside"),
+            closed: () => { renaming = undefined; update(); },
+          });
+          update();
+          return;
+        }
+      }
+    }
+    const { beginInlineRename } = await import("../../../../../packages/ui/src/inline-rename.on-demand");
+    if (signal.aborted) return;
+    naming.hidden = false;
+    firstVault.hidden = true; // the field takes the button's place while the name is typed
+    held = list.selected;
+    renaming = beginInlineRename({
+      value: "", label: "Vault name", placeholder: "Vault name",
+      place: (input) => naming.replaceChildren(input),
+      commit: (value) => {
+        const name = value.trim();
+        if (!name) return;
+        void source.createVault!(name).then(open, () => toast.show({ message: "Couldn’t make the vault. Nothing changed.", tone: "error" }));
+      },
+      close: () => { naming.replaceChildren(); naming.hidden = true; renaming = undefined; update(); },
+    });
+    update();
+  }
+  signal.addEventListener("abort", () => renaming?.finish(false));
+  body.append(status, unlock, firstVault, naming, retry, list.root);
+  /**
+   * Reads only the source; when the vault goes away its rows go at once. `keys` moves the keys to that row (a new choice from the
+   * shell); otherwise they stay where the person left them.
+   */
+  const update = (keys = ""): void => {
     const state = source.status();
     retry.hidden = state !== "error";
+    unlock.hidden = state !== "locked" || !source.unlock;
+    firstVault.hidden = Boolean(renaming) || !(kind === "vaults" && state === "ready" && !source.vaults().length && source.createVault);
     // Only a ready source names its vaults: a locked one may still hold them in memory, and its name must go with its rows.
     const vault: Vault | undefined = state === "ready" && kind === "items" ? vaultById(source, ref) : undefined;
     const items: ListItem[] = state !== "ready" ? [] : kind === "vaults"
@@ -126,16 +235,36 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
       : (vault?.items ?? []).map((item) => ({ id: item.id, title: item.name, detail: itemDetail(item), icon: item.kind === "login" ? ICONS.key : ICONS.note }));
     if (kind === "items") { context.setTitle(vault?.name ?? "Vault", "Secrets"); heading(vault?.name ?? "Vault"); }
     status.textContent = state === "loading" ? "Loading your secrets…"
+      : state === "locked" ? "Secrets are locked on this device."
       : state === "unavailable" ? "Secrets are not available for this account."
         : state === "error" ? "Couldn’t load your secrets. Try again."
           : kind === "items" && !vault ? "This vault is unavailable."
             : !items.length ? kind === "vaults" ? "No vaults yet." : "Nothing in this vault yet." : "";
+    context.setActions(state !== "ready" ? [] : kind === "vaults"
+      ? source.createVault && source.vaults().length ? [{ id: "new-vault", label: "New vault", icon: ICONS.plus, run: () => { void startNewVault(); } }] : []
+      : vault && source.createItem ? [{ id: "new-login", label: "New login", icon: ICONS.plus, run: () => context.open({ section: "secrets", kind: "item", ref: `${vault.id}/${DRAFT_ITEM}` }, "follow") }] : []);
     status.hidden = status.textContent === "";
-    list.set(items.length ? [{ id: kind, items }] : [], list.selected || items[0]?.id || "");
+    const selection = renaming ? "" : keys || held || list.selected || chosen || items[0]?.id || "";
+    if (!renaming) held = "";
+    list.set(items.length ? [{ id: kind, items }] : [], selection);
+    list.mark(!renaming && chosenOpen ? chosen : "");
   };
-  const off = source.onChange(update);
+  const off = source.onChange(() => update());
   update();
-  return { focus: list.focus, dispose: () => { off(); list.dispose(); } };
+  return {
+    focus: list.focus,
+    // Repainted through `update`, not `list.select`: select scrolls the row into view, which would also slide the window strip
+    // sideways when the shell, not the person, moved the choice.
+    setChosen(target, open) {
+      const next = target ? rowOf(target) : "";
+      if (next === chosen && open === chosenOpen) return;
+      const after = chooseRow({ chosen, open: chosenOpen, keys: list.selected }, next, open);
+      chosen = after.chosen;
+      chosenOpen = after.open;
+      update(after.keys);
+    },
+    dispose: () => { off(); list.dispose(); },
+  };
 }
 
 /** One item: its fields in the shared field list, its record as facts, with Reveal, Add field and Edit in the window's actions. */
@@ -146,21 +275,48 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
   status.setAttribute("role", "status");
   let saving = false;
   /**
-   * The item this page shows, only while the source is `ready`. Any other status (locked, loading, failed) shows nothing,
-   * even when the source still holds the vaults in memory: the page then drops the fields, their reveals and any open view.
+   * A new login not stored yet (`<vault>/+new`): it opens in Edit with a generated password; Save stores it and the window
+   * turns into the stored item, Cancel closes the window and nothing is kept.
    */
-  const current = (): { vault: Vault; item: VaultItem } | undefined => source.status() === "ready" ? itemByRef(source, target.ref) : undefined;
+  const draftVault = target.ref.endsWith(`/${DRAFT_ITEM}`) ? target.ref.slice(0, -DRAFT_ITEM.length - 1) : undefined;
+  const draft: VaultItem | undefined = draftVault === undefined ? undefined : { id: DRAFT_ITEM, name: "New login", kind: "login", changed: "Not saved", fields: newLoginFields() };
+  /**
+   * The item this page shows, only while the source is `ready`: the draft, or the stored item its reference names. Any other
+   * status (locked, loading, failed) shows nothing, even when the source still holds the vaults in memory: the page then
+   * drops the fields, their reveals and any open view.
+   */
+  const current = (): { vault: Vault; item: VaultItem } | undefined => {
+    if (source.status() !== "ready") return undefined;
+    if (!draft) return itemByRef(source, target.ref);
+    const vault = vaultById(source, draftVault!);
+    return vault ? { vault, item: draft } : undefined;
+  };
   /**
    * Stores an item's new field list and owns what follows: on success the `done` words and a redraw from the source (a
    * source that does not tell its listeners is still shown right); on a refusal an error, and nothing on screen changes.
-   * Resolves true when it was kept.
+   * A draft is created instead, and the window turns into the stored item. `name` is the item's new name from the Name field,
+   * when there is one. Resolves true when it was kept.
    */
-  const store = async (next: readonly ItemField[], done = "Saved. The old version is in the history."): Promise<boolean> => {
+  const store = async (next: readonly ItemField[], done = "Saved. The old version is in the history.", name?: string): Promise<boolean> => {
     const found = current();
-    if (!found || !source.save || saving) return false;
+    if (!found || saving) return false;
+    if (draft) {
+      if (!source.createItem) return false;
+      saving = true;
+      try {
+        const id = await source.createItem(found.vault.id, loginFromDraft(next, name));
+        toast.show({ message: "Saved.", tone: "ok" });
+        if (!signal.aborted) context.replaceTarget({ section: "secrets", kind: "item", ref: `${found.vault.id}/${id}` });
+        return true;
+      } catch {
+        toast.show({ message: "Couldn’t save. Nothing changed.", tone: "error" });
+        return false;
+      } finally { saving = false; }
+    }
+    if (!source.save) return false;
     saving = true;
     try {
-      await source.save(found.vault.id, found.item.id, next);
+      await source.save(found.vault.id, found.item.id, next, name !== found.item.name ? name : undefined);
       toast.show({ message: done, tone: "ok" });
       // The window may have closed while the save was in flight: a closed page is not drawn again, or its one-time codes
       // would keep a renewal timer for the rest of the session.
@@ -176,7 +332,10 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
     // A field deleted from its menu is a save of its own: the row goes, and the toast says so, only once it is stored.
     deleteField: (next) => { void store(next, "Field deleted. The old version is in the history."); },
     onState: () => render(),
-    canEdit: Boolean(source.save),
+    canEdit: Boolean(draft ? source.createItem : source.save),
+    // Edit starts with a Name field (D495); a new login that is left unnamed is named from its website.
+    canRename: true,
+    namePlaceholder: draft ? "Taken from the website" : "Name",
   });
   /** Cancel and Save on the page while editing: a phone's window keeps few actions in view, so they would be a menu away (J1911). */
   const editBar = el("div", "sh-edit-bar");
@@ -189,11 +348,16 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
   body.append(status, fields.root, editBar, facts.root);
 
   /** Leaves the edit without keeping anything, and gives the focus back to the page. */
-  const cancelEdit = (): void => { fields.stopEdit(false); context.focus(); };
+  const cancelEdit = (): void => {
+    if (draft) { context.close(); return; }
+    fields.stopEdit(false);
+    context.focus();
+  };
   /** Keeps the edit when the source takes it; a refusal leaves the edit open with the person's values. */
   const saveEdit = async (): Promise<void> => {
-    const next = fields.edited();
-    if (!next || !(await store(next)) || signal.aborted) return;
+    const next = draft && !fields.edited() ? draft.fields : fields.edited();
+    if (!next || !(await store(next, undefined, fields.editedName())) || signal.aborted) return;
+    if (draft) return; // the window now shows the stored item
     fields.stopEdit(true);
     context.focus();
   };
@@ -232,11 +396,12 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
     context.setTitle(found?.item.name ?? "Secret", found?.vault.name ?? "Secrets");
     heading(found?.item.name ?? "Secret");
     context.setIcon(lineIcon(found?.item.kind === "note" ? ICONS.note : ICONS.key));
-    status.textContent = source.status() === "loading" ? "Loading this secret…" : found ? "" : "This secret is unavailable.";
+    status.textContent = source.status() === "loading" ? "Loading this secret…"
+      : source.status() === "locked" ? "Secrets are locked on this device." : found ? "" : "This secret is unavailable.";
     status.hidden = status.textContent === "";
     if (found) {
       // The key is the item's reference, so another item (even one of the same name) starts masked and closes any open view.
-      fields.set(found.item.fields, { key: target.ref, item: found.item.name, heading: found.item.kind === "login" ? "Sign-in" : "Note" });
+      fields.set(found.item.fields, { key: target.ref, item: draft ? "" : found.item.name, heading: found.item.kind === "login" ? "Sign-in" : "Note" });
     } else {
       // set() with another key ends an edit without drawing the old fields again (a Cancel would redraw them first).
       fields.set([], { key: "", item: "", heading: "" });
@@ -249,9 +414,17 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
     ] : [];
     facts.set(rows);
     facts.root.hidden = !found;
-    context.setActions(actions(found));
+    // A link to an item opened while Secrets are locked gets its own Unlock, so the person need not go back to the list.
+    context.setActions(source.status() === "locked" && source.unlock
+      ? [{ id: "unlock", label: "Unlock", icon: ICONS.unlock, run: () => { void source.unlock!().catch(() => toast.show({ message: "Secrets stay locked.", tone: "error" })); } }]
+      : actions(found));
   }
   const off = source.onChange(render);
   render();
+  if (draft && current()) {
+    fields.startEdit("user");
+    // A new login is filled in, not renamed: the caret goes to the username's value, not its field name.
+    fields.root.querySelector<HTMLInputElement>(".ui-field-edit input.ui-field-input:not(.ui-field-name)")?.focus({ preventScroll: true });
+  }
   return { dispose: () => { off(); fields.dispose(); facts.dispose(); } };
 }

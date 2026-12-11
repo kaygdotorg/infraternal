@@ -10,7 +10,8 @@ import { createToolbarCapsule, type CapsuleAction } from "../../../../packages/u
 import { createWindowCard } from "../../../../packages/ui/src/window-card";
 import { controlHasEffect, type ControlContext } from "../../../../packages/ui/src/window-controls";
 import type { WindowMenuItem } from "../../../../packages/ui/src/window-menu.on-demand";
-import type { MountedView, ViewContext, WindowDefinition } from "./registry";
+import { sameTarget } from "./layout-model";
+import type { MountedView, ViewContext, WindowDefinition, WindowTarget } from "./registry";
 import { createTitlePill } from "./title-pill";
 
 /** Events the frame hands back to its arrangement. */
@@ -47,6 +48,8 @@ export interface WindowFrame {
   setMaximised(on: boolean): void;
   /** Hides the header controls that would do nothing in this situation, by the one rule in `window-controls.ts`. */
   setControls(context: ControlContext): void;
+  /** Tells a list its choice and whether it is open beside it (see `MountedView.setChosen`); held until the view mounts. */
+  choose(target: WindowTarget | undefined, open: boolean): void;
   dispose(): void;
 }
 
@@ -122,13 +125,25 @@ export function createWindowFrame(
   const headEnd = (): number => card.header.getClientRects().length ? Math.max(0, card.header.getBoundingClientRect().bottom - body.getBoundingClientRect().top) : 0;
   /** On a phone the sticky row is the header: its height, from the page's top edge to its lower edge. Zero where the row is not shown. */
   const rowHeight = (): number => compact.getClientRects().length ? compact.getBoundingClientRect().height : 0;
+  /**
+   * On a desktop, where the top band ends, from the page's top: `--sh-band-gap` under the em box of the words in the pill. The words (the
+   * pill's name, or the heading standing in its place) are centred on the pill and drawn at the H1's size, so the em box ends half that
+   * size under the pill's middle. The band used to run one whole edge run (48 px) past the header and reached the next row (kayg,
+   * 2026-12-10, #839). Without a pill on screen it falls back to the header's end.
+   */
+  const desktopBand = (): number => {
+    if (!card.pill.getClientRects().length) return headEnd();
+    const pillBox = card.pill.getBoundingClientRect();
+    const words = Number.parseFloat(getComputedStyle(heading).fontSize) || 0;
+    return Math.max(0, pillBox.top + pillBox.height / 2 - body.getBoundingClientRect().top + words / 2 + rem("--sh-band-gap"));
+  };
   const edges = definition.interactive ? [] : [
     // Short and soft (D432). No mask hides the rows under the header (owner, 2026-12-04), so the band starts at the page's top and covers
-    // the whole header row, where the pill or the heading in its place stands, then its blur ramps out over one run below the header.
-    // A band that started at the header's lower end left the rows behind the heading sharp and blurred a strip under it instead
-    // (PRODBUG-1220, #691). On a phone the band is as tall as the sticky row, its blur ramp is inside it, and the rows fade over the usual
-    // length below it, so they never end in a hard line at the band's lower end.
-    attachEdge(body, { side: "top", shield: true, run: () => rowHeight() ? rowHeight() / 1.7 : run(), size: () => rowHeight() || headEnd() + run(), fade: () => rowHeight() ? run() : 0 }),
+    // the words in the header row, the pill or the heading in its place, and ends a short gap under them (`desktopBand`, #839). Its ramp
+    // is the sticky band's own (shell.css). A band that started at the header's lower end left the rows behind the heading sharp and
+    // blurred a strip under it instead (PRODBUG-1220, #691). On a phone this edge is not drawn (the sticky row's band is the blur); its
+    // size is the row's, so the tap-to-top shield covers the row, and the rows fade over the usual length below it where blur is off.
+    attachEdge(body, { side: "top", shield: true, run: () => rowHeight() ? rowHeight() / 1.7 : run(), size: () => rowHeight() || desktopBand(), fade: () => rowHeight() ? run() : 0 }),
     // A phone has none under its bars (owner, 2026-12-03): the bars' own glass is what the page scrolls under there.
     attachEdge(body, { side: "bottom", shield: true, run, size: () => { if (card.root.closest(".sh-root[data-phone]")) return 0; const covered = under(); return covered ? covered + run() : 0; } }),
   ];
@@ -221,6 +236,9 @@ export function createWindowFrame(
   let menu: AnchoredPopover | undefined;
   let menuLoading = false;
   let focusPending = false;
+  /** The list's choice and whether it is open, as last told, so a view that mounts later still gets them. */
+  let chosen: WindowTarget | undefined;
+  let chosenOpen = false;
 
   /** The item's actions, with the keyboard switch first where the view can take every key. */
   const shownActions = (): CapsuleAction[] => [
@@ -294,6 +312,7 @@ export function createWindowFrame(
       if (view.setCapture) paintActions();
       view.setVisible?.(visible);
       view.setActive?.(active);
+      view.setChosen?.(chosen, chosenOpen);
       if (focusPending && active && visible) view.focus?.();
     }, () => { if (!signal.aborted) actions.failed(); });
   });
@@ -331,6 +350,12 @@ export function createWindowFrame(
       visible = nextVisible;
     },
     setPreview(on) { card.root.toggleAttribute("data-preview", on); },
+    choose(target, open) {
+      if (open === chosenOpen && (target === chosen || (target && chosen && sameTarget(target, chosen)))) return;
+      chosen = target;
+      chosenOpen = open;
+      mounted?.setChosen?.(target, open);
+    },
     setMaximised(on) {
       if (card.root.hasAttribute("data-maximised") === on) return;
       card.root.toggleAttribute("data-maximised", on);

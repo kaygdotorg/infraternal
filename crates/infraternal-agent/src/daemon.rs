@@ -557,7 +557,7 @@ fn log_unclassified_open_failure(error: &io::Error) {
     const CAP: usize = 240;
     let text = error.to_string();
     let text: String = text.chars().filter(|c| !c.is_control()).take(CAP).collect();
-    eprintln!(
+    infraternal_plugin_api::log_line!(
         "terminal open refused as resource_unavailable: kind={:?} errno={} detail={text}",
         error.kind(),
         error
