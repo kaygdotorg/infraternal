@@ -65,14 +65,13 @@ export const WASM_BUDGETS: readonly WasmBudget[] = [
   {
     // The Secrets vault module (#830, secrets-assets.ts): fetched, checked against its SHA-256 and run only when Secrets
     // opens. Only a build handed the prebuilt module (TRACER_SECRETS_WASM_DIR) has it, so the row is optional.
-    // PLACEHOLDER: the limits are 0 until a real release web build on build-std measures the file, so a build that
-    // carries the module fails this gate until then. Measure with `scripts/build-secrets-wasm --check`, then the
-    // release web build (scripts/release/web-build), and put the measured size + 4 KiB here, as the other rows do.
+    // Measured on build-std at e6e958117e (job-jsec-stack row 9, 2026-12-11): 380,831 B gzip / 293,373 B Brotli
+    // (992,488 B as written), from the vault build `scripts/build-secrets-wasm` makes.
     label: "secrets vault",
     path: /^secrets\/infraternal_secrets_wasm_bg\.[0-9a-f]{10}\.wasm$/,
     loads: "on demand",
-    gzip: 0,
-    brotli: 0,
+    gzip: 376 * KIB,
+    brotli: 291 * KIB,
     optional: true,
   },
   {

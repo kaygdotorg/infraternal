@@ -145,12 +145,16 @@ test("an optional budget that matches two files turns the gate red", async () =>
   });
 });
 
-test("the Secrets vault row is still a placeholder: a build that carries the module fails until build-std measures it (#830)", async () => {
-  // Remove this test when the row gets its measured limits; until then it proves the placeholder fails closed.
+test("the Secrets vault row holds its measured size plus 4 KiB, and a module one byte over fails (#830)", async () => {
   const row = WASM_BUDGETS.find((budget) => budget.label === "secrets vault")!;
-  await withDist({ "secrets/infraternal_secrets_wasm_bg.0123456789.wasm": bytes(1) }, async (dist) => {
+  expect([row.gzip, row.brotli]).toEqual([376 * 1024, 291 * 1024]);
+  const name = "secrets/infraternal_secrets_wasm_bg.0123456789.wasm";
+  await withDist({ [name]: bytes(10), [`${name}.gz`]: bytes(row.gzip), [`${name}.br`]: bytes(row.brotli) }, async (dist) => {
+    expect((await checkWasm(dist, [row])).failures).toEqual([]);
+  });
+  await withDist({ [name]: bytes(10), [`${name}.gz`]: bytes(row.gzip + 1), [`${name}.br`]: bytes(row.brotli) }, async (dist) => {
     expect((await checkWasm(dist, [row])).failures).toEqual([
-      "secrets/infraternal_secrets_wasm_bg.0123456789.wasm exceeds its WebAssembly transfer budget (on demand): gzip=1/0 brotli=1/0 bytes",
+      `${name} exceeds its WebAssembly transfer budget (on demand): gzip=${row.gzip + 1}/${row.gzip} brotli=${row.brotli}/${row.brotli} bytes`,
     ]);
   });
 });
