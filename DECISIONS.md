@@ -6087,6 +6087,19 @@ access (#341 B19).
          is always on).
        - Replaces the "Fallback" answer above. The "Hidden tab" answer
          stands.
+     - *Added (owner, 2026-12-11, #893): cut it now, accept the outage.*
+       Asked how to apply this while some clients have no private path
+       yet, kayg chose "Cut it now, accept the outage".
+       - The server path is removed in one lane, before the replacements
+         exist. The browser mesh peer becomes the web app's only terminal
+         path, on by default with no Developer switch.
+       - Accepted outage until each replacement lands: terminals in the
+         iPhone and Mac apps, terminals on macOS devices, terminals on the
+         server's own device, and screen sharing. Each says plainly that it
+         can't reach the device privately yet and keeps retrying.
+       - Rejected: removing the path only after every client has a private
+         one (the staged order of `docs/design/untrusted-server.md` §7);
+         cutting the web first and the apps later.
 
 423. **App shell headers and answers, admin window, browser peer (owner,
      2026-12-02, #691, #686, #580):** the owner agreed to the recommended
@@ -7317,6 +7330,13 @@ access (#341 B19).
        we hsould just make it very secure by default and have it be
        extremely convenient". Protection has no switch; effort goes into
        making each step lighter inside the boundary.
+     - *Added (owner, 2026-12-11, #893): the server path goes before its
+       replacements.* kayg chose "Cut it now, accept the outage" (see D422).
+       Q6's order, where devices end the tunnel themselves before the server
+       path is turned off, is reversed: the path is removed first, and the
+       iPhone and Mac apps, macOS devices, the server's own device and
+       screen sharing stay without terminals or screens until their private
+       paths land.
 492. **Sidebar: a host's sessions are its children, and a tap on the host
      folds them (owner, 2026-12-08, #691):** on production, "shouldn't shell
      be indented under hd01? if it belongs to it?" and "please make the
