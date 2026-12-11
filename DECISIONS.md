@@ -7567,6 +7567,29 @@ access (#341 B19).
        "not checked" line or Inbox item. A fork or a newer roster warns at
        once. The not-checked state is kept in device details and the audit
        log only.
+     - *Amended (owner, 2026-12-11 20:10 IST, #801): setup keys are minted
+       by installed code, the CLI first.* Asked how to bring up about ten
+       VMs at once with a setup key under "web never" (D501), kayg chose
+       "Yes, CLI mints first (Recommended)".
+       - Installed code mints a setup key. It signs the setup policy with
+         its admin device key (D449). The CLI comes first, then the apps
+         and the extension. A web tab never mints one.
+       - The minting client talks to the server with a token plus a
+         per-request proof (D502's shape). The browser-cookie mint routes
+         are deleted.
+       - The client defaults to a use cap and an expiry. Unlimited uses
+         and no hard expiry stay allowed (D370); with them, a hostile
+         server can spend the key freely.
+       - The same work adds revoke from installed code, the installer
+         steps of `contracts/join-link.md` §8 without a key made in a tab,
+         and `infraternal up --setup-key=file:` / `env:`.
+       - Each VM then joins with no tap. Peers check the use count, window,
+         tags, owner, and that a claim carries no mesh address.
+       - **Known residual.** A claim's acceptance time comes from the
+         keeper inside the server, so a hostile server can backdate claims
+         past expiry until roster time passes it. Fixing that needs a
+         trusted time source.
+       - **Not chosen:** minting in the web tab; minting only in the apps.
 
 499. **A home box stays optional, and the recovery kit is required at first
      install (owner, 2026-12-11, #830, #801; follows D497, D491, D151):** kayg
