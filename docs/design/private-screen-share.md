@@ -6,7 +6,7 @@
 **Decisions:** D491 (Q5, and the 2026-12-11 amendments "server reads nothing"
 and "the server path goes before its replacements"), D422 as amended
 2026-12-11 ("cut it now, accept the outage"), D436, D498, D500 to D503, D431,
-D432, D494, D254, D232, D309, D292. **Status:** design paper r2 (answers Neon r1 and r2). Nothing here
+D432, D494, D254, D232, D309, D292. **Status:** design paper r3 (answers Neon r1 to r3). Nothing here
 is built. Code anchors are on `origin/dev` `d849b5612c` unless a line names
 another ref.
 
@@ -138,10 +138,10 @@ viewer (tab, extension, app)          server (ciphertext only)          source d
  3  ◀── lease {link, node_wg, session}                     ◀── link reserved, no capture yet
  4  relay WSS + PQ hello + WireGuard ═══════════════ ciphertext ═══════════════ responder
  5  Hello ──────────────────────────────────────────────────────────────────▶
-    terminal.prove {kind 3, op, source, binding} ───────────────────────────▶ checks §5.2
+    terminal.prove {kind 3, op, source, binding} ───────────────────────────▶ checks §5.3
     AttachDesktop {session, Reliable}, then Credit (pipelined) ─────────────▶ starts or joins capture
  6  ◀── Hello{caps: bit 4}, prove ok, keyframe, deltas, tiles as VideoChunk (paced, §6)
- 7  Input (controller only), VideoSize, VideoRepair, Credit; stream-0 calls (§5.3) ──▶
+ 7  Input (controller only), VideoSize, VideoRepair, Credit; stream-0 calls (§5.5) ──▶
 ```
 
 - Steps 1 to 4 are #893's terminal lifecycle unchanged: the async socket
@@ -208,16 +208,22 @@ exists or whether sharing is on.
    fields, roster with catch-up). These use only the device's pin and the
    public roster. **The grant has a purpose.** `browser_peer.open`'s
    request (`OpenRequest`, `browser_peers.rs:110-135`, which refuses
-   unknown fields) gains `purpose`: `"terminal"` (today's shape, the
-   default only until P2 lands, then required) or `"screen"`. A screen grant
+   unknown fields) gains `purpose`: `"terminal"` or `"screen"`. A request
+   without `purpose` reads as `"terminal"`, so P2 lands before the server
+   sends the field and today's terminal grants keep working; P4 makes the
+   server send `purpose` on every grant, terminal and screen. The default
+   stays: an omitted `purpose` can only ever mean a terminal grant, which
+   gives a server nothing it couldn't already ask for, and a screen is
+   never opened without an explicit `"screen"`. A screen grant
    carries `person`, `session`, `browser_wg`, `target_host`, `pair_token`
    and the tunnel addresses, and **no** `opens`, `account` or `login`; it is
    refused if any of them is present. On a screen link the device accepts
    only `kind = 3` statements with `session` equal to the grant's `session`
    and `account` equal to the grant's `person`; on a terminal link it
-   refuses `kind = 3`. Either mismatch is `refused` and ends the link, so a
-   terminal lease never opens a screen and a screen lease never starts a
-   shell.
+   refuses `kind = 3`. As in U12 §7.1 step 4, a `kind` or `session`
+   mismatch is `refused` and an `account` other than the grant's `person`
+   is `permission`; both end the link. So a terminal lease never opens a
+   screen and a screen lease never starts a shell.
 2. `target_detail` decodes as §5.1; `os_account` is empty; for
    `open_index` above 0, §5.2's rules.
 3. The signer's account may view this device's screen. **Default: only the
@@ -251,7 +257,7 @@ so the device does not trust it to group viewers:
 
 ### 5.5 What a link may do after the prove
 
-Leg-A frames on the link's screen stream (one odd stream per link) and calls
+Leg-A frames on the link's screen stream (stream 1, one per link) and calls
 on stream 0. Anything not in the row ends the link with `refused`, except
 where the last column says otherwise.
 
@@ -740,9 +746,9 @@ Swift builds on the Mac VM under its lock.
 |---|---|---|---|---|
 | P0 | `contracts/private-screen.md` (§5.1 bytes, §5.2 mode changes, §5.5 link rules and the stream-0 calls and events, §6.2 `VideoChunk` (0x49) stride and credit rules, reasons and close codes, bits); `contracts/wire.md` rows; `untrusted-server.md` §5.1 screen rows point here | this paper green | `diff-practices.py docs` and `sleeps`, `no-middle-dot.py` | hd01 |
 | P1 | The session on the device: move viewers, controller lease and keyframe cache from the desktop crate's `server` feature into a `source` session module keyed by `(account, source_kind, source_id)` (§5.4); the server feature is deleted | #893 S4 | `cargo test -p infraternal-plugin-desktop --features source`; §11.1 session rows | build-std |
-| P2 | Screen links in `browser_peers`: `purpose` on `browser_peer.open` and the screen grant shape, kind-3 prove with §5.3's order, §5.2 mode changes, §5.5 link rules and stream-0 calls, Desktop frames on odd streams, `VideoChunk` and credit, the 2-link cap, reasons, leg-A bit 4, leg-B bit; the replay test source behind `cfg(test)` | P1, U12 S1 and S3, #893 S2 | agent tests on build-std, every §11.1 device row, 0 captures on refusals; `scripts/verify fast` | build-std |
+| P2 | Screen links in `browser_peers`: `purpose` on `browser_peer.open` (omitted reads as `"terminal"`) and the screen grant shape, kind-3 prove with §5.3's order, §5.2 mode changes, §5.5 link rules and stream-0 calls, Desktop frames on stream 1, `VideoChunk` and credit, the 2-link cap, reasons, leg-A bit 4, leg-B bit; the replay test source behind `cfg(test)` | P1, U12 S1 and S3, #893 S2 | agent tests on build-std, every §11.1 device row, 0 captures on refusals; `scripts/verify fast` | build-std |
 | P3 | The same on macOS, wired to the real `SourceBridge`; the Screen sharing setting row in the Mac app (off by default) | P2, macOS tunnel end | Mac VM tests; one live watch and control walk with screenshots attached to #902 | Mac VM |
-| P4 | Server: lease `purpose: "screen"` passed to `browser_peer.open` as the screen grant (no `opens`, `account`, `login`), bit check, no session rows beyond the §3 metadata; route walk and canary | P2 | server tests on build-std | build-std |
+| P4 | Server: `browser_mesh.rs` sends `purpose` on every `browser_peer.open` (`"terminal"` on today's grants; `"screen"` for a screen lease, with no `opens`, `account`, `login`), bit check, no session rows beyond the §3 metadata; route walk and canary | P2 | server tests on build-std | build-std |
 | P5 | Web: screen windows and the picker on the mesh source; `VideoChunk` in `packages/protocol` and a one-unit assembler with credit on receipt; stream-0 calls and events; reasons, close-code mapping and copy; server switch row deleted | P2, P4, #893 S6/S7 | bun tests, tracer `tsc`; screenshots of each copy from a production mock build at 393 px and desktop, attached to #902 | hd01 (TS), std (browser test) |
 | P6 | Extension: screen route through the worker, limits, reasons through the bridge | P5, #893 S8 | extension tests, tracer `tsc` | hd01 |
 | P7 | Measurements (§10.4), base and mesh | std replay rows: P2, P4, P5; Mac VM and `mba` rows: P3 | numbers with top consumers attached to #902; the §10.1 gate | std, Mac VM, `mba` |
