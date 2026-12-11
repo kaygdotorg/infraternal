@@ -170,3 +170,12 @@ test("forgetting an old server after a newer choice leaves the newer one's choic
   await forgetChoice(f.api, ID, "deployment", firefoxA, (v) => v === samePort.origin ? samePort : undefined);
   expect(f.state).toEqual({ choice: samePort.origin, script: samePort.grant.origins, grants: new Set(samePort.grant.origins) });
 });
+
+test("a store that cannot remove the choice still loses the script and the grant, then reports the error (#830)", async () => {
+  const b = browser(OLD.origin, OLD.grant.origins, OLD.grant.origins);
+  const broken = new Error("the extension's database did not open");
+  const api: ForgetApi = { ...b.api, storage: { get: () => Promise.reject(broken), remove: () => Promise.reject(broken) } };
+  expect(await forgetChoice(api, ID, "deployment", OLD, read).then(() => undefined, (error: unknown) => error)).toBe(broken);
+  expect(b.state.script).toBeUndefined();
+  expect(b.state.grants).toEqual(new Set());
+});

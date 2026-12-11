@@ -2,8 +2,8 @@
 /** Check the exact messages that cross the approved page-to-worker bridge. */
 import { expect, test } from "bun:test";
 import type { Port } from "./browser";
-import { EXTENSION_CHANNEL, type Request } from "./channel";
-import { announcePresent, BRIDGE_LIMITS, installContentBridge, installOnce } from "./content-bridge";
+import { CHOICE_QUERY, EXTENSION_CHANNEL, type Request } from "./channel";
+import { announcePresent, askChosenOrigin, BRIDGE_LIMITS, installContentBridge, installOnce } from "./content-bridge";
 
 /** Connect a fake page and worker through the real content bridge. */
 function connect(request: Request) {
@@ -153,4 +153,47 @@ test("one page holds up to 32 terminal ports; the next is refused as unavailable
   expect(connected).toBe(32);
   expect(pages[31]).toEqual([{ type: "bridged" }]);
   expect(pages[32]).toEqual([{ type: "closed", reason: "unavailable" }]);
+});
+
+/** A worker stand-in for `askChosenOrigin`: records the port name and answers with `answer`, or closes without one. */
+function worker(answer?: unknown) {
+  const asked: string[] = [];
+  let closed = false;
+  const runtime = {
+    connect({ name }: { name: string }): Port {
+      asked.push(name);
+      let reply: ((message: unknown) => void) | undefined;
+      let gone: (() => void) | undefined;
+      queueMicrotask(() => { if (answer === undefined) gone?.(); else reply?.(answer); });
+      return {
+        name,
+        onMessage: { addListener(listener) { reply = listener; } },
+        onDisconnect: { addListener(listener) { gone = listener; } },
+        postMessage() {},
+        disconnect() { closed = true; },
+      };
+    },
+  };
+  return { runtime, asked, closed: () => closed };
+}
+
+test("a page asks the worker for the chosen origin and gets the value the worker read (#830)", async () => {
+  const w = worker({ origin: "https://product.example.test" });
+  expect(await askChosenOrigin(w.runtime)).toBe("https://product.example.test");
+  expect(w.asked).toEqual([CHOICE_QUERY]);
+  expect(w.closed()).toBe(true);
+});
+
+test("no answer, an empty answer or a malformed one means no server is chosen (#830)", async () => {
+  expect(await askChosenOrigin(worker().runtime)).toBeUndefined();
+  expect(await askChosenOrigin(worker({}).runtime)).toBeUndefined();
+  expect(await askChosenOrigin(worker({ origin: 7 }).runtime)).toBeUndefined();
+});
+
+test("the content script never reads the choice itself: no storage, no database, no deployment module (#830)", async () => {
+  // The content script runs in the page's origin: any storage it reads is one the page can write. It must ask the worker.
+  for (const file of ["content.ts", "content-bridge.ts"]) {
+    const source = await Bun.file(new URL(file, import.meta.url)).text();
+    expect(source).not.toMatch(/\bstorage\.(local|sync|session)\b|indexedDB\.|from "\.\/deployment"|readDeployment\(/);
+  }
 });

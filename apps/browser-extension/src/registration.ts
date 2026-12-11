@@ -71,7 +71,10 @@ export async function syncBridgeScript(
   throw lastError;
 }
 
-/** The parts of the browser `forgetChoice` uses. */
+/**
+ * The parts of the browser `forgetChoice` uses. `storage` is the extension's own store of the choice (the database's
+ * `settings` store, never `storage.local`, which content scripts can write: #830, extension-auth.md Appendix C).
+ */
 export interface ForgetApi {
   readonly scripting: ScriptRegistry;
   readonly permissions: { remove(permissions: { origins: string[] }): Promise<boolean> };
@@ -91,6 +94,7 @@ export interface Chosen {
  *
  * - The choice is still `forget` or none: the key goes first, so every context sees "no server" before the access
  *   goes; then the script and the grant.
+ * - The key cannot be removed (the store failed): the script and the grant still go, and then the error is thrown.
  * - Another server is chosen now: its key stays. The script goes only while it is still registered for `forget`, and
  *   the grant goes only when the newer server does not need the very same grant (Firefox grants one host for every
  *   port, so `https://a:1` and `https://a:2` share it).
@@ -98,11 +102,16 @@ export interface Chosen {
 export async function forgetChoice(api: ForgetApi, id: string, key: string, forget: Chosen, read: (stored: unknown) => Chosen | undefined): Promise<void> {
   const now = read((await api.storage.get(key).catch(() => ({} as Record<string, unknown>)))[key]);
   const replaced = now !== undefined && now.origin !== forget.origin;
-  if (!replaced) await api.storage.remove(key);
-  if (replaced && samePatterns(now.grant.origins, forget.grant.origins)) return;
-  const script = replaced ? await registeredAs(api.scripting, id, forget.grant.origins).catch(() => "other" as const) : "same";
-  if (script === "same") await api.scripting.unregisterContentScripts({ ids: [id] }).catch(() => {});
-  await api.permissions.remove({ origins: [...forget.grant.origins] }).catch(() => false);
+  // A store that fails to remove the key must not keep the access: the grant and the script still go, then the error
+  // is reported. With the grant gone, a key left behind admits nothing.
+  let failed: { error: unknown } | undefined;
+  if (!replaced) await api.storage.remove(key).catch((error: unknown) => { failed = { error }; });
+  if (!(replaced && samePatterns(now.grant.origins, forget.grant.origins))) {
+    const script = replaced ? await registeredAs(api.scripting, id, forget.grant.origins).catch(() => "other" as const) : "same";
+    if (script === "same") await api.scripting.unregisterContentScripts({ ids: [id] }).catch(() => {});
+    await api.permissions.remove({ origins: [...forget.grant.origins] }).catch(() => false);
+  }
+  if (failed) throw failed.error;
 }
 
 /** The Web Locks API, where the context has it (extension pages and workers in current browsers do). */

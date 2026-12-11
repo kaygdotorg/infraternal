@@ -7,7 +7,8 @@ interface BrowserEvent<Callback> { addListener(callback: Callback): void }
 /** A long-lived channel owned by a single top-level extension content script. */
 export interface Port {
   readonly name: string;
-  readonly sender?: { url?: string; frameId?: number; tab?: { incognito?: boolean } };
+  /** Who opened the port, as the browser says: `id` is the extension it came from, `url` the document's address. */
+  readonly sender?: { id?: string; url?: string; frameId?: number; tab?: { incognito?: boolean } };
   readonly onMessage: BrowserEvent<(message: unknown) => void>;
   readonly onDisconnect: BrowserEvent<() => void>;
   postMessage(message: unknown): void;
@@ -17,6 +18,8 @@ export interface Port {
 /** Only declare the APIs that the extension uses. */
 interface ExtensionBrowser {
   runtime: {
+    /** This extension's own id, which the browser puts in `Port.sender.id` for ports from this extension. */
+    readonly id: string;
     connect(details: { name: string }): Port;
     getURL(path: string): string;
     onConnect: BrowserEvent<(port: Port) => void>;
@@ -49,14 +52,15 @@ interface ExtensionBrowser {
     /** Lists tabs whose address matches; only tabs on granted hosts report their address. */
     query(details: { url: string[] }): Promise<{ id?: number; incognito?: boolean }[]>;
   };
-  /** The extension's own small key/value store. The chosen server address lives here (`deployment.ts`). */
+  /**
+   * The extension's small key/value store. Content scripts can write it, so it holds nothing trusted: the chosen server
+   * address only used to live here, and `deployment.ts` moves it out once (#830, extension-auth.md Appendix C).
+   */
   storage: {
     local: {
       get(key: string): Promise<Record<string, unknown>>;
-      set(items: Record<string, unknown>): Promise<void>;
       remove(key: string): Promise<void>;
     };
-    onChanged: BrowserEvent<(changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, area: string) => void>;
   };
 }
 

@@ -5,6 +5,20 @@ import { MAX_FRAME_LEN } from "../../../packages/protocol/src/codec";
 /** Protocol marker used by the top-frame sender and receiver. */
 export const EXTENSION_CHANNEL = "infraternal-browser-peer";
 
+/**
+ * The port name a content script uses to ask the worker which server is chosen (#830). The worker answers only a page
+ * of that very server, and only with its origin: the choice itself lives in the extension's own database, which a
+ * content script cannot open (docs/design/extension-auth.md Appendix C).
+ */
+export const CHOICE_QUERY = "infraternal-browser-peer-choice";
+
+/**
+ * The port name an extension page (the setup page) opens to tell the worker that the chosen server changed (#830). The
+ * port carries no data: the worker reads the choice again from the extension's database. The worker ignores this name
+ * from anything that is not an extension page, so a page script cannot make it drop the link.
+ */
+export const CHOICE_NOTICE = "infraternal-browser-peer-choice-changed";
+
 /** Upper bound for the binary mux frame, including its two unsigned varint headers. */
 const MAX_MUX_BYTES = MAX_FRAME_LEN + 10;
 

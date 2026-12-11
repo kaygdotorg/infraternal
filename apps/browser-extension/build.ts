@@ -17,8 +17,10 @@ type Browser = "chromium" | "firefox";
  *
  * One package works for any server (#580, kayg 2026-12-08). It installs with no host access at all: the optional
  * pattern only bounds what the setup page may ask for, and the setup page asks for exactly one HTTPS origin.
- * `storage` holds that choice, `activeTab` lets a toolbar click suggest the current tab's address, `scripting` puts
- * the page bridge on the chosen server. None of these shows an install warning.
+ * `storage` is kept only so the first start after an update can move a choice an older version saved in
+ * `storage.local` into the extension's own database and remove it there (`deployment.ts`); nothing trusted is kept in
+ * `storage.local` (#830, docs/design/extension-auth.md Appendix C). `activeTab` lets a toolbar click suggest the
+ * current tab's address, `scripting` puts the page bridge on the chosen server. None of these shows an install warning.
  *
  * `externally_connectable` with empty lists stops every other extension and every web page from messaging this one
  * (#830, D491). Without the key Chromium lets any extension connect, and only the absence of a listener would stand in
