@@ -68,6 +68,15 @@ const THEME_COLOR_KEYS: readonly (keyof ITheme)[] = [
 /** True only in builds made with INFRATERNAL_CLUSTERS_PREVIEW=1 (see build.ts); false removes the mockups from the bundle. */
 declare const __CLUSTERS_PREVIEW__: boolean;
 
+/**
+ * Whether a terminal may make its own connection to the server's `/v1/ws` (#893, D422). Only preview builds and unit tests
+ * (where the build flag is not defined) may: the test double and the latency probe use it. A production build never does;
+ * its terminals ride the private connection their window passes in `TerminalConfig.connection`.
+ */
+export function serverTerminalAllowed(): boolean {
+  return typeof __CLUSTERS_PREVIEW__ === "undefined" || __CLUSTERS_PREVIEW__;
+}
+
 const encoder = new TextEncoder();
 /** Never append to this shared sentinel: the first answer gets a private collector. */
 const EMPTY_PARSER_REPLIES: string[] = [];
@@ -464,6 +473,13 @@ export class TerminalClient {
    */
   private typingReady = !matchMedia("(pointer: coarse)").matches;
   private predictionCursorHidden = false;
+  /**
+   * Whether the device has sent this session any screen bytes yet (#893). Until it has, the terminal shows no cursor at
+   * all: a caret blinking in the top-left corner of a window that never connected reads as a live shell. The first
+   * non-empty Output or Snapshot turns it on; a new session in the same window (`restartOn`) turns it off again. A
+   * reconnect to the same session keeps it on, so an idle shell never loses its cursor across a drop.
+   */
+  private deviceSpoke = false;
   private lastThemeColorsMs = 0;
   private lastThemeRenderMs = 0;
   private inputModifiers: InputModifiers = { ctrl: "off", alt: "off" };
@@ -678,6 +694,9 @@ export class TerminalClient {
       // Last chance to stop without a trace: the constructor below opens the connection, and after a sign-out that is a
       // connection nobody is entitled to make.
       if (config.isCurrent && !config.isCurrent()) throw new TerminalOpenCancelled();
+      // A production terminal always rides the private connection its window gives it (#893, D422, D491). Without one the
+      // constructor would make its own connection to the server's `/v1/ws`, which only preview and test builds may do.
+      if (!config.connection && !serverTerminalAllowed()) throw new Error("A terminal needs its private connection.");
       const terminal = TerminalClient.createRenderer(font, config);
       const client = new TerminalClient(config, terminal, font);
       // Weights go in before the first measurement so the grid is measured from the face it draws.
@@ -996,6 +1015,8 @@ export class TerminalClient {
   /** Seeds a visible shell prompt in the mock page without advancing wire sequences. */
   async seedPromptForTest(): Promise<void> {
     if (this.closed) throw new Error("terminal is closed");
+    // The mock page's prompt stands in for the device's first bytes, so the cursor shows as it would.
+    this.deviceSpoke = true;
     await new Promise<void>((resolve) => this.terminal.write("$ ", resolve));
     this.prediction?.refresh();
   }
@@ -1004,6 +1025,7 @@ export class TerminalClient {
   async writeTextForTest(text: string): Promise<void> {
     if (this.closed) throw new Error("terminal is closed");
     this.wakeTerminal(); // the render loop idles between outputs; a local write must be painted too
+    this.deviceSpoke = true;
     await new Promise<void>((resolve) => this.terminal.write(text, resolve));
     this.prediction?.refresh();
   }
@@ -1257,11 +1279,13 @@ export class TerminalClient {
         this.acknowledgeInput(frame.inSeqAcked);
         return;
       case "Output":
+        if (frame.bytes.byteLength > 0) this.deviceSpoke = true;
         this.traceRange(frame.outSeq, frame.bytes.byteLength, "wsMessage", receivedAt);
         this.traceRange(frame.outSeq, frame.bytes.byteLength, "decode", performance.now());
         this.acceptOutput(frame.outSeq, frame.bytes, message);
         return;
       case "Snapshot":
+        if (frame.bytes.byteLength > 0) this.deviceSpoke = true;
         this.traceRange(frame.outSeq, frame.bytes.byteLength, "wsMessage", receivedAt);
         this.traceRange(frame.outSeq, frame.bytes.byteLength, "decode", performance.now());
         this.acceptSnapshot(frame.outSeq, frame.bytes);
@@ -1563,6 +1587,8 @@ export class TerminalClient {
     this.snapshotWriteInFlight = false;
     this.outputWriteInFlight = false;
     this.sessionId = sessionId;
+    // Another session's screen starts over: no cursor until its device sends the first bytes.
+    this.deviceSpoke = false;
     this.restartCursors(input);
     this.connectionIsResume = sessionId !== undefined;
     this.setStatus("");
@@ -2975,16 +3001,16 @@ export class TerminalClient {
     this.predictionCursorHidden = hidden;
     this.syncCursorLayer();
     // A prediction without the layer (the host cursor was drawn by the renderer) still needs the one-row repaint.
-    this.setRendererCursorHidden(this.predictionCursorHidden || this.cursorLayerShown);
+    this.setRendererCursorHidden(this.predictionCursorHidden || this.cursorLayerShown || !this.deviceSpoke);
   }
 
   /**
-   * Whether the live cursor layer owns the cursor now (D249): typing can reach the terminal, the program shows its
-   * cursor, the view is at the live screen, and no prediction draws the cursor instead.
+   * Whether the live cursor layer owns the cursor now (D249): the device has sent the screen, typing can reach the
+   * terminal, the program shows its cursor, the view is at the live screen, and no prediction draws the cursor instead.
    */
   private cursorLayerWanted(): boolean {
     const buffer = this.terminal.wasmTerm;
-    return !this.closed && !this.suspended && !this.surfaceReleased && !this.cursorLayerOffForTest && this.typingReady && !this.predictionCursorHidden
+    return this.deviceSpoke && !this.closed && !this.suspended && !this.surfaceReleased && !this.cursorLayerOffForTest && this.typingReady && !this.predictionCursorHidden
       && this.terminal.viewportY === 0 && Boolean(buffer?.getCursor().visible);
   }
 
@@ -3028,7 +3054,8 @@ export class TerminalClient {
       layer.hide();
     }
     this.cursorLayerShown = shown;
-    this.setRendererCursorHidden(this.predictionCursorHidden || shown);
+    // Before the device has spoken neither cursor shows: not the layer, and not the renderer's own (#893).
+    this.setRendererCursorHidden(this.predictionCursorHidden || shown || !this.deviceSpoke);
     this.rememberCursorLayerInputs();
   }
 

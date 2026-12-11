@@ -7,7 +7,8 @@ export function mountAppWindowBody(cx: Ctx, rec: WinRec): void {
   const body = rec.card.body;
   const unavailable = (): void => {
     const box = el("div", "cl-noaccess");
-    box.innerHTML = '<p class="cl-noaccess-title">App windows are off</p><p class="cl-noaccess-hint">Turn them on in Settings, Hosts, then open this window again.</p>';
+    // Screen sharing has no private path yet, and the server never carries a screen (#893, D422, D491): no switch, no retry.
+    box.innerHTML = '<p class="cl-noaccess-title">Screen sharing is off until it can run privately.</p>';
     body.replaceChildren(box);
   };
   if (cx.signal.aborted || rec.closing || rec.owner.wins.get(rec.model.id) !== rec) return;

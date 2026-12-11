@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-/** Own a terminal's shared mesh socket for exactly the lifetime of its extension port. */
+/**
+ * Own a terminal's shared mesh socket for exactly the lifetime of its extension port.
+ *
+ * An open that fails tells the tab why, with one word from the shared list (`refusal.ts`), so the window can show
+ * the right state instead of guessing (#893). There is no other path for the tab to fall back to (D422 as amended).
+ */
+import { OpenRefused, type MeshRefusalReason } from "./refusal";
 
 /** The binary WebSocket surface used by the extension, supplied by the shared mesh engine. */
 export interface PeerSocket {
@@ -11,8 +17,14 @@ export interface PeerSocket {
   close(): void;
 }
 
-/** Events sent back to a terminal's tab. Closure lets the tab fall back to its server socket. */
-export type PeerEvent = { type: "ready" | "closed" } | { type: "bytes"; bytes: ArrayBuffer };
+/**
+ * Events sent back to a terminal's tab. A `closed` event carries a `reason` only when the open failed before the
+ * tunnel was ready; a close after that (a drop, a pause, the tab leaving) carries none.
+ */
+export type PeerEvent =
+  | { type: "ready" }
+  | { type: "closed"; reason?: MeshRefusalReason }
+  | { type: "bytes"; bytes: ArrayBuffer };
 
 /** A one-use, abortable terminal connection. A stopped peer never forwards another frame. */
 export class ExtensionPeer {
@@ -38,7 +50,7 @@ export class ExtensionPeer {
       }
       this.socket = socket;
       if (socket.readyState !== WebSocket.OPEN) {
-        this.stop();
+        this.stop("unavailable");
         return;
       }
       socket.onmessage = ({ data }) => {
@@ -47,8 +59,9 @@ export class ExtensionPeer {
       socket.onclose = () => this.stop();
       socket.onerror = () => this.stop();
       this.emit({ type: "ready" });
-    } catch {
-      this.stop();
+    } catch (error) {
+      // A refusal with a known reason keeps it; anything else is a temporary failure.
+      this.stop(error instanceof OpenRefused ? error.reason : "unavailable");
     }
   }
 
@@ -61,8 +74,11 @@ export class ExtensionPeer {
     }
   }
 
-  /** Cancel admission and detach handlers before closing so teardown cannot reenter this port. */
-  stop(): void {
+  /**
+   * Cancel admission and detach handlers before closing so teardown cannot reenter this port. `reason` is given only
+   * by a failed open; the owner's own stop (pause, the tab leaving) passes none.
+   */
+  stop(reason?: MeshRefusalReason): void {
     if (this.abort.signal.aborted) return;
     this.abort.abort();
     const socket = this.socket;
@@ -73,6 +89,6 @@ export class ExtensionPeer {
       socket.onerror = null;
       socket.close();
     }
-    this.emit({ type: "closed" });
+    this.emit(reason ? { type: "closed", reason } : { type: "closed" });
   }
 }

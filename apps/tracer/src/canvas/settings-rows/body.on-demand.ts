@@ -88,6 +88,8 @@ export function renderGroup(
   const source = cx.adapters.settings;
   const note = (text: string): HTMLElement => { const n = el("p", "cl-settings-later"); n.textContent = text; pane.append(n); return n; };
 
+  // A window that only explains why it has no controls (Screen Sharing while it has no private path, #893).
+  if (group.note) note(group.note);
   // Settings with a store get a row; the rest get nothing (no control that saves nowhere).
   const backed = (group.settings ?? []).filter((id) => source.backing?.(id)).map((id) => SETTING_DEFS[id]!);
   if (backed.length) {

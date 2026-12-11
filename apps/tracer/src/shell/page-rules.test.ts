@@ -19,6 +19,7 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
+import { accountUnconfirmedRefusal, privateWaitMessage, unverifiedRefusal } from "../terminal-refusal";
 
 /** The tracer's source folder. */
 const SRC = resolve(import.meta.dir, "..");
@@ -118,5 +119,119 @@ describe("the page shell (TASTE: One page shell)", () => {
       }
     }
     expect(offenders).toEqual([]);
+  });
+});
+
+/**
+ * Words the private-terminal copy (#893 S7, plan r6 §4) must not use: a person manages "devices" (D469 as amended), and
+ * the copy never mentions checks or verification the person cannot act on (owner, #801: no "not checked" line).
+ */
+const PRIVATE_COPY_BANNED = /\b(?:host|hosts|machine|machines|check\w*|verif\w*|confirm\w*)\b/i;
+
+describe("private terminal copy (#893 S7)", () => {
+  test("the waiting, not-yet, unverified and screen-share sentences say device and name no checks", () => {
+    const sentences = [
+      privateWaitMessage("temporary", "studio"),
+      privateWaitMessage("not-yet", "studio"),
+      privateWaitMessage("temporary"),
+      privateWaitMessage("not-yet"),
+      unverifiedRefusal("studio").message,
+      unverifiedRefusal().message,
+    ];
+    expect(sentences).toEqual([
+      "Can't reach studio privately. Still trying.",
+      "studio can't open private terminals yet. It keeps trying.",
+      "Can't reach this device privately. Still trying.",
+      "This device can't open private terminals yet. It keeps trying.",
+      "studio can't open terminals in this browser yet.",
+      "This device can't open terminals in this browser yet.",
+    ]);
+    const screen = readFileSync(join(SRC, "canvas/appwin/body.on-demand.ts"), "utf8");
+    expect(screen).toContain("Screen sharing is off until it can run privately.");
+    // The shell draws screen windows itself, with the same sentence and no Settings pointer (#893).
+    const shellScreen = readFileSync(join(SRC, "shell/sections/desktop-windows.ts"), "utf8");
+    expect(shellScreen).toContain("Screen sharing is off until it can run privately.");
+    expect(shellScreen).not.toContain("Turn it on in Settings");
+    sentences.push("Screen sharing is off until it can run privately.");
+    expect(sentences.filter((s) => PRIVATE_COPY_BANNED.test(s))).toEqual([]);
+  });
+
+  test("account_unconfirmed is the one exception: it reuses the existing access sentence, which names confirmation", () => {
+    // Exception (plan r6 §4): an old terminal's access cannot be confirmed, and the sentence already shipped for that
+    // case says so; it still says device, never host.
+    const message = accountUnconfirmedRefusal().message;
+    expect(message).toContain("device");
+    expect(/\b(?:host|hosts|machine|machines)\b/i.test(message)).toBe(false);
+  });
+});
+
+describe("no production terminal over /v1/ws (#893 Neon r1 P2)", () => {
+  test("the test double and the probe exist only in preview builds, and a production terminal needs its private connection", async () => {
+    const main = code(join(SRC, "main.ts"));
+    expect(main).toContain('const mockMode = __CLUSTERS_PREVIEW__ && query.get("mock") === "1";');
+    expect(main).toContain('const probeMode = __CLUSTERS_PREVIEW__ && query.get("probe") === "1";');
+    // The standalone terminal below the shell branch is dropped from a production build.
+    expect(main.indexOf("if (!__CLUSTERS_PREVIEW__) return;")).toBeGreaterThan(-1);
+    expect(main.indexOf("if (!__CLUSTERS_PREVIEW__) return;")).toBeLessThan(main.indexOf("TerminalClient.open("));
+    const { serverTerminalAllowed } = await import("../terminal");
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const had = "__CLUSTERS_PREVIEW__" in globals;
+    const before = globals.__CLUSTERS_PREVIEW__;
+    try {
+      globals.__CLUSTERS_PREVIEW__ = false;
+      expect(serverTerminalAllowed()).toBe(false);
+      globals.__CLUSTERS_PREVIEW__ = true;
+      expect(serverTerminalAllowed()).toBe(true);
+    } finally {
+      if (had) globals.__CLUSTERS_PREVIEW__ = before; else delete globals.__CLUSTERS_PREVIEW__;
+    }
+    const terminal = code(join(SRC, "terminal.ts"));
+    expect(terminal).toContain("if (!config.connection && !serverTerminalAllowed()) throw");
+  });
+});
+
+describe("terminal refusal copy says device and uses one apostrophe (#893 Neon r1 P2, D469 as amended)", () => {
+  test("no refusal sentence or strip button says host, server or machine, and none uses a curly apostrophe", async () => {
+    const { terminalRefusal, identityChangedRefusal, identityUnconfirmedRefusal } = await import("../terminal-refusal");
+    const { ActionRefused } = await import("../connection");
+    const reasons = ["host_memory_low", "invalid", "permission", "no_login", "probe_timeout", "no_systemd", "forbidden", "denied", "host_memory_unavailable", "resource_unavailable", "host_upgrading", "unavailable"];
+    const sentences = [
+      ...reasons.flatMap((reason) => [terminalRefusal(new ActionRefused(undefined, reason)).message, terminalRefusal(new ActionRefused(undefined, reason), undefined, true).message]),
+      identityChangedRefusal().message, identityUnconfirmedRefusal().message,
+      unverifiedRefusal().message, accountUnconfirmedRefusal().message, privateWaitMessage("temporary"), privateWaitMessage("not-yet"),
+    ];
+    // "This server runs without root" names the server the person signed in to, which is what it is about.
+    const banned = /\b(?:host|hosts|machine|machines)\b|reach this server/i;
+    expect(sentences.filter((s) => banned.test(s))).toEqual([]);
+    // The web copy uses the straight apostrophe, as most existing tracer copy does (202 straight to 39 curly on dev).
+    expect(sentences.filter((s) => s.includes("\u2019"))).toEqual([]);
+    expect(terminalRefusal(new ActionRefused(undefined, "unavailable"), "studio").message).toBe("studio can't open a shell right now.");
+    // A refusal with the retry action sits above a Try again button, so its sentence never says "try again" itself (#893).
+    // Both branches are walked: every terminal now runs on its device, so the real callers pass `remote = true`
+    // (live.ts, terminal.ts), and the non-refusal fallback shows the same button.
+    const retrySentences = [
+      ...reasons.flatMap((reason) => [false, true].map((remote) => terminalRefusal(new ActionRefused(undefined, reason), "studio", remote))),
+      terminalRefusal(new Error("socket closed"), "studio", true),
+    ].filter((refusal) => refusal.action === "retry").map((refusal) => refusal.message);
+    expect(retrySentences.length).toBeGreaterThan(10);
+    expect(retrySentences.filter((sentence) => /try again/i.test(sentence))).toEqual([]);
+    expect(terminalRefusal(new ActionRefused(undefined, "host_memory_unavailable"), "studio").message).toBe("studio couldn't check its available memory.");
+    expect(terminalRefusal(new ActionRefused(undefined, "resource_unavailable"), "studio").message).toBe("studio couldn't start a shell.");
+    const strip = code(join(SRC, "canvas/windows/session-ui.on-demand.ts"));
+    expect(strip).toContain('label: "Add device"');
+    expect(strip).not.toContain('label: "Add host"');
+  });
+});
+
+describe("no place offers screen sharing while it can't run (#893)", () => {
+  test("the Screen sharing section has no navigation entry, so no tab, sidebar row or dock button offers it", async () => {
+    const { createWindowRegistry } = await import("./registry");
+    const { registerDesktopWindows } = await import("./sections/desktop-windows");
+    const registry = createWindowRegistry();
+    const adapter = { available: () => false, serverCan: () => false, pref: true, setWanted() {}, onChange: () => () => {}, dispose() {}, get connection(): never { throw new Error("no desktop connection while unavailable"); } };
+    const sessions = { hosts: () => [] } as unknown as import("../canvas/sessions/adapter").SessionService;
+    registerDesktopWindows(registry, sessions, adapter);
+    // The shell lists a section only when one of its definitions has a navigation entry (index.ts sectionsForNavigation).
+    expect(registry.inSection("app-windows").map((d) => d.navigation?.())).toEqual([undefined, undefined, undefined]);
   });
 });

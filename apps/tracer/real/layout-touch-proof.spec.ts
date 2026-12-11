@@ -4,6 +4,10 @@ import { enrol, settled, windows } from "./layout-devices";
 import { watchLayout } from "./layout-observer";
 import { startRealServer } from "./server";
 import { tracerEvidencePath } from "../test/evidence-path";
+import { knownRedUntilFirstAnchor } from "./known-red";
+
+// Terminals need the private path and a first roster anchor (#897); see known-red.ts.
+knownRedUntilFirstAnchor();
 for (const theme of ["ink", "paper"]) test(`toolbar touch preserves terminal focus and activates once (${theme})`, async ({ browser }) => {
   const server = await startRealServer({ port: Number(process.env.TRACER_TEST_PORT ?? 4458) });
   const bootstrap = await chromium.launch({ args: ["--ignore-certificate-errors"] });

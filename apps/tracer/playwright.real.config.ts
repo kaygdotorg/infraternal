@@ -1,6 +1,8 @@
 /**
  * Browser specs against the real server binary (no test double): `bun x playwright test -c playwright.real.config.ts`.
  * Set `INFRATERNAL_BIN` to the server binary and build the tracer first (`bun run build`, optionally with TRACER_DIST).
+ * The `?probe=1` specs need a preview build (`INFRATERNAL_CLUSTERS_PREVIEW=1 bun run build`): a production build ignores
+ * the probe query (#893, D422).
  * Set `TRACER_BROWSER_WS_ENDPOINT_FILE` to measure frame work on a loopback Playwright browser hosted separately.
  */
 import { defineConfig, devices } from "playwright/test";

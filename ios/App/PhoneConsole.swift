@@ -64,6 +64,8 @@ struct PhoneConsole: View {
     @Binding var path: [ConsoleRoute]
     /// The terminal's key row and keyboard.
     let keys: TerminalKeys
+    /// The theme, for the no-private-path note's colour on the page background.
+    @Environment(\.appTheme) private var theme
 
     /// The Console's navigation stack: sign-in or the terminal list, then a terminal.
     var body: some View {
@@ -176,8 +178,19 @@ struct PhoneConsole: View {
     }
 
     /// Starts a terminal on `host` (nil: the server) and opens it once the server agrees.
+    ///
+    /// While a terminal waits for a private path (#893) the row is dimmed: a new terminal
+    /// could only be refused the same way, and the note under the list says why. It says
+    /// "Offline" only when the device really is offline. The first tap, before the app
+    /// knows, opens the terminal page, which shows the same note.
+    ///
+    /// A disabled row looks disabled: its title and its plus take the theme's secondary
+    /// text colour (`Theme.secondaryText`, contrast-checked at 4.5:1 on rows in every
+    /// theme, TASTE readability) instead of full ink and the accent, so it never reads as
+    /// tappable. A disabled button draws no pressed highlight.
     private func newTerminal(on host: String?, named name: String, online: Bool) -> some View {
-        Button {
+        let enabled = online && !model.noPrivatePath
+        return Button {
             places.opening(on: name)
             model.open(host: host)
             path = [.terminal(nil)]
@@ -185,10 +198,14 @@ struct PhoneConsole: View {
             LabeledContent {
                 if !online { Text("Offline") }
             } label: {
-                Label("New terminal", systemImage: "plus")
+                if enabled {
+                    Label("New terminal", systemImage: "plus")
+                } else {
+                    Label("New terminal", systemImage: "plus").secondaryText()
+                }
             }
         }
-        .disabled(!online)
+        .disabled(!enabled)
         .appRow()
     }
 
@@ -205,10 +222,18 @@ struct PhoneConsole: View {
     }
 
     /// The connection's state in words, with Retry once the automatic tries are spent.
+    /// While a terminal waits for a private path (#893) it says so first; that wait needs
+    /// no Retry, because the model keeps asking on its own.
     @ViewBuilder
     private var statusFooter: some View {
-        if !model.status.isEmpty || model.canRetry {
+        if model.noPrivatePath || !model.status.isEmpty || model.canRetry {
             VStack(alignment: .leading, spacing: 8) {
+                // The footer sits on the page background (a gradient in some themes), where the
+                // system's grey footer colour reads too faintly; the theme's text colour is the
+                // one contrast-checked against that page.
+                if model.noPrivatePath {
+                    Text(NativeConsoleModel.noPrivatePathMessage).foregroundStyle(Color(web: theme.fg))
+                }
                 if !model.status.isEmpty { Text(model.status) }
                 if model.canRetry { Button("Retry", action: model.retryConnection) }
             }
@@ -259,6 +284,15 @@ struct PhoneTerminal: View {
                     .padding(.horizontal)
                     .padding(.vertical, 8)
                     .background(.bar)
+                } else if model.noPrivatePath {
+                    // No private path to the device yet (#893): the shell keeps running and
+                    // the model keeps asking, so this is a calm note, not an error.
+                    Text(NativeConsoleModel.noPrivatePathMessage).canvasFont(.footnote)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal)
+                        .padding(.vertical, 8)
+                        .background(.bar)
                 } else if !model.status.isEmpty {
                     Text(model.status).canvasFont(.footnote)
                         .frame(maxWidth: .infinity)
@@ -299,8 +333,9 @@ extension View {
 
     /// Runs the Console's connection while the app is active, the same lifecycle the
     /// shared `NativeConsole` gives the Mac: restore and keep the session, follow the
-    /// network route, relink when this iPhone’s enrollment changes (D427), and keep the
-    /// sign-in form on the server this iPhone joined (#726).
+    /// network route, relink when this iPhone’s enrollment changes (D427), keep the
+    /// sign-in form on the server this iPhone joined (#726), and ask for a private path
+    /// again at once when the app comes back to the foreground (#893).
     func consoleLifecycle(_ model: NativeConsoleModel, enrollment: ConsoleEnrollment, joinedServer: String?,
                           phase: ScenePhase) -> some View {
         onChange(of: enrollment) { _, updated in
@@ -314,6 +349,9 @@ extension View {
         }
         .task(id: phase == .active) {
             if phase == .active { await model.monitorPath() }
+        }
+        .onChange(of: phase) { _, now in
+            model.foregroundChanged(active: now == .active)
         }
     }
 }

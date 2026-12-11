@@ -186,8 +186,20 @@ final class NativeConsoleModel: NSObject, ObservableObject {
     /// watching any more, so it would mark hosts Offline on stale facts (Neon P2). Signing
     /// out drops it too.
     @Published private(set) var hostPresence: [UInt64: Bool] = [:]
+    /// Whether the terminal is waiting for a private path to its device (D422 as
+    /// amended 2026-12-11, D491, #893). The server no longer carries terminals and this
+    /// app has none of its own yet, so the view shows ``noPrivatePathMessage`` while the
+    /// model keeps asking on its own schedule. It is its own state, never access ended:
+    /// nothing is wrong with the person's sign-in and the shell keeps running.
+    @Published private(set) var noPrivatePath = false
     /// The shared native screen fed by the Rust transport.
     let screen = NativeTerminalScreen()
+
+    /// What the person reads while there is no private path. It names no switch and points
+    /// to no other client: until a browser has its first anchor (#897), the web app can't open
+    /// terminals either, and this app's own private path is #899 (U8).
+    static let noPrivatePathMessage =
+        "This app can’t open terminals privately yet. It keeps trying."
 
     /// Pinned session capability. It is only persisted through Keychain.
     private var person: PersonSession?
@@ -217,6 +229,21 @@ final class NativeConsoleModel: NSObject, ObservableObject {
     private var pathMonitorID: ObjectIdentifier?
     /// Only a stable connection replenishes the automatic retry budget.
     private var connectedAt: ContinuousClock.Instant?
+    /// What the no-private-path loop asks for again, once it has started.
+    private var privateRetryTarget: PrivatePathRetry?
+    /// An open sent and not yet answered. A `no_private_path` refusal of it makes the
+    /// loop open again rather than attach.
+    private var pendingOpen: PrivatePathRetry?
+    /// How many waits the no-private-path loop has taken; picks the next wait.
+    private var privateRetryAttempt: UInt32 = 0
+    /// The wait before the next ask. Cancelled when the state ends or the app leaves
+    /// the foreground.
+    private var privateRetryTask: Task<Void, Never>?
+    #if DEBUG
+    /// Debug builds only: this model is the no-private-path sample and must never touch
+    /// the network, the Keychain or the path monitor (see ``showNoPrivatePathSample()``).
+    private var isSample = false
+    #endif
 
     /// Prefill the machine's server and current enrollment state.
     init(origin: String, enrollment: ConsoleEnrollment = .notEnrolled) {
@@ -280,6 +307,9 @@ final class NativeConsoleModel: NSObject, ObservableObject {
 
     /// Follow route changes while this Console is active. An offline route arms no timer.
     func monitorPath() async {
+        #if DEBUG
+        if isSample { return }
+        #endif
         let monitor = NWPathMonitor()
         let id = ObjectIdentifier(monitor)
         pathMonitorID = id
@@ -319,6 +349,9 @@ final class NativeConsoleModel: NSObject, ObservableObject {
 
     /// Run only while the Console is visible and the app is active.
     func watch() async {
+        #if DEBUG
+        if isSample { return }
+        #endif
         if !restored {
             restored = true
             do {
@@ -452,10 +485,120 @@ final class NativeConsoleModel: NSObject, ObservableObject {
     @Published private(set) var revision = 0
 
     /// Start or resume a terminal through the core, leaving any detached shell running.
-    func open(host: String?) { run { try terminal.open(host: host) } }
+    /// A person's choice starts any no-private-path wait over for the new terminal.
+    func open(host: String?) {
+        endNoPrivatePath()
+        sendOpen(host: host)
+    }
 
-    /// Attach to the person's selected terminal.
-    func select(_ id: String) { run { try terminal.select(session: id) } }
+    /// Attach to the person's selected terminal. A person's choice starts any
+    /// no-private-path wait over for that terminal.
+    func select(_ id: String) {
+        endNoPrivatePath()
+        run { try terminal.select(session: id) }
+    }
+
+    #if DEBUG
+    /// Whether this Debug launch asked for the no-private-path sample (`-NoPrivatePathSample`).
+    ///
+    /// The Simulator can't sign in (signing in needs this device's mesh join) and nothing
+    /// else produces a Close 4409, so screenshots of the "can't open terminals privately
+    /// yet" state need a stand-in (#893). Release builds don't contain this or the sample.
+    static var noPrivatePathSampleRequested: Bool {
+        ProcessInfo.processInfo.arguments.contains("-NoPrivatePathSample")
+    }
+
+    /// Debug builds only: put this model in the no-private-path state as a signed-in,
+    /// connected Console would be after the server refused a terminal, with no network,
+    /// Keychain or retry work behind it. `watch()` and `monitorPath()` return at once for
+    /// a sample, so nothing replaces these values.
+    func showNoPrivatePathSample() {
+        isSample = true
+        origin = "https://example.org"
+        hasCredential = true
+        connected = true
+        status = ""
+        noPrivatePath = true
+    }
+    #endif
+
+    /// The app came to the foreground or left it. Coming back asks for a private path at
+    /// once instead of finishing the wait; leaving stops the wait, since nobody is
+    /// looking and the socket closes with the Console anyway.
+    func foregroundChanged(active: Bool) {
+        if active {
+            askPrivatePathNow()
+        } else {
+            privateRetryTask?.cancel()
+            privateRetryTask = nil
+        }
+    }
+
+    /// Send an open and remember it, so a `no_private_path` refusal knows to open again.
+    private func sendOpen(host: String?) {
+        do {
+            try publish(terminal.open(host: host))
+            pendingOpen = .open(host: host)
+        } catch {
+            status = "The terminal is still connecting."
+        }
+    }
+
+    /// Enter the no-private-path state for `target` (or keep it) and wait for the next ask.
+    private func startNoPrivatePath(_ target: PrivatePathRetry?) {
+        noPrivatePath = true
+        ready = false
+        if let target { privateRetryTarget = target }
+        // The copy replaces any "Catching up…" the ask itself showed.
+        status = ""
+        schedulePrivateRetry()
+    }
+
+    /// Leave the no-private-path state: the terminal works, ended, was refused for
+    /// another reason, or the person chose something else.
+    private func endNoPrivatePath() {
+        privateRetryTask?.cancel()
+        privateRetryTask = nil
+        privateRetryTarget = nil
+        privateRetryAttempt = 0
+        noPrivatePath = false
+    }
+
+    /// Wait the schedule's next delay (2, 4, 8, 16, then every 30 s, from Rust's
+    /// `noPrivatePathRetryDelay`), then ask again. This loop never gives up, unlike the
+    /// reconnect burst: the private path is expected to appear.
+    private func schedulePrivateRetry() {
+        privateRetryTask?.cancel()
+        let delay = noPrivatePathRetryDelay(attempt: privateRetryAttempt)
+        if privateRetryAttempt < .max { privateRetryAttempt += 1 }
+        privateRetryTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            self?.retryPrivatePath()
+        }
+    }
+
+    /// Ask again on the next turn of the main actor, without waiting. It runs after the
+    /// update being applied, so its frames follow that update's frames in order.
+    private func askPrivatePathNow() {
+        guard noPrivatePath else { return }
+        privateRetryTask?.cancel()
+        privateRetryTask = Task { @MainActor [weak self] in
+            // Cancellation doesn't stop a task that hasn't started, so check it here.
+            guard !Task.isCancelled else { return }
+            self?.retryPrivatePath()
+        }
+    }
+
+    /// Ask for the waiting terminal again: attach to it, or open it again. With no
+    /// connection this does nothing; the next `.connected` asks at once.
+    private func retryPrivatePath() {
+        privateRetryTask = nil
+        guard noPrivatePath, connected, let target = privateRetryTarget else { return }
+        switch target {
+        case let .attach(id): run { try terminal.select(session: id) }
+        case let .open(host): sendOpen(host: host)
+        }
+    }
 
     /// Send terminal bytes through the core. No local echo is manufactured.
     func input(_ bytes: Data) {
@@ -534,6 +677,8 @@ final class NativeConsoleModel: NSObject, ObservableObject {
         ready = false
         canRetry = false
         inputUnconfirmed = false
+        pendingOpen = nil
+        endNoPrivatePath()
         screen.reset()
         accountLook = .signedOut
         hostPresence = [:]
@@ -560,6 +705,8 @@ final class NativeConsoleModel: NSObject, ObservableObject {
                 outbox = nil
                 connected = false
                 ready = false
+                // The core forgets an unanswered open with the connection.
+                pendingOpen = nil
                 try? terminal.disconnect()
             }
         }
@@ -609,9 +756,16 @@ final class NativeConsoleModel: NSObject, ObservableObject {
                 connected = true
                 connectedAt = .now
                 status = ""
+                // A reconnect doesn't attach a waiting terminal on its own; ask now.
+                askPrivatePathNow()
             case let .sessions(ids): sessions = ids
             case let .hosts(hosts): self.hosts = hosts
             case let .selected(id):
+                // An answered open: from here a retry attaches to this terminal.
+                if pendingOpen != nil {
+                    pendingOpen = nil
+                    if noPrivatePath { privateRetryTarget = .attach(id) }
+                }
                 selected = id
                 ready = false
                 screen.reset()
@@ -627,21 +781,33 @@ final class NativeConsoleModel: NSObject, ObservableObject {
                 ready = true
                 changed = true
                 status = ""
+                endNoPrivatePath()
             case .catchingUp:
                 ready = false
-                status = "Catching up…"
+                // An ask while waiting for a private path keeps its own words.
+                if !noPrivatePath { status = "Catching up…" }
             case .inputUnconfirmed:
                 inputUnconfirmed = true
             case .ended:
                 ready = false
+                endNoPrivatePath()
                 status = "Terminal ended."
                 if let key = selectionKey { UserDefaults.standard.removeObject(forKey: key) }
             case let .accessEnded(reason):
                 // Final for this terminal, but the shell keeps running: keep the
                 // remembered selection so the person can come back after signing in.
                 ready = false
+                endNoPrivatePath()
                 status = reason
-            case .openRefused: status = "This server couldn’t open a terminal."
+            case .noPrivatePath:
+                // A refused open retries the open; a refused attach retries the attach.
+                let target = pendingOpen ?? selected.map(PrivatePathRetry.attach)
+                pendingOpen = nil
+                startNoPrivatePath(target)
+            case .openRefused:
+                pendingOpen = nil
+                endNoPrivatePath()
+                status = "Couldn’t open a terminal on that device."
             case .disconnected: socket?.cancel(with: .goingAway, reason: nil)
             case let .look(look): accountLook = .account(look)
             case let .presence(hosts):
@@ -672,7 +838,12 @@ struct NativeConsole: View {
     /// Seed the sign-in address and device enrollment state from the enclosing app.
     init(server: String = "", enrollment: ConsoleEnrollment = .notEnrolled) {
         self.enrollment = enrollment
-        _model = StateObject(wrappedValue: NativeConsoleModel(origin: server, enrollment: enrollment))
+        let model = NativeConsoleModel(origin: server, enrollment: enrollment)
+        #if DEBUG
+        // Debug builds can open in the no-private-path state for screenshots (#893).
+        if NativeConsoleModel.noPrivatePathSampleRequested { model.showNoPrivatePathSample() }
+        #endif
+        _model = StateObject(wrappedValue: model)
     }
 
     /// Show passkey sign-in, then the live session controls and terminal.
@@ -690,7 +861,10 @@ struct NativeConsole: View {
                         ForEach(model.hosts, id: \.id) { host in
                             Button(host.name) { model.open(host: host.id) }
                         }
-                    }.disabled(!model.connected)
+                    }
+                    // While a terminal waits for a private path (#893), a new one could only be
+                    // refused the same way: the menu is dimmed and the note below says why.
+                    .disabled(!model.connected || model.noPrivatePath)
                     Menu("Sessions") {
                         ForEach(model.sessions, id: \.self) { id in
                             Button(String(id.prefix(8))) { model.select(id) }
@@ -714,6 +888,7 @@ struct NativeConsole: View {
                     Text(reason).font(.footnote)
                 }
             }
+            if model.noPrivatePath { Text(NativeConsoleModel.noPrivatePathMessage).font(.footnote) }
             if !model.status.isEmpty { Text(model.status).font(.footnote) }
             if model.canRetry { Button("Retry", action: model.retryConnection) }
             if model.inputUnconfirmed {
@@ -733,7 +908,18 @@ struct NativeConsole: View {
         .task(id: phase == .active) {
             if phase == .active { await model.monitorPath() }
         }
+        .onChange(of: phase) { _, now in
+            model.foregroundChanged(active: now == .active)
+        }
     }
+}
+
+/// What the no-private-path loop asks for again (#893).
+private enum PrivatePathRetry: Equatable {
+    /// Attach to this session again; the shell kept running on its device.
+    case attach(String)
+    /// Open a new terminal again, on this device ID or on the default one (`nil`).
+    case open(host: String?)
 }
 
 /// What the Console knows of the account's look (A1, #726).

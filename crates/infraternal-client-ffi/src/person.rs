@@ -241,7 +241,13 @@ impl PersonSession {
         self.auth_request("logout")
     }
 
-    /// Same authenticated multiplexed WebSocket that the web client's terminals use.
+    /// The authenticated multiplexed WebSocket (`/v1/ws`) for actions, events, the
+    /// session list, the look and presence.
+    ///
+    /// It no longer carries terminal bytes (D422 as amended 2026-12-11, D491, #893):
+    /// the server answers an attach with Close 4409 and a new terminal with a
+    /// `no_private_path` refusal, which `TerminalClient` reports as
+    /// `TerminalEvent::NoPrivatePath`. The apps get their own private path with U8.
     ///
     /// # Errors
     /// Returns an error if the WSS URL cannot be constructed.

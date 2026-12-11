@@ -38,12 +38,20 @@ const commit = process.env.INFRATERNAL_BUILD_COMMIT ?? Bun.spawnSync(["git", "re
  * channel, for example in the Add hosts link to the web install wizard (#799). Builds outside a release leave it empty.
  */
 const releaseVersion = process.env.INFRATERNAL_RELEASE_VERSION ?? "";
+/**
+ * The bundler plugins for this build: the docs' dataset transform when the docs ask for it, the browser file loader, and
+ * in a production build the plugin that turns every preview-only module (the mockups, the layout review double and the
+ * test double's private terminal path) into an empty module, so none of them ships.
+ */
 const plugins: BunPlugin[] = [...(docsDataset ? [docsDatasetPlugin] : []), ...(clustersPreview ? [browserFileLoader] : [browserFileLoader, {
     // Without the preview flag the mockups resolve to empty modules (their calls are unreachable: the define is false).
+    // The test double's private terminal path is one of them (src/mock-private-path.preview.ts, imported as
+    // `./mock-private-path.preview` from src/ and `../../mock-private-path.preview` from src/canvas/sessions/live.ts);
+    // mock-path-gate.ts checks it.
     name: "leave-out-mockups",
     setup(builder: PluginBuilder) {
-      builder.onResolve({ filter: /^\.\/(canvas\/mock(\/windows-proto\/canvas)?|canvas\/model\/layout-review-double|add-host-prototype|perf-hud\.on-demand)$/ }, (args) => ({ path: args.path, namespace: "left-out" }));
-      builder.onLoad({ filter: /.*/, namespace: "left-out" }, () => ({ contents: "export const mountMockup = undefined; export const mountAddHostPrototype = undefined; export const mountCanvas = undefined; export const mountPerfHud = undefined; export const createLayoutReviewDouble = undefined;", loader: "js" }));
+      builder.onResolve({ filter: /^(\.\/(canvas\/mock(\/windows-proto\/canvas)?|canvas\/model\/layout-review-double|add-host-prototype|perf-hud\.on-demand|mock-private-path\.preview)|\.\.\/\.\.\/mock-private-path\.preview)$/ }, (args) => ({ path: args.path, namespace: "left-out" }));
+      builder.onLoad({ filter: /.*/, namespace: "left-out" }, () => ({ contents: "export const mountMockup = undefined; export const mountAddHostPrototype = undefined; export const mountCanvas = undefined; export const mountPerfHud = undefined; export const createLayoutReviewDouble = undefined; export const previewPrivatePath = undefined; export const previewOwnDevice = undefined;", loader: "js" }));
     },
   }])];
 /** Emit the page and independent worker entries for the browser. */

@@ -8,6 +8,10 @@ import type { MuxConnection } from "../src/connection";
 import { enrol } from "./layout-devices";
 import { watchLayout } from "./layout-observer";
 import { startRealServer } from "./server";
+import { knownRedUntilFirstAnchor } from "./known-red";
+
+// Terminals need the private path and a first roster anchor (#897); see known-red.ts.
+knownRedUntilFirstAnchor();
 
 /** Load the production transport as a test-only module without a product hook. */
 const moduleUrl = "/__test-workspace-transport.js";

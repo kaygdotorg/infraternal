@@ -5,6 +5,10 @@ import { tracerEvidencePath } from "../test/evidence-path";
 import { enrol, request, windows } from "./layout-devices";
 import { watchLayout } from "./layout-observer";
 import { startRealServer, type RealServer } from "./server";
+import { knownRedUntilFirstAnchor } from "./known-red";
+
+// Terminals need the private path and a first roster anchor (#897); see known-red.ts.
+knownRedUntilFirstAnchor();
 
 /** Reads the shell and job PIDs from their output and verifies that both processes exist on the fixture host. */
 async function startJob(page: Page, server: RealServer): Promise<number[]> {

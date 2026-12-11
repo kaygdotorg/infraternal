@@ -1,10 +1,15 @@
 /**
- * The product sessions service: terminal windows bound to real sessions, all on the one WebSocket (D183).
+ * The product sessions service: terminal windows bound to real sessions on their devices.
  *
- * Each terminal window gets its own `TerminalClient` (its own renderer, cursors and input queue) riding one
- * stream of the shared `MuxConnection`. Opening a window opens a new shell on the server; a window restored from
- * the canvas document re-attaches to the session it names. Closing a window detaches its stream and never ends
- * the session (D178).
+ * Each terminal window gets its own `TerminalClient` (its own renderer, cursors and input queue) on its own private
+ * connection to its device (D422 as amended, D491, #893): `browser-peer.on-demand.ts` leases an encrypted tunnel for
+ * the window's current session on every connect. No terminal ever rides the server's `/v1/ws` socket, which carries
+ * only the page's actions and events. Opening a window opens a new shell on the device; a window restored from the
+ * canvas document re-attaches to the session it names. Closing a window detaches it and never ends the session (D178).
+ *
+ * When no private tunnel works the window says so in its strip and keeps trying (plan r2 §4): a passing failure on the
+ * shared backoff, shown after `CONNECT_SLOW_MS`; a device that cannot serve private terminals yet (the server's own
+ * device among them) at once, asked again every 5 minutes; a refusal at once, with no retry.
  *
  * A session the host no longer has is final (the server's Close 4404, #158): its terminal stops attaching and the
  * window shows the ended state, with one action that starts a new shell on the same host in the same window.
@@ -20,7 +25,7 @@
 import { isCanonicalUuid, randomUuid } from "../../identifiers";
 import { captureFocusIntent } from "../../../../../packages/ui/src/focus-intent";
 import type { CoreScreen } from "../../core-screen";
-import type { ConnectionPool, MuxConnection } from "../../connection";
+import type { MuxConnection } from "../../connection";
 import type { TerminalClient, TerminalHooks } from "../../terminal";
 import { el } from "../dom";
 import { createStatusRelay } from "../status";
@@ -28,18 +33,20 @@ import type { WindowModel } from "../model/types";
 import type { HostPlatform } from "../../../../../packages/ui/src/host-icons";
 import { ICON_INFO } from "../../../../../packages/ui/src/icons";
 import { onDemand, whenIdle } from "../../on-demand";
-import type { RefusalAction } from "../../terminal-refusal";
+import { privateWaitMessage, terminalRefusal, type RefusalAction, type TerminalRefusal } from "../../terminal-refusal";
+import { ActionRefused } from "../../connection";
 import type { HostEntry, LinkInfo, SessionBinding, SessionService } from "./adapter";
 import type { ScreenCache } from "./screen-cache.on-demand";
+// Preview builds only: production builds resolve this import to an empty module (build.ts, `leave-out-mockups`).
+import { previewOwnDevice } from "../../mock-private-path.preview";
 import { reportShellExit } from "./exit-report";
-import { isBrowserMeshPeerEnabled } from "../../browser-peer-flag";
+import { ConnectWatchdog } from "./connect-watchdog";
 
 /** The product's sessions service: terminal windows bound to real sessions, plus the host list the palette and sidebar read. */
 export interface LiveSessionsOptions {
   core: CoreScreen;
+  /** The page's `/v1/ws` control connection (actions and events); terminals never ride it. */
   connection: MuxConnection;
-  /** The sockets terminals share (the server takes 32 terminals per socket); without it every terminal uses `connection`. */
-  pool?: ConnectionPool;
   /** The embedded host: its name, the person's login and, once the host has said, its system (the pill's mark). Remote hosts are registered only after admission. */
   host: { name: string; user?: string; os?: HostPlatform };
   /** `?predict=1`: the opt-in predictive echo. */
@@ -78,17 +85,24 @@ export interface LiveSessions extends SessionService {
   dispose(): void;
 }
 
-/** How long a window may stay "connecting" before it says it cannot reach its host. Shorter than the server's own 60 s open wait, so the person hears first. */
+/** How long a window may stay "connecting" before it says it cannot reach its device privately. */
 const CONNECT_SLOW_MS = 10_000;
 
-/** The sentence for a window that stayed connecting too long; it names the host and the quiet retry, and the strip adds the button. */
-function cannotReach(hostName: string): string {
-  return `Can't reach ${hostName.trim() || "this host"}. It keeps trying in the background.`;
-}
+/** The private-connection module: loaded with the first terminal, kept for the page. */
+type MeshModule = typeof import("../../browser-peer.on-demand");
+
+/** True only in builds made with INFRATERNAL_CLUSTERS_PREVIEW=1 (see build.ts); undefined under `bun test`. */
+declare const __CLUSTERS_PREVIEW__: boolean;
+
+/**
+ * The test double's probe for the server's own device, or `undefined` where the build left the preview module out
+ * (production builds resolve its import to an empty module: build.ts, `leave-out-mockups`).
+ */
+const ownDeviceProbe = previewOwnDevice as typeof previewOwnDevice | undefined;
 
 /** Makes the sessions service for one signed-in page: it binds each terminal window to a terminal stream and keeps the admitted hosts. */
 export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
-  const { core, connection, host, pool } = options;
+  const { core, host } = options;
   const listeners = new Set<() => void>();
   const bindings = new Set<Binding>();
   const remotes = new Map<string, HostEntry & { address?: string }>();
@@ -97,8 +111,6 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
   let firstHostUsed = false;
   let firstReported = false;
   let firstSettled = false;
-  /** Slice 1 opens at most one terminal session over the opt-in browser mesh peer path (D163, #580). */
-  let meshTerminalActive = false;
   const settle = (): void => { if (!firstSettled) { firstSettled = true; options.onFirstTerminalSettled?.(); } };
   let active: Binding | undefined;
   let serial = 0;
@@ -107,6 +119,32 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
   // The last known screens (screen-cache.on-demand.ts) load at idle; until then a switch simply has no picture to show.
   let cache: ScreenCache | undefined;
   let cacheRequested = false;
+  /**
+   * What this browser last learned, from its windows' private connections, about opening terminals on each device
+   * (`HostEntry.privatePath`). Set by a window that heard "not yet" or `unverified`; cleared once a window opens or is only
+   * waiting out a passing failure. The server's own device needs no entry: it never has a private route yet.
+   */
+  const privatePaths = new Map<string, NonNullable<HostEntry["privatePath"]>>();
+  const notePrivatePath = (hostId: string | undefined, state: HostEntry["privatePath"]): void => {
+    if (!hostId || privatePaths.get(hostId) === state) return;
+    if (state) privatePaths.set(hostId, state); else privatePaths.delete(hostId);
+    for (const listener of listeners) listener();
+  };
+  /**
+   * Whether the server's own device has a private path. Never in a product build: the constant below folds to `false`
+   * and the bundler drops the check. A preview build served by the test double gets one (`mock-private-path.preview.ts`),
+   * so its New terminal is not dimmed there; the probe is the one the double's terminals use (`previewOwnDevice`).
+   */
+  let ownDevicePrivate = false;
+  if (typeof __CLUSTERS_PREVIEW__ !== "undefined" && __CLUSTERS_PREVIEW__ && ownDeviceProbe) {
+    void ownDeviceProbe().then((has) => {
+      if (!has || ownDevicePrivate) return;
+      ownDevicePrivate = true;
+      for (const listener of listeners) listener();
+    }, () => undefined);
+  }
+  /** A device came back online in the list: its windows that are still trying ask at once (plan r2 §4). */
+  const deviceBack = (hostId: string): void => { for (const binding of bindings) binding.deviceBack(hostId); };
   const warmCache = (): void => {
     if (cacheRequested) return;
     cacheRequested = true;
@@ -175,35 +213,30 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
       this.connectionChanged?.();
       if (this.connected) this.endSlow(); else this.armSlow();
     }
-    /** The pending "Can't reach" watchdog, or 0. */
-    private slowTimer = 0;
-    /** Whether the window has been told it cannot reach its host (so it can be told when that ends). */
-    private slow = false;
     /**
-     * Starts the watchdog: a window that is still not connected after `CONNECT_SLOW_MS` stops looking like it is loading and
-     * says it cannot reach its host, with a retry. The terminal keeps retrying on its own meanwhile; nothing is sent here.
-     * A window that is already waiting keeps its running watchdog, so repeated link changes never push the deadline back.
+     * The "Can't reach" watchdog (connect-watchdog.ts): a window still not connected after `CONNECT_SLOW_MS` says it
+     * cannot reach its device, with a retry. It never runs while the tab is hidden, and never fires over a refusal or
+     * an ended session.
      */
-    private armSlow(): void {
-      if (this.slowTimer !== 0 || this.disposed) return;
-      this.slowTimer = window.setTimeout(() => {
-        this.slowTimer = 0;
-        // An ended session has its own state; a connected window has nothing to say.
-        if (this.disposed || this.connected || this.retired) return;
+    private readonly watchdog = new ConnectWatchdog({
+      delayMs: CONNECT_SLOW_MS,
+      hidden: () => typeof document !== "undefined" && document.hidden === true,
+      shouldFire: () => !this.disposed && !this.connected && !this.retired && !this.refusedNow,
+      show: () => {
         // A first window that never settles must not hold the host list back either (product.ts has its own fallback).
         settle();
-        this.slow = true;
-        this.unreachable?.(cannotReach(this.model.host));
-      }, CONNECT_SLOW_MS);
-    }
+        this.unreachable?.(this.waitMessage());
+      },
+      clear: () => this.unreachable?.(undefined),
+    });
+    /** The window shows a refusal: the watchdog has nothing to add until the person asks again. */
+    private refusedNow = false;
+    /** Starts the watchdog (a running one keeps its deadline). */
+    private armSlow(): void { if (!this.disposed) this.watchdog.arm(); }
     /** Stops the watchdog, and takes the "Can't reach" notice down if it was showing. */
-    private endSlow(): void {
-      window.clearTimeout(this.slowTimer);
-      this.slowTimer = 0;
-      if (!this.slow) return;
-      this.slow = false;
-      this.unreachable?.(undefined);
-    }
+    private endSlow(): void { this.watchdog.end(); }
+    /** The tab was hidden or shown: the watchdog parks while hidden and starts afresh when shown. */
+    private readonly onVisibility = (): void => this.watchdog.visibilityChanged();
     /** Marks for the switch timeline (`sw:<n>:<step>`); a few microseconds each, read by the real specs. */
     private readonly n = ++serial;
     private mark(step: string): void { performance.mark(`sw:${this.n}:${step}`); }
@@ -228,16 +261,23 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
     }
     private endGhost(): void { window.clearTimeout(this.ghostTimer); this.dropGhost?.(); this.dropGhost = undefined; }
 
+    /**
+     * Shows another session of the same device in this window, without a new renderer: false when the window can't (no
+     * terminal yet, no session, another device). A fresh tunnel is leased for the new session.
+     */
     retarget(model: WindowModel): boolean {
       const client = this.client;
       if (!client || !model.sessionId || this.disposed || model.hostId !== this.model.hostId) return false;
       this.retired = undefined;
+      this.refusedNow = false;
       this.setConnected(false);
       this.keepScreen();
       this.painted = false;
       this.mark("retarget");
       this.showGhost();
-      client.retarget(model.sessionId);
+      const sessionId = model.sessionId;
+      // The tunnel was leased for the old session: a fresh one is leased for the new (plan r2 §3), with one ask.
+      this.restartConnection(() => client.retarget(sessionId));
       return true;
     }
 
@@ -258,18 +298,93 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
       }
       this.hostEl = hostEl;
       body.append(hostEl);
+      if (typeof document !== "undefined") document.addEventListener("visibilitychange", this.onVisibility);
       this.mark("mount");
       this.showGhost();
       this.armSlow();
       void this.start();
     }
 
-    /** The socket this window's terminal uses (taken from the pool, given back on dispose). */
-    private conn: MuxConnection | undefined;
-    /** Cleanup callback when this window owns the slice-1 browser mesh peer connection. */
-    private disposeMesh: (() => void) | undefined;
-    /** Abort controller cancelling an in-flight initial mesh join if this window disposes or hides. */
-    private meshJoinAbort: AbortController | undefined;
+    /** The window's own private connection to its device (plan r2 §3): made when the terminal starts, ended on dispose. */
+    private mesh: import("../../browser-peer.on-demand").MeshTerminalConnection | undefined;
+    /** The private-connection module, once loaded. */
+    private meshModule: MeshModule | undefined;
+    /** The terminal's hooks, kept so a refusal from the private connection reaches the window like one from the device. */
+    private hooks: TerminalHooks | undefined;
+    /** What the window is waiting for while it has no tunnel: a passing failure, or a device that can't serve one yet. */
+    private waiting: "temporary" | "not-yet" = "temporary";
+
+    /** The strip's sentence while the window keeps trying (plan r2 §4); `{device}` is the window's device name. */
+    private waitMessage(): string {
+      return privateWaitMessage(this.waiting, this.model.host);
+    }
+
+    /** Shows a refusal in the window's strip (or a toast), as a refused open does; nothing retries by itself. */
+    private showRefusal(refusal: TerminalRefusal): void {
+      if (this.disposed) return;
+      this.refusedNow = true;
+      this.endSlow();
+      this.hooks?.onOpenRefused?.(refusal.message, refusal.sessionList, refusal.action, refusal.calm === true);
+    }
+
+    /**
+     * Reacts to the private connection's state (see `MeshTerminalState`): a device that can't serve private terminals
+     * yet says so at once; a passing failure waits for the watchdog; a refusal or an identity stop shows its refusal; an
+     * ended session shows the ended state.
+     */
+    private meshState(state: import("../../browser-peer.on-demand").MeshTerminalState): void {
+      if (this.disposed) return;
+      const m = this.meshModule;
+      // The connection is trying again (an anchor arrived, or the person asked): an earlier refusal no longer holds.
+      if (state.kind === "open" || state.kind === "waiting") this.refusedNow = false;
+      // What the Console list shows for the device: only "not yet" and `unverified` dim its New terminal.
+      if (state.kind === "open") notePrivatePath(this.model.hostId, undefined);
+      else if (state.kind === "waiting") notePrivatePath(this.model.hostId, state.reason === "no_private_route" ? "not-yet" : undefined);
+      else if (state.kind === "refused" && state.reason === "unverified") notePrivatePath(this.model.hostId, "unverified");
+      switch (state.kind) {
+        case "open": return;
+        case "waiting": {
+          this.waiting = state.reason === "no_private_route" ? "not-yet" : "temporary";
+          // An answer, not slowness: say it now (and keep the words current if the reason changed).
+          if (this.waiting === "not-yet" || this.watchdog.showing) this.watchdog.showNow();
+          else this.armSlow();
+          return;
+        }
+        case "stopped": {
+          if (m) this.showRefusal(m.identityUnconfirmedRefusal(this.model.host));
+          return;
+        }
+        case "refused": {
+          switch (state.reason) {
+            case "session_gone":
+              this.retired = {};
+              // An ended session has its own state: no "Can't reach" notice over it, now or later.
+              this.endSlow();
+              this.setConnected(false);
+              if (this.client) this.client.markSessionGone();
+              else this.hooks?.onSessionGone?.();
+              return;
+            case "unverified":
+              if (m) this.showRefusal(m.unverifiedRefusal(this.model.host));
+              return;
+            case "account_unconfirmed":
+              if (m) this.showRefusal(m.accountUnconfirmedRefusal());
+              return;
+            default:
+              // permission and the device's own refusals: the copy a refused open already shows.
+              this.showRefusal(terminalRefusal(new ActionRefused(undefined, state.reason), this.model.host, true));
+          }
+        }
+      }
+    }
+
+    /**
+     * The device came back online in the list: a window still trying asks at once instead of at the end of its wait.
+     * A refused or stopped window stays as it is; only the person, or a gained anchor for `unverified`, asks again.
+     */
+    deviceBack(hostId: string): void {
+      if (!this.disposed && this.model.hostId === hostId) this.mesh?.retryIfWaiting();
+    }
 
     /** Opens the terminal client for this window (loading it on demand) and wires its hooks: attach, output, disconnects, exit, refusals and session ids. */
     private async start(): Promise<void> {
@@ -280,7 +395,7 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
       // A silent attached session needs inventory too; a one-shot grace lets an initial prompt paint first.
       const hooks: TerminalHooks = {
         ...(first ? options.firstHooks : {}),
-        onAttached: (resumed, terminal) => { this.setConnected(true, resumed ? 300 : 0); this.mark("attached"); if (!firstSettled) window.setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(settle)), 1000); if (first) options.firstHooks?.onAttached?.(resumed, terminal); },
+        onAttached: (resumed, terminal) => { this.refusedNow = false; this.setConnected(true, resumed ? 300 : 0); this.mark("attached"); if (!firstSettled) window.setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(settle)), 1000); if (first) options.firstHooks?.onAttached?.(resumed, terminal); },
         onPaintedOutput: (bytes, at, sequence) => { if (!firstSettled && this.client?.readScreenText().trim()) settle(); if (!this.painted) { this.painted = true; this.mark("painted"); this.endGhost(); } if (first) options.firstHooks?.onPaintedOutput?.(bytes, at, sequence); },
         onLinkDoubt: (doubted) => this.setDoubted(doubted),
         onApproximate: () => { this.approximateAt = performance.now(); this.connectionChanged?.(); },
@@ -302,6 +417,7 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
           if (this.disposed) return true;
           if (first) settle();
           // The refusal is an answer: the window is not "slow" any more, it says why in its own strip.
+          this.refusedNow = true;
           this.endSlow();
           // A new shell that was refused has no session and none is coming: the window leaves the saved layout
           // rather than holding its birth as "waiting for a session id" (and the "Not saved" status with it, #395).
@@ -324,61 +440,37 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
           options.onStartupSession?.(id, this.model.hostId, this.model.host);
         },
       };
-      // Reserved before the module loads: windows restored together all ask now, and each must count against its socket.
-      let terminalConn: MuxConnection = this.conn = pool && !this.disposed ? pool.acquire() : connection;
-      // Load the terminal module concurrently so a slow or failing mesh join never stalls module load.
+      this.hooks = hooks;
+      // Load the terminal module concurrently with the private-connection module.
       const terminalModulePromise = import("../../terminal");
-      // Opt-in browser mesh peer path (Settings → Developer, off by default, D163, #580):
-      // a new terminal on an enrolled host (never the server's own) tries one WireGuard-encrypted
-      // tunnel to that node over the relay while visible (through this browser's extension when it is linked,
-      // #784 U7a; the module chooses), and falls back to /v1/ws on a failure,
-      // except a roster-mode identity stop, which ends the window in its refusal state instead.
-      const meshHost = this.model.hostId;
-      if (
-        isBrowserMeshPeerEnabled() &&
-        !document.hidden &&
-        !meshTerminalActive &&
-        meshHost &&
-        !this.model.sessionId &&
-        !this.disposed
-      ) {
-        meshTerminalActive = true;
-        const joinAbort = new AbortController();
-        this.meshJoinAbort = joinAbort;
-        let meshModule: typeof import("../../browser-peer.on-demand") | undefined;
-        /** Show the stop in the window's refusal state; the terminal never opens on another path (D491). */
-        const stopped = (): void => {
-          const refusal = meshModule?.identityUnconfirmedRefusal(this.model.host);
-          if (refusal) hooks.onOpenRefused?.(refusal.message, refusal.sessionList, refusal.action, false);
-        };
-        try {
-          meshModule = await import("../../browser-peer.on-demand");
-          const mesh = await meshModule.connectBrowserMeshMux({
-            windowId: this.model.id,
-            hostId: meshHost,
-            sessionId: () => this.model.sessionId,
-            signal: joinAbort.signal,
-            onStopped: () => { this.disposeMesh = undefined; meshTerminalActive = false; if (!this.disposed) stopped(); },
-          });
-          if (this.meshJoinAbort === joinAbort) this.meshJoinAbort = undefined;
-          if (this.disposed) {
-            mesh.dispose();
-            meshTerminalActive = false;
-            return;
-          }
-          if (pool && this.conn) { pool.release(this.conn); this.conn = undefined; }
-          terminalConn = mesh.connection;
-          this.disposeMesh = () => { mesh.dispose(); meshTerminalActive = false; };
-        } catch (error) {
-          if (this.meshJoinAbort === joinAbort) this.meshJoinAbort = undefined;
-          meshTerminalActive = false;
-          // A roster-mode stop fails closed: no /v1/ws terminal for this window. Any other failure keeps D422's fallback.
-          if (meshModule && error instanceof meshModule.MeshIdentityStop) {
-            if (!this.disposed) { if (first) settle(); stopped(); }
-            return;
-          }
-        }
+      // Awaited below; this keeps a failure from surfacing as unhandled when the window ends first.
+      terminalModulePromise.catch(() => undefined);
+      try {
+        this.meshModule ??= await import("../../browser-peer.on-demand");
+      } catch {
+        if (first && !this.disposed) settle();
+        if (!this.disposed) core.toast.show({ message: "Could not open the terminal. Try again.", tone: "error", duration: 5000 });
+        return;
       }
+      if (this.disposed) return;
+      // Every terminal, new or restored, first or tenth, visible or not, rides its own private connection (plan r2 §3,
+      // r6 §4). It asks nothing until the terminal opens its stream, and nothing while the tab is hidden; the server's
+      // own device (no `hostId`) is answered "not yet" without a lease.
+      const mesh = this.meshModule.createMeshTerminalConnection({
+        windowId: this.model.id,
+        hostId: this.model.hostId,
+        sessionId: () => this.model.sessionId,
+        // A new-shell lease names its session before the tunnel opens, so a retry after a failed tunnel attaches to it.
+        onLeaseSession: (id) => {
+          if (this.disposed || this.model.sessionId === id) return;
+          this.model.sessionId = id;
+          delete this.model.openRefused;
+          this.changed();
+        },
+        onState: (state) => this.meshState(state),
+      });
+      this.mesh = mesh;
+      const terminalConn = mesh.connection;
       // Capture before awaiting the terminal module: typing into another surface
       // while the terminal module loads must cancel restore focus permanently.
       const focusIntent = captureFocusIntent(document);
@@ -467,39 +559,55 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
     /** Starts a new shell on the same host in this same window, after its session ended or a refusal; the renderer and layout stay. */
     openNew(): void {
       this.retired = undefined;
+      this.refusedNow = false;
+      // The next lease opens a new shell; it must never ask over a tunnel bound to the old session (plan r3).
+      delete this.model.sessionId;
       this.setConnected(false);
       this.painted = false;
       this.endSlow();
       this.armSlow();
-      this.client?.openNewSession();
+      this.restartConnection(() => this.client?.openNewSession());
     }
 
-    /** The "Can't reach" strip's retry: attaches afresh (or opens, with no session yet) and starts the watchdog over. */
+    /**
+     * The "Can't reach" strip's retry: asks for a fresh private connection now, attaching afresh (or opening, with no
+     * session yet), and starts the watchdog over. It works before the terminal exists too: the connection is made first
+     * and simply has not succeeded yet.
+     */
     retry(): void {
-      const client = this.client;
-      if (this.disposed || !client) return;
+      if (this.disposed) return;
+      this.refusedNow = false;
       this.endSlow();
       this.armSlow();
-      if (this.model.sessionId) client.retarget(this.model.sessionId); else client.openNewSession();
+      const client = this.client;
+      const sessionId = this.model.sessionId;
+      this.restartConnection(() => { if (client) { if (sessionId) client.retarget(sessionId); else client.openNewSession(); } });
     }
 
-    /** Closes the window's terminal and timers and gives its socket back. The session keeps running on the host (D178). */
+    /**
+     * Leases a fresh tunnel and restarts the terminal's stream on it with one ask (`MuxConnection.reconnectFor`):
+     * `restart` runs after the new ask is pending. Without a private connection yet, `restart` simply runs.
+     */
+    private restartConnection(restart: () => void): void {
+      const connection = this.mesh?.connection;
+      if (connection) connection.reconnectFor(restart);
+      else restart();
+    }
+
+    /** Closes the window's terminal, its private connection and its timers. The session keeps running on the device (D178). */
     dispose(): void {
       this.keepScreen();
       this.endGhost();
-      window.clearTimeout(this.slowTimer);
-      this.slowTimer = 0;
+      this.watchdog.dispose();
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", this.onVisibility);
       window.clearTimeout(this.connectionStabilityTimer);
       this.connectionStabilityTimer = 0;
       this.disposed = true;
       bindings.delete(this);
       if (active === this) { active = undefined; core.setActiveTerminal(undefined); }
       this.unregister?.();
-      if (pool && this.conn) { pool.release(this.conn); this.conn = undefined; }
-      this.meshJoinAbort?.abort();
-      this.meshJoinAbort = undefined;
-      this.disposeMesh?.();
-      this.disposeMesh = undefined;
+      this.mesh?.dispose();
+      this.mesh = undefined;
       this.client?.dispose();
       this.client = undefined;
       this.status.dispose();
@@ -530,7 +638,9 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
     },
     registerHost(entry) {
       if (!isCanonicalUuid(entry.id)) throw new Error("Host identity is not valid.");
+      const wasOffline = remotes.get(entry.id)?.online === false;
       remotes.set(entry.id, { ...entry });
+      if (wasOffline && entry.online !== false) deviceBack(entry.id);
       for (const listener of listeners) listener();
     },
     replaceHosts(all, keepWhileSettingUp = []) {
@@ -542,15 +652,25 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
       const keeping = new Set(keepWhileSettingUp.filter(isCanonicalUuid));
       const retained = [...remotes].filter(([id]) => keeping.has(id) && !ids.has(id));
       const removed = [...remotes.keys()].filter((id) => !ids.has(id) && !keeping.has(id));
+      const wasOffline = [...remotes.values()].filter((entry) => entry.online === false).map((entry) => entry.id);
       remotes.clear();
       for (const entry of entries) remotes.set(entry.id, { ...entry });
       for (const [id, entry] of retained) remotes.set(id, entry);
+      for (const id of wasOffline) if (remotes.has(id) && remotes.get(id)?.online !== false) deviceBack(id);
       for (const listener of listeners) listener();
       return removed;
     },
     forgetHost(id) { remotes.delete(id); for (const listener of listeners) listener(); },
     devices(): HostEntry[] { return [...deviceHosts.values()]; },
-    hosts(): HostEntry[] { return [{ id: "embedded", name: host.name, ...(host.user ? { user: host.user } : {}), ...(host.os ? { os: host.os } : {}) }, ...remotes.values()]; },
+    hosts(): HostEntry[] {
+      // The server's own device can't serve private terminals yet (plan r2 §3): its terminals always wait "not yet",
+      // except in a preview build against the test double, which plays that device (`ownDevicePrivate`).
+      const embedded: HostEntry = { id: "embedded", name: host.name, ...(ownDevicePrivate ? {} : { privatePath: "not-yet" as const }), ...(host.user ? { user: host.user } : {}), ...(host.os ? { os: host.os } : {}) };
+      return [embedded, ...[...remotes.values()].map((entry) => {
+        const privatePath = privatePaths.get(entry.id);
+        return privatePath ? { ...entry, privatePath } : entry;
+      })];
+    },
     onChange(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     activeClient: () => active?.client,
     markGone(host, sessionId, status) { for (const binding of bindings) binding.markGone(host, sessionId, status); },

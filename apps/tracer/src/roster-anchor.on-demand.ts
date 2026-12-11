@@ -59,19 +59,54 @@ interface SealEntry {
 /** UTF-8 bytes of `text`. */
 const utf8 = (text: string): Uint8Array<ArrayBuffer> => new TextEncoder().encode(text);
 
-/** The open database, opened once per page. */
+/** The open database, opened once per page and forgotten when the browser closes it. */
 let database: Promise<IDBDatabase> | undefined;
 
-/** Open (and create on first use) the roster database. */
+/**
+ * Open (and create on first use) the roster database.
+ *
+ * The handle is cached, but never past its life (#893, plan r6 §3): when the browser closes it (site data cleared, the
+ * storage evicted) or another context deletes the database (`versionchange`), the cache is dropped, so the next read
+ * opens a fresh, empty database and finds no anchor. A tab that lost its anchor therefore reads "no anchor" and
+ * refuses, instead of failing on a dead handle or reading a stale one.
+ */
 function open(): Promise<IDBDatabase> {
-  database ??= new Promise((resolve, reject) => {
+  if (database) return database;
+  const opening: Promise<IDBDatabase> = new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, 1);
     request.onupgradeneeded = () => request.result.createObjectStore(STORE);
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      const db = request.result;
+      const forget = (): void => { if (database === opening) database = undefined; };
+      db.onclose = forget;
+      db.onversionchange = () => { forget(); db.close(); };
+      resolve(db);
+    };
     request.onerror = () => reject(request.error ?? new Error("roster storage unavailable"));
   });
-  database.catch(() => { database = undefined; });
-  return database;
+  database = opening;
+  opening.catch(() => { if (database === opening) database = undefined; });
+  return opening;
+}
+
+/** Listeners told when this browser gains a trusted anchor or raises it ({@link onAnchorChanged}). */
+const anchorListeners = new Set<() => void>();
+
+/**
+ * Run `listener` whenever this tab stores a new or higher trusted anchor: at sign-in from the account's sealed copy,
+ * from a pin code, or after a check. A terminal window that could not open because this browser held no anchor
+ * (`unverified`) asks again then. Returns the unsubscribe function.
+ */
+export function onAnchorChanged(listener: () => void): () => void {
+  anchorListeners.add(listener);
+  return () => { anchorListeners.delete(listener); };
+}
+
+/** Tell every listener the anchor changed; one listener's failure never stops the others. */
+function anchorChanged(): void {
+  for (const listener of [...anchorListeners]) {
+    try { listener(); } catch { /* a window's own problem */ }
+  }
 }
 
 /** Read one value. */
@@ -169,15 +204,18 @@ export function deriveSealKey(base: CryptoKey, userId: string): Promise<CryptoKe
  */
 export async function adoptAnchor(anchor: Uint8Array): Promise<boolean> {
   anchorFloor(anchor);
-  return readModifyWrite<boolean>((store, done) => {
+  let changed = false;
+  const adopted = await readModifyWrite<boolean>((store, done) => {
     const request = store.get(ANCHOR_KEY);
     request.onsuccess = () => {
       const current = request.result as Uint8Array | undefined;
       const next = current ? higherAnchor(current, anchor) : anchor;
       done(next !== undefined);
-      if (next && next !== current) store.put(next.slice(), ANCHOR_KEY);
+      if (next && next !== current) { store.put(next.slice(), ANCHOR_KEY); changed = true; }
     };
   });
+  if (changed) anchorChanged();
+  return adopted;
 }
 
 /** Adopt the anchor in a pin code from a trusted device (the path for browsers without the sealed copy). */
@@ -192,7 +230,8 @@ export async function anchorCode(): Promise<string | undefined> {
 }
 
 /**
- * This browser's trusted anchor, or `undefined` when it has none (the roster check is then off).
+ * This browser's trusted anchor, or `undefined` when it has none. With none, no terminal opens in this browser
+ * (`unverified`, plan r5 §4): the web app never takes a device key the server names.
  * Waits for a sign-in still handing over the account's anchor, so a check right after sign-in uses it.
  */
 export async function trustedAnchor(): Promise<Uint8Array | undefined> {
@@ -215,6 +254,7 @@ export function savedRoster(): Promise<SavedRoster | undefined> {
  */
 export async function keepVerifiedRoster(saved: SavedRoster): Promise<void> {
   anchorFloor(saved.anchor);
+  let changed = false;
   const trusted = await readModifyWrite<Uint8Array | undefined>((store, done) => {
     const savedRequest = store.get(SAVED_KEY);
     const anchorRequest = store.get(ANCHOR_KEY);
@@ -226,10 +266,11 @@ export async function keepVerifiedRoster(saved: SavedRoster): Promise<void> {
       if (!next) return; // another roster than the trusted one: keep everything as it is
       const newer = !current || !sameRoster(current.anchor, saved.anchor) || saved.generation > current.generation;
       if (newer) store.put(saved, SAVED_KEY);
-      if (next !== anchor) store.put(next.slice(), ANCHOR_KEY);
+      if (next !== anchor) { store.put(next.slice(), ANCHOR_KEY); changed = true; }
       done(next);
     };
   });
+  if (changed) anchorChanged();
   if (trusted) void sealForAccount(trusted).catch(() => undefined);
 }
 

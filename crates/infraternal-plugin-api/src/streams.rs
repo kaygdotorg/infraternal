@@ -59,7 +59,8 @@ impl WireStreamDef {
 
     /// Checks the declaration before any transport admission.
     ///
-    /// It must have a single-bit native capability above the reserved transport bits, a
+    /// It must have a single-bit native capability between the low reserved transport bits and
+    /// the high core range ([`crate::channel::MAX_NATIVE_STREAM_CAPABILITY`]), a
     /// single-bit browser capability if any, a lane limit in range, an opening tag among the
     /// requests, non-empty request and reply lists of unique tags from `0x40`, and a datagram tag
     /// (if any) that is distinct from them and comes with a decoder.
@@ -68,6 +69,7 @@ impl WireStreamDef {
     /// Refuses ambiguous capability, direction or datagram ownership metadata.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.capability < crate::channel::MIN_NATIVE_STREAM_CAPABILITY
+            || self.capability >= crate::channel::MAX_NATIVE_STREAM_CAPABILITY
             || self.capability.count_ones() != 1
             || self
                 .browser_capability

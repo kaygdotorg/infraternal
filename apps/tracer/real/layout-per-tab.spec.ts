@@ -6,6 +6,7 @@ import { enrol, settled, windows } from "./layout-devices";
 import { cache, watchLayout } from "./layout-observer";
 import { startRealServer } from "./server";
 import { tracerEvidencePath } from "../test/evidence-path";
+import { NO_FIRST_ANCHOR_YET } from "./known-red";
 
 const pending = (page: Page) => page.getByText("Not saved — keep this tab open", { exact: true });
 /** Hold only layout applies; all terminal frames and unrelated calls still reach the real server. */
@@ -45,7 +46,8 @@ async function signOut(page: Page): Promise<void> {
   await page.locator('.ui-confirm-tip[data-open="true"]').getByRole("button", { name: "Sign out", exact: true }).click();
 }
 
-test("three tabs keep edits local until confirmation and recover confirmed state after reload", async ({ browser }) => {
+// Types into a terminal: the private path and a first roster anchor (#897); see known-red.ts.
+test.fixme("three tabs keep edits local until confirmation and recover confirmed state after reload", { annotation: { type: "fixme", description: NO_FIRST_ANCHOR_YET } }, async ({ browser }) => {
   const server = await startRealServer({ port: Number(process.env.TRACER_TEST_PORT ?? 4450) });
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, ignoreHTTPSErrors: true });
   const phone = await browser.newContext({ ...devices["iPhone 15"], ignoreHTTPSErrors: true });

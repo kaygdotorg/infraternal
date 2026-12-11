@@ -16,7 +16,7 @@ import { onDemand } from "../../on-demand";
 import type { NavigationTarget } from "../index";
 import type { MountedView, ViewContext, WindowRegistry } from "../registry";
 import { suffixRoute } from "../route";
-import { consoleTarget, isConsoleHostId, newTerminalTarget, terminalIdentity, terminalRoute, terminalTarget } from "./console-targets";
+import { consoleTarget, isConsoleHostId, newTerminalItem, newTerminalTarget, terminalIdentity, terminalRoute, terminalTarget } from "./console-targets";
 import { consoleHosts, mountTerminal, type TerminalServices } from "./console-terminal";
 import { registerDesktopWindows } from "./desktop-windows";
 import type { HostSetupHandoffs } from "./add-host.on-demand";
@@ -121,7 +121,8 @@ function mountInventory(context: ViewContext, { sessions, inventory, authority, 
         add({ item: { id: `unlock:${host.id}`, title: "Unlock to connect", icon: ICONS.unlock }, run: () => { void authority.unlock(); } });
       } else if (note !== "offline") {
         const target = newTerminalTarget(host.id);
-        add({ item: { id: `new:${host.id}`, title: "New terminal", icon: ICONS.plus }, run: () => context.open(target, "beside") });
+        const item = newTerminalItem(host);
+        add({ item, run: () => { if (!item.disabled) context.open(target, "beside"); } });
       }
       // A rootless host can be raised to full access with a password (#824, D376); the window does the rest.
       if (canManageHosts && canRaise(host, canManageHosts())) {

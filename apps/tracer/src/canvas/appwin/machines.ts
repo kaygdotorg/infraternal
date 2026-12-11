@@ -18,6 +18,7 @@ import type { HostEntry } from "../sessions/adapter";
 import type { StreamConnection } from "./adapter";
 import { AppIcons } from "./app-icons";
 import { parseInventory, sameInventory, type Inventory } from "./inventory";
+import { retryAfter } from "../../retry-schedule";
 
 /** What is known about one machine: its last good inventory (kept through a failed poll), the status of the latest ask, and when it was answered. */
 export interface MachineState {
@@ -46,17 +47,12 @@ export const STALE_MS = 3000;
 export const POLL_MS = 2000;
 /** An ask that gets no answer in this long is an error, so the next one can go. */
 const ASK_TIMEOUT_MS = 8000;
-/** The longest wait between two asks of a machine that keeps failing. */
-export const RETRY_MAX_MS = 30_000;
-
 /**
- * How long to wait before asking a machine again after `failures` failed asks in a row: nothing after an answer, then one poll,
- * doubling with each failure up to `RETRY_MAX_MS` (2, 4, 8, 16, 30 s). A Mac that is asleep is not asked every two seconds, and one
- * that wakes is seen within half a minute, or at once when the host list says it came back online.
+ * The shared device retry schedule (`retry-schedule.ts`): after `failures` failed asks in a row, wait 2, 4, 8, 16, then 30 s. A Mac
+ * that is asleep is not asked every two seconds, and one that wakes is seen within half a minute, or at once when the device list
+ * says it came back online. Re-exported here so the picker's callers keep one import.
  */
-export function retryAfter(failures: number): number {
-  return failures <= 0 ? 0 : Math.min(RETRY_MAX_MS, POLL_MS * 2 ** (failures - 1));
-}
+export { retryAfter, RETRY_MAX_MS } from "../../retry-schedule";
 
 /** Whether a host can stream: a Mac the person reaches through an agent (the embedded host is the server itself). */
 export const canStream = (host: HostEntry): boolean => host.id !== "embedded" && host.os === "apple" && host.online !== false;

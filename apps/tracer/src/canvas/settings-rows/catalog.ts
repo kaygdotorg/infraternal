@@ -64,6 +64,11 @@ export interface GroupDef {
   browserExtension?: boolean;
   /** The window for owners and administrators with the live People API. */
   people?: boolean;
+  /**
+   * A read-only sentence the window shows in place of controls, in the same quiet note style as "Only the owner can change
+   * this." A window with a note is always shown. Screen Sharing uses it while screen sharing has no private path (#893).
+   */
+  note?: string;
   docs?: DocsLink;
 }
 
@@ -106,7 +111,9 @@ export const SETTINGS_MAP: readonly ComponentDef[] = [
   { id: "hosts", title: "Hosts", icon: "hosts", admin: true, groups: [
     { id: "new-hosts", title: "New Hosts", docs: { page: "reference/keys", heading: "add-link-lasts" }, settings: ["add-link", "join-code", "install-mode", "sign-in-account", "join-mesh"], rowCard: true },
     { id: "updates", title: "Updates", updates: true },
-    { id: "app-windows", title: "Screen Sharing", settings: ["app-windows"], rowCard: true },
+    // No switch (#893, D422, D491): screen sharing can't run until it has a private path, and the server-wide switch would turn
+    // on nothing. The window says so instead, and there is no setting here for the window or Settings search to offer.
+    { id: "app-windows", title: "Screen Sharing", note: "Screen sharing is off until it can run privately." },
   ] },
   { id: "mesh", title: "Mesh", icon: "mesh", admin: true, groups: [
     { id: "keys", title: "Keys", docs: { page: "reference/keys", heading: "connection-keys" }, settings: ["connection-keys", "host-identity", "renewal-window"], rowCard: true },

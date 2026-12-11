@@ -28,6 +28,10 @@ import { installFirstPaintRecorder, readFirstPaintMarks } from "../test/first-pa
 import { d375Row, FIRST_PAINT_MS, latencyDisplay, PHONE_CPU_SLOWDOWN } from "../test/latency-targets";
 import { personName, resolveServerProtocol, startRealServer, type RealServerProtocol } from "./server";
 import { percentile } from "./typing-model";
+import { knownRedUntilFirstAnchor } from "./known-red";
+
+// Terminals need the private path and a first roster anchor (#897); see known-red.ts.
+knownRedUntilFirstAnchor();
 
 /** Samples per profile and measure. */
 const SAMPLES = Number(process.env.FIRST_PAINT_SAMPLES ?? 5);
