@@ -90,9 +90,9 @@ meets D491. Evidence for each row is in inventory comment 1 on #801.
 | Browser extension tunnel | not built | the extension holds the WireGuard key | U7 |
 | Native clients (macOS, iOS) | `/v1/ws` through `infraternal-client-ffi` | node service or mesh | U8 (Q8) |
 | Fallback counter and server-path label (D432 steps 1–2) | not found | local counter, honest label | U1 |
-| Screen sharing: pixels | plaintext, ~1 s frame cache on the server | node encodes, viewer decodes, no server cache | U9 (Q5) |
-| Screen sharing: input | plaintext, typed characters one by one | inside the tunnel | U9 |
-| Window list, titles, app names | plaintext | inside the tunnel | U9 |
+| Screen sharing: pixels | plaintext, ~1 s frame cache on the server | node encodes, viewer decodes, no server cache; `VideoChunk` inside the tunnel (`contracts/private-screen.md`) | U9 (Q5) |
+| Screen sharing: input | plaintext, typed characters one by one | inside the tunnel, control link only (`contracts/private-screen.md` §7) | U9 |
+| Window list, titles, app names | plaintext | inside the tunnel, on a signed list link (`contracts/private-screen.md` §5) | U9 |
 | VNC, server Browser kind, files, clipboard, port forwarding | not built | born end to end | review rule (§8) |
 | Publish | TLS ends on the publishing machine, but the server picks the machine | admin-signed assignment | U13 |
 | Credential proxy | vault key on the proxy machine, but the server picks machine and scopes | admin-signed assignment and scopes | U13 |
