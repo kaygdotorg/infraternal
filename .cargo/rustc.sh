@@ -41,4 +41,12 @@ if [[ "${INFRATER_CARGO_TARGET_REMAPPINGS:-}" == "1" ]]; then
     esac
 fi
 
-exec "$compiler" "$@" "${remap_flags[@]}"
+# Later remaps a caller names, one `from=to` per line, go last so they win: rustc applies
+# the last matching remap. scripts/build-secrets-wasm uses this to give git dependencies
+# the same paths the Nix vendor tree gives them (scripts/release/git_source_remaps.py, #830).
+late_flags=()
+while IFS= read -r mapping; do
+    [[ -z "$mapping" ]] || late_flags+=("--remap-path-prefix=$mapping")
+done <<< "${INFRATERNAL_LATE_PATH_REMAPS:-}"
+
+exec "$compiler" "$@" "${remap_flags[@]}" ${late_flags[@]+"${late_flags[@]}"}

@@ -1,0 +1,391 @@
+//! The browser's personal vaults (#830): make, open, read, change and seal them inside the module.
+//!
+//! The page calls these on its unlocked [`Session`]. Every vault key stays in the module, held by the session's open
+//! vaults, and is forgotten by `lock()` or `closeVault`. What crosses to the page:
+//! - item names and plain field values, so the section can draw lists;
+//! - a hidden or one-time-code value only when the page asks for that one field ([`Session::reveal_field`]);
+//! - sealed files and key wraps, which are ciphertext for the Secrets node and the server.
+//!
+//! Messages cross as JSON text; the field shape is the core's [`ItemField`] (`id`, `key`, `type`, `value`).
+//!
+//! ## What the module wipes, and what it cannot
+//!
+//! Text the page passes in is copied into the module's memory, and text handed back is copied out of it; the
+//! generated glue frees those buffers without clearing them, and freed memory stays readable in the page. So every
+//! call that carries item values:
+//! - takes its text by value and wipes the module's copy when done (`addItem`, `replaceItem`);
+//! - builds what it returns in a wiped buffer of exactly the right size and turns it into the page's string straight
+//!   from there (`vaultItems`, `revealField`), so no copy is left behind by a growing buffer;
+//! - runs inside [`scrubbed`], which clears the stack it used.
+//!
+//! Not covered, and not reachable from Rust: the page's own strings (JavaScript strings cannot be cleared and live
+//! until the garbage collector reuses them), and the JSON parser's scratch buffer, which holds a value only while it
+//! un-escapes one (a value with `\` escapes, such as a quote or a non-ASCII character spelled `\u…`).
+
+use crate::{Session, message, scrubbed, text};
+use infraternal_plugin_secrets::{
+    envelope::{VaultEnvelope, VaultId},
+    unlock::VaultKeyWrap,
+    vault_client::{Item, ItemField, ItemKind, OpenVault},
+};
+use serde::Serialize;
+use wasm_bindgen::prelude::{JsError, JsValue, wasm_bindgen};
+use zeroize::Zeroizing;
+
+/// A new vault: its id, the wrapped key to store with the account, and the binding to pin.
+#[derive(Serialize)]
+struct Created {
+    /// The new vault's id.
+    vault_id: String,
+    /// The vault key wrapped under the account key, to store with the vault.
+    wrap: VaultKeyWrap,
+    /// The key binding, to pin when the vault is opened later.
+    binding: String,
+}
+
+/// One field as the page sees it in a list: a secret's value is left out (`value` is null and `secret` is true).
+#[derive(Serialize)]
+struct ShownField<'a> {
+    /// The field's id within its item, stable across edits; `revealField` takes it.
+    id: &'a str,
+    /// The field's label, as the person named it.
+    key: &'a str,
+    /// The field's type (`text`, `url`, `hidden`, `otp` and so on), sent as `type`.
+    #[serde(rename = "type")]
+    field_type: &'a str,
+    /// The value of a plain field; `None` (null on the page) for a secret one.
+    value: Option<&'a str>,
+    /// Whether the value is left in the module until the page asks for it with `revealField`.
+    secret: bool,
+}
+
+/// One item as the page sees it in a list.
+#[derive(Serialize)]
+struct ShownItem<'a> {
+    /// The item's id, stable across edits; `replaceItem` and `revealField` take it.
+    id: &'a str,
+    /// The item's title.
+    name: &'a str,
+    /// Whether it is a login or a note.
+    kind: ItemKind,
+    /// When the item last changed, in Unix seconds, if the file records it.
+    changed: Option<i64>,
+    /// The item's fields in the person's order, secret values left out.
+    fields: Vec<ShownField<'a>>,
+}
+
+/// Whether a field type's value stays in the module until asked for.
+fn secret(field_type: &str) -> bool {
+    matches!(field_type, "hidden" | "otp")
+}
+
+/// An item with its secret values left out.
+fn shown(item: &Item) -> ShownItem<'_> {
+    ShownItem {
+        id: &item.id,
+        name: &item.name,
+        kind: item.kind,
+        changed: item.changed,
+        fields: item
+            .fields
+            .iter()
+            .map(|field| ShownField {
+                id: &field.id,
+                key: &field.key,
+                field_type: &field.field_type,
+                value: (!secret(&field.field_type)).then_some(field.value.as_str()),
+                secret: secret(&field.field_type),
+            })
+            .collect(),
+    }
+}
+
+/// Reads an item kind from the page.
+fn kind(value: &str) -> Result<ItemKind, JsError> {
+    match value {
+        "login" => Ok(ItemKind::Login),
+        "note" => Ok(ItemKind::Note),
+        _ => Err(JsError::new("unknown item kind")),
+    }
+}
+
+#[wasm_bindgen]
+impl Session {
+    /// Makes a new empty vault and keeps it open. Returns `{vault_id, wrap, binding}`; store the wrap with the account
+    /// and seal the vault for its first file.
+    ///
+    /// # Errors
+    /// Fails while locked.
+    #[wasm_bindgen(js_name = createVault)]
+    pub fn create_vault(&mut self, name: &str) -> Result<String, JsError> {
+        let (vault, wrap) =
+            scrubbed(|| OpenVault::create(&self.inner, name)).map_err(JsError::from)?;
+        let created = Created {
+            vault_id: vault.id().as_str().to_owned(),
+            wrap,
+            binding: vault.binding().to_owned(),
+        };
+        self.vaults.insert(created.vault_id.clone(), vault);
+        text(&created)
+    }
+
+    /// Opens a stored vault from its wrap and file and keeps it open. `binding` is the one pinned before, or empty;
+    /// `min_generation` is the newest generation this device has seen.
+    ///
+    /// # Errors
+    /// Fails while locked, for a wrap or file of another vault or key, for an older file, or a file that does not read.
+    #[wasm_bindgen(js_name = openVault)]
+    pub fn open_vault(
+        &mut self,
+        vault_id: &str,
+        wrap: &str,
+        envelope: &str,
+        binding: &str,
+        min_generation: f64,
+    ) -> Result<(), JsError> {
+        let id: VaultId =
+            message(&serde_json::to_string(vault_id).map_err(|_| JsError::new("vault id"))?)?;
+        let wrap: VaultKeyWrap = message(wrap)?;
+        let envelope: VaultEnvelope = message(envelope)?;
+        let pinned = (!binding.is_empty()).then_some(binding);
+        let min = generation(min_generation)?;
+        let vault = scrubbed(|| OpenVault::open(&self.inner, &id, &wrap, pinned, &envelope, min))
+            .map_err(JsError::from)?;
+        self.vaults.insert(vault_id.to_owned(), vault);
+        Ok(())
+    }
+
+    /// The open vault's items, secrets left out, as JSON: `[{id, name, kind, changed, fields: [{id, key, type, value, secret}]}]`.
+    ///
+    /// # Errors
+    /// Fails for a vault that is not open.
+    #[wasm_bindgen(js_name = vaultItems)]
+    pub fn vault_items(&self, vault_id: &str) -> Result<JsValue, JsError> {
+        let vault = self.open(vault_id)?;
+        scrubbed(|| {
+            // Each item's values are wiped when `items` drops; the list text is wiped after it is handed over.
+            let items = vault.items();
+            let listed = wiped_json(&items.iter().map(shown).collect::<Vec<_>>())?;
+            Ok(JsValue::from_str(&listed))
+        })
+    }
+
+    /// One field's value, secrets included: for Reveal, Copy, Show large and the edit form. Only that item is read.
+    ///
+    /// # Errors
+    /// Fails for a vault that is not open, or an item or field that does not exist.
+    #[wasm_bindgen(js_name = revealField)]
+    pub fn reveal_field(
+        &self,
+        vault_id: &str,
+        item_id: &str,
+        field_id: &str,
+    ) -> Result<JsValue, JsError> {
+        let vault = self.open(vault_id)?;
+        scrubbed(|| {
+            let value = vault
+                .field_value(item_id, field_id)
+                .map_err(|_| JsError::new("no such field"))?;
+            // Made into the page's string straight from the wiped copy.
+            Ok(JsValue::from_str(&value))
+        })
+    }
+
+    /// Adds an item; `fields` is a JSON array of `{id, key, type, value}`. Returns the new item's id. The module's copy
+    /// of `fields` and every value parsed from it are wiped before this returns.
+    ///
+    /// # Errors
+    /// Fails for a vault that is not open, or a field the core refuses.
+    #[wasm_bindgen(js_name = addItem)]
+    pub fn add_item(
+        &mut self,
+        vault_id: &str,
+        name: &str,
+        item_kind: &str,
+        fields: String,
+    ) -> Result<String, JsError> {
+        let fields = Zeroizing::new(fields);
+        let item_kind = kind(item_kind)?;
+        let vault = self.open_mut(vault_id)?;
+        scrubbed(|| {
+            let fields: Vec<ItemField> = message(&fields)?;
+            vault
+                .add_item(name, item_kind, &fields)
+                .map_err(JsError::from)
+        })
+    }
+
+    /// Replaces an item's name and fields; the old version goes into its history. The module's copy of `fields` is
+    /// wiped as for `addItem`.
+    ///
+    /// # Errors
+    /// Fails for a vault that is not open, an unknown item, or a field the core refuses.
+    #[wasm_bindgen(js_name = replaceItem)]
+    pub fn replace_item(
+        &mut self,
+        vault_id: &str,
+        item_id: &str,
+        name: &str,
+        fields: String,
+    ) -> Result<(), JsError> {
+        let fields = Zeroizing::new(fields);
+        let vault = self.open_mut(vault_id)?;
+        scrubbed(|| {
+            let fields: Vec<ItemField> = message(&fields)?;
+            vault
+                .replace_item(item_id, name, &fields)
+                .map_err(JsError::from)
+        })
+    }
+
+    /// The generation the open vault is at: the conditional write's expected generation.
+    ///
+    /// # Errors
+    /// Fails for a vault that is not open.
+    #[wasm_bindgen(js_name = vaultGeneration)]
+    pub fn vault_generation(&self, vault_id: &str) -> Result<f64, JsError> {
+        // Generations stay below 2^53 (the store refuses more), so the number is exact.
+        #[allow(clippy::cast_precision_loss, reason = "generations are below 2^53")]
+        Ok(self.open(vault_id)?.generation() as f64)
+    }
+
+    /// Seals the vault into the file for the next generation (JSON), changing nothing here. Send it to the Secrets
+    /// node, then call `vaultCommitted` with it.
+    ///
+    /// # Errors
+    /// Fails for a vault that is not open, or when the file could not be written.
+    #[wasm_bindgen(js_name = sealVault)]
+    pub fn seal_vault(&mut self, vault_id: &str, request_id: &str) -> Result<String, JsError> {
+        let vault = self.open_mut(vault_id)?;
+        let envelope = scrubbed(|| vault.seal(request_id)).map_err(JsError::from)?;
+        text(&envelope)
+    }
+
+    /// The vault's public write key (unpadded base64url), sent with its first write.
+    ///
+    /// # Errors
+    /// Fails for a vault that is not open.
+    #[wasm_bindgen(js_name = vaultWriteKey)]
+    pub fn vault_write_key(&self, vault_id: &str) -> Result<String, JsError> {
+        let vault = self.open(vault_id)?;
+        // Deriving the key pair leaves its seed on the stack.
+        Ok(scrubbed(|| vault.write_public_key().to_b64()))
+    }
+
+    /// The write proof (unpadded base64url) for storing `envelope`, made by `sealVault`, over the current generation.
+    ///
+    /// # Errors
+    /// Fails for a vault that is not open, or for any file but the one `sealVault` made last for the next generation.
+    #[wasm_bindgen(js_name = vaultWriteProof)]
+    pub fn vault_write_proof(&self, vault_id: &str, envelope: &str) -> Result<String, JsError> {
+        let envelope: VaultEnvelope = message(envelope)?;
+        let vault = self.open(vault_id)?;
+        scrubbed(|| vault.write_proof(&envelope)).map_err(JsError::from)
+    }
+
+    /// The proof (unpadded base64url) for a vault's first write: it also binds `wrap`, the exact key-wrap JSON sent with it.
+    ///
+    /// # Errors
+    /// Fails for a vault that is not open, or for any file but the one `sealVault` made last for the next generation.
+    #[wasm_bindgen(js_name = vaultCreateProof)]
+    pub fn vault_create_proof(
+        &self,
+        vault_id: &str,
+        envelope: &str,
+        wrap: &str,
+    ) -> Result<String, JsError> {
+        let envelope: VaultEnvelope = message(envelope)?;
+        let vault = self.open(vault_id)?;
+        scrubbed(|| vault.create_proof(&envelope, wrap.as_bytes())).map_err(JsError::from)
+    }
+
+    /// The open vault's name.
+    ///
+    /// # Errors
+    /// Fails for a vault that is not open.
+    #[wasm_bindgen(js_name = vaultName)]
+    pub fn vault_name(&self, vault_id: &str) -> Result<String, JsError> {
+        Ok(self.open(vault_id)?.name().to_owned())
+    }
+
+    /// Renames the open vault; the next `sealVault` saves it.
+    ///
+    /// # Errors
+    /// Fails for a vault that is not open or an empty or too long name.
+    #[wasm_bindgen(js_name = renameVault)]
+    pub fn rename_vault(&mut self, vault_id: &str, name: &str) -> Result<(), JsError> {
+        self.open_mut(vault_id)?.rename(name).map_err(JsError::from)
+    }
+
+    /// Takes the file the node stored as the vault's new state.
+    ///
+    /// # Errors
+    /// Fails for a vault that is not open, or a file that is not its next generation.
+    #[wasm_bindgen(js_name = vaultCommitted)]
+    pub fn vault_committed(&mut self, vault_id: &str, envelope: &str) -> Result<(), JsError> {
+        let envelope: VaultEnvelope = message(envelope)?;
+        let vault = self.open_mut(vault_id)?;
+        scrubbed(|| vault.committed(&envelope)).map_err(JsError::from)
+    }
+
+    /// Forgets one open vault and its key.
+    #[wasm_bindgen(js_name = closeVault)]
+    pub fn close_vault(&mut self, vault_id: &str) {
+        scrubbed(|| drop(self.vaults.remove(vault_id)));
+    }
+}
+
+impl Session {
+    /// The open vault named `vault_id`.
+    fn open(&self, vault_id: &str) -> Result<&OpenVault, JsError> {
+        self.vaults
+            .get(vault_id)
+            .ok_or_else(|| JsError::new("vault is not open"))
+    }
+
+    /// The open vault named `vault_id`, to change.
+    fn open_mut(&mut self, vault_id: &str) -> Result<&mut OpenVault, JsError> {
+        self.vaults
+            .get_mut(vault_id)
+            .ok_or_else(|| JsError::new("vault is not open"))
+    }
+}
+
+/// `value` as JSON in a buffer that is wiped when dropped. The text is measured first and written into a buffer of
+/// exactly that size, so a growing buffer leaves no partial copies behind in freed memory.
+fn wiped_json<T: Serialize>(value: &T) -> Result<Zeroizing<String>, JsError> {
+    /// Counts the bytes written to it and keeps none.
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let malformed = |_| JsError::new("malformed message");
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, value).map_err(malformed)?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(counter.0));
+    serde_json::to_writer(&mut *bytes, value).map_err(malformed)?;
+    let text = String::from_utf8(std::mem::take(&mut *bytes))
+        .map_err(|_| JsError::new("malformed message"))?;
+    Ok(Zeroizing::new(text))
+}
+
+/// A generation from the page: a whole number from 0 up to 2^53 - 1.
+fn generation(value: f64) -> Result<u64, JsError> {
+    if value.is_finite() && value >= 0.0 && value.fract() == 0.0 && value < 9_007_199_254_740_992.0
+    {
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "checked whole and in range above"
+        )]
+        Ok(value as u64)
+    } else {
+        Err(JsError::new("generation must be a whole number"))
+    }
+}

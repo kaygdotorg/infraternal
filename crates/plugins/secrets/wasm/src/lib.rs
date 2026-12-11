@@ -16,6 +16,10 @@
 //!   [`Session::approve_qr`], and take the passkey tap bound to the approval's
 //!   digest before sending it.
 
+/// Personal vaults in the page: make, open, read, change and seal them (#830).
+#[cfg(feature = "vault")]
+mod vault;
+
 use infraternal_plugin_secrets::unlock::{
     AccountKeyWrap, UnlockError, VaultLockState, VaultUnlockSession,
     qr::{QrAnswer, QrApproval, QrRequest, QrReview, QrScan},
@@ -84,6 +88,9 @@ pub struct Session {
     scan: Option<QrScan>,
     /// A checked request waiting for the confirmation and the passkey tap.
     review: Option<QrReview>,
+    /// The vaults open in this page, by id. Each holds its key; `lock()` forgets them all.
+    #[cfg(feature = "vault")]
+    vaults: std::collections::HashMap<String, infraternal_plugin_secrets::vault_client::OpenVault>,
 }
 
 #[wasm_bindgen]
@@ -98,6 +105,8 @@ impl Session {
             inner: VaultUnlockSession::new(account_id, device_id).map_err(JsError::from)?,
             scan: None,
             review: None,
+            #[cfg(feature = "vault")]
+            vaults: std::collections::HashMap::new(),
         })
     }
 
@@ -114,12 +123,14 @@ impl Session {
         .to_owned()
     }
 
-    /// Forgets the account key and any open request.
+    /// Forgets the account key, any open request and every open vault.
     pub fn lock(&mut self) {
         scrubbed(|| {
             self.inner.lock();
             self.scan = None;
             self.review = None;
+            #[cfg(feature = "vault")]
+            self.vaults.clear();
         });
     }
 
