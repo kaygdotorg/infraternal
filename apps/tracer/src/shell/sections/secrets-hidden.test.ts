@@ -80,6 +80,13 @@ test("the section shows only after a host answered, and hides again when the sou
   }
   source.set("unavailable");
   expect(visible()).toBe(false);
+  // A later probe starts with `loading` again: the section waits for a host to answer once more (Neon P3-1).
+  for (const status of ["loading", "error"] as const) {
+    source.set(status);
+    expect(visible()).toBe(false);
+  }
+  source.set("locked");
+  expect(visible()).toBe(true);
 });
 
 test("the registered section follows the same rule, so the shell lists it only after a host answered", () => {
@@ -92,3 +99,4 @@ test("the registered section follows the same rule, so the shell lists it only a
   source.set("locked");
   expect(sectionShown(views)).toBe(true);
 });
+

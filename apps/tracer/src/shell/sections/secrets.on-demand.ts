@@ -53,7 +53,10 @@ export function secretsVisibility(source: VaultSource): () => boolean {
   return () => {
     const state = source.status();
     if (state === "locked" || state === "ready") answered = true;
-    return answered && state !== "unavailable";
+    // A source that turned unavailable must answer again before the section comes back, so a later probe's `loading` cannot
+    // flash it.
+    if (state === "unavailable") answered = false;
+    return answered;
   };
 }
 
