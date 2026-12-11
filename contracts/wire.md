@@ -218,6 +218,12 @@ the account it runs as was recorded cannot be checked against the rules, so it
 is refused with "This terminal started before the update, so its access can't be
 confirmed. Open a new terminal on this machine." The code stays 4403.
 
+Code 4414 on a terminal stream (reason `open not proven`, U12, #895) is sent
+by a device inside the end-to-end tunnel for `AttachTerm` on a link that has
+no verified `terminal.prove` statement, or on an open link before its own
+`ssh.session.open` succeeded. It is final for that link. The statement, the
+`terminal.prove` call and its reasons are in `contracts/signed-open.md`.
+
 The embedded infraternal agent sends a complete `Event` on control stream 0
 with `sub_id: 0` and `{"type":"terminal.sessions.snapshot","session_ids":[UUID...]}`
 once after connect/reconnect discovery and thereafter only when its live-shim
@@ -402,6 +408,16 @@ frames are binary, because they carry each keystroke and each output chunk.
 `Hello.version` is 1. New features use `caps` bits. A side sends a new frame
 type only if the peer announced the matching cap. Frames `0xF0–0xFF` never
 change.
+
+### Signed opens (U12, #895, D491)
+
+Inside a browser peer tunnel, the first leg-A call after `Hello` on stream 0
+is `Call(0, "terminal.prove", {"statement","signature"})`, pipelined before
+`ssh.session.open` or `AttachTerm`. A failed proof answers
+`Result{ok:false, reason}` and ends the link. A device that enforces this sets
+the core capability bit `SIGNED_OPENS` in its leg-B Hello and in its in-tunnel
+leg-A Hello. The bit is the next free core bit above the native-lane bound,
+chosen in S2. Bytes, checks, reasons and vectors: `contracts/signed-open.md`.
 
 ### Native leg-B parked fallback (#129, D215)
 

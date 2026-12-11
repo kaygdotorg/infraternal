@@ -125,9 +125,9 @@ meets D491. Evidence for each row is in inventory comment 1 on #801.
 | Key or power | What a hostile operator can do today | Target | Slice |
 |---|---|---|---|
 | Deployment CA (D168), unlocked on the server | admit hosts and devices, pose as server or relay, mint grant keys, issue SSH certificates | deleted (D449 cutover) | U14 |
-| Grant key | sign a permit for anyone, anywhere | a permit needs the person's device signature (Q3) | U12 |
+| Grant key | sign a permit for anyone, anywhere | availability only after U12: a permit can refuse but never admit; every open needs the person's device signature (Q3, `contracts/signed-open.md`) | U12 |
 | D449 roster | built, checked by no peer | every peer checks keys against it | U5 |
-| Permit publisher in the server process | same as the grant key for up to 24 h | publisher adds availability data only | U12 |
+| Permit publisher in the server process | same as the grant key for up to 24 h | availability only after U12: it publishes availability data, and the device checks a signed statement (`contracts/signed-open.md`) | U12 |
 | Roster keeper key | order changes, spend setup-key uses; cannot add a machine | — | keep (availability only) |
 | Mesh peer keys, endpoints, rules pushed by the coordinator | swap a peer's WireGuard key (man in the middle), add peers, change rules | keys must match the roster; rules admin-signed | U5, U13 |
 | Mesh SSH CA and login policy (D235) | log in as anyone, pose as a host | roster device keys plus signed rules | U14 |
