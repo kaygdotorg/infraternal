@@ -185,7 +185,12 @@ kayg's answer 3 sets the shape, and kayg's review of the first mockup
 (2026-12-11, below) refines it. A press opens **one native macOS card**, drawn
 with the system glass material, as the content of a **small window with its
 close button** and **wider than tall, in two columns**, in a **non-activating
-panel**: the target app
+panel**. The window's close button sits in the card's own header row. Under the
+header the content lies on the system's regular material, so the page behind
+shows as colour but never as legible text. The card is always placed inside the
+visible part of one screen: on a small screen its columns narrow, and on one too
+narrow for two columns it folds into one, the selected entry's rows taking the
+list's place. The target app
 stays frontmost, the card takes key-window focus only for its own keys (arrows,
 Tab, Return, Escape, search typing) and **returns focus to the target when it
 closes**, which step 5 re-checks. Typing starts only when the person picks a row.
