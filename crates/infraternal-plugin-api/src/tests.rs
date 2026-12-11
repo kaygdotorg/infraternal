@@ -611,14 +611,14 @@ fn native_lanes_start_above_every_core_leg_b_bit() {
 /// plugin lane may take, so a peer that only meant "I end browser tunnels" can never be read
 /// as negotiating a plugin lane, and the reverse. These are facts about constants, so the
 /// compiler checks them; a broken layout fails the build, not a test run. The runtime half
-/// (that [`crate::WireStreamDef::validate`] refuses a lane at or above the bound) lives in
+/// (that [`crate::streams::WireStreamDef::validate`] refuses a lane at or above the bound) lives in
 /// `streams_tests.rs`.
 const _: () = {
     use crate::channel::{
         BROWSER_PEER_CAPABILITY, MAX_NATIVE_STREAM_CAPABILITY, MIN_NATIVE_STREAM_CAPABILITY,
     };
-    assert!(BROWSER_PEER_CAPABILITY.count_ones() == 1);
-    assert!(MAX_NATIVE_STREAM_CAPABILITY.count_ones() == 1);
+    assert!(BROWSER_PEER_CAPABILITY.is_power_of_two());
+    assert!(MAX_NATIVE_STREAM_CAPABILITY.is_power_of_two());
     assert!(MIN_NATIVE_STREAM_CAPABILITY < MAX_NATIVE_STREAM_CAPABILITY);
     assert!(BROWSER_PEER_CAPABILITY >= MAX_NATIVE_STREAM_CAPABILITY);
 };
