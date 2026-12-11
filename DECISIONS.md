@@ -6456,6 +6456,12 @@ access (#341 B19).
          Which verifier adds ML-DSA is a foundational choice for kayg; a
          job measures the candidates first and picks none.
        - **Not chosen:** plain password logins; OIDC only.
+     - *Note (2026-12-11 17:55 IST, #801): a passkey tap is a tap proof.* A
+       WebAuthn signature with ES256 or RS256 proves a tap; it is not one of
+       our own protocols, so the composite-signature rule above doesn't
+       apply to it, and the app shows no "not post-quantum" note for it.
+       kayg gave no separate answer to the extension paper's question on
+       this; the orchestrator read it as covered by the ML-DSA answer above.
 
 435. **Infraternal proves the person's identity for its own servers (owner,
      2026-12-03, #580, #146, #223; extends D197, D235, D293 and D431):**
