@@ -62,10 +62,10 @@ export class ActionRefused extends Error {
   constructor(message = "the server refused the action", readonly reason?: string, readonly memory?: { availableMiB: number; sessionCount: number }, readonly executionUid?: number, readonly challenge?: ActionChallenge) { super(message); this.name = "ActionRefused"; }
 }
 /**
- * Terminals one socket carries under the D214 browser pooling policy. This
- * also leaves headroom on older servers that admit 32 live streams.
+ * Terminals one socket carried under the D214 browser pooling policy, kept as the writer
+ * rotation point below. It leaves headroom on older servers that admit 32 live streams.
  */
-export const STREAMS_PER_SOCKET = 28;
+const STREAMS_PER_SOCKET = 28;
 /**
  * The server keeps a writer row for every terminal that attached on a connection. A closed window frees no row.
  * Rotate at the pool size to leave room for older servers that retain up to 32 writers. Open streams reattach
@@ -90,7 +90,6 @@ const INPUT_BURST_GAP_MS = 1000;
 /** Input retries at once only when at least this much of the backoff is left to save. */
 const INPUT_RETRY_MIN_SAVING_MS = 100;
 const LIVENESS_TASK_TOLERANCE_MS = 25;
-const MAX_SOCKETS = 12;
 const VERSION = 1;
 /** Hello caps bit 0: a Resume follows this Hello. */
 const RESUME_NEXT = 1n;
@@ -1296,33 +1295,4 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
 function asRecord(value: unknown): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("result is not an object");
   return value as Record<string, unknown>;
-}
-
-/**
- * The sockets a page's terminals share. The first is the page's main connection (it also carries the control stream's
- * subscriptions and calls: Mesh, host facts, recovery); more are opened only when the terminals outgrow it, each
- * carrying up to `STREAMS_PER_SOCKET` of them. A window asks for a connection when its terminal opens and gives it
- * back when the terminal goes; a connection with room is reused, so closing windows frees capacity.
- */
-export class ConnectionPool {
-  private readonly all: Array<{ conn: MuxConnection; load: number }>;
-  constructor(primary: MuxConnection, private readonly make: () => MuxConnection = () => new MuxConnection()) {
-    this.all = [{ conn: primary, load: 0 }];
-  }
-  /** The connection for a terminal about to open its stream; call `release` with it when that terminal is gone. */
-  acquire(): MuxConnection {
-    let slot = this.all.find((c) => c.load < STREAMS_PER_SOCKET);
-    if (!slot && this.all.length < MAX_SOCKETS) { slot = { conn: this.make(), load: 0 }; this.all.push(slot); }
-    // Beyond the cap of sockets the least loaded one takes it (it rotates, as before; far more windows than any person has).
-    slot ??= this.all.reduce((a, b) => (b.load < a.load ? b : a));
-    slot.load++;
-    return slot.conn;
-  }
-  release(conn: MuxConnection): void {
-    const slot = this.all.find((c) => c.conn === conn);
-    if (slot && slot.load > 0) slot.load--;
-  }
-  /** Closes the extra sockets (the primary belongs to the page). */
-  dispose(): void { for (const { conn } of this.all.slice(1)) conn.dispose(); this.all.length = 1; }
-  get sockets(): number { return this.all.length; }
 }
