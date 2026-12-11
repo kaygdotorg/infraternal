@@ -7267,6 +7267,23 @@ access (#341 B19).
        authority (a forged permit reads the shell over the "end-to-end"
        path); keeping D8 with D427 as a goal; a separate web origin for the
        app; a plain-tab notice; any exemption or opt-in server-visible mode.
+     - *Amended (owner, 2026-12-11, #801): the server reads nothing.* On
+       what the server can still read and the server hiding changes, kayg
+       said "i suppose we can easily fix the first one but what about the
+       second?" (16:02 IST), then "that path should not exist, it should
+       not be possible for the server to read anything?" (17:10 IST, also
+       D422). The orchestrator took that as the goal for every item the
+       server can still read and listed them for kayg with rough costs;
+       kayg answered "if you'd asked neon medium to review, it would
+       literally tell you this is 1 day's worth of work" (17:20 IST) and
+       removed no item. The decisions summary sent to kayg at 18:00 IST
+       said "Everything the server can still read today becomes
+       unreadable: terminal streams, canvas, device names, audit, settings
+       and screen share", with no objection.
+       - Terminal streams, canvas, device names, the audit log, settings and
+         screen share all become unreadable to the server. This list is the
+         orchestrator's reading, which kayg did not object to.
+       - This goes further than Q7, which only minimised metadata.
 492. **Sidebar: a host's sessions are its children, and a tap on the host
      folds them (owner, 2026-12-08, #691):** on production, "shouldn't shell
      be indented under hd01? if it belongs to it?" and "please make the
