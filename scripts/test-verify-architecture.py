@@ -34,6 +34,7 @@ GATE_ROWS = [
     "shim process-per-user clippy",
     "shim feature sets", "cargo-deny", "server feature-gated tests compile", "gate architecture", "doc coverage ratchet",
     "shape lints off (D351)", "doc comments on diff", "fixed test waits", "no middle dots", "TypeScript gate",
+    "first-anchor vectors",
 ]
 FINAL_ONLY_ROWS = [
     "privileged integration", "mesh carrier recovery", "probe release exclusion",
