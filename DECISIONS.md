@@ -6233,6 +6233,13 @@ access (#341 B19).
        files first.
      - **Extension.** Firefox from our site; Chrome through a private store
        listing now. Clipboard: "should be automatically on".
+     - *Amended (owner, 2026-12-11 16:38 IST, #801): store links only.*
+       kayg chose "Yes, store links only (Recommended)". The extension is
+       installed only from the browsers' store listings, and the server
+       links to them. This replaces "Firefox from our site" above. Whether
+       the Chrome listing stays private is not settled by this answer.
+       Until a listing exists, the ZIP the server offers is the only
+       install path.
      - **Rules.** The word is "rule". An action is picked first. No duplicates:
        "we must not allow adding dupes". Whoever may edit a rule edits its note.
        End dates are Community; requests are Enterprise.
@@ -6444,6 +6451,25 @@ access (#341 B19).
        Recommend the built-in SSH, VNC and app windows where available.
      - **Rejected:** a weaker setting, retaining ring as the TLS provider,
        the FIPS build for this slice, and a separate PQ core per protocol.
+     - *Amended (owner, 2026-12-11, #801): passkeys stay, and ML-DSA
+       passkeys are accepted.* kayg (17:30 IST): "1password already does,
+       no? https://1password.com/blog/post-quantum-passkeys but yes google
+       and apple do not, this is why i am half bent on removing passkeys and
+       adding plain logins or going OIDC only". Offered the choice (17:45
+       IST), kayg chose "Passkeys + accept ML-DSA (Recommended)".
+       - Sign-in stays with passkeys (D24). The server also accepts
+         passkeys that sign with ML-DSA, for providers that offer them.
+       - The WebAuthn library in use today offers only ES256 and RS256.
+         Which verifier adds ML-DSA is a foundational choice for kayg; a
+         job measures the candidates first and picks none.
+       - **Not chosen:** plain password logins; OIDC only.
+     - *Note (owner, 2026-12-11 17:55 IST, #801): a passkey tap is a tap
+       proof.* A WebAuthn signature with ES256 or RS256 proves a tap. It is
+       not one of our own protocols, so the composite-signature rule above
+       doesn't apply to it. The app shows no "not post-quantum" note for it.
+       The orchestrator first read this as covered by the ML-DSA answer
+       above; kayg confirmed it on 2026-12-11 at 18:45 IST ("Taps outside
+       PQ rule").
 
 435. **Infraternal proves the person's identity for its own servers (owner,
      2026-12-03, #580, #146, #223; extends D197, D235, D293 and D431):**
@@ -6487,6 +6513,15 @@ access (#341 B19).
        - How this is deployed (an installer that writes these units, a
          rootless container image, or both) is open; the comparison is in
          #801.
+       - *Deployment (owner, 2026-12-11 17:30 IST, #801):* kayg chose
+         "Service now, image later (Recommended)". An installer writes the
+         hardened units now. The server takes its port from a system socket
+         unit, so it keeps each client's source address, which its rate
+         limits need. A rootless container image comes later, with the
+         same socket activation. Not chosen: the image first (the
+         infraternal agent can't run in a rootless container, so an image
+         covers only the server and the app file server and needs a second
+         install path).
 
 437. **A device proves its ID with its enrolment key (owner, 2026-12-03,
      #580; extends D427 and applies D434):** when a client binds a Console
@@ -6637,6 +6672,14 @@ access (#341 B19).
      - **Rejected:** a renewal-only signer on the coordinator plus setup
        keys (more parts, and a key on the coordinator); keeping D168 (the
        CA stays locked after a cold start until a passkey tap).
+     - *Amended (owner, 2026-12-11 18:10 IST, #801): admins sign with
+       device keys.* Part of "Adopt, kit optional" (D499). Genesis,
+       admission and removal are signed with the admin's own composite
+       device key (D434) in code the person installed: an app, the CLI or,
+       for adding devices, the extension (D501). They no longer use a
+       signing seed unwrapped by the passkey's PRF, or a passkey tap per
+       removal. With web-only setup, genesis waits for the first app or
+       CLI.
 
 450. **Terminal permits in an outage, permit audit, and wiping proxy
      plaintext (owner, 2026-12-04, #580, #609; answers D426 and extends
@@ -7235,6 +7278,30 @@ access (#341 B19).
        authority (a forged permit reads the shell over the "end-to-end"
        path); keeping D8 with D427 as a goal; a separate web origin for the
        app; a plain-tab notice; any exemption or opt-in server-visible mode.
+     - *Amended (owner, 2026-12-11, #801): the server reads nothing.* On
+       what the server can still read and the server hiding changes, kayg
+       said "i suppose we can easily fix the first one but what about the
+       second?" (16:02 IST), then "that path should not exist, it should
+       not be possible for the server to read anything?" (17:10 IST, also
+       D422). The orchestrator took that as the goal for every item the
+       server can still read and listed them for kayg with rough costs;
+       kayg answered "if you'd asked neon medium to review, it would
+       literally tell you this is 1 day's worth of work" (17:20 IST) and
+       removed no item. The orchestrator's decisions summary to kayg at
+       18:00 IST said "Everything the server can still read today becomes
+       unreadable: terminal streams, canvas, device names, audit, settings
+       and screen share", with no objection.
+       - Terminal streams, canvas, device names, the audit log, settings and
+         screen share all become unreadable to the server. This list was
+         the orchestrator's reading; kayg confirmed it on 2026-12-11 at
+         18:45 IST ("Server reads nothing").
+       - This goes further than Q7, which only minimised metadata.
+     - *Added (owner, 2026-12-11, #801): no on/off switch.* Asked whether
+       a mode that trusts the server should be the default, with protection
+       opt-in, kayg said "nah, i don't think we should have this on or off,
+       we hsould just make it very secure by default and have it be
+       extremely convenient". Protection has no switch; effort goes into
+       making each step lighter inside the boundary.
 492. **Sidebar: a host's sessions are its children, and a tap on the host
      folds them (owner, 2026-12-08, #691):** on production, "shouldn't shell
      be indented under hd01? if it belongs to it?" and "please make the
@@ -7459,6 +7526,32 @@ access (#341 B19).
      - **Rejected.** Match words (grindable at 3 words, too heavy at 8); PAKE
        (the person types a code, and it needs a new library); trusting the
        server at join (breaks D491).
+     - *Amended (owner, 2026-12-11 18:10 IST, #801): a reset after losing
+       every admin device.* Part of "Adopt, kit optional" (D499). With every
+       admin device lost and no kit, a new admin app or the CLI may start a
+       reset. This is a narrow exception to D491 and to "no cutover anchor
+       and no trust on first use" above: the new app trusts the server
+       once. Remote devices still re-join by link (§9).
+       - Every genesis started where no anchor is held asks "new account,
+         or lost every admin device?" (one tap).
+       - The reset waits, and a passkey can cancel it during the wait.
+       - An old device that sees a foreign roster head says "a reset you
+         didn't approve". Heads that the server withholds stay unseen.
+       - **Known residual.** A hostile server can stage a reset that new
+         devices accept and old devices never see. An optional kit signs a
+         reset without the server.
+       - *Reset wait (owner, 2026-12-11 18:10 IST):* "3 days
+         (Recommended)". The reset waits 3 days.
+     - *Added (owner, 2026-12-11 17:55 IST, #801): no "not checked"
+       line.* Shown
+       the planned quiet line for a device whose roster wasn't checked
+       within a day, kayg asked "what will it say? I don't get it" and then
+       "why does the user need to care about this?". The orchestrator's
+       reading, which kayg confirmed at 18:45 IST ("No 'not checked'
+       line"): there is no user-facing
+       "not checked" line or Inbox item. A fork or a newer roster warns at
+       once. The not-checked state is kept in device details and the audit
+       log only.
 
 499. **A home box stays optional, and the recovery kit is required at first
      install (owner, 2026-12-11, #830, #801; follows D497, D491, D151):** kayg
@@ -7484,3 +7577,123 @@ access (#341 B19).
        lose every vault.
      - **Rejected.** A Settings reminder after setup instead of a required
        step (the web-first paper's draft); recording K1 a second time.
+     - *Amended (owner, 2026-12-11, #801): the kit is optional.* kayg
+       (17:30 IST): "I feel like normie admins are going to lose the
+       recovery-kit after first use, which is why i am a bit hesitant on
+       having passwords at all." Then "Optional kit (Recommended)" (17:45
+       IST) and, on the strict-reviewed no-kit paper, "Adopt, kit optional
+       (Recommended)" (18:10 IST).
+       - Saving a recovery kit is an optional setup step. A Settings
+         reminder returns. It nudges sole admins with one admin device,
+         people with one passkey, web-only setups and deployments with
+         several people.
+       - **Accepted cost.** Without a kit, losing every passkey loses the
+         vaults until device-key wraps exist (D151).
+       - K5 above stays.
+       - Replaces "The recovery kit is required at first install" and the
+         rejection of a Settings reminder above.
+
+500. **One address: the server serves the web app, and devices sit under
+     it (owner, 2026-12-11, #801; builds on D477 and D491):** kayg rejected
+     the two-domain design (15:12 IST): "i really don't agree with the two
+     domain design, it's very very confusing for the normal user and
+     incovenient. I think we can't protect against a hijacked server? maybe
+     we have to trust the server to serve the web app? how does tailscale do
+     this? we need a way better and simpler design because having:
+     kayg.my.infraternal.cloud and devices being in
+     *.kayg.my.infraternal.cloud is very simple and easy to use."
+     - An account has one address, for example `kayg.my.infraternal.cloud`.
+       The server at that address serves the web app. The account's devices
+       get names under it (`*.kayg.my.infraternal.cloud`).
+     - There is no second domain for the app.
+     - **Limit.** The server chooses the code a tab runs, so a tab can do
+       whatever that code does with what the tab holds. What a tab may
+       vouch for is limited separately.
+     - **Rejected.** The separate publisher address for the web app (the
+       web-first paper's V2, approved 14:19 IST the same day and replaced
+       by this answer); a second-domain zone for UI served by any device
+       (the UI-anywhere paper's (a)).
+     - *Added (owner, 2026-12-11 15:51 IST, #801): the web app is a full
+       peer.* Offered a way to shrink what a tab can reach (option (d) of
+       the web-code-trust paper), kayg said "no the problem is that we want
+       to make the wasm/browser app a full fledged client/peer". The web
+       app keeps the same reach as the other clients for use. Rejected:
+       scoped-down keys for the tab.
+     - *Added (owner, 2026-12-11 15:51 IST, #801): web code from signed
+       release storage is the direction.* On serving the web app's files
+       from signed release storage, split from what the server controls
+       (option (b) of the same paper), kayg said "okay this is perhaps the
+       fix we were looking for? because the only vulnerable case right now
+       was the web app without the extension right?". This sets the
+       direction; the design is not finished.
+     - *Added (owner, 2026-12-11 17:10 IST, #801): no account switcher.*
+       Asked earlier (16:38) "why can't the wasm app switch between
+       accounts/servers too?", kayg then said "ah right, multiple accounts
+       wouldn't work with one address right? so i guess we don't really
+       need an account switcher because they're just different websites?".
+       Each account is its own address and its own website; the web app
+       has no switcher between accounts or servers. Rejected: a switcher in
+       the web app.
+
+501. **Who may vouch for a new device: the apps, the CLI and the extension
+     (owner, 2026-12-11, #801; follows D449, D491, D498 and D500):** asked
+     who may approve a new device under one address, kayg chose "B+C: apps,
+     CLI, extension (Recommended)" (15:41 IST).
+     - A device is added to the roster only from code the person installed
+       on their own: the iOS and macOS apps, the CLI, and the browser
+       extension. The web app the server serves never signs an add.
+     - Remove stays on the web: a person removes a device or a join key
+       there with one tap and a passkey prompt, and the admin device window
+       works for it too (kayg, 14:36 IST: "agreed but the admin device
+       window should also work").
+     - **Why.** The server chooses the code a tab runs (D500), and any
+       credential used in a tab is usable by that code.
+     - **Rejected.** The web tab approving adds (A); the apps alone (B
+       without the extension).
+     - *Amended (owner, 2026-12-11 18:20 IST, #801): the web never
+       vouches.* kayg had asked "can we not make the web tab equally as
+       secure?" (17:45). Told that signed release storage (D500) would help
+       but that a page can't pin or check its own code, kayg said "why
+       does the web app redonwload everytime? and if the web app really
+       can't be secure then web never".
+       - A tab never vouches, even after web code comes from signed release
+         storage: it signs no roster add, no re-join or anchor answer, and
+         no roster removal.
+       - The web app stays a full peer for use (D500), and the passkey
+         Remove of a device or a join key above stays.
+
+502. **How the browser extension signs in and proves an action (owner,
+     2026-12-11 17:55 IST, #801, #830; follows D337, D434, D449 and D501):**
+     kayg chose the recommended answer to each question in the extension
+     paper:
+     - **Which passkey keys the extension trusts:** "Sealed list + pairing
+       note (Recommended)". Devices seal the account's complete list of
+       passkey public keys (a generation, and each key's credential ID,
+       public key and RP ID) under the account key whenever a passkey is
+       created, removed, recovered or proved. The device that approves a
+       pairing seals a pairing note (a nonce, the generation and a digest)
+       under the account key, and the extension checks it at its first
+       unlock. The extension keeps the highest generation it has seen and
+       refuses an older one, or the same one with different contents.
+       Pinning these keys in the roster comes later, once the extension
+       approves adds (D501).
+     - **Passkeys that exist today:** "Each proves itself once
+       (Recommended)". A passkey enters the sealed list only after it signs
+       a fresh local challenge. The server's current list is never sealed
+       as it is.
+     - **How the extension fetches:** "Token + per-request proof
+       (Recommended)". A scoped token on a new route, plus a signature from
+       the extension's own key on every request, so a stolen token alone
+       fails.
+     - **Lifetime:** "Re-pair, longer lifetime (Recommended)". The
+       extension's key keeps a hard end (D337 unchanged) with a longer
+       approved lifetime; at the end the person pairs again.
+     - **Proving an action.** A passkey signature over a single-use
+       challenge that names the change, checked on the device against the
+       sealed key. PRF output never proves an action.
+     - **Open.** Which library checks passkey signatures is a foundational
+       choice for kayg, measured first.
+     - **Rejected.** Sealing the server's current list (trusts the server
+       once, against D498); allowing the extension's origin on today's
+       routes; a local copy only; renewing the key forever (a D337
+       exception).
