@@ -5,7 +5,7 @@
  * viewer (#580).
  */
 import { expect, test } from "bun:test";
-import { TerminalClient } from "./terminal";
+import { terminalClientProbe } from "../test/helpers/terminal-client-probe";
 
 /** Recorded outbound terminal protocol frame inspected by the first-fit test. */
 type Frame = { type: string; cols?: number; rows?: number; pxW?: number; pxH?: number };
@@ -17,7 +17,7 @@ type Harness = {
 
 /** A client with only what the fit and the attach read: an 80x24 grid, 8x16 cells, a 640.5x384.5 px host, and a recorder for sent frames. */
 function client(sent: Frame[]): Harness {
-  const harness = Object.create(TerminalClient.prototype) as Harness;
+  const harness = terminalClientProbe<Harness>({});
   Object.assign(harness, {
     fitQueued: false, closed: false, suspended: false, frozen: false, attached: false, sizeFitted: false,
     attachRequested: true, sessionId: "00000000-0000-4000-8000-000000000001", streamId: 7,

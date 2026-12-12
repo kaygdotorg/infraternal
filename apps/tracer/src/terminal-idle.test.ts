@@ -1,6 +1,6 @@
 /** Tests terminal render deadlines using the same callbacks as the app, with no wall-clock waits. */
 import { expect, test } from "bun:test";
-import { TerminalClient } from "./terminal";
+import { terminalClientProbe } from "../test/helpers/terminal-client-probe";
 
 /** The terminal methods driven by the fake browser clock. */
 interface RenderIdleProbe {
@@ -27,7 +27,7 @@ function checkWithRenderClock(run: (clock: {
   let armed = false;
   let parks = 0;
   const ignore = (): void => {};
-  const client = Object.assign(Object.create(TerminalClient.prototype), {
+  const client = terminalClientProbe<RenderIdleProbe>({
     closed: false, suspended: false, frozen: false, renderIdleTimer: 0, cursorEpoch: 0,
     synchronizedOutput: { dispose: ignore },
     ghostty: {
@@ -41,7 +41,7 @@ function checkWithRenderClock(run: (clock: {
     pendingLinkRows: new Map(), forcedLinkRows: new Map(), glassListeners: new Set(),
     clipboardWrites: { reset: ignore }, inputQueue: { clear: ignore }, outputQueue: { clear: ignore },
     conn: { closeStream: ignore }, terminal: { dispose: ignore },
-  }) as RenderIdleProbe;
+  });
   client.renderIdleCallback = client.onRenderIdle.bind(client);
   const advance = (ms: number): void => {
     const end = now + ms;

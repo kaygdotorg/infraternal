@@ -3,6 +3,7 @@ import { KeyAckRtt } from "./key-ack-rtt";
 import { expect, test } from "bun:test";
 import { Osc52Scanner } from "./osc52";
 import { TerminalClient } from "./terminal";
+import { terminalClientProbe } from "../test/helpers/terminal-client-probe";
 import { ActionRefused, type StreamHandler } from "./connection";
 import type { ToastMessage } from "../../../packages/ui/src/toast";
 import type { WireFrame } from "../../../packages/protocol/src/codec";
@@ -45,7 +46,7 @@ function fixture() {
       target.set(value); return value.length;
     },
   };
-  const client = Object.assign(Object.create(TerminalClient.prototype), {
+  const client = terminalClientProbe<Probe>({
     synchronizedOutput: { reset() {}, dispose() {} },
     // The constructor builds this private field, and Object.create skips it; a real scanner keeps the OSC 52 path honest (#440).
     clipboardWrites: new Osc52Scanner(),
@@ -68,7 +69,7 @@ function fixture() {
     sendFrame(_stream: number, frame: WireFrame) {
       sent.push(frame.type === "Input" ? { ...frame, bytes: frame.bytes.slice() } : frame);
     },
-  }) as Probe;
+  });
   return { client, queue, sent, notice: () => notice!, dismissals: () => dismissals };
 }
 

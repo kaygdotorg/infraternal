@@ -1,7 +1,7 @@
 /** Verifies that typing during a shim handshake is retained until real replay confirmation [D265, #199]. */
 import { expect, test } from "bun:test";
 import { KeyAckRtt } from "../src/key-ack-rtt";
-import { TerminalClient } from "../src/terminal";
+import { terminalClientProbe } from "./helpers/terminal-client-probe";
 import type { WireFrame } from "../../../packages/protocol/src/codec";
 
 test("an unconfirmed attachment buffers typing and flushes it once replay confirms readiness", () => {
@@ -20,7 +20,7 @@ test("an unconfirmed attachment buffers typing and flushes it once replay confir
       return bytes.length;
     },
   };
-  const client = Object.assign(Object.create(TerminalClient.prototype), {
+  const client = terminalClientProbe<{ handleInput(data: string): void; releaseReplayResponsesAfterApply(): void; nextInSeq: bigint; handleTerminalFrame(frame: WireFrame, message: Uint8Array, at: number): void }>({
     closed: false, attached: true, attachmentConfirmed: false, sessionGone: false,
     inputModifiers: { ctrl: "off", alt: "off" }, inputQueue: queue,
     inputScratch: new Uint8Array(16 * 1024),
@@ -38,7 +38,7 @@ test("an unconfirmed attachment buffers typing and flushes it once replay confir
     sendFrame: (_stream: number, frame: WireFrame) => {
       sent.push(frame.type === "Input" ? { ...frame, bytes: frame.bytes.slice() } : frame);
     },
-  }) as { handleInput(data: string): void; releaseReplayResponsesAfterApply(): void; nextInSeq: bigint; handleTerminalFrame(frame: WireFrame, message: Uint8Array, at: number): void };
+  });
   client.handleInput("keep");
   expect(sent).toEqual([]);
   expect(new TextDecoder().decode(Uint8Array.from(retained))).toBe("keep");

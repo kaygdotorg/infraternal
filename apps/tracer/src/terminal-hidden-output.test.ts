@@ -1,6 +1,6 @@
 /** Exercises server-path output and credit while the browser has no animation frames. */
 import { expect, test } from "bun:test";
-import { TerminalClient } from "./terminal";
+import { terminalClientProbe } from "../test/helpers/terminal-client-probe";
 import type { WireFrame } from "../../../packages/protocol/src/codec";
 
 /**
@@ -37,7 +37,7 @@ for (const snapshot of [false, true]) test(`a hidden shell reports exit after it
     consume(bytes: number) { queued = queued.subarray(bytes); },
     discardAfter() { const size = queued.length; queued = new Uint8Array(); return size; },
   };
-  const client = Object.assign(Object.create(TerminalClient.prototype), {
+  const client = terminalClientProbe<{ handleTerminalFrame(frame: WireFrame, message: Uint8Array, at: number): void; lastOutSeq: bigint }>({
     attached: true,
     config: { hooks: {
       onPaintedOutput() { throw new Error("hidden output was reported as painted"); },
@@ -65,7 +65,7 @@ for (const snapshot of [false, true]) test(`a hidden shell reports exit after it
       expect(frame.type).toBe("Credit");
       credits.push(frame.bytes);
     },
-  }) as { handleTerminalFrame(frame: WireFrame, message: Uint8Array, at: number): void; lastOutSeq: bigint };
+  });
   const restore = stubGlobals({
     document: { visibilityState: "hidden" },
     MessageChannel: class {
@@ -103,13 +103,24 @@ for (const snapshot of [false, true]) test(`a hidden shell reports exit after it
   }
 });
 
+/** The private snapshot members the stale-snapshot tests drive and read. */
+interface SnapshotProbe {
+  acceptSnapshot(outSeq: bigint, bytes: Uint8Array): void;
+  retarget(sessionId: string): void;
+  attached: boolean;
+  creditAvailable: number;
+  hiddenSnapshot: unknown;
+  snapshotWriteInFlight: boolean;
+  lastOutSeq: bigint;
+}
+
 for (const hidden of [true, false]) test(`a stale ${hidden ? "hidden task" : "paint callback"} leaves the replacement snapshot in flight`, () => {
   const page = { visibilityState: hidden ? "hidden" : "visible" };
   const tasks: Array<() => void> = [];
   const callbacks: Array<() => void> = [];
   const id = new Uint8Array(16);
   const returned: number[] = [];
-  const client = Object.assign(Object.create(TerminalClient.prototype), {
+  const client = terminalClientProbe<SnapshotProbe>({
     attached: true, sessionId: id, config: {}, streamId: 1, cursorEpoch: 0,
     receivedOutSeq: 0n, lastOutSeq: 0n, parsedOutputVersion: 0, creditAvailable: 100_000,
     conn: { closeStream() {}, openStream() { return 3; } },

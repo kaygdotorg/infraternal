@@ -1,6 +1,6 @@
 /** Independent #257 regression: restored terminals can join a shared socket after its open event. */
 import { expect, test } from "bun:test";
-import { TerminalClient } from "../src/terminal";
+import { terminalClientProbe } from "./helpers/terminal-client-probe";
 import { StaleScreenWatch } from "../src/stale-screen";
 import type { StreamHandler } from "../src/connection";
 
@@ -16,7 +16,7 @@ for (const socketOpenedFirst of [false, true]) for (const scenario of [
   });
   // This uses the production stream callbacks and painted-fence handler. A shared socket's
   // openStream calls only onWelcome when it was already welcomed before the renderer registered.
-  const client = Object.assign(Object.create(TerminalClient.prototype), {
+  const client = terminalClientProbe<{ streamHandler(): StreamHandler; releaseReplayResponsesAfterApply(): void }>({
     closed: false, sessionGone: false, sessionId: new Uint8Array(16),
     connectionIsResume: false, attached: true, attachmentConfirmed: false,
     lastOutSeq: 10n, receivedOutSeq: 10n, replayResponseFence: 10n,
@@ -25,7 +25,7 @@ for (const socketOpenedFirst of [false, true]) for (const scenario of [
     conn: { streamAttached: () => {} },
     cancelStreamRetry: () => {}, tryAttach: () => {}, resendUnacknowledgedInput: () => {},
     startPings: () => {}, setStatus: () => {},
-  }) as { streamHandler(): StreamHandler; releaseReplayResponsesAfterApply(): void };
+  });
   const handler = client.streamHandler();
   if (!socketOpenedFirst) handler.onSocketOpen(false);
   handler.onWelcome(true);

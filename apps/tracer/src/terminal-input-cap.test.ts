@@ -17,6 +17,7 @@ import {
   PASTE_TOO_LARGE_STATUS,
   TerminalClient,
 } from "./terminal";
+import { terminalClientProbe } from "../test/helpers/terminal-client-probe";
 import type { WireFrame } from "../../../packages/protocol/src/codec";
 
 /** The device's per-link datagram queue (`LINK_QUEUE`). */
@@ -96,7 +97,7 @@ class DeviceModel {
  * and the input path reads are given here, because `Object.create` skips the constructor.
  */
 function terminalOn(device: DeviceModel): InputProbe {
-  return Object.assign(Object.create(TerminalClient.prototype), {
+  return terminalClientProbe<InputProbe>({
     closed: false, pendingExit: false, sessionGone: false, attached: true, attachmentConfirmed: true,
     inputModifiers: { ctrl: "off", alt: "off" }, inputPaused: false, heldKeys: 0,
     inputQueue: new ByteQueue(INPUT_QUEUE_LIMIT, INPUT_QUEUE_INITIAL),
@@ -111,7 +112,7 @@ function terminalOn(device: DeviceModel): InputProbe {
       device.receive(frame);
       if (traceStart !== undefined) device.traced.push({ start: traceStart, length: traceLength });
     },
-  }) as InputProbe;
+  });
 }
 
 /** Hands the device's Ack for everything it has written to the terminal. */

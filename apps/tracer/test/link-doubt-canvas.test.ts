@@ -9,7 +9,7 @@
  */
 import { expect, test } from "bun:test";
 import { createStatusRelay } from "../src/canvas/status";
-import { TerminalClient } from "../src/terminal";
+import { terminalClientProbe } from "./helpers/terminal-client-probe";
 import type { WireFrame } from "../../../packages/protocol/src/codec";
 
 const SESSION = "00000000-0000-0000-0000-000000000000";
@@ -32,7 +32,7 @@ test("on the canvas a doubted link changes the toast or the window's connection 
       get hidden() { return element.hidden; },
       set hidden(value: boolean) { element.hidden = value; },
     };
-    const client = Object.assign(Object.create(TerminalClient.prototype), {
+    const client = terminalClientProbe<{ handleTerminalFrame(frame: WireFrame, message: Uint8Array, at: number): void }>({
       closed: false, attached: true, attachmentConfirmed: true, sessionGone: false,
       suppressReplayResponses: false, replayResponseFence: undefined,
       streamId: 1, lastOutSeq: 0n, receivedOutSeq: 0n, sessionId: new Uint8Array(16),
@@ -43,7 +43,7 @@ test("on the canvas a doubted link changes the toast or the window's connection 
       },
       conn: { streamAttached: (ready: boolean) => signals.push(`stream:${ready}`) },
       protocolFailure: (message: string) => signals.push(`failure:${message}`),
-    }) as { handleTerminalFrame(frame: WireFrame, message: Uint8Array, at: number): void };
+    });
     client.handleTerminalFrame({
       type: "Event", subId: 0,
       eventJson: new TextEncoder().encode(JSON.stringify({ type: "terminal.link_doubt", session_id: SESSION })),

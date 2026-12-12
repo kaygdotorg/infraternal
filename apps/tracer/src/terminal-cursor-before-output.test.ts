@@ -8,17 +8,20 @@
  * stand-ins for the renderer, the cursor layer and the screen, as the other terminal unit tests do.
  */
 import { expect, test } from "bun:test";
-import { TerminalClient } from "./terminal";
+import { terminalClientProbe } from "../test/helpers/terminal-client-probe";
 import type { WireFrame } from "../../../packages/protocol/src/codec";
 
 /** What the stand-in cursor layer and renderer saw. */
 interface Seen { placed: number; hidden: number; rendererCursor: number }
 
+/** The private members the cursor tests call, over the plain fields they read and set. */
+type CursorProbe = Record<string, unknown> & { syncCursorLayer(): void; handleTerminalFrame(frame: WireFrame, message: Uint8Array, at: number): void };
+
 /** A client with everything the cursor decision reads, ready to type into, and a device that has sent nothing. */
-function client(): { c: Record<string, unknown> & { syncCursorLayer(): void; handleTerminalFrame(frame: WireFrame, message: Uint8Array, at: number): void }; seen: Seen } {
+function client(): { c: CursorProbe; seen: Seen } {
   const seen: Seen = { placed: 0, hidden: 0, rendererCursor: 0 };
   const cursor = { x: 0, y: 0, visible: true };
-  const c = Object.assign(Object.create(TerminalClient.prototype), {
+  const c = terminalClientProbe<CursorProbe>({
     attached: true,
     closed: false, suspended: false, surfaceReleased: false, cursorLayerOffForTest: false, typingReady: true,
     predictionCursorHidden: false, hiddenSnapshot: false, rendererCursorHidden: false, cursorLayerShown: false, deviceSpoke: false,

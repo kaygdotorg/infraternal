@@ -5,7 +5,7 @@
  */
 import { expect, test } from "bun:test";
 import { MuxConnection, type StreamHandler } from "../src/connection";
-import { TerminalClient } from "../src/terminal";
+import { terminalClientProbe } from "./helpers/terminal-client-probe";
 import { KeyAckRtt } from "../src/key-ack-rtt";
 import { decodeMuxedFrame, type WireFrame } from "../../../packages/protocol/src/codec";
 
@@ -36,7 +36,7 @@ function confirmedClient(status = "") {
       return bytes.length;
     },
   };
-  const client = Object.assign(Object.create(TerminalClient.prototype), {
+  const client = terminalClientProbe<DoubtProbe>({
     closed: false, attached: true, attachmentConfirmed: true, sessionGone: false,
     suppressReplayResponses: false, replayResponseFence: undefined,
     inputModifiers: { ctrl: "off", alt: "off" }, inputQueue: queue,
@@ -51,7 +51,7 @@ function confirmedClient(status = "") {
     sendFrame: (_stream: number, frame: WireFrame) => {
       sent.push(frame.type === "Input" ? { ...frame, bytes: frame.bytes.slice() } : frame);
     },
-  }) as DoubtProbe;
+  });
   const notice = (type: string, extra = {}) => client.handleTerminalFrame({
     type: "Event", subId: 0,
     eventJson: new TextEncoder().encode(JSON.stringify({ type, session_id: SESSION, ...extra })),
