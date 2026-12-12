@@ -193,6 +193,18 @@ export function rosterSetupSettled(): Promise<void> {
   return running;
 }
 
+/**
+ * Preview builds only (`&setup=` on the test double's product page, `main.ts`): put the line up
+ * in `phase` with attempts that never answer, so a browser spec and a screenshot can show each
+ * phase without a server that fails. `stopped` offers Retry, which moves to `finishing`.
+ */
+export function previewRosterSetup(phase: string | null): void {
+  const never = (): Promise<SetupOutcome> => new Promise<SetupOutcome>(() => {});
+  if (phase === "finishing") void finishRosterSetup(never);
+  if (phase === "stopped") { ownerAttempt = never; generation += 1; setPhase("stopped"); }
+  if (phase === "unfinished") { unfinishedCheck = async () => false; setPhase("unfinished"); }
+}
+
 /** Forget everything at sign-out: no line, no attempts, no check. */
 export function endRosterSetup(): void {
   generation += 1;
