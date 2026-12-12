@@ -433,6 +433,12 @@
 .sh-root .ui-setting .ui-tab { position: relative; height: var(--sh-segment); }
 .sh-root .ui-setting .ui-tab::after { content: ""; position: absolute; inset-inline: 0; inset-block: calc((var(--sh-segment) - var(--sh-control)) / 2); }
 .sh-root .ui-setting .ui-tabs-capsule { top: var(--sh-space-2); bottom: var(--sh-space-2); }
+/* In dark themes the shared thumb (the solid overlay colour) is near-black and sinks into the track. Every segmented
+   control in the shell, not only a Settings row, takes the thumb the shell's tab bar already draws in every theme
+   (packages/ui/shell.css, .sh-tabbar .ui-tabs-capsule), so a chosen segment reads the same everywhere: Appearance's
+   Backgrounds control sits outside .ui-setting and kept the hole until this covered it. Light themes keep the shared
+   raised white thumb. */
+:root[data-scheme="dark"] .sh-root .ui-tabs-capsule { background: color-mix(in oklab, var(--fg) 11%, transparent); box-shadow: none; }
 /* A changed switch shows its state; no undo button stands beside it, and no tick beside a chosen theme (owner, 2026-12-02). */
 .sh-root :is(.ui-setting-reset, .ui-theme[data-selected] .ui-theme-tick, .ui-sp-tick, .ui-theme-meta) { display: none; }
 /* The ticks are not drawn, so the column they would take at a row's end is not kept either: a colour row's circles end where every other row's values do. */
@@ -505,6 +511,11 @@
 .sh-access-search:focus { border-color: var(--accent); background: color-mix(in oklab, var(--fg) 6%, transparent); }
 /* A note under a card is read with the card (design-foundations 3.2: card to its note, 6). */
 .sh-root .ui-row-card + .ui-setting-note { margin-top: var(--sh-space-6); }
+/* A row's help line and its note stop at a readable measure instead of running the width of a desktop window: the
+   P1 retake measured the Unlock row's note as one 1,490 px line (#830). The measure is the one the shared toast already
+   uses for running text (packages/ui/styles.css, .ui-toast max-width), so no new width is invented; a phone is narrower
+   than it and never sees the cap. */
+.sh-root :is(.ui-setting-explain, .ui-setting-caption) { max-width: min(32.5rem, 100%); }
 /* A rule is a two-line row: its chips need the room. One line of the sentence sits centred in the row; a sentence that wraps keeps that
    same space above and below (#580 comment 132910: a wrapped row kept 8 px against 17.25 px for one line on a phone). The padding is the
    row's one-line gap, (row height - one line) / 2, so the one-line row is unchanged and a wrapped row grows by its extra lines only.

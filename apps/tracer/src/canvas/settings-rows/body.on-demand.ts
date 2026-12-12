@@ -162,6 +162,9 @@ export function renderGroup(
     });
     disposers.push(() => { gone = true; stop?.(); });
   }
+  // The Secrets Unlock window (#830, D503): this device's preset. The product's rows source draws it, since only it holds the
+  // vault source; the canvas reaches it through the source's `render` and the shell through here.
+  if (group.secretsPreset && source.secretsPreset) disposers.push(source.secretsPreset(pane));
   const data = updates || routes ? undefined : source.data?.(comp.id, group.id);
   if (data?.facts?.length) { disposers.push(renderFacts(pane, group.title, data.facts.map((g) => ({ title: g.title, rows: g.rows })))); }
   if (data?.keys) { disposers.push(renderKeys(pane, data.keys)); }

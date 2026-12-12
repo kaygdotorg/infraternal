@@ -868,7 +868,8 @@ async function openLocked(page: Page, hash: string): Promise<void> {
 }
 
 for (const where of [
-  { name: "the list's Unlock", hash: "#/secrets", unlock: (page: Page) => page.getByRole("button", { name: "Unlock", exact: true }) },
+  // Scoped to the Secrets region: Settings also has an Unlock window (#830, D503), whose sidebar leaf has the same name.
+  { name: "the list's Unlock", hash: "#/secrets", unlock: (page: Page) => page.getByRole("region", { name: "Secrets" }).getByRole("button", { name: "Unlock", exact: true }) },
   { name: "an item page's Unlock", hash: "#/secrets/vault/personal/bank", unlock: (page: Page) => page.locator(".ui-window-action[data-action='unlock']") },
 ]) {
   test(`${where.name} says why it was refused, in the refusal's own words, and else that Secrets stay locked (#830, re-review P3-5)`, async ({ page }) => {

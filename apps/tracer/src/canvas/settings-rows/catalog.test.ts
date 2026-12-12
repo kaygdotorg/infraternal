@@ -97,6 +97,8 @@ test("the owner's map: rows, windows and their order", () => {
     "Appearance: Presets, Layout",
     "Terminal: Typing, Hosts, Scrollback, Multiplexer",
     "You: Profile, Passkeys, Admin Window, Recovery, Apps, Browser Extension, Devices",
+    // How often Secrets asks on this device, where the unlock presets paper puts it (#830, D503).
+    "Secrets: Unlock",
     "People: Everyone",
     // Screen sharing: a note only while it has no private path (#893).
     "Hosts: New Hosts, Updates, Screen Sharing",
@@ -125,11 +127,12 @@ test("⌘K has one row per group and one per setting, and a setting is findable 
   expect(entries.find((e) => e.action === "canvas:settings:mesh.keys")?.label).toBe("Mesh › Keys");
 });
 
-// An embedded setting (Ligatures, drawn by the Themes editor) is always there, so it is always offered.
+// An embedded setting (Ligatures, drawn by the Themes editor; How often to unlock, drawn by the Secrets window) is always there
+// once its window is, so it is always offered.
 test("⌘K offers a setting only when something stores it", () => {
   const entries = entriesOf(visibleMap(true), (s) => defaultValue(s.spec), (id) => id === "app-key");
-  expect(entries.filter((e) => e.action.split(".").length === 3).map((e) => e.label)).toEqual(["Ligatures", "Keys last", "Invite someone"]);
-  expect(entries.length).toBe(spots(SETTINGS_MAP).length + 3);
+  expect(entries.filter((e) => e.action.split(".").length === 3).map((e) => e.label)).toEqual(["Ligatures", "Keys last", "How often to unlock", "Invite someone"]);
+  expect(entries.length).toBe(spots(SETTINGS_MAP).length + 4);
 });
 
 test("the table and the definitions agree: every id in a window is defined, and every definition is in a window", () => {
