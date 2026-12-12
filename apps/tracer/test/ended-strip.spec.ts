@@ -5,10 +5,9 @@
  * The canvas drew these cases as a strip along the window's foot ("Session ended  New shell  x"); the shell replaced the
  * canvas (#691, 40118def20) and shows them as one notice in the window body instead: a plain reason and at most one action
  * (`src/shell/sections/console-terminal.ts`, `.cl-noaccess`). The checks keep the strip's intent on that notice (#907):
- * a refused new shell says why where the person is looking and recovers with its action, on a pointer and on a touch screen.
- *
- * The shell's ended window has no new-shell action yet, so the cases that start a new shell from it are marked fixme (with
- * the reason) until it has one; their bodies say what they will check.
+ * an ended window offers a new shell on the same device, by click, Enter or tap; a refused new shell says why where the
+ * person is looking and recovers with its action, on a pointer and on a touch screen. That the ended window shows no
+ * cursor is checked by src/terminal-cursor-before-output.test.ts, since the shell exposes no cursor state to a page.
  */
 import { tracerEvidencePath } from "./evidence-path";
 import { mkdir } from "node:fs/promises";
@@ -22,9 +21,6 @@ type MockState = { echoed_text: string };
 /** Reads the double's state. */
 const mockState = async (request: APIRequestContext): Promise<MockState> => (await (await retry(() => request.get("/__mock/state"))).json()) as MockState;
 
-/** Why the cases that start a new shell from an ended window cannot run in the shell yet. */
-const NO_NEW_SHELL = "#907: the shell's ended window says \"This session has ended.\" and offers no new-shell action";
-
 /** Boots the signed-in shell on Console against a fresh double. */
 async function openConsole(page: Page): Promise<void> {
   await retry(() => page.request.post("/__mock/reset"));
@@ -33,7 +29,8 @@ async function openConsole(page: Page): Promise<void> {
 }
 
 /**
- * Opens a new terminal from the Console list and returns its window. The row stays dimmed (`aria-disabled`) until the
+ * Opens a new terminal from the Console list and returns its window, pinned by its window id so that later checks are
+ * about this same window even if another one opens. The row stays dimmed (`aria-disabled`) until the
  * device's private path is known (#893), so wait for it to be offered before the click: a slow answer then fails here,
  * by name, rather than as a bare click timeout.
  */
@@ -41,7 +38,33 @@ async function newTerminal(page: Page): Promise<Locator> {
   const row = page.locator(".sh-root").getByRole("option", { name: "New terminal", exact: true }).first();
   await expect(row).not.toHaveAttribute("aria-disabled", "true", { timeout: 30_000 });
   await row.click();
-  return page.locator(".ui-window[data-interactive]:visible").first();
+  const opened = page.locator(".ui-window[data-interactive]:visible").first();
+  await expect(opened).toHaveAttribute("data-window-id", /.+/);
+  const id = (await opened.getAttribute("data-window-id"))!;
+  return page.locator(`.ui-window[data-window-id="${id}"]`);
+}
+
+/** The session id in the window's address (`#/console/terminal/<device>%2F<session>`), or "" before it has one. */
+const addressSession = (page: Page): Promise<string> =>
+  page.evaluate(() => decodeURIComponent(location.hash).match(/\/([0-9a-f-]{36})$/)?.[1] ?? "");
+
+/** Opens a terminal, waits for it to be live, ends its session on the double, and returns the window and the ended id. */
+async function endedWindow(page: Page): Promise<{ win: Locator; ended: string }> {
+  const win = await newTerminal(page);
+  await expect(win).toHaveAttribute("data-status", "live", { timeout: 10_000 });
+  await expect.poll(() => addressSession(page)).not.toBe("");
+  const ended = await addressSession(page);
+  await retry(() => page.request.post("/__mock/end-session"));
+  await expect(win.locator(".cl-noaccess-hint")).toHaveText("This session has ended.", { timeout: 10_000 });
+  return { win, ended };
+}
+
+/** After the new shell: the same window is live again, the notice is gone, and the address names a new session. */
+async function expectNewShell(page: Page, win: Locator, ended: string): Promise<void> {
+  await expect(win.locator(".cl-noaccess")).toHaveCount(0, { timeout: 5_000 });
+  await expect(win).toHaveAttribute("data-status", "live", { timeout: 10_000 });
+  await expect.poll(() => addressSession(page), { timeout: 10_000 }).not.toBe(ended);
+  expect(await addressSession(page)).not.toBe("");
 }
 
 /** Saves a screenshot under the run's evidence folder, named for the review that reads it. */
@@ -51,46 +74,44 @@ async function evidence(page: Page, name: string): Promise<void> {
   await page.screenshot({ path: resolve(dir, `${process.env.ENDED_STRIP_TAG ?? "after"}-${name}.png`), animations: "disabled" });
 }
 
-test("a shell that ends while its window is open says so in the window, not in a toast", async ({ page }) => {
+test("a shell that ends while its window is open says so in the window, not in a toast, and offers a new shell", async ({ page }) => {
   test.setTimeout(120_000);
   await page.setViewportSize({ width: 1440, height: 900 });
   await openConsole(page);
-  const win = await newTerminal(page);
-  await expect(win).toHaveAttribute("data-status", "live", { timeout: 10_000 });
-  await retry(() => page.request.post("/__mock/end-session"));
-  const notice = win.locator(".cl-noaccess[role='status']");
-  await expect(notice.locator(".cl-noaccess-hint")).toHaveText("This session has ended.", { timeout: 10_000 });
+  const { win } = await endedWindow(page);
   await expect(win).toHaveAttribute("data-status", "offline");
-  // No action yet: this turns red when the ended window gains its new-shell action, the cue to enable the cases below (#907).
-  await expect(notice.locator("button")).toBeHidden();
+  await expect(win.locator(".cl-noaccess[role='status']").getByRole("button", { name: "New shell" })).toBeVisible();
   await expect(page.locator(".ui-toast").filter({ hasText: /ended/ })).toHaveCount(0);
+  await page.mouse.move(2, 2);
   await evidence(page, "ended-1440x900-ink");
 });
 
-test("a click on an ended window starts a new shell in it", async ({ page }) => {
-  test.fixme(true, NO_NEW_SHELL);
-  // When the action exists: end the shell, click the notice's action, and the same window is live and takes typing.
+test("a click on New shell starts a new shell in the same window, on the same device, and it takes typing", async ({ page }) => {
+  test.setTimeout(120_000);
   await page.setViewportSize({ width: 1440, height: 900 });
   await openConsole(page);
-  const win = await newTerminal(page);
-  await retry(() => page.request.post("/__mock/end-session"));
-  await win.locator(".cl-noaccess button").click();
-  await expect(win).toHaveAttribute("data-status", "live", { timeout: 10_000 });
+  const { win, ended } = await endedWindow(page);
+  const windows = await page.locator(".ui-window[data-interactive]").count();
+  await win.getByRole("button", { name: "New shell" }).click();
+  await expectNewShell(page, win, ended);
+  await expect(page.locator(".ui-window[data-interactive]")).toHaveCount(windows);
+  await expect(win).toHaveAccessibleName(/^test-host, /);
+  await win.locator(".terminal-host").click();
   await page.keyboard.type("echo alive");
   await expect.poll(async () => (await mockState(page.request)).echoed_text, { timeout: 10_000 }).toContain("echo alive");
 });
 
 test("Enter on the focused ended window starts a new shell", async ({ page }) => {
-  test.fixme(true, NO_NEW_SHELL);
-  // When the action exists: focus the ended window without pressing its action, then press Enter. The notice covers the
-  // whole body (.cl-noaccess, inset 0), so the click goes to the notice's words, not to its button.
+  test.setTimeout(120_000);
   await page.setViewportSize({ width: 1440, height: 900 });
   await openConsole(page);
-  const win = await newTerminal(page);
-  await retry(() => page.request.post("/__mock/end-session"));
+  const { win, ended } = await endedWindow(page);
+  // Focus the window without pressing its action: the notice covers the whole body (.cl-noaccess, inset 0), so the click
+  // goes to the notice's words, not to its button.
   await win.locator(".cl-noaccess-hint").click();
+  await expect(win.getByRole("button", { name: "New shell" })).not.toBeFocused();
   await page.keyboard.press("Enter");
-  await expect(win).toHaveAttribute("data-status", "live", { timeout: 10_000 });
+  await expectNewShell(page, win, ended);
 });
 
 test("a refused new shell says why in its window, and Try again recovers", async ({ page }) => {
@@ -131,13 +152,14 @@ test.describe("phone", () => {
     await expect(win).toHaveAttribute("data-status", "live", { timeout: 10_000 });
   });
 
-  test("a tap on an ended window starts a new shell", async ({ page }) => {
-    test.fixme(true, NO_NEW_SHELL);
-    // When the action exists: end the shell and tap the notice's action; the window is live again.
+  test("a tap on New shell in an ended window starts a new shell", async ({ page }) => {
+    test.setTimeout(120_000);
     await openConsole(page);
-    const win = await newTerminal(page);
-    await retry(() => page.request.post("/__mock/end-session"));
-    await win.locator(".cl-noaccess button").tap();
-    await expect(win).toHaveAttribute("data-status", "live", { timeout: 10_000 });
+    const { win, ended } = await endedWindow(page);
+    const action = win.getByRole("button", { name: "New shell" });
+    await evidence(page, "ended-393x852-ink");
+    expect((await action.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await action.tap();
+    await expectNewShell(page, win, ended);
   });
 });
