@@ -146,7 +146,8 @@ wait, RSS, descriptors, threads, CPU ticks, GotaTun queue depth, and probes on
 one monotonic timeline. compute01 does not grant unprivileged kernel tracepoint
 access; the separate 10-minute backup01 window captures TID-filtered `perf
 sched` events. The product binaries must already be built in the job target on
-`/mnt/build`. Use a fresh evidence directory each time:
+`/mnt/build`, plus the two debug roster helpers (see above), which anchor both
+agents in one roster first. Use a fresh evidence directory each time:
 
 ```sh
 CARGO_TARGET_DIR=/mnt/build/targets/J526 \
@@ -160,6 +161,8 @@ CARGO_TARGET_DIR=/mnt/build/targets/J526 \
       /home/claude/.cache/codex-scratch/J526/j88c-kit \
       /mnt/build/targets/J526/release/examples/coordinator_fixture \
       /mnt/build/targets/J526/release/infraternal \
+      --roster-host-fixture /mnt/build/targets/J526/debug/examples/roster_host_fixture \
+      --roster-genesis-fixture /mnt/build/targets/J526/debug/examples/roster_genesis_fixture \
       --underlay-rate-mbit 800
   '
 ```

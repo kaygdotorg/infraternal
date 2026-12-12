@@ -4,7 +4,7 @@
 set -euo pipefail
 
 if (($# < 5)); then
-    echo 'usage: run_loaded_latency_window.sh OUT DURATION_SECONDS J88C_KIT COORDINATOR INFRATERNAL_BIN [--queue-depth-sampling] [--pipeline-diagnostics] [--underlay-rate-mbit N]' >&2
+    echo 'usage: run_loaded_latency_window.sh OUT DURATION_SECONDS J88C_KIT COORDINATOR INFRATERNAL_BIN --roster-host-fixture PATH --roster-genesis-fixture PATH [--queue-depth-sampling] [--pipeline-diagnostics] [--underlay-rate-mbit N]' >&2
     exit 2
 fi
 
@@ -18,8 +18,18 @@ window_args=()
 pipeline_seen=0
 queue_seen=0
 rate_seen=0
+# Both agents must share one roster before they admit each other (#801 U5); these debug-only
+# helpers anchor them. They are required.
+roster_host_fixture=
+roster_genesis_fixture=
 while (($#)); do
     case $1 in
+        --roster-host-fixture | --roster-genesis-fixture)
+            (($# >= 2)) || { echo "$1 requires a path" >&2; exit 2; }
+            [[ $2 == /* && -x $2 ]] || { echo "$1 must be an absolute executable path" >&2; exit 2; }
+            if [[ $1 == --roster-host-fixture ]]; then roster_host_fixture=$2; else roster_genesis_fixture=$2; fi
+            shift 2
+            ;;
         --pipeline-diagnostics)
             ((pipeline_seen == 0)) || { echo 'pipeline diagnostics may be selected only once' >&2; exit 2; }
             pipeline_seen=1
@@ -49,6 +59,10 @@ while (($#)); do
             ;;
     esac
 done
+[[ -n $roster_host_fixture && -n $roster_genesis_fixture ]] || {
+    echo '--roster-host-fixture and --roster-genesis-fixture are required (#801 U5)' >&2
+    exit 2
+}
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 python=${PYTHON:-python3}
 perf_binary=${PERF:-$(command -v perf || true)}
@@ -101,6 +115,8 @@ setsid unshare -Urn "$python" -I "$script_dir/loaded_latency_soak.py" \
     --binary "$binary" \
     --coordinator "$coordinator" \
     --kit-dir "$kit" \
+    --roster-host-fixture "$roster_host_fixture" \
+    --roster-genesis-fixture "$roster_genesis_fixture" \
     --output "$out" \
     --duration-seconds "$duration" \
     --agent-pids "$agent_pids" \
