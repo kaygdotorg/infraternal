@@ -1788,7 +1788,7 @@ async fn register_pending_over_http(app: &axum::Router, setup_token: &str) -> (S
         .split(';')
         .next()
         .unwrap();
-    let (status, headers, _) = http_post_json_with_cookie(
+    let (status, headers, finished) = http_post_json_with_cookie(
         app,
         "registration-finish",
         json!({
@@ -1802,6 +1802,15 @@ async fn register_pending_over_http(app: &axum::Router, setup_token: &str) -> (S
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
+    // The answer says the setup is pending and how long its token has left, so the owner page
+    // bounds its genesis retries by the token (D26 amended 2026-12-12).
+    assert_eq!(finished["setup_pending"], true);
+    assert!(
+        finished["setup_expires_in"]
+            .as_i64()
+            .is_some_and(|left| left > 0),
+        "setup_expires_in: {finished}"
+    );
     let cookie = headers
         .get(axum::http::header::SET_COOKIE)
         .expect("registered session cookie")

@@ -181,6 +181,17 @@ impl Auth {
         )
     }
 
+    /// How many seconds the setup token has left (0 when there is none or it has run out). The
+    /// registration's answer carries it, so the owner page stops its genesis retries and its
+    /// "Finish setup" offer when the token can no longer finish the setup (D26 amended 2026-12-12).
+    pub(super) async fn setup_token_left(&self, now: i64) -> Result<i64> {
+        let expires: Option<i64> =
+            sqlx::query_scalar("SELECT expires FROM setup WHERE singleton=1")
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(expires.map_or(0, |expires| expires.saturating_sub(now).max(0)))
+    }
+
     /// Preserve the original setup request by treating its name as both account labels.
     pub async fn setup_start(&self, token: &str, name: &str, now: i64) -> Result<Value> {
         self.setup_start_with_identity(token, name, Some(name), now)

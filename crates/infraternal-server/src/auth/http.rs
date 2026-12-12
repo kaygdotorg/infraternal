@@ -1261,9 +1261,15 @@ async fn execute(
                 .await?;
             // A setup registration's session belongs to the pending setup account and is not on
             // the primary address until the setup finishes (`setup.rs`), so its cookie comes from
-            // that row.
+            // that row. `setup_expires_in` (seconds) bounds the owner page's genesis retries.
             if let Some(state) = auth.setup_cookie_state(&token, now).await? {
-                let mut response = Json(json!({"ok":true,"setup_pending":true})).into_response();
+                let left = auth.setup_token_left(now).await?;
+                let mut response = Json(json!({
+                    "ok": true,
+                    "setup_pending": true,
+                    "setup_expires_in": left,
+                }))
+                .into_response();
                 response.headers_mut().append(
                     header::SET_COOKIE,
                     session_cookie(&token, state.login_sequence, state.expires)?,
