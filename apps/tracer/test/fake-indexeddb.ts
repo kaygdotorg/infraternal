@@ -7,6 +7,9 @@
  * wrote.
  */
 
+/** Closes every handle of the fake installed last, so the next install starts clean. */
+let retirePrevious: (() => void) | undefined;
+
 /** What a test can do to the fake database after installing it. */
 export interface FakeIndexedDb {
   /**
@@ -53,8 +56,17 @@ export interface FakeIndexedDb {
  * The returned `wipe` plays the browser clearing the origin's storage (site data cleared, eviction,
  * a `Clear-Site-Data` answer): every store is emptied and open handles get their `close` event, so
  * the next open starts from an empty database.
+ *
+ * Installing a new fake closes every handle of the one before it, the way a fresh browser profile
+ * would: a module that cached a handle (`kv-store.ts` caches one per store) drops it and opens the
+ * new, empty database, instead of reading what an earlier test file left in the old one.
  */
 export function installFakeIndexedDb(onRequest?: (kind: "get" | "put" | "delete", key: string) => void): FakeIndexedDb {
+  retirePrevious?.();
+  /** Every `close` listener a caller set on the handle: each store caller sets its own. */
+  const closeListeners = new Set<() => void>();
+  const closeAll = (): void => { for (const listener of [...closeListeners]) listener(); };
+  retirePrevious = closeAll;
   const stores = new Map<string, Map<string, unknown>>();
   let version = 0;
   let failing = false;
@@ -69,7 +81,9 @@ export function installFakeIndexedDb(onRequest?: (kind: "get" | "put" | "delete"
   let queue: Promise<void> = Promise.resolve();
   const db = {
     objectStoreNames: { contains: (name: string) => stores.has(name) },
-    onclose: null as (() => void) | null,
+    /** Each assignment adds a listener (the real handle is one per open; this fake shares one). */
+    set onclose(listener: (() => void) | null) { if (listener) closeListeners.add(listener); },
+    get onclose(): (() => void) | null { return closeAll; },
     createObjectStore: (name: string) => { stores.set(name, new Map()); },
     onversionchange: undefined as (() => void) | undefined,
     close: () => { closeCount += 1; },
@@ -196,7 +210,7 @@ export function installFakeIndexedDb(onRequest?: (kind: "get" | "put" | "delete"
     wipe: () => {
       stores.clear();
       version = 0;
-      db.onclose?.();
+      closeAll();
     },
   };
 }
