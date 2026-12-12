@@ -252,6 +252,27 @@ describe("unfinished server setup (#801 U5, review P2-B)", () => {
     expect(run.released.count).toBe(1);
   });
 
+  test("signing out or the page going away aborts the attempt in flight at once (r4 review P3-1)", async () => {
+    for (const end of [endRosterSetup, stopForPageHide]) {
+      endRosterSetup();
+      const signals: AbortSignal[] = [];
+      // An attempt that would never answer by itself: only its abort ends it.
+      const run = windowOf(() => new Promise<SetupOutcome>(() => {}));
+      const hung: SetupRun = { attempt: (signal) => { signals.push(signal); return run.attempt(signal); }, release: run.release };
+      const running = finishRosterSetup(hung, unused);
+      await Promise.resolve();
+      expect(signals).toHaveLength(1);
+      expect(signals[0]!.aborted).toBe(false);
+      end();
+      // Aborted before the window's seed is gone, so the attempt drops its copy with it.
+      expect(signals[0]!.aborted).toBe(true);
+      expect(run.released.count).toBe(1);
+      await running;
+      expect(signals).toHaveLength(1);
+      expect(run.released.count).toBe(1);
+    }
+  });
+
   test("an attempt that never answers is cut off at its time limit, so the window still gives up", async () => {
     const limits: number[] = [];
     let now = 0;

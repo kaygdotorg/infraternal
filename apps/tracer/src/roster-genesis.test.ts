@@ -212,4 +212,30 @@ describe("an attempt's time limit (review P3-4)", () => {
     await expect(made).rejects.toThrow();
     expect(posted.map(({ action }) => action)).toEqual(["roster-genesis-start"]);
   });
+
+  test("the busy wait ends as soon as the attempt aborts, not after its retry_after (r4 review P3-1)", async () => {
+    const { roster, genesis } = await load();
+    answers["roster-genesis-start"] = { state: "busy", retry_after: 180 };
+    const stop = new AbortController();
+    let waiting = false;
+    // A wait that never ends by itself: only the abort may end the attempt.
+    const made = genesis.makeRosterGenesis({
+      userId: USER, seed, makeSigner: standIn, store: roster, signal: stop.signal,
+      wait: () => { waiting = true; return new Promise<void>(() => {}); },
+    });
+    while (!waiting) await new Promise((done) => setTimeout(done, 0));
+    stop.abort();
+    await expect(made).rejects.toThrow();
+    expect(posted.map(({ action }) => action)).toEqual(["roster-genesis-start"]);
+  });
+
+  test("a pending anchor's roster check gets the attempt's signal (r4 review P3-1)", async () => {
+    const { roster, genesis } = await load();
+    await roster.keepPendingGenesis(anchor(1));
+    const stop = new AbortController();
+    const given: (AbortSignal | undefined)[] = [];
+    const verify = async (_anchor: Uint8Array, signal?: AbortSignal) => { given.push(signal); throw new Error("could not check now"); };
+    expect(await genesis.makeRosterGenesis({ userId: USER, seed, makeSigner: standIn, store: roster, signal: stop.signal, verify })).toBe("pending");
+    expect(given).toEqual([stop.signal]);
+  });
 });

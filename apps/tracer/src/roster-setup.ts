@@ -209,26 +209,40 @@ export function setupBackoff(failures: number): number {
   return steps[Math.min(Math.max(failures, 1), steps.length) - 1]!;
 }
 
-/** Wipe the current window's seed, once. */
+/** The attempt in flight's controller: aborted when the attempt ends and when its window ends. */
+let inFlight: AbortController | undefined;
+
+/**
+ * Wipe the current window's seed, once, and abort the attempt in flight, so it drops its copy of
+ * the seed and sends nothing more (sign-out, page hide, a newer window; r4 review P3-1).
+ */
 function releaseSeed(): void {
+  inFlight?.abort();
+  inFlight = undefined;
   const wipe = release;
   release = undefined;
   wipe?.();
 }
 
 /**
- * One attempt within `limit` milliseconds: one that throws, or is still running when the limit
- * passes, counts as `retry`, and its signal aborts so its requests stop (review P3-4).
+ * One attempt within `limit` milliseconds: one that throws, is still running when the limit
+ * passes, or is aborted because its window ended, counts as `retry` (the window's own end then
+ * stops the loop), and its signal aborts so its requests stop (review P3-4, r4 review P3-1).
  */
 async function limitedAttempt(attempt: (signal: AbortSignal) => Promise<SetupOutcome>, limit: number): Promise<SetupOutcome> {
   const controller = new AbortController();
+  inFlight = controller;
+  const ended = new Promise<"retry">((done) => {
+    controller.signal.addEventListener("abort", () => { done("retry"); }, { once: true });
+  });
   const expired = (clock.expire ?? realExpire)(limit, controller.signal).then(() => "retry" as const);
   try {
-    return await Promise.race([attempt(controller.signal), expired]);
+    return await Promise.race([attempt(controller.signal), expired, ended]);
   } catch {
     return "retry";
   } finally {
     controller.abort();
+    if (inFlight === controller) inFlight = undefined;
   }
 }
 

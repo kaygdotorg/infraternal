@@ -124,11 +124,18 @@ export interface ResumeOptions {
   store?: AnchorStore;
   /**
    * Verify the server's roster from `anchor`; throws `RosterRefusedError` when it does not verify,
-   * anything else when it could not be checked now. Defaults to the WASM roster check.
+   * anything else when it could not be checked now (including `signal` aborting its fetches).
+   * Defaults to the WASM roster check.
    */
-  verify?: (anchor: Uint8Array) => Promise<void>;
+  verify?: (anchor: Uint8Array, signal?: AbortSignal) => Promise<void>;
   /** Orders the adoption with the sign-in hand-over. */
   ordered?: Ordered;
+  /**
+   * Aborts the attempt: its start, busy wait, roster fetches and finish (review P3-4). The setup
+   * window aborts it when its time is up and when the window ends (sign-out, page hide), so no
+   * attempt, and no copy of the seed it holds, outlives its window (r4 review P3-1).
+   */
+  signal?: AbortSignal | undefined;
 }
 
 /** What {@link makeRosterGenesis} needs. */
@@ -145,8 +152,6 @@ export interface GenesisOptions extends ResumeOptions {
   makeSigner?: (seed: Uint8Array) => Promise<GenesisSigner>;
   /** Waits the given milliseconds before the one retry after `busy`; tests pass a stand-in. */
   wait?: (ms: number) => Promise<void>;
-  /** Aborts this attempt's start and finish requests once its time is up (review P3-4). */
-  signal?: AbortSignal | undefined;
 }
 
 /** The start answer as far as this module reads it. */
@@ -166,9 +171,28 @@ async function startGenesis(options: GenesisOptions): Promise<StartAnswer> {
   if (first?.state !== "busy") return first;
   const after = typeof first.retry_after === "number" && Number.isFinite(first.retry_after) ? first.retry_after : 1;
   const seconds = Math.min(Math.max(after, 1), MAX_RETRY_AFTER);
-  await (options.wait ?? ((ms) => new Promise<void>((done) => setTimeout(done, ms))))(seconds * 1000);
+  await untilAborted((options.wait ?? waitFor)(seconds * 1000), options.signal);
   options.signal?.throwIfAborted();
   return post<StartAnswer>("roster-genesis-start", {}, {}, options.signal);
+}
+
+/** Resolves after `ms` milliseconds (the busy wait's default). */
+function waitFor(ms: number): Promise<void> {
+  return new Promise<void>((done) => setTimeout(done, ms));
+}
+
+/**
+ * `step`, or a rejection as soon as `signal` aborts, whichever comes first: a wait of up to 180 s
+ * must not keep an attempt (and its seed copy) alive past its window (r4 review P3-1).
+ */
+function untilAborted<T>(step: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return step;
+  signal.throwIfAborted();
+  return new Promise<T>((done, fail) => {
+    const abort = (): void => { fail(signal.reason); };
+    signal.addEventListener("abort", abort, { once: true });
+    step.then(done, fail).finally(() => { signal.removeEventListener("abort", abort); });
+  });
 }
 
 /** The WASM signer for `seed`, fetching the signer module first. */
@@ -181,13 +205,13 @@ async function wasmSigner(seed: Uint8Array): Promise<GenesisSigner> {
  * The real check of a pending anchor: the server's whole roster must verify from it in the mesh
  * peer's WASM verifier, exactly as a terminal open checks it.
  */
-async function verifyFromAnchor(anchor: Uint8Array): Promise<void> {
+async function verifyFromAnchor(anchor: Uint8Array, signal?: AbortSignal): Promise<void> {
   const { loadBrowserPeerWasm } = await import("../../../packages/browser-peer/src/index");
   const { verifyRoster } = await import("../../../packages/browser-peer/src/roster");
   await loadBrowserPeerWasm();
   const roster = await verifyRoster({
     anchor,
-    fetchPage: (after) => post("roster", after === undefined ? {} : { after }),
+    fetchPage: (after) => post("roster", after === undefined ? {} : { after }, {}, signal),
   });
   roster.release();
 }
@@ -219,7 +243,7 @@ export async function resumePendingGenesis(options: ResumeOptions = {}): Promise
     return "dropped";
   }
   try {
-    await (options.verify ?? verifyFromAnchor)(pending);
+    await (options.verify ?? verifyFromAnchor)(pending, options.signal);
   } catch (error) {
     if (!refused(error)) return "kept";
     await store.dropPendingGenesis();
@@ -256,6 +280,8 @@ export async function makeRosterGenesis(options: GenesisOptions): Promise<Genesi
   options.signal?.throwIfAborted();
   const signer = await (options.makeSigner ?? wasmSigner)(options.seed);
   let bytes: Uint8Array;
+  // The module fetch above can outlast the window; a window that ended meanwhile signs nothing.
+  if (options.signal?.aborted) { signer.free(); options.signal.throwIfAborted(); }
   let anchor: Uint8Array;
   try {
     const signed = signer.sign_genesis(offer, accountBytes(options.userId));

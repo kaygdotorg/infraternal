@@ -1327,6 +1327,9 @@ function genesisRun(userId: string, opened: Uint8Array, base: CryptoKey | undefi
     async attempt(signal: AbortSignal): Promise<SetupOutcome> {
       if (!seed) return "stop";
       const copy = seed.slice();
+      // The window ending aborts the attempt; its copy goes at once, not when the attempt's requests settle (r4 P3-1).
+      const wipe = (): void => { copy.fill(0); };
+      signal.addEventListener("abort", wipe, { once: true });
       try {
         const genesis = await onDemand(() => import("./roster-genesis.on-demand"));
         const result = await genesis.makeRosterGenesis({ userId, seed: copy, base, ordered: orderedWithSignIn, signal });
@@ -1335,6 +1338,7 @@ function genesisRun(userId: string, opened: Uint8Array, base: CryptoKey | undefi
       } catch (error: unknown) {
         return failedAttempt(userId, error);
       } finally {
+        signal.removeEventListener("abort", wipe);
         copy.fill(0);
       }
     },
