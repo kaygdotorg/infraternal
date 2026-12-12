@@ -575,6 +575,7 @@ fn server_setup_token_action() -> ActionDefinition {
             "Start the server and open its address in the app.",
             "Run this on the server host to issue a token through its private local socket.",
             "Each run replaces the previous token.",
+            "The token lasts 30 minutes. It is used up only when setup finishes; if setup does not finish in time, run this again.",
             "Enter the token only on the setup screen. Treat it as a secret.",
         ],
         JsonSchema::object(

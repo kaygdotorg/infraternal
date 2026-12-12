@@ -2504,7 +2504,7 @@ fn run_setup_token(matches: &ArgMatches, json_output: bool) -> ExitCode {
             let result = CommandResult::new(
                 "server setup-token",
                 CommandState::Ready,
-                "A one-time token is available.",
+                "A one-time token is available for 30 minutes.",
                 json!({"token": &token}),
             );
             if json_output {
