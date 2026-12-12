@@ -26,7 +26,10 @@
 //!
 //! `record` reads two lines on standard input, the deployment ID (standard base64 of 32 bytes)
 //! and the owner account ID (standard base64 of 16 bytes), and writes one line: the record and
-//! its possession proof, standard base64, separated by one space. `admit` reads the one line
+//! its possession proof, standard base64, separated by one space. It refuses a host whose mesh
+//! folder holds no `WireGuard` key yet (its infraternal agent never ran `mesh.up`): a record
+//! without one would let the host into the roster but no peer could ever reach it, and the
+//! harness would only fail much later as a missing handshake. `admit` reads the one line
 //! `roster_genesis_fixture` writes (head tuple and genesis) and writes nothing. Both exit
 //! non-zero, with the reason on standard error, when an input is malformed or the host refuses
 //! (a host that already keeps a roster refuses both).
@@ -52,7 +55,7 @@ const USAGE: &str =
 #[cfg(target_os = "linux")]
 fn main() -> Result<(), String> {
     use std::io::{self, Read as _, Write as _};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use infraternal_agent::{
         browser_peers::{IdentityHome, set_identity_home},
@@ -86,6 +89,12 @@ fn main() -> Result<(), String> {
     }
     match step.as_str() {
         "record" => {
+            if !has_wireguard_key(Path::new(&mesh))? {
+                return Err(
+                    "record: the mesh folder has no WireGuard key; start the host once with mesh.up"
+                        .to_owned(),
+                );
+            }
             let request = format!(r#"{{"deployment":"{first}","owner":"{second}"}}"#);
             let reply = host_roster::genesis_proof(request.as_bytes(), None)
                 .map_err(|error| format!("record: {error}"))?;
@@ -106,6 +115,19 @@ fn main() -> Result<(), String> {
         }
         _ => Err(USAGE.to_owned()),
     }
+}
+
+/// Whether the mesh store in `folder` already holds this host's `WireGuard` key. The store's lock
+/// is released before returning, so the roster call that follows opens it on its own, the same
+/// way the host's genesis record reads it.
+#[cfg(target_os = "linux")]
+fn has_wireguard_key(folder: &std::path::Path) -> Result<bool, String> {
+    let (store, _) = infraternal_plugin_mesh::node_state::Store::open(folder)
+        .map_err(|error| format!("record: mesh folder: {error}"))?;
+    store
+        .public_key()
+        .map(|key| key.is_some())
+        .map_err(|error| format!("record: mesh key: {error}"))
 }
 
 /// Whether `byte` belongs to standard base64 (with padding).
