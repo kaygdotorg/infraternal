@@ -260,6 +260,10 @@ pub enum Error {
     /// the setup finishes. Also the answer when its setup token went away before the finish.
     #[error("setup didn't finish")]
     SetupUnfinished,
+    /// A roster signer wrap for another seed than the one the account already holds (JSIGNER
+    /// r6 review P3-E): every signer wrap of one account carries the same public key.
+    #[error("this account already has another roster signer")]
+    SignerMismatch,
     #[error("storage unavailable")]
     Storage(#[from] sqlx::Error),
     /// A statement on the D379 pool failed (see [`Auth::new`]). Same meaning

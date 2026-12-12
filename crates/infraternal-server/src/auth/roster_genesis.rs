@@ -181,6 +181,12 @@ pub(super) struct SignerSave {
     pub key_id: String,
     /// Base64url of the sealed seed (module docs).
     pub sealed: String,
+    /// Base64url of the seed's composite public key (1,984 bytes), as the roster records an
+    /// admin key. Every signer wrap of one account must carry the same key: one person, one
+    /// seed (JSIGNER r6 review P3-E). The server cannot open the sealed seed, so it cannot prove
+    /// the key belongs to it; it keeps the account to one key, and a page that sends another
+    /// key than its seed's only locks itself out of its own wraps.
+    pub signer_public: String,
 }
 
 /// The roster account ID of a user: the 16 bytes of its UUID.
@@ -514,6 +520,16 @@ impl Auth {
         if save.key_id.is_empty() || save.key_id.len() > MAX_KEY_ID_CHARS {
             return Err(Error::Invalid);
         }
+        let public = B64
+            .decode(&save.signer_public)
+            .map_err(|_| Error::Invalid)?;
+        let public: &[u8; infraternal_sig::PUBLIC_KEY_BYTES] =
+            public.as_slice().try_into().map_err(|_| Error::Invalid)?;
+        if B64.encode(public) != save.signer_public
+            || infraternal_sig::PublicKey::from_bytes(public).is_err()
+        {
+            return Err(Error::Invalid);
+        }
         // The setup account saves its first wrap before its setup finishes (`setup.rs`).
         let session = self.setup_caller(token, now).await?;
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
@@ -534,6 +550,26 @@ impl Auth {
         if !owned {
             return Err(Error::Denied);
         }
+        // One seed per account (JSIGNER r6 review P3-E): a wrap of another seed is refused, in
+        // this same write lock, so two tabs pressing with different passkeys, or a save that
+        // commits after the page gave up on it, can never leave the account with two seeds. A
+        // wrap of the same seed for another passkey (D510) carries the same key and is kept. A
+        // stored wrap without a key (none is written that way) counts as another seed.
+        let stored: Vec<String> =
+            sqlx::query_scalar("SELECT blob FROM wraps WHERE user_id=? AND kind=?")
+                .bind(&session.user_id)
+                .bind(SIGNER_KIND)
+                .fetch_all(&mut *tx)
+                .await?;
+        let other_seed = stored.iter().any(|blob| {
+            serde_json::from_str::<Value>(blob)
+                .ok()
+                .and_then(|wrap| wrap.get("signer_public")?.as_str().map(str::to_owned))
+                .is_none_or(|key| key != save.signer_public)
+        });
+        if other_seed {
+            return Err(Error::SignerMismatch);
+        }
         let saved = sqlx::query(
             "INSERT INTO wraps(user_id,kind,key_id,blob) VALUES (?,?,?,?)
              ON CONFLICT(user_id,kind,key_id) DO NOTHING",
@@ -541,7 +577,7 @@ impl Auth {
         .bind(&session.user_id)
         .bind(SIGNER_KIND)
         .bind(&save.key_id)
-        .bind(json!({ "sealed": save.sealed }).to_string())
+        .bind(json!({ "sealed": save.sealed, "signer_public": save.signer_public }).to_string())
         .execute(&mut *tx)
         .await?
         .rows_affected()

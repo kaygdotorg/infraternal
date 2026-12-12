@@ -49,6 +49,11 @@ async fn fixture() -> Auth {
         .connect("sqlite::memory:")
         .await
         .unwrap();
+    fixture_on(pool).await
+}
+
+/// The [`fixture`] store, on `pool`.
+async fn fixture_on(pool: sqlx::SqlitePool) -> Auth {
     let auth = Auth::new(
         pool.clone(),
         "auth.example.test",
@@ -77,16 +82,51 @@ fn sealed(fill: u8) -> String {
     B64.encode([fill; 124])
 }
 
+/// The base64url public key of a fresh roster signer seed (a real composite key).
+fn signer_key() -> String {
+    B64.encode(
+        infraternal_sig::SecretKey::generate()
+            .unwrap()
+            .public_key()
+            .to_bytes(),
+    )
+}
+
+/// A `roster-signer-save` request for passkey `key_id`.
+fn signer_save(key_id: &str, sealed: String, signer_public: &str) -> SignerSave {
+    SignerSave {
+        key_id: key_id.to_owned(),
+        sealed,
+        signer_public: signer_public.to_owned(),
+    }
+}
+
+/// Give `user` one more passkey, `key_id`.
+async fn add_passkey(auth: &Auth, user: &str, key_id: &str) {
+    sqlx::query("INSERT INTO passkeys(id,user_id,credential) VALUES (?,?,'{}')")
+        .bind(key_id)
+        .bind(user)
+        .execute(&auth.pool)
+        .await
+        .unwrap();
+}
+
 /// A passkey's signer wrap is stored once for its own account, never replaced, and comes back
 /// through `wraps` beside the other envelopes.
 #[tokio::test]
 async fn a_signer_wrap_is_kept_once_per_passkey() {
     let auth = fixture().await;
     let mine = format!("key-{}", &ADMIN[..8]);
-    let save = |key_id: &str, sealed: String| SignerSave {
-        key_id: key_id.to_owned(),
-        sealed,
-    };
+    let key = signer_key();
+    let save = |key_id: &str, sealed: String| signer_save(key_id, sealed, &key);
+    // The key must be a real composite key, canonically encoded.
+    for bad in [String::new(), B64.encode([7; 1_984]), B64.encode([7; 12])] {
+        assert!(matches!(
+            auth.save_roster_signer(&token(ADMIN), signer_save(&mine, sealed(1), &bad), NOW)
+                .await,
+            Err(Error::Invalid)
+        ));
+    }
     assert!(matches!(
         auth.save_roster_signer(&token(ADMIN), save(&mine, B64.encode([1; 123])), NOW)
             .await,
@@ -124,6 +164,112 @@ async fn a_signer_wrap_is_kept_once_per_passkey() {
     assert_eq!(signer.len(), 1);
     assert_eq!(signer[0]["key_id"], mine.as_str());
     assert_eq!(signer[0]["wrap"]["sealed"], sealed(1).as_str());
+    assert_eq!(signer[0]["wrap"]["signer_public"], key.as_str());
+}
+
+/// One seed per account (JSIGNER r6 review P3-E): two tabs pressing at once with different
+/// passkeys, each with a seed of its own, leave exactly one seed stored; the other save is
+/// refused, so neither tab signs with a seed the server does not hold.
+#[tokio::test]
+async fn two_concurrent_saves_of_different_seeds_keep_exactly_one() {
+    // A WAL file with several connections, so the two saves really race for the write lock
+    // (the in-memory fixture has one connection, which would queue them before they start).
+    let folder = infraternal_test_support::SocketTempDir::new("auth.sqlite").unwrap();
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(folder.join("auth.sqlite"))
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(4)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let auth = fixture_on(pool).await;
+    let first_key = format!("key-{}", &ADMIN[..8]);
+    add_passkey(&auth, ADMIN, "key-second").await;
+    let (one, two) = (signer_key(), signer_key());
+    let (a, b) = tokio::join!(
+        auth.save_roster_signer(&token(ADMIN), signer_save(&first_key, sealed(1), &one), NOW),
+        auth.save_roster_signer(
+            &token(ADMIN),
+            signer_save("key-second", sealed(2), &two),
+            NOW
+        ),
+    );
+    let results = [a, b];
+    let won: Vec<usize> = (0..2)
+        .filter(|&i| matches!(&results[i], Ok(answer) if *answer == json!({ "saved": true })))
+        .collect();
+    let refused = results
+        .iter()
+        .filter(|result| matches!(result, Err(Error::SignerMismatch)))
+        .count();
+    assert_eq!(won.len(), 1, "exactly one save wins: {results:?}");
+    assert_eq!(
+        refused, 1,
+        "the other is refused as another seed: {results:?}"
+    );
+    let stored: Vec<String> =
+        sqlx::query_scalar("SELECT blob FROM wraps WHERE user_id=? AND kind=?")
+            .bind(ADMIN)
+            .bind(SIGNER_KIND)
+            .fetch_all(&auth.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored.len(), 1);
+    let kept: Value = serde_json::from_str(&stored[0]).unwrap();
+    let winner = if won[0] == 0 { &one } else { &two };
+    assert_eq!(kept["signer_public"], winner.as_str());
+
+    // A late save of the losing seed (it committed nowhere; the page retries) is still refused,
+    // for either passkey.
+    let loser = if won[0] == 0 { &two } else { &one };
+    for key_id in [first_key.as_str(), "key-second"] {
+        assert!(matches!(
+            auth.save_roster_signer(&token(ADMIN), signer_save(key_id, sealed(3), loser), NOW)
+                .await,
+            Err(Error::SignerMismatch)
+        ));
+    }
+}
+
+/// D510: the same seed wrapped for another passkey carries the same key and is kept, so a
+/// second passkey can open the account's one seed.
+#[tokio::test]
+async fn the_same_seed_wrapped_for_another_passkey_is_kept() {
+    let auth = fixture().await;
+    let first_key = format!("key-{}", &ADMIN[..8]);
+    add_passkey(&auth, ADMIN, "key-second").await;
+    let key = signer_key();
+    for (key_id, fill) in [(first_key.as_str(), 1), ("key-second", 2)] {
+        let answer = auth
+            .save_roster_signer(&token(ADMIN), signer_save(key_id, sealed(fill), &key), NOW)
+            .await
+            .unwrap();
+        assert_eq!(answer, json!({ "saved": true }), "{key_id}");
+    }
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wraps WHERE user_id=? AND kind=?")
+        .bind(ADMIN)
+        .bind(SIGNER_KIND)
+        .fetch_one(&auth.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+    // Another account's seed is its own business: the rule is per account.
+    let other = auth
+        .save_roster_signer(
+            &token(OTHER_ADMIN),
+            signer_save(
+                &format!("key-{}", &OTHER_ADMIN[..8]),
+                sealed(4),
+                &signer_key(),
+            ),
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(other, json!({ "saved": true }));
 }
 
 /// A stand-in for the host inventory: one host that answered with a proof, owned by the admin
@@ -750,10 +896,7 @@ async fn pending_setup(wrapped: bool) -> (Auth, infraternal_test_support::Socket
         let saved = auth
             .save_roster_signer(
                 &token(ADMIN),
-                SignerSave {
-                    key_id: "key-setup".into(),
-                    sealed: sealed(7),
-                },
+                signer_save("key-setup", sealed(7), &signer_key()),
                 NOW,
             )
             .await

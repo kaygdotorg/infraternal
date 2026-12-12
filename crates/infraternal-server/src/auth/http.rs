@@ -745,6 +745,12 @@ async fn dispatch(
             Json(json!({"error":"setup didn't finish","code":"setup_unfinished"})),
         )
             .into_response(),
+        // 409 with its own code: the page drops the seed it made and opens the stored one.
+        Err(Error::SignerMismatch) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"this account already has another roster signer","code":"signer_mismatch"})),
+        )
+            .into_response(),
         Err(Error::Invalid | Error::Json) => (
             StatusCode::BAD_REQUEST,
             Json(json!({"error":"invalid request"})),
