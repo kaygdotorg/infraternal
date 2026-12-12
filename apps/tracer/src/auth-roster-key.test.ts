@@ -4,14 +4,24 @@
  * (#580 JPIN review P1.2, D449): nothing is stored for a sign-in that fails, and nothing is stored
  * or sent before the session is active.
  */
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { loginWithPasskey, logout, rosterSignInSettled } from "./auth";
 import { installFakeIndexedDb } from "../test/fake-indexeddb";
 
 /** Where storage requests are recorded: the running sign-in's event list. */
 let events: string[] = [];
+/** The `indexedDB` the process had before this file, put back once the file ends. */
+const priorIndexedDb = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
 // One database for the file: the roster module opens it once per page and keeps it.
 installFakeIndexedDb((kind, key) => { if (kind !== "get") events.push(`idb ${kind} ${key}`); });
+/**
+ * Removes this file's double from the global so a later file that opens IndexedDB without installing its own gets the
+ * process's real state (none under bun), not a database that records into this file's event list (#904).
+ */
+afterAll(() => {
+  if (priorIndexedDb) Object.defineProperty(globalThis, "indexedDB", priorIndexedDb);
+  else Reflect.deleteProperty(globalThis, "indexedDB");
+});
 
 /** The account the fake server signs in. */
 const USER = "11111111-1111-4111-8111-111111111111";

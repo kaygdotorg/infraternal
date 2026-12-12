@@ -1,5 +1,5 @@
 /** D312 replacement controls for all storage-specific hunt/R1/R2/R3 failure sequences; originals stay on review branches. */
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
 import { ServerCanvasStore, type LayoutTransport } from "./server-store";
 import { ActionRefused } from "../../connection";
 import type { CanvasDocument } from "./schema";
@@ -20,12 +20,22 @@ class Transport implements LayoutTransport {
 const stores: ServerCanvasStore[] = [];
 let reads = 0, writes = 0;
 const values = new Map<string, string>();
+/** The `localStorage` the process had before this file, restored once it ends. */
+const priorStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
 beforeEach(() => {
   reads = 0; writes = 0; values.clear();
   const storage = { getItem: (key: string) => { reads++; return values.get(key) ?? null; }, setItem: (key: string, value: string) => { writes++; values.set(key, value); }, removeItem: (key: string) => values.delete(key), key: (i: number) => { reads++; return [...values.keys()][i] ?? null; }, get length() { reads++; return values.size; } };
-  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: storage });
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, writable: true, value: storage });
 });
 afterEach(() => { for (const store of stores.splice(0)) store.dispose(); });
+/**
+ * Puts the process's `localStorage` back as it was before this file. Without it the counting stand-in outlives the
+ * file, and a non-writable one made later files that assign their own fake throw (#904: account-storage, 6 failures).
+ */
+afterAll(() => {
+  if (priorStorage) Object.defineProperty(globalThis, "localStorage", priorStorage);
+  else Reflect.deleteProperty(globalThis, "localStorage");
+});
 function setup(account = "a") { const transport = new Transport(), store = new ServerCanvasStore(transport, account); stores.push(store); transport.snapshot(); return { store, transport }; }
 async function rename(store: ServerCanvasStore, name: string) { const before = store.current(), next = structuredClone(before); next.views[0]!.name = name; await store.save(next, undefined, before); }
 test("Hunt 1 / R1 adoption: online peers cannot overwrite or retire a live offline queue", async () => {
