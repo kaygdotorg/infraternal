@@ -1716,10 +1716,6 @@ async fn pump(
     }
 }
 
-#[cfg(all(test, feature = "desktop"))]
-#[path = "remote_wire_tests.rs"]
-mod wire_tests;
-
 #[cfg(test)]
 impl RemoteLink {
     /// Observe the actual authenticated connection close in measurement fixtures.

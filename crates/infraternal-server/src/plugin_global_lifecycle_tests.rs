@@ -115,25 +115,21 @@ async fn restored_settings_configure_plugin_before_admission() {
     pool.close().await;
 }
 
-/// App windows are present only in desktop builds, on by default there (#146), and the owner switch works both ways.
+/// The server lists no app-window (desktop) plugin in any build, `desktop` feature or not: it ends
+/// and reads no screen stream (#893, D422 as amended 2026-12-11, D491).
 #[tokio::test]
-async fn compiled_desktop_is_optional_and_defaults_enabled() {
+async fn compiled_plugins_never_list_desktop() {
     let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
     let runtime = compiled(&pool).await.unwrap();
     let listing = runtime.list();
-    let desktop = listing["plugins"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|plugin| plugin["descriptor"]["id"] == "desktop");
-    assert_eq!(desktop.is_some(), cfg!(feature = "desktop"));
-    if let Some(desktop) = desktop {
-        // On by default where the build includes it (#146, D349); the owner's switch still works both ways.
-        assert_eq!(desktop["enabled"], true);
-        runtime.set_enabled("desktop", false).await.unwrap();
-        runtime.set_enabled("desktop", true).await.unwrap();
-    }
+    assert!(
+        !listing["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|plugin| plugin["descriptor"]["id"] == "desktop")
+    );
     drop(runtime);
     pool.close().await;
 }
