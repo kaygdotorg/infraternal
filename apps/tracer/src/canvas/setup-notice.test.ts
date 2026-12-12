@@ -11,7 +11,7 @@ import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { ICON_ALERT, ICON_CLOCK } from "../../../../packages/ui/src/icons";
 import type { ToastController, ToastMessage } from "../../../../packages/ui/src/toast";
 import {
-  endRosterSetup, finishRosterSetup, noteSetupPress, noteUnfinishedSetup, offerSetupContinue, rosterSetupPhase, runSetupCeremony,
+  endRosterSetup, finishRosterSetup, noteSetupPress, noteUnfinishedSetup, offerSetupContinue, offerSetupFinish, rosterSetupPhase, runSetupCeremony,
   SETUP_ASK_OWNER, SETUP_AUTHENTICATE, SETUP_CONTINUE, SETUP_FINISH, SETUP_FINISHING, SETUP_ONE_MORE, SETUP_PRESS_AGAIN, SETUP_UNFINISHED,
   SETUP_UNREACHABLE, type SetupRun, useSetupClock,
 } from "../roster-setup";
@@ -110,9 +110,9 @@ test("a Finish setup press that made nothing says why, and the next press clears
     shown.length = 0;
     const stop = watchSetupNotice(toast, () => {});
     let presses = 0;
-    await noteUnfinishedSetup(async () => false, async () => { presses += 1; if (presses === 1) noteSetupPress(note); return undefined; });
+    offerSetupFinish(async () => { presses += 1; if (presses === 1) noteSetupPress(note); return undefined; });
     await runSetupCeremony();
-    expect(rosterSetupPhase()).toBe("unfinished");
+    expect(rosterSetupPhase()).toBe("stopped");
     expect(shown.at(-1)).toMatchObject({ key: SETUP_NOTICE_KEY, message: note, icon: ICON_ALERT, action: { label: SETUP_FINISH } });
     await runSetupCeremony();
     expect(shown.at(-1)).toMatchObject({ message: SETUP_UNFINISHED, action: { label: SETUP_FINISH } });

@@ -1027,12 +1027,9 @@ async function unlockWithPasskey(
     // The session is active now, so the roster pin may save to it; a sign-in that failed above kept nothing.
     if (roster?.base) keepRosterKey(roster.base, userId, roster.sealed);
     // A new seed's wrap can be saved only now; the ceremony's seed goes to `useKey` and is wiped right after.
-    const made = signer?.wrap;
     const ceremonySeed = signer ? await savedSigner(signer) : undefined;
     signer = undefined;
-    // The setup line's ceremony plans from the server's wraps, plus a new one only once its save was confirmed (r4 P2-1).
-    const held = ceremonySeed && made ? [...stored, confirmedSignerWrap(made)] : stored;
-    checkRosterAnchor(userId, admin, accountSealed, { base: roster?.base, rpId: publicKey.rpId, stored: held, fromServer: true });
+    checkRosterAnchor(userId, admin, accountSealed);
     try {
       if (useKey && unlockedKey) await useKey(unlockedKey, ceremonySeed);
     } finally { ceremonySeed?.fill(0); }
@@ -1533,7 +1530,7 @@ function startOwnerSetup(userId: string, signer: CeremonySigner | undefined, own
           const setup = await rosterSetup();
           const ceremony = await setupCeremony(userId, confirmed);
           if (!seed && needsPress) { setup.offerSetupContinue(ceremony); return; }
-          if (!seed) { await setup.noteUnfinishedSetup(serverHasRoster, ceremony); return; }
+          if (!seed) { setup.offerSetupFinish(ceremony); return; }
           const run = genesisRun(userId, seed, owner.base, setup.genesisOutcome);
           seed = undefined;
           await setup.finishRosterSetup(run, ceremony);
@@ -1562,25 +1559,15 @@ async function serverHasRoster(): Promise<boolean> {
   return page?.available === true;
 }
 
-/** Whether `userId` is the server's owner, as the server says (`account-summary` `role`); `false` when it cannot say. */
-async function accountIsOwner(userId: string): Promise<boolean> {
-  try {
-    const summary = await readAccountSummary();
-    return summary.user_id === userId && summary.role === "owner";
-  } catch {
-    return false;
-  }
-}
-
 /**
  * After an active sign-in, once the account's sealed anchor is handed over: settle a genesis this
  * browser signed but never heard back about (beside the hand-over; its adoption is ordered), or,
  * for an admin whose browser and account trust no roster at all, flag the D498 question. A resume
  * that drops its pending anchor leaves the same admin with no anchor, so it flags too (review
- * P3-F). Signs nothing and never starts a genesis by itself; the owner is offered "Finish setup".
- * Never rejects.
+ * P3-F). Signs nothing and never starts a genesis: only the setup ceremony signs one (orch ruling
+ * 2026-12-12). Never rejects.
  */
-function checkRosterAnchor(userId: string, admin: boolean, sealed: string | undefined, owner: OwnerSetup): void {
+function checkRosterAnchor(userId: string, admin: boolean, sealed: string | undefined): void {
   rosterSignIn = rosterSignIn
     .then(async () => {
       const roster = await onDemand(() => import("./roster-anchor.on-demand"));
@@ -1590,12 +1577,12 @@ function checkRosterAnchor(userId: string, admin: boolean, sealed: string | unde
           .then((genesis) => genesis.resumePendingGenesis({ ordered: orderedWithSignIn }))
           .then((result) => {
             console.info("ROSTER_GENESIS_RESUMED", result);
-            if (result === "dropped" && admin && !sealed) anchorMissing(userId, owner);
+            if (result === "dropped" && admin && !sealed) anchorMissing(userId);
           })
           .catch(() => { console.warn("ROSTER_GENESIS_RESUME_FAILED"); });
         return;
       }
-      if (admin && !sealed) anchorMissing(userId, owner);
+      if (admin && !sealed) anchorMissing(userId);
     })
     .catch(() => undefined);
 }
@@ -1603,16 +1590,15 @@ function checkRosterAnchor(userId: string, admin: boolean, sealed: string | unde
 /**
  * Flag the D498 question for `userId`'s session (`markRosterAnchorMissing`) and, when the server
  * has no roster at all, show the unfinished-setup line (`roster-setup.ts`): the owner closed the
- * page that was making it, or its signer never loaded. This sign-in signs nothing (review P2-3).
- * The owner's line offers "Finish setup", a new setup ceremony (orch Q2); the server says who the
- * owner is (`account-summary`).
+ * page that was making it, or the server's roster was reset. This sign-in signs nothing, and the
+ * line offers no action, the owner's included: only the setup ceremony signs a genesis (orch ruling
+ * 2026-12-12).
  */
-function anchorMissing(userId: string, owner: OwnerSetup): void {
+function anchorMissing(userId: string): void {
   markRosterAnchorMissing(userId);
   void (async () => {
     const setup = await rosterSetup();
-    const ceremony = await accountIsOwner(userId) ? await setupCeremony(userId, owner) : undefined;
-    await setup.noteUnfinishedSetup(serverHasRoster, ceremony);
+    await setup.noteUnfinishedSetup(serverHasRoster);
   })().catch(() => undefined);
 }
 

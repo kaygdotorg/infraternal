@@ -5,7 +5,7 @@
  * fake server) again on the capped backoff while it does not finish, shows the line the whole time,
  * releases (wipes) its seed exactly once however it ends, offers "Finish setup" to the owner once
  * it gives up, and clears the line once a roster exists. "Finish setup" runs a new ceremony (a fresh
- * authenticate) and a fresh window. A later sign-in offers it to the owner only. An attempt that
+ * authenticate) and a fresh window. A later sign-in offers it to nobody (orch ruling 2026-12-12). An attempt that
  * never answers is cut off at its time limit. Time is a fake clock stepped by each wait.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
@@ -367,11 +367,11 @@ describe("unfinished server setup (#801 U5, review P2-B)", () => {
     expect(run.released.count).toBe(1);
   });
 
-  test("a later sign-in offers Finish setup to the owner only, and the line goes once a roster exists", async () => {
+  test("a later sign-in offers nobody Finish setup, and the line goes once a roster exists", async () => {
     let exists = false;
     await noteUnfinishedSetup(async () => exists);
     expect(rosterSetupPhase()).toBe("unfinished");
-    // Anyone but the owner has no ceremony, so no action and nothing to run (review P2-3).
+    // Only the setup ceremony signs a genesis (orch ruling 2026-12-12): no action, the owner's included.
     expect(setupAction()).toBeUndefined();
     await runSetupCeremony();
     expect(rosterSetupPhase()).toBe("unfinished");
@@ -380,8 +380,7 @@ describe("unfinished server setup (#801 U5, review P2-B)", () => {
     expect(rosterSetupPhase()).toBe("none");
 
     exists = false;
-    await noteUnfinishedSetup(async () => exists, async () => undefined);
-    expect(setupAction()).toBe(SETUP_FINISH);
+    await noteUnfinishedSetup(async () => exists);
     // A failed check leaves what is shown as it is.
     await noteUnfinishedSetup(async () => { throw new Error("offline"); });
     expect(rosterSetupPhase()).toBe("unfinished");

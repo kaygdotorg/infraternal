@@ -18,13 +18,11 @@
  * says the server isn't fully set up and offers {@link SETUP_FINISH}, which asks the person to
  * authenticate again and starts a fresh window.
  *
- * A later sign-in on a browser and account that trust no roster (the owner closed the tab before the
- * genesis finished, or the signer never loaded) signs nothing by itself. When the server confirms it
- * has no roster at all, a line says so ("unfinished"). The owner's line is {@link SETUP_UNFINISHED}
- * with "Finish setup", which runs the setup ceremony (orch Q2, 2026-12-12); anyone else's is
- * {@link SETUP_ASK_OWNER}, with no action. Either goes once a roster exists, and the D498 question
- * takes it from there. While a ceremony waits for the person, the line says
- * {@link SETUP_AUTHENTICATE}.
+ * A later sign-in on a browser and account that trust no roster (a server whose roster was reset)
+ * signs nothing by itself: only the setup ceremony signs a genesis (orch ruling 2026-12-12). When the
+ * server confirms it has no roster at all, a line says so ("unfinished"), the same for everyone:
+ * {@link SETUP_ASK_OWNER}, with no action. It goes once a roster exists, and the D498 question takes
+ * it from there. While a ceremony waits for the person, the line says {@link SETUP_AUTHENTICATE}.
  *
  * A passkey prompt right after the passkey was made can be refused, or left hanging, by a browser
  * that wants a fresh press for it (r4 review P3-2, orch 2026-12-12). The page then asks for one
@@ -44,10 +42,10 @@
 /** The line while quiet attempts run (`finishing`; orch wording for review P3-2, 2026-12-12). */
 export const SETUP_FINISHING = "Finishing server setup…";
 
-/** The owner's line once the attempts gave up, and on the owner's later sign-in; it offers {@link SETUP_FINISH}. */
+/** The owner's line once the attempts gave up; it offers {@link SETUP_FINISH}. */
 export const SETUP_UNFINISHED = "This server isn't fully set up.";
 
-/** Everyone else's line while the server has no roster: no action, since only the owner can finish. */
+/** The line on a later sign-in while the server has no roster: no action, since only the setup ceremony signs one. */
 export const SETUP_ASK_OWNER = "This server isn't fully set up. Ask the owner to finish setup.";
 
 /** The line while a setup ceremony waits for the person to authenticate (orch Q2 wording). */
@@ -108,8 +106,8 @@ export const SETUP_GIVE_UP_MS = 10 * 60_000;
 
 /**
  * Where the setup stands: nothing to show; quiet attempts running (`finishing`); the attempts gave
- * up and "Finish setup" is offered (`stopped`); a later sign-in found no roster (`unfinished`, with "Finish
- * setup" for the owner); a ceremony waits for the person to authenticate (`authenticating`); or a
+ * up and "Finish setup" is offered (`stopped`); a later sign-in found no roster (`unfinished`, no
+ * action); a ceremony waits for the person to authenticate (`authenticating`); or a
  * passkey prompt needs one more press (`continue`, with "Continue").
  */
 export type SetupPhase = "none" | "finishing" | "stopped" | "unfinished" | "authenticating" | "continue";
@@ -254,13 +252,13 @@ export function rosterSetupPhase(): SetupPhase {
 }
 
 /**
- * The action the line offers now: "Finish setup" for the owner, once the owner page's window gave
- * up or on the owner's later sign-in; none otherwise (no ceremony, so no seed can be opened here).
+ * The action the line offers now: "Finish setup" for the owner once the owner page's window gave up;
+ * none otherwise, and never on a later sign-in (no ceremony, so no seed can be opened here).
  */
 export function setupAction(): string | undefined {
   if (phase === "continue") return pendingStep || ownerCeremony ? SETUP_CONTINUE : undefined;
   if (!ownerCeremony) return undefined;
-  return phase === "stopped" || phase === "unfinished" ? SETUP_FINISH : undefined;
+  return phase === "stopped" ? SETUP_FINISH : undefined;
 }
 
 /**
@@ -447,6 +445,19 @@ export function offerSetupContinue(ceremony: SetupCeremony): void {
 }
 
 /**
+ * The owner's new account has no seed to sign with (the passkey gave no signer output, or its wrap was not saved):
+ * offer {@link SETUP_FINISH} at once, which runs `ceremony` and makes and saves a fresh seed before it signs.
+ */
+export function offerSetupFinish(ceremony: SetupCeremony): void {
+  dropPendingStep();
+  releaseSeed();
+  generation += 1;
+  ownerCeremony = ceremony;
+  listenForPageHide();
+  setPhase("stopped");
+}
+
+/**
  * A step the browser refused without a fresh press (r4 review P3-2): show {@link SETUP_ONE_MORE}
  * with {@link SETUP_CONTINUE}, whose press calls `run` (which must ask the passkey before any
  * await) with a signal that aborts when its time is up or its window ends. `drop` wipes what the
@@ -479,14 +490,13 @@ export function offerContinueStep(run: ContinueRun, drop: () => void): void {
 
 /**
  * A later sign-in on a browser and account that trust no roster: ask `hasRoster` whether the server
- * has one, and show the line while it has none (module docs). The owner passes `ceremony`, which the
- * line offers as "Finish setup"; anyone else passes none and gets the line alone. `hasRoster` is
- * asked again by {@link recheckRosterSetup} (the page shown again), and the line goes once it says
- * yes. A failed ask shows nothing. Never rejects.
+ * has one, and show the line while it has none (module docs). The line offers no action: a sign-in
+ * never signs a genesis (orch ruling 2026-12-12). `hasRoster` is asked again by
+ * {@link recheckRosterSetup} (the page shown again), and the line goes once it says yes. A failed ask
+ * shows nothing. Never rejects.
  */
-export function noteUnfinishedSetup(hasRoster: () => Promise<boolean>, ceremony?: SetupCeremony): Promise<void> {
+export function noteUnfinishedSetup(hasRoster: () => Promise<boolean>): Promise<void> {
   unfinishedCheck = hasRoster;
-  ownerCeremony = ceremony;
   return recheckRosterSetup();
 }
 
@@ -501,7 +511,7 @@ export async function recheckRosterSetup(): Promise<void> {
   let exists: boolean;
   try { exists = await check(); } catch { return; }
   if (mine !== generation || check !== unfinishedCheck) return;
-  if (exists) { unfinishedCheck = undefined; ownerCeremony = undefined; }
+  if (exists) unfinishedCheck = undefined;
   setPhase(exists ? "none" : "unfinished");
 }
 
@@ -537,8 +547,8 @@ export function stopForPageHide(): void {
 /**
  * Preview builds only (`&setup=` on the test double's product page, `main.ts`): put the line up
  * in `phase` with attempts that never answer, so a browser spec and a screenshot can show each
- * phase without a server that fails. `stopped`, `finish` and `continue` offer an action whose
- * ceremony never answers, so it shows {@link SETUP_AUTHENTICATE}.
+ * phase without a server that fails. `stopped` and `continue` offer an action whose ceremony never
+ * answers, so it shows {@link SETUP_AUTHENTICATE}.
  */
 export function previewRosterSetup(phase: string | null): void {
   const never = (): Promise<never> => new Promise<never>(() => {});
@@ -546,7 +556,6 @@ export function previewRosterSetup(phase: string | null): void {
   if (phase === "finishing") void finishRosterSetup({ attempt: never, release: () => {} }, ceremony);
   if (phase === "stopped") { ownerCeremony = ceremony; generation += 1; setPhase("stopped"); }
   if (phase === "unfinished") { unfinishedCheck = async () => false; setPhase("unfinished"); }
-  if (phase === "finish") { unfinishedCheck = async () => false; ownerCeremony = ceremony; setPhase("unfinished"); }
   if (phase === "continue") offerSetupContinue(ceremony);
 }
 

@@ -8,7 +8,8 @@
  * refused. The owner's new account is a setup ceremony: the new passkey is asked for its own signer
  * input (bound to its credential ID), the seed is made, saved and held only while the setup window
  * runs, and wiped when it ends, however it ends; a final error stops the window. Adding a passkey
- * is a ceremony too. An admin's ordinary sign-in never asks for or signs a genesis.
+ * is a ceremony too. An admin's ordinary sign-in never asks for or signs a genesis, the owner's
+ * included, and its line offers nothing (orch ruling 2026-12-12).
  *
  * The fake passkey answers PRF like a real one: its output depends on the input asked (the
  * all-zero input, the vault input here, gives all-zero output; any other input its SHA-256), so a
@@ -55,9 +56,9 @@ let getPlan: (((answer: () => Promise<Credential>, signal: AbortSignal | undefin
  * A fake server that keeps the account's wraps as the real one does, when a test asks for it ({@link keepWraps}):
  * `wraps` lists its passkeys and the signer wraps it holds; `roster-signer-save` keeps the first wrap per passkey and
  * answers `saved: false` to any later one (ON CONFLICT DO NOTHING). Its next `lose` save answers are lost (500) even
- * though the save was kept.
+ * though the save was kept, and its next `refuse` saves fail (500) and keep nothing.
  */
-let server: { passkeys: unknown[]; signers: { key_id: string; sealed: string }[]; lose: number } | undefined;
+let server: { passkeys: unknown[]; signers: { key_id: string; sealed: string }[]; lose: number; refuse?: number } | undefined;
 
 beforeEach(() => {
   installFakeIndexedDb();
@@ -168,6 +169,7 @@ async function withFakes<T>(body: () => Promise<T>, getId = new Uint8Array(16), 
     }
     if (server && action === "roster-signer-save") {
       const body = savedWrap as { key_id: string; sealed: string };
+      if (server.refuse) { server.refuse -= 1; return new Response(null, { status: 500 }); }
       const fresh = !server.signers.some((wrap) => wrap.key_id === body.key_id);
       if (fresh) server.signers.push(body);
       if (server.lose > 0) { server.lose -= 1; return new Response(null, { status: 500 }); }
@@ -339,30 +341,29 @@ test("an admin's sign-in never asks for or signs a genesis, and with no anchor f
   await signOut();
 });
 
-test("the owner's later sign-in offers Finish setup, whose ceremony asks only for the signer input", async () => {
-  const { entry, input } = await signerWrap(new Uint8Array(64).fill(4));
-  await signIn([await accountEnvelope(), entry], {
+test("the owner's later sign-in signs nothing either: the line asks for the owner, with no action", async () => {
+  const { entry } = await signerWrap(new Uint8Array(64).fill(4));
+  const after = await signIn([await accountEnvelope(), entry], {
     "unlock-session": { user_id: USER, session_incarnation: "next", people_admin: true },
     "account-summary": { user_id: USER, session_incarnation: "next", role: "owner", passkeys: 1, recovery_set_up: true },
+    "roster-genesis-start": { state: "needed", offer: "AQ" },
     roster: { available: false },
   });
   await settle();
   expect(rosterSetupPhase()).toBe("unfinished");
-  expect(setupAction()).toBe("Finish setup");
+  expect(setupAction()).toBeUndefined();
+  // The page no longer asks who the owner is: only the setup ceremony signs a genesis.
+  expect(after).not.toContain("account-summary");
+  expect(after).not.toContain("roster-genesis-start");
   expect(noSignerInputAsked()).toBe(true);
+  expect(seeds).toEqual([]);
 
-  answers["roster-genesis-start"] = { state: "exists" };
-  prompts = [];
+  // The line's press does nothing: no prompt, no request.
+  prompts = []; seen = [];
   await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
-  expect(prompts).toHaveLength(1);
-  const asked = inputsFor(prompts[0]!.options, KEY_ID);
-  expect(bytesOf(asked!.first!)).toEqual(input);
-  expect(asked?.second).toBeUndefined();
-  expect(seen.at(-1)).toBe("roster-genesis-start");
-  expect(rosterSetupPhase()).toBe("none");
-  // The opened seed was wiped when the window ended.
-  expect(seeds).toHaveLength(1);
-  expect(allSeedsWiped()).toBe(true);
+  expect(prompts).toEqual([]);
+  expect(seen).toEqual([]);
+  expect(rosterSetupPhase()).toBe("unfinished");
   await signOut();
 });
 
@@ -526,9 +527,9 @@ test("a wrap whose save failed never signs: Finish setup makes and saves a fresh
   // The server would offer a genesis to sign; with the save failing, nothing may reach it.
   const phases = await registerAsOwner({ state: "needed", offer: "AQ" });
   await withFakes(async () => { await settle(); await rosterSetupSettled(); await settle(); });
-  // The save failed, so the ceremony asked the server which wraps it holds (none) before offering Finish setup.
-  expect(seen).toEqual(["setup-start", "registration-finish", "roster-signer-save", "wraps", "roster"]);
-  expect(phases).toEqual(["none", "unfinished"]);
+  // The save failed, so the page asked the server which wraps it holds (none) before offering Finish setup (r5 P3-A).
+  expect(seen).toEqual(["setup-start", "registration-finish", "roster-signer-save", "wraps"]);
+  expect(phases).toEqual(["none", "stopped"]);
   expect(setupAction()).toBe("Finish setup");
   const unsaved = savedWrap!.sealed!;
   expect(allSeedsWiped()).toBe(true);
@@ -703,7 +704,8 @@ test("a save the server kept but whose answer was lost is opened, not replaced, 
   const phases = await registerAsOwner({ state: "exists" });
   await withFakes(async () => { await settle(); await rosterSetupSettled(); await settle(); });
   expect(server.signers).toHaveLength(1);
-  expect(phases).toEqual(["none", "unfinished"]);
+  // The owner's own page offers Finish setup (`stopped`); a later sign-in never does (orch ruling 2026-12-12).
+  expect(phases).toEqual(["none", "stopped"]);
   expect(setupAction()).toBe("Finish setup");
 
   // The ceremony asked the server before offering Finish setup, so the one press opens the kept seed and signs.
@@ -746,51 +748,20 @@ test("a lost save answer mid-page: the next press opens the kept seed, with no r
   await signOut();
 });
 
-test("two passkeys: a retry with the second after a lost answer on the first binds the same seed, never a second (r5 re-check P3-B)", async () => {
-  // Two passkeys, no signer wrap yet (an earlier signer prompt gave nothing): the plan offers both.
-  const passkeys = [await accountEnvelope(KEY_ID), await accountEnvelope(NEW_KEY_ID)];
-  server = { passkeys, signers: [], lose: 1 };
-  signInAnswers(passkeys, {
-    "unlock-session": { user_id: USER, session_incarnation: "next", people_admin: true },
-    "account-summary": { user_id: USER, session_incarnation: "next", role: "owner", passkeys: 2, recovery_set_up: true },
-    roster: { available: false },
-    "roster-genesis-start": { state: "exists" },
-  });
-  await withFakes(async () => { await loginWithPasskey("Browser"); await rosterSignInSettled(); await settle(); await settle(); });
-  expect(setupAction()).toBe("Finish setup");
-
-  // Press 1 with the first passkey: its seed is kept, the answer lost. Nothing signs.
-  seen = [];
-  await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
-  expect(seen).not.toContain("roster-genesis-start");
-  expect(server.signers.map((wrap) => wrap.key_id)).toEqual([KEY_ID]);
-
-  // Press 2: the person would pick the second passkey, but the plan now names only the passkey that holds the seed,
-  // so the prompt offers the first alone, and the genesis is signed with the kept seed.
-  seen = []; prompts = [];
-  await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
-  const allowed = (prompts[0]!.options.allowCredentials as { id: BufferSource }[]).map((credential) => b64url(bytesOf(credential.id)));
-  expect(allowed).toEqual([KEY_ID]);
-  expect(seen).toEqual(["roster-genesis-start"]);
-  expect(server.signers.map((wrap) => wrap.key_id)).toEqual([KEY_ID]);
-  expect(rosterSetupPhase()).toBe("none");
-  expect(allSeedsWiped()).toBe(true);
-  await signOut();
-});
+// r5 re-check P3-B's two-passkey retry needs a later sign-in that offers Finish setup. With D26 as amended a pending
+// setup account has one passkey and cannot sign in, and no sign-in offers Finish setup, so that path is gone.
 
 test("a press that finds the server now holds a signer wrap makes no seed, and the next press opens it (r5 re-check P3-B)", async () => {
-  const passkeys = [await accountEnvelope(KEY_ID), await accountEnvelope(NEW_KEY_ID)];
-  server = { passkeys, signers: [], lose: 0 };
-  signInAnswers(passkeys, {
-    "unlock-session": { user_id: USER, session_incarnation: "next", people_admin: true },
-    "account-summary": { user_id: USER, session_incarnation: "next", role: "owner", passkeys: 2, recovery_set_up: true },
-    roster: { available: false },
-    "roster-genesis-start": { state: "exists" },
-  });
-  await withFakes(async () => { await loginWithPasskey("Browser"); await rosterSignInSettled(); await settle(); await settle(); });
-  // Another device saved the account's seed for the second passkey after this page planned.
-  const other = await signerWrap(new Uint8Array(64).fill(9), NEW_KEY_ID);
-  server.signers.push({ key_id: NEW_KEY_ID, sealed: (other.entry.wrap as { sealed: string }).sealed });
+  // The owner's page: the registration's save never reached the server, so the page offers Finish setup.
+  server = { passkeys: [{ kind: "passkey", key_id: KEY_ID, prf_input: VAULT_INPUT, wrap: {} }], signers: [], lose: 0, refuse: 1 };
+  answers["roster"] = { available: false };
+  await registerAsOwner({ state: "exists" });
+  await withFakes(async () => { await settle(); await rosterSetupSettled(); await settle(); });
+  expect(setupAction()).toBe("Finish setup");
+  // Another tab of the same setup saved the account's seed after this page planned.
+  const otherSeed = new Uint8Array(64).fill(9);
+  const other = await signerWrap(otherSeed, KEY_ID);
+  server.signers.push({ key_id: KEY_ID, sealed: (other.entry.wrap as { sealed: string }).sealed });
   seen = []; seeds = [];
   await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
   expect(seen).toEqual(["wraps"]);
@@ -801,7 +772,7 @@ test("a press that finds the server now holds a signer wrap makes no seed, and t
   seen = []; prompts = [];
   await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
   const allowed = (prompts[0]!.options.allowCredentials as { id: BufferSource }[]).map((credential) => b64url(bytesOf(credential.id)));
-  expect(allowed).toEqual([NEW_KEY_ID]);
+  expect(allowed).toEqual([KEY_ID]);
   expect(seen).toEqual(["roster-genesis-start"]);
   expect(server.signers).toHaveLength(1);
   await signOut();
