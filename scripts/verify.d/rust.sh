@@ -101,6 +101,8 @@ verify_mesh_carriers() (
     cargo build --locked -p infraternal --no-default-features --features mesh-transport-proof || return
     cargo build --locked -p infraternal-plugin-mesh --features relay,test-support \
         --example coordinator_fixture --example relay_fixture || return
+    # The relay node serves only with a signed relay tag in its own roster (D491, #801).
+    cargo build --locked -p infraternal-roster --example roster_genesis_fixture || return
     # GotaTun is the only mesh engine (#260).
     for case in restart-linked-handoff restart-dead-saved-relay candidate-idle \
         successful-handoff unproved-handoff stalled-relay one-way-dead-address; do
@@ -109,7 +111,8 @@ verify_mesh_carriers() (
             --skip-direct-idle --functional --scratch "$scratch/gotatun" \
             --binary "$CARGO_TARGET_DIR/debug/infraternal" \
             --coordinator "$CARGO_TARGET_DIR/debug/examples/coordinator_fixture" \
-            --relay-fixture "$CARGO_TARGET_DIR/debug/examples/relay_fixture" || return
+            --relay-fixture "$CARGO_TARGET_DIR/debug/examples/relay_fixture" \
+            --roster-genesis-fixture "$CARGO_TARGET_DIR/debug/examples/roster_genesis_fixture" || return
     done
 )
 
@@ -888,11 +891,30 @@ rust_test_pooled() {
     return "$status"
 }
 
+# Run one exact test and fail unless it really ran and passed. A filter that matches nothing
+# still ends "test result: ok. 0 passed", so a test compiled out by a missing feature would pass
+# the row silently (#801: the desktop umask test needs `--features desktop`, and ran 0 tests
+# without it). Usage: rust_test_exact_one <cargo test args...> -- <test path>.
+rust_test_exact_one() {
+    local log status=0
+    log="$(mktemp)" || return 1
+    cargo test --locked "$@" --exact 2>&1 | tee "$log"
+    status="${PIPESTATUS[0]}"
+    if [[ "$status" == 0 ]] && ! grep -q '^test result: ok\. 1 passed;' "$log"; then
+        printf 'the exact test filter matched no test: %s\n' "$*" >&2
+        status=1
+    fi
+    rm -f -- "$log"
+    return "$status"
+}
+
 # Start separate test processes so the strict mask never affects other gate rows (#612).
 rust_test_strict_umask() (
     umask 0077
-    cargo test --locked -p infraternal-plugin-desktop --lib cross_user::tests::base_folder_is_private_and_never_repaired -- --exact &&
-        cargo test --locked -p infraternal-plugin-release --lib latest::tests::startup_reclaims_only_owned_inactive_private_metadata -- --exact
+    rust_test_exact_one -p infraternal-plugin-desktop --features desktop --lib \
+        -- cross_user::tests::base_folder_is_private_and_never_repaired &&
+        rust_test_exact_one -p infraternal-plugin-release --lib \
+            -- latest::tests::startup_reclaims_only_owned_inactive_private_metadata
 )
 
 # The reporter's fixtures must also work for a runner with a private default mask (#612).

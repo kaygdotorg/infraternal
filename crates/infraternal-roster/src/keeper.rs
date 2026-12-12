@@ -7,8 +7,8 @@
 //! What it does:
 //!
 //! - **Ordering.** [`Keeper::order`] commits at most one child per parent.
-//!   It checks a proposal approved by an admin, or by a person for their
-//!   own host, against the head, countersigns it, and stores it in one
+//!   It checks a proposal approved by an admin, by a person for their own
+//!   host, or by a host for its own key rotation, against the head, countersigns it, and stores it in one
 //!   durable transaction. A proposal for an old parent loses the
 //!   compare-and-swap ([`KeeperError::Conflict`]) and the approver signs a
 //!   new proposal on the new head. A retry of a committed proposal
@@ -78,6 +78,18 @@
 //! no trusted time, or a time below the stored high-water mark, refuses the
 //! claim. There is no automatic failover and one writer per deployment.
 //!
+//! **Host key rotations** (operation 16, U5 #801) carry the host's own
+//! `accepted_at`. The keeper refuses one more than
+//! [`ROTATION_CLOCK_SKEW_SECS`] from its trusted clock
+//! ([`KeeperError::RotationClock`]), and a second rotation of one host less
+//! than [`ROTATION_MIN_INTERVAL_SECS`] after the previous one's
+//! `accepted_at` ([`KeeperError::RotationTooSoon`]), so a stolen key cannot
+//! rotate the real host out in a loop. Peers cannot check either limit (they
+//! have no trusted clock), so the keeper is where they hold. The previous
+//! rotation times come from the keeper's own committed chain, read again on
+//! every open, so a restart never resets the limit and no extra table is
+//! needed. A recovery (operation 14) is limited by neither.
+//!
 //! **One process.** The keeper holds an exclusive lock on `keeper.lock` in
 //! its directory for its whole life. A second keeper on the same directory,
 //! in this or another process, is refused with [`KeeperError::Busy`]
@@ -104,12 +116,16 @@ use crate::apply::{check_change, check_order};
 use crate::build::RoleKey;
 use crate::error::RosterError;
 use crate::gossip::HeadTuple;
+use crate::host_statement::{self, Body, Statement};
 use crate::ids::{DelegationId, Digest, InstallationId, PolicyId, RequestId};
 use crate::object::{
     Approver, Delta, GenesisPin, Header, ObjectType, OfflineSetupRemoval, Operation, RawSignature,
     SetupClaimOp, claim_statement, contexts, verify_with,
 };
 use crate::record::MachineRecord;
+use crate::roles::{
+    HostRole, ROTATE_HOST_KEY_OP, ROTATION_CLOCK_SKEW_SECS, ROTATION_MIN_INTERVAL_SECS, SetHostTags,
+};
 use crate::setup::SetupSecret;
 use crate::state::RosterState;
 use crate::verify::{Offer, Verifier};
@@ -219,6 +235,20 @@ pub enum KeeperError {
     /// This keeper database was written with another schema.
     #[error("unsupported roster keeper schema version {0}")]
     UnsupportedSchema(i64),
+    /// A host key rotation's `accepted_at` is more than
+    /// [`ROTATION_CLOCK_SKEW_SECS`] from the keeper's trusted clock. The
+    /// host fixes its clock and proposes again.
+    #[error("host key rotation time is more than 300 s from the roster keeper's clock")]
+    RotationClock,
+    /// The host already rotated its keys within
+    /// [`ROTATION_MIN_INTERVAL_SECS`]. A host that lost its key uses a
+    /// recovery instead, which this limit does not cover.
+    #[error("this host rotated its keys less than a day ago; it may rotate again at {next_at}")]
+    RotationTooSoon {
+        /// Unix seconds from which the next rotation of this host is
+        /// accepted.
+        next_at: u64,
+    },
 }
 
 /// The committed change returned to the requester and gossiped to peers.
@@ -376,6 +406,11 @@ pub struct Keeper {
     last_report: Option<Instant>,
     /// When the current unbroken quorum of confirmations began.
     confirmed_since: Option<Instant>,
+    /// The `accepted_at` of each host's newest committed key rotation, for
+    /// [`ROTATION_MIN_INTERVAL_SECS`]. Derived from the committed chain on
+    /// open and after a recovery, and kept in step by each commit, so it is
+    /// exactly as durable as the changes themselves.
+    rotations: HashMap<InstallationId, u64>,
 }
 
 /// One observation from the server's trusted roster link lifecycle.
@@ -432,6 +467,7 @@ impl Keeper {
             departed: HashMap::new(),
             last_report: None,
             confirmed_since: None,
+            rotations: HashMap::new(),
         };
         keeper.write_continuity()?;
         Ok(keeper)
@@ -458,15 +494,9 @@ impl Keeper {
         let db = open_db(&dir)?;
         let genesis: Vec<u8> =
             meta(&db, "genesis")?.ok_or(KeeperError::Key("keeper has no genesis"))?;
-        let digest =
-            meta(&db, "genesis_digest")?.ok_or(KeeperError::Key("keeper has no genesis digest"))?;
-        let deployment =
-            meta(&db, "deployment")?.ok_or(KeeperError::Key("keeper has no deployment"))?;
-        let pin = GenesisPin {
-            deployment: crate::ids::DeploymentId(fixed(&deployment)?),
-            digest: Digest(fixed(&digest)?),
-        };
+        let pin = read_genesis_pin(&db)?;
         let mut verifier = Verifier::from_genesis(&genesis, &pin)?;
+        let mut rotations = HashMap::new();
         {
             let mut stmt = db.prepare("SELECT bytes FROM changes ORDER BY generation")?;
             let mut rows = stmt.query([])?;
@@ -475,6 +505,7 @@ impl Keeper {
                 if verifier.offer(&bytes)? != Offer::Applied {
                     return Err(RosterError::Refused("keeper chain is not contiguous").into());
                 }
+                note_rotation(&mut rotations, &bytes);
             }
         }
         let public = crate::record::CompositeKey::from_public(key.secret.public_key());
@@ -491,6 +522,7 @@ impl Keeper {
             departed: HashMap::new(),
             last_report: None,
             confirmed_since: None,
+            rotations,
         };
         keeper.continuity = keeper.check_continuity()?;
         // Its own files cannot show a snapshot restore or a clone; live
@@ -649,8 +681,9 @@ impl Keeper {
         self.key.delegation_id
     }
 
-    /// Order a proposal approved by an admin or by a person (a [`Delta`]
-    /// without the keeper signature) and commit it.
+    /// Order a proposal approved by an admin, a person or, for its own key
+    /// rotation, a host (a [`Delta`] without the keeper signature) and
+    /// commit it.
     ///
     /// A key replacement for a setup host that is being watched as offline
     /// starts its offline window again: the reinstalled host gets a full
@@ -658,17 +691,35 @@ impl Keeper {
     /// could retire it.
     ///
     /// `clock` supplies the monotonic time that ends the settle window
-    /// after a restart ([`PEER_SETTLE`]); its wall time is not used.
+    /// after a restart ([`PEER_SETTLE`]). Its wall time is used only for a
+    /// host key rotation, which needs it trusted (see the module docs).
     ///
     /// # Errors
     ///
     /// [`KeeperError::Conflict`] when the head moved,
-    /// [`KeeperError::Refused`] for a rule violation, or a continuity,
-    /// database or file error.
+    /// [`KeeperError::Refused`] for a rule violation,
+    /// [`KeeperError::ClockUntrusted`], [`KeeperError::RotationClock`] or
+    /// [`KeeperError::RotationTooSoon`] for a rotation outside its limits,
+    /// or a continuity, database or file error.
     pub fn order(
         &mut self,
         proposal: &[u8],
         clock: &dyn TrustedClock,
+    ) -> Result<Receipt, KeeperError> {
+        self.order_with_report(proposal, clock, None)
+    }
+
+    /// Order a proposal with the signed capability report named by a role addition.
+    /// The report is evidence to the keeper and is not part of the ordered roster wire.
+    ///
+    /// # Errors
+    /// The same ordering errors as [`Self::order`], or refusal when capability evidence
+    /// is missing, names another parent or host, or does not approve every added role.
+    pub fn order_with_report(
+        &mut self,
+        proposal: &[u8],
+        clock: &dyn TrustedClock,
+        signed_report: Option<&[u8]>,
     ) -> Result<Receipt, KeeperError> {
         let mut delta = Delta::from_bytes(proposal).map_err(RosterError::from)?;
         if !delta.op.needs_approver() {
@@ -699,7 +750,17 @@ impl Keeper {
         if delta.header.parent != self.verifier.view().head() {
             return Err(KeeperError::Conflict { head: self.head() });
         }
-        check_change(&self.verifier.view(), &delta, &digest)?;
+        {
+            let state = self.verifier.view();
+            check_change(&state, &delta, &digest)?;
+            match &delta.op {
+                Operation::RotateHostKey(rotation) => {
+                    self.check_rotation_limits(rotation, clock)?;
+                }
+                Operation::SetHostTags(set) => check_capability_report(&state, set, signed_report)?,
+                _ => {}
+            }
+        }
         let receipt = self.commit(&mut delta, digest, None)?;
         if let Operation::ReplaceMachineKey(replacement) = &delta.op
             && self.offline.remove(&replacement.installation_id).is_some()
@@ -707,6 +768,35 @@ impl Keeper {
             self.observe_setup_offline(replacement.installation_id, clock)?;
         }
         Ok(receipt)
+    }
+
+    /// Refuse a host key rotation whose `accepted_at` is off the keeper's
+    /// trusted clock by more than [`ROTATION_CLOCK_SKEW_SECS`], or that
+    /// comes less than [`ROTATION_MIN_INTERVAL_SECS`] after this host's
+    /// previous committed rotation.
+    fn check_rotation_limits(
+        &self,
+        rotation: &crate::roles::HostKeyRotation,
+        clock: &dyn TrustedClock,
+    ) -> Result<(), KeeperError> {
+        let now = clock.now().ok_or(KeeperError::ClockUntrusted)?;
+        if now.abs_diff(rotation.accepted_at) > ROTATION_CLOCK_SKEW_SECS {
+            return Err(KeeperError::RotationClock);
+        }
+        let next_at = self.rotation_not_before(&rotation.installation_id);
+        if rotation.accepted_at < next_at {
+            return Err(KeeperError::RotationTooSoon { next_at });
+        }
+        Ok(())
+    }
+
+    /// Earliest allowed timestamp for an installation's next rotation. This
+    /// lets a host skip a premature proposal. Ordering still checks the limit.
+    #[must_use]
+    pub fn rotation_not_before(&self, installation: &InstallationId) -> u64 {
+        self.rotations.get(installation).map_or(0, |previous| {
+            previous.saturating_add(ROTATION_MIN_INTERVAL_SECS)
+        })
     }
 
     /// Begin an offline window after the last verified link and watched terminal close.
@@ -1108,6 +1198,14 @@ impl Keeper {
         meta(&self.db, "genesis")?.ok_or(KeeperError::Key("keeper has no genesis"))
     }
 
+    /// The generation-zero pin stored with this keeper's signed genesis.
+    ///
+    /// # Errors
+    /// Missing or malformed metadata, or a database read failure.
+    pub fn genesis_pin(&self) -> Result<GenesisPin, KeeperError> {
+        read_genesis_pin(&self.db)
+    }
+
     /// The next page of committed offline removals, ordered by generation.
     /// The server uses the last projected generation to recover after a crash.
     ///
@@ -1394,6 +1492,9 @@ impl Keeper {
         tx.commit()?;
         drop(view);
         self.verifier = candidate;
+        for change in missing {
+            note_rotation(&mut self.rotations, change);
+        }
         self.write_continuity()?;
         self.continuity = Continuity::Proven;
         self.peers.clear();
@@ -1469,6 +1570,7 @@ impl Keeper {
             self.halt("committed change did not apply")?;
             return Err(KeeperError::Halted("committed change did not apply"));
         }
+        note_rotation(&mut self.rotations, &bytes);
         match &delta.op {
             Operation::RemoveMachine(id) => self.observe_setup_online(*id),
             Operation::RemoveOfflineSetupMachine(removal) => {
@@ -1608,6 +1710,91 @@ impl Keeper {
             })
         })
         .transpose()
+    }
+}
+
+/// Read the durable pin used to verify this deployment's genesis.
+fn read_genesis_pin(db: &Connection) -> Result<GenesisPin, KeeperError> {
+    let digest =
+        meta(db, "genesis_digest")?.ok_or(KeeperError::Key("keeper has no genesis digest"))?;
+    let deployment = meta(db, "deployment")?.ok_or(KeeperError::Key("keeper has no deployment"))?;
+    Ok(GenesisPin {
+        deployment: crate::ids::DeploymentId(fixed(&deployment)?),
+        digest: Digest(fixed(&digest)?),
+    })
+}
+
+/// Trust capability evidence only from the target host at the proposal's parent.
+fn check_capability_report(
+    state: &RosterState,
+    set: &SetHostTags,
+    signed: Option<&[u8]>,
+) -> Result<(), RosterError> {
+    let host = state
+        .machine(&set.installation_id)
+        .ok_or(RosterError::Refused("host is not in the roster"))?;
+    let mut added = set
+        .tags
+        .iter()
+        .filter(|tag| HostRole::from_tag(tag).is_some() && host.tags.binary_search(tag).is_err());
+    let Some(first) = added.next() else {
+        return Ok(());
+    };
+    let signed = signed.ok_or(RosterError::Refused(
+        "the signed capability report is missing",
+    ))?;
+    let max_size = host_statement::HEAD_BYTES
+        + 2
+        + 18 * host_statement::MAX_CAPABILITY_ENTRIES
+        + infraternal_sig::SIGNATURE_BYTES;
+    if signed.len() > max_size
+        || set.capability_report != Some(host_statement::signed_digest(signed))
+    {
+        return Err(RosterError::Refused(
+            "the capability report does not match its digest",
+        ));
+    }
+    let report = Statement::verify(signed, &host.identity_key)?;
+    if report.deployment != state.deployment()
+        || report.host != set.installation_id
+        || report.roster_generation != state.head()
+    {
+        return Err(RosterError::Refused(
+            "the capability report does not match the host and parent",
+        ));
+    }
+    let Body::Capability(lines) = report.body else {
+        return Err(RosterError::Refused(
+            "the signed statement is not a capability report",
+        ));
+    };
+    for tag in std::iter::once(first).chain(added) {
+        let allowed = lines
+            .binary_search_by_key(tag, |line| line.role)
+            .is_ok_and(|index| lines[index].refusal.is_none());
+        if !allowed {
+            return Err(RosterError::Refused(
+                "the capability report does not allow the new role",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Record the `accepted_at` of a committed host key rotation in `rotations`.
+/// Other changes are skipped by their operation byte without a decode, so
+/// replaying a long chain on open costs one byte read per change.
+fn note_rotation(rotations: &mut HashMap<InstallationId, u64>, change: &[u8]) {
+    if change.get(crate::object::HEADER_BYTES) != Some(&ROTATE_HOST_KEY_OP) {
+        return;
+    }
+    if let Ok(Delta {
+        op: Operation::RotateHostKey(rotation),
+        ..
+    }) = Delta::from_bytes(change)
+    {
+        // Chain order: a later rotation of the same host replaces it.
+        rotations.insert(rotation.installation_id, rotation.accepted_at);
     }
 }
 

@@ -15,6 +15,9 @@ pub(crate) struct NodeBridge {
     pub listeners: Option<crate::remote_runtime::RemoteHosts>,
     #[cfg(feature = "remote")]
     pub peer_routes: Option<crate::remote_runtime::PeerRouting>,
+    /// Roster synchronization at this Linux mesh channel's rotation boundary.
+    #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
+    pub roster_rotation: Option<crate::roster_rotation::Channel>,
 }
 impl NodeChannel for NodeBridge {
     fn id(&self) -> &str {
@@ -118,6 +121,12 @@ impl NodeChannel for NodeBridge {
                     .admit_operation()
                     .await
                     .map_err(|_| "Node authority ended.")?;
+            }
+            #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
+            if let Some(rotation) = &self.roster_rotation
+                && self.actor.reported_os().is_none_or(|os| os == "Linux")
+            {
+                rotation.before_call(&self.actor, &action).await?;
             }
             tokio::time::timeout(Duration::from_secs(5), self.actor.call(action, input))
                 .await

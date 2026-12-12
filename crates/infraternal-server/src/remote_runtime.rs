@@ -215,6 +215,9 @@ pub(crate) struct RemoteHosts(
     Arc<std::sync::Mutex<HashMap<Uuid, std::sync::Weak<TerminalAdmission>>>>,
     /// The grant key that signs node permissions (D416).
     crate::grant_key::GrantKeys,
+    /// The keeper's signed chain, offered to each host as it links (U5 S3, #801); `None`
+    /// without a roster keeper. See [`sync_host_roster`].
+    Option<crate::auth::RosterFeed>,
 );
 
 /// Tracks one host's in-flight opens and whether a promotion has closed admission.
@@ -600,7 +603,14 @@ impl RemoteHosts {
             Arc::default(),
             Arc::default(),
             crate::grant_key::GrantKeys::default(),
+            None,
         )
+    }
+    /// The same registry, offering `feed` to each host as it links (U5 S3, #801).
+    #[must_use]
+    pub(crate) fn with_roster_feed(mut self, feed: Option<crate::auth::RosterFeed>) -> Self {
+        self.10 = feed;
+        self
     }
     /// Classify the accepted destination, including a pre-existing wildcard listener.
     pub(crate) fn for_local(&self, local: Option<std::net::IpAddr>) -> Self {
@@ -854,6 +864,7 @@ impl RemoteHosts {
         }
         Ok(())
     }
+    /// Give the plugins the authenticated host channel, including roster sync for mesh rotation.
     async fn attach(
         &self,
         runtime: &crate::plugins::PluginRuntime,
@@ -871,6 +882,11 @@ impl RemoteHosts {
                 authority: Some(host.authority.clone()),
                 listeners: None,
                 peer_routes: Some(self.peer_capability()),
+                #[cfg(all(feature = "mesh", target_os = "linux"))]
+                roster_rotation: self
+                    .10
+                    .clone()
+                    .map(|feed| crate::roster_rotation::Channel::new(feed, id)),
             });
         runtime
             .attach_node(channel.clone())
@@ -1031,6 +1047,11 @@ impl RemoteHosts {
             && let Some(host) = hosts.get_mut(&id)
         {
             self.attach(&runtime, id, host).await?;
+        }
+        if let Some(feed) = &self.10
+            && let Some(host) = hosts.get(&id)
+        {
+            tokio::spawn(sync_host_roster(host.actor.clone(), feed.clone()));
         }
         self.5.publish();
         Ok(())
@@ -1536,6 +1557,99 @@ mod cleanup_admission_tests {
     }
 }
 
+/// A roster change is larger than a plugin action may be; the sync must still reach the host.
+#[cfg(test)]
+pub(crate) mod roster_call_tests {
+    use super::*;
+    use bytes::{Buf as _, BytesMut};
+    use infraternal_protocol::{DecodeError, Frame, decode_muxed_frame, encode_muxed_frame_into};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::UnixStream;
+
+    /// A stand-in infraternal agent: answers the hello, then each call with `{}` after
+    /// reporting its action and input size.
+    pub(crate) async fn agent_peer(
+        socket: UnixStream,
+        calls: tokio::sync::mpsc::UnboundedSender<(String, usize)>,
+    ) {
+        agent_peer_with_replies(socket, calls, |_, _| b"{}").await;
+    }
+
+    /// Stand in for an embedded host that replies according to its roster state.
+    pub(crate) async fn agent_peer_with_replies(
+        mut socket: UnixStream,
+        calls: tokio::sync::mpsc::UnboundedSender<(String, usize)>,
+        mut answer: impl FnMut(&str, &[u8]) -> &'static [u8],
+    ) {
+        let mut pending = BytesMut::new();
+        let mut reply = Vec::new();
+        loop {
+            let frame = loop {
+                match decode_muxed_frame(&pending) {
+                    Ok(frame) => break frame,
+                    Err(DecodeError::Incomplete) => {
+                        if socket.read_buf(&mut pending).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                    }
+                    Err(error) => panic!("invalid fixture frame: {error:?}"),
+                }
+            };
+            let (length, stream_id) = (frame.wire_len, frame.stream_id);
+            let response = match frame.frame {
+                Frame::Hello { .. } => Some(Frame::Hello {
+                    version: 1,
+                    caps: 0,
+                    client_info: "roster-peer",
+                }),
+                Frame::Call {
+                    call_id,
+                    action_id,
+                    input_json,
+                } => {
+                    let json = answer(action_id, input_json);
+                    let _ = calls.send((action_id.to_owned(), input_json.len()));
+                    Some(Frame::Result {
+                        call_id,
+                        ok: true,
+                        json,
+                    })
+                }
+                _ => None,
+            };
+            if let Some(response) = response {
+                reply.clear();
+                encode_muxed_frame_into(stream_id, &response, &mut reply).unwrap();
+                socket.write_all(&reply).await.unwrap();
+            }
+            pending.advance(length);
+        }
+    }
+
+    /// One change is about 19 KB as base64, above the 8 KiB plugin-action cap; the call
+    /// still reaches the host's `roster.sync` and its answer comes back.
+    #[tokio::test]
+    async fn a_roster_change_over_the_action_cap_reaches_the_host() {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let (calls, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(agent_peer(peer, calls));
+        let actor = crate::embedded::EmbeddedAgent::from_test_socket(socket);
+        let input = vec![b' '; 20 * 1024];
+        assert!(input.len() > infraternal_plugin_api::MAX_ACTION_BYTES);
+        assert_eq!(
+            roster_call(&actor.downgrade(), input).await,
+            Some(b"{}".to_vec())
+        );
+        assert_eq!(
+            seen.recv().await,
+            Some(("roster.sync".to_owned(), 20 * 1024))
+        );
+        drop(actor);
+        task.abort();
+        let _ = task.await;
+    }
+}
+
 /// Distinct hosts receive FIFO admission with a finite waiting population.
 #[cfg(test)]
 mod cleanup_fairness_tests {
@@ -1591,6 +1705,176 @@ mod cleanup_fairness_tests {
         drop(admitted);
         let _next = waiting.remove(0).await.unwrap();
     }
+}
+
+/// How long a host has to answer one `roster.sync` call. A host that does not answer (an
+/// older build, or a stalled link) is left alone until it links again.
+const ROSTER_SYNC_CALL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Most `roster.sync` calls for one link: the keeper's retained history (512 changes) plus
+/// one, so a host far behind still catches up and a misbehaving one cannot loop forever.
+const ROSTER_SYNC_STEPS: usize = 513;
+
+/// Offer a host that just linked the keeper's head, then one change at a time while the host
+/// says it is behind (U5 S3, #801).
+///
+/// With equal heads this is one call carrying 108 bytes and the host answers at once without
+/// a signature check. It runs beside the link's start and never delays a terminal. The host
+/// verifies every change from its own anchor, so nothing here is trusted by it; the server can
+/// only withhold. One change per call because control JSON is capped at 32 KiB.
+///
+/// The call goes through the weak handle: [`EmbeddedAgent::call`] caps input at the 8 KiB
+/// plugin-action bound, and one change is about 19 KB as base64. The host's `roster.sync`
+/// arm takes up to `MAX_CONTROL_JSON` (32 KiB).
+async fn sync_host_roster(actor: EmbeddedAgent, feed: crate::auth::RosterFeed) {
+    let actor = actor.downgrade();
+    sync_roster_steps(&feed, |input| roster_call(&actor, input)).await;
+}
+
+/// One `roster.sync` call through `actor`, or `None` when the host did not answer in time.
+pub(crate) async fn roster_call(
+    actor: &crate::embedded::WeakEmbeddedAgent,
+    input: Vec<u8>,
+) -> Option<Vec<u8>> {
+    tokio::time::timeout(ROSTER_SYNC_CALL, actor.call("roster.sync", input))
+        .await
+        .ok()?
+        .ok()
+}
+
+/// Keep the server host's own infraternal agent on the keeper's roster (U5 S3, #801, D436):
+/// sync when the server starts, the keeper is installed, or the embedded
+/// infraternal agent is replaced. No timer. Ends with the embedded actor.
+#[cfg(target_os = "linux")]
+pub(crate) fn sync_embedded_roster(
+    agent: &EmbeddedAgent,
+    feed: crate::auth::RosterFeed,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let mut restarts = agent.restarts();
+    let mut installs = feed.installations();
+    let actor = agent.downgrade();
+    async move {
+        loop {
+            sync_embedded_once(&actor, &feed).await;
+            let changed = tokio::select! {
+                result = restarts.changed() => result,
+                result = installs.changed() => result,
+            };
+            if changed.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Admit and catch up an unanchored embedded host, or just sync its existing roster.
+#[cfg(target_os = "linux")]
+async fn sync_embedded_once(
+    actor: &crate::embedded::WeakEmbeddedAgent,
+    feed: &crate::auth::RosterFeed,
+) {
+    let Some(head) = feed.head().await else {
+        return;
+    };
+    let (_, reply) =
+        sync_roster_position(feed, head, None, |input| roster_call(actor, input)).await;
+    if reply
+        .as_ref()
+        .and_then(|reply| reply.get("head"))
+        .is_some_and(serde_json::Value::is_null)
+        && admit_embedded_genesis(actor, feed).await
+    {
+        sync_roster_steps(feed, |input| roster_call(actor, input)).await;
+    }
+}
+
+/// Offer only the keeper's signed generation zero over the server's inherited socket.
+#[cfg(target_os = "linux")]
+pub(crate) async fn admit_embedded_genesis(
+    actor: &crate::embedded::WeakEmbeddedAgent,
+    feed: &crate::auth::RosterFeed,
+) -> bool {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let Some((pin, genesis)) = feed.genesis_for_admission().await else {
+        return false;
+    };
+    let head = infraternal_roster::HeadTuple {
+        deployment: pin.deployment,
+        generation: 0,
+        digest: pin.digest,
+    };
+    let Ok(input) = serde_json::to_vec(&serde_json::json!({
+        "head": STANDARD.encode(head.to_bytes()),
+        "genesis": STANDARD.encode(genesis),
+    })) else {
+        return false;
+    };
+    if input.len() > infraternal_plugin_api::channel::MAX_CONTROL_JSON {
+        return false;
+    }
+    matches!(
+        tokio::time::timeout(ROSTER_SYNC_CALL, actor.call("roster.genesis_admit", input)).await,
+        Ok(Ok(_))
+    )
+}
+
+/// The loop behind [`sync_host_roster`], with the host call passed in so tests can stand in
+/// for a host. `call` sends one `roster.sync` input and returns the reply, or `None` when the
+/// host did not answer. Returns how many calls were made.
+pub(crate) async fn sync_roster_steps<F, Fut>(feed: &crate::auth::RosterFeed, call: F) -> usize
+where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = Option<Vec<u8>>>,
+{
+    let Some(head) = feed.head().await else {
+        return 0;
+    };
+    sync_roster_position(feed, head, None, call).await.0
+}
+
+/// Offer one target head and return the final reply. A rotation preflight may
+/// request one proposal when the host reaches that same verified head.
+pub(crate) async fn sync_roster_position<F, Fut>(
+    feed: &crate::auth::RosterFeed,
+    head: infraternal_roster::HeadTuple,
+    rotation: Option<serde_json::Value>,
+    mut call: F,
+) -> (usize, Option<serde_json::Value>)
+where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = Option<Vec<u8>>>,
+{
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let head = STANDARD.encode(head.to_bytes());
+    let mut change: Option<Vec<u8>> = None;
+    let mut calls = 0;
+    while calls < ROSTER_SYNC_STEPS {
+        let mut input = serde_json::json!({
+            "head": head,
+            "change": change.as_deref().map(|bytes| STANDARD.encode(bytes)),
+        });
+        if let Some(rotation) = &rotation {
+            input["rotation"] = rotation.clone();
+        }
+        let Ok(input) = serde_json::to_vec(&input) else {
+            break;
+        };
+        calls += 1;
+        let Some(reply) = call(input).await else {
+            break;
+        };
+        let Ok(reply) = serde_json::from_slice::<serde_json::Value>(&reply) else {
+            break;
+        };
+        let Some(after) = reply.get("after").and_then(serde_json::Value::as_u64) else {
+            return (calls, Some(reply));
+        };
+        change = feed.change_after(after).await;
+        if change.is_none() {
+            break;
+        }
+    }
+    (calls, None)
 }
 
 /// Tell connected infraternal agents where the server lives after a move starts or ends (D478,

@@ -1310,6 +1310,53 @@ async fn execute(
             auth.roster_page(cookie(headers)?, body(value)?, now)
                 .await?
         }
+        #[cfg(feature = "remote")]
+        "roster-genesis-start" => {
+            let _: Empty = body(value)?;
+            auth.roster_genesis_start(cookie(headers)?, now).await?
+        }
+        #[cfg(feature = "remote")]
+        "roster-genesis-finish" => {
+            auth.roster_genesis_finish(cookie(headers)?, body(value)?, now)
+                .await?
+        }
+        #[cfg(feature = "remote")]
+        "roster-joined" => {
+            let _: Empty = body(value)?;
+            let session = auth.session(cookie(headers)?, now).await?;
+            if !session.people_admin {
+                return Err(Error::Denied);
+            }
+            let mut tx = auth.pool.begin().await?;
+            let joined = super::roster_joined::unread(&mut tx, &session.user_id, now).await?;
+            tx.commit().await?;
+            json!({ "joined": joined })
+        }
+        #[cfg(feature = "remote")]
+        "roster-joined-dismiss" => {
+            let target: super::roster_joined::DismissJoined = body(value)?;
+            let session = auth.session(cookie(headers)?, now).await?;
+            if !session.people_admin {
+                return Err(Error::Denied);
+            }
+            let mut tx = infraternal_plugin_api::storage::begin_immediate(&auth.pool).await?;
+            super::require_live_session_tx(
+                &mut tx,
+                &super::hash(cookie(headers)?),
+                &session.user_id,
+                now,
+            )
+            .await?;
+            let changed =
+                super::roster_joined::dismiss(&mut tx, &session.user_id, &target, now).await?;
+            tx.commit().await?;
+            json!({ "dismissed": changed })
+        }
+        #[cfg(feature = "remote")]
+        "roster-signer-save" => {
+            auth.save_roster_signer(cookie(headers)?, body(value)?, now)
+                .await?
+        }
         "roster-anchor-save" => {
             auth.save_roster_anchor(cookie(headers)?, body(value)?, now)
                 .await?;

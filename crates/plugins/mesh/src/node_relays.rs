@@ -370,6 +370,8 @@ struct State {
     /// names get host DNS. Linux owes this as `pending_relays` instead.
     #[cfg(not(all(target_os = "linux", feature = "mesh-dns")))]
     left_own: Option<RelayEntry>,
+    /// The agent's signed relay authorization, when this manager serves an enrolled node.
+    role_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     paths: Option<Paths>,
     /// A mesh-down pool that must finish closing before any new drivers can start.
     retiring_paths: Option<Arc<RelayPaths>>,
@@ -718,6 +720,17 @@ impl SetListOutcome {
 }
 
 impl RelayManager {
+    /// Require the host's current signed role before accepting new serve requests.
+    pub(super) fn require_role(&self, allowed: Arc<dyn Fn() -> bool + Send + Sync>) {
+        lock(&self.state).role_check = Some(allowed);
+    }
+
+    /// Drop the serving transports while leaving the host's outbound relay paths intact.
+    pub(super) fn revoke_role(&self) {
+        let role = lock(&self.state).role.take();
+        drop(role);
+    }
+
     /// A manager for `owner`'s node that starts from the relay list saved last (D285).
     pub(super) fn new(owner: Arc<SharedOwner>, saved: &RelayList) -> Arc<Self> {
         // Tests: take the protected-list guard before the first write below. Taken after it,
@@ -1356,12 +1369,21 @@ impl RelayManager {
             }
             return SetListOutcome::unchanged();
         };
+        let mut state = lock(&self.state);
+        if state.role_check.as_ref().is_some_and(|allowed| !allowed()) {
+            let role = state.role.take();
+            drop(state);
+            drop(role);
+            return SetListOutcome {
+                accepted: false,
+                ..SetListOutcome::unchanged()
+            };
+        }
         let revoked: HashSet<HostId> = serve
             .revoked
             .iter()
             .filter_map(|host| HostId::parse(host))
             .collect();
-        let mut state = lock(&self.state);
         if let Some(role) = state.role.as_mut()
             && role.name == serve.name
             && role.port == serve.port
@@ -1413,11 +1435,13 @@ impl RelayManager {
         let revoked = Arc::new(RwLock::new(revoked));
         let admission: Admission = {
             let revoked = revoked.clone();
+            let allowed = state.role_check.clone();
             Arc::new(move |host| {
-                !revoked
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .contains(&host)
+                allowed.as_ref().is_none_or(|allowed| allowed())
+                    && !revoked
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .contains(&host)
             })
         };
         let Some(runtime) = self.handle() else {
@@ -3136,6 +3160,8 @@ mod tests {
             node: None,
             path: None,
             restore_failed: false,
+            #[cfg(target_os = "linux")]
+            peer_gate: None,
             applying: None,
         }));
         let list = RelayList {
@@ -3354,6 +3380,8 @@ mod tests {
             node: None,
             path: None,
             restore_failed: false,
+            #[cfg(target_os = "linux")]
+            peer_gate: None,
             applying: None,
         }));
         let list = RelayList {
@@ -3440,6 +3468,40 @@ mod tests {
         assert_eq!(specs[3].name, "relay-4.example.org");
     }
 
+    /// The coordinator's serve parameters cannot override the host's signed role.
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn a_relay_serve_request_needs_the_signed_host_role() {
+        use infraternal_plugin_relay::testing::{Authority, Purpose};
+        const NAME: &str = "relay.example.org";
+        let mut ca = Authority::new();
+        let (leaf, key) = ca.issue_pem(Purpose::Relay(NAME));
+        let owner = Arc::new(SharedOwner::new(Owner {
+            node: None,
+            path: None,
+            restore_failed: false,
+            #[cfg(target_os = "linux")]
+            peer_gate: None,
+            applying: None,
+        }));
+        let manager = RelayManager::new(owner, &RelayList::default());
+        manager.require_role(Arc::new(|| false));
+        let list = RelayList {
+            relays: Vec::new(),
+            serve: Some(crate::relay_list::ServeRelay {
+                websocket: false,
+                name: NAME.into(),
+                port: 0,
+                leaf: format!("{leaf}{key}"),
+                roots: vec![ca.pem()],
+                revoked: Vec::new(),
+            }),
+        };
+        let outcome = manager.set_role(&list, None);
+        assert!(!outcome.accepted);
+        assert!(lock(&manager.state).role.is_none());
+    }
+
     /// A relay role whose UDP port is taken says why in its outcome, so the coordinator can
     /// put the cause in the server's journal (#580).
     #[cfg(feature = "test-support")]
@@ -3457,6 +3519,8 @@ mod tests {
             node: None,
             path: None,
             restore_failed: false,
+            #[cfg(target_os = "linux")]
+            peer_gate: None,
             applying: None,
         }));
         let manager = RelayManager::new(owner, &RelayList::default());
@@ -3501,6 +3565,8 @@ mod tests {
             node: None,
             path: None,
             restore_failed: false,
+            #[cfg(target_os = "linux")]
+            peer_gate: None,
             applying: None,
         }));
         let manager = RelayManager::new(owner, &RelayList::default());
@@ -3625,6 +3691,8 @@ mod mesh_down_review_tests {
             node: None,
             path: None,
             restore_failed: false,
+            #[cfg(target_os = "linux")]
+            peer_gate: None,
             applying: None,
         }));
         let manager = RelayManager::new(owner, &RelayList::default());
@@ -3650,6 +3718,8 @@ mod mesh_down_review_tests {
             node: None,
             path: None,
             restore_failed: false,
+            #[cfg(target_os = "linux")]
+            peer_gate: None,
             applying: None,
         }));
         let manager = RelayManager::new(owner, &RelayList::default());

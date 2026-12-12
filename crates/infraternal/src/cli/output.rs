@@ -1962,6 +1962,9 @@ mod tests {
     /// fixture that reflects the data they actually return.
     fn sample_data(command: &str) -> serde_json::Value {
         match command {
+            "server roster regenesis" => json!({
+                "moved_to": "/var/lib/infraternal/roster-keeper.regenesis-20270115-101500"
+            }),
             "server mesh status" => json!({
                 "running": true,
                 "public_key_fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"

@@ -16,7 +16,7 @@ native-streams = ["infraternal-plugin-api/native-streams", "infraternal-link/nat
 desktop = ["native-streams", "dep:infraternal-plugin-desktop", "infraternal-shim/desktop-user"]
 # Linux log sources and the SQLite logs role are part of the mesh-enabled build.
 logs = ["dep:infraternal-plugin-logs"]
-remote = ["infraternal-plugin-api/native-wire", "infraternal-plugin-api/tls-roots", "infraternal-plugin-api/name-lookup", "dep:infraternal-plugin-remote", "infraternal-plugin-remote/agent", "infraternal-link/quic", "infraternal-link/public-https-tls12", "dep:openssl", "dep:tokio-openssl", "dep:quinn", "dep:tokio-tungstenite", "dep:futures-util", "dep:base64", "dep:url", "dep:zeroize", "dep:infraternal-browser-peer", "dep:infraternal-sig"]
+remote = ["infraternal-plugin-api/native-wire", "infraternal-plugin-api/tls-roots", "infraternal-plugin-api/name-lookup", "dep:infraternal-plugin-remote", "infraternal-plugin-remote/agent", "infraternal-link/quic", "infraternal-link/public-https-tls12", "dep:openssl", "dep:tokio-openssl", "dep:quinn", "dep:tokio-tungstenite", "dep:futures-util", "dep:base64", "dep:url", "dep:zeroize", "dep:infraternal-browser-peer", "dep:infraternal-sig", "dep:infraternal-roster"]
 # TEST ONLY, never in a shipped build (#893). The embedded `--fd` link also serves browser mesh
 # peers, so the real-binary terminal oracles can reach a shell over the private path the way a
 # browser does (scripts/agent_fixture.py, infraternal-test-support's `fd_browser_peer`). It opens
@@ -67,6 +67,8 @@ zeroize = { workspace = true, optional = true }
 # The browser mesh peer's tunnel, post-quantum responder and node identity key (#580, D434).
 # Pure Rust (D457): the browser build of the same crate has no C compiler either.
 infraternal-browser-peer = { workspace = true, optional = true }
+# The host's verified roster and signed role statements (#801 U5), without the keeper database.
+infraternal-roster = { path = "../infraternal-roster", version = "0.1.0", default-features = false, optional = true }
 infraternal-sig = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -98,6 +100,8 @@ workspace = true
 
 [dev-dependencies]
 infraternal-test-support.workspace = true
+# Rotation fixtures order real proposals. Shipping agents only verify the roster.
+infraternal-roster = { path = "../infraternal-roster", version = "0.1.0", default-features = false, features = ["keeper"] }
 # Names the link tests make up, so they can say which address family answers late.
 infraternal-plugin-api = { workspace = true, features = ["test-resolver", "direct-lane"] }
 # Frozen extension vectors remain covered without adding them to shipping terminals.

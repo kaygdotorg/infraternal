@@ -524,6 +524,17 @@ fn an_origin_that_prefixes_another_does_not_shadow_it() {
     );
 }
 
+/// A default HTTPS origin cannot shadow an accepted origin on another port.
+#[test]
+fn a_prefix_origin_does_not_shadow_a_configured_port() {
+    let parsed = parse_link(
+        "https://a.example:8443/#join=AbCdEfGhIjKlMnOp&k=oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8",
+        &["https://a.example", "https://a.example:8443"],
+    )
+    .unwrap();
+    assert_eq!(parsed.user_code, "AbCdEfGhIjKlMnOp");
+}
+
 /// Secrets and tags of the wrong length are refused, and a secret never
 /// shows in debug output.
 #[test]

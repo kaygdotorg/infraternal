@@ -42,6 +42,9 @@ openssl = { workspace = true, optional = true }
 qrcodegen = { version = "1.8.0", optional = true }
 tokio-openssl = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
+# The join link's shared core: the secret, the link text, the tags and the proposal checks
+# (#801, D498). Only `up` link mode needs it.
+infraternal-roster = { path = "../infraternal-roster", version = "0.1.0", default-features = false, optional = true }
 zeroize = { workspace = true, optional = true }
 uuid.workspace = true
 
@@ -103,6 +106,7 @@ remote = [
     "dep:tokio-openssl",
     "dep:tokio-tungstenite",
     "dep:url",
+    "dep:infraternal-roster",
     "dep:infraternal-sign-in",
     "dep:zeroize",
 ]
@@ -135,6 +139,10 @@ workspace = true
 [dev-dependencies]
 # `fd-browser-peer`: the test stand-in browser the real-binary terminal oracles drive (#893).
 infraternal-test-support = { workspace = true, features = ["fd-browser-peer"] }
+# The server host's agent speaks the real wire and signs a real genesis record (#801 U5).
+infraternal-protocol.workspace = true
+infraternal-roster = { path = "../infraternal-roster", version = "0.1.0", default-features = false }
+base64.workspace = true
 # Throwaway composite release keys for restart and adopt fixtures (#823).
 infraternal-sig = { workspace = true, features = ["test-support"] }
 # Names the join test makes up, so it can say which address family answers late.

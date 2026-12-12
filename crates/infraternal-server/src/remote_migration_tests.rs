@@ -1202,6 +1202,17 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
     ] {
         expected.push(("index".into(), index.into()));
     }
+    // The signed roster's genesis (#801 U5): the kept deployment and keeper, the re-genesis
+    // marker, and which hosts joined it and which admins have seen that.
+    for table in [
+        "roster_genesis_deployment",
+        "roster_regenesis_requested",
+        "roster_joined",
+        "roster_joined_seen",
+    ] {
+        expected.push(("table".into(), table.into()));
+    }
+    expected.push(("index".into(), "roster_joined_at".into()));
     expected.sort();
     assert_eq!(
         schema_objects(&pool).await,

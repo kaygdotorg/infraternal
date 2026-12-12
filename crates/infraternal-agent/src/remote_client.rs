@@ -255,6 +255,8 @@ async fn ensure_service(
                 "plugin-service-start",
                 crate::plugin_control::Service::start_retained(
                     state,
+                    #[cfg(feature = "mesh")]
+                    crate::browser_peers::mesh_home(state)?,
                     installation,
                     &mut *lifetime.lock().await,
                     #[cfg(all(feature = "mesh", target_os = "linux"))]
@@ -353,7 +355,10 @@ async fn run_inner(
     #[cfg(all(feature = "mesh", any(target_os = "linux", target_os = "macos")))]
     if let Ok(path) = crate::sessions::state_path(state.clone()) {
         // Check the machine binding before transport, including recovery, so the link
-        // supervisor cannot turn a persistent configuration error into reconnects.
+        // supervisor cannot turn a persistent configuration error into reconnects. The mesh
+        // files live in the data folder on Linux hosts (#801 U5 S3, `mesh_home`).
+        #[cfg(target_os = "linux")]
+        let path = crate::browser_peers::mesh_home(&path)?;
         tokio::task::spawn_blocking(move || {
             infraternal_plugin_mesh::node::Node::check_enrolled_machine(&path)
         })

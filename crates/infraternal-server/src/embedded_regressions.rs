@@ -1319,9 +1319,13 @@ async fn child_spawn_hands_off_the_coordinator_hostname() {
     std::fs::write(&child, b"#!/bin/bash\nprintf '%s\\n' \"$@\" >&\"$3\"\n").unwrap();
     std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    let (mut channel, pid) =
-        spawn_socketpair_agent_with_mesh_state(&child, Some(&folder), Some("coordinator.example"))
-            .unwrap();
+    let (mut channel, pid) = spawn_socketpair_agent_with_mesh_state(
+        &child,
+        Some(&folder),
+        None,
+        Some("coordinator.example"),
+    )
+    .unwrap();
     let mut observed = String::new();
     let result = tokio::time::timeout(
         Duration::from_secs(2),
@@ -1338,6 +1342,48 @@ async fn child_spawn_hands_off_the_coordinator_hostname() {
             .collect::<Vec<_>>()
             .ends_with(&["--mesh-server-host", "coordinator.example"])
     );
+}
+
+/// The server host's identity folder and installation ID reach the child as arguments, and
+/// nothing else about its identity does (U5, #801, D436).
+#[cfg(unix)]
+#[tokio::test]
+async fn child_spawn_hands_off_the_server_host_identity() {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    let folder = std::env::temp_dir().join(format!("embedded-id-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&folder)
+        .unwrap();
+    let child = folder.join("agent");
+    std::fs::write(&child, b"#!/bin/bash\nprintf '%s\\n' \"$@\" >&\"$3\"\n").unwrap();
+    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let identity = crate::server_host::ServerHost {
+        data: folder.join("host"),
+        installation: uuid::Uuid::from_u128(0x0123_4567_89ab_4def_8123_4567_89ab_cdef),
+    };
+
+    let (mut channel, pid) =
+        spawn_socketpair_agent_with_mesh_state(&child, Some(&folder), Some(&identity), None)
+            .unwrap();
+    let mut observed = String::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::io::AsyncReadExt::read_to_string(&mut channel, &mut observed),
+    )
+    .await;
+    stop_child(pid.unwrap()).await;
+    std::fs::remove_dir_all(&folder).unwrap();
+
+    result.unwrap().unwrap();
+    let data = identity.data.to_string_lossy().into_owned();
+    assert!(observed.lines().collect::<Vec<_>>().ends_with(&[
+        "--identity-data",
+        data.as_str(),
+        "--installation",
+        "01234567-89ab-4def-8123-456789abcdef",
+    ]));
 }
 
 /// The embedded child gets its control socket and fresh stdin, with no extra handle.

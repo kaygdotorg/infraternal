@@ -943,6 +943,8 @@ async fn mesh_transport_real_namespaces_preserve_the_terminal() {
             authority: None,
             listeners: Some(hosts.clone()),
             peer_routes: None,
+            #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
+            roster_rotation: None,
         }))
         .await
         .unwrap();

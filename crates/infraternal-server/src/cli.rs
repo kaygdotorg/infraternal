@@ -55,6 +55,11 @@ pub fn plugin() -> PluginDefinition {
             .actions
             .push(infraternal_plugin_remote::cli::restart_action());
         plugin.actions.push(server_mesh_status_action());
+        plugin = plugin.with_group(
+            "server roster",
+            "Start the signed roster over after the only admin lost every passkey.",
+        );
+        plugin.actions.push(server_roster_regenesis_action());
     }
     #[cfg(all(feature = "release", feature = "mesh"))]
     {
@@ -288,6 +293,61 @@ fn server_mesh_status_action() -> ActionDefinition {
     .with_example(
         "server mesh status --data /var/lib/infraternal --json",
         "Read the running server's public Mesh fingerprint.",
+    )
+}
+
+/// Define the operator's command for a deliberate roster re-genesis (#801 U5, owner R1 (a)).
+#[cfg(all(feature = "cli-plugin", feature = "remote"))]
+fn server_roster_regenesis_action() -> ActionDefinition {
+    let data = JsonSchema::object(
+        [(
+            "moved_to".to_owned(),
+            JsonSchema::string("Where the old keeper folder was moved; empty when there was none."),
+        )],
+        ["moved_to".to_owned()],
+    );
+    ActionDefinition::new(
+        ["server", "roster", "regenesis"],
+        "Start the signed roster over at the next admin sign-in.",
+        "Use this only when the server's only admin lost every passkey and recovered the account, so nobody can sign roster changes any more.",
+        [
+            "Stop the server's service first. The command refuses while the server answers its control socket.",
+            "Run it as root on the server host, with --data for the server's data folder.",
+            "Run it with --dry-run first: it checks everything and shows where the keeper folder would go, changing nothing.",
+            "Then run it with --yes. It moves the roster keeper folder aside with the date in its name, and never deletes it.",
+            "Start the server and sign in as an admin: a new roster is made. Then run infraternal up --rejoin on each other host.",
+        ],
+        // Both flags are read by the command itself (`roster_regenesis_cli`): without either,
+        // it changes nothing and asks for the dry run first.
+        JsonSchema::object(
+            [
+                (
+                    "dry_run".to_owned(),
+                    JsonSchema::boolean("Check everything and show what would move; change nothing."),
+                ),
+                (
+                    "yes".to_owned(),
+                    JsonSchema::boolean("Start the roster over, after you reviewed the dry run."),
+                ),
+            ],
+            [],
+        ),
+        JsonSchema::command_result_with(data),
+        ActionContract::new(
+            ActionTarget::Global,
+            ActionEffect::Destructive,
+            "server.roster.regenesis",
+            DryRun::Required,
+        ),
+    )
+    .with_cli_handler(CliHandler::ServerRosterRegenesis)
+    .with_example(
+        "server roster regenesis --data /var/lib/infraternal --dry-run",
+        "Check a stopped server and see where its keeper folder would go.",
+    )
+    .with_example(
+        "server roster regenesis --data /var/lib/infraternal --yes",
+        "Start the roster over on a stopped server, after the dry run.",
     )
 }
 

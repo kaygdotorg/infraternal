@@ -191,6 +191,7 @@ distinct.
 | `infraternal/host/capability/v1` | context | capability report |
 | `infraternal/host/role-status/v1` | context | role status |
 | `infraternal/secrets/save-receipt/v1` | context | save receipt |
+| `infraternal/roster/signer-wrap/v1` | KDF info and AEAD data | a person's roster signer seed wrapped under one passkey's PRF output (Q5 (c), #801 lane h; added 2026-12-10, coordinator approved) |
 | `infraternal/secrets/write/v2`, `infraternal/secrets/delete/v2` | context | **reserved for JSEC-PQFIX** composite write and delete proofs (v1 is the Ed25519 form it replaces) |
 
 ## 8. Vectors

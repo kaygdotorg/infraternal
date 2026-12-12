@@ -431,6 +431,8 @@ pub enum CliHandler {
     ServerRestart,
     /// Read the running server's public Mesh identity through its owner-only control socket.
     ServerMeshStatus,
+    /// Ask for a deliberate roster re-genesis on a stopped server (#801 U5, owner R1 (a)).
+    ServerRosterRegenesis,
     /// List, approve or revoke subnet routes on the running server through its control socket (D400).
     ServerMeshRoutes,
     /// List and change publish node assignments through the running server's private control socket.

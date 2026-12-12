@@ -174,6 +174,9 @@ mod remote_inventory;
 mod remote_link_refusals;
 #[cfg(feature = "remote")]
 pub use infraternal_plugin_remote::inventory::decode_list as decode_host_inventory;
+/// Today's hosts and roles gathered for the roster genesis offer (#801 U5).
+#[cfg(feature = "remote")]
+mod genesis_inventory;
 /// The grant key that signs node permissions (D416, #580).
 #[cfg(feature = "remote")]
 mod grant_key;
@@ -209,9 +212,17 @@ mod remote_startup;
 /// A root upgrade's successor lane and its outboxes (D376, #399).
 #[cfg(feature = "remote")]
 mod remote_successor;
+/// `infraternal server roster regenesis`: a deliberate roster re-genesis (#801 U5, R1 (a)).
+#[cfg(feature = "remote")]
+pub mod roster_regenesis;
+/// Authenticated roster sync at Linux mesh rotation boundaries.
+#[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
+mod roster_rotation;
 mod runtime;
 /// Bounds the unsent data in each browser socket's kernel buffer (`TCP_NOTSENT_LOWAT`, #146).
 mod send_queue;
+/// The server's own host as a roster host: its installation ID and identity folder (U5, #801).
+mod server_host;
 /// The server's short-lived, rotating leg-B TLS leaf (#559).
 #[cfg(feature = "remote")]
 mod server_leaf;

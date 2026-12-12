@@ -554,7 +554,8 @@ async fn remote_router(
 > {
     let hosts = crate::remote_runtime::RemoteHosts::from_source(
         enrollment.as_ref().map(|service| service.source.clone()),
-    );
+    )
+    .with_roster_feed(auth.roster_feed());
     let mut enrollment_store = crate::enrollment::EnrollmentStore::new(pool.clone());
     enrollment_store.2 = hosts.5.clone();
     enrollment_store.set_auth(auth.clone());
@@ -818,6 +819,8 @@ async fn build_router_core(
             .join("mesh")
             .join(infraternal_plugin_mesh::relay_list::STREAM_SOCKET)
     });
+    #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
+    let mut server_roster_id = None;
     let agent = if let Some(agent) = supplied_agent {
         agent
     } else {
@@ -887,11 +890,33 @@ async fn build_router_core(
                 );
                 ServerError::InvalidConfiguration
             })?;
-            EmbeddedAgent::spawn_for_server(executable, Some(mesh_state), home_host.clone())
+            // The server's host is a roster host like any other (U5, #801, D436, K1): a durable
+            // installation ID and identity folder in the server's data, handed to the child.
+            let data = config.data_dir.clone();
+            let identity = tokio::task::spawn_blocking(move || crate::server_host::open(&data))
+                .await
+                .map_err(|_| ServerError::InvalidConfiguration)?
+                .map_err(|error| {
+                    tracing::error!(
+                        error_kind = ?error.kind(),
+                        "the server host's identity folder could not be opened"
+                    );
+                    ServerError::InvalidConfiguration
+                })?;
+            #[cfg(all(feature = "mesh", feature = "remote"))]
+            {
+                server_roster_id = Some(identity.installation);
+            }
+            EmbeddedAgent::spawn_for_server(
+                executable,
+                Some(mesh_state),
+                Some(identity),
+                home_host.clone(),
+            )
         }
         #[cfg(not(target_os = "linux"))]
         {
-            EmbeddedAgent::spawn_for_server(executable, None, home_host.clone())
+            EmbeddedAgent::spawn_for_server(executable, None, None, home_host.clone())
         }
     };
     #[cfg(feature = "remote")]
@@ -905,6 +930,25 @@ async fn build_router_core(
         relay_socket,
     )
     .await?;
+    // The genesis ceremony asks the server host's own infraternal agent, and no remote host,
+    // for its record when an admin signs in with no roster yet (#801 U5, join link §9 (b)).
+    #[cfg(feature = "remote")]
+    crate::genesis_inventory::HostInventory {
+        pool: pool.clone(),
+        server_host: agent.clone(),
+        // The embedded agent runs the relay only on Linux (`relay_role::enabled`).
+        #[cfg(all(feature = "mesh", target_os = "linux"))]
+        relay: crate::relay_role::enabled(),
+        #[cfg(not(all(feature = "mesh", target_os = "linux")))]
+        relay: false,
+    }
+    .install(&auth);
+    // The server host's own infraternal agent verifies the roster like any linked host (U5 S3,
+    // #801, D436): now, after genesis installs the keeper, and after an agent restart.
+    #[cfg(all(feature = "remote", target_os = "linux"))]
+    if let Some(feed) = auth.roster_feed() {
+        tokio::spawn(crate::remote_runtime::sync_embedded_roster(&agent, feed));
+    }
     #[cfg(feature = "remote")]
     let auth_api_issuer = issuer.clone();
     // A root upgrade's endpoints (D376, #399) share the issuer, the host
@@ -1024,6 +1068,11 @@ async fn build_router_core(
                 listeners: Some(hosts.clone()),
                 #[cfg(feature = "remote")]
                 peer_routes: None,
+                #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
+                roster_rotation: auth
+                    .roster_feed()
+                    .zip(server_roster_id)
+                    .map(|(feed, id)| crate::roster_rotation::Channel::new(feed, id)),
             }))
             .await
             .map_err(|_| ServerError::InvalidConfiguration)?;

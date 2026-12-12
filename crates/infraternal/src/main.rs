@@ -19,6 +19,9 @@ mod host_remove;
 mod mcp;
 #[cfg(feature = "release")]
 mod release_cli;
+/// `infraternal server roster regenesis`: a deliberate roster re-genesis (#801 U5, R1 (a)).
+#[cfg(all(feature = "plugin-server", feature = "remote"))]
+mod roster_regenesis_cli;
 /// `infraternal server update adopt`: move an existing server onto the boot pointer (#211 S6).
 #[cfg(all(feature = "release", feature = "remote", target_os = "linux"))]
 mod server_adopt;
@@ -84,6 +87,9 @@ mod trusted_program;
 mod uninstall;
 #[cfg(machine_up)]
 mod up;
+/// Link mode for `up`: the join link's secret, link text, QR code and refusals (#801, D498).
+#[cfg(machine_up)]
+mod up_link;
 
 #[cfg(feature = "plugin-server")]
 mod install;
@@ -596,6 +602,7 @@ fn dispatch_action(
         CliHandler::RemoteAgent
         | CliHandler::ServerRestart
         | CliHandler::ServerMeshStatus
+        | CliHandler::ServerRosterRegenesis
         | CliHandler::PublishNode
         | CliHandler::ServerMeshRoutes
         | CliHandler::RemoveHost
@@ -3976,6 +3983,18 @@ fn run_operator_action(action: &ActionDefinition, matches: &ArgMatches, json: bo
             CliHandler::ServerMeshRoutes | CliHandler::PublishNode
         ) {
             return server_mesh_routes_cli::run(action, matches, json);
+        }
+        #[cfg(all(feature = "plugin-server", feature = "remote"))]
+        if action.cli_handler == CliHandler::ServerRosterRegenesis {
+            let data = server_data_directory(
+                matches.get_one::<String>("data").map(String::as_str),
+                infraternal_status::Roots::detect,
+            );
+            let step = roster_regenesis_cli::Step::from_flags(
+                matches.get_flag("dry_run"),
+                matches.get_flag("yes"),
+            );
+            return roster_regenesis_cli::run(&data, step, json);
         }
         #[cfg(all(feature = "plugin-server", feature = "remote"))]
         if action.cli_handler == CliHandler::ServerMeshStatus {

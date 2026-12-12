@@ -814,6 +814,31 @@ def seed_synthetic_data(conn: sqlite3.Connection) -> None:
             "INSERT INTO server_move_hosts(move_id, host_id, confirmed_at) VALUES (?, ?, ?)",
             (uuid_str(950), b"\x03" * 16, T0 + 720),
         )
+    if "roster_regenesis_requested" in table_names(conn):
+        # An operator's re-genesis request (#801 U5, R1 (a)) whose reset already ran.
+        conn.execute(
+            "INSERT INTO roster_regenesis_requested(singleton, requested_at, reset_done) VALUES (1, ?, 1)",
+            (T0 + 880,),
+        )
+    if "roster_genesis_deployment" in table_names(conn):
+        # The deployment the first roster genesis attempt chose (#801 U5).
+        conn.execute(
+            "INSERT INTO roster_genesis_deployment(singleton, deployment, keeper_delegation, "
+            "keeper_seed, chosen_at) VALUES (1, ?, ?, ?, ?)",
+            (blob32(960), bytes([961 & 0xFF]) * 16, blob32(962) * 2, T0 + 890),
+        )
+    if "roster_joined" in table_names(conn):
+        # One "<host> joined" note from a roster genesis (#801 U5), dismissed by the owner.
+        conn.execute(
+            "INSERT INTO roster_joined(installation_id, generation, source, joined_at) "
+            "VALUES (?, ?, ?, ?)",
+            (b"\x03" * 16, 0, 1, T0 + 900),
+        )
+        conn.execute(
+            "INSERT INTO roster_joined_seen(user_id, installation_id, generation, seen_at) "
+            "VALUES (?, ?, ?, ?)",
+            ("u-owner", b"\x03" * 16, 0, T0 + 910),
+        )
     conn.commit()
 
 

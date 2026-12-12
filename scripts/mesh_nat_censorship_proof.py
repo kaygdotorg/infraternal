@@ -61,7 +61,11 @@ through the test-only `INFRATERNAL_TEST_RELAY_HOST_LEAF` hook (so the binary und
 built with `infraternal-plugin-mesh/test-support`). Their relay manager relays a pair that has
 no handshake 5.5 s after its configuration was installed. Each row records whether the pair
 went direct or through the relay, why, and what the relay counted. `--relay-fixture` names the
-`relay_fixture` example that issues the certificates. To enable TCP 443 too,
+`relay_fixture` example that issues the certificates. A host serves the relay role only while
+its own verified roster tags it `relay` (D491), so the relay node starts with an identity folder,
+is first asked to serve without a roster (and must be refused), then admits a one-host genesis
+from the `roster_genesis_fixture` example (`--roster-genesis-fixture`) that gives it the tag,
+and only then serves. To enable TCP 443 too,
 build the CLI with `mesh-transport-proof` and pass the server's
 `mesh_relay_https_fixture` example as `--relay-https-fixture`. The example serves
 the app's HTTPS route on the fixture core with no route to the host network.
@@ -2001,6 +2005,7 @@ def run_relay_profile(
     direct_cut_phase_ms: int | None = None,
     direct_case: str = "one-sided",
     measure_idle: bool = True,
+    genesis_fixture: str | None = None,
 ) -> dict[str, object]:
     """The relay model: candidates plus a relay node on the public core (module docs)."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -2029,7 +2034,7 @@ def run_relay_profile(
                 drop_data=direct_case == "restart-linked-handoff",
             )
             replacement = {"relays": [{"name": name, "port": port, "addresses": [SERVER_ADDRESS]}]}
-        relay = BinaryNode(binary, scratch, topology.node_pid["S"])
+        relay = BinaryNode(binary, scratch, topology.node_pid["S"], identity=True)
         nodes.append(relay)
         leaf = certificates["relays"][RELAY_NAME]
         if relay_https_fixture:
@@ -2043,9 +2048,16 @@ def run_relay_profile(
             )
             served = {"serving": original_port}
         else:
-            served = relay.call("mesh.relays", {"serve": {
+            serve = {"serve": {
                 "name": RELAY_NAME, "port": RELAY_PORT, "leaf": leaf["cert"] + leaf["key"],
-                "roots": [certificates["ca"]], "websocket": bool(relay_https_fixture)}})
+                "roots": [certificates["ca"]], "websocket": bool(relay_https_fixture)}}
+            # A coordinator's push alone never starts the role (D491): without a roster that
+            # tags this host `relay`, the same request is refused and nothing listens.
+            refused = relay.call("mesh.relays", serve)
+            row["relay_refused_without_role"] = refused
+            assert refused.get("accepted") is False and not refused.get("serving"), refused
+            relay.admit_genesis(genesis_fixture, ["relay"])
+            served = relay.until_accepted("mesh.relays", serve, FUNCTIONAL_EVENT_TIMEOUT_SECONDS)
         row["relay_served"] = served
         assert served.get("serving"), served
         if relay_https_fixture:
@@ -2254,6 +2266,7 @@ def run_profile(
     direct_cut_phase_ms: int | None = None,
     direct_case: str = "one-sided",
     measure_idle: bool = True,
+    genesis_fixture: str | None = None,
 ) -> dict[str, object]:
     """Build the network, start both nodes, connect them as production would, and measure."""
     if model == "product":
@@ -2261,7 +2274,7 @@ def run_profile(
     if model == "relay":
         return run_relay_profile(scenario, binary, coordinator_path, scratch, relay_fixture,
                                  relay_https_fixture, block_quic_relay, cut_phase_ms,
-                                 direct_cut_phase_ms, direct_case, measure_idle)
+                                 direct_cut_phase_ms, direct_case, measure_idle, genesis_fixture)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from mesh_agent_fixture import BinaryNode, CoordinatorFixture
 
@@ -2371,7 +2384,7 @@ def inner(args: argparse.Namespace) -> int:
         row = run_profile(scenario, args.binary, args.coordinator, args.scratch, args.model,
                           args.relay_fixture, args.relay_https_fixture, args.block_quic_relay,
                           args.cut_phase_ms, args.direct_cut_phase_ms, args.direct_case,
-                          not args.skip_direct_idle)
+                          not args.skip_direct_idle, args.roster_genesis_fixture)
     except Exception as error:
         # The traceback names the step that failed, for example which node call hung.
         row = {"scenario": scenario.name, "harness_error": f"{type(error).__name__}: {error}",
@@ -2407,6 +2420,8 @@ def outer(args: argparse.Namespace) -> int:
                    "--scratch", str(state), "--scenario", scenario.name, "--model", args.model]
         if args.relay_fixture:
             command += ["--relay-fixture", args.relay_fixture]
+        if args.roster_genesis_fixture:
+            command += ["--roster-genesis-fixture", args.roster_genesis_fixture]
         if args.relay_https_fixture:
             command += ["--relay-https-fixture", args.relay_https_fixture]
         if args.block_quic_relay:
@@ -2667,6 +2682,9 @@ def main() -> None:
                              "model, the shipped candidate code with the server's own node (#515), or "
                              "candidates with a relay node (D402)")
     parser.add_argument("--relay-fixture", help="absolute path of the relay_fixture example (--model relay)")
+    parser.add_argument("--roster-genesis-fixture",
+                        help="absolute path of the infraternal-roster roster_genesis_fixture example "
+                             "(--model relay: tags the relay node `relay` in its own roster)")
     parser.add_argument("--relay-https-fixture", help="absolute path of mesh_relay_https_fixture (optional TCP 443)")
     parser.add_argument("--block-quic-relay", action="store_true", help="drop UDP to the fixture relay port only")
     parser.add_argument("--quic-cuts", type=int, default=0, help="repeat the live symmetric-NAT QUIC cut")
@@ -2699,6 +2717,9 @@ def main() -> None:
             parser.error(f"--{name} must be an absolute path")
     if args.model == "relay" and not (args.relay_fixture and Path(args.relay_fixture).is_absolute()):
         parser.error("--model relay needs --relay-fixture as an absolute path")
+    if args.model == "relay" and not (args.roster_genesis_fixture
+                                      and Path(args.roster_genesis_fixture).is_absolute()):
+        parser.error("--model relay needs --roster-genesis-fixture as an absolute path")
     if args.relay_https_fixture and (args.model != "relay" or not Path(args.relay_https_fixture).is_absolute()):
         parser.error("--relay-https-fixture needs --model relay and an absolute path")
     if args.block_quic_relay and not args.relay_https_fixture:

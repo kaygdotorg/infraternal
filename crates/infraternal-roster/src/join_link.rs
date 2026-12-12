@@ -490,7 +490,7 @@ pub fn parse_link(link: &str, origins: &[&str]) -> Result<ParsedLink, LinkError>
         .ok_or_else(|| {
             if origins.iter().any(|origin| {
                 link.strip_prefix(origin)
-                    .is_some_and(|r| r.starts_with('/'))
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
             }) {
                 LinkError::Shape("path or fragment")
             } else {
@@ -854,7 +854,12 @@ pub fn which_operation(state: &RosterState, offer: &HostOffer) -> JoinOperation 
     {
         return JoinOperation::Refuse(JoinRefusal::RemoveFirst);
     }
-    match crate::apply::check_key_replacement(state, &offer.replacement()) {
+    match crate::apply::check_key_replacement(
+        state,
+        id,
+        &offer.identity_key,
+        offer.wireguard_key.as_ref(),
+    ) {
         Ok(()) => JoinOperation::Replace,
         Err(RosterError::OverLimit(_)) => JoinOperation::Refuse(limit_refusal(state)),
         Err(_) => JoinOperation::Refuse(JoinRefusal::RemoveFirst),

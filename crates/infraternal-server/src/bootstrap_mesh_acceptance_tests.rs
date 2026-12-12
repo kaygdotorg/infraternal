@@ -332,6 +332,8 @@ async fn mesh_acceptance_real_addhost() {
             authority: None,
             listeners: Some(hosts.clone()),
             peer_routes: None,
+            #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
+            roster_rotation: None,
         }))
         .await
         .unwrap();

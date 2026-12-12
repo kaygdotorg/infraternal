@@ -104,6 +104,38 @@ All signatures stay D434 composite, with a new signing context per op
 (`infraternal roster set-tags v2`, `... replace-keys v2`). No classical-only
 key appears anywhere in this plan.
 
+**As built (lane a, JU5A, #801, 2026-12-10).** The frozen contract
+(`contracts/u5-roles.md` §3) replaced items 3 and 4 above: tags are operation
+15 (`SetHostTags`, with an optional capability report digest), rotation is
+operation 16 (`RotateHostKey`, approver role byte 3, the host's `accepted_at`)
+and recovery stays operation 14. The code in `crates/infraternal-roster`
+shows three things this plan did not say:
+
+- Peers check who may approve each operation, the report rule and key
+  freshness, but **not** the one-a-day limit or the clock window. A peer has
+  no trusted clock, and the checkpoint body has no field for the last
+  rotation time, so a peer that starts from a checkpoint could not know it.
+  The keeper enforces both. It rebuilds each host's last rotation time from
+  its own committed chain on every open, so a restart does not reset the
+  limit and the keeper database schema is unchanged.
+  That is enough, and the state format stays as it is (coordinator, #801,
+  2026-12-10). The keeper runs on the untrusted server (D491), so "the
+  keeper and a stolen host key" is the same as "a stolen host key", and one
+  rotation already hands the host to whoever holds the key. A limit that
+  peers enforce would not change that. The limit slows a thief's churn; it
+  is not a security boundary.
+- The keeper sees only the capability report's digest, never its body, so it
+  cannot refuse a role tag whose report line says refused. The approving
+  device checks the report, and the host checks again before it applies the
+  role (§4.3). The host's check is the real gate. That is by design: the
+  keeper is untrusted anyway (D491), so carrying the report body to it
+  would add no protection. No contract change (coordinator, #801,
+  2026-12-10).
+- A person's tag change counts against the same per-person allowance
+  (`MAX_PERSON_HOST_CHANGES`) as their other host changes, plain tags
+  included (confirmed by the coordinator, #801, 2026-12-10). A rotation
+  does not count, because the host signs it.
+
 ## 4. Who signs, and how a host checks and refuses
 
 ### 4.1 The host's anchor
@@ -227,6 +259,28 @@ durable node identity key is the roster `identity_key` and signs every
 host statement (browser handshake, capability report, role status, Secrets
 save receipts, rotation), each under its own signing context. It replaces the
 classical D168 TLS key as the host's identity when U14 retires the CA.
+
+### Linux mesh rotation over `roster.sync`
+
+The existing authenticated control call takes an optional
+`"rotation": {"now": <unix seconds>, "next_at": <unix seconds>}` alongside
+`head` and `change`. Both times come from the keeper's current position.
+The host compares its own clock and signs only at that verified head,
+after `next_at` and within the allowed skew. In its reply, optional
+`proposal` is standard base64 of the canonical op 16 delta with the old
+identity's approval and the new identity's proof of possession. It has
+no keeper signature yet. A missing proposal leaves a prepared rotation
+queued.
+
+The keeper checks the proposal against the installation on the control
+channel. The ordered change returns through ordinary `roster.sync` and
+the host verifies and pins it before setting the mesh commit intent.
+During overlap, peers use the verified old key as primary. The
+coordinator sends the accepted roster position to each connected peer
+before delivering its first configuration with the new primary key. An
+offline peer catches up on its next link. This uses the existing mesh
+configuration retry so a peer does not need to respond to unauthenticated
+packets or admit a key its roster has retired.
 
 ## 6. Migration of today's roles
 

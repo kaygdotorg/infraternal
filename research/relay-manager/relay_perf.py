@@ -22,9 +22,14 @@ so nothing on the host changes. On the perf VM run it through `perf-run` (no `--
 
     perf-run --out DIR -- python3 relay_perf.py --repo /abs/checkout --binary /abs/infraternal \
         --coordinator /abs/coordinator_fixture --relay-fixture /abs/relay_fixture \
+        --roster-genesis-fixture /abs/roster_genesis_fixture \
         --scratch /abs/private-dir --report /abs/report.json
 
 The binary must be built with `infraternal-plugin-mesh/test-support` (the matrix's relay model).
+The relay node serves only while its own verified roster tags it `relay` (D491, #801), so it
+starts with an identity folder and admits a one-host genesis from the `infraternal-roster`
+example `roster_genesis_fixture` before it is asked to serve. The restarted relay keeps that
+identity folder, as a real host would, so its restart time includes signing its role again.
 """
 
 import argparse
@@ -97,9 +102,10 @@ def restart_relay(m, args, scratch, topology, target, relay, nodes, serve, serve
     nodes.remove(relay)
     # A killed agent leaves its TUN behind; a new node in that namespace would refuse to adopt it.
     m.ns(topology.nodes["S"], "ip", "link", "del", "infraternal0", check=False)
-    replacement = BinaryNode(args.binary, str(scratch), topology.node_pid["S"])
+    replacement = BinaryNode(args.binary, str(scratch), topology.node_pid["S"],
+                             identity=(relay.identity, relay.installation))
     nodes.append(replacement)
-    again = replacement.call("mesh.relays", serve)
+    again = replacement.until_accepted("mesh.relays", serve, 30)
     serving = time.monotonic()
     recovered = flow.first_after(serving, 30)
     flow.stop()
@@ -127,12 +133,13 @@ def measure(m, scenario_name: str, args) -> dict:
         ca = m.private_file(scratch / "ca.pem", certificates["ca"])
         topology.create()
         topology.add_server()
-        relay = BinaryNode(args.binary, str(scratch), topology.node_pid["S"])
+        relay = BinaryNode(args.binary, str(scratch), topology.node_pid["S"], identity=True)
         nodes.append(relay)
+        relay.admit_genesis(args.roster_genesis_fixture, ["relay"])
         leaf = certificates["relays"][m.RELAY_NAME]
         serve = {"serve": {"name": m.RELAY_NAME, "port": m.RELAY_PORT, "leaf": leaf["cert"] + leaf["key"],
                            "roots": [certificates["ca"]]}}
-        served = relay.call("mesh.relays", serve)
+        served = relay.until_accepted("mesh.relays", serve, 30)
         for side in ("A", "B"):
             host = certificates["hosts"][m.HOST_UUIDS[side]]
             path = m.private_file(scratch / f"host-{side}.pem", host["cert"] + host["key"])
@@ -217,7 +224,7 @@ def measure(m, scenario_name: str, args) -> dict:
 def main() -> None:
     """Measure each profile in its own private namespaces (fresh /run each), then report."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    for name in ("repo", "binary", "coordinator", "relay-fixture", "scratch", "report"):
+    for name in ("repo", "binary", "coordinator", "relay-fixture", "roster-genesis-fixture", "scratch", "report"):
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--inner", help=argparse.SUPPRESS)
     args = parser.parse_args()

@@ -257,16 +257,35 @@ impl MachineRecord {
 
     /// Check rules that the encoding alone cannot express.
     ///
+    /// The install mode and execution UID must agree (join-link r2 §5,
+    /// #801): a system host runs as root and names no UID; a user host runs
+    /// as one non-root account and names its UID; a device names none. The
+    /// server's join path refuses the same records before they are signed;
+    /// this makes every verifier refuse them too.
+    ///
     /// # Errors
     ///
-    /// [`RosterError::Refused`] for a device with a UID, or an all-zero
-    /// `WireGuard` key.
+    /// [`RosterError::Refused`] for a UID that does not fit the kind and
+    /// mode, or an all-zero `WireGuard` key.
     pub fn check_fields(&self) -> Result<(), RosterError> {
         if self.wireguard_key == Some([0; 32]) {
             return Err(RosterError::Refused("all-zero WireGuard key"));
         }
-        if self.kind == MachineKind::Device && self.execution_uid.is_some() {
-            return Err(RosterError::Refused("a device record has no execution UID"));
+        match (self.kind, self.mode, self.execution_uid) {
+            (MachineKind::Device, _, Some(_)) => {
+                return Err(RosterError::Refused("a device record has no execution UID"));
+            }
+            (MachineKind::Host, InstallMode::System, Some(_)) => {
+                return Err(RosterError::Refused(
+                    "a system host record has no execution UID",
+                ));
+            }
+            (MachineKind::Host, InstallMode::User, None | Some(0)) => {
+                return Err(RosterError::Refused(
+                    "a user host record needs a non-root execution UID",
+                ));
+            }
+            _ => {}
         }
         check_tags(&self.tags)
     }

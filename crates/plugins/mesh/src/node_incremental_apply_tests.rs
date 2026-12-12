@@ -467,6 +467,73 @@ fn random_snapshot_sequences_converge_to_a_full_apply() {
     }
 }
 
+/// Roster withdrawal reaches the live engine, and rejoin refuses the remaining
+/// saved peers when the next process starts.
+#[test]
+#[ignore = "Run inside a dedicated network namespace with CAP_NET_ADMIN."]
+fn roster_revocation_reaches_the_live_engine_and_rejoin_blocks_restore() {
+    require_isolated_namespace();
+    underlay_up();
+    let state = StateDir::new();
+    let mut node = Node::restore(&state.0).unwrap();
+    let identity = node.up().unwrap();
+    let keys: Vec<_> = (0..3).map(|_| Key::generate().unwrap().1).collect();
+    let peers = BTreeMap::from([
+        (
+            2,
+            Facts {
+                key: 0,
+                address: 2,
+                endpoint: None,
+                closed: false,
+                ipv4_only: false,
+            },
+        ),
+        (
+            3,
+            Facts {
+                key: 1,
+                address: 3,
+                endpoint: None,
+                closed: false,
+                ipv4_only: false,
+            },
+        ),
+    ]);
+    let mut config = snapshot(identity.public_key, &keys, &peers, 1);
+    let rotating = &mut config.peers.get_mut(&NodeId(3)).unwrap().peer;
+    rotating.previous_key = Some(keys[2]);
+    rotating.previous_active = true;
+    deliver(&mut node, &config);
+    assert_eq!(
+        node.counters()
+            .unwrap()
+            .into_keys()
+            .collect::<BTreeSet<_>>(),
+        keys.iter().copied().collect::<BTreeSet<_>>()
+    );
+
+    let admitted = keys[1];
+    node.set_peer_gate(crate::peer_gate::PeerGate::new(move |key| {
+        key == &admitted.0
+    }));
+    node.reconcile_roster_peers()
+        .expect("reconcile same revision");
+    assert_eq!(
+        node.counters().unwrap().into_keys().collect::<Vec<_>>(),
+        [admitted]
+    );
+    assert_eq!(node.config().unwrap().version, 1);
+    drop(node);
+
+    let mut restored =
+        Node::restore_with_peer_gate(&state.0, Some(crate::peer_gate::PeerGate::new(|_| false)))
+            .expect("restore while rejoining");
+    assert!(restored.counters().unwrap().is_empty());
+    assert!(restored.config().unwrap().peers.is_empty());
+    restored.down().unwrap();
+}
+
 /// A new peer must pass cached prefixes and mesh-wide uniqueness, and live route changes must
 /// still be checked against peers that keep their addresses.
 #[test]

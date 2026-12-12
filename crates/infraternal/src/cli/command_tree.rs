@@ -1183,6 +1183,55 @@ mod backmerge_tests {
         );
     }
 
+    /// The deliberate roster re-genesis is a local, destructive server command with the
+    /// server's data folder (#801 U5, R1 (a)).
+    #[cfg(all(feature = "plugin-server", feature = "remote"))]
+    #[test]
+    fn server_roster_regenesis_is_a_local_destructive_command() {
+        let registry = registry().unwrap();
+        let matches = build(&registry)
+            .try_get_matches_from([
+                "infraternal",
+                "server",
+                "roster",
+                "regenesis",
+                "--data",
+                "/private/server",
+                "--json",
+            ])
+            .unwrap();
+
+        assert_eq!(selected(&matches).path, ["server", "roster", "regenesis"]);
+        let action = &registry
+            .find(&["server", "roster", "regenesis"])
+            .unwrap()
+            .action;
+        assert_eq!(action.cli_handler, CliHandler::ServerRosterRegenesis);
+        assert_eq!(
+            action.contract.effect,
+            infraternal_plugin_api::ActionEffect::Destructive
+        );
+        assert_eq!(
+            action.contract.dry_run,
+            infraternal_plugin_api::CliDryRun::Required
+        );
+        assert!(!selected(&matches).matches.get_flag("dry_run"));
+        assert!(!selected(&matches).matches.get_flag("yes"));
+        for (flag, name) in [("--dry-run", "dry_run"), ("--yes", "yes")] {
+            let flagged = build(&registry)
+                .try_get_matches_from(["infraternal", "server", "roster", "regenesis", flag])
+                .unwrap();
+            assert!(selected(&flagged).matches.get_flag(name), "{flag}");
+        }
+        assert_eq!(
+            selected(&matches)
+                .matches
+                .get_one::<String>("data")
+                .map(String::as_str),
+            Some("/private/server")
+        );
+    }
+
     /// The removal route keeps its production bindings, and D334 rejects retain on both steps.
     #[test]
     fn removal_and_retention_inputs_keep_the_production_runtime_bindings() {

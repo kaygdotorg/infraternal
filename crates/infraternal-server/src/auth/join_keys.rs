@@ -3,7 +3,7 @@
 use std::{
     net::IpAddr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -176,6 +176,11 @@ impl Clock {
             return Self(u64::try_from(wall).ok());
         }
         let _ = auth;
+        Self::system()
+    }
+
+    /// Sample the clock for control calls that carry no HTTP authentication state.
+    fn system() -> Self {
         #[cfg(target_os = "linux")]
         let wall = infraternal_shim::clock_sync::synchronized_unix_seconds();
         #[cfg(not(target_os = "linux"))]
@@ -215,7 +220,7 @@ impl JoinKeys {
     }
 
     /// Own the single keeper connection and bound the number of in-flight writer jobs.
-    fn new(keeper: Keeper) -> Self {
+    pub(super) fn new(keeper: Keeper) -> Self {
         Self {
             keeper: Arc::new(Mutex::new(keeper)),
             work: Arc::new(Semaphore::new(PENDING_KEEPER_REQUESTS)),
@@ -638,10 +643,233 @@ async fn project(
     .await?)
 }
 
+/// Where this deployment's roster keeper lives, and the keeper once there is one.
+///
+/// A server that starts with a keeper folder opens it at once. A deployment without a roster
+/// gets its keeper later, from the genesis ceremony (#801 U5), while the server runs: the slot is
+/// set once and never cleared, and every clone of `Auth` and every [`RosterFeed`] sees it.
+#[derive(Default)]
+pub(crate) struct KeeperSlot {
+    /// The keeper folder, set at start (`<data>/roster-keeper`).
+    dir: OnceLock<PathBuf>,
+    /// The open keeper.
+    keys: OnceLock<JoinKeys>,
+    /// Wakes the embedded host's roster sync when a keeper is installed.
+    #[cfg(target_os = "linux")]
+    installed: tokio::sync::watch::Sender<()>,
+    /// Newest rotation ordered by this process, used to fence peer configuration.
+    #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
+    rotation_generation: std::sync::atomic::AtomicU64,
+}
+
+impl KeeperSlot {
+    /// The open keeper, if this deployment has one.
+    pub(super) fn get(&self) -> Option<&JoinKeys> {
+        self.keys.get()
+    }
+
+    /// The keeper folder, if the server named one at start.
+    pub(super) fn dir(&self) -> Option<&PathBuf> {
+        self.dir.get()
+    }
+
+    /// Install the keeper the genesis ceremony just created. Returns `false` when one is
+    /// already installed; the caller then must not have created a second.
+    pub(super) fn install(&self, keys: JoinKeys) -> bool {
+        // `inspect` keeps one shape on every target: off Linux there is no roster sync to
+        // wake, and an early return followed by a bare `true` would read as a needless bool.
+        self.keys
+            .set(keys)
+            .inspect(|()| {
+                #[cfg(target_os = "linux")]
+                self.installed.send_replace(());
+            })
+            .is_ok()
+    }
+
+    /// A slot that names `directory` and holds its keeper when the folder already has one.
+    pub(super) async fn opened(directory: PathBuf) -> Arc<Self> {
+        let slot = Self::default();
+        if let Some(keys) = JoinKeys::open(directory.clone()).await {
+            let _ = slot.keys.set(keys);
+        }
+        let _ = slot.dir.set(directory);
+        Arc::new(slot)
+    }
+
+    /// A slot holding `keys` with no folder (tests).
+    #[cfg(test)]
+    pub(super) fn holding(keys: JoinKeys) -> Arc<Self> {
+        let slot = Self::default();
+        let _ = slot.keys.set(keys);
+        Arc::new(slot)
+    }
+}
+
+/// Access to the keeper's signed chain for hosts syncing their roster (U5 S3, #801).
+/// The server carries these bytes: every host verifies them from its own anchor
+/// (`infraternal_agent::host_roster`), so this hands out nothing a host has to trust.
+///
+/// It reads through the [`KeeperSlot`], so a feed made before the deployment had a roster starts
+/// answering as soon as the genesis ceremony installs the keeper.
+#[derive(Clone)]
+pub(crate) struct RosterFeed {
+    /// The same slot the join API writes through.
+    slot: Arc<KeeperSlot>,
+}
+
+impl RosterFeed {
+    /// Wake when genesis installs the keeper in this process.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn installations(&self) -> tokio::sync::watch::Receiver<()> {
+        self.slot.installed.subscribe()
+    }
+
+    /// The generation-zero pin and signed genesis for first admission over the local socket.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn genesis_for_admission(
+        &self,
+    ) -> Option<(infraternal_roster::GenesisPin, Vec<u8>)> {
+        let keeper = self.slot.get()?.keeper.clone();
+        tokio::task::spawn_blocking(move || {
+            let keeper = keeper.lock().ok()?;
+            Some((keeper.genesis_pin().ok()?, keeper.genesis().ok()?))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// The keeper's head, or `None` with no keeper yet or when it cannot be read.
+    pub(crate) async fn head(&self) -> Option<infraternal_roster::HeadTuple> {
+        let keeper = self.slot.get()?.keeper.clone();
+        tokio::task::spawn_blocking(move || keeper.lock().ok().map(|keeper| keeper.head()))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// The one change right after `generation`, or `None` at the head or on a read failure.
+    pub(crate) async fn change_after(&self, generation: u64) -> Option<Vec<u8>> {
+        let keeper = self.slot.get()?.keeper.clone();
+        tokio::task::spawn_blocking(move || {
+            let keeper = keeper.lock().ok()?;
+            keeper.changes_page(generation, 1).ok()?.into_iter().next()
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
+#[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
+impl RosterFeed {
+    /// The latest rotation this process ordered, or zero until the first one.
+    pub(crate) fn rotation_generation(&self) -> u64 {
+        self.slot
+            .rotation_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether this installation is listed by the keeper, used to recognize a legacy peer.
+    pub(crate) async fn contains_host(&self, host: infraternal_roster::InstallationId) -> bool {
+        let Some(keys) = self.slot.get() else {
+            return false;
+        };
+        let keeper = keys.keeper.clone();
+        tokio::task::spawn_blocking(move || {
+            keeper
+                .lock()
+                .map_or(true, |keeper| keeper.view().machine(&host).is_some())
+        })
+        .await
+        .unwrap_or(true)
+    }
+
+    /// Read the current head and eligibility together under the keeper lock.
+    pub(crate) async fn rotation_window(
+        &self,
+        host: infraternal_roster::InstallationId,
+    ) -> Option<(infraternal_roster::HeadTuple, u64, u64)> {
+        let keys = self.slot.get()?;
+        let permit = keys.work.clone().try_acquire_owned().ok()?;
+        let keeper = keys.keeper.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let keeper = keeper.lock().ok()?;
+            keeper.view().machine(&host)?;
+            let now = Clock::system().now()?;
+            let next_at = keeper.rotation_not_before(&host);
+            Some((keeper.head(), now, next_at))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Order one rotation from this host's authenticated control link.
+    /// The keeper rechecks the parent, both signatures and the clock limits.
+    pub(crate) async fn order_rotation(
+        &self,
+        host: infraternal_roster::InstallationId,
+        proposal: Vec<u8>,
+    ) -> Option<infraternal_roster::HeadTuple> {
+        use infraternal_roster::{Approver, Delta, Operation};
+        let keys = self.slot.get()?;
+        let permit = keys.work.clone().try_acquire_owned().ok()?;
+        let keeper = keys.keeper.clone();
+        let slot = self.slot.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let delta = Delta::from_bytes(&proposal).ok()?;
+            let Operation::RotateHostKey(rotation) = delta.op else {
+                return None;
+            };
+            if rotation.installation_id != host || delta.approver != Some(Approver::Host(host)) {
+                return None;
+            }
+            let mut keeper = keeper.lock().ok()?;
+            let receipt = keeper.order(&proposal, &Clock::system()).ok()?;
+            slot.rotation_generation
+                .fetch_max(receipt.generation, std::sync::atomic::Ordering::Release);
+            Some(keeper.head())
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
 impl Auth {
-    /// Attach the existing keeper, if any, when the full server starts.
+    /// The keeper's chain for hosts (U5 S3). It answers nothing until this deployment has a
+    /// roster keeper, and starts answering once the genesis ceremony installs one. `None` only
+    /// for a server that names no keeper folder.
+    pub(crate) fn roster_feed(&self) -> Option<RosterFeed> {
+        self.join_keeper.dir().map(|_| RosterFeed {
+            slot: self.join_keeper.clone(),
+        })
+    }
+
+    /// Name the keeper folder and attach the existing keeper, if any, when the full server
+    /// starts.
+    ///
+    /// With a keeper, any deployment ID and keeper key the genesis ceremony kept for its
+    /// retries, and any re-genesis marker, are dropped: that genesis finished, and a server that
+    /// stopped between creating the keeper and dropping them must not hand them to a later,
+    /// deliberate re-genesis (owner R1 (a)).
     pub(crate) async fn with_join_keeper(mut self, directory: PathBuf) -> Self {
-        self.join_keeper = JoinKeys::open(directory).await;
+        self.join_keeper = KeeperSlot::opened(directory).await;
+        if self.join_keeper.get().is_some() {
+            let cleared = async {
+                let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
+                crate::roster_regenesis::clear_genesis_state(&mut tx).await?;
+                tx.commit().await
+            }
+            .await;
+            if cleared.is_err() {
+                tracing::warn!("Could not drop finished roster genesis state");
+            }
+        }
         if self.replay_setup_claims().await.is_err() {
             tracing::warn!("Could not recover roster admissions into the server database");
         }
@@ -650,7 +878,7 @@ impl Auth {
 
     /// Recover every ordered admission after the app's last successful replay.
     pub(super) async fn replay_setup_claims(&self) -> Result<()> {
-        let Some(keys) = &self.join_keeper else {
+        let Some(keys) = self.join_keeper.get() else {
             return Ok(());
         };
         let now = Clock::sample(self)
@@ -701,7 +929,7 @@ impl Auth {
         mut review: ReviewJoinKey,
         now: i64,
     ) -> Result<Value> {
-        self.join_keeper.as_ref().ok_or(Error::RemoteUnavailable)?;
+        self.join_keeper.get().ok_or(Error::RemoteUnavailable)?;
         let session = self.session(token, now).await?;
         if !session.owner || !is_join_key_id(&review.key_id) || review.policy_id.is_nil() {
             return Err(Error::Denied);
@@ -742,7 +970,7 @@ impl Auth {
         mut request: CreateJoinKey,
         now: i64,
     ) -> Result<Value> {
-        let authority = self.join_keeper.as_ref().ok_or(Error::RemoteUnavailable)?;
+        let authority = self.join_keeper.get().ok_or(Error::RemoteUnavailable)?;
         let session = self.session(token, now).await?;
         if !session.owner || !is_join_key_id(&request.key_id) {
             return Err(Error::Denied);
@@ -813,7 +1041,11 @@ impl Auth {
         request: RevokeJoinKey,
         now: i64,
     ) -> Result<Value> {
-        let authority = self.join_keeper.clone().ok_or(Error::RemoteUnavailable)?;
+        let authority = self
+            .join_keeper
+            .get()
+            .cloned()
+            .ok_or(Error::RemoteUnavailable)?;
         let session = self.session(token, now).await?;
         if !session.owner || !is_join_key_id(&request.key_id) {
             return Err(Error::Denied);
@@ -920,7 +1152,7 @@ impl Auth {
         hostname: String,
         source: IpAddr,
     ) -> std::result::Result<ClaimReceipt, ClaimRefusal> {
-        let authority = self.join_keeper.as_ref().ok_or(ClaimRefusal::Unavailable)?;
+        let authority = self.join_keeper.get().ok_or(ClaimRefusal::Unavailable)?;
         let permit = authority
             .work
             .clone()
@@ -1244,7 +1476,7 @@ mod tests {
             .await
             .unwrap();
         tx.commit().await.unwrap();
-        auth.join_keeper = Some(JoinKeys::new(keeper));
+        auth.join_keeper = KeeperSlot::holding(JoinKeys::new(keeper));
         Fixture {
             auth,
             bearer,
@@ -1501,7 +1733,7 @@ mod tests {
         let now = 1_800_000_000;
         let token = "join-policy-revoke-session-fixture";
         let token_hash = hash(token);
-        let authority = f.auth.join_keeper.as_ref().unwrap();
+        let authority = f.auth.join_keeper.get().unwrap();
         let proposal = {
             let keeper = authority.keeper.lock().unwrap();
             propose(
@@ -1602,7 +1834,7 @@ mod tests {
         assert_eq!(
             f.auth
                 .join_keeper
-                .as_ref()
+                .get()
                 .unwrap()
                 .keeper
                 .lock()
@@ -1664,7 +1896,7 @@ mod tests {
             .await
             .ok()
             .unwrap();
-        let keys = f.auth.join_keeper.as_ref().unwrap();
+        let keys = f.auth.join_keeper.get().unwrap();
         let start = Instant::now();
         let offline = PresenceClock {
             wall: 1_800_000_001,

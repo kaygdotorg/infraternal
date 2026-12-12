@@ -70,6 +70,9 @@ struct Owner {
     path: Option<std::path::PathBuf>,
     /// Suppress repeated restore failures until the next successful restore.
     restore_failed: bool,
+    /// The validated roster gate to install before any lazy restore.
+    #[cfg(target_os = "linux")]
+    peer_gate: Option<crate::peer_gate::PeerGate>,
     /// The last applied read view while a configuration owns the live node.
     applying: Option<OwnerView>,
 }
@@ -79,7 +82,7 @@ impl Owner {
         if self.node.is_none() {
             let path = self.path.as_deref().ok_or(PluginError::Rejected)?;
             #[cfg(target_os = "linux")]
-            let node = Node::restore(path);
+            let node = Node::restore_with_peer_gate(path, self.peer_gate.clone());
             // The Mac registry restores eagerly with its enrolment (`from_node`);
             // only Linux reaches this lazy path, through `new`.
             #[cfg(target_os = "macos")]
@@ -333,6 +336,38 @@ impl Drop for ApplyReads {
     }
 }
 
+/// Stops the roster follower when its mesh plugin leaves the registry.
+#[cfg(target_os = "linux")]
+struct PeerWatch(tokio::task::AbortHandle);
+
+#[cfg(target_os = "linux")]
+impl Drop for PeerWatch {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The assignment transfer and listener share a lock with signed role withdrawal.
+#[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+#[derive(Default)]
+struct CredentialProxyRole {
+    /// The live listener, withdrawn when mesh or role authority ends.
+    listener: Option<infraternal_plugin_secrets::proxy_node::NodeProxy>,
+    /// One incomplete assignment.
+    transfer: AssignmentTransfer,
+    /// The current signed-role check, installed by the agent before dispatch.
+    allowed: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+#[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+impl CredentialProxyRole {
+    /// Close the listener and discard any partial assignment.
+    fn clear(&mut self) {
+        self.listener = None;
+        self.transfer = AssignmentTransfer::default();
+    }
+}
+
 /// Owns the process's mesh actions and their startup diagnostics.
 pub struct MeshNodePlugin {
     owner: Arc<SharedOwner>,
@@ -358,17 +393,56 @@ pub struct MeshNodePlugin {
     /// The relay role and relay paths (D402); enabled on Linux and macOS nodes built with relays.
     #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
     relays: Option<Arc<relays::RelayManager>>,
-    /// The assigned credential proxy, withdrawn when mesh or control authority ends.
+    /// The proxy role's transfer and live service.
     #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
-    credential_proxy: Option<infraternal_plugin_secrets::proxy_node::NodeProxy>,
-    /// One bounded, incomplete proxy snapshot from the coordinator.
-    #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
-    proxy_transfer: AssignmentTransfer,
+    credential_proxy: Arc<Mutex<CredentialProxyRole>>,
     /// Shared host network-change bus handed in by the infraternal agent for
     /// relay recovery and macOS power-event publication (J1552 P2-5, #580).
     network_changes: Option<infraternal_plugin_api::network_change::NetworkChanges>,
     // The kernel dump behind the first `mesh.peers` page, reused by the pages that follow it (see `peer_page`).
     dump: Option<(std::time::Instant, Counters)>,
+    /// Drops coordinator peers the host's verified roster does not list (U5 S3, #801); see
+    /// [`MeshNodePlugin::with_peer_gate`]. `None` accepts the coordinator's peers as before.
+    peer_gate: Option<crate::peer_gate::PeerGate>,
+    /// Lifetime of the task reconciling installed peers on roster publication.
+    #[cfg(target_os = "linux")]
+    peer_watch: Option<PeerWatch>,
+    /// The host roster's authorization of local Linux key changes.
+    #[cfg(target_os = "linux")]
+    rotation_gate: Option<Arc<dyn RotationGate>>,
+}
+/// Lets the Linux host bind its durable mesh candidate to a signed roster change.
+pub trait RotationGate: Send + Sync {
+    /// Check that this operation may prepare or resume the one queued candidate.
+    ///
+    /// # Errors
+    /// An unavailable roster or another operation already owns the queue.
+    fn before_prepare(&self, operation: &str, sequence: u64, live: [u8; 32])
+    -> std::io::Result<()>;
+
+    /// Record the candidate before returning it to the coordinator.
+    ///
+    /// # Errors
+    /// The candidate conflicts with the existing queue or could not be saved.
+    fn prepared(
+        &self,
+        operation: &str,
+        sequence: u64,
+        previous: [u8; 32],
+        candidate: [u8; 32],
+    ) -> std::io::Result<()>;
+
+    /// Allow commit only when the candidate has reached the host's verified roster.
+    ///
+    /// # Errors
+    /// The accepted position or its durable identity is unavailable.
+    fn authorize_commit(
+        &self,
+        operation: &str,
+        sequence: u64,
+        live: [u8; 32],
+        candidate: [u8; 32],
+    ) -> std::io::Result<()>;
 }
 /// Counters from the host engine, indexed by active device key.
 use infraternal_mesh_node::peer_stats::CounterMap as Counters;
@@ -661,8 +735,16 @@ impl MeshNodePlugin {
     /// Applies the coordinator's chunk and publishes its reply after releasing the live node.
     fn apply_configuration(
         &mut self,
-        chunk: crate::dataplane::Chunk,
+        mut chunk: crate::dataplane::Chunk,
     ) -> Result<Vec<u8>, PluginError> {
+        if let Some(gate) = &self.peer_gate {
+            let dropped = gate.filter(&mut chunk);
+            if dropped > 0 {
+                eprintln!(
+                    "Infraternal Mesh left out {dropped} peers that the verified host list does not name"
+                );
+            }
+        }
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         let (started, read_counters) = (
             std::time::SystemTime::now(),
@@ -678,8 +760,10 @@ impl MeshNodePlugin {
         let applied = configure_result(result.applied, &mut self.configure_failed)?;
         #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
         if applied && result.policy_changed {
-            self.credential_proxy = None;
-            self.proxy_transfer = AssignmentTransfer::default();
+            self.credential_proxy
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
         }
         let mut reply =
             json!({"applied":applied,"version":result.config.as_ref().map(|c|c.version)});
@@ -735,6 +819,8 @@ impl MeshNodePlugin {
             node: None,
             path: Some(path.to_owned()),
             restore_failed: false,
+            #[cfg(target_os = "linux")]
+            peer_gate: None,
             applying: None,
         }));
         Self {
@@ -758,11 +844,14 @@ impl MeshNodePlugin {
             follow_gate: Mutex::new(()),
             proxy_containment: None,
             #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
-            credential_proxy: None,
-            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
-            proxy_transfer: AssignmentTransfer::default(),
+            credential_proxy: Arc::default(),
             network_changes: None,
             dump: None,
+            peer_gate: None,
+            #[cfg(target_os = "linux")]
+            peer_watch: None,
+            #[cfg(target_os = "linux")]
+            rotation_gate: None,
         }
     }
 
@@ -774,6 +863,8 @@ impl MeshNodePlugin {
                 node: Some(node),
                 path: None,
                 restore_failed: false,
+                #[cfg(target_os = "linux")]
+                peer_gate: None,
                 applying: None,
             })),
             #[cfg(target_os = "linux")]
@@ -790,11 +881,14 @@ impl MeshNodePlugin {
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays: None,
             #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
-            credential_proxy: None,
-            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
-            proxy_transfer: AssignmentTransfer::default(),
+            credential_proxy: Arc::default(),
             network_changes: None,
             dump: None,
+            peer_gate: None,
+            #[cfg(target_os = "linux")]
+            peer_watch: None,
+            #[cfg(target_os = "linux")]
+            rotation_gate: None,
         }
     }
 
@@ -829,6 +923,8 @@ impl MeshNodePlugin {
             node: Some(node),
             path: Some(path.to_owned()),
             restore_failed: false,
+            #[cfg(target_os = "linux")]
+            peer_gate: None,
             applying: None,
         }));
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
@@ -862,11 +958,14 @@ impl MeshNodePlugin {
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays,
             #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
-            credential_proxy: None,
-            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
-            proxy_transfer: AssignmentTransfer::default(),
+            credential_proxy: Arc::default(),
             network_changes: network_changes.cloned(),
             dump: None,
+            peer_gate: None,
+            #[cfg(target_os = "linux")]
+            peer_watch: None,
+            #[cfg(target_os = "linux")]
+            rotation_gate: None,
         }
     }
 
@@ -875,9 +974,17 @@ impl MeshNodePlugin {
     fn assign_credential_proxy(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
         use infraternal_plugin_api::mesh_view::{MeshPeer, MeshView};
         use infraternal_plugin_secrets::proxy_node::NodeProxy;
+        let mut role = self
+            .credential_proxy
+            .lock()
+            .map_err(|_| PluginError::Rejected)?;
+        if role.allowed.as_ref().is_some_and(|allowed| !allowed()) {
+            role.clear();
+            return Err(PluginError::Rejected);
+        }
         let chunk = serde_json::from_slice(input).map_err(|_| PluginError::Rejected)?;
-        let Some(assignment) = self
-            .proxy_transfer
+        let Some(assignment) = role
+            .transfer
             .receive(chunk)
             .map_err(|_| PluginError::Rejected)?
         else {
@@ -913,15 +1020,9 @@ impl MeshNodePlugin {
                     .collect(),
             });
         // Only local enrolled device keys may verify scopes. The coordinator carries proofs.
-        let accepted = NodeProxy::apply(
-            &mut self.credential_proxy,
-            &path,
-            mesh.as_ref(),
-            assignment,
-            None,
-        )
-        .is_ok();
-        let active = self.credential_proxy.as_ref().filter(|_| accepted);
+        let accepted =
+            NodeProxy::apply(&mut role.listener, &path, mesh.as_ref(), assignment, None).is_ok();
+        let active = role.listener.as_ref().filter(|_| accepted);
         serde_json::to_vec(&json!({
             "accepted": accepted,
             "complete": true,
@@ -993,6 +1094,105 @@ impl MeshNodePlugin {
         self
     }
 
+    /// Accept only the coordinator peers `gate` admits: the infraternal agent passes a gate
+    /// backed by its verified roster, so a server can no longer add a peer, swap a peer's
+    /// `WireGuard` key or keep a removed host in this node's mesh (U5 S3, #801, D491). See
+    /// [`crate::peer_gate`].
+    #[must_use]
+    pub fn with_peer_gate(mut self, gate: crate::peer_gate::PeerGate) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let mut owner = self
+                .owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            owner.peer_gate = Some(gate.clone());
+            if let Some(node) = owner.node.as_mut() {
+                node.set_peer_gate(gate.clone());
+            }
+        }
+        self.peer_gate = Some(gate);
+        self
+    }
+
+    /// Reconcile installed peers whenever the host publishes a roster or begins re-join.
+    /// The watcher does not start an inactive node just to check its roster.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn watch_peer_admission<T: Send + Sync + 'static>(
+        mut self,
+        mut changes: tokio::sync::watch::Receiver<T>,
+    ) -> Self {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let owner = Arc::downgrade(&self.owner);
+            let task = runtime.spawn(async move {
+                loop {
+                    changes.borrow_and_update();
+                    let Some(owner) = owner.upgrade() else { break };
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let mut state = owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(node) = state.node.as_mut()
+                            && let Err(error) = node.reconcile_roster_peers()
+                        {
+                            tracing::warn!(%error, "mesh roster peer reconciliation stopped the node");
+                        }
+                    }).await;
+                    if changes.changed().await.is_err() {
+                        break;
+                    }
+                }
+            });
+            drop(self.peer_watch.replace(PeerWatch(task.abort_handle())));
+        }
+        self
+    }
+
+    /// Require a current signed relay role and return its withdrawal handle.
+    #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+    pub fn protect_relay_role(
+        &mut self,
+        allowed: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> impl Fn(bool) + Send + Sync + use<> {
+        let manager = self.relays.as_ref().map(|manager| {
+            manager.require_role(allowed);
+            Arc::downgrade(manager)
+        });
+        move |in_force| {
+            if !in_force && let Some(manager) = manager.as_ref().and_then(std::sync::Weak::upgrade)
+            {
+                manager.revoke_role();
+            }
+        }
+    }
+
+    /// Require a current signed proxy role and return its withdrawal handle.
+    #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+    pub fn protect_credential_proxy_role(
+        &mut self,
+        allowed: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> impl Fn(bool) + Send + Sync + use<> {
+        self.credential_proxy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .allowed = Some(allowed);
+        let role = Arc::downgrade(&self.credential_proxy);
+        move |in_force| {
+            if !in_force && let Some(role) = role.upgrade() {
+                role.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
+            }
+        }
+    }
+
+    /// Require the roster's approval at the durable Linux key switch.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn with_rotation_gate(mut self, gate: impl RotationGate + 'static) -> Self {
+        self.rotation_gate = Some(Arc::new(gate));
+        self
+    }
+
     /// Note that a view was published, under the lock that ordered it; the number
     /// goes to [`Self::follow`].
     fn publishing(&self) -> u64 {
@@ -1051,6 +1251,8 @@ impl Default for MeshNodePlugin {
                 node: Some(Node::default()),
                 path: None,
                 restore_failed: false,
+                #[cfg(target_os = "linux")]
+                peer_gate: None,
                 applying: None,
             })),
             #[cfg(target_os = "linux")]
@@ -1067,11 +1269,14 @@ impl Default for MeshNodePlugin {
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays: None,
             #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
-            credential_proxy: None,
-            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
-            proxy_transfer: AssignmentTransfer::default(),
+            credential_proxy: Arc::default(),
             network_changes: None,
             dump: None,
+            peer_gate: None,
+            #[cfg(target_os = "linux")]
+            peer_watch: None,
+            #[cfg(target_os = "linux")]
+            rotation_gate: None,
         }
     }
 }
@@ -1094,20 +1299,60 @@ fn refusal(code: &str, message: &str) -> serde_json::Value {
 fn rotation_response(
     node: &mut Node,
     request: Request,
+    #[cfg(target_os = "linux")] gate: Option<&dyn RotationGate>,
 ) -> Result<(serde_json::Value, bool), PluginError> {
     let before = node.interface_key();
+    #[cfg(target_os = "linux")]
+    if gate.is_some()
+        && before.is_none()
+        && matches!(
+            &request,
+            Request::RotationPrepare(_) | Request::RotationCommit(_)
+        )
+    {
+        return Err(node_action_error(&std::io::ErrorKind::NotConnected.into()));
+    }
     let value = match request {
-        Request::RotationPrepare(operation) => json!({
-            "public_key": node
+        Request::RotationPrepare(operation) => {
+            #[cfg(target_os = "linux")]
+            if let (Some(gate), Some(live)) = (gate, before) {
+                gate.before_prepare(&operation.operation_id, operation.sequence, live.0)
+                    .map_err(|error| node_action_error(&error))?;
+            }
+            let candidate = node
                 .prepare_rotation(&operation.operation_id, operation.sequence)
-                .map_err(|error| node_action_error(&error))?
-        }),
-        Request::RotationCommit(operation) => json!({
-            "public_key": node
+                .map_err(|error| node_action_error(&error))?;
+            #[cfg(target_os = "linux")]
+            if let (Some(gate), Some(previous)) = (gate, before) {
+                gate.prepared(
+                    &operation.operation_id,
+                    operation.sequence,
+                    previous.0,
+                    candidate.0,
+                )
+                .map_err(|error| node_action_error(&error))?;
+            }
+            json!({"public_key": candidate})
+        }
+        Request::RotationCommit(operation) => {
+            #[cfg(target_os = "linux")]
+            if let (Some(gate), Some(live)) = (gate, before) {
+                let candidate = node
+                    .prepared_rotation_key(&operation.operation_id, operation.sequence)
+                    .map_err(|error| node_action_error(&error))?;
+                gate.authorize_commit(
+                    &operation.operation_id,
+                    operation.sequence,
+                    live.0,
+                    candidate.0,
+                )
+                .map_err(|error| node_action_error(&error))?;
+            }
+            let identity = node
                 .commit_rotation(&operation.operation_id, operation.sequence)
-                .map_err(|error| node_action_error(&error))?
-                .public_key
-        }),
+                .map_err(|error| node_action_error(&error))?;
+            json!({"public_key": identity.public_key})
+        }
         Request::RotationFinish(operation) => {
             node.finish_rotation(&operation.operation_id, operation.sequence)
                 .map_err(|error| node_action_error(&error))?;
@@ -1303,8 +1548,10 @@ impl AgentPlugin for MeshNodePlugin {
         self.server_link = link.clone();
         #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
         if link.kind == infraternal_plugin_api::server_path::ServerLinkKind::Disconnected {
-            self.credential_proxy = None;
-            self.proxy_transfer = AssignmentTransfer::default();
+            self.credential_proxy
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
         }
     }
 
@@ -1517,7 +1764,12 @@ impl AgentPlugin for MeshNodePlugin {
                 request @ (Request::RotationPrepare(_)
                 | Request::RotationCommit(_)
                 | Request::RotationFinish(_)) => {
-                    let (value, key_changed) = rotation_response(node, request)?;
+                    let (value, key_changed) = rotation_response(
+                        node,
+                        request,
+                        #[cfg(target_os = "linux")]
+                        self.rotation_gate.as_deref(),
+                    )?;
                     if key_changed {
                         self.changed.store(true, Ordering::Release);
                         #[cfg(all(
@@ -1533,8 +1785,10 @@ impl AgentPlugin for MeshNodePlugin {
                 Request::Down => {
                     #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
                     {
-                        self.credential_proxy = None;
-                        self.proxy_transfer = AssignmentTransfer::default();
+                        self.credential_proxy
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clear();
                     }
                     node.down().map_err(|error| node_action_error(&error))?;
                     json!({"state":"Off","version":null})
@@ -2050,6 +2304,20 @@ mod tests {
         );
     }
     use super::*;
+
+    /// A valid coordinator assignment cannot start a proxy without a signed role.
+    #[cfg(feature = "credential-proxy")]
+    #[test]
+    fn a_proxy_assignment_needs_the_signed_host_role() {
+        let dir = std::env::temp_dir();
+        let mut plugin = MeshNodePlugin::from_node_at(Node::default(), &dir, None);
+        let input = br#"{"offset":0,"total":0,"assignment":{"node":1,"generation":1,"assigned":true,"grants":[]}}"#;
+        let _withdraw = plugin.protect_credential_proxy_role(Arc::new(|| false));
+        assert_eq!(
+            plugin.assign_credential_proxy(input),
+            Err(PluginError::Rejected)
+        );
+    }
 
     /// A refused configuration reaches stderr once per streak, with the error behind it (#578),
     /// and an applied one ends the streak so the next refusal is reported again.

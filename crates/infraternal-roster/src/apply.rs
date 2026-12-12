@@ -1,8 +1,16 @@
 //! The rules for one roster change: who may sign it and what it may do.
 //!
-//! An admin may approve every operation that needs an approver. A person's
-//! key may approve only adding, removing or replacing the key of a host its
-//! own account owns ([`check_person_scope`], R1-N (b)).
+//! An admin may approve every operation that needs an approver, except a
+//! host's own key rotation. A person's key may approve only adding,
+//! removing or replacing the key of a host its own account owns, or setting
+//! that host's plain tags ([`check_person_scope`], R1-N (b), owner Q2). A
+//! host's identity key approves exactly one thing: rotating its own keys
+//! ([`Operation::RotateHostKey`], U5 #801).
+//!
+//! Role tags (U5, contract `contracts/u5-roles.md` §3): a tag change that
+//! adds, drops or swaps a role tag ([`HostRole`]) needs an admin, and one
+//! that gives a host a role it did not hold must name the capability report
+//! the admin looked at. Plain tags grant nothing and are free.
 //!
 //! Applying a change is two steps. [`check_change`] verifies the header,
 //! the approver's signature, any possession proof and every operation rule
@@ -21,7 +29,8 @@ use crate::object::{
     Approver, Delta, MachineKeyReplacement, OfflineSetupRemoval, Operation, SetupClaimOp, contexts,
     possession_context, possession_statement, verify_with,
 };
-use crate::record::{MachineRecord, Retirement, Role};
+use crate::record::{CompositeKey, MachineRecord, Retirement, Role};
+use crate::roles::{HostRole, SetHostTags};
 use crate::state::{OfflineAdmission, PolicyState, RosterState};
 
 /// Verify everything about `delta` except the keeper countersignature.
@@ -87,6 +96,9 @@ fn check_approver_sig(
             let (key, what) = match approver {
                 Approver::Admin(id) => (state.admin(id).map(|a| &a.key), "admin"),
                 Approver::Person(account) => (state.person(account).map(|p| &p.key), "person"),
+                // The key the host holds in the parent state: for a
+                // rotation that is the old key, never the new one.
+                Approver::Host(id) => (state.machine(id).map(|m| &m.identity_key), "host"),
             };
             let key = key.ok_or(RosterError::Signature("change signed by an unknown key"))?;
             verify_with(key, approver.context(), &digest.0, sig, what)
@@ -149,8 +161,16 @@ fn check_header_and_approver<'d>(
             "change names a keeper that is not current",
         ));
     }
-    // Fail closed: an approver exactly when the operation needs one.
+    // Fail closed: an approver exactly when the operation needs one, and
+    // only the host itself for a key rotation.
     match (&delta.approver, delta.op.needs_approver()) {
+        (Some(Approver::Admin(_) | Approver::Person(_)), true) if delta.op.host_signs() => Err(
+            RosterError::Refused("only the host itself approves its key rotation"),
+        ),
+        (Some(Approver::Host(id)), true) => {
+            check_host_scope(state, &delta.op, id)?;
+            Ok(None)
+        }
         (Some(Approver::Admin(id)), true) => {
             state
                 .admin(id)
@@ -171,15 +191,45 @@ fn check_header_and_approver<'d>(
     }
 }
 
+/// Check that a host approves only the rotation of its own keys, and that
+/// it is still live (a removed host has no key to sign with).
+fn check_host_scope(
+    state: &RosterState,
+    op: &Operation,
+    host: &InstallationId,
+) -> Result<(), RosterError> {
+    let Operation::RotateHostKey(rotation) = op else {
+        return Err(RosterError::Refused(
+            "a host's key approves only its own key rotation",
+        ));
+    };
+    if rotation.installation_id != *host {
+        return Err(RosterError::Refused(
+            "a host's key approves only its own key rotation",
+        ));
+    }
+    if state.machine(host).is_none() {
+        return Err(RosterError::Signature("change signed by an unknown host"));
+    }
+    Ok(())
+}
+
+/// The role tags in `tags`, in tag order. Plain tags are skipped.
+fn role_tags(tags: &[crate::ids::TagId]) -> impl Iterator<Item = &crate::ids::TagId> {
+    tags.iter().filter(|tag| HostRole::from_tag(tag).is_some())
+}
+
 /// Check that a person approves only a change to a host their own account
-/// owns (R1-N (b)): adding a host owned by them, or removing or replacing
-/// the key of one of theirs, within their change allowance. Every other
-/// operation needs an admin.
+/// owns (R1-N (b)): adding a host owned by them, removing or replacing the
+/// key of one of theirs, or setting its plain tags, within their change
+/// allowance. Every other operation needs an admin.
 ///
 /// A host a person adds carries no tags and no mesh addresses. Tags are
 /// access rules, which only an admin device signs (D491 Q4); mesh
 /// addresses are assigned, never chosen by the host (a setup claim may not
-/// carry them either).
+/// carry them either). A person may later set plain tags on their own host,
+/// but its role tags must come out exactly as they were: only admins assign
+/// roles (owner Q2, 2026-12-10).
 fn check_person_scope(
     state: &RosterState,
     op: &Operation,
@@ -194,6 +244,17 @@ fn check_person_scope(
                 return Err(RosterError::Refused("only an admin assigns mesh addresses"));
             }
             record.owner
+        }
+        Operation::SetHostTags(set) => {
+            let host = state
+                .machine(&set.installation_id)
+                .ok_or(RosterError::Refused("host is not in the roster"))?;
+            // Both lists are strictly ascending, so the role tags compare in
+            // order without sorting.
+            if !role_tags(&set.tags).eq(role_tags(&host.tags)) {
+                return Err(RosterError::Refused("only an admin assigns role tags"));
+            }
+            host.owner
         }
         Operation::RemoveMachine(id)
         | Operation::ReplaceMachineKey(MachineKeyReplacement {
@@ -253,6 +314,7 @@ pub(crate) fn check_order(
 /// The key that must prove possession for an operation that adds one.
 fn subject_key(op: &Operation) -> &crate::record::CompositeKey {
     match op {
+        Operation::RotateHostKey(rotation) => &rotation.identity_key,
         Operation::AddMachine(record) => &record.identity_key,
         Operation::ClaimSetupUse(claim) => &claim.record.identity_key,
         Operation::AddAdmin(record) => &record.key,
@@ -339,7 +401,19 @@ fn check_operation(
             }
             Ok(())
         }
-        Operation::ReplaceMachineKey(replacement) => check_key_replacement(state, replacement),
+        Operation::ReplaceMachineKey(replacement) => check_key_replacement(
+            state,
+            &replacement.installation_id,
+            &replacement.identity_key,
+            replacement.wireguard_key.as_ref(),
+        ),
+        Operation::RotateHostKey(rotation) => check_key_replacement(
+            state,
+            &rotation.installation_id,
+            &rotation.identity_key,
+            rotation.wireguard_key.as_ref(),
+        ),
+        Operation::SetHostTags(set) => check_host_tags(state, set),
         Operation::SetDelegation(delegation) => check_delegation(state, delegation),
         Operation::WithdrawDelegation(id) => match state.delegations.get(id) {
             None => Err(RosterError::Refused("delegation is not in the roster")),
@@ -471,25 +545,31 @@ pub(crate) fn check_new_machine(
 /// field rules as an add, and the new keys must be fresh: no half of the
 /// identity key and no `WireGuard` key already live (the host's own old
 /// ones included) or ever retired.
+///
+/// A recovery ([`Operation::ReplaceMachineKey`]) and a host's own rotation
+/// ([`Operation::RotateHostKey`]) share these rules; they differ only in who
+/// approves and, at the keeper, in the rotation's clock and rate limits.
 pub(crate) fn check_key_replacement(
     state: &RosterState,
-    replacement: &MachineKeyReplacement,
+    id: &InstallationId,
+    identity_key: &CompositeKey,
+    wireguard_key: Option<&[u8; 32]>,
 ) -> Result<(), RosterError> {
-    if state.machine(&replacement.installation_id).is_none() {
+    if state.machine(id).is_none() {
         return Err(RosterError::Refused(
             "only a host in the roster can get new keys",
         ));
     }
     // The rest of the record was checked when the host was added; only the
     // new WireGuard key needs the field rule.
-    if replacement.wireguard_key == Some([0; 32]) {
+    if wireguard_key == Some(&[0; 32]) {
         return Err(RosterError::Refused("all-zero WireGuard key"));
     }
-    replacement.identity_key.parse()?;
-    if state.key_in_use(&replacement.identity_key) {
+    identity_key.parse()?;
+    if state.key_in_use(identity_key) {
         return Err(RosterError::Refused("identity key is in use or retired"));
     }
-    if let Some(wg) = &replacement.wireguard_key
+    if let Some(wg) = wireguard_key
         && (state.by_wireguard.contains_key(wg) || state.retired_wireguard.contains(wg))
     {
         return Err(RosterError::Refused("WireGuard key is in use or retired"));
@@ -499,6 +579,27 @@ pub(crate) fn check_key_replacement(
     if state.host_entries() >= limits::MAX_RETIRED_MACHINES {
         return Err(RosterError::OverLimit(
             "host keys ever replaced; re-pair with a fresh genesis",
+        ));
+    }
+    Ok(())
+}
+
+/// Check a whole new tag set for a live host (operation 15): the same
+/// count and order rules as on a record, and a capability report whenever
+/// the set gives the host a role tag it did not hold. Who may approve which
+/// tags is [`check_person_scope`]'s job; an admin may set any.
+///
+/// Roster replay sees the digest. The keeper checks the signed report before
+/// ordering, and the host checks its local capability again before applying.
+fn check_host_tags(state: &RosterState, set: &SetHostTags) -> Result<(), RosterError> {
+    let host = state
+        .machine(&set.installation_id)
+        .ok_or(RosterError::Refused("host is not in the roster"))?;
+    crate::record::check_tags(&set.tags)?;
+    let adds_role = role_tags(&set.tags).any(|tag| host.tags.binary_search(tag).is_err());
+    if adds_role && set.capability_report.is_none() {
+        return Err(RosterError::Refused(
+            "a new role tag needs the host's capability report",
         ));
     }
     Ok(())
@@ -577,6 +678,11 @@ fn check_claim(state: &RosterState, claim: &SetupClaimOp) -> Result<(), RosterEr
         return Err(RosterError::SetupUsesExhausted);
     }
     let record = &claim.record;
+    if record.mesh_v4.is_some() || record.mesh_v6.is_some() {
+        return Err(RosterError::Refused(
+            "setup claims cannot assign mesh addresses",
+        ));
+    }
     // A host admitted by a join key belongs to the account of the admin who
     // issued the key: that admin chose to let it in (R1-N (b)).
     let issuer = state
@@ -635,7 +741,24 @@ pub(crate) fn commit_change(state: &mut RosterState, delta: &Delta, digest: Dige
             }
         }
         Operation::RemovePerson(account) => retire_person(state, account),
-        Operation::ReplaceMachineKey(replacement) => replace_machine_key(state, replacement),
+        Operation::ReplaceMachineKey(replacement) => replace_machine_key(
+            state,
+            replacement.installation_id,
+            &replacement.identity_key,
+            replacement.wireguard_key,
+        ),
+        Operation::RotateHostKey(rotation) => replace_machine_key(
+            state,
+            rotation.installation_id,
+            &rotation.identity_key,
+            rotation.wireguard_key,
+        ),
+        Operation::SetHostTags(set) => {
+            // Only the tags change, so the key indexes stay as they are.
+            if let Some(record) = state.machines.get_mut(&set.installation_id) {
+                Arc::make_mut(record).tags.clone_from(&set.tags);
+            }
+        }
         Operation::SetDelegation(delegation) => {
             if delegation.role == Role::Keeper
                 && !state.delegations.contains_key(&delegation.delegation_id)
@@ -721,10 +844,16 @@ fn retire_machine(state: &mut RosterState, id: &InstallationId) {
 }
 
 /// Swap a live host's keys and retire the old ones in
-/// [`RosterState::replaced_machine_keys`]. The offline-removal permission of
-/// a setup host stays: it is tied to the installation, not to its key.
-fn replace_machine_key(state: &mut RosterState, replacement: &MachineKeyReplacement) {
-    let id = replacement.installation_id;
+/// [`RosterState::replaced_machine_keys`], for a recovery or a rotation.
+/// Owner, kind, mode, mesh addresses and tags stay. The offline-removal
+/// permission of a setup host stays too: it is tied to the installation,
+/// not to its key.
+fn replace_machine_key(
+    state: &mut RosterState,
+    id: InstallationId,
+    identity_key: &CompositeKey,
+    wireguard_key: Option<[u8; 32]>,
+) {
     let Some(old) = state.machines.remove(&id) else {
         return;
     };
@@ -745,8 +874,8 @@ fn replace_machine_key(state: &mut RosterState, replacement: &MachineKeyReplacem
     // check_change refused any key that was ever retired, so all are new.
     state.retire_host_keys(&entry);
     state.replaced_machine_keys.push(entry);
-    record.identity_key = replacement.identity_key.clone();
-    record.wireguard_key = replacement.wireguard_key;
+    record.identity_key = identity_key.clone();
+    record.wireguard_key = wireguard_key;
     state.insert_machine(record);
 }
 
@@ -904,7 +1033,12 @@ mod tests {
         let Operation::ReplaceMachineKey(replacement) = &replace else {
             unreachable!()
         };
-        replace_machine_key(&mut state, replacement);
+        replace_machine_key(
+            &mut state,
+            replacement.installation_id,
+            &replacement.identity_key,
+            replacement.wireguard_key,
+        );
         state.check_invariants().unwrap();
         assert_eq!(state.replaced_machine_keys.len(), 1);
         assert_eq!(state.host_entries(), 2);

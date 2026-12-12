@@ -232,6 +232,8 @@ async fn direct_sessions_reach_the_node_over_the_real_mesh_without_the_server() 
             authority: None,
             listeners: Some(hosts.clone()),
             peer_routes: None,
+            #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
+            roster_rotation: None,
         }))
         .await
         .unwrap();

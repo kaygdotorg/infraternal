@@ -13,6 +13,11 @@
 //!   compaction;
 //! - **add**: verify and apply one ordered add (admin, keeper and
 //!   possession signatures) on the pinned head;
+//! - **replace / tags / rotate**: verify and apply one ordered change of
+//!   operation 14 (admin recovery of a host's keys), 15 (admin sets a
+//!   host's tags, a role tag with its report every other time) and 16 (the
+//!   host rotates its own keys: host, keeper and possession signatures),
+//!   each in a chain on one host, U5 #801;
 //! - **lookup**: the per-connection check `authorizes(expected, key)` over
 //!   random live machines, against comparing the same key with a record
 //!   already in hand. Zero signature verifications per lookup.
@@ -31,8 +36,9 @@ use std::time::Instant;
 
 use infraternal_roster::object::contexts;
 use infraternal_roster::{
-    AccountId, Checkpoint, CompositeKey, DeploymentId, GenesisBuilder, InstallMode, InstallationId,
-    LocalAdminKey, MachineKind, MachineRecord, Operation, Role, RoleKey, Verifier, propose,
+    AccountId, Checkpoint, CompositeKey, DeploymentId, GenesisBuilder, HostKeyRotation, HostRole,
+    InstallMode, InstallationId, LocalAdminKey, MachineKeyReplacement, MachineKind, MachineRecord,
+    Operation, Role, RoleKey, SetHostTags, TagId, Verifier, propose, propose_rotation,
     prove_possession,
 };
 
@@ -56,7 +62,7 @@ fn main() {
         sizes
     };
     println!(
-        "machines,snapshot_bytes,genesis_verify_ms_p50,genesis_verify_ms_p99,checkpoint_load_ms_p50,checkpoint_load_ms_p99,checkpoint_encode_ms_p50,add_bytes,add_us_p50,add_us_p99,lookup_ns,baseline_ns,added_lookup_ns,private_kib"
+        "machines,snapshot_bytes,genesis_verify_ms_p50,genesis_verify_ms_p99,checkpoint_load_ms_p50,checkpoint_load_ms_p99,checkpoint_encode_ms_p50,add_bytes,add_us_p50,add_us_p99,replace_bytes,replace_us_p50,replace_us_p99,tags_bytes,tags_us_p50,tags_us_p99,rotate_bytes,rotate_us_p50,rotate_us_p99,lookup_ns,baseline_ns,added_lookup_ns,private_kib"
     );
     for size in sizes {
         run(size);
@@ -85,15 +91,15 @@ fn machine() -> (MachineRecord, infraternal_sig::SecretKey) {
 }
 
 /// Measure one roster size and print a CSV row.
-fn run(size: usize) {
+fn run(roster_size: usize) {
     let deployment = DeploymentId::random().unwrap();
     let admin = LocalAdminKey::generate(AccountId::random().unwrap()).unwrap();
     let keeper = RoleKey::generate().unwrap();
     let mut builder = GenesisBuilder::new(deployment)
         .admin(admin.record())
         .delegation(keeper.delegation(Role::Keeper, 1));
-    let mut ids = Vec::with_capacity(size);
-    for _ in 0..size {
+    let mut ids = Vec::with_capacity(roster_size);
+    for _ in 0..roster_size {
         let (record, _) = machine();
         ids.push((record.installation_id, record.identity_key.clone()));
         builder = builder.machine(record);
@@ -104,7 +110,7 @@ fn run(size: usize) {
     let held = memory_of(&genesis, &pin);
     let verifier = Verifier::from_genesis(&genesis, &pin).unwrap();
 
-    let reps = if size >= 10_000 { 51 } else { 501 };
+    let reps = if roster_size >= 10_000 { 51 } else { 501 };
     let verify = time_ms(reps, || {
         black_box(Verifier::from_genesis(&genesis, &pin).unwrap());
     });
@@ -145,6 +151,83 @@ fn run(size: usize) {
     }
     let add = percentiles(&mut add_samples);
 
+    // One more host whose secret the bench keeps, then a chain of each U5
+    // era host change on it, each timed on an independent copy of that
+    // state (from a checkpoint, so no reader shares it and apply never
+    // copies).
+    let (host, host_secret) = machine();
+    let op = Operation::AddMachine(host.clone());
+    let proof = prove_possession(&deployment, &op, &host_secret).unwrap();
+    let delta = propose(&applying.view(), op, &admin, Some(proof)).unwrap();
+    applying.offer(&ordered(delta, &keeper)).unwrap();
+    let (base, base_pin) = applying.checkpoint();
+    let fresh = || Verifier::from_checkpoint(&base, &base_pin).unwrap();
+    let id = host.installation_id;
+    let ops = 201;
+
+    let mut side = fresh();
+    let mut replace_chain = Vec::with_capacity(ops);
+    for _ in 0..ops {
+        let (keys, secret) = machine();
+        let op = Operation::ReplaceMachineKey(MachineKeyReplacement {
+            installation_id: id,
+            identity_key: keys.identity_key,
+            wireguard_key: keys.wireguard_key,
+        });
+        let proof = prove_possession(&deployment, &op, &secret).unwrap();
+        let bytes = ordered(
+            propose(&side.view(), op, &admin, Some(proof)).unwrap(),
+            &keeper,
+        );
+        side.offer(&bytes).unwrap();
+        replace_chain.push(bytes);
+    }
+    let replace = time_apply(fresh(), &replace_chain);
+
+    let mut side = fresh();
+    let mut tag_chain = Vec::with_capacity(ops);
+    for n in 0..ops {
+        let set = if n.is_multiple_of(2) {
+            SetHostTags {
+                installation_id: id,
+                tags: vec![HostRole::Relay.tag()],
+                capability_report: Some([7; 32]),
+            }
+        } else {
+            SetHostTags {
+                installation_id: id,
+                tags: vec![TagId([0x11; 16])],
+                capability_report: None,
+            }
+        };
+        let op = Operation::SetHostTags(set);
+        let bytes = ordered(propose(&side.view(), op, &admin, None).unwrap(), &keeper);
+        side.offer(&bytes).unwrap();
+        tag_chain.push(bytes);
+    }
+    let tags = time_apply(fresh(), &tag_chain);
+
+    // Peers have no rotation rate limit (the keeper holds it), so one host
+    // can rotate in a chain here.
+    let mut side = fresh();
+    let mut rotate_chain = Vec::with_capacity(ops);
+    let mut current = host_secret;
+    for n in 0..ops {
+        let (keys, secret) = machine();
+        let rotation = HostKeyRotation {
+            installation_id: id,
+            identity_key: keys.identity_key,
+            wireguard_key: keys.wireguard_key,
+            accepted_at: 1_800_000_000 + 86_400 * u64::try_from(n).unwrap(),
+        };
+        let delta = propose_rotation(&side.view(), rotation, &current, &secret).unwrap();
+        let bytes = ordered(delta, &keeper);
+        side.offer(&bytes).unwrap();
+        rotate_chain.push(bytes);
+        current = secret;
+    }
+    let rotate = time_apply(fresh(), &rotate_chain);
+
     // Cached lookup by expected peer ID against a preselected comparison.
     let lookups: usize = 2_000_000;
     let mut order = Vec::with_capacity(4096);
@@ -155,7 +238,7 @@ fn run(size: usize) {
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
-        order.push(usize::try_from(x % u64::try_from(size).unwrap()).unwrap());
+        order.push(usize::try_from(x % u64::try_from(roster_size).unwrap()).unwrap());
     }
     let state = applying.view();
     let start = Instant::now();
@@ -181,7 +264,7 @@ fn run(size: usize) {
     assert_eq!(same, lookups);
 
     println!(
-        "{size},{},{:.3},{:.3},{:.3},{:.3},{:.3},{add_bytes},{:.1},{:.1},{lookup_ns:.1},{baseline_ns:.1},{:.1},{held}",
+        "{roster_size},{},{:.3},{:.3},{:.3},{:.3},{:.3},{add_bytes},{:.1},{:.1},{},{:.1},{:.1},{},{:.1},{:.1},{},{:.1},{:.1},{lookup_ns:.1},{baseline_ns:.1},{:.1},{held}",
         genesis.len(),
         verify.0,
         verify.1,
@@ -190,8 +273,36 @@ fn run(size: usize) {
         encode.0,
         add.0,
         add.1,
+        replace_chain[0].len(),
+        replace.0,
+        replace.1,
+        tag_chain[0].len(),
+        tags.0,
+        tags.1,
+        rotate_chain[0].len(),
+        rotate.0,
+        rotate.1,
         lookup_ns - baseline_ns,
     );
+}
+
+/// Countersign a proposal with the keeper key, as the keeper would.
+fn ordered(mut delta: infraternal_roster::Delta, keeper: &RoleKey) -> Vec<u8> {
+    let digest = delta.digest();
+    delta.keeper_sig = Some(keeper.sign(contexts::ORDER, &digest.0).unwrap());
+    delta.to_bytes()
+}
+
+/// Offer each change in order to `verifier` and return p50 and p99 of one
+/// verify-and-apply, in microseconds.
+fn time_apply(mut verifier: Verifier, chain: &[Vec<u8>]) -> (f64, f64) {
+    let mut samples = Vec::with_capacity(chain.len());
+    for change in chain {
+        let start = Instant::now();
+        verifier.offer(change).unwrap();
+        samples.push(start.elapsed().as_secs_f64() * 1e6);
+    }
+    percentiles(&mut samples)
 }
 
 /// Run `f` `reps` times and return p50 and p99 in milliseconds.

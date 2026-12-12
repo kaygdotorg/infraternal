@@ -68,6 +68,11 @@ const KEY_REPAINT_GRACE: std::time::Duration = std::time::Duration::from_millis(
 
 /// Explicit session ends wait for shell exit without borrowing launch or renewal capacity.
 const MAX_ENDING_TERMINALS: usize = 4;
+
+/// Tasks the roster blocking slot may hold at once on one control link (#801 U5): one roster
+/// sync or genesis admission, plus one of the server's own genesis calls (proof or reset).
+#[cfg(all(feature = "remote", target_os = "linux"))]
+const MAX_ROSTER_BLOCKING: usize = 2;
 /// Bound a hung shim handshake or exit so it cannot hold an end slot indefinitely.
 pub(crate) const TERMINAL_END_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
@@ -1868,6 +1873,14 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
         let mut streams: HashMap<u32, Stream> = HashMap::new();
         let mut jobs: JoinSet<(u32, io::Result<()>)> = JoinSet::new();
         let mut renewals: JoinSet<(u32, io::Result<Vec<u8>>)> = JoinSet::new();
+        // One roster request at a time per control link, plus at most one of the
+        // server's genesis calls (MAX_ROSTER_BLOCKING). Signature checks, signing,
+        // journal writes and fsyncs run away from the terminal dispatcher.
+        #[cfg_attr(not(all(feature = "remote", target_os = "linux")), allow(unused_mut))]
+        let mut roster_sync: JoinSet<(u32, io::Result<Vec<u8>>)> = JoinSet::new();
+        // Capability checks and signatures have their own bounded slot.
+        #[cfg_attr(not(all(feature = "remote", target_os = "linux")), allow(unused_mut))]
+        let mut host_statements: JoinSet<(u32, Option<Vec<u8>>)> = JoinSet::new();
         let mut terminal_ends = JoinSet::new();
         // A root upgrade's `privilege.*` calls have their own small lane, so
         // a stuck relay can never hold up certificate renewal or terminal
@@ -2006,6 +2019,16 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                     if SESSION_ONLY { return Err(sessions::invalid("session image cannot complete identity renewal")); }
                     let (call_id, result): (u32, io::Result<Vec<u8>>) = result.ok_or_else(|| sessions::invalid("missing renewal task"))?.map_err(io::Error::other)?;
                     let (ok, json) = match result { Ok(json) => (true, json), Err(_) => (false, b"{}".to_vec()) };
+                    reply(&control, Message::Result(0, call_id, ok, json))?;
+                }
+                result = roster_sync.join_next(), if !SESSION_ONLY && control_ready && !roster_sync.is_empty() => {
+                    let (call_id, result) = result.ok_or_else(|| sessions::invalid("missing roster sync task"))?.map_err(io::Error::other)?;
+                    let (ok, json) = match result { Ok(json) => (true, json), Err(_) => (false, b"{}".to_vec()) };
+                    reply(&control, Message::Result(0, call_id, ok, json))?;
+                }
+                result = host_statements.join_next(), if !SESSION_ONLY && control_ready && !host_statements.is_empty() => {
+                    let (call_id, answer) = result.ok_or_else(|| sessions::invalid("missing host statement task"))?.map_err(io::Error::other)?;
+                    let (ok, json) = answer.map_or_else(|| (false, b"{}".to_vec()), |json| (true, json));
                     reply(&control, Message::Result(0, call_id, ok, json))?;
                 }
                 result = terminal_ends.join_next(), if !SESSION_ONLY && control_ready && !terminal_ends.is_empty() => {
@@ -2262,6 +2285,80 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                             };
                             if let Some((ok, json)) = answer {
                                 reply(&control, Message::Result(0, call_id, ok, json))?;
+                            }
+                        }
+                        // Admission is local-only. Both it and roster sync verify and write the
+                        // same pin, so they share a single blocking slot.
+                        #[cfg(all(feature = "remote", target_os = "linux"))]
+                        Frame::Call {call_id, action_id: action @ ("roster.sync" | "roster.genesis_admit"), input_json} if !SESSION_ONLY && stream == 0 => {
+                            let admit = action == "roster.genesis_admit";
+                            if !roster_sync.is_empty()
+                                || input_json.len() > infraternal_plugin_api::channel::MAX_CONTROL_JSON
+                                || (admit && execution_uid.is_some())
+                            {
+                                reply(&control, Message::Result(0, call_id, false, b"{}".to_vec()))?;
+                            } else {
+                                let input = input_json.to_vec();
+                                roster_sync.spawn_blocking(move || {
+                                    let result = if admit {
+                                        crate::host_roster::genesis_admit(&input, execution_uid)
+                                    } else {
+                                        crate::host_roster::sync(&input)
+                                    };
+                                    (call_id, result)
+                                });
+                            }
+                        }
+                        // Host roles (#801 U5): the device's capability preflight and the newest
+                        // role statuses, signed by this host. The server only carries the bytes.
+                        // A report is cached per generation, so a repeated ask costs no signature.
+                        #[cfg(all(feature = "remote", target_os = "linux"))]
+                        Frame::Call {call_id, action_id: action @ (crate::host_roles::REPORT_ACTION | crate::host_roles::STATUSES_ACTION), input_json} if !SESSION_ONLY && stream == 0 => {
+                            let roles = (host_statements.is_empty() && input_json.len() <= infraternal_plugin_api::channel::MAX_CONTROL_JSON)
+                                .then(crate::host_roles::installed)
+                                .flatten();
+                            if let Some(roles) = roles {
+                                let action = if action == crate::host_roles::REPORT_ACTION {
+                                    crate::host_roles::REPORT_ACTION
+                                } else {
+                                    crate::host_roles::STATUSES_ACTION
+                                };
+                                let input = input_json.to_vec();
+                                host_statements.spawn_blocking(move || (call_id, crate::host_roles::answer(&roles, action, &input)));
+                            } else {
+                                reply(&control, Message::Result(0, call_id, false, b"{}".to_vec()))?;
+                            }
+                        }
+                        // This host's own record and possession proof for the production genesis
+                        // (#801 U5 §6), and the server's deliberate re-genesis clearing its own
+                        // host's genesis lock (R1 (a)); see host_roster::genesis_proof and
+                        // genesis_reset. Both sign or delete and fsync, so they run on the roster
+                        // blocking slot, never on this dispatcher (ENGINEERING P2). Only the
+                        // server's socketpair has no execution uid; every other caller is refused
+                        // here, before any work. The slot holds at most MAX_ROSTER_BLOCKING tasks,
+                        // so a genesis call can run beside a roster sync, and with no sync running a
+                        // proof and a reset may both be queued. They then run one after the other,
+                        // because each holds the pin lock for its whole run, and the server waits
+                        // for the reset's reply before it asks for a proof. While both are queued,
+                        // a roster sync or admission on this link is refused until one finishes.
+                        #[cfg(all(feature = "remote", target_os = "linux"))]
+                        Frame::Call {call_id, action_id: action @ ("roster.genesis_proof" | "roster.genesis_reset"), input_json} if !SESSION_ONLY && stream == 0 => {
+                            if execution_uid.is_some()
+                                || roster_sync.len() >= MAX_ROSTER_BLOCKING
+                                || input_json.len() > infraternal_plugin_api::channel::MAX_CONTROL_JSON
+                            {
+                                reply(&control, Message::Result(0, call_id, false, b"{}".to_vec()))?;
+                            } else {
+                                let proof = action == "roster.genesis_proof";
+                                let input = input_json.to_vec();
+                                roster_sync.spawn_blocking(move || {
+                                    let result = if proof {
+                                        crate::host_roster::genesis_proof(&input, execution_uid)
+                                    } else {
+                                        crate::host_roster::genesis_reset(&input, execution_uid)
+                                    };
+                                    (call_id, result)
+                                });
                             }
                         }
                         Frame::Call {call_id, action_id: "terminal.end", input_json} if !SESSION_ONLY && stream == 0 => {

@@ -13,19 +13,24 @@ const NOW: i64 = 1_800_000_000;
 const SESSION: i64 = 30 * 86_400;
 
 /// Call the standalone HTTP adapter as a browser on loopback would.
+///
+/// The dispatch future is boxed: with the roster actions (#801 U5) it is over clippy's
+/// `large_futures` limit once this helper keeps the state beside it, and the tests only need
+/// its answer.
 async fn run(
     auth: &Auth,
     action: &str,
     headers: &HeaderMap,
 ) -> super::super::Result<axum::response::Response> {
-    execute(
-        &HttpState::standalone(auth.clone()),
+    let state = HttpState::standalone(auth.clone());
+    Box::pin(execute(
+        &state,
         action,
         headers,
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
         false,
         json!({}),
-    )
+    ))
     .await
 }
 

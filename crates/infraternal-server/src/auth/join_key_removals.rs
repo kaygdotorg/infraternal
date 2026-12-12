@@ -70,7 +70,7 @@ impl Auth {
         online: HashSet<InstallationId>,
         ready: oneshot::Sender<()>,
     ) -> Result<()> {
-        let keys = self.join_keeper.as_ref().ok_or(Error::RemoteUnavailable)?;
+        let keys = self.join_keeper.get().ok_or(Error::RemoteUnavailable)?;
         let _monitor = keys
             .presence
             .monitor
@@ -138,7 +138,7 @@ impl Auth {
         installation: InstallationId,
         online: bool,
     ) -> Result<()> {
-        let keys = self.join_keeper.as_ref().ok_or(Error::RemoteUnavailable)?;
+        let keys = self.join_keeper.get().ok_or(Error::RemoteUnavailable)?;
         if !keys.presence.ready() {
             return Err(Error::RemoteUnavailable);
         }

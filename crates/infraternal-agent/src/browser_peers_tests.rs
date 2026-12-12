@@ -365,6 +365,59 @@ fn identity_key_survives_a_cleared_runtime_folder_and_a_new_process() {
     );
 }
 
+/// The mesh `WireGuard` key survives what a reboot does to a host joined with `infraternal up`:
+/// its runtime folder (`/run/infraternal`) is emptied and the agent starts again. The mesh files
+/// live beside the node identity key in the data folder, so the mesh store opened after the
+/// reboot reads back the same key (#801 U5 S3). Before, they lived in the runtime folder and a
+/// fresh key was made after every boot.
+#[cfg(feature = "mesh")]
+#[test]
+fn the_mesh_key_survives_a_cleared_runtime_folder() {
+    use infraternal_plugin_mesh::node_state::Store;
+    let data = Scratch::new();
+    let runtime = Scratch::new();
+    let home = IdentityHome {
+        data: data.0.clone(),
+        installation: Uuid::new_v4(),
+    };
+    let folder = mesh_home_in(&runtime.0, Some(&home)).unwrap();
+    let (store, _) = Store::open(&folder).unwrap();
+    store.write_private_key(&[0x5a; 32]).unwrap();
+    drop(store);
+    // A reboot: the runtime folder is emptied, and the new process opens the mesh store again.
+    std::fs::remove_dir_all(&runtime.0).unwrap();
+    std::fs::create_dir(&runtime.0).unwrap();
+    std::fs::set_permissions(&runtime.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let folder = mesh_home_in(&runtime.0, Some(&home)).unwrap();
+    let (store, _) = Store::open(&folder).unwrap();
+    let key = store
+        .read_private_key()
+        .unwrap()
+        .expect("the mesh key is still there");
+    assert_eq!(key.as_slice(), &[0x5a; 32]);
+    // It sits beside the identity key, and the folder is private.
+    assert_eq!(folder, data.0.join(IDENTITY_DIRECTORY).join(MESH_DIRECTORY));
+    let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
+/// A process without an identity home (the server's embedded agent) keeps its mesh files in the
+/// runtime folder it was given, as before; a mesh folder that others can read is refused.
+#[cfg(feature = "mesh")]
+#[test]
+fn the_mesh_folder_needs_a_home_and_must_be_private() {
+    let data = Scratch::new();
+    let runtime = Scratch::new();
+    assert_eq!(mesh_home_in(&runtime.0, None).unwrap(), runtime.0);
+    let home = IdentityHome {
+        data: data.0.clone(),
+        installation: Uuid::new_v4(),
+    };
+    let folder = mesh_home_in(&runtime.0, Some(&home)).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(mesh_home_in(&runtime.0, Some(&home)).is_err());
+}
+
 /// A key file left by an earlier installation in the same data folder is replaced with a fresh
 /// key, because a reinstall is a new host; going back to the earlier ID does not revive it.
 #[test]

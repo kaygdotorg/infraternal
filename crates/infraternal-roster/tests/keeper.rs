@@ -473,7 +473,8 @@ fn a_key_replacement_restarts_the_offline_window() {
 
 /// A claim with a valid possession proof for a fresh machine.
 fn claim(fx: &Fixture, policy_id: PolicyId, tags: Vec<TagId>) -> SetupClaim {
-    let (record, secret) = machine(tags);
+    let (mut record, secret) = machine(tags);
+    record.mesh_v4 = None;
     let request_id = RequestId::random().unwrap();
     let statement = claim_statement(&fx.deployment, &policy_id, &request_id, &record);
     let proof = RawSignature::from_sig(&secret.sign(contexts::CLAIM, &statement.0).unwrap());
@@ -524,6 +525,67 @@ fn orders_one_child_per_parent() {
         keeper.order(&forged.to_bytes(), &common::SystemClock),
         Err(KeeperError::Refused(RosterError::Signature(_)))
     ));
+}
+
+/// A setup claimant cannot choose either mesh address, even with valid
+/// signatures from its identity and from the keeper.
+#[test]
+fn setup_claims_with_mesh_addresses_are_refused_on_replay() {
+    let (fx, mut keeper, _dir) = keeper();
+    let clock = TestClock(Cell::new(Some(1_000)));
+    let (policy_id, secret) = issue_policy(&fx, &mut keeper, (500, 2_000), 2, vec![]);
+    let mut peer = fx.verifier();
+    for bytes in keeper.changes_after(0).unwrap() {
+        assert_eq!(peer.offer(&bytes).unwrap(), Offer::Applied);
+    }
+    let head = peer.head();
+    for (mesh_v4, mesh_v6) in [(Some([100, 64, 0, 2]), None), (None, Some([2; 16]))] {
+        let (mut record, identity) = machine(vec![]);
+        record.mesh_v4 = mesh_v4;
+        record.mesh_v6 = mesh_v6;
+        let request_id = RequestId::random().unwrap();
+        let statement = claim_statement(&fx.deployment, &policy_id, &request_id, &record);
+        let proof = RawSignature::from_sig(&identity.sign(contexts::CLAIM, &statement.0).unwrap());
+        let claim = SetupClaim {
+            policy_id,
+            request_id,
+            record: record.clone(),
+            proof: proof.clone(),
+        };
+        assert!(matches!(
+            keeper.claim_setup_use(&claim, &secret, &clock),
+            Err(KeeperError::Refused(RosterError::Refused(
+                "setup claims cannot assign mesh addresses"
+            )))
+        ));
+        let admission = Delta {
+            header: Header {
+                deployment: head.deployment,
+                generation: head.generation + 1,
+                parent: head.digest,
+                object_type: ObjectType::Delta,
+            },
+            op: Operation::ClaimSetupUse(SetupClaimOp {
+                policy_id,
+                request_id,
+                use_number: 1,
+                accepted_at: 1_000,
+                record,
+            }),
+            approver: None,
+            keeper_id: fx.keeper.delegation_id,
+            subject_sig: Some(proof),
+            approver_sig: None,
+            keeper_sig: None,
+        };
+        assert!(matches!(
+            peer.offer(&common::order(admission, &fx.keeper)),
+            Err(RosterError::Refused(
+                "setup claims cannot assign mesh addresses"
+            ))
+        ));
+        assert_eq!(peer.head(), head);
+    }
 }
 
 /// Setup uses: exact counting, idempotent retries, and every refusal.

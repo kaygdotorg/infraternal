@@ -291,6 +291,24 @@ pub(crate) fn claims_browser_peers(state: &Path) -> bool {
     identity_home_for(state).is_some()
 }
 
+/// The identity home set with [`set_identity_home`], if any.
+///
+/// Host roles (#801 U5) read the data folder from it to check where a role would keep its data.
+pub(crate) fn identity_home() -> Option<&'static IdentityHome> {
+    IDENTITY_HOME.get()
+}
+
+/// This host's durable identity key, the same key browser links sign with.
+///
+/// Host statements (capability reports and role statuses, #801 U5) are signed with it, so the
+/// key the roster pins for this host checks them. There is never a second host key.
+///
+/// # Errors
+/// Fails as [`identity`] does; with no home set it is [`io::ErrorKind::NotFound`].
+pub(crate) fn durable_identity() -> io::Result<Arc<SecretKey>> {
+    identity(IDENTITY_HOME.get())
+}
+
 /// Where new shells start and how they are admitted; shared by every link.
 pub(crate) struct Host {
     /// The terminal service of this node (its shell opener and component admission).
@@ -982,13 +1000,89 @@ fn rand_u32() -> u32 {
 }
 
 /// Folder under the data folder that holds the node identity key.
-const IDENTITY_DIRECTORY: &str = "node-identity";
+pub(crate) const IDENTITY_DIRECTORY: &str = "node-identity";
 /// Name of the key file inside [`IDENTITY_DIRECTORY`].
 const IDENTITY_FILE: &str = "key";
 /// Format marker at the start of the key file ("infraternal node identity, version 1").
 const IDENTITY_MARKER: [u8; 4] = *b"INI1";
 /// Exact size of the key file: marker, host ID, then the composite seed.
 const IDENTITY_FILE_BYTES: usize = IDENTITY_MARKER.len() + 16 + infraternal_sig::SECRET_KEY_BYTES;
+/// Folder inside [`IDENTITY_DIRECTORY`] that holds the mesh node's files.
+pub(crate) const MESH_DIRECTORY: &str = "mesh";
+
+/// The folder where this host's mesh node keeps its files, its `WireGuard` private key included.
+///
+/// With an identity home set (every installed infraternal agent on Linux), that is
+/// `<data>/node-identity/mesh`, beside the node identity key. Without one (the server's embedded
+/// agent, tests), it stays the runtime folder `runtime`, as before.
+///
+/// Why: a host joined with `infraternal up` runs with its runtime folder in `/run/infraternal`,
+/// which the OS empties at boot. The mesh key lived there, so the host came back from every
+/// reboot with a new `WireGuard` key, and the signed roster's `wireguard_key` for it went stale
+/// (#801 U5 S3). The data folder survives reboots and upgrades. The mesh files keep their own
+/// installation binding: `mesh-enrolment.json` names this host ID, its server and its machine,
+/// and a changed enrolment retires the old key before anything is restored.
+///
+/// Nothing an earlier build left in `runtime` is read or moved (kayg, 2026-12-12: no backwards
+/// compatibility; hosts are installed fresh). A host whose mesh files were only in `runtime`
+/// starts with an empty folder and a new key.
+///
+/// The folders are created 0700 and must be owned by this user with no group or other access;
+/// anything else is refused, never repaired.
+///
+/// # Errors
+/// Fails when a folder cannot be created or is not private.
+#[cfg(feature = "mesh")]
+pub(crate) fn mesh_home(runtime: &Path) -> io::Result<PathBuf> {
+    mesh_home_in(runtime, IDENTITY_HOME.get())
+}
+
+/// [`mesh_home`] for an explicit identity home (tests pass a scratch folder).
+#[cfg(feature = "mesh")]
+pub(crate) fn mesh_home_in(runtime: &Path, home: Option<&IdentityHome>) -> io::Result<PathBuf> {
+    let Some(home) = home else {
+        return Ok(runtime.to_owned());
+    };
+    mesh_folder(&home.data)
+}
+
+/// Create (or check) `<data>/node-identity/mesh` and return it; see [`mesh_home`].
+#[cfg(feature = "mesh")]
+fn mesh_folder(data: &Path) -> io::Result<PathBuf> {
+    let identity = data.join(IDENTITY_DIRECTORY);
+    private_directory(&identity)?;
+    let mesh = identity.join(MESH_DIRECTORY);
+    private_directory(&mesh)?;
+    Ok(mesh)
+}
+
+/// Create `directory` with mode 0700 when it is missing, then require that it is a real folder
+/// (not a link) owned by this process's user with no group or other permission bits.
+pub(crate) fn private_directory(directory: &Path) -> io::Result<()> {
+    use std::{
+        fs,
+        os::unix::fs::{DirBuilderExt as _, MetadataExt as _},
+    };
+    match fs::DirBuilder::new().mode(0o700).create(directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = fs::symlink_metadata(directory)?;
+    // No group or other permission bits at all (the mask reads better than a bit count).
+    #[allow(clippy::verbose_bit_mask)]
+    let private = metadata.is_dir()
+        && metadata.uid() == nix::unistd::geteuid().as_raw()
+        && metadata.mode() & 0o077 == 0;
+    if private {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "node identity directory is not private",
+        ))
+    }
+}
 
 /// This node's identity key: the composite ML-DSA-65 + Ed25519 key that signs every
 /// post-quantum reply (D434), loaded once per process and installation.
@@ -1000,16 +1094,14 @@ const IDENTITY_FILE_BYTES: usize = IDENTITY_MARKER.len() + 16 + infraternal_sig:
 /// # Errors
 /// Fails when no home was set, the file is not private or not a key file, or it cannot be
 /// created.
-fn identity(home: Option<&IdentityHome>) -> io::Result<Arc<SecretKey>> {
-    static KEY: std::sync::Mutex<Option<(IdentityHome, Arc<SecretKey>)>> =
-        std::sync::Mutex::new(None);
+pub(crate) fn identity(home: Option<&IdentityHome>) -> io::Result<Arc<SecretKey>> {
     let home = home.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             "this host has no durable identity folder",
         )
     })?;
-    let mut cached = KEY
+    let mut cached = IDENTITY_KEY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((cached_home, key)) = cached.as_ref()
@@ -1025,6 +1117,29 @@ fn identity(home: Option<&IdentityHome>) -> io::Result<Arc<SecretKey>> {
     Ok(key)
 }
 
+/// The current identity shared by new requests. Links that already authenticated
+/// keep the key they started with through their handshake.
+static IDENTITY_KEY: std::sync::Mutex<Option<(IdentityHome, Arc<SecretKey>)>> =
+    std::sync::Mutex::new(None);
+
+/// Persist the pending key after the verified roster names it, then replace the process key.
+#[cfg(feature = "mesh")]
+pub(crate) fn install_rotated_identity(home: &IdentityHome, key: SecretKey) -> io::Result<()> {
+    let mut cached = IDENTITY_KEY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let directory = home.data.join(IDENTITY_DIRECTORY);
+    write_identity_key(
+        &directory,
+        &directory.join(IDENTITY_FILE),
+        home.installation,
+        true,
+        &key,
+    )?;
+    *cached = Some((home.clone(), Arc::new(key)));
+    Ok(())
+}
+
 /// Read the identity key in `directory` that belongs to `installation`, or create it.
 ///
 /// A missing file gets a fresh key. A well-formed file written for another installation is
@@ -1035,7 +1150,7 @@ fn load_or_create_identity(directory: &Path, installation: Uuid) -> io::Result<S
     use std::{
         fs::{self, OpenOptions},
         io::Read as _,
-        os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _},
+        os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
     };
     let owner = nix::unistd::geteuid().as_raw();
     // No group or other permission bits at all (the mask reads better than a bit count).
@@ -1043,18 +1158,7 @@ fn load_or_create_identity(directory: &Path, installation: Uuid) -> io::Result<S
     let private = |metadata: &fs::Metadata, kind_ok: bool| {
         kind_ok && metadata.uid() == owner && metadata.mode() & 0o077 == 0
     };
-    match fs::DirBuilder::new().mode(0o700).create(directory) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    let metadata = fs::symlink_metadata(directory)?;
-    if !private(&metadata, metadata.is_dir()) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "node identity directory is not private",
-        ));
-    }
+    private_directory(directory)?;
     let path = directory.join(IDENTITY_FILE);
     match OpenOptions::new()
         .read(true)
@@ -1111,27 +1215,48 @@ fn write_identity(
     installation: Uuid,
     replace: bool,
 ) -> io::Result<bool> {
-    use std::{
-        fs::{self, OpenOptions},
-        io::Write as _,
-        os::unix::fs::OpenOptionsExt as _,
-    };
     let key = SecretKey::generate().map_err(|_| io::Error::other("no random source"))?;
+    write_identity_key(directory, path, installation, replace, &key)
+}
+
+/// Write the seed in the identity file format so restart loads the same key.
+fn write_identity_key(
+    directory: &Path,
+    path: &Path,
+    installation: Uuid,
+    replace: bool,
+    key: &SecretKey,
+) -> io::Result<bool> {
     let mut bytes = zeroize::Zeroizing::new([0_u8; IDENTITY_FILE_BYTES]);
     bytes[..IDENTITY_MARKER.len()].copy_from_slice(&IDENTITY_MARKER);
     bytes[IDENTITY_MARKER.len()..IDENTITY_MARKER.len() + 16]
         .copy_from_slice(installation.as_bytes());
     bytes[IDENTITY_MARKER.len() + 16..].copy_from_slice(key.seed_bytes());
-    let temporary = directory.join(format!("{IDENTITY_FILE}.{}", std::process::id()));
+    write_identity_file(directory, path, IDENTITY_FILE, bytes.as_slice(), replace)
+}
+
+/// Publish an owner-only identity file. The file is synced before it is named,
+/// and the directory is synced before the caller relies on the new name.
+pub(crate) fn write_identity_file(
+    directory: &Path,
+    path: &Path,
+    name: &str,
+    bytes: &[u8],
+    replace: bool,
+) -> io::Result<bool> {
+    use std::{
+        fs::{self, OpenOptions},
+        io::Write as _,
+        os::unix::fs::OpenOptionsExt as _,
+    };
+    let temporary = directory.join(format!("{name}.{}.new", Uuid::new_v4().simple()));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(nix::libc::O_NOFOLLOW)
         .open(&temporary)?;
-    let written = file
-        .write_all(bytes.as_slice())
-        .and_then(|()| file.sync_all());
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
     if let Err(error) = written {
         let _ = fs::remove_file(&temporary);
         return Err(error);

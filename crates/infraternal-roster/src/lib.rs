@@ -52,6 +52,8 @@ pub mod admin;
 mod apply;
 /// Building and signing genesis and change proposals.
 pub mod build;
+/// The production genesis ceremony: offer, device signature, keeper countersignature (U5).
+pub mod ceremony;
 /// The one canonical byte encoding and its strict reader.
 pub mod codec;
 /// The one-time genesis from a D168 inventory.
@@ -62,6 +64,8 @@ pub mod error;
 mod fsutil;
 /// Head tuple exchange and the next gossip step.
 pub mod gossip;
+/// A host's own verified roster: its pin on disk and the view it reads (U5 S3).
+pub mod host_pin;
 /// Capability reports, role statuses and save receipts a host signs (U5).
 pub mod host_statement;
 /// Opaque IDs and digests.
@@ -93,9 +97,13 @@ pub mod store;
 pub mod verify;
 
 pub use admin::{AdminKeyProvisioner, AdminSigner, LocalAdminKey, SignError};
-pub use build::{GenesisBuilder, RoleKey, propose, propose_as_person, prove_possession};
+pub use build::{
+    GenesisBuilder, RoleKey, propose, propose_as_person, propose_host_tags,
+    propose_host_tags_as_person, propose_rotation, prove_possession,
+};
 pub use error::{DecodeError, RosterError};
 pub use gossip::{HeadTuple, Next, compare};
+pub use host_pin::{HostPin, HostPinError, PinnedView};
 pub use ids::{
     AccountId, AdminId, DelegationId, DeploymentId, Digest, InstallationId, PolicyId, RequestId,
     TagId,
@@ -109,6 +117,7 @@ pub use record::{
     AdminRecord, CompositeKey, Delegation, InstallMode, MachineKind, MachineRecord, PersonRecord,
     Role, SetupPolicy,
 };
+pub use roles::{HostKeyRotation, HostRole, SetHostTags};
 pub use state::RosterState;
 pub use store::PinStore;
 pub use verify::{Offer, Verifier};

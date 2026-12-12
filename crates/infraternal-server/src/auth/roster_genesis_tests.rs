@@ -1,0 +1,702 @@
+//! The genesis ceremony and signer seed wraps on the server (#801 U5, lane h): only an admin
+//! starts and finishes, the server countersigns only the keeper it offered and the caller's own
+//! admin record, the keeper is installed with no restart, and a passkey's signer wrap is kept
+//! once and never replaced.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::Arc;
+
+use infraternal_roster::{
+    AccountId, CompositeKey, InstallMode, InstallationId, LocalAdminKey, MachineKind,
+    MachineRecord, Verifier,
+    ceremony::{GenesisOffer, sign_offer},
+    cutover::{GenesisRoles, InventoryEntry, prove_for_cutover},
+    roles::HostRole,
+};
+use serde_json::{Value, json};
+use sqlx::sqlite::SqlitePoolOptions;
+
+use super::super::{Auth, B64, Engine, Error, hash};
+use super::{
+    CollectFuture, Collected, GenesisFinish, GenesisInventory, SIGNER_KIND, SignerSave, Slot,
+};
+
+/// The fixed test time; sessions expire 1,000 s after it.
+const NOW: i64 = 1_800_000_000;
+
+/// The owner (an admin).
+const ADMIN: &str = "6f1c2a3b-4d5e-4f60-8a7b-8c9d0e1f2a3b";
+/// A second admin.
+const OTHER_ADMIN: &str = "7a2b3c4d-5e6f-4071-8b2c-3d4e5f607182";
+/// A member, not an admin.
+const MEMBER: &str = "0b1c2d3e-4f50-4162-9a3b-4c5d6e7f8091";
+
+/// The session token of `user` in the fixture.
+fn token(user: &str) -> String {
+    format!("{:_<43}", &user[..8])
+}
+
+/// The roster account ID of `user`.
+fn account(user: &str) -> AccountId {
+    AccountId(*uuid::Uuid::parse_str(user).unwrap().as_bytes())
+}
+
+/// An auth store with an owner, a second admin and a member, each signed in with one passkey.
+async fn fixture() -> Auth {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let auth = Auth::new(
+        pool.clone(),
+        "auth.example.test",
+        "https://auth.example.test",
+    )
+    .await
+    .unwrap();
+    auth.set_test_http_time(NOW);
+    for (user, owner, admin) in [(ADMIN, 1, 0), (OTHER_ADMIN, 0, 1), (MEMBER, 0, 0)] {
+        sqlx::query("INSERT INTO users(id,name,owner,admin,recovery_hash,username,display_name) VALUES (?,?,?,?,'unused',?,?)")
+            .bind(user).bind(&user[..8]).bind(owner).bind(admin).bind(&user[..8]).bind(&user[..8]).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh) VALUES (?,?,'browser',?,?)")
+            .bind(hash(&token(user))).bind(user).bind(NOW + 1_000).bind(NOW).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO passkeys(id,user_id,credential) VALUES (?,?,'{}')")
+            .bind(format!("key-{}", &user[..8]))
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    auth
+}
+
+/// A sealed seed of the exact size, filled with `fill`.
+fn sealed(fill: u8) -> String {
+    B64.encode([fill; 124])
+}
+
+/// A passkey's signer wrap is stored once for its own account, never replaced, and comes back
+/// through `wraps` beside the other envelopes.
+#[tokio::test]
+async fn a_signer_wrap_is_kept_once_per_passkey() {
+    let auth = fixture().await;
+    let mine = format!("key-{}", &ADMIN[..8]);
+    let save = |key_id: &str, sealed: String| SignerSave {
+        key_id: key_id.to_owned(),
+        sealed,
+    };
+    assert!(matches!(
+        auth.save_roster_signer(&token(ADMIN), save(&mine, B64.encode([1; 123])), NOW)
+            .await,
+        Err(Error::Invalid)
+    ));
+    let theirs = format!("key-{}", &MEMBER[..8]);
+    assert!(matches!(
+        auth.save_roster_signer(&token(ADMIN), save(&theirs, sealed(1)), NOW)
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(
+        auth.save_roster_signer(&token("nobody00"), save(&mine, sealed(1)), NOW)
+            .await
+            .is_err()
+    );
+    let first = auth
+        .save_roster_signer(&token(ADMIN), save(&mine, sealed(1)), NOW)
+        .await
+        .unwrap();
+    assert_eq!(first, json!({ "saved": true }));
+    let second = auth
+        .save_roster_signer(&token(ADMIN), save(&mine, sealed(2)), NOW)
+        .await
+        .unwrap();
+    assert_eq!(second, json!({ "saved": false }));
+
+    let wraps = auth.wraps(&token(ADMIN), NOW).await.unwrap();
+    let signer: Vec<&Value> = wraps
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|wrap| wrap["kind"] == SIGNER_KIND)
+        .collect();
+    assert_eq!(signer.len(), 1);
+    assert_eq!(signer[0]["key_id"], mine.as_str());
+    assert_eq!(signer[0]["wrap"]["sealed"], sealed(1).as_str());
+}
+
+/// A stand-in for the host inventory: one host that answered with a proof, owned by the admin
+/// and holding `secrets` as the server's host.
+struct OneHost {
+    /// The host's composite key.
+    secret: infraternal_sig::SecretKey,
+}
+
+impl OneHost {
+    /// The host's record for the admin's account.
+    fn record(&self) -> MachineRecord {
+        MachineRecord {
+            installation_id: InstallationId([9; 16]),
+            owner: account(ADMIN),
+            identity_key: CompositeKey::from_public(self.secret.public_key()),
+            wireguard_key: Some([4; 32]),
+            kind: MachineKind::Host,
+            mode: InstallMode::System,
+            execution_uid: None,
+            mesh_v4: None,
+            mesh_v6: None,
+            tags: Vec::new(),
+        }
+    }
+}
+
+impl GenesisInventory for OneHost {
+    fn collect(
+        &self,
+        deployment: infraternal_roster::DeploymentId,
+        reset_server_host: bool,
+    ) -> CollectFuture<'_> {
+        Box::pin(async move {
+            let record = self.record();
+            let mut roles = GenesisRoles {
+                server_host: Some(record.installation_id),
+                ..GenesisRoles::default()
+            };
+            roles.carry_named(record.installation_id, ["secrets", "relay"]);
+            Collected {
+                inventory: vec![InventoryEntry {
+                    proof: Some(prove_for_cutover(&deployment, &record, &self.secret).unwrap()),
+                    record,
+                    legacy_fingerprint: None,
+                }],
+                roles,
+                server_host_reset: reset_server_host,
+            }
+        })
+    }
+}
+
+/// A fixture with a keeper folder (and no keeper yet) and the one-host inventory.
+async fn with_keeper_folder() -> (Auth, infraternal_test_support::SocketTempDir) {
+    let mut auth = fixture().await;
+    let storage = infraternal_test_support::SocketTempDir::new("genesis").unwrap();
+    auth.join_keeper =
+        super::super::join_keys::KeeperSlot::opened(storage.path().join("keeper")).await;
+    auth.set_genesis_inventory(Arc::new(OneHost {
+        secret: infraternal_sig::SecretKey::generate().unwrap(),
+    }));
+    (auth, storage)
+}
+
+/// Start a genesis as `user` and return the decoded offer.
+async fn start(auth: &Auth, user: &str) -> GenesisOffer {
+    start_at(auth, user, NOW).await
+}
+
+/// [`start`] at the Unix second `now`.
+async fn start_at(auth: &Auth, user: &str, now: i64) -> GenesisOffer {
+    let started = auth.roster_genesis_start(&token(user), now).await.unwrap();
+    assert_eq!(started["state"], "needed");
+    GenesisOffer::from_bytes(&B64.decode(started["offer"].as_str().unwrap()).unwrap()).unwrap()
+}
+
+/// A server restart: the pending start, held in memory only, is gone.
+async fn restart(auth: &Auth) {
+    *auth.genesis.pending.lock().await = Slot::Empty;
+}
+
+/// Join link §9: a second start while one is pending answers `busy` with the seconds until
+/// it lapses, for the same admin and for another, and never replaces it: the first offer
+/// still finishes.
+#[tokio::test]
+async fn a_second_start_while_one_is_pending_is_busy() {
+    let (auth, _storage) = with_keeper_folder().await;
+    let first = start(&auth, ADMIN).await;
+    let again = auth
+        .roster_genesis_start(&token(ADMIN), NOW + 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        again,
+        json!({ "state": "busy", "retry_after": super::PENDING_LIFETIME - 10 + 1 })
+    );
+    let other = auth
+        .roster_genesis_start(&token(OTHER_ADMIN), NOW + 10)
+        .await
+        .unwrap();
+    assert_eq!(other["state"], "busy");
+    auth.roster_genesis_finish(
+        &token(ADMIN),
+        GenesisFinish {
+            signed: sign(first, ADMIN),
+        },
+        NOW + 20,
+    )
+    .await
+    .unwrap();
+}
+
+/// An expired offer cannot be replaced while its keeper is being installed.
+#[tokio::test]
+async fn a_second_start_while_finishing_is_busy() {
+    let (auth, _storage) = with_keeper_folder().await;
+    *auth.genesis.pending.lock().await = Slot::Finishing;
+    let other = auth
+        .roster_genesis_start(&token(OTHER_ADMIN), NOW + super::PENDING_LIFETIME + 1)
+        .await
+        .unwrap();
+    assert_eq!(other, json!({ "state": "busy", "retry_after": 1 }));
+    assert!(matches!(
+        *auth.genesis.pending.lock().await,
+        Slot::Finishing
+    ));
+}
+
+/// Once the pending start lapses, a new start is offered again.
+#[tokio::test]
+async fn a_lapsed_pending_start_lets_a_new_start_in() {
+    let (auth, _storage) = with_keeper_folder().await;
+    let first = start(&auth, ADMIN).await;
+    let later = start_at(&auth, ADMIN, NOW + super::PENDING_LIFETIME + 1).await;
+    assert_eq!(later.deployment, first.deployment);
+}
+
+/// Sign `offer` on "the device" with a fresh key for `user`'s account.
+fn sign(offer: GenesisOffer, user: &str) -> String {
+    let admin = LocalAdminKey::generate(account(user)).unwrap();
+    B64.encode(sign_offer(offer, &admin, admin.record()).unwrap().bytes)
+}
+
+/// The whole ceremony: an admin starts, the device signs, the server countersigns and installs
+/// the keeper at once; roster pages and host feeds serve it, the server's host holds `secrets`
+/// and `relay`, and a second start says the roster exists.
+#[tokio::test]
+async fn an_admin_creates_the_genesis_and_the_keeper_serves_at_once() {
+    let (auth, _storage) = with_keeper_folder().await;
+    let feed = auth.roster_feed().unwrap();
+    assert!(feed.head().await.is_none(), "no roster yet");
+
+    let offer = start(&auth, ADMIN).await;
+    assert_eq!(offer.inventory.len(), 1);
+    let finished = auth
+        .roster_genesis_finish(
+            &token(ADMIN),
+            GenesisFinish {
+                signed: sign(offer, ADMIN),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+
+    let page = auth
+        .roster_page(
+            &token(MEMBER),
+            super::super::roster::RosterRequest { after: None },
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page["available"], true);
+    let genesis = B64.decode(page["genesis"].as_str().unwrap()).unwrap();
+    let pin = infraternal_roster::GenesisPin {
+        deployment: infraternal_roster::DeploymentId(
+            B64.decode(finished["deployment"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        ),
+        digest: infraternal_roster::Digest(
+            B64.decode(finished["digest"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        ),
+    };
+    let view = Verifier::from_genesis(&genesis, &pin).unwrap().view();
+    let host = view.machine(&InstallationId([9; 16])).unwrap();
+    let mut expected = vec![HostRole::Relay.tag(), HostRole::Secrets.tag()];
+    expected.sort();
+    assert_eq!(host.tags, expected);
+    assert_eq!(view.admins().next().unwrap().account_id, account(ADMIN));
+
+    assert_eq!(feed.head().await.unwrap().generation, 0, "hosts see it too");
+
+    // Every admin gets the "<host> joined" note for the host genesis carried in.
+    for admin in [ADMIN, OTHER_ADMIN] {
+        let mut tx = auth.pool.begin().await.unwrap();
+        let joined = super::super::roster_joined::unread(&mut tx, admin, NOW)
+            .await
+            .unwrap();
+        assert_eq!(joined.len(), 1);
+        assert_eq!(
+            joined[0].host_id,
+            format!("{:032x}", u128::from_be_bytes([9; 16]))
+        );
+        assert_eq!(joined[0].source, "genesis");
+    }
+    let again = auth.roster_genesis_start(&token(ADMIN), NOW).await.unwrap();
+    assert_eq!(again, json!({ "state": "exists" }));
+}
+
+/// Only admins start; only the admin who started finishes, before the offer lapses; a genesis
+/// naming another account's admin, or altered after signing, is refused and creates nothing.
+#[tokio::test]
+async fn only_the_starting_admin_finishes_their_own_genesis() {
+    let (auth, _storage) = with_keeper_folder().await;
+    assert!(matches!(
+        auth.roster_genesis_start(&token(MEMBER), NOW).await,
+        Err(Error::Denied)
+    ));
+
+    let offer = start(&auth, ADMIN).await;
+    let signed = sign(offer.clone(), ADMIN);
+    let finish = |signed: String| GenesisFinish { signed };
+    assert!(matches!(
+        auth.roster_genesis_finish(&token(OTHER_ADMIN), finish(signed.clone()), NOW)
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        auth.roster_genesis_finish(
+            &token(ADMIN),
+            finish(signed.clone()),
+            NOW + super::PENDING_LIFETIME + 1
+        )
+        .await,
+        Err(Error::Denied)
+    ));
+
+    // The device signed for another account: refused, and the offer is spent. (The first
+    // start is still pending until it lapses, so this one comes later.)
+    let offer = start_at(&auth, ADMIN, NOW + super::PENDING_LIFETIME + 1).await;
+    assert!(matches!(
+        auth.roster_genesis_finish(&token(ADMIN), finish(sign(offer, OTHER_ADMIN)), NOW)
+            .await,
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        auth.roster_genesis_finish(&token(ADMIN), finish(signed.clone()), NOW)
+            .await,
+        Err(Error::Denied)
+    ));
+
+    // One flipped byte in the signed bytes.
+    let offer = start(&auth, ADMIN).await;
+    let mut bytes = B64.decode(sign(offer, ADMIN)).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    assert!(matches!(
+        auth.roster_genesis_finish(&token(ADMIN), finish(B64.encode(bytes)), NOW)
+            .await,
+        Err(Error::Invalid)
+    ));
+    assert!(auth.join_keeper.get().is_none(), "nothing was created");
+
+    // The second admin may run the ceremony themselves.
+    let offer = start(&auth, OTHER_ADMIN).await;
+    auth.roster_genesis_finish(&token(OTHER_ADMIN), finish(sign(offer, OTHER_ADMIN)), NOW)
+        .await
+        .unwrap();
+    assert!(auth.join_keeper.get().is_some());
+}
+
+/// A server with no keeper folder says genesis is unavailable instead of offering one.
+#[tokio::test]
+async fn no_keeper_folder_means_no_offer() {
+    let auth = fixture().await;
+    let started = auth.roster_genesis_start(&token(ADMIN), NOW).await.unwrap();
+    assert_eq!(started, json!({ "state": "unavailable" }));
+}
+
+/// An inventory whose server host never answered (K1 needs it as the default Secrets host).
+struct NoServerHost;
+
+impl GenesisInventory for NoServerHost {
+    fn collect(
+        &self,
+        _deployment: infraternal_roster::DeploymentId,
+        _reset_server_host: bool,
+    ) -> CollectFuture<'_> {
+        Box::pin(async { Collected::default() })
+    }
+}
+
+/// Without the server's host the start fails loudly instead of offering a genesis that leaves
+/// Secrets with no default storing host; nothing is pending afterwards.
+#[tokio::test]
+async fn no_server_host_means_no_offer() {
+    let mut auth = fixture().await;
+    let storage = infraternal_test_support::SocketTempDir::new("genesis").unwrap();
+    auth.join_keeper =
+        super::super::join_keys::KeeperSlot::opened(storage.path().join("keeper")).await;
+    auth.set_genesis_inventory(Arc::new(NoServerHost));
+    assert!(matches!(
+        auth.roster_genesis_start(&token(ADMIN), NOW).await,
+        Err(Error::RemoteUnavailable)
+    ));
+    assert!(matches!(*auth.genesis.pending.lock().await, Slot::Empty));
+}
+
+/// A host whose infraternal agent signs genesis proofs for the first deployment it is asked
+/// about and refuses every other, restarts included (lane (b), `roster.genesis_proof`).
+struct LockingHost {
+    /// The host, as [`OneHost`].
+    host: OneHost,
+    /// The deployment it locked to.
+    locked: std::sync::Mutex<Option<infraternal_roster::DeploymentId>>,
+}
+
+impl GenesisInventory for LockingHost {
+    fn collect(
+        &self,
+        deployment: infraternal_roster::DeploymentId,
+        reset_server_host: bool,
+    ) -> CollectFuture<'_> {
+        let first = *self.locked.lock().unwrap().get_or_insert(deployment);
+        if first == deployment {
+            self.host.collect(deployment, reset_server_host)
+        } else {
+            Box::pin(async { Collected::default() })
+        }
+    }
+}
+
+/// A genesis that fails, and one whose pending keeper is lost (a server restart), is retried
+/// with the same deployment and keeper, so the server host signs the same statement and the retry
+/// succeeds.
+#[tokio::test]
+async fn a_retried_genesis_keeps_its_deployment() {
+    let mut auth = fixture().await;
+    let storage = infraternal_test_support::SocketTempDir::new("genesis").unwrap();
+    auth.join_keeper =
+        super::super::join_keys::KeeperSlot::opened(storage.path().join("keeper")).await;
+    auth.set_genesis_inventory(Arc::new(LockingHost {
+        host: OneHost {
+            secret: infraternal_sig::SecretKey::generate().unwrap(),
+        },
+        locked: std::sync::Mutex::new(None),
+    }));
+
+    // The device signed for another account: refused, and the offer is spent.
+    let first = start(&auth, ADMIN).await;
+    let deployment = first.deployment;
+    let keeper = first.keeper.clone();
+    assert!(
+        auth.roster_genesis_finish(
+            &token(ADMIN),
+            GenesisFinish {
+                signed: sign(first, OTHER_ADMIN)
+            },
+            NOW
+        )
+        .await
+        .is_err()
+    );
+
+    // The retry offers the same deployment, with the host in it.
+    let second = start(&auth, ADMIN).await;
+    assert_eq!(second.deployment, deployment);
+    // The keeper delegation stays too.
+    assert_eq!(second.keeper, keeper);
+    assert_eq!(second.inventory.len(), 1);
+
+    // A restart forgets the pending keeper; the deployment survives in the database.
+    *auth.genesis.pending.lock().await = Slot::Empty;
+    let third = start(&auth, ADMIN).await;
+    assert_eq!(third.deployment, deployment);
+    assert_eq!(third.keeper, keeper);
+    let done = auth
+        .roster_genesis_finish(
+            &token(ADMIN),
+            GenesisFinish {
+                signed: sign(third, ADMIN),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(done["deployment"], B64.encode(deployment.0));
+
+    // Done: the kept ID is dropped, so a deliberate re-genesis (owner R1 (a): the keeper folder
+    // reset after a recovery) draws a new deployment. Remote hosts re-join by link.
+    let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM roster_genesis_deployment")
+        .fetch_one(&auth.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 0);
+}
+
+/// The two sides of the kept deployment ID (owner R1 (a)): retries reuse it (see
+/// [`a_retried_genesis_keeps_its_deployment`]), but once a genesis finished, a deliberate
+/// re-genesis on a reset keeper folder offers a new deployment.
+#[tokio::test]
+async fn a_regenesis_after_a_keeper_reset_draws_a_new_deployment() {
+    let (mut auth, storage) = with_keeper_folder().await;
+    let first = start(&auth, ADMIN).await;
+    let old = first.deployment;
+    auth.roster_genesis_finish(
+        &token(ADMIN),
+        GenesisFinish {
+            signed: sign(first, ADMIN),
+        },
+        NOW,
+    )
+    .await
+    .unwrap();
+
+    // The deliberate reset: the keeper folder is replaced by an empty one.
+    auth.join_keeper =
+        super::super::join_keys::KeeperSlot::opened(storage.path().join("keeper-reset")).await;
+    let again = start(&auth, ADMIN).await;
+    assert_ne!(again.deployment, old);
+}
+
+/// A server that stopped after creating the keeper but before dropping the kept ID drops it at
+/// the next start, when it opens that keeper, so a later re-genesis cannot reuse it.
+#[tokio::test]
+async fn a_start_with_a_keeper_drops_a_left_over_deployment() {
+    let (mut auth, storage) = with_keeper_folder().await;
+    let first = start(&auth, ADMIN).await;
+    auth.roster_genesis_finish(
+        &token(ADMIN),
+        GenesisFinish {
+            signed: sign(first, ADMIN),
+        },
+        NOW,
+    )
+    .await
+    .unwrap();
+    // As if the server stopped between creating the keeper and dropping the ID.
+    sqlx::query(
+        "INSERT INTO roster_genesis_deployment(singleton,deployment,keeper_delegation,keeper_seed,chosen_at)
+         VALUES(1,?,?,?,?)",
+    )
+    .bind([7u8; 32].as_slice())
+    .bind([7u8; 16].as_slice())
+    .bind([7u8; 64].as_slice())
+    .bind(NOW)
+    .execute(&auth.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO roster_regenesis_requested(singleton,requested_at) VALUES(1,?)")
+        .bind(NOW)
+        .execute(&auth.pool)
+        .await
+        .unwrap();
+
+    auth.join_keeper = Arc::default();
+    let auth = auth.with_join_keeper(storage.path().join("keeper")).await;
+    assert!(auth.join_keeper.get().is_some(), "the keeper opened");
+    assert_eq!(regenesis_markers(&auth).await, 0);
+    let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM roster_genesis_deployment")
+        .fetch_one(&auth.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 0);
+}
+
+/// A one-host inventory that records every reset it is asked for, and can fail the first one.
+struct ResetRecorder {
+    /// The host, as [`OneHost`].
+    host: OneHost,
+    /// `reset_server_host` of every collect, in order.
+    asked: std::sync::Mutex<Vec<bool>>,
+    /// Whether the next reset fails (the infraternal agent did not answer).
+    fail_next: std::sync::atomic::AtomicBool,
+}
+
+impl GenesisInventory for ResetRecorder {
+    fn collect(
+        &self,
+        deployment: infraternal_roster::DeploymentId,
+        reset_server_host: bool,
+    ) -> CollectFuture<'_> {
+        self.asked.lock().unwrap().push(reset_server_host);
+        let failed = reset_server_host
+            && self
+                .fail_next
+                .swap(false, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            let mut collected = self.host.collect(deployment, reset_server_host).await;
+            collected.server_host_reset = reset_server_host && !failed;
+            collected
+        })
+    }
+}
+
+/// What `infraternal server roster regenesis` leaves in the database: the marker, and no kept
+/// deployment.
+async fn mark_regenesis(auth: &Auth) {
+    sqlx::query("DELETE FROM roster_genesis_deployment")
+        .execute(&auth.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO roster_regenesis_requested(singleton,requested_at) VALUES(1,?)")
+        .bind(NOW)
+        .execute(&auth.pool)
+        .await
+        .unwrap();
+}
+
+/// Count the records that mark a deliberate re-genesis.
+async fn regenesis_markers(auth: &Auth) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM roster_regenesis_requested")
+        .fetch_one(&auth.pool)
+        .await
+        .unwrap()
+}
+
+/// Only a marked re-genesis resets the server host, once: the start that draws the new
+/// deployment resets it, a retry does not, a reset that failed is tried again, and the finish
+/// drops the marker.
+#[tokio::test]
+async fn a_marked_regenesis_resets_the_server_host_once() {
+    let mut auth = fixture().await;
+    let storage = infraternal_test_support::SocketTempDir::new("genesis").unwrap();
+    auth.join_keeper =
+        super::super::join_keys::KeeperSlot::opened(storage.path().join("keeper")).await;
+    let recorder = Arc::new(ResetRecorder {
+        host: OneHost {
+            secret: infraternal_sig::SecretKey::generate().unwrap(),
+        },
+        asked: std::sync::Mutex::new(Vec::new()),
+        fail_next: std::sync::atomic::AtomicBool::new(true),
+    });
+    auth.set_genesis_inventory(recorder.clone());
+
+    // No marker: an ordinary first genesis never resets.
+    let unmarked = start(&auth, ADMIN).await;
+    // The operator's command runs with the server stopped: marker set, kept deployment
+    // dropped.
+    restart(&auth).await;
+    mark_regenesis(&auth).await;
+    // A proof is available even when the reset fails, but no offer is issued.
+    assert!(matches!(
+        auth.roster_genesis_start(&token(ADMIN), NOW).await,
+        Err(Error::RemoteUnavailable)
+    ));
+    let reset: i64 = sqlx::query_scalar("SELECT reset_done FROM roster_regenesis_requested")
+        .fetch_one(&auth.pool)
+        .await
+        .unwrap();
+    assert_eq!(reset, 0);
+    let second = start(&auth, ADMIN).await;
+    assert_ne!(second.deployment, unmarked.deployment, "a new deployment");
+    restart(&auth).await;
+    let third = start(&auth, ADMIN).await;
+    assert_eq!(third.deployment, second.deployment);
+    assert_eq!(*recorder.asked.lock().unwrap(), [false, true, true, false]);
+
+    auth.roster_genesis_finish(
+        &token(ADMIN),
+        GenesisFinish {
+            signed: sign(third, ADMIN),
+        },
+        NOW,
+    )
+    .await
+    .unwrap();
+    assert_eq!(regenesis_markers(&auth).await, 0);
+}
