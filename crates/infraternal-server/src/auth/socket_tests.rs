@@ -4,11 +4,9 @@ use super::*;
 #[path = "socket_tests/inbox.rs"]
 mod inbox;
 
-/// A full host counts only the terminals of sockets that still answer (#562).
-#[path = "socket_tests/host_full.rs"]
-mod host_full;
-#[path = "socket_tests/startup_guard.rs"]
-mod startup_guard;
+/// `/v1/ws` refuses every terminal and screen request at entry (#893, D422 as amended).
+#[path = "socket_tests/no_private_path.rs"]
+mod no_private_path;
 /// A full account's new page takes over its own longest-hidden tab (#523).
 #[path = "socket_tests/takeover.rs"]
 mod takeover;
@@ -978,9 +976,6 @@ mod claude_review_visible_liveness;
 #[path = "socket_tests/terminal_exit.rs"]
 mod terminal_exit;
 
-#[path = "socket_tests/session_gone.rs"]
-mod session_gone;
-
 #[path = "socket_tests/authority_stall_soak.rs"]
 mod authority_stall_soak;
 #[cfg(feature = "desktop")]
@@ -1072,22 +1067,12 @@ async fn unanswered_login_preparation_keeps_control_socket_responsive() {
         Frame::Pong { nonce: 172, .. }
     ));
 }
-#[path = "socket_tests/restart_open_liveness_review.rs"]
-mod restart_open_liveness_review;
 #[path = "socket_tests/review_authority_retry.rs"]
 mod review_authority_retry;
 #[path = "socket_tests/review_input_credit.rs"]
 mod review_input_credit;
 #[path = "socket_tests/transient_authority_stall.rs"]
 mod transient_authority_stall;
-
-#[cfg(feature = "remote")]
-#[path = "socket_tests/close_logging.rs"]
-mod close_logging;
-
-#[cfg(feature = "remote")]
-#[path = "socket_tests/review_close_log.rs"]
-mod review_close_log;
 
 #[path = "socket_tests/review_mobile_visibility.rs"]
 mod review_mobile_visibility;

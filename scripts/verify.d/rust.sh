@@ -305,6 +305,93 @@ rust_check_release_feature_sets() {
     return "$failed"
 }
 
+# The "test-only features absent" row (#893, D422 as amended, D491). The real-binary
+# oracles reach terminals through a stand-in browser that only a debug build with the
+# `test-only-fd-browser-peers` feature serves. That build refuses to compile when
+# built without debug assertions; this row proves no shipped feature graph turns the feature on and that the
+# stand-in (infraternal-test-support) stays out of every shipped dependency graph. Every
+# set is checked even after a failure, so one log shows them all.
+rust_check_test_only_features_absent() {
+    local failed=0 name tree i
+    local -a args
+    local release_server_cargo_args release_host_cargo_args release_session_cargo_args
+    local release_macos_host_cargo_args release_macos_helper_cargo_args
+    source scripts/release/feature-sets || return 1
+    for name in release_server_cargo_args release_host_cargo_args release_session_cargo_args \
+        release_macos_host_cargo_args release_macos_helper_cargo_args; do
+        local -n set="$name"
+        args=()
+        # `cargo tree` selects packages, not targets: drop any `--bin <name>` pair.
+        for ((i = 0; i < ${#set[@]}; i++)); do
+            if [[ "${set[i]}" == --bin ]]; then
+                i=$((i + 1))
+                continue
+            fi
+            args+=("${set[i]}")
+        done
+        unset -n set
+        tree="$(cargo tree --locked --target all --edges normal,build,features --prefix none "${args[@]}")" || return 1
+        if grep -Fq 'test-only-fd-browser-peers' <<<"$tree"; then
+            printf '%s: a shipped feature graph enables test-only-fd-browser-peers\n' "$name" >&2
+            failed=1
+        fi
+        if grep -Fq 'infraternal-test-support v' <<<"$tree"; then
+            printf '%s: infraternal-test-support is in a shipped dependency graph\n' "$name" >&2
+            failed=1
+        fi
+    done
+    if ((failed)); then
+        return 1
+    fi
+    printf 'test-only features: absent from every shipped feature and dependency graph\n'
+}
+
+# The real-binary oracles over the stand-in browser (#893). They need the debug-only
+# `test-only-fd-browser-peers` feature, which the workspace `test` row leaves off, so
+# that row still proves the default build refuses browser peers on an embedded link
+# (only_an_authenticated_link_claims_browser_peers). Here the same oracle files build
+# with the feature, under the workspace lints, and run.
+rust_test_fd_browser_peer_oracles() {
+    local -a tests=(agent_daemon agent_queues agent_review agent_sessions cli_sessions
+        replay_size replay_size_review session_bounds_review session_exit_events
+        session_retention vt_credit vt_reconnect)
+    local -a selection=(--locked --package infraternal --features test-only-fd-browser-peers)
+    local test
+    for test in "${tests[@]}"; do
+        selection+=(--test "$test")
+    done
+    cargo clippy "${selection[@]}" -- -D warnings || return $?
+    rust_bounded_cargo_test 3600 "${selection[@]}" || return $?
+    # The switch serves browser peers on the embedded link and changes nothing else: the
+    # whole no-private-path module (4409 closes, open and screen refusals, and the browser
+    # peer claim) runs in the switched build. A filter matching nothing must not pass.
+    local summary
+    summary="$(rust_bounded_cargo_test 600 --locked --package infraternal-agent \
+        --features test-only-fd-browser-peers --lib daemon::no_private_path_tests:: 2>&1)" || {
+        printf '%s\n' "$summary" >&2
+        return 1
+    }
+    printf '%s\n' "$summary"
+    if ! grep -Eq 'test result: ok\. [1-9][0-9]* passed' <<<"$summary" ||
+        ! grep -q 'only_an_authenticated_link_claims_browser_peers \.\.\. ok' <<<"$summary"; then
+        printf 'the switched no-private-path tests ran no test or skipped the browser peer claim\n' >&2
+        return 1
+    fi
+    # The binary those oracles ran carries the switch's own marker, which the static gate
+    # (check-production-trust.py) refuses: proof that the marker survives linking. The
+    # bytes are matched exactly, so another refused marker cannot stand in for this one.
+    local binary="${CARGO_TARGET_DIR:-target}/debug/infraternal"
+    if [[ ! -x "$binary" ]]; then
+        printf 'expected executable not found: %s\n' "$binary" >&2
+        return 1
+    fi
+    if ! grep -Fqa 'infraternal-test-only-fd-browser-peers-v1' "$binary"; then
+        printf 'the test-only-fd-browser-peers marker is missing from %s\n' "$binary" >&2
+        return 1
+    fi
+    printf 'test-only-fd-browser-peers marker: present in the debug oracle binary\n'
+}
+
 # Fills APPLE_CHECK_ENV with what a Linux `cargo check` for the given Apple
 # target triples needs: the Zig-driven C toolchain (see apple-check-cc) as the
 # compiler for each triple, Zig caches inside the target, and an SDKROOT that
@@ -897,6 +984,7 @@ rust_lane_host_rest() {
     # This probe is opt-in and stays outside the release feature sets.
     rust_run_gate "VNC Apple account probe" cargo test --locked --package infraternal-plugin-vnc --features apple-login
     rust_run_gate "SSH inode reuse fixture" scripts/test-ssh-inode-reuse
+    rust_run_gate "stand-in browser oracles" rust_test_fd_browser_peer_oracles
     if [[ "$mode" == final ]]; then
         rust_run_gate_skippable "privileged integration" verify_privileged
         rust_run_gate "mesh carrier recovery" verify_mesh_carriers
@@ -910,6 +998,7 @@ rust_lane_cross() {
     local mode="$1"
     rust_run_gate "CLI plugin compile-out" rust_check_cli_plugin_compile_out
     rust_run_gate "release feature sets" rust_check_release_feature_sets
+    rust_run_gate "test-only features absent" rust_check_test_only_features_absent
     # cfg(target_os = "macos") code, type-checked from Linux; SKIP on a Mac (#260).
     rust_run_gate_skippable "macOS compile" rust_check_macos_compile
     # iPhone targets, type-checked from Linux (#580).
@@ -961,6 +1050,11 @@ rust_lane_scripts_checks() {
     rust_run_gate "iOS dependency guard" rust_check_ios_dependency_guard
     # Native and fuzz builds use AWS-LC only, never ring (D434, #755). A cargo tree check like the one above.
     rust_run_gate "native and fuzz crypto providers" rust_check_ring_dependency_guard
+    # No server terminal open, attach or relay entry may become reachable again while the
+    # dead relay is deleted (#893, D422 as amended, D491). Source-only; the tests prove the
+    # guard fails on each regression it names.
+    rust_run_gate "terminal relay guard" python3 scripts/verify.d/terminal-relay-guard.py
+    rust_run_gate "terminal relay guard tests" python3 scripts/test-terminal-relay-guard.py
     # The head-to-head kit is versioned here, so its own tests gate every change (#260).
     rust_run_gate "head-to-head kit tests" python3 -m unittest discover -s research/head-to-head/kit -p "test_*.py"
     # The Mac signing script runs here against stand-ins for Apple's tools (D321, #580).

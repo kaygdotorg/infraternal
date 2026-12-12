@@ -17,6 +17,13 @@ desktop = ["native-streams", "dep:infraternal-plugin-desktop", "infraternal-shim
 # Linux log sources and the SQLite logs role are part of the mesh-enabled build.
 logs = ["dep:infraternal-plugin-logs"]
 remote = ["infraternal-plugin-api/native-wire", "infraternal-plugin-api/tls-roots", "infraternal-plugin-api/name-lookup", "dep:infraternal-plugin-remote", "infraternal-plugin-remote/agent", "infraternal-link/quic", "infraternal-link/public-https-tls12", "dep:openssl", "dep:tokio-openssl", "dep:quinn", "dep:tokio-tungstenite", "dep:futures-util", "dep:base64", "dep:url", "dep:zeroize", "dep:infraternal-browser-peer", "dep:infraternal-sig"]
+# TEST ONLY, never in a shipped build (#893). The embedded `--fd` link also serves browser mesh
+# peers, so the real-binary terminal oracles can reach a shell over the private path the way a
+# browser does (scripts/agent_fixture.py, infraternal-test-support's `fd_browser_peer`). It opens
+# the D436 boundary on purpose: a build without debug assertions refuses to compile with it (`lib.rs`), verify
+# checks no shipped feature graph enables it, and the static gate refuses a server image holding
+# its marker (scripts/release/check-production-trust.py). Not in any default set; only the infraternal binary's feature of the same name turns it on.
+test-only-fd-browser-peers = ["remote"]
 default = ["plugin-host-facts"]
 plugin-host-facts = ["dep:infraternal-plugin-host-facts"]
 

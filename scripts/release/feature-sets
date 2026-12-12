@@ -8,10 +8,11 @@
 # payload, because code shared with the mesh and server plugins referred to a
 # name that only exists when one of them is built.
 
-# The server. `desktop` is not a default feature (#146): without it the server
-# neither advertises the desktop Hello capability nor links the app-window
-# relay, so Settings → Hosts → App windows stays hidden.
-release_server_cargo_args=(--package infraternal --features desktop)
+# The server. It is built without `desktop` (#893, D422 as amended on
+# 2026-12-11): the server ends and relays no screen stream, so it neither links
+# the screen-sharing relay nor advertises its Hello capability. Screen sharing
+# returns only on the private path. scripts/release/test.py checks this line.
+release_server_cargo_args=(--package infraternal)
 # The removable Linux host payload includes the Mesh node, remote runtime and SSH.
 release_host_cargo_args=(--package infraternal --no-default-features --features plugin-host-facts,remote,ssh,plugin-mesh)
 # The macOS host includes desktop capture support and the Mesh node. SSH stays

@@ -1084,6 +1084,8 @@ pub async fn launch_with_login(
 }
 
 /// Launch an attributed shell, transferring its person fence to the durable reservation.
+/// `id` names the session when the caller was given one (a browser mesh open, #893); `None`
+/// makes a fresh one.
 pub(crate) async fn launch_rootless_person(
     exe: &Path,
     state: &Path,
@@ -1093,6 +1095,7 @@ pub(crate) async fn launch_rootless_person(
     rows: u16,
     person: uuid::Uuid,
     person_guard: crate::logins::PersonGuard,
+    id: Option<uuid::Uuid>,
 ) -> io::Result<Session> {
     launch_configured(
         exe,
@@ -1110,7 +1113,7 @@ pub(crate) async fn launch_rootless_person(
         Some((person, person_guard)),
         false,
         &[],
-        None,
+        id,
     )
     .await
 }
@@ -1152,9 +1155,18 @@ async fn launch_configured(
             "rootless infraternal agent can only open its own sessions",
         ));
     }
+    let named = id.is_some();
     let id = id.unwrap_or_else(uuid::Uuid::new_v4);
     let name = id.simple().to_string();
     let path = session_dir(state).join(format!("{name}.sock"));
+    // A named id belongs to exactly one shell. A socket already there is a live shell or one
+    // a crash left behind; either way this launch must not take its place (#893).
+    if named && path.try_exists()? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the named session already exists",
+        ));
+    }
     let mut reservation = match person {
         Some((person, guard)) => {
             Some(crate::rootless_sessions::reserve(state, person, id, guard).await?)

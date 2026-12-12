@@ -24,6 +24,44 @@ from latency_proxy import LatencyConfig, LatencyDuplex
 # oracles at once while each passed alone (#355).
 HANG = 120
 
+# The test stand-in browser's socket (#893). Since D422 as amended on 2026-12-11 (D491) an
+# infraternal agent opens and attaches no terminal for a server link, so `--fd` alone reaches
+# no shell. The Rust test that runs an oracle starts `infraternal_test_support::fd_browser_peer`
+# and names its socket here; Binary then reaches every terminal over the real browser mesh path
+# of a `test-only-fd-browser-peers` debug build, and the oracle's frames stay as they were.
+FD_BROWSER_PEER_ENV = 'INFRATERNAL_FD_BROWSER_PEER'
+
+# Input frames that overload one stream whose shim handshake is held, on the private path.
+# The server link's shared dispatch retired a stream once its eight-command queue was full.
+# A browser link instead holds back a stalled stream: its relay awaits that same eight-slot
+# queue, behind it the link queues up to 64 frames (`TERMINAL_QUEUE` in browser_peers), and only
+# a frame beyond those is refused with Close 1011, which retires that stream alone. 128 frames
+# are well past both, so the overloaded stream still closes deterministically.
+LINK_OVERLOAD_FRAMES = 128
+
+
+def browser_peer_pair(client_id):
+    """Open the agent's leg B and this client's plain connection through the stand-in browser.
+
+    Returns (child_end, plain_end). `child_end` goes to the agent as its `--fd`; `plain_end`
+    carries the oracle's own frames in clear. Both share a fresh pairing token; `client_id`
+    stays the same across restarts, so a reattached stream keeps its writer.
+    """
+    path = os.environ.get(FD_BROWSER_PEER_ENV)
+    if not path:
+        raise RuntimeError(f'{FD_BROWSER_PEER_ENV} is not set: run this oracle from its Rust test, '
+                           'which starts the test stand-in browser')
+    token = os.urandom(16)
+    child_end = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    plain_end = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    for end in (child_end, plain_end):
+        end.settimeout(HANG)
+        end.connect(path)
+    child_end.sendall(b'A' + token)
+    plain_end.sendall(b'P' + token + client_id)
+    child_end.settimeout(None)
+    return child_end, plain_end
+
 
 def event_object(body):
     """Decode a mux Event after checking its reserved event id."""
@@ -237,6 +275,8 @@ class Binary:
         self.inventory = None
         self.snapshots = []
         self.link = None
+        # The same id for every agent this client starts (see browser_peer_pair).
+        self.client_id = os.urandom(16)
         self.start()
 
     def start(self):
@@ -247,7 +287,7 @@ class Binary:
         if not os.access(self.binary, os.X_OK):
             raise PermissionError(f'fixture binary is not executable: {self.binary}')
         self.sock, test_peer = socket.socketpair()
-        agent_peer, child_peer = socket.socketpair()
+        child_peer, agent_peer = browser_peer_pair(self.client_id)
         self.sock.settimeout(HANG)
         config = LatencyConfig.from_environment()
         self.link = LatencyDuplex(test_peer, agent_peer, config)

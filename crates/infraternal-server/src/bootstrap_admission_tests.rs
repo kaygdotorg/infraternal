@@ -164,12 +164,12 @@ async fn missing_route_uses_link_scaled_bound_without_inventory_extensions() {
     assert_eq!(budget, Duration::from_millis(34800));
     assert_eq!(
         setup_commit_budget(Duration::from_millis(600)),
-        Duration::from_millis(90800),
-        "commit includes both route waits, facts, terminal proof and two SSH exchanges"
+        Duration::from_millis(100_800),
+        "commit includes both route waits, facts, the device's readiness check and two SSH exchanges"
     );
     assert_eq!(
         setup_commit_budget(Duration::ZERO),
-        Duration::from_secs(80),
+        Duration::from_secs(90),
         "the command deadline covers both route waits and final proof allowances"
     );
     assert_eq!(

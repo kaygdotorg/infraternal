@@ -109,8 +109,10 @@ const PRE_AUTH_READ_BUDGET: usize = 16 * 1024;
 /// Maximum WebSocket frame/message size on `/v1/mesh/browser-relay`.
 const RELAY_WS_MAX_MESSAGE: usize = 64 * 1024;
 
-/// Maximum concurrent browser relay streams allowed per authenticated account.
-const MAX_STREAMS_PER_ACCOUNT: usize = 8;
+/// Maximum concurrent browser relay streams allowed per authenticated account. Every web
+/// terminal has its own lease and tunnel since the server stopped relaying terminals (#893,
+/// D422 as amended), so this matches the 32 terminals one `/v1/ws` socket used to carry.
+const MAX_STREAMS_PER_ACCOUNT: usize = 32;
 
 /// Relay audience name stamped into leases issued by this server.
 const RELAY_AUDIENCE: &str = "infraternal-local-relay";
@@ -358,28 +360,139 @@ pub(crate) fn derive_scope_id(domain: &[u8], value: &str) -> [u8; 16] {
     out
 }
 
-/// The answer to a refused lease: one status, one fixed message, nothing about which check.
-fn refused(status: StatusCode) -> Response {
-    (status, Json(json!({ "error": "browser mesh unavailable" }))).into_response()
+/// Why a lease or a pin was refused: the one list of reasons the web app, the browser
+/// extension and the apps all read (#893 plan r5 §2). The body says which, so a window can
+/// tell an ended session from a device that is busy. An unknown reason reads `unavailable`
+/// on every client, and no server text ever reaches the person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(all(feature = "remote", feature = "mesh")), allow(dead_code))]
+enum MeshRefusal {
+    /// The terminal to attach has ended, or was never this person's. Final: the window
+    /// offers a new shell.
+    SessionGone,
+    /// The terminal to attach started before its account was recorded, and the person's
+    /// rules reach only named accounts. Final: open a new terminal.
+    AccountUnconfirmed,
+    /// The person's rules do not allow the account. Final.
+    Permission,
+    /// The device cannot end a private tunnel: the server's own device, a device whose
+    /// infraternal agent does not serve browser peers, or an older agent. It may later.
+    NoPrivateRoute,
+    /// Anything that may pass: a busy or unreachable device, a full link table, an update.
+    Unavailable,
+    /// The device is short of memory for another terminal. Final for this attempt.
+    HostMemoryLow,
+    /// A root device without systemd opens no person logins (D354). Final.
+    NoSystemd,
+    /// The device could not find the account to open. Final.
+    NoLogin,
+    /// The device could not start a shell; trying again by hand may work.
+    ResourceUnavailable,
 }
 
-/// The answer to a lease for the server's own embedded host, which stays on the D432 server
-/// fallback path until the owner settles the D427 key-ownership boundary.
-fn embedded_refused() -> Response {
+impl MeshRefusal {
+    /// The reason as it is sent in the body. Only the lease and pin handlers, which need
+    /// `remote` and `mesh`, send one, like the enum itself.
+    #[cfg_attr(not(all(feature = "remote", feature = "mesh")), allow(dead_code))]
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::SessionGone => "session_gone",
+            Self::AccountUnconfirmed => "account_unconfirmed",
+            Self::Permission => "permission",
+            Self::NoPrivateRoute => "no_private_route",
+            Self::Unavailable => "unavailable",
+            Self::HostMemoryLow => "host_memory_low",
+            Self::NoSystemd => "no_systemd",
+            Self::NoLogin => "no_login",
+            Self::ResourceUnavailable => "resource_unavailable",
+        }
+    }
+
+    /// The status a refusal found by the lease checks is answered with: `410` for an ended
+    /// session, `403` for what the rules refuse, `503` for everything else.
+    #[cfg(all(feature = "remote", feature = "mesh"))]
+    const fn status(self) -> StatusCode {
+        match self {
+            Self::SessionGone => StatusCode::GONE,
+            Self::AccountUnconfirmed | Self::Permission => StatusCode::FORBIDDEN,
+            Self::NoPrivateRoute
+            | Self::Unavailable
+            | Self::HostMemoryLow
+            | Self::NoSystemd
+            | Self::NoLogin
+            | Self::ResourceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    /// The reason for a refused terminal check.
+    #[cfg(all(feature = "remote", feature = "mesh"))]
+    const fn from_grant(refusal: crate::websocket::GrantRefusal) -> Self {
+        use crate::websocket::GrantRefusal;
+        match refusal {
+            GrantRefusal::SessionGone => Self::SessionGone,
+            GrantRefusal::AccountUnconfirmed => Self::AccountUnconfirmed,
+            GrantRefusal::Permission => Self::Permission,
+            GrantRefusal::Other(_) => Self::Unavailable,
+        }
+    }
+
+    /// The reason for a device's failed `browser_peer.open`. Only the refusals the device
+    /// names survive; a full link table, a malformed request, a lost link or any other
+    /// failure is `unavailable`, so the window tries again later.
+    #[cfg(all(feature = "remote", feature = "mesh"))]
+    const fn from_device(error: crate::embedded::AgentError) -> Self {
+        use crate::embedded::{AgentError, BrowserPeerRefusal};
+        match error {
+            AgentError::Refused(BrowserPeerRefusal::Permission) => Self::Permission,
+            AgentError::Refused(BrowserPeerRefusal::HostMemoryLow) => Self::HostMemoryLow,
+            AgentError::Refused(BrowserPeerRefusal::NoSystemd) => Self::NoSystemd,
+            AgentError::Refused(BrowserPeerRefusal::NoLogin) => Self::NoLogin,
+            AgentError::Refused(BrowserPeerRefusal::ResourceUnavailable) => {
+                Self::ResourceUnavailable
+            }
+            _ => Self::Unavailable,
+        }
+    }
+
+    /// This refusal with its own status.
+    #[cfg(all(feature = "remote", feature = "mesh"))]
+    fn response(self) -> Response {
+        refused(self.status(), self)
+    }
+}
+
+/// The answer to a refused lease or pin: `status`, the fixed message every refusal has
+/// always carried, and the `reason` clients read.
+fn refused(status: StatusCode, reason: MeshRefusal) -> Response {
     (
-        StatusCode::FORBIDDEN,
-        Json(json!({ "error": "embedded server host uses fallback path under D427/D432" })),
+        status,
+        Json(json!({ "error": "browser mesh unavailable", "reason": reason.reason() })),
     )
         .into_response()
+}
+
+/// The answer for the server's own embedded device. It has no private route: it ends no
+/// browser mesh peer until it runs as a separate infraternal agent (D436, #893 plan §7), and
+/// the server path it used to fall back to is gone (D422 as amended).
+fn embedded_refused() -> Response {
+    refused(StatusCode::FORBIDDEN, MeshRefusal::NoPrivateRoute)
 }
 
 /// The answer while the server is being updated.
 fn frozen_response() -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({ "error": "server update in progress" })),
+        Json(json!({ "error": "server update in progress", "reason": "unavailable" })),
     )
         .into_response()
+}
+
+/// The answer while a person's account is moving to a new address and the new passkey is
+/// not yet made (D478 M2): no terminal opens, and the window tries again later. Only the
+/// lease and pin handlers use it, which need `remote` and `mesh`.
+#[cfg_attr(not(all(feature = "remote", feature = "mesh")), allow(dead_code))]
+fn moving_refused() -> Response {
+    refused(StatusCode::FORBIDDEN, MeshRefusal::Unavailable)
 }
 
 /// Whether a request says it is authenticated by an extension terminal ticket. Either header
@@ -462,7 +575,7 @@ async fn issue_cookie_lease(
     };
     // D478 M2: during a move, no terminal path opens before the passkey for the new address.
     if !state.auth.may_open_app(&session.user_id).await {
-        return StatusCode::FORBIDDEN.into_response();
+        return moving_refused();
     }
     let _source_ip = resolve_source_ip(client_addr, connect);
 
@@ -473,9 +586,8 @@ async fn issue_cookie_lease(
         return StatusCode::BAD_REQUEST.into_response();
     };
 
-    // Refuse the server's own embedded host until the owner settles the D427 key-ownership
-    // boundary (it stays on the D432 server fallback path). The id is compared parsed, so no
-    // other spelling of it gets past.
+    // The server's own embedded device has no private route (`embedded_refused`). The id is
+    // compared parsed, so no other spelling of it gets past.
     let Some(target) = body.target_host_id.as_deref() else {
         return embedded_refused();
     };
@@ -488,7 +600,7 @@ async fn issue_cookie_lease(
     #[cfg(all(feature = "remote", feature = "mesh"))]
     {
         let Some(terminals) = state.terminals.as_ref() else {
-            return refused(StatusCode::SERVICE_UNAVAILABLE);
+            return refused(StatusCode::SERVICE_UNAVAILABLE, MeshRefusal::Unavailable);
         };
         let attach = match body.session_id.as_deref().map(uuid::Uuid::parse_str) {
             None => None,
@@ -506,14 +618,14 @@ async fn issue_cookie_lease(
         };
         match issue_for_node(state, terminals, lease).await {
             Ok(body) => return Json(body).into_response(),
-            Err(status) => return refused(status),
+            Err(refusal) => return refusal.response(),
         }
     }
     // Without the remote host runtime there is no node to reach.
     #[allow(unreachable_code)]
     {
         let _ = (session, host, wg_public_key, commitment);
-        refused(StatusCode::SERVICE_UNAVAILABLE)
+        refused(StatusCode::SERVICE_UNAVAILABLE, MeshRefusal::Unavailable)
     }
 }
 
@@ -565,7 +677,7 @@ async fn issue_extension_lease(
     // The ticket is spent. Every check below is the cookie lease's.
     // D478 M2: during a move, no terminal path opens before the passkey for the new address.
     if !state.auth.may_open_app(&terminal.user).await {
-        return StatusCode::FORBIDDEN.into_response();
+        return moving_refused();
     }
     let _source_ip = resolve_source_ip(client_addr, connect);
     if state.local_embedded_host_id == Some(host) {
@@ -574,7 +686,7 @@ async fn issue_extension_lease(
     #[cfg(all(feature = "remote", feature = "mesh"))]
     {
         let Some(terminals) = state.terminals.as_ref() else {
-            return refused(StatusCode::SERVICE_UNAVAILABLE);
+            return refused(StatusCode::SERVICE_UNAVAILABLE, MeshRefusal::Unavailable);
         };
         let lease = Lease {
             user: &terminal.user,
@@ -587,14 +699,14 @@ async fn issue_extension_lease(
         };
         match issue_for_node(state, terminals, lease).await {
             Ok(body) => return Json(body).into_response(),
-            Err(status) => return refused(status),
+            Err(refusal) => return refusal.response(),
         }
     }
     // Without the remote host runtime there is no node to reach.
     #[allow(unreachable_code)]
     {
         let _ = (terminal, host, attach, wg_public_key, commitment);
-        refused(StatusCode::SERVICE_UNAVAILABLE)
+        refused(StatusCode::SERVICE_UNAVAILABLE, MeshRefusal::Unavailable)
     }
 }
 
@@ -618,12 +730,18 @@ struct Lease<'a> {
     commitment: [u8; 32],
 }
 
-/// The node's answer to `browser_peer.open`: its link number and per-link `WireGuard` key.
+/// The node's answer to `browser_peer.open`: its link number and per-link `WireGuard` key,
+/// and for a new shell the session it opened (the id the coordinator sent) and the account
+/// it runs as. An older agent names neither, and its new shells are refused (#893).
 #[cfg(all(feature = "remote", feature = "mesh"))]
 #[derive(Deserialize)]
 struct Opened {
     link: u32,
     node_wg: String,
+    #[serde(default)]
+    session: Option<uuid::Uuid>,
+    #[serde(default)]
+    account: Option<String>,
 }
 
 /// The node's answer to `browser_peer.identity`: its base64 composite public key.
@@ -633,13 +751,56 @@ struct Identity {
     identity: String,
 }
 
-/// Check the terminal, open the node's link, bridge it, and sign the lease.
+/// Close the link `link` a device opened for a lease that then failed. The browser never
+/// learns the lease, so nothing else would close it.
+#[cfg(all(feature = "remote", feature = "mesh"))]
+async fn close_node(agent: &crate::embedded::EmbeddedAgent, link: u32) {
+    let input = serde_json::to_vec(&json!({ "link": link })).unwrap_or_default();
+    agent.forget_browser_link(link);
+    let _ = tokio::time::timeout(
+        NODE_CALL_TIME,
+        agent.call("browser_peer.close".into(), input),
+    )
+    .await;
+}
+
+/// End the shell a failed opening lease may have started on its device (#893 plan r7 §1).
+///
+/// It is sent after every failed opening lease, whatever failed: a timeout, a device
+/// refusal, or a check after the device opened it. When no shell exists it costs one
+/// call and changes nothing; when the device is still opening it, the device marks the
+/// open cancelled and ends the shell when the open finishes. It runs in the background,
+/// so the refusal reaches the browser at once.
+#[cfg(all(feature = "remote", feature = "mesh"))]
+fn end_unopened(agent: &crate::embedded::EmbeddedAgent, session: uuid::Uuid) {
+    let agent = agent.clone();
+    tokio::spawn(async move {
+        let Ok(input) = serde_json::to_vec(&session) else {
+            return;
+        };
+        let _ =
+            tokio::time::timeout(NODE_CALL_TIME, agent.call("terminal.end".into(), input)).await;
+    });
+}
+
+/// Check the terminal, have the device open the link (and, for a new shell, the shell),
+/// bridge it, record the new shell, and sign the lease.
+///
+/// The order matters (#893 plan r5 §1, r7 §1):
+/// - Every refusal before the device is asked leaves nothing behind.
+/// - A device without `BROWSER_PEER_CAPABILITY` is never asked: `no_private_route`.
+/// - A new shell opens on the device during `browser_peer.open`, as the session id the
+///   coordinator chose. Only after the device opened it, the account it reports passed the
+///   coordinator's own check, the pair is bridged and the lease is signed, is the shell
+///   recorded. So a failed lease leaves no session row.
+/// - Any failure after `browser_peer.open` was sent closes the device's link and, for a new
+///   shell, ends that shell (`end_unopened`). An attach never ends its shell.
 #[cfg(all(feature = "remote", feature = "mesh"))]
 async fn issue_for_node(
     state: &BrowserMeshState,
     terminals: &crate::websocket::WebSocketState,
     lease: Lease<'_>,
-) -> Result<serde_json::Value, StatusCode> {
+) -> Result<serde_json::Value, MeshRefusal> {
     let host = lease.host;
     // Read before the checks below: a revision applied after this point is re-checked when the
     // pair reaches its bridge.
@@ -649,6 +810,7 @@ async fn issue_for_node(
         .ends()
         .subscribe_applied()
         .borrow();
+    // Holds the device's upgrade admission until this function returns (D393).
     let terminal = crate::websocket::browser_terminal(
         terminals,
         lease.user,
@@ -657,18 +819,39 @@ async fn issue_for_node(
         lease.attach,
     )
     .await
-    .map_err(|_| StatusCode::FORBIDDEN)?;
+    .map_err(MeshRefusal::from_grant)?;
     let agent = terminals
         .remote_hosts()
         .actor(host)
         .await
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        .ok_or(MeshRefusal::Unavailable)?;
+    lease_on_device(state, terminals, &lease, &terminal, &agent, revision).await
+}
+
+/// The part of [`issue_for_node`] after the terminal checks, once the device's `agent` is
+/// found: everything from the capability check to the signed lease. `terminal` holds the
+/// upgrade admission for the whole call.
+#[cfg(all(feature = "remote", feature = "mesh"))]
+async fn lease_on_device(
+    state: &BrowserMeshState,
+    terminals: &crate::websocket::WebSocketState,
+    lease: &Lease<'_>,
+    terminal: &crate::websocket::BrowserTerminal,
+    agent: &crate::embedded::EmbeddedAgent,
+    revision: i64,
+) -> Result<serde_json::Value, MeshRefusal> {
+    let host = lease.host;
+    if agent.peer_capabilities() & infraternal_plugin_api::channel::BROWSER_PEER_CAPABILITY == 0 {
+        return Err(MeshRefusal::NoPrivateRoute);
+    }
     let pair_token: [u8; 16] = random();
     let grant = serde_json::to_vec(&json!({
         "person": terminal.person,
+        // For a new shell, the id the device must open it as; for an attach, the shell.
         "session": terminal.session,
         // An attach lease must not start a shell: the node enforces this flag.
         "opens": terminal.opens,
+        // `None` for a new shell: the device resolves the account and reports it.
         "account": terminal.account,
         "login": terminal.login,
         "browser_wg": BASE64.encode(lease.wg_public_key),
@@ -677,25 +860,49 @@ async fn issue_for_node(
         "browser_ipv4": LINK_BROWSER_IPV4,
         "node_ipv4": LINK_NODE_IPV4,
     }))
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let reply = tokio::time::timeout(
+    .map_err(|_| MeshRefusal::Unavailable)?;
+    // From here on a failed opening lease ends the shell the device may have started.
+    let fail = |refusal: MeshRefusal| {
+        if terminal.opens {
+            end_unopened(agent, terminal.session);
+        }
+        refusal
+    };
+    let reply = match tokio::time::timeout(
         NODE_CALL_TIME,
         agent.call("browser_peer.open".into(), grant),
     )
     .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(error)) => return Err(fail(MeshRefusal::from_device(error))),
+        Err(_) => return Err(fail(MeshRefusal::Unavailable)),
+    };
     let opened: Opened =
-        serde_json::from_slice(&reply).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let node_wg = decode_key32(&opened.node_wg).map_err(|()| StatusCode::SERVICE_UNAVAILABLE)?;
-    let close_node = |agent: crate::embedded::EmbeddedAgent, link: u32| async move {
-        let input = serde_json::to_vec(&json!({ "link": link })).unwrap_or_default();
-        agent.forget_browser_link(link);
-        let _ = tokio::time::timeout(
-            NODE_CALL_TIME,
-            agent.call("browser_peer.close".into(), input),
-        )
-        .await;
+        serde_json::from_slice(&reply).map_err(|_| fail(MeshRefusal::Unavailable))?;
+    // The device opened a link: every failure below closes it too.
+    let resolved = if terminal.opens {
+        // An older agent names no account: its new shell cannot be recorded as the account
+        // it really runs as, so it is refused (fail closed).
+        let Some(account) = opened.account.clone() else {
+            close_node(agent, opened.link).await;
+            return Err(fail(MeshRefusal::Permission));
+        };
+        Some(account)
+    } else {
+        None
+    };
+    if opened
+        .session
+        .is_some_and(|session| session != terminal.session)
+        || (terminal.opens && opened.session.is_none())
+    {
+        close_node(agent, opened.link).await;
+        return Err(fail(MeshRefusal::Unavailable));
+    }
+    let Ok(node_wg) = decode_key32(&opened.node_wg) else {
+        close_node(agent, opened.link).await;
+        return Err(fail(MeshRefusal::Unavailable));
     };
     let from_node = agent.browser_link(opened.link);
     let Some(bridge) = state.add_pair(
@@ -711,7 +918,7 @@ async fn issue_for_node(
         },
     ) else {
         close_node(agent, opened.link).await;
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
+        return Err(fail(MeshRefusal::Unavailable));
     };
     let account_id = derive_scope_id(ACCOUNT_SCOPE_DOMAIN, lease.user);
     let browser_peer: [u8; 16] = random();
@@ -726,8 +933,25 @@ async fn issue_for_node(
         LEASE_TTL_SECS,
     ) else {
         bridge.remove(Token(pair_token));
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
+        return Err(fail(MeshRefusal::Unavailable));
     };
+    if let Some(account) = resolved.as_deref() {
+        // The coordinator's own check of the device's account, then the record, still
+        // under the admission `terminal` holds.
+        if let Err(refusal) = crate::websocket::record_browser_open(
+            terminals,
+            lease.user,
+            lease.token_hash,
+            host,
+            terminal,
+            account,
+        )
+        .await
+        {
+            bridge.remove(Token(pair_token));
+            return Err(fail(MeshRefusal::from_grant(refusal)));
+        }
+    }
     LEASES_ISSUED.fetch_add(1, Ordering::Relaxed);
     // Ids and counts only: no key, token, secret or terminal byte is logged.
     eprintln!(
@@ -784,7 +1008,7 @@ async fn node_pin(
     };
     // D478 M2: during a move, no terminal path opens before the passkey for the new address.
     if !state.auth.may_open_app(&session.user_id).await {
-        return StatusCode::FORBIDDEN.into_response();
+        return moving_refused();
     }
     pin_reply(&state, &session.user_id, host).await
 }
@@ -828,57 +1052,70 @@ async fn extension_pin(
     };
     // D478 M2: during a move, no terminal path opens before the passkey for the new address.
     if !state.auth.may_open_app(&terminal.user).await {
-        return StatusCode::FORBIDDEN.into_response();
+        return moving_refused();
     }
     pin_reply(&state, &terminal.user, host).await
 }
 
 /// The checks and the answer both pin routes share once the caller and the parsed `host` are
 /// known: the server's own embedded host is refused (compared as a UUID, whatever spelling
-/// the request used), the host must be `user`'s, and its node must report its key.
+/// the request used), the host must be `user`'s, its device must end browser peers
+/// (`BROWSER_PEER_CAPABILITY`, else `no_private_route` before it is asked anything), and it
+/// must report its key.
 async fn pin_reply(state: &BrowserMeshState, user: &str, host: uuid::Uuid) -> Response {
     if state.local_embedded_host_id == Some(host) {
-        return refused(StatusCode::FORBIDDEN);
+        return embedded_refused();
     }
     #[cfg(all(feature = "remote", feature = "mesh"))]
     {
         let Some(terminals) = state.terminals.as_ref() else {
-            return refused(StatusCode::SERVICE_UNAVAILABLE);
+            return refused(StatusCode::SERVICE_UNAVAILABLE, MeshRefusal::Unavailable);
         };
+        // Another person's device is refused like a missing one, saying nothing about it.
         if !terminals.owns_host(user, host).await {
-            return refused(StatusCode::FORBIDDEN);
+            return refused(StatusCode::FORBIDDEN, MeshRefusal::Unavailable);
         }
         let Some(agent) = terminals.remote_hosts().actor(host).await else {
-            return refused(StatusCode::SERVICE_UNAVAILABLE);
+            return refused(StatusCode::SERVICE_UNAVAILABLE, MeshRefusal::Unavailable);
         };
-        let reply = tokio::time::timeout(
-            NODE_CALL_TIME,
-            agent.call("browser_peer.identity".into(), b"{}".to_vec()),
-        )
-        .await;
-        let Some(identity) = reply
-            .ok()
-            .and_then(Result::ok)
-            .and_then(|reply| serde_json::from_slice::<Identity>(&reply).ok())
-            .filter(|identity| {
-                BASE64
-                    .decode(&identity.identity)
-                    .is_ok_and(|key| key.len() == infraternal_sig::PUBLIC_KEY_BYTES)
-            })
-        else {
-            return refused(StatusCode::SERVICE_UNAVAILABLE);
-        };
-        return Json(json!({
-            "host_id": BASE64.encode(host.into_bytes()),
-            "identity": identity.identity,
-        }))
-        .into_response();
+        return pin_from_device(&agent, host).await;
     }
     #[allow(unreachable_code)]
     {
         let _ = (user, host);
-        refused(StatusCode::SERVICE_UNAVAILABLE)
+        refused(StatusCode::SERVICE_UNAVAILABLE, MeshRefusal::Unavailable)
     }
+}
+
+/// The part of [`pin_reply`] that asks the device `agent` of `host` for its key. A device
+/// without `BROWSER_PEER_CAPABILITY` is never asked: it answers `no_private_route`.
+#[cfg(all(feature = "remote", feature = "mesh"))]
+async fn pin_from_device(agent: &crate::embedded::EmbeddedAgent, host: uuid::Uuid) -> Response {
+    if agent.peer_capabilities() & infraternal_plugin_api::channel::BROWSER_PEER_CAPABILITY == 0 {
+        return MeshRefusal::NoPrivateRoute.response();
+    }
+    let reply = tokio::time::timeout(
+        NODE_CALL_TIME,
+        agent.call("browser_peer.identity".into(), b"{}".to_vec()),
+    )
+    .await;
+    let Some(identity) = reply
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|reply| serde_json::from_slice::<Identity>(&reply).ok())
+        .filter(|identity| {
+            BASE64
+                .decode(&identity.identity)
+                .is_ok_and(|key| key.len() == infraternal_sig::PUBLIC_KEY_BYTES)
+        })
+    else {
+        return refused(StatusCode::SERVICE_UNAVAILABLE, MeshRefusal::Unavailable);
+    };
+    Json(json!({
+        "host_id": BASE64.encode(host.into_bytes()),
+        "identity": identity.identity,
+    }))
+    .into_response()
 }
 
 /// What the bridge task of one node is asked to do.
@@ -1702,6 +1939,11 @@ impl AsyncWrite for WsByteStream {
 
 /// Unit tests for embedded-host refusal, fail-closed lease gating, update freeze, real `Auth::logout`
 /// live revocation, and account/session-bound relay admission (#580).
+/// The lease's device step after the server stopped relaying terminals (#893).
+#[cfg(all(test, feature = "remote", feature = "mesh"))]
+#[path = "browser_mesh_lease_tests.rs"]
+mod lease_tests;
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

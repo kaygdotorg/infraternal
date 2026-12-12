@@ -7,7 +7,7 @@ import struct
 import sys
 import time
 sys.dont_write_bytecode = True
-from agent_fixture import AckBarrier, Binary, cleanup, fixture_state, varint
+from agent_fixture import LINK_OVERLOAD_FRAMES, AckBarrier, Binary, cleanup, fixture_state, varint
 
 
 def run(binary):
@@ -32,9 +32,10 @@ def run(binary):
         assert barrier.held.wait(20)
         started = time.monotonic()
         # Credit is fungible flow allowance, so overload the ordered Input
-        # FIFO while this shim cannot drain it. Its eight-slot bound and the
-        # one-second control/sibling deadline remain unchanged.
-        for seq in range(9):
+        # FIFO while this shim cannot drain it. The one-second control/sibling
+        # deadline is unchanged; the frame count is the browser link's bound,
+        # not the server link's eight slots (see LINK_OVERLOAD_FRAMES).
+        for seq in range(LINK_OVERLOAD_FRAMES):
             client.send(1, 0x10, struct.pack('<Q', seq) + b'x')
         client.send(3, 0x10, struct.pack('<Q', 0) + b"printf 'SIBLING_%s' OK\n")
         client.send(0, 8, struct.pack('<QQ', 123, 456))
@@ -58,7 +59,7 @@ def run(binary):
         assert elapsed < 1, elapsed
         assert not barrier.release.is_set()
         assert client.child.poll() is None
-        print(f'held shim State + 9 ordered inputs: overloaded stream Close, sibling input/output, control Pong before barrier release in {elapsed*1000:.3f} ms: PASS', flush=True)
+        print(f'held shim State + {LINK_OVERLOAD_FRAMES} ordered inputs: overloaded stream Close, sibling input/output, control Pong before barrier release in {elapsed*1000:.3f} ms: PASS', flush=True)
     finally:
         if barrier:
             barrier.close()

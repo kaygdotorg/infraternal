@@ -236,6 +236,19 @@ no verified `terminal.prove` statement, or on an open link before its own
 `ssh.session.open` succeeded. It is final for that link. The statement, the
 `terminal.prove` call and its reasons are in `contracts/signed-open.md`.
 
+Setup checks that a fresh install can run terminals without a server link
+reading one (#893). An infraternal agent that answers the check sets Hello caps
+bit 59 (`DEVICE_READINESS_CAPABILITY`) on its server link. The server then calls
+`terminal.readiness` on control stream 0 with exactly `{"uid": N}`, the account
+setup enrolled. The agent accepts it on the same account rules `terminal.open`
+had, runs the shim's fixed private readiness command, reads its output on the
+device and answers an `ok` Result of `{"ok":true}` or
+`{"ok":false,"reason":"<word>"}`. The word is one of `invalid`, `permission`,
+`no_login`, `no_systemd`, `host_memory_low`, `unavailable`, `spawn_failed`,
+`timeout` or `marker_mismatch`. No terminal bytes are ever in the reply. A
+server never calls the action on a link without the bit and never falls back to
+a terminal: setup fails at its readiness step.
+
 The embedded infraternal agent sends a complete `Event` on control stream 0
 with `sub_id: 0` and `{"type":"terminal.sessions.snapshot","session_ids":[UUID...]}`
 once after connect/reconnect discovery and thereafter only when its live-shim
@@ -741,6 +754,23 @@ reused/resumed paths against RTT + 50 ms, and fresh TCP/TLS/upgrade paths agains
 4 × RTT + 50 ms (D267), through real TLS on the pinned VM. Preserve the last screen and
 keep input typed during recovery. Logs, screenshots and measurements belong on
 the issue [D262].
+
+### High core Hello caps bits (#893)
+
+Leg B's Hello caps word holds the low core bits, then native plugin lanes from
+bit 8 up to but not including bit 56, then high core bits handed out from the
+top. A new high core bit takes the highest free one and is added to this table
+and to `HIGH_CORE_BITS` in `crates/infraternal-plugin-api/src/tests.rs`, which
+checks at compile time that they are single, distinct bits at or above bit 56.
+
+| Bit | Constant | Meaning |
+|---|---|---|
+| 63 | `LIVE_IDENTITY_ROTATION` | live identity rotation (#898) |
+| 62 | `BROWSER_PEER_CAPABILITY` | the agent ends browser mesh peers (#893) |
+| 61 | `SIGNED_OPENS` | device-signed opens (U12, `contracts/signed-open.md`) |
+| 60 | screens | private screen sharing (U9, #902) |
+| 59 | `DEVICE_READINESS_CAPABILITY` | answers `terminal.readiness` (#893) |
+| 56–58 | free | |
 
 ## 9. Desktop video extension [D104,D200,D208,D232; #146]
 

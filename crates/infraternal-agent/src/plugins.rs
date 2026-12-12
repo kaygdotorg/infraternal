@@ -23,8 +23,8 @@ const DESCRIPTORS: &[&PluginDescriptor] = &[
     &infraternal_plugin_remote::DESCRIPTOR,
     #[cfg(all(feature = "mesh", any(target_os = "linux", target_os = "macos")))]
     &infraternal_plugin_mesh::node_actions::DESCRIPTOR,
-    #[cfg(all(feature = "desktop", target_os = "macos"))]
-    &infraternal_plugin_desktop::source_manifest::DESCRIPTOR,
+    // The desktop source is never compiled in here: no server link serves a screen (D422 as
+    // amended 2026-12-11, D491, #893). Screen sharing returns only end to end (U9).
 ];
 #[cfg(all(feature = "remote", target_os = "linux"))]
 pub(crate) type Installation = infraternal_plugin_remote::uninstall::Context;
@@ -62,8 +62,9 @@ pub fn registry(mode: ExecutionMode) -> Result<PluginRegistry, PluginError> {
 /// Builds the infraternal agent's plugin registry for `mode`, with node state at
 /// `state` and the enrolment in `installation` when they exist.
 ///
-/// On macOS a rootless agent leaves the mesh node out (it needs root) and
-/// still registers the desktop source, which app windows use (#146).
+/// On macOS a rootless agent leaves the mesh node out (it needs root). No
+/// mode registers the desktop source: every registry here serves a server link,
+/// and no server link may read a screen (D422 as amended, D491, #893).
 /// # Errors
 /// Returns an error if a plugin cannot be built or its descriptor conflicts.
 // Even an empty build keeps the same fallible factory contract as builds with
@@ -112,8 +113,7 @@ pub(crate) fn registry_at(
         feature = "plugin-host-facts",
         feature = "proxy",
         all(feature = "remote", target_os = "linux"),
-        all(feature = "mesh", any(target_os = "linux", target_os = "macos")),
-        all(feature = "desktop", target_os = "macos")
+        all(feature = "mesh", any(target_os = "linux", target_os = "macos"))
     )),
     allow(
         clippy::unnecessary_wraps,
@@ -136,16 +136,14 @@ pub(crate) fn registry_at_with_mesh_state(
         feature = "plugin-host-facts",
         feature = "proxy",
         all(feature = "remote", target_os = "linux"),
-        all(feature = "mesh", any(target_os = "linux", target_os = "macos")),
-        all(feature = "desktop", target_os = "macos")
+        all(feature = "mesh", any(target_os = "linux", target_os = "macos"))
     ))]
     let mut registry = PluginRegistry::default();
     #[cfg(not(any(
         feature = "plugin-host-facts",
         feature = "proxy",
         all(feature = "remote", target_os = "linux"),
-        all(feature = "mesh", any(target_os = "linux", target_os = "macos")),
-        all(feature = "desktop", target_os = "macos")
+        all(feature = "mesh", any(target_os = "linux", target_os = "macos"))
     )))]
     let registry = PluginRegistry::default();
     #[cfg(all(feature = "logs", feature = "remote", target_os = "linux"))]
@@ -247,49 +245,6 @@ pub(crate) fn registry_at_with_mesh_state(
         && let Some(plugin) = macos_uninstall::Uninstall::for_user_mode(enrolment)
     {
         registry.register(Box::new(plugin))?;
-    }
-    #[cfg(all(feature = "desktop", target_os = "macos"))]
-    {
-        let executable = std::env::current_exe().map_err(|_| PluginError::Rejected)?;
-        let folder = executable.parent().ok_or(PluginError::Rejected)?;
-        let helper = folder.join("infraternal-desktop-helper");
-        let root = nix::unistd::Uid::effective().is_root();
-        let runtime = if root {
-            std::path::PathBuf::from(infraternal_plugin_desktop::cross_user::BASE)
-        } else {
-            desktop_source_runtime().map_err(|_| PluginError::Rejected)?
-        };
-        // Construction retains trusted metadata only; desktop.up is the explicit
-        // per-node component switch, and known Attach is the sole capture opener.
-        let bridge = if root {
-            // No leg exists yet, so any per-leg folder there is a killed
-            // daemon's leftover (D203 C2).
-            if let Err(error) = infraternal_plugin_desktop::cross_user::sweep_base(
-                std::path::Path::new(infraternal_plugin_desktop::cross_user::BASE),
-            ) {
-                infraternal_plugin_api::log_line!(
-                    "Infraternal app windows: stale helper folders were not removed ({:?})",
-                    error.kind()
-                );
-            }
-            infraternal_plugin_desktop::source::SourceBridge::new_cross_user(
-                runtime,
-                helper,
-                infraternal_plugin_api::channel::MAX_TERMINAL_STREAMS,
-                desktop_console_user(),
-            )
-        } else {
-            // A rootless agent checks its own helper's signature too (#615):
-            // the helper is bound to this process, and this process to the
-            // signed helper it started.
-            infraternal_plugin_desktop::source::SourceBridge::new_verified(
-                runtime,
-                helper,
-                infraternal_plugin_api::channel::MAX_TERMINAL_STREAMS,
-                desktop_helper_check(),
-            )
-        };
-        registry.register(Box::new(bridge))?;
     }
     #[cfg(not(any(
         all(feature = "remote", target_os = "linux"),
@@ -925,48 +880,3 @@ fn retire_kernel_state(state: &std::path::Path) -> std::io::Result<Vec<&'static 
 /// Exact private handoff decoder shared with parser fuzzing; parsing grants no authority.
 #[cfg(all(feature = "remote", target_os = "linux"))]
 pub use infraternal_plugin_remote::uninstall::decode_request as decode_uninstall_request;
-
-/// How the root agent starts and admits the console user's desktop helper
-/// (D203 C2, #146): the shim's `__desktop-user` placement entry, and the
-/// helper's code-signature check ([`desktop_helper_check`]). The helper
-/// resolves its capture app from the installed helper path.
-#[cfg(all(feature = "desktop", target_os = "macos"))]
-fn desktop_console_user() -> infraternal_plugin_desktop::cross_user::CrossUser {
-    infraternal_plugin_desktop::cross_user::CrossUser::new(
-        std::sync::Arc::new(infraternal_shim::desktop_user::command),
-        desktop_helper_check(),
-    )
-}
-
-/// The desktop helper's code-signature check, for both a root and a rootless
-/// agent (#615): the peer's code, read by audit token, must be signed as
-/// `infraternal-desktop-helper` by this agent's own signer. An agent with no
-/// signing certificate refuses every helper, so an unsigned build has no app
-/// windows rather than trusting any peer.
-#[cfg(all(feature = "desktop", target_os = "macos"))]
-fn desktop_helper_check() -> infraternal_plugin_desktop::cross_user::VerifyPeer {
-    use infraternal_shim::code_identity::PeerRequirement;
-    use std::sync::Arc;
-    match PeerRequirement::for_identifier("infraternal-desktop-helper") {
-        Ok(requirement) => {
-            Arc::new(move |socket: std::os::fd::BorrowedFd<'_>| requirement.verify(&socket))
-        }
-        Err(error) => {
-            infraternal_plugin_api::log_line!(
-                "Infraternal app windows: this infraternal agent has no signing certificate ({error}); its desktop helpers will be refused"
-            );
-            Arc::new(|_: std::os::fd::BorrowedFd<'_>| {
-                Err(std::io::ErrorKind::PermissionDenied.into())
-            })
-        }
-    }
-}
-
-/// Names a private desktop runtime with room for source sockets under Darwin's 104-byte limit.
-#[cfg(all(feature = "desktop", target_os = "macos"))]
-fn desktop_source_runtime() -> std::io::Result<std::path::PathBuf> {
-    let parent = infraternal_shim::session_shell::darwin_user_temp_dir()
-        .ok_or(std::io::ErrorKind::NotFound)?;
-    infraternal_plugin_desktop::socket::validate_runtime(&parent)?;
-    Ok(parent.join("ifd"))
-}

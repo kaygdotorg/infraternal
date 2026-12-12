@@ -618,8 +618,15 @@ async fn prepare(
     plans: Vec<(u32, [u8; 16], u64, u64)>,
 ) -> Result<Shadow, AgentError> {
     // A standby link's Hello repeats the agent the live link already
-    // reported; its OS is not recorded again here (#146).
-    let mut connection = connect_remote(link, uid, &tokio::sync::watch::channel(None).0).await?;
+    // reported; neither its OS (#146) nor its capability bits (#893) are
+    // recorded again here, so both go to throwaway cells.
+    let mut connection = connect_remote(
+        link,
+        uid,
+        &tokio::sync::watch::channel(None).0,
+        &std::sync::atomic::AtomicU64::new(0),
+    )
+    .await?;
     let mut slots = HashMap::new();
     for (stream, session, out_seq, in_seq) in plans {
         if !send_attach(&mut connection, stream, session, out_seq, in_seq).await {

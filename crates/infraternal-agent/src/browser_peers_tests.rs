@@ -39,25 +39,33 @@ struct Browser {
     key: LocalKey,
     host: Uuid,
     pair_token: [u8; 16],
+    /// The session the coordinator granted.
+    session: Uuid,
     /// Whether the coordinator granted a new shell (`false`: attach an existing one only).
     opens: bool,
 }
 
+/// The session every test grant names unless a test picks its own.
+const SESSION: Uuid = Uuid::from_bytes([2; 16]);
+
 impl Browser {
-    /// A browser with a fresh `WireGuard` key that asks for `host`.
+    /// A browser with a fresh `WireGuard` key whose grant attaches `SESSION` on `host`; the
+    /// link exists as soon as the coordinator asks.
     fn new(host: Uuid) -> Self {
         Self {
             key: LocalKey::generate_native().unwrap(),
             host,
             pair_token: [0x5a; 16],
-            opens: true,
+            session: SESSION,
+            opens: false,
         }
     }
 
-    /// A browser whose grant only attaches the granted session and never starts it.
-    fn attaching(host: Uuid) -> Self {
+    /// A browser whose grant opens a new shell for `session` first.
+    fn opening(host: Uuid, session: Uuid) -> Self {
         Self {
-            opens: false,
+            session,
+            opens: true,
             ..Self::new(host)
         }
     }
@@ -66,7 +74,7 @@ impl Browser {
     fn grant(&self) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
             "person": Uuid::from_bytes([1; 16]),
-            "session": Uuid::from_bytes([2; 16]),
+            "session": self.session,
             "opens": self.opens,
             "account": null,
             "login": { "any_account": true },
@@ -80,10 +88,12 @@ impl Browser {
     }
 }
 
-/// Open one link and return its number and the node's `WireGuard` key.
+/// Open one attach link and return its number and the node's `WireGuard` key.
 fn open_link(peers: &mut Peers, browser: &Browser) -> (u32, [u8; 32]) {
-    let reply: serde_json::Value =
-        serde_json::from_slice(&peers.open(&browser.grant()).unwrap()).unwrap();
+    let Some((true, json)) = peers.open_call(1, &browser.grant()) else {
+        panic!("an attach grant is answered at once");
+    };
+    let reply: serde_json::Value = serde_json::from_slice(&json).unwrap();
     let link = u32::try_from(reply["link"].as_u64().unwrap()).unwrap();
     let node_wg = decode::<32>(reply["node_wg"].as_str().unwrap()).unwrap();
     (link, node_wg)
@@ -140,6 +150,121 @@ fn peers(scratch: &Scratch) -> Peers {
         PathBuf::from("/nonexistent"),
         None,
     ))
+}
+
+/// What a stand-in shell opener returns.
+type Opening = std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+
+/// Like [`peers`], but every shell open runs `opener` instead of starting a real shell.
+fn stubbed(scratch: &Scratch, opener: impl Fn(Uuid) -> Opening + Send + Sync + 'static) -> Peers {
+    let mut host = Host::new(scratch.0.clone(), PathBuf::from("/nonexistent"), None);
+    host.opener = Some(Arc::new(opener));
+    Peers::new(host)
+}
+
+/// An opener that never finishes, as a login stuck in its start-up would.
+fn stuck(_: Uuid) -> Opening {
+    Box::pin(std::future::pending())
+}
+
+/// An opener that reports success at once but leaves no shim behind, as a shell that died
+/// before anyone could read it back would.
+fn instant(_: Uuid) -> Opening {
+    Box::pin(async { Ok(()) })
+}
+
+/// Bind a stand-in shim for session `id` at its rendezvous under `state` (made by
+/// `sessions::state`), greeting as a real shim does (pid = this test process), and keep it up
+/// until its reader hangs up. Call it inside the runtime: it binds and spawns there.
+fn greet_as_shim(state: &std::path::Path, id: Uuid) -> io::Result<()> {
+    let path = crate::sessions::rendezvous(state, id.into_bytes());
+    let listener = tokio::net::UnixListener::bind(&path)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    tokio::spawn(async move {
+        let Ok((mut peer, _)) = listener.accept().await else {
+            return;
+        };
+        let hello = infraternal_shim::frame::Frame::Hello {
+            version: 1,
+            cols: 80,
+            rows: 24,
+            created: 0,
+            session: id.into_bytes(),
+            head: 0,
+            start: 0,
+            pid: std::process::id(),
+            caps: 0,
+        };
+        if crate::sessions::send(&mut peer, &hello).await.is_err() {
+            return;
+        }
+        let mut byte = [0_u8; 1];
+        let _ = tokio::io::AsyncReadExt::read(&mut peer, &mut byte).await;
+    });
+    Ok(())
+}
+
+/// A state directory whose session sockets fit the socket path limit, kept for the test.
+fn shim_state() -> (infraternal_test_support::SocketTempDir, PathBuf) {
+    let fixture = crate::socket_test_dir(format!("state/sessions/{}.sock", Uuid::nil().simple()));
+    let state = crate::sessions::state(Some(fixture.path().join("state"))).unwrap();
+    (fixture, state)
+}
+
+/// Peers on `state` whose every shell open opens at once and leaves a stand-in shim that can
+/// be read back, as a real shell does.
+fn opening_shims(state: &std::path::Path) -> Peers {
+    let state = state.to_path_buf();
+    let mut host = Host::new(state.clone(), PathBuf::from("/nonexistent"), None);
+    host.opener = Some(Arc::new(move |id: Uuid| -> Opening {
+        let state = state.clone();
+        Box::pin(async move { greet_as_shim(&state, id) })
+    }));
+    Peers::new(host)
+}
+
+/// Wait (bounded) for the next answer to a `browser_peer.open`, skipping datagrams; return its
+/// call id, success flag and JSON.
+async fn next_answer(peers: &mut Peers) -> (u32, bool, serde_json::Value) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match peers.next_message().await {
+                Some(Message::Result(0, call, ok, json)) => {
+                    break (call, ok, serde_json::from_slice(&json).unwrap());
+                }
+                Some(Message::BrowserPeer(..)) => {}
+                _ => panic!("browser peers send only datagrams and call answers"),
+            }
+        }
+    })
+    .await
+    .expect("the open is answered within its bound")
+}
+
+/// The refusal reason in an answer, checked against the fixed list the coordinator accepts.
+fn refusal(answer: &serde_json::Value) -> &str {
+    let reason = answer["error"]
+        .as_str()
+        .expect("a refusal names its reason");
+    assert!(
+        [
+            "permission",
+            "host_memory_low",
+            "no_systemd",
+            "no_login",
+            "resource_unavailable",
+            "links_full",
+            "invalid",
+        ]
+        .contains(&reason),
+        "{reason} is not a reason the coordinator knows"
+    );
+    reason
+}
+
+/// The sessions whose shell this node ended after a cancelled open.
+fn ended(peers: &Peers) -> Vec<Uuid> {
+    peers.host.ended.lock().unwrap().clone()
 }
 
 /// Collect leg-A frames the node sends until `want` frames arrived.
@@ -301,28 +426,42 @@ async fn pinned_browser_completes_exchange_and_is_welcomed() {
     }
 }
 
-/// A granted shell this node cannot open (here: no infraternal executable to start it) ends the
-/// link without an answer and tells the coordinator so at once, so the browser falls back to the
-/// server path instead of showing a refusal or waiting (D422).
+/// A granted shell this node cannot open (here: no infraternal executable to start it) is
+/// answered with a refusal from the fixed list, never `{}` and never a dropped call: there is no
+/// other path for the browser to use, so the window shows the reason (D422 as amended, #893).
+/// No link is made and the open's slot is freed.
 #[tokio::test]
-async fn a_shell_the_node_cannot_open_ends_the_link_unanswered() {
+async fn a_shell_the_node_cannot_open_is_answered_with_its_reason() {
+    let scratch = Scratch::new();
+    let mut peers = peers(&scratch);
+    let browser = Browser::opening(Uuid::from_bytes([9; 16]), SESSION);
+    assert!(
+        peers.open_call(5, &browser.grant()).is_none(),
+        "an open answers later"
+    );
+    let (call, ok, answer) = next_answer(&mut peers).await;
+    assert_eq!(call, 5);
+    assert!(!ok);
+    refusal(&answer);
+    assert_eq!(peers.host.terminals.attempted_opens(), 1);
+    assert!(peers.links.is_empty());
+    assert!(peers.pending_opens.is_empty());
+}
+
+/// An attach-only grant never starts a shell: with no live shell for the granted session the
+/// in-tunnel `ssh.session.open` is answered `session_gone` (the window shows the session ended)
+/// and the link stays up. Before #580 the node opened a new shell for any lease.
+#[tokio::test]
+async fn an_attach_grant_never_starts_a_shell() {
     let scratch = Scratch::new();
     let mut peers = peers(&scratch);
     let host = Uuid::from_bytes([9; 16]);
     let browser = Browser::new(host);
     let (link, mut tunnel) = welcomed(&mut peers, &browser).await;
-    // The coordinator hears "link ended" (an empty datagram) and nothing that decrypts to an answer.
-    open_call_ends_link(&mut peers, &mut tunnel, link, host).await;
-    assert_eq!(peers.host.terminals.attempted_opens(), 1);
-}
-
-/// Send `ssh.session.open` for `host` on `link` and wait until the node ends the link, checking
-/// that nothing it sent decrypts to an answer.
-async fn open_call_ends_link(peers: &mut Peers, tunnel: &mut BrowserPeer, link: u32, host: Uuid) {
     let input = serde_json::to_vec(&serde_json::json!({ "host_id": host })).unwrap();
     send_frame(
-        peers,
-        tunnel,
+        &mut peers,
+        &mut tunnel,
         link,
         0,
         &Frame::Call {
@@ -331,40 +470,147 @@ async fn open_call_ends_link(peers: &mut Peers, tunnel: &mut BrowserPeer, link: 
             input_json: &input,
         },
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let (from, datagram) = peers.next_outbound().await.unwrap();
-            if datagram.is_empty() {
-                assert_eq!(from, link);
-                break;
-            }
-            for event in tunnel.receive_datagram_events(&datagram).unwrap() {
-                assert!(
-                    !matches!(event, PeerEvent::Message(_)),
-                    "a refused call must not be answered"
-                );
-            }
-        }
-    })
-    .await
-    .expect("the node tells the coordinator the link ended");
-}
-
-/// An attach-only grant never starts a shell: with no live shell for the granted session the
-/// node refuses the open (the link ends unanswered, so the browser falls back, D422) without
-/// trying to create one. Before the fix the node opened a new shell for any lease.
-#[tokio::test]
-async fn an_attach_grant_never_starts_a_shell() {
-    let scratch = Scratch::new();
-    let mut peers = peers(&scratch);
-    let host = Uuid::from_bytes([9; 16]);
-    let browser = Browser::attaching(host);
-    let (link, mut tunnel) = welcomed(&mut peers, &browser).await;
-    open_call_ends_link(&mut peers, &mut tunnel, link, host).await;
+    let reply = frames(&mut peers, &mut tunnel, 1).await;
+    let Frame::Result { call_id, ok, json } = infraternal_protocol::decode_frame(&reply[0].1)
+        .unwrap()
+        .frame
+    else {
+        panic!("expected a Result");
+    };
+    assert_eq!(call_id, 7);
+    assert!(!ok);
+    let answer: serde_json::Value = serde_json::from_slice(json).unwrap();
+    assert_eq!(answer["error"], "session_gone");
+    assert!(
+        peers
+            .links
+            .get(&link)
+            .is_some_and(|sender| !sender.is_closed()),
+        "a refused call keeps the link"
+    );
     assert_eq!(
         peers.host.terminals.attempted_opens(),
         0,
         "an attach grant must not try to open a shell"
+    );
+}
+
+/// A terminal relay that fails tells the browser at once: its stream gets a `Close`, as a
+/// stream on the daemon's own table does, and the link stays up for the next attach. Here the
+/// shim greets without the writer capability, so the relay fails right after the attach, as it
+/// does when a shim dies mid-stream. Before this the browser got nothing and waited on a dead
+/// stream until it next typed (#893, found by `agent_queues` on the private path).
+#[tokio::test]
+async fn a_failed_terminal_relay_closes_its_stream() {
+    let (_fixture, state) = shim_state();
+    let mut peers = Peers::new(Host::new(
+        state.clone(),
+        PathBuf::from("/nonexistent"),
+        None,
+    ));
+    greet_as_shim(&state, SESSION).unwrap();
+    let browser = Browser::new(Uuid::from_bytes([9; 16]));
+    let (link, mut tunnel) = welcomed(&mut peers, &browser).await;
+    send_frame(
+        &mut peers,
+        &mut tunnel,
+        link,
+        1,
+        &Frame::AttachTerm {
+            session_id: &SESSION.into_bytes(),
+            last_out_seq: 0,
+            last_in_seq: 0,
+        },
+    );
+    let reply = frames(&mut peers, &mut tunnel, 1).await;
+    assert_eq!(reply[0].0, 1, "the Close is on the terminal's own stream");
+    let Frame::Close { code, reason } = infraternal_protocol::decode_frame(&reply[0].1)
+        .unwrap()
+        .frame
+    else {
+        panic!("expected a Close");
+    };
+    assert_eq!(code, TERMINAL_FAILED_CODE);
+    assert_eq!(reason, TERMINAL_FAILED_REASON);
+    assert!(
+        peers
+            .links
+            .get(&link)
+            .is_some_and(|sender| !sender.is_closed()),
+        "a failed relay keeps the link"
+    );
+}
+
+/// Whether the node sends no leg-A frame for `stream` for `quiet`: datagrams that carry no
+/// frame (or frames of other streams) do not count.
+async fn quiet_on(
+    peers: &mut Peers,
+    tunnel: &mut BrowserPeer,
+    stream: u32,
+    quiet: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + quiet;
+    let mut pending = Vec::new();
+    loop {
+        let Ok(next) = tokio::time::timeout_at(deadline, peers.next_outbound()).await else {
+            return true;
+        };
+        let Some((_, datagram)) = next else {
+            return true;
+        };
+        for event in tunnel.receive_datagram_events(&datagram).unwrap() {
+            if let PeerEvent::Message(message) = event {
+                pending.extend_from_slice(&message);
+            }
+        }
+        while let Ok(decoded) = decode_muxed_frame(&pending) {
+            if decoded.stream_id == stream {
+                return false;
+            }
+            let used = decoded.wire_len;
+            pending.drain(..used);
+        }
+    }
+}
+
+/// A stream the browser already closed gets no "terminal shim disconnected" Close when its
+/// relay then ends: dropping the relay's input ends it with an error, and that is not a
+/// failure to report. The daemon's own stream table sends nothing either.
+#[tokio::test]
+async fn a_closed_terminal_stream_gets_no_failure_close() {
+    let (_fixture, state) = shim_state();
+    let mut peers = Peers::new(Host::new(
+        state.clone(),
+        PathBuf::from("/nonexistent"),
+        None,
+    ));
+    greet_as_shim(&state, SESSION).unwrap();
+    let browser = Browser::new(Uuid::from_bytes([9; 16]));
+    let (link, mut tunnel) = welcomed(&mut peers, &browser).await;
+    send_frame(
+        &mut peers,
+        &mut tunnel,
+        link,
+        1,
+        &Frame::AttachTerm {
+            session_id: &SESSION.into_bytes(),
+            last_out_seq: 0,
+            last_in_seq: 0,
+        },
+    );
+    send_frame(
+        &mut peers,
+        &mut tunnel,
+        link,
+        1,
+        &Frame::Close {
+            code: 1000,
+            reason: "closed",
+        },
+    );
+    assert!(
+        quiet_on(&mut peers, &mut tunnel, 1, Duration::from_secs(5)).await,
+        "a closed stream got a frame back"
     );
 }
 
@@ -378,11 +624,303 @@ fn a_grant_without_the_open_flag_is_refused() {
         serde_json::from_slice(&Browser::new(Uuid::from_bytes([9; 16])).grant()).unwrap();
     grant.as_object_mut().unwrap().remove("opens");
     assert_eq!(
+        peers.open_call(1, &serde_json::to_vec(&grant).unwrap()),
+        Some((false, BrowserPeerRefusal::Invalid.json()))
+    );
+}
+
+/// A shell that opens is answered with the link, the session the coordinator chose and the
+/// account the shell runs as, resolved here because the grant named none.
+#[tokio::test]
+async fn an_opened_shell_answers_its_link_session_and_account() {
+    let (_fixture, state) = shim_state();
+    let mut peers = opening_shims(&state);
+    let session = Uuid::from_bytes([3; 16]);
+    let browser = Browser::opening(Uuid::from_bytes([9; 16]), session);
+    assert!(peers.open_call(4, &browser.grant()).is_none());
+    let (call, ok, answer) = next_answer(&mut peers).await;
+    assert_eq!(call, 4);
+    assert!(ok, "{answer}");
+    assert_eq!(answer["session"], serde_json::json!(session));
+    let account = nix::unistd::User::from_uid(nix::unistd::Uid::effective())
+        .unwrap()
+        .unwrap()
+        .name;
+    assert_eq!(answer["account"], account.as_str());
+    let link = u32::try_from(answer["link"].as_u64().unwrap()).unwrap();
+    assert!(peers.links.contains_key(&link));
+    assert!(peers.pending_opens.is_empty());
+    assert_eq!(ended(&peers), Vec::<Uuid>::new());
+}
+
+/// A shell that opens hands its shim, read back from its rendezvous, to the leg-B loop together
+/// with its answer, and never before it. The loop lists it in the session census before it
+/// sends the answer. Without this the census never listed a private shell, and the
+/// coordinator closed the shell's row as gone 30 minutes later while it still ran (#893).
+#[tokio::test]
+async fn an_opened_shell_is_handed_to_the_census_with_its_answer() {
+    let session = Uuid::new_v4();
+    let (_fixture, state) = shim_state();
+    let mut peers = opening_shims(&state);
+    let browser = Browser::opening(Uuid::from_bytes([9; 16]), session);
+    assert!(peers.open_call(4, &browser.grant()).is_none());
+    assert!(peers.take_opened().is_empty(), "nothing before the answer");
+    let (call, ok, answer) = next_answer(&mut peers).await;
+    assert_eq!(call, 4);
+    assert!(ok, "{answer}");
+    let opened = peers.take_opened();
+    assert_eq!(opened.len(), 1, "the opened shell comes with its answer");
+    assert_eq!(opened[0].id, session.into_bytes());
+    assert_eq!(opened[0].pid, std::process::id());
+    assert!(peers.take_opened().is_empty(), "handed over once");
+}
+
+/// A refused open hands nothing to the census.
+#[tokio::test]
+async fn a_refused_open_hands_nothing_to_the_census() {
+    let scratch = Scratch::new();
+    let mut peers = stubbed(&scratch, |_| -> Opening {
+        Box::pin(async { Err(io::Error::new(io::ErrorKind::PermissionDenied, "refused")) })
+    });
+    let browser = Browser::opening(Uuid::from_bytes([9; 16]), Uuid::from_bytes([5; 16]));
+    assert!(peers.open_call(4, &browser.grant()).is_none());
+    let (_, ok, _) = next_answer(&mut peers).await;
+    assert!(!ok);
+    assert!(peers.take_opened().is_empty());
+}
+
+/// A shell that reports opened but cannot be read back from its rendezvous is not answered as
+/// opened: the census could not list it, and the coordinator would close its row as gone while
+/// it ran. It is refused `resource_unavailable`, its shell is ended, and nothing goes to the
+/// census (#893).
+#[tokio::test]
+async fn a_shell_that_cannot_be_read_back_is_refused_and_ended() {
+    let scratch = Scratch::new();
+    let mut peers = stubbed(&scratch, instant);
+    let session = Uuid::from_bytes([6; 16]);
+    let browser = Browser::opening(Uuid::from_bytes([9; 16]), session);
+    assert!(peers.open_call(4, &browser.grant()).is_none());
+    let (call, ok, answer) = next_answer(&mut peers).await;
+    assert_eq!(call, 4);
+    assert!(!ok);
+    assert_eq!(answer["error"], "resource_unavailable");
+    assert!(peers.take_opened().is_empty());
+    assert!(peers.links.is_empty());
+    assert_eq!(ended(&peers), vec![session]);
+}
+
+/// An open still running at the bound is answered `resource_unavailable` at 8 s, before the
+/// coordinator's own 10 s bound, and the shell it makes later is ended: no shell outlives an
+/// open the coordinator gave up on (plan r6 section 1).
+#[tokio::test(start_paused = true)]
+async fn an_open_past_its_bound_is_answered_and_its_shell_ended() {
+    let scratch = Scratch::new();
+    let mut peers = stubbed(&scratch, |_| {
+        Box::pin(async {
+            // sleep: a shell start slower than OPEN_BOUND (8 s); the paused clock jumps it, so no real time passes.
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            Ok(())
+        })
+    });
+    let browser = Browser::opening(Uuid::from_bytes([9; 16]), SESSION);
+    let started = tokio::time::Instant::now();
+    assert!(peers.open_call(6, &browser.grant()).is_none());
+    let (call, ok, answer) = next_answer(&mut peers).await;
+    let waited = started.elapsed();
+    assert_eq!((call, ok), (6, false));
+    assert_eq!(refusal(&answer), "resource_unavailable");
+    assert!(
+        waited >= OPEN_BOUND && waited < Duration::from_secs(10),
+        "{waited:?}"
+    );
+    // Nothing more is answered; the late shell is ended and no link is made.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(60), peers.next_message())
+            .await
+            .is_err()
+    );
+    assert_eq!(ended(&peers), [SESSION]);
+    assert!(peers.links.is_empty());
+    assert!(peers.pending_opens.is_empty());
+}
+
+/// `terminal.end` for a session still opening cancels it: the open is answered
+/// `resource_unavailable`, the shell it made is ended at once, and no link is made, so the
+/// coordinator ending a session before its shell bound leaves no shell behind (plan r7).
+#[tokio::test]
+async fn ending_a_session_still_opening_ends_its_shell() {
+    let scratch = Scratch::new();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::clone(&release);
+    let mut peers = stubbed(&scratch, move |_| {
+        let gate = Arc::clone(&gate);
+        Box::pin(async move {
+            gate.notified().await;
+            Ok(())
+        })
+    });
+    let browser = Browser::opening(Uuid::from_bytes([9; 16]), SESSION);
+    assert!(peers.open_call(8, &browser.grant()).is_none());
+    assert!(peers.cancel_open(SESSION));
+    assert!(
+        !peers.cancel_open(Uuid::from_bytes([7; 16])),
+        "only an open in flight is marked"
+    );
+    release.notify_one();
+    let (call, ok, answer) = next_answer(&mut peers).await;
+    assert_eq!((call, ok), (8, false));
+    assert_eq!(refusal(&answer), "resource_unavailable");
+    assert_eq!(ended(&peers), [SESSION]);
+    assert!(peers.links.is_empty());
+    assert!(peers.pending_opens.is_empty());
+}
+
+/// A second open of a session that is still opening is refused, so two shells never race for
+/// one session id.
+#[tokio::test]
+async fn a_second_open_of_a_session_still_opening_is_refused() {
+    let scratch = Scratch::new();
+    let mut peers = stubbed(&scratch, stuck);
+    let host = Uuid::from_bytes([9; 16]);
+    assert!(
         peers
-            .open(&serde_json::to_vec(&grant).unwrap())
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::InvalidInput
+            .open_call(1, &Browser::opening(host, SESSION).grant())
+            .is_none()
+    );
+    assert_eq!(
+        peers.open_call(2, &Browser::opening(host, SESSION).grant()),
+        Some((false, BrowserPeerRefusal::Invalid.json()))
+    );
+}
+
+/// Opens hold link slots: of 65 opens, 64 start and the last is refused `links_full`, and once
+/// they finish they are 64 links.
+#[tokio::test]
+async fn sixty_five_opens_make_sixty_four_links() {
+    let (_fixture, state) = shim_state();
+    let mut peers = opening_shims(&state);
+    let host = Uuid::from_bytes([9; 16]);
+    for index in 0..MAX_LINKS {
+        let session = Uuid::from_u128(0x100 + u128::try_from(index).unwrap());
+        assert!(
+            peers
+                .open_call(1, &Browser::opening(host, session).grant())
+                .is_none()
+        );
+    }
+    assert_eq!(
+        peers.open_call(1, &Browser::opening(host, Uuid::from_u128(0x1)).grant()),
+        Some((false, BrowserPeerRefusal::LinksFull.json()))
+    );
+    for _ in 0..MAX_LINKS {
+        let (_, ok, answer) = next_answer(&mut peers).await;
+        assert!(ok, "{answer}");
+    }
+    assert_eq!(peers.links.len(), MAX_LINKS);
+    assert!(peers.pending_opens.is_empty());
+    assert_eq!(
+        peers.open_call(1, &Browser::new(host).grant()),
+        Some((false, BrowserPeerRefusal::LinksFull.json()))
+    );
+}
+
+/// One burst of more datagrams than [`LINK_QUEUE`] drops the link without waiting, and the drop
+/// is counted (and logged) instead of silent. The test runtime has one thread, as the daemon's
+/// does, so the link task cannot drain while the datagrams are handed over: the first
+/// `LINK_QUEUE` fit, the next one drops the link, and the coordinator then hears the link ended.
+/// Before this a browser link that vanished mid-paste left no trace on the device (#893,
+/// `agent_review` resume oracle on the private path).
+#[tokio::test]
+async fn a_burst_past_the_link_queue_drops_the_link_and_counts_it() {
+    let scratch = Scratch::new();
+    let mut peers = peers(&scratch);
+    let (link, _) = open_link(&mut peers, &Browser::new(Uuid::from_bytes([9; 16])));
+    let before = OVERFLOWED_LINKS.load(Ordering::Relaxed);
+    for _ in 0..LINK_QUEUE {
+        peers.deliver(link, &[1, 0, 0, 0, 0, 0, 0, 0]);
+    }
+    assert!(peers.links.contains_key(&link), "a full queue still holds");
+    assert_eq!(OVERFLOWED_LINKS.load(Ordering::Relaxed), before);
+    peers.deliver(link, &[1, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(!peers.links.contains_key(&link), "one more drops the link");
+    assert_eq!(
+        OVERFLOWED_LINKS.load(Ordering::Relaxed),
+        before + 1,
+        "the drop is counted once"
+    );
+    let message = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match peers.next_message().await {
+                Some(Message::BrowserPeer(from, bytes)) if from == link && bytes.is_empty() => {
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("the link-ended datagram is sent"),
+            }
+        }
+    })
+    .await;
+    assert!(message.is_ok(), "the coordinator hears the link ended");
+}
+
+/// A stuck open does not hold back another link's datagrams: they come out of
+/// [`Peers::next_message`] while the open still waits.
+#[tokio::test]
+async fn a_stuck_open_does_not_delay_datagrams() {
+    let scratch = Scratch::new();
+    let mut peers = stubbed(&scratch, stuck);
+    let host = Uuid::from_bytes([9; 16]);
+    assert!(
+        peers
+            .open_call(1, &Browser::opening(host, SESSION).grant())
+            .is_none()
+    );
+    let (link, _) = open_link(&mut peers, &Browser::new(host));
+    // Tunnel traffic before the hello ends the link, which tells the coordinator at once.
+    peers.deliver(link, &[1, 0, 0, 0, 0, 0, 0, 0]);
+    let message = tokio::time::timeout(Duration::from_secs(5), peers.next_message())
+        .await
+        .expect("a datagram passes a stuck open");
+    let Some(Message::BrowserPeer(from, bytes)) = message else {
+        panic!("expected the link-ended datagram");
+    };
+    assert_eq!(from, link);
+    assert_eq!(bytes, Vec::<u8>::new());
+    assert_eq!(peers.pending_opens.len(), 1);
+}
+
+/// The account a browser shell runs as must pass the person's login rules: a rule naming the
+/// person's own username never reaches a system account such as root, an ordinary account
+/// passes, and only a rule allowing any account reaches root.
+#[test]
+fn an_opening_account_passes_the_login_rules() {
+    let own = LoginGrant {
+        own_username: Some("root".to_owned()),
+        ..LoginGrant::default()
+    };
+    assert_eq!(
+        admit_account(&own, "root".to_owned(), 0),
+        Err(BrowserPeerRefusal::Permission)
+    );
+    let person = LoginGrant {
+        own_username: Some("person".to_owned()),
+        ..LoginGrant::default()
+    };
+    assert_eq!(
+        admit_account(&person, "person".to_owned(), 1000),
+        Ok("person".to_owned())
+    );
+    assert_eq!(
+        admit_account(&LoginGrant::default(), "person".to_owned(), 1000),
+        Err(BrowserPeerRefusal::Permission)
+    );
+    let any = LoginGrant {
+        any_account: true,
+        ..LoginGrant::default()
+    };
+    assert_eq!(
+        admit_account(&any, "root".to_owned(), 0),
+        Ok("root".to_owned())
     );
 }
 
@@ -445,15 +983,18 @@ async fn traffic_before_the_hello_or_a_second_hello_ends_the_link() {
 async fn grants_are_checked_and_links_are_bounded() {
     let scratch = Scratch::new();
     let mut peers = peers(&scratch);
-    assert!(peers.open(br#"{"person":"x"}"#).is_err());
+    assert_eq!(
+        peers.open_call(1, br#"{"person":"x"}"#),
+        Some((false, BrowserPeerRefusal::Invalid.json()))
+    );
     let host = Uuid::from_bytes([9; 16]);
     let mut links = Vec::new();
     for _ in 0..MAX_LINKS {
         links.push(open_link(&mut peers, &Browser::new(host)).0);
     }
     assert_eq!(
-        peers.open(&Browser::new(host).grant()).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
+        peers.open_call(1, &Browser::new(host).grant()),
+        Some((false, BrowserPeerRefusal::LinksFull.json()))
     );
     assert!(peers.close(format!(r#"{{"link":{}}}"#, links[0]).as_bytes()));
     assert!(!peers.close(format!(r#"{{"link":{}}}"#, links[0]).as_bytes()));

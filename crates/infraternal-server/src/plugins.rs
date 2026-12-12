@@ -1514,8 +1514,9 @@ pub(crate) async fn compiled_with_hosts(
         Arc::new(infraternal_plugin_canvas::socket::CanvasPlugin(Arc::new(
             crate::canvas_store::Store::new(pool.clone()),
         ))),
-        #[cfg(feature = "desktop")]
-        Arc::new(infraternal_plugin_desktop::server::DesktopServer::new(50)),
+        // No screen-sharing relay is registered in any build (#893, D422 as amended): this
+        // server ends and reads no screen stream, so `desktop.windows`, `desktop.icon` and
+        // `desktop.session.start` are unknown actions on `/v1/ws` and `/v1/actions`.
         #[cfg(all(feature = "ssh", feature = "mesh", feature = "remote"))]
         Arc::new(
             crate::mesh_ssh::MeshSshPlugin::new(pool.clone(), hosts.ca_source(), public_origin)

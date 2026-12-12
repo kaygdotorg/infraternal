@@ -266,9 +266,12 @@ pub mod ssh_key;
 pub fn compiled_plugins() -> &'static [&'static infraternal_plugin_api::PluginDescriptor] {
     COMPILED_PLUGINS
 }
+/// Every server component this build carries, in registration order, as
+/// [`compiled_plugins`] reports them.
+///
+/// The screen-sharing relay's descriptor is absent in every build (#893, D422 as amended), so
+/// the server never advertises its leg-B capability and no device opens a screen lane to it.
 static COMPILED_PLUGINS: &[&infraternal_plugin_api::PluginDescriptor] = &[
-    #[cfg(feature = "desktop")]
-    &infraternal_plugin_desktop::server_manifest::DESCRIPTOR,
     #[cfg(feature = "ssh")]
     &infraternal_plugin_ssh::manifest::DESCRIPTOR,
     #[cfg(feature = "remote")]
@@ -290,6 +293,9 @@ mod remote_removal_http;
 
 #[cfg(test)]
 mod release_build_tests;
+/// Only reviewed routes accept an upgraded connection (#893, D422 as amended).
+#[cfg(test)]
+mod websocket_upgrade_census_tests;
 
 #[cfg(feature = "ssh")]
 mod release_payload;

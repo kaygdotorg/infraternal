@@ -11,7 +11,7 @@ import struct
 import signal
 import socket
 
-from agent_fixture import AckBarrier, Binary, cleanup, exact, fixture_state
+from agent_fixture import LINK_OVERLOAD_FRAMES, AckBarrier, Binary, cleanup, exact, fixture_state
 
 
 def run(binary):
@@ -36,7 +36,8 @@ def run(binary):
             stream: session for stream, (session, _, _) in enumerate(sessions, 1)
         }
         # Hold InputState, before the terminal task can drain even one command.
-        # More than eight requests now deterministically fills the bounded queue.
+        # LINK_OVERLOAD_FRAMES requests then deterministically fill the bounded
+        # queues of each browser link.
         for stream, (session, out, ack) in enumerate(sessions, 1):
             barrier = AckBarrier(state, session, kind=0x1a)
             barrier.threshold = 0
@@ -45,12 +46,12 @@ def run(binary):
             assert barrier.held.wait(20), 'terminal never reached handshake barrier'
         payloads = {stream: (sessions[stream - 1][2], f'session-{stream:02d}|'.encode() * 20000)
                     for stream in range(1, 13)}
-        # Queue nine Inputs behind each held handshake: full-policy retires only
-        # this attachment. Replay after release uses surviving shim cursors.
+        # Queue LINK_OVERLOAD_FRAMES Inputs behind each held handshake: full-policy
+        # retires only this attachment. Replay after release uses surviving shim cursors.
         for stream, (offset, payload) in payloads.items():
-            for index in range(9):
-                begin = index * len(payload) // 9
-                end = (index + 1) * len(payload) // 9
+            for index in range(LINK_OVERLOAD_FRAMES):
+                begin = index * len(payload) // LINK_OVERLOAD_FRAMES
+                end = (index + 1) * len(payload) // LINK_OVERLOAD_FRAMES
                 client.send(stream, 0x10, struct.pack('<Q', offset + begin) + payload[begin:end])
         closed = set()
         while len(closed) < len(payloads):
@@ -66,7 +67,7 @@ def run(binary):
         for stream, (session, out, ack) in enumerate(sessions, 1):
             client.send(stream, 0x16, session.bytes + struct.pack('<QQ', out, ack))
             # The recovery viewer funds echo explicitly; the earlier held
-            # handshake stays unfunded so nine Inputs still test eight slots.
+            # handshake stays unfunded so the queued Inputs still fill its bound.
             client.send(stream, 0x14, struct.pack('<I', 1048576))
         # Admit batches below capacity; wait on PTY Acks before the next batch.
         # The whole original range is replayed even if prior acceptance raced

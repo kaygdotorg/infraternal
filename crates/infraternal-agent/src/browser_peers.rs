@@ -3,13 +3,17 @@
 //!
 //! # How a browser reaches a terminal here
 //!
-//! 1. The signed-in browser asks the coordinator for a lease on this host. The coordinator runs
-//!    the same checks as a terminal open on the server path (ownership, upgrade admission, a fresh
-//!    login grant, the account), records the new session, and calls `browser_peer.open` on this
-//!    node over the authenticated leg-B control stream. That call is the whole authority for one
-//!    browser: the person, the one session it may open, the account and login grant, and the
-//!    browser's `WireGuard` key. [`Peers::open`] answers with a link number and a fresh `WireGuard`
-//!    key for this browser only.
+//! 1. The signed-in browser asks the coordinator for a lease on this host. The coordinator checks
+//!    ownership, upgrade admission, a fresh login grant and the account, then calls
+//!    `browser_peer.open` on this node over the authenticated leg-B control stream. That call is
+//!    the whole authority for one browser: the person, the one session it may open (an id the
+//!    coordinator chose), the account and login grant, and the browser's `WireGuard` key.
+//!    [`Peers::open_call`] answers an attach grant at once with a link number and a fresh
+//!    `WireGuard` key for this browser only. For an opening grant this node first opens the
+//!    shell under exactly that id, off the leg-B loop and within [`OPEN_BOUND`], resolving the
+//!    account it runs as when the grant names none; only then does it answer, adding the
+//!    session and account, so the coordinator records only shells that really opened. A refusal
+//!    answers `{"error": ...}` with one reason from a fixed list ([`BrowserPeerRefusal`]).
 //! 2. The browser's relay datagrams arrive as [`Frame::BrowserPeer`] on the same control stream.
 //!    The first ones are the post-quantum hello (`pq::PQ_TAG`). The node answers once per link
 //!    with an ML-KEM-1024 ciphertext and a composite ML-DSA-65 + Ed25519 proof over the
@@ -19,11 +23,12 @@
 //!    ([`infraternal_browser_peer::BrowserPeer`]). It is not a peer of the mesh TUN device, so a
 //!    rootless host can serve it too, and the private key never leaves this process.
 //! 4. Inside the tunnel the browser speaks leg A (contracts/wire.md). This node answers the
-//!    connection frames itself, answers `ssh.session.open` with the one session its grant names,
-//!    and serves `AttachTerm` for that session through the direct-viewer terminal relay
-//!    ([`crate::daemon::run_bound_terminal_mode`] with an odd writer, exactly as a direct client
-//!    on the node listener is served). Every other action is refused: this path carries one
-//!    terminal.
+//!    connection frames itself, answers `ssh.session.open` with the one session its grant names
+//!    once it has checked that shell is still live, and serves `AttachTerm` for that session
+//!    through the direct-viewer terminal relay ([`crate::daemon::run_bound_terminal_mode`] with
+//!    an odd writer, exactly as a direct client on the node listener is served). Every other
+//!    action is refused: this path carries one terminal. This is the only way a browser reaches
+//!    a terminal: no server link may read one (D422 as amended 2026-12-11, D491).
 //!
 //! # Security invariants (strict review)
 //!
@@ -38,11 +43,16 @@
 //! - A link opens at most the one shell its grant names and attaches only that session. Ending
 //!   the link (sign-out, revocation, the browser leaving) detaches the terminal; the shell keeps
 //!   running (D432).
-//! - Every table and queue is bounded: [`MAX_LINKS`] links, [`LINK_QUEUE`] queued datagrams per
-//!   link, [`MAX_PQ_IN_FLIGHT`] concurrent responder computations, and the leg-A message bound.
+//! - An open the coordinator gave up on never leaves an untracked shell: `terminal.end` or the
+//!   [`OPEN_BOUND`] answer marks it cancelled, and the shell it makes is ended as soon as it
+//!   exists.
+//! - Every table and queue is bounded: [`MAX_LINKS`] links and opens together, [`LINK_QUEUE`]
+//!   queued datagrams per link, [`MAX_PQ_IN_FLIGHT`] concurrent responder computations, and the
+//!   leg-A message bound.
 //! - The identity key file is created 0600 in a 0700 directory owned by this process's user,
 //!   and refused when it is anything else. Its seed is never logged.
 
+use crate::daemon_writer::Message;
 use crate::{channel::Channel, daemon::Viewer, reply_arbiter::DirectViewer, transport::Receive};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use infraternal_browser_peer::{
@@ -52,7 +62,10 @@ use infraternal_browser_peer::{
         providers::{CompositeNodeProver, MlKem1024Responder},
     },
 };
-use infraternal_plugin_api::login_access::LoginGrant;
+use infraternal_plugin_api::{
+    admission::OpenRefusal,
+    login_access::{LoginGrant, OrdinaryUids},
+};
 use infraternal_protocol::{
     Frame, MAX_BROWSER_PEER_DATAGRAM, decode_muxed_frame, encode_frame_into,
     encode_muxed_frame_into,
@@ -70,29 +83,47 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Mutex, Semaphore, mpsc};
+use tokio::{
+    sync::{Mutex, Semaphore, mpsc},
+    task::JoinSet,
+};
 use uuid::Uuid;
 
 /// Most browser links one node holds at once, across every person.
 pub const MAX_LINKS: usize = 64;
 /// Datagrams queued for one link before the link is dropped. Leg B is ordered and reliable, so
-/// a full queue means the link's task is stuck, not that the network is slow.
+/// a full queue means the link's task fell this far behind: it is stuck, or one burst outran it.
+/// The leg-B loop and every link task share one thread, and the loop can hand over a whole read
+/// of datagrams before the link task runs, so a single leg-A message of more than this many
+/// segments (about 512 KiB) can fill it on its own. The size is a memory budget per link, not a
+/// tuning knob: a sender that bursts must pace itself. Every drop is logged and counted
+/// ([`OVERFLOWED_LINKS`]).
 pub const LINK_QUEUE: usize = 512;
 /// Responder computations (one ML-KEM-1024 encapsulation and one composite signature each) that
 /// may run at once on this node. A hello costs a signature, so this bounds what a flood of
 /// leases can make the node spend.
 pub const MAX_PQ_IN_FLIGHT: usize = 2;
+/// How long this device gives a new browser shell before it answers the coordinator anyway:
+/// below the coordinator's own 10 s bound on a node call, so the coordinator never gives up
+/// first and leaves a shell it does not know about. The open keeps running past it and its
+/// shell is then ended ([`Peers::next_message`]).
+const OPEN_BOUND: Duration = Duration::from_secs(8);
 /// Time a link has for its post-quantum hello after it opened.
 const HELLO_TIME: Duration = Duration::from_secs(10);
 /// Terminal frames queued between the terminal relay and the tunnel, per link.
 const TERMINAL_QUEUE: usize = 64;
+/// The `Close` code a browser terminal stream gets when its relay fails: the code the daemon's
+/// own stream table sends for a failed relay, so the browser handles both alike.
+const TERMINAL_FAILED_CODE: u16 = 1;
+/// The reason sent with [`TERMINAL_FAILED_CODE`]. It names no session, account or path.
+const TERMINAL_FAILED_REASON: &str = "terminal shim disconnected";
 /// Leg-A version this node speaks inside the tunnel.
 const LEG_A_VERSION: u16 = 1;
 /// Hello caps bit 0: a `Resume` follows the client's `Hello`.
 const RESUME_NEXT: u64 = 1;
 /// The control stream of the leg-A mux.
 const CONTROL_STREAM: u32 = 0;
-/// Size of a new shell before the browser's first `Resize` (the server path uses the same).
+/// Size of a new shell before the browser's first `Resize`.
 const DEFAULT_SIZE: (u16, u16) = (80, 24);
 
 /// Bounds the responder computations across every link of this process.
@@ -101,6 +132,11 @@ static PQ_SLOTS: LazyLock<Arc<Semaphore>> =
 
 /// Datagrams this process moved for browser peers, in both directions (for the proof counters).
 pub static DATAGRAMS: AtomicU64 = AtomicU64::new(0);
+
+/// Links this process dropped because their datagram queue ([`LINK_QUEUE`]) was full. Nothing
+/// reads it outside tests yet; the trace a browser whose link vanished mid-paste leaves is the
+/// log line each drop also writes.
+pub static OVERFLOWED_LINKS: AtomicU64 = AtomicU64::new(0);
 
 /// What the coordinator grants one browser in `browser_peer.open`.
 ///
@@ -148,51 +184,278 @@ struct Grant {
     node_ipv4: [u8; 4],
 }
 
+/// A stand-in for the real shell opener in tests: it gets the session id and decides how long
+/// the open takes and whether it succeeds.
+#[cfg(test)]
+pub(crate) type TestOpener = Arc<
+    dyn Fn(Uuid) -> std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>> + Send + Sync,
+>;
+
+/// Shell openers that tests register for one state directory. A channel loop builds its own
+/// browser peers host, so a test that drives the whole loop registers its opener here under the
+/// loop's state directory first, and [`Host::sharing_manager`] picks it up. Keyed by state, so
+/// tests running side by side never see each other's opener.
+#[cfg(test)]
+pub(crate) static TEST_OPENERS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, TestOpener>>,
+> = std::sync::LazyLock::new(std::sync::Mutex::default);
+
 /// Where new shells start and how they are admitted; shared by every link.
 pub(crate) struct Host {
     /// The terminal service of this node (its shell opener and component admission).
     terminals: Arc<crate::node_terminals::Terminals>,
     /// The infraternal agent's runtime state directory.
     state: PathBuf,
+    /// Tests replace the shell opener to control its timing.
+    #[cfg(test)]
+    pub(crate) opener: Option<TestOpener>,
+    /// Tests read which sessions had their shell ended after a cancelled open.
+    #[cfg(test)]
+    pub(crate) ended: std::sync::Mutex<Vec<Uuid>>,
 }
 
 impl Host {
-    /// A host whose shells live under `state`, start from `executable` and pass `plugins`.
+    /// A host whose shells live under `state`, start from `executable` and pass `plugins`,
+    /// with its own login backend detection.
+    #[cfg(test)]
     pub(crate) fn new(
         state: PathBuf,
         executable: PathBuf,
         plugins: Option<crate::plugin_control::Registry>,
     ) -> Self {
-        let terminals = crate::node_terminals::Terminals::new(state.clone(), executable);
+        Self::sharing_manager(state, executable, plugins, Arc::default())
+    }
+
+    /// A host whose shells live under `state`, start from `executable`, pass `plugins`, and
+    /// share `manager`: the channel loop's login backend cell, the same one
+    /// `terminal.login.prepare` uses, so the first browser shell does not probe again (#893).
+    pub(crate) fn sharing_manager(
+        state: PathBuf,
+        executable: PathBuf,
+        plugins: Option<crate::plugin_control::Registry>,
+        manager: Arc<tokio::sync::OnceCell<crate::sessions::Manager>>,
+    ) -> Self {
+        let terminals =
+            crate::node_terminals::Terminals::new(state.clone(), executable).with_manager(manager);
         let terminals = match plugins {
             Some(plugins) => terminals.with_plugins(plugins),
             None => terminals,
         };
+        #[cfg(test)]
+        let opener = TEST_OPENERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&state)
+            .cloned();
         Self {
             terminals: Arc::new(terminals),
             state,
+            #[cfg(test)]
+            opener,
+            #[cfg(test)]
+            ended: std::sync::Mutex::default(),
         }
     }
 }
 
+/// Why this device refused a browser mesh open. The coordinator turns it into the lease's
+/// `reason` (one fixed list, plan r5 section 2); it never carries anything the browser sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BrowserPeerRefusal {
+    /// The person's login rules do not allow the account the shell would run as.
+    Permission,
+    /// The device is short of memory for another shell.
+    HostMemoryLow,
+    /// A root device without systemd opens no person logins (D354).
+    NoSystemd,
+    /// The account the shell would run as does not exist here.
+    NoLogin,
+    /// A passing failure: asking again may work.
+    ResourceUnavailable,
+    /// Every link slot is taken or reserved ([`MAX_LINKS`]).
+    LinksFull,
+    /// The grant was malformed, or names a session already opening.
+    Invalid,
+}
+
+impl BrowserPeerRefusal {
+    /// The refusal's name on the wire.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Permission => "permission",
+            Self::HostMemoryLow => "host_memory_low",
+            Self::NoSystemd => "no_systemd",
+            Self::NoLogin => "no_login",
+            Self::ResourceUnavailable => "resource_unavailable",
+            Self::LinksFull => "links_full",
+            Self::Invalid => "invalid",
+        }
+    }
+
+    /// The answer to `browser_peer.open`: `{"error":"<name>"}`.
+    pub(crate) fn json(self) -> Vec<u8> {
+        format!(r#"{{"error":"{}"}}"#, self.as_str()).into_bytes()
+    }
+
+    /// The browser reason for a terminal open refusal this device already names.
+    fn of_open(refusal: OpenRefusal) -> Self {
+        match refusal {
+            OpenRefusal::HostMemoryLow { .. } => Self::HostMemoryLow,
+            OpenRefusal::Permission => Self::Permission,
+            OpenRefusal::NoLogin { .. } => Self::NoLogin,
+            OpenRefusal::NoSystemd => Self::NoSystemd,
+            OpenRefusal::Invalid => Self::Invalid,
+            OpenRefusal::ProbeTimeout
+            | OpenRefusal::HostUpgrading
+            | OpenRefusal::Unavailable
+            | OpenRefusal::ResourceUnavailable
+            | OpenRefusal::HostMemoryUnavailable => Self::ResourceUnavailable,
+        }
+    }
+
+    /// Classify a failed shell open. A component admission refusal keeps its own reason; any
+    /// other error goes through the same classification as a terminal open, where a bare
+    /// `PermissionDenied` (no login access to the account, no such account) reads `permission`
+    /// and anything unclassified reads `resource_unavailable`, never a dropped link.
+    fn of_error(error: &io::Error) -> Self {
+        if let Some(refusal) = crate::node_terminals::admission_refusal(error) {
+            return Self::of_open(refusal);
+        }
+        match crate::daemon::open_refusal(error) {
+            OpenRefusal::Invalid if error.kind() == io::ErrorKind::PermissionDenied => {
+                Self::Permission
+            }
+            refusal => Self::of_open(refusal),
+        }
+    }
+}
+
+/// The account a new browser shell runs as when its grant names none: this device's own
+/// execution account, which the person's login rules must allow (the D319 rule a direct open
+/// applies, through [`LoginGrant::allows`]). Every opening grant gets an account this way, so
+/// no browser open is ever recorded without one (plan r5 section 1).
+///
+/// # Errors
+/// `NoLogin` when this device cannot name its own account; `Permission` when the rules do not
+/// allow it.
+fn execution_account(login: &LoginGrant) -> Result<String, BrowserPeerRefusal> {
+    let user = nix::unistd::User::from_uid(nix::unistd::Uid::effective())
+        .ok()
+        .flatten()
+        .ok_or(BrowserPeerRefusal::NoLogin)?;
+    let uid = user.uid.as_raw();
+    admit_account(login, user.name, uid)
+}
+
+/// Admit account `name`, which resolves to `uid` here, under the person's `login` rules.
+/// A rule that names the person's own username matches only an ordinary account
+/// ([`OrdinaryUids::host`]), so a system account such as root is admitted only by a rule that
+/// allows any account or names it.
+///
+/// # Errors
+/// `Permission` when the rules do not allow the account.
+fn admit_account(login: &LoginGrant, name: String, uid: u32) -> Result<String, BrowserPeerRefusal> {
+    if login.allows(&name, uid, OrdinaryUids::host()) {
+        Ok(name)
+    } else {
+        Err(BrowserPeerRefusal::Permission)
+    }
+}
+
+/// A browser link that is ready to start: the grant and this link's own keys.
+struct Prepared {
+    grant: Grant,
+    key: LocalKey,
+    identity: Arc<SecretKey>,
+}
+
+/// What [`Peers::begin`] decided for one `browser_peer.open`.
+enum Begin {
+    /// An attach grant: the link exists already, and this is the coordinator's answer.
+    Linked(Vec<u8>),
+    /// An opening grant: its shell must open first, off the leg-B loop. Boxed because it
+    /// carries the link's keys and grant, many times the size of an answer, and it moves
+    /// through the open task once per shell.
+    Shell(Box<Prepared>),
+}
+
+/// One new shell still opening for a browser, keyed in [`Peers`] by the session id the
+/// coordinator chose. The coordinator never learns the link this device will mint, so that
+/// id is the only key both sides share.
+struct PendingOpen {
+    /// The coordinator's `browser_peer.open` call, while it still waits for its answer.
+    call: Option<u32>,
+    /// The coordinator ended the session, or this device answered the call at
+    /// [`OPEN_BOUND`]: the shell the open makes is ended at once and no link is made.
+    cancelled: bool,
+}
+
+/// What one task of [`Peers`]'s open set reports.
+enum OpenStep {
+    /// A shell open finished, with the prepared link (boxed, as in [`Begin::Shell`]) or the
+    /// reason it was refused, and, for a shell that opened, its shim as read back from its
+    /// rendezvous (`None` when that read failed).
+    Done {
+        session: Uuid,
+        opened: Result<Box<Prepared>, BrowserPeerRefusal>,
+        observed: Option<crate::sessions::Session>,
+    },
+    /// A cancelled open's shell was ended (or there was none to end).
+    Ended,
+}
+
 /// The browser links of one leg-B connection. Dropping it ends every link.
+///
+/// Opening a new shell (`opens == true`) runs off the leg-B loop in a bounded task set, so
+/// datagrams, heartbeats, `browser_peer.close` and `terminal.end` keep flowing while a login
+/// starts (plan r6 section 1, r7 section 1). Its answer comes later from
+/// [`Peers::next_message`].
 pub(crate) struct Peers {
     host: Arc<Host>,
     links: HashMap<u32, mpsc::Sender<Vec<u8>>>,
     outbound_tx: mpsc::Sender<(u32, Vec<u8>)>,
     outbound_rx: mpsc::Receiver<(u32, Vec<u8>)>,
+    /// Shells still opening, by session id. Each holds a link slot: `links` plus these never
+    /// pass [`MAX_LINKS`].
+    pending_opens: HashMap<Uuid, PendingOpen>,
+    /// The tasks opening those shells, and the tasks ending cancelled ones.
+    opens: JoinSet<OpenStep>,
+    /// The session of each opening task, so a task that failed still frees its slot.
+    open_tasks: HashMap<tokio::task::Id, Uuid>,
+    /// Opens that passed [`OPEN_BOUND`], whose call is answered now.
+    expired_tx: mpsc::Sender<Uuid>,
+    expired_rx: mpsc::Receiver<Uuid>,
+    /// Shims of shells that opened and whose answer [`Peers::next_message`] just returned.
+    /// The leg-B loop lists them in its session census before it sends that answer
+    /// ([`Peers::take_opened`]), as it does for a shell it opened itself, so the coordinator
+    /// never sees a private shell missing from the census and closes its row as gone (#893).
+    opened: Vec<crate::sessions::Session>,
 }
 
 impl Peers {
     /// No links yet; shells start through `host`.
     pub(crate) fn new(host: Host) -> Self {
         let (outbound_tx, outbound_rx) = mpsc::channel(LINK_QUEUE);
+        let (expired_tx, expired_rx) = mpsc::channel(MAX_LINKS);
         Self {
             host: Arc::new(host),
             links: HashMap::new(),
             outbound_tx,
             outbound_rx,
+            pending_opens: HashMap::new(),
+            opens: JoinSet::new(),
+            open_tasks: HashMap::new(),
+            expired_tx,
+            expired_rx,
+            opened: Vec::new(),
         }
+    }
+
+    /// The shims of the shells whose open answer the last [`Peers::next_message`] returned.
+    /// The caller registers them in its session census and publishes it before it sends that
+    /// answer.
+    pub(crate) fn take_opened(&mut self) -> Vec<crate::sessions::Session> {
+        std::mem::take(&mut self.opened)
     }
 
     /// Answer `browser_peer.identity`: this node's composite browser identity public key, which
@@ -207,43 +470,273 @@ impl Peers {
         }))?)
     }
 
-    /// Answer `browser_peer.open`: accept one browser under the coordinator's grant in `input`
-    /// and return its link number and this link's `WireGuard` public key.
+    /// Answer `browser_peer.open` call `call` under the coordinator's grant in `input`.
     ///
-    /// # Errors
-    /// Refuses a malformed grant, a full link table, or a node without a usable identity key.
-    pub(crate) fn open(&mut self, input: &[u8]) -> io::Result<Vec<u8>> {
-        let invalid = |reason: &'static str| io::Error::new(io::ErrorKind::InvalidInput, reason);
-        let request: OpenRequest =
-            serde_json::from_slice(input).map_err(|_| invalid("malformed browser peer grant"))?;
-        self.links.retain(|_, link| !link.is_closed());
-        if self.links.len() >= MAX_LINKS {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "too many browser links",
-            ));
+    /// Returns the answer when it is known now: an attach grant's `{link, node_wg}`, or a
+    /// refusal `{"error": ...}`. Returns `None` when a new shell is opening off the loop;
+    /// [`Peers::next_message`] answers it later with `{link, node_wg, session, account}` or a
+    /// refusal, within [`OPEN_BOUND`].
+    pub(crate) fn open_call(&mut self, call: u32, input: &[u8]) -> Option<(bool, Vec<u8>)> {
+        match self.begin(input) {
+            Ok(Begin::Linked(json)) => Some((true, json)),
+            Ok(Begin::Shell(prepared)) => {
+                self.spawn_open(call, prepared);
+                None
+            }
+            Err(refusal) => Some((false, refusal.json())),
         }
-        let browser_wg = decode::<32>(&request.browser_wg).ok_or(invalid("browser key"))?;
-        let pair_token = decode::<16>(&request.pair_token).ok_or(invalid("pair token"))?;
-        let identity = identity(&self.host.state)?;
-        let key = LocalKey::generate_native().map_err(|_| invalid("no random source"))?;
-        let node_wg = key.public_key_array();
-        let grant = Grant {
-            person: request.person,
-            session: request.session,
-            opens: request.opens,
-            account: request.account,
-            login: request.login,
-            browser_wg,
-            binding: Binding {
-                browser_wg,
-                node_wg,
-                target_host_id: request.target_host.into_bytes(),
-                pair_token,
-            },
-            browser_ipv4: request.browser_ipv4.octets(),
-            node_ipv4: request.node_ipv4.octets(),
+    }
+
+    /// Check one grant and reserve its link slot: link an attach grant at once, or prepare an
+    /// opening grant's link for after its shell opens.
+    fn begin(&mut self, input: &[u8]) -> Result<Begin, BrowserPeerRefusal> {
+        let request: OpenRequest =
+            serde_json::from_slice(input).map_err(|_| BrowserPeerRefusal::Invalid)?;
+        // A second open of a session already opening could only make a second shell race the
+        // first for one id.
+        if request.opens && self.pending_opens.contains_key(&request.session) {
+            return Err(BrowserPeerRefusal::Invalid);
+        }
+        self.links.retain(|_, link| !link.is_closed());
+        if self.links.len() + self.pending_opens.len() >= MAX_LINKS {
+            return Err(BrowserPeerRefusal::LinksFull);
+        }
+        let browser_wg = decode::<32>(&request.browser_wg).ok_or(BrowserPeerRefusal::Invalid)?;
+        let pair_token = decode::<16>(&request.pair_token).ok_or(BrowserPeerRefusal::Invalid)?;
+        // An attach never resolves an account: it reaches only a shell that already runs.
+        let account = match request.account {
+            None if request.opens => Some(execution_account(&request.login)?),
+            account => account,
         };
+        let identity =
+            identity(&self.host.state).map_err(|_| BrowserPeerRefusal::ResourceUnavailable)?;
+        let key =
+            LocalKey::generate_native().map_err(|_| BrowserPeerRefusal::ResourceUnavailable)?;
+        let node_wg = key.public_key_array();
+        let prepared = Prepared {
+            grant: Grant {
+                person: request.person,
+                session: request.session,
+                opens: request.opens,
+                account,
+                login: request.login,
+                browser_wg,
+                binding: Binding {
+                    browser_wg,
+                    node_wg,
+                    target_host_id: request.target_host.into_bytes(),
+                    pair_token,
+                },
+                browser_ipv4: request.browser_ipv4.octets(),
+                node_ipv4: request.node_ipv4.octets(),
+            },
+            key,
+            identity,
+        };
+        if request.opens {
+            Ok(Begin::Shell(Box::new(prepared)))
+        } else {
+            Ok(Begin::Linked(self.link(prepared)))
+        }
+    }
+
+    /// Start opening `prepared`'s shell off the loop, holding its link slot until it finishes.
+    ///
+    /// At [`OPEN_BOUND`] the call is answered `resource_unavailable` and the open is marked
+    /// cancelled, but nothing is dropped mid-spawn: the task keeps running, and when it
+    /// finishes, [`Peers::finish`] ends the shell it made. A launch that never binds its socket
+    /// is bounded by the launch's own deadline, whose drop kills and reaps it.
+    fn spawn_open(&mut self, call: u32, prepared: Box<Prepared>) {
+        let session = prepared.grant.session;
+        self.pending_opens.insert(
+            session,
+            PendingOpen {
+                call: Some(call),
+                cancelled: false,
+            },
+        );
+        let host = Arc::clone(&self.host);
+        let rendezvous = crate::sessions::rendezvous(&host.state, session.into_bytes());
+        let expired = self.expired_tx.clone();
+        let task = self.opens.spawn(async move {
+            // One deadline for the open and its read-back, so the answer still leaves within
+            // `OPEN_BOUND`, ahead of the coordinator's own bound.
+            let deadline = tokio::time::Instant::now() + OPEN_BOUND;
+            let open = open_shell(host, prepared);
+            tokio::pin!(open);
+            let finished = tokio::select! {
+                opened = &mut open => Some(opened),
+                () = tokio::time::sleep_until(deadline) => None,
+            };
+            let (opened, observed) = if let Some(opened) = finished {
+                // Read the new shim's identity back off the loop, in what is left of the
+                // bound, so the loop can list it in the census before the answer (see
+                // `Peers::opened`). A shell that cannot be read back is not answered as
+                // opened: [`Peers::finish`] ends it, because a shell the census never lists
+                // would have its row closed as gone while it still ran.
+                let observed = if opened.is_ok() {
+                    tokio::time::timeout_at(
+                        deadline,
+                        crate::sessions::observe(rendezvous, session.into_bytes()),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                } else {
+                    None
+                };
+                (opened, observed)
+            } else {
+                // Room is reserved: at most `MAX_LINKS` opens are pending.
+                let _ = expired.send(session).await;
+                // The open is already answered and its shell will be ended: no read-back.
+                (open.await, None)
+            };
+            OpenStep::Done {
+                session,
+                opened,
+                observed,
+            }
+        });
+        self.open_tasks.insert(task.id(), session);
+    }
+
+    /// `terminal.end(session)` from the coordinator: an open of that session that is still
+    /// running is marked cancelled, so the shell it makes is ended at once and no link is made
+    /// (plan r7 section 1). The daemon marks it before it checks its own ending lane, so a full
+    /// lane never leaves the shell running untracked. Returns whether an open was marked.
+    pub(crate) fn cancel_open(&mut self, session: Uuid) -> bool {
+        if let Some(pending) = self.pending_opens.get_mut(&session) {
+            pending.cancelled = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The next control message the browser links want sent: a datagram for the coordinator,
+    /// or the answer to a `browser_peer.open` whose shell finished, failed or passed
+    /// [`OPEN_BOUND`].
+    pub(crate) async fn next_message(&mut self) -> Option<Message> {
+        loop {
+            tokio::select! {
+                outbound = self.outbound_rx.recv() => {
+                    return outbound.map(|(link, bytes)| Message::BrowserPeer(link, bytes));
+                }
+                Some(session) = self.expired_rx.recv() => {
+                    if let Some(pending) = self.pending_opens.get_mut(&session)
+                        && let Some(call) = pending.call.take()
+                    {
+                        pending.cancelled = true;
+                        return Some(Message::Result(
+                            0,
+                            call,
+                            false,
+                            BrowserPeerRefusal::ResourceUnavailable.json(),
+                        ));
+                    }
+                }
+                Some(joined) = self.opens.join_next_with_id(), if !self.opens.is_empty() => {
+                    if let Some(message) = self.finish(joined) {
+                        return Some(message);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Settle one finished task of the open set, and return the call's answer if one is due.
+    ///
+    /// The pending entry goes on every outcome. A cancelled open makes no link and its shell
+    /// is ended off the loop; a refused one answers its reason; a successful one becomes a
+    /// link and answers `{link, node_wg, session, account}`.
+    fn finish(
+        &mut self,
+        joined: Result<(tokio::task::Id, OpenStep), tokio::task::JoinError>,
+    ) -> Option<Message> {
+        let (session, opened, observed) = match joined {
+            Ok((
+                id,
+                OpenStep::Done {
+                    session,
+                    opened,
+                    observed,
+                },
+            )) => {
+                self.open_tasks.remove(&id);
+                (session, opened, observed)
+            }
+            Ok((_, OpenStep::Ended)) => return None,
+            // A task that failed may have started a shell before it did: end it to be sure.
+            Err(error) => (
+                self.open_tasks.remove(&error.id())?,
+                Err(BrowserPeerRefusal::ResourceUnavailable),
+                None,
+            ),
+        };
+        let pending = self.pending_opens.remove(&session)?;
+        let refused = |call: u32, refusal: BrowserPeerRefusal| {
+            Message::Result(0, call, false, refusal.json())
+        };
+        match opened {
+            Ok(prepared) if !pending.cancelled => match (pending.call, observed) {
+                (Some(call), Some(observed)) => {
+                    self.opened.push(observed);
+                    Some(Message::Result(0, call, true, self.link(*prepared)))
+                }
+                // The shell started but could not be read back in time: the census could not
+                // list it, so it is ended and the open refused as a busy device's would be.
+                (Some(call), None) => {
+                    self.end_shell(session);
+                    Some(refused(call, BrowserPeerRefusal::ResourceUnavailable))
+                }
+                // Cannot happen: only a cancel takes the call. Fail closed all the same.
+                (None, _) => {
+                    self.end_shell(session);
+                    None
+                }
+            },
+            Err(refusal) if !pending.cancelled => pending.call.map(|call| refused(call, refusal)),
+            _ => {
+                self.end_shell(session);
+                pending
+                    .call
+                    .map(|call| refused(call, BrowserPeerRefusal::ResourceUnavailable))
+            }
+        }
+    }
+
+    /// End `session`'s shell off the loop, within the daemon's terminal end bound. A session
+    /// that never got a shell answers "not found" at once.
+    fn end_shell(&mut self, session: Uuid) {
+        #[cfg(test)]
+        self.host
+            .ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(session);
+        let path = crate::sessions::rendezvous(&self.host.state, session.into_bytes());
+        self.opens.spawn(async move {
+            let _ = tokio::time::timeout(
+                crate::daemon::TERMINAL_END_TIMEOUT,
+                crate::sessions::end_terminal(path, session.into_bytes()),
+            )
+            .await;
+            OpenStep::Ended
+        });
+    }
+
+    /// Mint a link for `prepared`, start its task, and return the coordinator's answer:
+    /// `{link, node_wg}`, plus `session` and `account` for a link whose shell this device
+    /// opened. The caller has already reserved the slot.
+    fn link(&mut self, prepared: Prepared) -> Vec<u8> {
+        let Prepared {
+            grant,
+            key,
+            identity,
+        } = prepared;
+        let node_wg = grant.binding.node_wg;
+        let opened = grant.opens.then(|| (grant.session, grant.account.clone()));
         let link = loop {
             let candidate = rand_u32();
             if candidate != 0 && !self.links.contains_key(&candidate) {
@@ -262,14 +755,19 @@ impl Peers {
                 // The kind only: nothing the browser sent and no key material is logged.
                 infraternal_plugin_api::log_line!("Browser mesh link ended: {:?}", error.kind());
             }
-            // Tell the coordinator at once (an empty datagram), so it unlinks the relay pair and
-            // the browser falls back instead of waiting for an answer that never comes.
+            // Tell the coordinator at once (an empty datagram), so it unlinks the relay pair
+            // and the browser's window shows the private retry instead of waiting.
             let _ = ended.send((link, Vec::new())).await;
         });
-        Ok(serde_json::to_vec(&serde_json::json!({
+        let mut reply = serde_json::json!({
             "link": link,
             "node_wg": BASE64.encode(node_wg),
-        }))?)
+        });
+        if let Some((session, account)) = opened {
+            reply["session"] = serde_json::json!(session);
+            reply["account"] = serde_json::json!(account);
+        }
+        serde_json::to_vec(&reply).unwrap_or_default()
     }
 
     /// Answer `browser_peer.close`: end the link the coordinator names (its browser left, signed
@@ -298,14 +796,56 @@ impl Peers {
             return;
         };
         DATAGRAMS.fetch_add(1, Ordering::Relaxed);
-        if sender.try_send(bytes.to_vec()).is_err() {
-            self.links.remove(&link);
+        let Err(error) = sender.try_send(bytes.to_vec()) else {
+            return;
+        };
+        self.links.remove(&link);
+        if matches!(error, mpsc::error::TrySendError::Full(_)) {
+            // Never wait here: this runs on the leg-B loop, and waiting for one link would stall
+            // every other link and the control stream. Dropping the link frees its slot, and its
+            // task tells the coordinator (an empty datagram) once it sees the queue close. A
+            // closed queue is a link whose task already ended and said so; it is only forgotten.
+            OVERFLOWED_LINKS.fetch_add(1, Ordering::Relaxed);
+            // Counts only: nothing the browser sent and no key material is logged. One line per
+            // link at most, since the link is gone after it.
+            infraternal_plugin_api::log_line!(
+                "Browser mesh link dropped: {LINK_QUEUE} datagrams already queued"
+            );
         }
     }
 
-    /// The next datagram a link wants sent to the coordinator.
+    /// The next datagram a link wants sent to the coordinator (tests read datagrams alone; the
+    /// daemon reads [`Peers::next_message`]).
+    #[cfg(test)]
     pub(crate) async fn next_outbound(&mut self) -> Option<(u32, Vec<u8>)> {
         self.outbound_rx.recv().await
+    }
+}
+
+/// Open the shell `prepared`'s grant names, under this device's checks (component admission,
+/// the account exists and the rules allow it, an ended shell never reopens), and hand the
+/// prepared link back for [`Peers::finish`].
+fn open_shell(
+    host: Arc<Host>,
+    prepared: Box<Prepared>,
+) -> impl Future<Output = Result<Box<Prepared>, BrowserPeerRefusal>> + Send {
+    // Copied out first so the future holds no borrow of `prepared` across an await.
+    let (person, session) = (prepared.grant.person, prepared.grant.session);
+    let (account, login) = (prepared.grant.account.clone(), prepared.grant.login.clone());
+    async move {
+        #[cfg(test)]
+        if let Some(opener) = host.opener.clone() {
+            opener(session)
+                .await
+                .map_err(|error| BrowserPeerRefusal::of_error(&error))?;
+            return Ok(prepared);
+        }
+        let (cols, rows) = DEFAULT_SIZE;
+        host.terminals
+            .open_for_browser(person, session, account, login, cols, rows)
+            .await
+            .map_err(|error| BrowserPeerRefusal::of_error(&error))?;
+        Ok(prepared)
     }
 }
 
@@ -675,9 +1215,9 @@ impl Tunnel {
                 action_id,
                 input_json,
             } if self.welcomed => {
-                // A shell this node cannot open ends the link without an answer, so the
-                // browser falls back to the server path and opens it there (D422).
-                let (ok, json) = self.call(action_id, input_json).await?;
+                // Every call gets an answer, a refusal included: there is no other path to
+                // fall back to, so the window shows the refusal instead (D422 as amended).
+                let (ok, json) = self.call(action_id, input_json);
                 self.send_control(&Frame::Result {
                     call_id,
                     ok,
@@ -720,67 +1260,52 @@ impl Tunnel {
         Ok(())
     }
 
-    /// Answer one action call: only `ssh.session.open` for this host, once, with the grant's
-    /// session. An open grant starts the shell; an attach grant only finds it running (as a
-    /// signed `TerminalAttach` permission does), so an attach lease can never start a shell.
-    /// The reply never says why a call was refused beyond "unavailable".
+    /// Answer one action call: only `ssh.session.open` for this host, with the grant's session.
     ///
-    /// # Errors
-    /// When this node cannot open the granted shell (for example the account it must run as does
-    /// not exist here, and a direct open never falls back to another account), or an attach finds
-    /// no live shell, the link ends instead of answering: the browser's connection then falls
-    /// back to the server path, which handles the shell its own way (D422). An answer would show
-    /// the person a refusal instead.
-    async fn call(&mut self, action: &str, input: &[u8]) -> io::Result<(bool, Vec<u8>)> {
+    /// The tunnel never starts a shell. An opening grant's shell was opened at
+    /// `browser_peer.open`, before the lease was answered (plan r5 section 1); an attach
+    /// grant's shell must already run. Either way the call only checks that the shell is still
+    /// live, and answers `{"session_id", "account"}`.
+    ///
+    /// A refusal is an answer, never a dropped link: a session that is gone for good
+    /// (`NotFound`: no socket, or it ended) answers `session_gone`, so the window shows
+    /// "Session ended"; any other failure answers `unavailable`, which the window retries
+    /// privately. Any other action, or another host, answers `unavailable`. No session row is
+    /// touched here.
+    fn call(&mut self, action: &str, input: &[u8]) -> (bool, Vec<u8>) {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Open {
             host_id: Uuid,
         }
-        let unavailable = || {
-            Ok((
+        let refused = |reason: &str| {
+            (
                 false,
-                br#"{"error":"unavailable","reason":"unavailable"}"#.to_vec(),
-            ))
+                format!(r#"{{"error":"{reason}","reason":"{reason}"}}"#).into_bytes(),
+            )
         };
         if action != "ssh.session.open" {
-            return unavailable();
+            return refused("unavailable");
         }
         let Ok(open) = serde_json::from_slice::<Open>(input) else {
-            return unavailable();
+            return refused("unavailable");
         };
         if open.host_id.into_bytes() != self.grant.binding.target_host_id {
-            return unavailable();
+            return refused("unavailable");
         }
-        if !self.opened {
-            let (cols, rows) = DEFAULT_SIZE;
-            let ready = if self.grant.opens {
-                self.host
-                    .terminals
-                    .open_for_browser(
-                        self.grant.person,
-                        self.grant.session,
-                        self.grant.account.clone(),
-                        self.grant.login.clone(),
-                        cols,
-                        rows,
-                    )
-                    .await
-            } else {
-                self.host.terminals.attach_for_browser(self.grant.session)
-            };
-            if ready.is_err() {
-                return Err(io::Error::other(
-                    "this node cannot open the granted shell; the browser uses the server path",
-                ));
+        // The shell may have ended between the lease and this call.
+        match self.host.terminals.attach_for_browser(self.grant.session) {
+            Ok(()) => self.opened = true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return refused("session_gone");
             }
-            self.opened = true;
+            Err(_) => return refused("unavailable"),
         }
         let mut reply = serde_json::json!({ "session_id": self.grant.session });
         if let Some(account) = &self.grant.account {
             reply["account"] = serde_json::Value::String(account.clone());
         }
-        Ok((true, serde_json::to_vec(&reply).unwrap_or_default()))
+        (true, serde_json::to_vec(&reply).unwrap_or_default())
     }
 
     /// Route one frame of a terminal stream: `AttachTerm` starts the relay for the grant's
@@ -830,6 +1355,10 @@ impl Tunnel {
         frames_tx
             .try_send(raw.to_vec())
             .map_err(|_| io::Error::other("terminal queue"))?;
+        // The tunnel holds the only strong sender while this stream is current. The relay task
+        // keeps a weak one, so it can tell whether the tunnel already ended the stream (the
+        // browser's Close, a 1011, or a newer attach) before it reports a failure.
+        let current = frames_tx.downgrade();
         self.terminal = Some((stream, frames_tx));
         let writer = crate::node_terminals::writer_id(&self.grant.browser_wg, self.grant.session);
         let channel = TunnelChannel {
@@ -861,6 +1390,21 @@ impl Tunnel {
                     "Browser mesh terminal ended: {:?}",
                     error.kind()
                 );
+                // A relay that fails (its shim died mid-stream, or vanished before it greeted)
+                // queues no Close of its own, and the link stays up for the next attach, so
+                // without this the browser would wait on a dead stream until it next typed.
+                // Tell it now, with the Close the daemon's stream table sends for the same
+                // failure. A relay that ends cleanly has already sent its own final frames.
+                // A stream the tunnel already ended gets nothing more: the browser closed it,
+                // a 1011 ended it, or a newer attach replaced it, and dropping the relay's
+                // input also ends the relay with an error.
+                let still_current = current.upgrade().is_some();
+                if still_current
+                    && let Ok(close) = close_frame(TERMINAL_FAILED_CODE, TERMINAL_FAILED_REASON)
+                {
+                    // Best effort: a link that already ended has nobody left to tell.
+                    let _ = channel.write(&close).await;
+                }
             }
         });
         Ok(())

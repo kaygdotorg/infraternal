@@ -565,7 +565,8 @@ async fn an_attach_is_checked_against_the_accounts_the_shell_runs_as() {
 /// A browser mesh link that opens a new shell records the account it runs as, exactly as a
 /// signed open does, so the same person can attach it again (a mesh wake) when their rules
 /// allow only named accounts (#580). Without the record the attach read an unknown account,
-/// which only any-account allows, and was refused.
+/// which only any-account allows, and was refused. Nothing is recorded before the device
+/// opened the shell (#893).
 #[cfg(feature = "ssh")]
 #[tokio::test]
 async fn a_mesh_open_records_its_account_so_a_named_account_person_can_reattach() {
@@ -582,40 +583,216 @@ async fn a_mesh_open_records_its_account_so_a_named_account_person_can_reattach(
         .await
         .unwrap();
     let person = fixture.person.to_string();
-    let opened = browser_terminal(
-        &fixture.state,
-        &person,
-        &crate::auth::hash(TOKEN),
-        fixture.host,
-        None,
-    )
-    .await
-    .unwrap();
+    let hash = crate::auth::hash(TOKEN);
+    let opened = browser_terminal(&fixture.state, &person, &hash, fixture.host, None)
+        .await
+        .unwrap();
     assert!(opened.opens);
     assert_eq!(opened.account.as_deref(), Some("kayg"));
     let ends = fixture.hosts.grant_keys().ends();
     assert_eq!(
         ends.shell_account(opened.session).await,
-        Ok(Some(Some("kayg".to_owned()))),
-        "the new shell's account is on record"
+        Ok(None),
+        "nothing is on record before the device opened the shell"
     );
-    // The node's census has reported the shell, which places it on this machine.
-    sqlx::query("UPDATE terminal_sessions SET remote_host_id=? WHERE id=?")
-        .bind(fixture.host.as_bytes().as_slice())
-        .bind(opened.session.as_bytes().as_slice())
-        .execute(&fixture.pool)
-        .await
-        .unwrap();
-    let attached = browser_terminal(
+    assert_eq!(fixture.rows().await, 0);
+    // The device opened it as another account than the one asked for: refused, no record.
+    assert_eq!(
+        record_browser_open(
+            &fixture.state,
+            &person,
+            &hash,
+            fixture.host,
+            &opened,
+            "root"
+        )
+        .await,
+        Err(GrantRefusal::Permission)
+    );
+    assert_eq!(ends.shell_account(opened.session).await, Ok(None));
+    record_browser_open(
         &fixture.state,
         &person,
-        &crate::auth::hash(TOKEN),
+        &hash,
         fixture.host,
-        Some(opened.session),
+        &opened,
+        "kayg",
     )
     .await
     .unwrap();
+    assert_eq!(
+        ends.shell_account(opened.session).await,
+        Ok(Some(Some("kayg".to_owned()))),
+        "the new shell's account is on record"
+    );
+    let session = opened.session;
+    drop(opened);
+    // The node's census has reported the shell, which places it on this machine.
+    sqlx::query("UPDATE terminal_sessions SET remote_host_id=? WHERE id=?")
+        .bind(fixture.host.as_bytes().as_slice())
+        .bind(session.as_bytes().as_slice())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let attached = browser_terminal(&fixture.state, &person, &hash, fixture.host, Some(session))
+        .await
+        .unwrap();
     assert!(!attached.opens, "a wake attaches, it never opens again");
-    assert_eq!(attached.session, opened.session);
+    assert_eq!(attached.session, session);
     assert_eq!(attached.account.as_deref(), Some("kayg"));
+}
+
+/// Add a rootless device of the fixture's person, whose new shells have no preferred account
+/// (only the device knows its execution account), and make `kind` and `account` the person's
+/// only login rule (`"any", None` or `"named", Some("other")`).
+async fn rootless_device(fixture: &Fixture, kind: &str, account: Option<&str>) -> Uuid {
+    let device = Uuid::new_v4();
+    add_host(&fixture.pool, device, fixture.person, "rootless").await;
+    sqlx::query("DELETE FROM login_rules WHERE subject=?")
+        .bind(fixture.person.to_string())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO login_rules (subject, account_kind, account, host_id, created_at) VALUES (?, ?, ?, NULL, unixepoch())")
+        .bind(fixture.person.to_string())
+        .bind(kind)
+        .bind(account)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    device
+}
+
+/// The terminal rows of every account and device.
+async fn all_rows(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM terminal_sessions")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// An any-account person's mesh open with no preferred account records the account the
+/// device reports, so no browser open ever records an unknown account (#893 plan r5 §1).
+#[tokio::test]
+async fn an_any_account_mesh_open_records_the_account_the_device_reports() {
+    let fixture = Fixture::new().await;
+    let device = rootless_device(&fixture, "any", None).await;
+    let person = fixture.person.to_string();
+    let hash = crate::auth::hash(TOKEN);
+    let opened = browser_terminal(&fixture.state, &person, &hash, device, None)
+        .await
+        .unwrap();
+    assert!(opened.opens);
+    assert_eq!(opened.account, None, "only the device knows the account");
+    assert_eq!(all_rows(&fixture.pool).await, 0);
+    record_browser_open(&fixture.state, &person, &hash, device, &opened, "alice")
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .hosts
+            .grant_keys()
+            .ends()
+            .shell_account(opened.session)
+            .await,
+        Ok(Some(Some("alice".to_owned())))
+    );
+    assert_eq!(all_rows(&fixture.pool).await, 1);
+}
+
+/// A named-account person's new shell with no preferred account: `session.permit` still
+/// refuses it (it cannot learn the account), the mesh lease lets the device resolve it, and
+/// the coordinator refuses an account the rules do not allow (#893 plan r4 §3).
+#[tokio::test]
+async fn a_shell_with_no_known_account_is_refused_by_permit_and_checked_after_the_device() {
+    let fixture = Fixture::new().await;
+    let device = rootless_device(&fixture, "named", Some("other")).await;
+    let person = fixture.person.to_string();
+    let hash = crate::auth::hash(TOKEN);
+    assert_eq!(
+        terminal_grant(
+            &fixture.state,
+            &person,
+            &hash,
+            device,
+            None,
+            NewShellAccount::NeedsAnyAccount,
+        )
+        .await
+        .map(|(_, account, _)| account),
+        Err(GrantRefusal::Other(unavailable())),
+        "session.permit keeps its refusal"
+    );
+    let opened = browser_terminal(&fixture.state, &person, &hash, device, None)
+        .await
+        .unwrap();
+    assert!(opened.opens);
+    assert_eq!(opened.account, None);
+    assert_eq!(
+        record_browser_open(&fixture.state, &person, &hash, device, &opened, "root").await,
+        Err(GrantRefusal::Permission),
+        "an account outside the rules is refused by the coordinator"
+    );
+    assert_eq!(all_rows(&fixture.pool).await, 0);
+    record_browser_open(&fixture.state, &person, &hash, device, &opened, "other")
+        .await
+        .unwrap();
+    assert_eq!(all_rows(&fixture.pool).await, 1);
+}
+
+/// An attach says why it was refused, so the window can stop asking (#893 plan r3, r5 §2):
+/// an unknown or ended session is gone, a shell with no recorded account is unconfirmed for
+/// a named-account person, and a recorded account the rules no longer allow is permission.
+#[tokio::test]
+async fn a_refused_mesh_attach_says_why() {
+    let fixture = Fixture::new().await;
+    fixture.unlock();
+    let person = fixture.person.to_string();
+    let hash = crate::auth::hash(TOKEN);
+    let attach =
+        |session| browser_terminal(&fixture.state, &person, &hash, fixture.host, Some(session));
+    assert_eq!(
+        attach(Uuid::new_v4()).await.err(),
+        Some(GrantRefusal::SessionGone),
+        "a session this person never had"
+    );
+    let opened = fixture.ask(fixture.host, None).await.unwrap();
+    let session = Uuid::parse_str(opened["session_id"].as_str().unwrap()).unwrap();
+    sqlx::query("UPDATE terminal_sessions SET remote_host_id=? WHERE id=?")
+        .bind(fixture.host.as_bytes().as_slice())
+        .bind(session.as_bytes().as_slice())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM login_rules WHERE subject=?")
+        .bind(fixture.person.to_string())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO login_rules (subject, account_kind, account, host_id, created_at) VALUES (?, 'named', 'other', NULL, unixepoch())")
+        .bind(fixture.person.to_string())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE node_shells SET account=NULL WHERE session=?")
+        .bind(session.as_bytes().as_slice())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        attach(session).await.err(),
+        Some(GrantRefusal::AccountUnconfirmed)
+    );
+    sqlx::query("UPDATE node_shells SET account='gone-account' WHERE session=?")
+        .bind(session.as_bytes().as_slice())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(attach(session).await.err(), Some(GrantRefusal::Permission));
+    sqlx::query("UPDATE terminal_sessions SET closed_at=unixepoch() WHERE id=?")
+        .bind(session.as_bytes().as_slice())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(attach(session).await.err(), Some(GrantRefusal::SessionGone));
 }

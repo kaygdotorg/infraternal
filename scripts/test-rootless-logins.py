@@ -83,13 +83,9 @@ def main():
         state = root / 'probe'
         state.mkdir(mode=0o700)
         client = Binary(binary, state)
-        probe = control(client, 3, 'terminal.open',
-                                   dict(uid=os.geteuid(), cols=80, rows=24, readiness=True))
-        select_terminal(client, probe['session_id'])
-        client.input(b'\n')
-        client.until(b'infraternal-ready')
-        client.wait_event('terminal.exited')
-        detach(client)
+        # The device runs its fixed readiness command and reads its output itself; the
+        # link learns one word (D422 as amended, D491, #893).
+        assert control(client, 3, 'terminal.readiness', dict(uid=os.geteuid())) == dict(ok=True)
         assert not marker.exists(), 'terminal or readiness attempted su authentication'
         assert control(client, 4, 'terminal.login.revoke', dict(person=str(person)))['revoked']
         control(client, 5, 'terminal.login.prepare', values, expected=False)

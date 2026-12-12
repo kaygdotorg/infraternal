@@ -69,7 +69,7 @@ const KEY_REPAINT_GRACE: std::time::Duration = std::time::Duration::from_millis(
 /// Explicit session ends wait for shell exit without borrowing launch or renewal capacity.
 const MAX_ENDING_TERMINALS: usize = 4;
 /// Bound a hung shim handshake or exit so it cannot hold an end slot indefinitely.
-const TERMINAL_END_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+pub(crate) const TERMINAL_END_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// Wait for a relay operation while its active repaint still has time to finish.
 ///
@@ -212,6 +212,9 @@ fn output_waiting_for_key_repaint(
         || (unreturned > 0 && (output.bulk_starved() || unreturned >= relay::KEY_REPAINT_BACKLOG))
 }
 
+/// The device-side readiness check a fresh install answers in one word (#893).
+#[path = "daemon_device_readiness.rs"]
+mod device_readiness;
 #[path = "session_commands.rs"]
 mod session_commands;
 #[path = "terminal_events.rs"]
@@ -301,6 +304,47 @@ struct Open {
 }
 
 pub(crate) use crate::daemon_writer::hello_capabilities;
+
+/// Whether a server link may attach a terminal stream. Always `false` (D422 as amended
+/// 2026-12-11, D491, #893): the server never reads a terminal, so the channel loop answers
+/// every `AttachTerm` with 4409 "no private path".
+///
+/// This is not a setting and must never become `true`. It exists only so the old relay arm
+/// behind it stays compiled, with the helpers only it uses, until the #893 sweep lane deletes
+/// them together with their tests; deleting them here would have pulled the shared command
+/// queue and writer bookkeeping into the cut.
+const SERVER_LINK_TERMINALS: bool = false;
+
+// The gate is off in every build, checked by the compiler rather than a test run (#893).
+// `daemon_no_private_path_tests` proves the runtime half: an `AttachTerm` still gets 4409.
+const _: () = assert!(!SERVER_LINK_TERMINALS);
+
+/// Whether every server link, the embedded `--fd` agent included, also serves browser mesh
+/// peers. Only the test-only `test-only-fd-browser-peers` feature sets it (#893): it opens the
+/// D436 boundary so the real-binary terminal oracles can reach a shell over the private path,
+/// through the test stand-in browser in `infraternal-test-support` (`fd_browser_peer`). Every
+/// shipped build has it `false`: a build without debug assertions does not compile with the feature
+/// (`lib.rs`), and the static release gate refuses a server image holding
+/// `FD_BROWSER_PEERS_MARKER`.
+#[cfg(all(feature = "remote", target_os = "linux"))]
+const FD_BROWSER_PEERS_FOR_TESTS: bool = cfg!(feature = "test-only-fd-browser-peers");
+
+/// The bytes scripts/release/check-production-trust.py looks for. The link loop reads them
+/// through `black_box` in every build with `test-only-fd-browser-peers`, so the linker keeps
+/// them and the static server gate refuses such an image. A backstop only: such a build is
+/// already debug-only (`lib.rs`). The verify row for the stand-in browser oracles checks that
+/// the bytes are in the debug binary it ran.
+#[cfg(all(
+    feature = "remote",
+    target_os = "linux",
+    feature = "test-only-fd-browser-peers"
+))]
+static FD_BROWSER_PEERS_MARKER: [u8; 41] = *b"infraternal-test-only-fd-browser-peers-v1";
+
+/// The answer to `terminal.open` and `terminal.startup` from a server link: the shell the
+/// server asks for is never started, and its startup lines are never read (D422, D491).
+const NO_PRIVATE_PATH_JSON: &[u8] = br#"{"error":"no_private_path"}"#;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 /// The trusted server's request to revoke one person's host logins (`terminal.login.revoke`).
@@ -465,6 +509,24 @@ mod image_tests {
         assert!(matches!(*manager.get().unwrap(), Manager::System));
     }
 
+    /// Browser shells on an anonymous root link take the login cell, so they detect the
+    /// real backend instead of inheriting the link's `Detached`, and share that one
+    /// detection with `terminal.login.prepare` (#893).
+    #[tokio::test]
+    async fn anonymous_root_browser_shells_share_the_undetected_login_cell() {
+        let mut slot = anonymous_login_manager(true);
+        let browser = login_manager(&mut slot);
+        assert!(
+            browser.get().is_none(),
+            "anonymous root browser shells were handed a preset login backend"
+        );
+        let prepare = login_manager(&mut slot);
+        assert!(Arc::ptr_eq(&browser, &prepare));
+        let backend = *prepare.get_or_init(|| async { Manager::System }).await;
+        assert!(matches!(backend, Manager::System));
+        assert!(matches!(*browser.get().unwrap(), Manager::System));
+    }
+
     #[tokio::test]
     async fn anonymous_image_reuses_rootless_context_without_backend_probe() {
         let mut initial = anonymous_login_manager(false);
@@ -515,7 +577,7 @@ struct OpenTask {
 /// Public reason for a failed terminal open. A rootless host's refused login is a fact the person can act on, so it
 /// is named instead of reading as a malformed request (#327). Every other `PermissionDenied` (a revoked person, a
 /// worker owned by another account) stays `Invalid`, so root hosts answer exactly as before.
-fn open_refusal(error: &io::Error) -> infraternal_plugin_api::admission::OpenRefusal {
+pub(crate) fn open_refusal(error: &io::Error) -> infraternal_plugin_api::admission::OpenRefusal {
     use crate::logins::RootlessRefusal;
     use infraternal_plugin_api::admission::OpenRefusal;
     if crate::logins::NoSystemd::of(error) {
@@ -1006,6 +1068,10 @@ pub async fn open_mesh_ssh_shell(
 /// The signed permission stands in for the server's request as the positive
 /// authority for this person; it never clears a pending or saved refusal. A
 /// `None` account is the infraternal agent's own, as on the server path.
+///
+/// `manager` is the login backend detection to use. Callers pass one they share (a browser
+/// link passes the cell its channel loop warmed), so an open never probes the backend twice
+/// (#893: the first private-path shell used to run a second probe of its own).
 /// # Errors
 /// Returns the same refusals as a server terminal open, and refuses a host that
 /// cannot open the shell under the permitted id.
@@ -1013,6 +1079,7 @@ pub async fn open_mesh_ssh_shell(
 pub(crate) async fn open_direct_shell(
     exe: &std::path::Path,
     state: &std::path::Path,
+    manager: &tokio::sync::OnceCell<Manager>,
     person: uuid::Uuid,
     account: Option<String>,
     grant: infraternal_plugin_api::login_access::LoginGrant,
@@ -1020,11 +1087,10 @@ pub(crate) async fn open_direct_shell(
     cols: u16,
     rows: u16,
 ) -> io::Result<()> {
-    static MANAGER: tokio::sync::OnceCell<Manager> = tokio::sync::OnceCell::const_new();
     if cols == 0 || rows == 0 || usize::from(cols) * usize::from(rows) > 200_000 {
         return Err(sessions::invalid("invalid terminal dimensions"));
     }
-    let manager = Manager::resolve(&MANAGER).await;
+    let manager = Manager::resolve(manager).await;
     let input = Open {
         person: Some(person),
         account,
@@ -1164,13 +1230,18 @@ async fn open_requested(
             && endpoint.is_none()
             && !nix::unistd::Uid::effective().is_root()
         {
-            // A rootless login reserves its own id, and direct sessions run on
-            // root hosts only, so a named id here is a refusal, not a guess.
-            if input.session_id.is_some() {
-                return Err(io::ErrorKind::Unsupported.into());
-            }
+            // A rootless login reserves the id it is given (a direct or browser mesh open
+            // names one, #893) or a fresh one. A named id that already has a socket or a
+            // reservation is refused, never reused.
             crate::rootless_sessions::launch(
-                exe, state, manager, person, uid, input.cols, input.rows,
+                exe,
+                state,
+                manager,
+                person,
+                uid,
+                input.cols,
+                input.rows,
+                input.session_id,
             )
             .await?
         } else {
@@ -1616,6 +1687,13 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
             | plugins
                 .as_ref()
                 .map_or(0, |plugins| plugins.wire_capabilities(socket))
+            // The Hello claims the device-side readiness check exactly where this loop answers
+            // it: a loop with a node registry (#893). A registry-less reattach does not.
+            | if plugins.is_some() {
+                crate::daemon_writer::DEVICE_READINESS
+            } else {
+                0
+            }
     };
     let running = std::env::current_exe()?;
     // An anonymous shim must execute directly. Root retains first-use host
@@ -1647,15 +1725,41 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
         Some(manager.clone())
     };
     let retirements = sessions::SessionEvents::new(&state)?;
-    // Browser mesh peers end only on an enrolled remote host's authenticated leg B (#580). The
-    // embedded agent never serves them: the server's own host stays on the server path until
-    // the owner settles D427. Boxed so the loop's future does not grow by the table.
+    // Browser mesh peers end only on an enrolled device's authenticated leg B (#580). The
+    // embedded agent does not serve them yet: the server's own device has no private terminal
+    // path until it runs a separate infraternal agent (D436, #893), and the coordinator says
+    // "no private route" for it. Boxed so the loop's future does not grow by the table.
+    // The one exception is a debug test build with `test-only-fd-browser-peers`
+    // ([`FD_BROWSER_PEERS_FOR_TESTS`]), where the embedded link serves them too.
+    #[cfg(all(
+        feature = "remote",
+        target_os = "linux",
+        feature = "test-only-fd-browser-peers"
+    ))]
+    std::hint::black_box(&FD_BROWSER_PEERS_MARKER);
     #[cfg(all(feature = "remote", target_os = "linux"))]
-    let mut browser_peers = (!SESSION_ONLY && execution_uid.is_some()).then(|| {
-        Box::new(crate::browser_peers::Peers::new(
-            crate::browser_peers::Host::new(state.clone(), exe.clone(), plugins.clone()),
-        ))
-    });
+    let mut browser_peers =
+        (!SESSION_ONLY && (execution_uid.is_some() || FD_BROWSER_PEERS_FOR_TESTS)).then(|| {
+            Box::new(crate::browser_peers::Peers::new(
+                // The login cell, not the link's own: on an anonymous root link the link
+                // cell is fixed to `Detached`, but browser shells must still detect the real
+                // login backend, exactly as `terminal.login.prepare` does (#893).
+                crate::browser_peers::Host::sharing_manager(
+                    state.clone(),
+                    exe.clone(),
+                    plugins.clone(),
+                    login_manager(&mut login_manager_slot),
+                ),
+            ))
+        });
+    // The Hello claims browser mesh peers exactly where this loop serves them, so the
+    // coordinator never leases a private terminal to a link that cannot end it (#893).
+    #[cfg(all(feature = "remote", target_os = "linux"))]
+    let wire_caps = if browser_peers.is_some() {
+        wire_caps | crate::daemon_writer::BROWSER_PEER
+    } else {
+        wire_caps
+    };
     let mut registry = crate::lifecycle::Registry::default();
     let original_id = if SESSION_ONLY {
         let session = original.ok_or_else(|| sessions::invalid("original session required"))?;
@@ -1706,7 +1810,7 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
         }
         let mut streams: HashMap<u32, Stream> = HashMap::new();
         let mut jobs: JoinSet<(u32, io::Result<()>)> = JoinSet::new();
-        let mut renewals = JoinSet::new();
+        let mut renewals: JoinSet<(u32, io::Result<Vec<u8>>)> = JoinSet::new();
         let mut terminal_ends = JoinSet::new();
         // A root upgrade's `privilege.*` calls have their own small lane, so
         // a stuck relay can never hold up certificate renewal or terminal
@@ -1722,6 +1826,8 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
             u32,
             Result<Opened, infraternal_plugin_api::admission::OpenRefusal>,
         )> = JoinSet::new();
+        // Device-side readiness checks for a fresh install (#893): call id and reply JSON.
+        let mut readiness_checks: JoinSet<(u32, Vec<u8>)> = JoinSet::new();
         loop {
             // One selected source emits at most two replies. The sole producer
             // cannot lose this capacity while polling a branch. Deferring the
@@ -1794,19 +1900,35 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                         let _ = control.try_send(Message::RelayWake(wake));
                     }
                 }
+                // Browser-peer datagrams and the answers to shell opens that finished off this
+                // loop. A stuck open never sits here: it runs in the peers' own bounded task set.
                 outbound = async {
                     #[cfg(all(feature = "remote", target_os = "linux"))]
                     if let Some(peers) = browser_peers.as_mut() {
-                        return peers.next_outbound().await;
+                        return peers.next_message().await;
                     }
-                    std::future::pending::<Option<(u32, Vec<u8>)>>().await
+                    std::future::pending::<Option<Message>>().await
                 }, if !SESSION_ONLY && control_ready => {
-                    #[cfg(all(feature = "remote", target_os = "linux"))]
-                    if let Some((link, bytes)) = outbound {
-                        reply(&control, Message::BrowserPeer(link, bytes))?;
+                    if let Some(message) = outbound {
+                        // A shell that opened over a browser link joins the census before its
+                        // answer, exactly as a shell opened here does: the coordinator records
+                        // the session on that answer, and a row its device's census does not
+                        // list is closed as gone (#893).
+                        #[cfg(all(feature = "remote", target_os = "linux"))]
+                        if let Some(peers) = browser_peers.as_mut() {
+                            let opened = peers.take_opened();
+                            if !opened.is_empty() {
+                                for session in opened {
+                                    registry.insert(&session)?;
+                                }
+                                if !publish_session_snapshot(&control, &registry, &mut published_sessions)? {
+                                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "census reply queue full"));
+                                }
+                                census_pending = false;
+                            }
+                        }
+                        reply(&control, message)?;
                     }
-                    #[cfg(not(all(feature = "remote", target_os = "linux")))]
-                    let _ = outbound;
                 }
                 result = jobs.join_next(), if control_ready && !jobs.is_empty() => {
                     let (stream, result) = result.ok_or_else(|| sessions::invalid("missing relay task"))?.map_err(io::Error::other)?;
@@ -1815,7 +1937,7 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                     if streams.get(&stream).is_some_and(|entry| entry.commands.is_closed()) {
                         streams.remove(&stream);
                         if result.is_err() {
-                            reply(&control, Message::Close(stream, "terminal shim disconnected"))?;
+                            reply(&control, Message::Close(stream, 1, "terminal shim disconnected"))?;
                         }
                     }
                     registry.refresh();
@@ -1863,6 +1985,14 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                         Err(reason) => reply(&control, Message::Result(stream, call_id, false, reason.json()?))?,
                     }
                 }
+                result = readiness_checks.join_next(), if !SESSION_ONLY && control_ready && !readiness_checks.is_empty() => {
+                    // The private image never starts these checks (the call arm below needs a
+                    // node registry), so their results never reach this arm there.
+                    if SESSION_ONLY { return Err(sessions::invalid("session image cannot complete a readiness check")); }
+                    let (call_id, json) = result.ok_or_else(|| sessions::invalid("missing readiness task"))?.map_err(io::Error::other)?;
+                    // A finished check is an `ok` frame; its outcome is the JSON's own `ok`.
+                    reply(&control, Message::Result(0, call_id, true, json))?;
+                }
                 decoded = receive.next(socket), if control_ready => {
                     let decoded = decoded?;
                     let stream = decoded.stream_id;
@@ -1882,6 +2012,13 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                             #[cfg(test)]
                             if let Some(observer) = &control_observer { observer.replied(); }
                         },
+                        // A server link never starts a shell or reads one's startup lines (D422 as
+                        // amended 2026-12-11, D491). Every caller of this loop is a server link, so
+                        // both are refused before any shim, login or plugin work, on any stream.
+                        // Browsers open shells only through `browser_peer.open`, end to end.
+                        Frame::Call {call_id, action_id: "terminal.open" | "terminal.startup", ..} => {
+                            reply(&control, Message::Result(stream, call_id, false, NO_PRIVATE_PATH_JSON.to_vec()))?;
+                        }
                         #[cfg(feature = "remote")]
                         Frame::Call {call_id, action_id, input_json} if stream == 0 && matches!(action_id, "transport.csr" | "transport.certificate" | "transport.csr.rotate" | "transport.identity.rotate.certificate" | "transport.identity.rotate.ack" | "transport.server.origin") && renewal.is_some() => {
                             if !renewals.is_empty() || input_json.len() > infraternal_plugin_api::channel::MAX_CONTROL_JSON {
@@ -1978,7 +2115,9 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                                 reply(&control, Message::Result(stream, call_id, false, OpenRefusal::Invalid.json()?))?;
                             }
                         }
-                        Frame::Call {call_id, action_id: action @ ("terminal.open" | "terminal.login.prepare"), input_json} if !SESSION_ONLY && plugins.is_some() && (execution_uid.is_none() || stream == 0) => {
+                        // Only a login's preparation remains here; it starts no shell (`terminal.open`
+                        // is refused above).
+                        Frame::Call {call_id, action_id: "terminal.login.prepare", input_json} if !SESSION_ONLY && plugins.is_some() && (execution_uid.is_none() || stream == 0) => {
                             use infraternal_plugin_api::admission::OpenRefusal;
                             registry.refresh();
                             census_pending = !publish_session_snapshot(&control, &registry, &mut published_sessions)?;
@@ -1987,19 +2126,38 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                                 && (nix::unistd::Uid::effective().is_root() || input.uid == nix::unistd::Uid::effective().as_raw())
                                 && input.cols > 0 && input.rows > 0 && usize::from(input.cols) * usize::from(input.rows) <= 200_000 {
                                 // Waiting for plugin admission never parks terminal dispatch.
-                                let manager = if input.person.is_some() || action == "terminal.login.prepare" {
-                                    login_manager(&mut login_manager_slot)
-                                } else {
-                                    manager.clone()
-                                };
                                 spawn_open(&mut opens, stream, call_id, OpenTask {
-                                    exe: exe.clone(), state: state.clone(), manager, input,
-                                    prepare: action == "terminal.login.prepare",
+                                    exe: exe.clone(), state: state.clone(), manager: login_manager(&mut login_manager_slot), input,
+                                    prepare: true,
                                     plugins: plugins.clone().ok_or_else(|| sessions::invalid("missing node registry"))?,
                                     context: registry.context(),
                                 });
                             } else {
                                 reply(&control, Message::Result(stream, call_id, false, OpenRefusal::Invalid.json()?))?;
+                            }
+                        }
+                        // The device checks a fresh install itself and answers one bounded word
+                        // (`device_readiness`, D422 as amended 2026-12-11, D491, #893). It runs the
+                        // shim's fixed readiness command and reads its output here; the server
+                        // only names the enrolled account, checked as a terminal open checked it.
+                        Frame::Call {call_id, action_id: infraternal_plugin_api::channel::DEVICE_READINESS_ACTION, input_json} if !SESSION_ONLY && plugins.is_some() && stream == 0 => {
+                            let answer = match device_readiness::request(input_json, execution_uid) {
+                                Ok(_) if readiness_checks.len() >= device_readiness::MAX_CHECKS => Some(Err(device_readiness::Reason::Unavailable)),
+                                Ok(uid) => {
+                                    // Admission reads the device's load as a terminal open did.
+                                    registry.refresh();
+                                    census_pending = !publish_session_snapshot(&control, &registry, &mut published_sessions)?;
+                                    device_readiness::spawn(&mut readiness_checks, call_id, device_readiness::Task {
+                                        exe: exe.clone(), state: state.clone(), manager: manager.clone(),
+                                        plugins: plugins.clone().ok_or_else(|| sessions::invalid("missing node registry"))?,
+                                        context: registry.context(), uid,
+                                    });
+                                    None
+                                }
+                                Err(reason) => Some(Err(reason)),
+                            };
+                            if let Some(outcome) = answer {
+                                reply(&control, Message::Result(0, call_id, true, device_readiness::reply(outcome)))?;
                             }
                         }
                         // A root upgrade (D376, #399): only from the server's control
@@ -2022,14 +2180,6 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                                 });
                             }
                         }
-                        Frame::Call {call_id, action_id: "terminal.startup", input_json} if !SESSION_ONLY && plugins.is_some() && stream == 0 => {
-                            if input_json.len() > 8192 || renewals.len() >= 4 {
-                                reply(&control, Message::Result(0, call_id, false, b"{}".to_vec()))?;
-                            } else {
-                                let exe = exe.clone(); let state = state.clone(); let input = input_json.to_vec();
-                                renewals.spawn(async move { (call_id, crate::startup_guard::execute(&exe, &state, &input, execution_uid).await) });
-                            }
-                        }
                         // Browser mesh peers (#580): the coordinator opens, closes and feeds
                         // links on the control stream only, so a browser can reach none of these.
                         #[cfg(all(feature = "remote", target_os = "linux"))]
@@ -2041,21 +2191,35 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                         #[cfg(all(feature = "remote", target_os = "linux"))]
                         Frame::Call {call_id, action_id: action @ ("browser_peer.open" | "browser_peer.close" | "browser_peer.identity"), input_json} if !SESSION_ONLY && stream == 0 && browser_peers.is_some() => {
                             let peers = browser_peers.as_mut().ok_or_else(|| sessions::invalid("missing browser peers"))?;
-                            let (ok, json) = if input_json.len() > infraternal_plugin_api::channel::MAX_CONTROL_JSON {
-                                (false, b"{}".to_vec())
+                            // An opening grant answers later, from `next_message`, once its shell
+                            // exists or was refused; every other call answers now.
+                            let answer = if input_json.len() > infraternal_plugin_api::channel::MAX_CONTROL_JSON {
+                                let json = if action == "browser_peer.open" { crate::browser_peers::BrowserPeerRefusal::Invalid.json() } else { b"{}".to_vec() };
+                                Some((false, json))
                             } else {
                                 match action {
-                                    "browser_peer.open" => match peers.open(input_json) { Ok(json) => (true, json), Err(_) => (false, b"{}".to_vec()) },
-                                    "browser_peer.identity" => match peers.identity_json() { Ok(json) => (true, json), Err(_) => (false, b"{}".to_vec()) },
-                                    _ => (peers.close(input_json), b"{}".to_vec()),
+                                    "browser_peer.open" => peers.open_call(call_id, input_json),
+                                    "browser_peer.identity" => Some(match peers.identity_json() { Ok(json) => (true, json), Err(_) => (false, b"{}".to_vec()) }),
+                                    _ => Some((peers.close(input_json), b"{}".to_vec())),
                                 }
                             };
-                            reply(&control, Message::Result(0, call_id, ok, json))?;
+                            if let Some((ok, json)) = answer {
+                                reply(&control, Message::Result(0, call_id, ok, json))?;
+                            }
                         }
                         Frame::Call {call_id, action_id: "terminal.end", input_json} if !SESSION_ONLY && stream == 0 => {
                             // Leg A resolves ownership and routing before asking this trusted host link.
-                            if input_json.len() == 36 + 2 && terminal_ends.len() < MAX_ENDING_TERMINALS
-                                && let Ok(id) = serde_json::from_slice::<uuid::Uuid>(input_json)
+                            let id = if input_json.len() == 36 + 2 { serde_json::from_slice::<uuid::Uuid>(input_json).ok() } else { None };
+                            // A browser-peer open still in flight for this session is marked
+                            // cancelled first, even when the end lanes are full: the shell it makes
+                            // is then ended as soon as it exists, so the coordinator giving up never
+                            // leaves an untracked shell behind.
+                            #[cfg(all(feature = "remote", target_os = "linux"))]
+                            if let (Some(id), Some(peers)) = (id, browser_peers.as_mut()) {
+                                peers.cancel_open(id);
+                            }
+                            if let Some(id) = id
+                                && terminal_ends.len() < MAX_ENDING_TERMINALS
                             {
                                 let id = id.into_bytes();
                                 let path = registry.get(&id).cloned().unwrap_or_else(|| sessions::rendezvous(&state, id));
@@ -2091,6 +2255,15 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                             reply(&control, Message::Result(0, call_id, false, b"{\"error\":\"This action is unavailable during host provisioning.\"}".to_vec()))?;
                         }
                         Frame::AttachTerm {session_id, last_out_seq, last_in_seq} if stream != 0 => {
+                            // No server link reads a terminal (D422 as amended 2026-12-11, D491).
+                            // Every caller of this loop is one: the embedded `--fd` agent, leg B
+                            // and the SSH bridge with its first-prompt image. The stream ends at
+                            // once with 4409, before any shim is looked up or connected. A
+                            // browser reaches its terminal only through `browser_peers`.
+                            if !SERVER_LINK_TERMINALS {
+                                reply(&control, Message::Close(stream, infraternal_protocol::CLOSE_NO_PRIVATE_PATH, infraternal_protocol::NO_PRIVATE_PATH_REASON))?;
+                                continue;
+                            }
                             if SESSION_ONLY && original_id.is_some_and(|id| session_id != &id) {
                                 reply(&control, Message::Ended(stream))?;
                                 continue;
@@ -2102,7 +2275,7 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                             // its siblings: the server turns the Close into a plain
                             // sentence for the person (#562).
                             if streams.len() >= infraternal_plugin_api::channel::MAX_TERMINAL_STREAMS {
-                                reply(&control, Message::Close(stream, "terminal stream limit"))?;
+                                reply(&control, Message::Close(stream, 1, "terminal stream limit"))?;
                                 continue;
                             }
                             // The registry only caches shims this process has seen. A miss is not
@@ -2170,7 +2343,7 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                                 if let Some(entry) = streams.remove(&stream) {
                                     entry.retire(&control, stream);
                                 }
-                                reply(&control, Message::Close(stream, "terminal command queue full; reattach and replay unacknowledged input"))?;
+                                reply(&control, Message::Close(stream, 1, "terminal command queue full; reattach and replay unacknowledged input"))?;
                             }
                             // Frames already in flight after a stream closes are
                             // ignored; the terminal task emits its own Close.
@@ -2274,6 +2447,32 @@ pub(crate) async fn run_bound_terminal_mode(
     #[cfg(any(test, feature = "native-streams"))] opening: Option<bytes::Bytes>,
     viewer: Viewer,
 ) -> io::Result<()> {
+    // A coordinator viewer is the server reading a terminal, which no path allows (D422 as
+    // amended 2026-12-11, D491). It covers native streams, primed writers and the bound
+    // terminal entry points alike. Nothing is read from the channel and no shim is touched:
+    // the stream gets a 4409 close and is retired. Direct viewers (`browser_peers`,
+    // `node_terminals`) end on this device and are served below.
+    if matches!(viewer, Viewer::Coordinator) {
+        let _retire = RetireChannel(channel);
+        // Best effort: the stream is retired either way, and a peer that already left
+        // needs no goodbye.
+        if let Some(stream) = channel.native_stream_id() {
+            let _ = crate::transport::Transmit::default()
+                .send(
+                    channel,
+                    stream,
+                    &Frame::Close {
+                        code: infraternal_protocol::CLOSE_NO_PRIVATE_PATH,
+                        reason: infraternal_protocol::NO_PRIVATE_PATH_REASON,
+                    },
+                )
+                .await;
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            infraternal_protocol::NO_PRIVATE_PATH_REASON,
+        ));
+    }
     let writer_id = channel
         .native_stream_id()
         .filter(|id| match viewer {
@@ -2807,7 +3006,7 @@ async fn terminal_run(
     {
         emit(
             &tx,
-            Message::Close(stream, "shim lacks restart-safe input capability"),
+            Message::Close(stream, 1, "shim lacks restart-safe input capability"),
         )
         .await?;
         return Ok(());
@@ -3474,7 +3673,7 @@ async fn terminal_run(
                     Shim::Error(..) => {
                         release_key_cover(&priority, stream, attachment, key_repaint_target).await?;
                         flush_staged(&tx, &mut pending_bulk).await?;
-                        emit(&tx, Message::Close(stream, "shim refused terminal request")).await?;
+                        emit(&tx, Message::Close(stream, 1, "shim refused terminal request")).await?;
                         return Ok(());
                     }
                     _ => return Err(sessions::invalid("unexpected shim relay frame")),
@@ -3492,9 +3691,10 @@ mod remote_tests;
 #[path = "daemon_readiness_tests.rs"]
 mod readiness_tests;
 
-#[cfg(test)]
-#[path = "daemon_gone_tests.rs"]
-mod gone_tests;
+/// No server link reaches a terminal or a screen, in any shape of the loop (#893).
+#[cfg(all(test, target_os = "linux"))]
+#[path = "daemon_no_private_path_tests.rs"]
+mod no_private_path_tests;
 
 #[cfg(test)]
 #[path = "stream_memory_tests.rs"]
@@ -3529,11 +3729,6 @@ mod link_end_tests;
 #[cfg(test)]
 #[path = "daemon_writer_credit_tests.rs"]
 mod writer_credit_tests;
-
-/// A server Close leaves no per-stream state in the shared writer (#477).
-#[cfg(test)]
-#[path = "daemon_close_forget_tests.rs"]
-mod close_forget_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "daemon_authenticated_tests.rs"]

@@ -37,11 +37,13 @@ def main():
     client = None
     try:
         client = Binary(Path(sys.argv[1]).resolve(), state)
+        # The device runs its fixed readiness command itself and answers one word; no
+        # link reads that terminal any more (D422 as amended, D491, #893).
         readiness, readiness_result = control(
-            client, 1, 'terminal.open',
-            dict(uid=os.geteuid(), cols=80, rows=24, readiness=True),
+            client, 1, 'terminal.readiness', dict(uid=os.geteuid()),
         )
-        assert readiness, f'explicit-state fixed readiness was refused: {readiness_result}'
+        assert readiness and readiness_result == dict(ok=True), \
+            f'explicit-state fixed readiness was refused: {readiness_result}'
         prepared, result = control(client, 2, 'terminal.login.prepare',
                                    dict(uid=os.geteuid(), cols=80, rows=24,
                                         person=str(uuid.uuid4()), account=pwd.getpwuid(os.geteuid()).pw_name))

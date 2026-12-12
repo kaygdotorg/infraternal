@@ -419,6 +419,8 @@ async fn restart_discovery_keeps_a_live_shim_and_drops_clean_exit_and_sigkill() 
     }
 }
 
+/// The latency fixture accepts the session inventory the agent sends unasked at startup.
+#[cfg(feature = "test-only-fd-browser-peers")] // Reaches its shell through the test stand-in browser (#893).
 #[test]
 fn latency_fixture_accepts_the_unsolicited_startup_inventory() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -455,7 +457,13 @@ with tempfile.TemporaryDirectory(prefix='ir', dir='/tmp') as root:
             client.kill()
         cleanup(state)
 "#;
+    // The test stand-in browser: the oracle reaches its terminals over the private path (#893).
+    let browser = infraternal_test_support::fd_browser_peer::FdBrowserPeer::start().unwrap();
     let result = std::process::Command::new("python3")
+        .env(
+            infraternal_test_support::fd_browser_peer::SOCKET_ENV,
+            browser.socket(),
+        )
         .arg("-c")
         .arg(script)
         .arg(env!("CARGO_BIN_EXE_infraternal"))

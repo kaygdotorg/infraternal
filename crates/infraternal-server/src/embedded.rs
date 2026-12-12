@@ -93,6 +93,49 @@ fn refused_open(json: &[u8]) -> AgentError {
     }
 }
 
+/// Why a device refused a `browser_peer.*` call, read from the `error` of its refusal
+/// (`{"error":"permission"}`, ...). The browser mesh lease turns it into the reason it answers
+/// with (#893, D422 as amended), so a refusal that is final, such as `permission`, is never
+/// retried like a busy device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BrowserPeerRefusal {
+    /// The device's login rules do not allow the account the shell would run as.
+    Permission,
+    /// The device is short of memory for another terminal.
+    HostMemoryLow,
+    /// A root device without systemd opens no person logins (D354).
+    NoSystemd,
+    /// The device could not find the account to open.
+    NoLogin,
+    /// The device could not check or reserve what a terminal needs; asking again may work.
+    ResourceUnavailable,
+    /// The device already carries as many browser links as it may.
+    LinksFull,
+    /// The device found the request malformed.
+    Invalid,
+}
+
+impl BrowserPeerRefusal {
+    /// Read a refusal from the JSON of a failed action, or `None` when its `error` is not
+    /// one of the refusals above (any other failure stays a plain [`AgentError::Rejected`]).
+    fn parse(json: &[u8]) -> Option<Self> {
+        if json.len() > infraternal_plugin_api::channel::MAX_CONTROL_JSON {
+            return None;
+        }
+        let reply: serde_json::Value = serde_json::from_slice(json).ok()?;
+        Some(match reply.get("error")?.as_str()? {
+            "permission" => Self::Permission,
+            "host_memory_low" => Self::HostMemoryLow,
+            "no_systemd" => Self::NoSystemd,
+            "no_login" => Self::NoLogin,
+            "resource_unavailable" => Self::ResourceUnavailable,
+            "links_full" => Self::LinksFull,
+            "invalid" => Self::Invalid,
+            _ => return None,
+        })
+    }
+}
+
 /// Protocol or process failures are deliberately independent of user input and agent log output.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub(crate) enum AgentError {
@@ -120,6 +163,10 @@ pub(crate) enum AgentError {
     #[error("remote infraternal agent lacks a required capability")]
     #[cfg(feature = "remote")]
     Unsupported,
+    /// A device refused an action with one of the refusals a browser mesh lease passes on
+    /// (#893). Every other refused action stays [`AgentError::Rejected`].
+    #[error("action refused by the device")]
+    Refused(BrowserPeerRefusal),
 }
 
 /// Dimensions passed to the core terminal.open action.
@@ -331,6 +378,10 @@ pub(crate) struct EmbeddedAgent {
     /// direct address. `None` before a Hello, for the server itself and for
     /// older agents.
     reported_os: watch::Sender<Option<infraternal_agent::host_os::Reported>>,
+    /// The capability bits of the latest Hello from this host's infraternal agent
+    /// (`infraternal_plugin_api::channel`). Zero before a Hello, and always zero for the
+    /// server's own embedded agent, which ends no browser mesh peers (#893).
+    peer_caps: Arc<AtomicU64>,
 }
 
 /// Weak retirement routing never keeps a remote infraternal agent actor alive.
@@ -550,6 +601,7 @@ impl EmbeddedAgent {
             #[cfg(feature = "remote")]
             browser_links,
             reported_os: watch::channel(None).0,
+            peer_caps: Arc::default(),
         }
     }
 
@@ -584,6 +636,7 @@ impl EmbeddedAgent {
             #[cfg(feature = "remote")]
             browser_links,
             reported_os: watch::channel(None).0,
+            peer_caps: Arc::default(),
         }
     }
 
@@ -603,12 +656,14 @@ impl EmbeddedAgent {
         #[cfg(feature = "mesh")]
         let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
         let (reported_os, _) = watch::channel(None);
+        let peer_caps = Arc::new(AtomicU64::new(0));
         tokio::spawn(run_actor(
             Source::Remote {
                 incoming,
                 uid,
                 pending: None,
                 reported_os: reported_os.clone(),
+                peer_caps: Arc::clone(&peer_caps),
             },
             receiver,
             #[cfg(feature = "remote")]
@@ -637,6 +692,7 @@ impl EmbeddedAgent {
                 #[cfg(feature = "remote")]
                 browser_links,
                 reported_os,
+                peer_caps,
             },
             accepts,
         )
@@ -755,7 +811,7 @@ impl EmbeddedAgent {
     /// Open a terminal on the embedded infraternal agent's host (legacy fixtures).
     #[cfg_attr(not(test), allow(dead_code))]
     pub async fn open(&self, size: TerminalSize) -> Result<[u8; 16], AgentError> {
-        self.open_metadata(size, None, false)
+        self.open_metadata(size, None)
             .await
             .map(|opened| opened.session_id)
     }
@@ -791,31 +847,19 @@ impl EmbeddedAgent {
                 account,
                 grant,
             }),
-            false,
         )
         .await
     }
-    /// Open a private fixed readiness command under the enrolled account.
-    #[cfg(any(test, all(feature = "remote", feature = "ssh")))]
-    pub(crate) async fn open_readiness(&self, size: TerminalSize) -> Result<[u8; 16], AgentError> {
-        self.open_metadata(size, None, true)
-            .await
-            .map(|opened| opened.session_id)
-    }
+    /// Ask the device to open a terminal of `size`, optionally for a person's login, and return
+    /// what it opened or the device's refusal.
     async fn open_metadata(
         &self,
         size: TerminalSize,
         login: Option<PersonLogin>,
-        readiness: bool,
     ) -> Result<TerminalOpened, AgentError> {
         let (reply, result) = oneshot::channel();
         self.commands
-            .send(Command::Open {
-                size,
-                login,
-                readiness,
-                reply,
-            })
+            .send(Command::Open { size, login, reply })
             .await
             .map_err(|_| AgentError::Unavailable)?;
         result.await.map_err(|_| AgentError::Unavailable)?
@@ -960,6 +1004,27 @@ impl EmbeddedAgent {
         self.window_requests.subscribe()
     }
 
+    /// The capability bits the host's infraternal agent offered in its latest Hello
+    /// (`infraternal_plugin_api::channel`). The browser mesh lease and pin check
+    /// `BROWSER_PEER_CAPABILITY` here, and setup's readiness check
+    /// `DEVICE_READINESS_CAPABILITY`, before they ask the device anything (#893). Zero
+    /// before the first Hello and for the server's own embedded agent.
+    #[cfg_attr(
+        not(all(feature = "remote", any(feature = "mesh", feature = "ssh"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn peer_capabilities(&self) -> u64 {
+        self.peer_caps.load(Ordering::Acquire)
+    }
+
+    /// Pretend the host's agent offered `caps` in its Hello, for fixtures whose fake agent
+    /// is not a remote link (the browser mesh lease, and setup's readiness check, #893).
+    #[cfg(all(test, feature = "remote", any(feature = "mesh", feature = "ssh")))]
+    pub(crate) fn with_peer_capabilities(self, caps: u64) -> Self {
+        self.peer_caps.store(caps, Ordering::Release);
+        self
+    }
+
     /// The OS the host's infraternal agent named in its latest Hello, if it named one.
     pub(crate) fn reported_os(&self) -> Option<&'static str> {
         self.reported_os.borrow().map(|reported| reported.os)
@@ -975,21 +1040,9 @@ impl EmbeddedAgent {
             .is_some_and(|reported| !reported.direct_endpoint)
     }
 
-    /// Attach one device to a user-owned terminal session and request replay from its last offsets.
-    #[cfg(any(test, all(feature = "remote", feature = "ssh")))]
+    /// Attach one stream to a terminal session and ask for replay from its last offsets.
+    /// The host actor reports liveness for the shared link while the stream is attached.
     pub async fn attach(
-        &self,
-        session_id: [u8; 16],
-        last_out_seq: u64,
-        last_in_seq: u64,
-        stream_id: u32,
-    ) -> Result<TerminalAttachment, AgentError> {
-        self.attach_session(session_id, last_out_seq, last_in_seq, stream_id)
-            .await
-    }
-
-    /// Attach a browser terminal; its host actor reports liveness for the shared link.
-    pub async fn attach_browser(
         &self,
         session_id: [u8; 16],
         last_out_seq: u64,
@@ -1115,6 +1168,7 @@ impl EmbeddedAgent {
             #[cfg(feature = "remote")]
             browser_links,
             reported_os: watch::channel(None).0,
+            peer_caps: Arc::default(),
         }
     }
 }
@@ -1168,7 +1222,6 @@ enum Command {
     Open {
         size: TerminalSize,
         login: Option<PersonLogin>,
-        readiness: bool,
         reply: oneshot::Sender<Result<TerminalOpened, AgentError>>,
     },
     PrepareLogin {
@@ -1264,6 +1317,8 @@ enum Source {
         pending: Option<Box<RemoteLink>>,
         /// Where each greeted link publishes the OS its agent named (#146).
         reported_os: watch::Sender<Option<infraternal_agent::host_os::Reported>>,
+        /// Where each greeted link publishes its agent's Hello capabilities (#893).
+        peer_caps: Arc<AtomicU64>,
     },
 }
 
@@ -1305,13 +1360,14 @@ impl Source {
                 uid,
                 pending,
                 reported_os,
+                peer_caps,
             } => {
                 let link = if let Some(link) = pending.take() {
                     *link
                 } else {
                     incoming.recv().await.ok_or(AgentError::Unavailable)?
                 };
-                connect_remote(link, *uid, reported_os).await
+                connect_remote(link, *uid, reported_os, peer_caps).await
             }
         }
     }
@@ -1352,6 +1408,7 @@ async fn connect_remote(
     link: RemoteLink,
     uid: u32,
     reported_os: &watch::Sender<Option<infraternal_agent::host_os::Reported>>,
+    peer_caps: &AtomicU64,
 ) -> Result<AgentConnection, AgentError> {
     let mut receive = BytesMut::with_capacity(4096);
     let mut scratch = vec![0; READ_CHUNK];
@@ -1385,9 +1442,15 @@ async fn connect_remote(
                     }
                     link.hello(&decoded.frame)
                         .map_err(|_| AgentError::Protocol)?;
-                    if let Frame::Hello { client_info, .. } = decoded.frame {
+                    if let Frame::Hello {
+                        client_info, caps, ..
+                    } = decoded.frame
+                    {
                         // Only the exact forms the agent sends are kept (#146).
                         reported_os.send_replace(infraternal_agent::host_os::reported(client_info));
+                        // Each greeting replaces the last, so an agent that stops offering a
+                        // capability loses it at its next connection (#893).
+                        peer_caps.store(caps, Ordering::Release);
                     }
                     receive.advance(decoded.wire_len);
                     return Ok(());
@@ -2704,12 +2767,7 @@ async fn process_command(
             let _ = reply.send(());
             false
         }
-        Command::Open {
-            size,
-            login,
-            readiness,
-            reply,
-        } => {
+        Command::Open { size, login, reply } => {
             #[cfg(feature = "remote")]
             if let Peer::Remote(link) = &connection.peer
                 && link.admit_operation().await.is_err()
@@ -2738,9 +2796,6 @@ async fn process_command(
                 request["person"] = serde_json::json!(login.person);
                 request["account"] = serde_json::json!(login.account);
                 request["grant"] = serde_json::json!(login.grant);
-            }
-            if readiness {
-                request["readiness"] = serde_json::Value::Bool(true);
             }
             let Ok(json) = serde_json::to_vec(&request) else {
                 let _ = reply.send(Err(AgentError::Protocol));
@@ -3386,7 +3441,11 @@ async fn process_incoming(
                     PendingCall::Open(reply) => {
                         let _ = reply.send(Err(refused_open(&json)));
                     }
-                    PendingCall::Action(reply) => reply.finish(Err(AgentError::Rejected)),
+                    // The device's reason survives (#893): a lease must tell a final
+                    // refusal (`permission`) from a busy device.
+                    PendingCall::Action(reply) => reply
+                        .finish(Err(BrowserPeerRefusal::parse(&json)
+                            .map_or(AgentError::Rejected, AgentError::Refused))),
                     PendingCall::Preparation(reply) => {
                         let _ = reply.send(Err(AgentError::Rejected));
                     }

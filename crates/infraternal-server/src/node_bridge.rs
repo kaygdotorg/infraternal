@@ -124,7 +124,8 @@ impl NodeChannel for NodeBridge {
                 .map_err(|_| "Node control timed out.")?
                 .map_err(|error| match error {
                     // The node answered and its plugin refused: callers may read this as the node's answer.
-                    crate::embedded::AgentError::Rejected => {
+                    crate::embedded::AgentError::Rejected
+                    | crate::embedded::AgentError::Refused(_) => {
                         infraternal_plugin_api::node_channel::CALL_REFUSED
                     }
                     // No answer arrived (lost channel, full queue, protocol fault): nothing about the node.

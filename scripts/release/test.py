@@ -1154,5 +1154,25 @@ class HostPayloadFeatureTests(unittest.TestCase):
                 features = line.split('--features ', 1)[1].split()[0].rstrip(')').split(',')
                 self.assertIn('plugin-host-facts', features)
 
+
+class ServerFeatureTests(unittest.TestCase):
+    """Check what the release server is built with."""
+
+    def test_server_is_built_without_the_screen_relay(self):
+        """The server ends no screen stream (#893, D422): its release build leaves `desktop` out."""
+        sets = (ROOT / 'scripts/release/feature-sets').read_text().splitlines()
+        line = next(line for line in sets if line.startswith('release_server_cargo_args=('))
+        arguments = line.split('=(', 1)[1].rstrip(')').split()
+        self.assertEqual(arguments[:2], ['--package', 'infraternal'])
+        features = []
+        for index, argument in enumerate(arguments):
+            if argument == '--features':
+                features += arguments[index + 1].split(',')
+            elif argument.startswith('--features='):
+                features += argument.split('=', 1)[1].split(',')
+        self.assertNotIn('desktop', features)
+        self.assertNotIn('--all-features', arguments)
+
+
 if __name__ == '__main__':
     unittest.main()

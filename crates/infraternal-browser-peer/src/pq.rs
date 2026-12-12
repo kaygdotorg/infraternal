@@ -26,8 +26,9 @@
 //!   `target_host_id` (for example from the D449 roster).
 //!
 //! The browser needs the node's composite identity key pinned from a source the coordinator
-//! cannot forge (the D449 roster). Without that pin the browser path refuses before it sends
-//! anything and the terminal uses the server path. There is no classical-only fallback:
+//! cannot forge (the D449 roster). Without that pin the browser refuses before it sends anything
+//! and shows the terminal as unreachable: there is no server-readable path to use instead (D422
+//! as amended 2026-12-11). There is no classical-only fallback either:
 //! [`crate::LocalKey::connect`] requires a [`PresharedSecret`].
 //!
 //! ## Wire layout

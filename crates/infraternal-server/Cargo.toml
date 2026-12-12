@@ -78,7 +78,9 @@ tracing-subscriber.workspace = true
 futures-util.workspace = true
 # The update quiet window reads the coarse monotonic clock (#211 S4).
 nix = { workspace = true, features = ["time"] }
-infraternal-protocol.workspace = true
+# The decoder knows screen-sharing frames in every build, so `/v1/ws` can end such a stream
+# with Close 4409 "no private path" instead of failing the whole socket (#893, D422).
+infraternal-protocol = { workspace = true, features = ["desktop"] }
 infraternal-plugin-relay = { path = "../plugins/relay", version = "0.1.0", optional = true, default-features = false }
 infraternal-plugin-mesh = { version = "0.1.0", path = "../plugins/mesh", optional = true, default-features = false, features = ["server"] }
 url.workspace = true
