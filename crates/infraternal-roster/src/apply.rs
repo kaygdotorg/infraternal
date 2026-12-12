@@ -176,9 +176,10 @@ fn check_header_and_approver<'d>(
             Ok(None)
         }
         (Some(Approver::Admin(id)), true) => {
-            state
+            let admin = state
                 .admin(id)
                 .ok_or(RosterError::Signature("change signed by an unknown admin"))?;
+            check_admin_scope(state, &delta.op, &admin.account_id)?;
             Ok(Some(id))
         }
         (Some(Approver::Person(account)), true) => {
@@ -193,6 +194,60 @@ fn check_header_and_approver<'d>(
             "the approver does not match the operation",
         )),
     }
+}
+
+/// Check that an admin acts on no one else's own device (D520, owner,
+/// 2026-12-12 23:31 IST: "the person approves every change that touches their
+/// own devices"; #951 slice A6a).
+///
+/// A device belongs to a person when its owner account holds a live person
+/// key. For such a device an admin may neither add it nor replace its keys,
+/// unless the account is the admin's own. Either would let the admin's key
+/// stand in for the person's device (trust-compare §1.3 (b)): an added device
+/// signs as the person, and a replaced key locks the real device out while
+/// the admin's key is trusted in its place.
+///
+/// Everything else stays as it was:
+/// - Removal stays open to admins, because it only takes access away
+///   (D-M3: a removed person's kept devices are under admin-only control).
+/// - Tag and role changes stay admin-signed (D491 Q4, owner Q2 of 2026-12-10).
+///   Whether role tags on a person's own device also need that person is an
+///   open owner question (#951).
+/// - An account with no live person key (the deployment's own machines, and
+///   a removed person's kept devices) is not a person's, so admins still add
+///   and re-key there. Company devices proper come with #951 OQ2.
+///
+/// Not closed here: an admin who removes a person, re-keys their kept devices
+/// and adds the person back under a key the admin holds. That needs the
+/// person's identity to be their key set (D520), which changes the roster
+/// format (#951 A4).
+///
+/// # Errors
+///
+/// [`RosterError::Refused`] for an admin-approved add or key replacement of a
+/// device whose owner is another account with a live person key.
+fn check_admin_scope(
+    state: &RosterState,
+    op: &Operation,
+    admin_account: &crate::ids::AccountId,
+) -> Result<(), RosterError> {
+    let owner = match op {
+        Operation::AddMachine(record) => record.owner,
+        Operation::ReplaceMachineKey(MachineKeyReplacement {
+            installation_id, ..
+        }) => match state.machine(installation_id) {
+            Some(record) => record.owner,
+            // `check_key_replacement` refuses a host that is not live.
+            None => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    if owner != *admin_account && state.person(&owner).is_some() {
+        return Err(RosterError::Refused(
+            "an admin never adds or re-keys a person's own device; the person approves it",
+        ));
+    }
+    Ok(())
 }
 
 /// Check that a host approves only the rotation of its own keys, that it

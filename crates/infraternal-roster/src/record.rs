@@ -182,7 +182,9 @@ pub struct MachineRecord {
     pub installation_id: InstallationId,
     /// The account that owns this host. That person's own roster key may add,
     /// remove or replace the key of this host and of no other (R1-N (b),
-    /// D496); an admin may do the same for any host.
+    /// D496). An admin may remove any host, but adds or re-keys one only when
+    /// the owner account holds no live person key or is the admin's own
+    /// (D520, #951).
     pub owner: AccountId,
     /// Composite identity key the machine proves on every link.
     pub identity_key: CompositeKey,

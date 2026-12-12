@@ -60,11 +60,18 @@ struct World {
 }
 
 impl World {
-    /// Build it: add the person key, then the host with its tags.
+    /// Build it: add the host with its tags, then the person key (D520 lets an
+    /// admin add a device only while its account has no person key).
     fn new() -> Self {
         let fx = Fixture::new();
         let mut verifier = fx.verifier();
         let person = LocalPersonKey::generate(AccountId::random().unwrap()).unwrap();
+        // The admin adds the tagged host before the account has a person key:
+        // after that only the person adds devices there (D520, #951).
+        let (mut host, secret) = machine(sorted(vec![PLAIN_A, HostRole::Relay.tag()]));
+        host.owner = person.account_id();
+        let change = add_machine_change(&fx, &verifier.view(), &host, &secret);
+        assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
         let op = Operation::AddPerson(person.record());
         let statement = possession_statement(&fx.deployment, &op).unwrap();
         let proof = PersonSigner::sign(&person, contexts::PERSON_POSSESSION, &statement.0).unwrap();
@@ -72,10 +79,6 @@ impl World {
             propose(&verifier.view(), op, &fx.admin, Some(proof)).unwrap(),
             &fx.keeper,
         );
-        assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
-        let (mut host, secret) = machine(sorted(vec![PLAIN_A, HostRole::Relay.tag()]));
-        host.owner = person.account_id();
-        let change = add_machine_change(&fx, &verifier.view(), &host, &secret);
         assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
         Self {
             fx,
@@ -701,7 +704,16 @@ fn a_device_key_cannot_rotate_itself_as_a_host() {
     let (mut device, device_secret) = machine(vec![]);
     device.kind = MachineKind::Device;
     device.owner = w.person.account_id();
-    let change = add_machine_change(&w.fx, &w.state(), &device, &device_secret);
+    // The person enrols their own device: an admin never adds a person's
+    // device (D520, #951). Only an admin assigns mesh addresses, so it has none.
+    device.mesh_v4 = None;
+    device.mesh_v6 = None;
+    let op = Operation::AddMachine(device.clone());
+    let proof = prove_possession(&w.fx.deployment, &op, &device_secret).unwrap();
+    let change = order(
+        propose_as_person(&w.state(), op, &w.person, Some(proof)).unwrap(),
+        &w.fx.keeper,
+    );
     assert_eq!(w.offer(&change).unwrap(), Offer::Applied);
     let (rotation, new) = rotation_for(&device, 1_000);
 
@@ -1009,7 +1021,8 @@ mod keeper_limits {
             )
             .unwrap();
 
-        // An admin recovery inside the day goes through.
+        // A key recovery inside the day goes through. The host belongs to a
+        // person, so the person approves it (an admin may not, D520, #951).
         let (fresh, recovered) = machine(vec![]);
         let op = Operation::ReplaceMachineKey(MachineKeyReplacement {
             installation_id: w.host.installation_id,
@@ -1017,7 +1030,7 @@ mod keeper_limits {
             wireguard_key: fresh.wireguard_key,
         });
         let proof = prove_possession(&w.fx.deployment, &op, &recovered).unwrap();
-        let recovery = propose(&keeper.view(), op, &w.fx.admin, Some(proof)).unwrap();
+        let recovery = propose_as_person(&keeper.view(), op, &w.person, Some(proof)).unwrap();
         keeper.order(&recovery.to_bytes(), &clock).unwrap();
         let bytes = proposal(&keeper, &second, &recovered, &second_secret);
         assert!(matches!(

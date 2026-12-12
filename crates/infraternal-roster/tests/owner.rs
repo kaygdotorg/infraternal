@@ -400,6 +400,11 @@ fn person_and_admin_approvals_never_cross() {
         Err(RosterError::Signature(_))
     ));
 
+    // The admin half uses a host of an account with no person key, which an
+    // admin may add (D520 keeps admins off a person's own devices).
+    let (record, secret) = host_of(AccountId::random().unwrap());
+    let op = Operation::AddMachine(record);
+    let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
     let mut delta = propose(&verifier.view(), op, &fx.admin, Some(proof)).unwrap();
     let digest = delta.digest();
     delta.approver_sig = Some(
@@ -496,8 +501,12 @@ fn a_person_never_sets_tags_or_mesh_addresses() {
             propose_as_person(&verifier.view(), op.clone(), &person, Some(proof.clone())),
             Err(RosterError::Refused(_))
         ));
-        // An admin may still add the same record.
-        assert!(propose(&verifier.view(), op, &fx.admin, Some(proof)).is_ok());
+        // Nor may an admin add it for the person: their device needs their
+        // own approval (D520, #951).
+        assert!(matches!(
+            propose(&verifier.view(), op, &fx.admin, Some(proof)),
+            Err(RosterError::Refused(_))
+        ));
     }
 }
 
