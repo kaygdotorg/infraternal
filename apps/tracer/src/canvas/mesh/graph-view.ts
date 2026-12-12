@@ -314,7 +314,7 @@ export function createGraphView(cx: Ctx, source: MeshSource): GraphViewModule {
     let restore = (): void => undefined;
     renaming.set(rec, beginInlineRename({
       value: n.label,
-      label: "Host name",
+      label: "Device name",
       className: "cl-node-rename",
       place: (input) => { restore = placeOverName(name, rec.card.header, input, cam.z); },
       commit: (value) => {

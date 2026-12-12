@@ -223,7 +223,7 @@ export function createMeshApi(options: MeshApiOptions): MeshSource {
     switch (error.reason) {
       case CONFIRM_AGAIN:
       case "forbidden": return `Could not ${what}. Only the server's owner can, with a fresh passkey check. Sign in again and try once more.`;
-      case "not found": return `Could not ${what}: the host no longer offers it, or it changed. The list is up to date again.`;
+      case "not found": return `Could not ${what}: the device no longer offers it, or it changed. The list is up to date again.`;
       case "invalid input": return `Could not ${what}: the server did not accept those details.`;
       default: return `Could not ${what}. The mesh is busy. Try again in a moment.`;
     }
@@ -291,7 +291,7 @@ export function createMeshApi(options: MeshApiOptions): MeshSource {
       let n: MeshNetwork;
       try { n = known(id); } catch (e) { return Promise.reject(e as Error); }
       if (n.state !== "approved" || n.keepSource === keep) return Promise.resolve();
-      return routeChange(n, keep ? `keep each host's address on ${n.cidr}` : `show ${n.router}'s address on ${n.cidr}`, ACTION.routeApprove,
+      return routeChange(n, keep ? `keep each device's address on ${n.cidr}` : `show ${n.router}'s address on ${n.cidr}`, ACTION.routeApprove,
         { node_id: n.nodeId, network: n.cidr, masquerade: !keep }, () => { n.keepSource = keep; }, () => { n.keepSource = !keep; });
     },
     onChange(l) { routeListeners.add(l); return () => { routeListeners.delete(l); }; },
@@ -401,7 +401,7 @@ export function createMeshApi(options: MeshApiOptions): MeshSource {
     if (!(error instanceof ActionRefused)) return `${head}. Check your connection and try again.`;
     switch (error.reason) {
       case "forbidden": return `${head}: you are not allowed to rename hosts.`;
-      case "conflict": return `${head}: another host is already called ${to}.`;
+      case "conflict": return `${head}: another device is already called ${to}.`;
       case "reserved for the server": return `${head}: ${to} is the name of the server.`;
       case "not found": return `${head}: it is no longer in the mesh.`;
       case "invalid input": return `${head}: ${to} is not a name the server accepts.`;
@@ -425,7 +425,7 @@ export function createMeshApi(options: MeshApiOptions): MeshSource {
       notify(true);
       const a = end(from), b = end(to);
       const drop = (): void => { grants = grants.filter((o) => o !== g); grantById.delete(g.id); };
-      if (!a || !b) { queueMicrotask(() => { drop(); notify(true); fail(`Could not let ${endName(from)} reach ${endName(to)}: that host is no longer in the mesh.`); }); return g; }
+      if (!a || !b) { queueMicrotask(() => { drop(); notify(true); fail(`Could not let ${endName(from)} reach ${endName(to)}: that device is no longer in the mesh.`); }); return g; }
       send(`let ${endName(from)} reach ${endName(to)}`, ACTION.create, { name: g.name, from: a, to: b, both_ways: false }, drop, (answer) => {
         grantById.delete(g.id);
         if (answer.grantId) g.id = answer.grantId;
@@ -446,7 +446,7 @@ export function createMeshApi(options: MeshApiOptions): MeshSource {
       notify(true);
       const back = (): void => { grant.from = before.from; grant.to = before.to; if (before.name !== undefined) grant.name = before.name; };
       const moving = to.to ? `change who ${endName(before.from)} can reach` : `change who can reach ${endName(before.to)}`;
-      if (!target) { queueMicrotask(() => { back(); notify(true); fail(`Could not ${moving}: that host is no longer in the mesh.`); }); return; }
+      if (!target) { queueMicrotask(() => { back(); notify(true); fail(`Could not ${moving}: that device is no longer in the mesh.`); }); return; }
       send(moving, ACTION.move, { name: before.name ?? "", side: to.to ? "to" : "from", endpoint: target }, back, () => {
         if (!follow || newName === before.name) return;
         // The name still said where the grant went; it now says where it goes (a second, audited action).
