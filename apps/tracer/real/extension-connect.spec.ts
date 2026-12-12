@@ -45,6 +45,33 @@ const SHELL_MS = 180_000;
 const PACKAGE = resolve(fileURLToPath(new URL(".", import.meta.url)), "../../browser-extension");
 
 /** Picks a free port for the server. */
+/**
+ * Wait for the shell after the setup card's last button (D26 amended 2026-12-12, #801). The new owner stays pending
+ * until the server's roster genesis finishes, and meanwhile the card's button carries the setup line: busy with
+ * "Finishing server setup…", or "Continue" when the browser wants a fresh press for the signer's passkey prompt. A
+ * person presses "Continue", so the test does too, at most twice. It never presses "Finish setup": that shows only
+ * after the quiet attempts gave up, which is a failure here. On a timeout the error names the card's line and button.
+ */
+async function openShellAfterSetup(page: Page): Promise<void> {
+  const shell = page.locator(".sh-root");
+  const button = page.locator("#setup-next");
+  const deadline = Date.now() + SHELL_MS;
+  let presses = 0;
+  while (Date.now() < deadline) {
+    if (await shell.isVisible()) return;
+    const label = (await button.textContent().catch(() => null))?.trim();
+    if (label === "Continue" && presses < 2 && await button.isEnabled().catch(() => false)) {
+      console.log("setup line: pressing Continue");
+      await button.click();
+      presses += 1;
+    }
+    await page.waitForTimeout(250);
+  }
+  const line = await page.locator("#setup-line").textContent().catch(() => null);
+  const label = await button.textContent().catch(() => null);
+  throw new Error(`the shell did not open within ${SHELL_MS} ms of the setup's last step; setup line ${JSON.stringify(line)}, button ${JSON.stringify(label)}, Continue presses ${presses}`);
+}
+
 async function freePort(): Promise<number> {
   const probe = createServer();
   await new Promise<void>((done) => probe.listen(0, "127.0.0.1", done));
@@ -170,6 +197,12 @@ test("the extension end to end: setup, no-reload detection, connect, reload, pau
     // The worker's and the page's own errors go to the test log, so a refused step says why.
     worker.on("console", (message) => { if (message.type() === "error" || message.type() === "warning") console.log(`worker ${message.type()}: ${message.text()}`); });
     const page = context.pages()[0] ?? await context.newPage();
+    // The page's own roster and setup lines go to the test log too, so a setup that never finishes says why.
+    page.on("console", (message) => {
+      const text = message.text();
+      if (message.type() === "error" || message.type() === "warning" || /^ROSTER_/.test(text)) console.log(`page ${message.type()}: ${text}`);
+    });
+    page.on("pageerror", (error) => { console.log(`page error: ${error.message}`); });
     const version = await page.evaluate(() => navigator.userAgent.match(/Chrome\/([\d.]+)/)?.[1]);
     console.log(`Chromium ${version}, extension ${extensionId}`);
     const cdp = await context.newCDPSession(page);
@@ -188,7 +221,7 @@ test("the extension end to end: setup, no-reload detection, connect, reload, pau
     await page.getByRole("heading", { name: "Save your recovery key" }).waitFor();
     await page.locator(".auth-check").click();
     await page.getByRole("button", { name: "Open infraternal" }).click();
-    await page.locator(".sh-root").waitFor({ timeout: SHELL_MS });
+    await openShellAfterSetup(page);
 
     // 1. Installed, no server chosen: the page cannot see it.
     const window = await openWindow(page);
