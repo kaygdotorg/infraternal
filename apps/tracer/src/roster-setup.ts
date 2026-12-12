@@ -26,6 +26,11 @@
  * takes it from there. While a ceremony waits for the person, the line says
  * {@link SETUP_AUTHENTICATE}.
  *
+ * A passkey prompt right after the passkey was made can be refused, or left hanging, by a browser
+ * that wants a fresh press for it (r4 review P3-2, orch 2026-12-12). The page then asks for one
+ * more press: the line says {@link SETUP_ONE_MORE} with {@link SETUP_CONTINUE} (`continue`), and
+ * the press runs the step that was refused, with the press's activation.
+ *
  * Each attempt has a time limit ({@link SETUP_ATTEMPT_LIMIT_MS}, review P3-4): one whose requests
  * never answer is aborted and counts as failed, so the window still gives up on time. Only errors
  * that a later attempt could get past are retried; `auth.ts` maps a final one (signed out, refused,
@@ -51,6 +56,20 @@ export const SETUP_AUTHENTICATE = "Waiting for you to authenticate…";
 /** The label of the owner's action: run the setup ceremony (orch Q2, P3-2). */
 export const SETUP_FINISH = "Finish setup";
 
+/** The line when a passkey prompt needs one more press (`continue`; orch wording, 2026-12-12). */
+export const SETUP_ONE_MORE = "One more step to finish setting up.";
+
+/** The label of that press: run the step the browser refused without one. */
+export const SETUP_CONTINUE = "Continue";
+
+/**
+ * How long a step offered with {@link offerContinueStep} keeps what it holds (a copy of the signer seed, when a new
+ * passkey still needs its wrap), in milliseconds: 5 minutes. Long enough to notice the line and press it; short
+ * enough that an unanswered offer does not keep a seed in the page. The step is dropped (and wiped) after it, at
+ * sign-out and when the page is hidden.
+ */
+export const SETUP_CONTINUE_HOLD_MS = 5 * 60_000;
+
 /**
  * The waits between quiet attempts, in milliseconds: 2, 4, 8 and 16 s, then every 30 s (the same
  * steps as the shell's other quiet retries, TASTE "No manual refresh"). A server restart or a host
@@ -69,9 +88,10 @@ export const SETUP_GIVE_UP_MS = 10 * 60_000;
 /**
  * Where the setup stands: nothing to show; quiet attempts running (`finishing`); the attempts gave
  * up and "Finish setup" is offered (`stopped`); a later sign-in found no roster (`unfinished`, with "Finish
- * setup" for the owner); or a ceremony waits for the person to authenticate (`authenticating`).
+ * setup" for the owner); a ceremony waits for the person to authenticate (`authenticating`); or a
+ * passkey prompt needs one more press (`continue`, with "Continue").
  */
-export type SetupPhase = "none" | "finishing" | "stopped" | "unfinished" | "authenticating";
+export type SetupPhase = "none" | "finishing" | "stopped" | "unfinished" | "authenticating" | "continue";
 
 /**
  * What one attempt came to: the roster exists now (`done`), try again after the next wait
@@ -165,6 +185,11 @@ let phase: SetupPhase = "none";
 const listeners = new Set<(phase: SetupPhase) => void>();
 /** The owner's setup ceremony, kept so "Finish setup" can run it; absent for anyone else. */
 let ownerCeremony: SetupCeremony | undefined;
+/**
+ * A step waiting for its {@link SETUP_CONTINUE} press ({@link offerContinueStep}): `run` asks the passkey from the
+ * press, `drop` wipes what it holds, `back` is the phase to return to, `expiry` ends the hold.
+ */
+let pendingStep: { run: () => Promise<void>; drop: () => void; back: SetupPhase; expiry: AbortController } | undefined;
 /** The window in progress's seed release; called once when the window ends. */
 let release: (() => void) | undefined;
 /** Bumped by every new run and by {@link endRosterSetup}, so a superseded run stops at its next step. */
@@ -189,6 +214,7 @@ export function rosterSetupPhase(): SetupPhase {
  * up or on the owner's later sign-in; none otherwise (no ceremony, so no seed can be opened here).
  */
 export function setupAction(): string | undefined {
+  if (phase === "continue") return pendingStep || ownerCeremony ? SETUP_CONTINUE : undefined;
   if (!ownerCeremony) return undefined;
   return phase === "stopped" || phase === "unfinished" ? SETUP_FINISH : undefined;
 }
@@ -294,6 +320,8 @@ export function finishRosterSetup(run: SetupRun, ceremony: SetupCeremony): Promi
  * Does nothing unless an action is offered. Never rejects.
  */
 export function runSetupCeremony(): Promise<void> {
+  const step = phase === "continue" ? takePendingStep() : undefined;
+  if (step) return runContinueStep(step);
   const ceremony = ownerCeremony;
   if (!ceremony || setupAction() === undefined) return running;
   const back = phase;
@@ -307,6 +335,68 @@ export function runSetupCeremony(): Promise<void> {
     return finishRosterSetup(run, ceremony);
   });
   return running;
+}
+
+/** Take the step waiting for its press, if any, and stop its hold timer (its `drop` is the caller's now). */
+function takePendingStep(): { run: () => Promise<void>; drop: () => void; back: SetupPhase } | undefined {
+  const step = pendingStep;
+  pendingStep = undefined;
+  step?.expiry.abort();
+  return step;
+}
+
+/** Drop the step waiting for its press, wiping what it holds; the line goes back to where it was. */
+function dropPendingStep(): void {
+  const step = takePendingStep();
+  if (!step) return;
+  step.drop();
+  if (phase === "continue") setPhase(step.back);
+}
+
+/** Run a pressed step: its passkey prompt starts from the press; what it holds is wiped however it ends. */
+function runContinueStep(step: { run: () => Promise<void>; drop: () => void; back: SetupPhase }): Promise<void> {
+  const mine = generation;
+  setPhase("authenticating");
+  let ran: Promise<void>;
+  try { ran = step.run(); } catch { ran = Promise.resolve(); }
+  running = ran.catch(() => undefined).finally(() => {
+    step.drop();
+    if (mine === generation && phase === "authenticating") setPhase(step.back);
+  });
+  return running;
+}
+
+/**
+ * The owner's new account could not ask its passkey for the signer input right after making it
+ * (r4 review P3-2): offer {@link SETUP_CONTINUE}, which runs `ceremony` (the setup ceremony, from
+ * the press) exactly as "Finish setup" does. Nothing is held meanwhile: the ceremony makes the seed.
+ */
+export function offerSetupContinue(ceremony: SetupCeremony): void {
+  dropPendingStep();
+  generation += 1;
+  ownerCeremony = ceremony;
+  listenForPageHide();
+  setPhase("continue");
+}
+
+/**
+ * A step the browser refused without a fresh press (r4 review P3-2): show {@link SETUP_ONE_MORE}
+ * with {@link SETUP_CONTINUE}, whose press calls `run` (which must ask the passkey before any
+ * await). `drop` wipes what the step holds; it is called exactly once: after `run`, after
+ * {@link SETUP_CONTINUE_HOLD_MS}, at sign-out or when the page is hidden. A setup window in
+ * progress keeps its line; the step then waits unseen until its hold ends.
+ */
+export function offerContinueStep(run: () => Promise<void>, drop: () => void): void {
+  dropPendingStep();
+  if (phase === "finishing" || phase === "authenticating") { drop(); return; }
+  const expiry = new AbortController();
+  const step = { run, drop, back: phase, expiry };
+  pendingStep = step;
+  listenForPageHide();
+  setPhase("continue");
+  void (clock.expire ?? realExpire)(SETUP_CONTINUE_HOLD_MS, expiry.signal).then(() => {
+    if (pendingStep === step) dropPendingStep();
+  });
 }
 
 /**
@@ -328,7 +418,7 @@ let unfinishedCheck: (() => Promise<boolean>) | undefined;
 /** Ask the kept server check again; for the page coming back into view. Never rejects. */
 export async function recheckRosterSetup(): Promise<void> {
   const check = unfinishedCheck;
-  if (!check || phase === "finishing" || phase === "stopped" || phase === "authenticating") return;
+  if (!check || phase === "finishing" || phase === "stopped" || phase === "authenticating" || phase === "continue") return;
   const mine = generation;
   let exists: boolean;
   try { exists = await check(); } catch { return; }
@@ -358,6 +448,7 @@ function listenForPageHide(): void {
 
 /** The `pagehide` handler ({@link listenForPageHide}); exported for tests, which have no page to hide. */
 export function stopForPageHide(): void {
+  dropPendingStep();
   if (release === undefined) return;
   generation += 1;
   releaseSeed();
@@ -367,8 +458,8 @@ export function stopForPageHide(): void {
 /**
  * Preview builds only (`&setup=` on the test double's product page, `main.ts`): put the line up
  * in `phase` with attempts that never answer, so a browser spec and a screenshot can show each
- * phase without a server that fails. `stopped` and `finish` offer an action whose ceremony never
- * answers, so it shows {@link SETUP_AUTHENTICATE}.
+ * phase without a server that fails. `stopped`, `finish` and `continue` offer an action whose
+ * ceremony never answers, so it shows {@link SETUP_AUTHENTICATE}.
  */
 export function previewRosterSetup(phase: string | null): void {
   const never = (): Promise<never> => new Promise<never>(() => {});
@@ -377,11 +468,13 @@ export function previewRosterSetup(phase: string | null): void {
   if (phase === "stopped") { ownerCeremony = ceremony; generation += 1; setPhase("stopped"); }
   if (phase === "unfinished") { unfinishedCheck = async () => false; setPhase("unfinished"); }
   if (phase === "finish") { unfinishedCheck = async () => false; ownerCeremony = ceremony; setPhase("unfinished"); }
+  if (phase === "continue") offerSetupContinue(ceremony);
 }
 
 /** Forget everything at sign-out: wipe the window's seed; no line, no attempts, no check. */
 export function endRosterSetup(): void {
   generation += 1;
+  dropPendingStep();
   releaseSeed();
   ownerCeremony = undefined;
   unfinishedCheck = undefined;

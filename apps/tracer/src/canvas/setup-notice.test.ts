@@ -4,14 +4,15 @@
  * toast that says "Finishing server setup…" while quiet attempts run, says the server isn't fully
  * set up with the owner's "Finish setup" once they gave up, "Waiting for you to authenticate…"
  * while that ceremony waits, asks anyone else to ask the owner, and leaves once a roster exists;
- * showing the page again asks the server again. The toast surface is a recorder.
+ * showing the page again asks the server again. A prompt that needs one more press says "One more
+ * step to finish setting up." with "Continue" (r4 review P3-2). The toast surface is a recorder.
  */
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { ICON_ALERT, ICON_CLOCK } from "../../../../packages/ui/src/icons";
 import type { ToastController, ToastMessage } from "../../../../packages/ui/src/toast";
 import {
-  endRosterSetup, finishRosterSetup, noteUnfinishedSetup, rosterSetupPhase, SETUP_ASK_OWNER, SETUP_AUTHENTICATE, SETUP_FINISHING,
-  SETUP_UNFINISHED, type SetupRun, useSetupClock,
+  endRosterSetup, finishRosterSetup, noteUnfinishedSetup, offerSetupContinue, rosterSetupPhase, SETUP_ASK_OWNER, SETUP_AUTHENTICATE,
+  SETUP_CONTINUE, SETUP_FINISHING, SETUP_ONE_MORE, SETUP_UNFINISHED, type SetupRun, useSetupClock,
 } from "../roster-setup";
 import { SETUP_NOTICE_KEY, watchSetupNotice } from "./setup-notice";
 
@@ -93,4 +94,11 @@ test("tearing the page down takes the line down", async () => {
   await noteUnfinishedSetup(async () => false);
   stop();
   expect(dismissed).toEqual([SETUP_NOTICE_KEY]);
+});
+
+test("a prompt that needs one more press says so, with Continue and the alert glyph (r4 review P3-2)", () => {
+  const stop = watchSetupNotice(toast, () => {});
+  offerSetupContinue(async () => undefined);
+  expect(shown.at(-1)).toMatchObject({ key: SETUP_NOTICE_KEY, message: SETUP_ONE_MORE, icon: ICON_ALERT, duration: 0, action: { label: SETUP_CONTINUE } });
+  stop();
 });

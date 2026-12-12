@@ -643,8 +643,14 @@ async function registerNewAccount(
     // The owner's account is made in a setup ceremony (orch Q1), so its roster signer seed is made
     // here: the new passkey is asked once more, for the signer input bound to its credential ID
     // (#926 P2-1), and the seed is wrapped under that answer. An invited account makes its seed at
-    // its first ceremony that needs one, so it is never asked twice here.
-    if (owner) signer = await newSignerForPasskey(userId, keyId, publicKey.rp.id, [prfInput]);
+    // its first ceremony that needs one, so it is never asked twice here. A browser that wants a fresh
+    // press for that prompt gets "Continue" on the setup line once the account exists (r4 review P3-2).
+    let needsPress = false;
+    if (owner) {
+      const made = await newSignerForPasskey(userId, keyId, publicKey.rp.id, [prfInput]);
+      if (made === NEEDS_PRESS) needsPress = true;
+      else signer = made;
+    }
 
     // The recovery phrase is parsed before display so invalid server output cannot be wrapped.
     const recovery = await recoverySecrets(recoveryWords);
@@ -679,7 +685,7 @@ async function registerNewAccount(
       // the ceremony's plan (startOwnerSetup; r4 review P2-1).
       if (owner && finishPromise) {
         const stored: StoredWrap[] = [{ kind: "passkey", key_id: keyId, wrap: {} as Wrap, prf_input: vaultInput }];
-        startOwnerSetup(userId, signer, { base: rosterBase, rpId: publicKey.rp.id, stored });
+        startOwnerSetup(userId, signer, { base: rosterBase, rpId: publicKey.rp.id, stored }, needsPress);
         signer = undefined;
       }
       return userId;
@@ -1169,9 +1175,12 @@ async function ceremonySignerAtTap(
  * Calls the passkey before any await, so a click's activation reaches the prompt. Resolves with the passkey picked and
  * its output (the caller wipes it), or `undefined` when cancelled, unplanned or without an output.
  */
-function askPlannedPrf(plan: readonly Pick<SignerPlanEntry, "keyId" | "input">[], rpId: string | undefined): Promise<{ keyId: string; prf: Uint8Array } | undefined> {
+function askPlannedPrf(
+  plan: readonly Pick<SignerPlanEntry, "keyId" | "input">[], rpId: string | undefined, signal?: AbortSignal,
+): Promise<{ keyId: string; prf: Uint8Array } | undefined> {
   if (plan.length === 0) return Promise.resolve(undefined);
   return navigator.credentials.get({
+    ...(signal ? { signal } : {}),
     publicKey: {
       challenge: toArrayBuffer(crypto.getRandomValues(new Uint8Array(32))),
       ...(rpId ? { rpId } : {}),
@@ -1187,6 +1196,40 @@ function askPlannedPrf(plan: readonly Pick<SignerPlanEntry, "keyId" | "input">[]
     if (!plan.some((entry) => entry.keyId === keyId)) { prf.fill(0); return undefined; }
     return { keyId, prf };
   });
+}
+
+/**
+ * How long the passkey prompt right after making a passkey may take to settle before the page asks for one more press
+ * instead, in milliseconds: 10 s. A browser that wants a fresh press for a prompt so soon after the last one may leave
+ * it hanging rather than refuse it (iOS; orch 2026-12-12, r4 review P3-2). A person who sees the prompt answers it well
+ * within this; one who never saw it gets "Continue" instead of a page that waits for good.
+ */
+export const RIGHT_AFTER_CREATE_LIMIT_MS = 10_000;
+
+/** What {@link askRightAfterCreate} answers when the prompt needs a fresh press: refused, or still open at the limit. */
+const NEEDS_PRESS = "needs-press";
+
+/**
+ * {@link askPlannedPrf} right after a passkey was made, with no fresh press of its own. The prompt is the first try; it
+ * comes to {@link NEEDS_PRESS} when the browser refuses it (`NotAllowedError`) or it has not settled
+ * {@link RIGHT_AFTER_CREATE_LIMIT_MS} after it started, which aborts it. An answer that arrives after that is wiped
+ * unread, so the press that follows is the only one that opens anything. Any other failure is `undefined`.
+ */
+function askRightAfterCreate(
+  plan: readonly Pick<SignerPlanEntry, "keyId" | "input">[], rpId: string | undefined,
+): Promise<{ keyId: string; prf: Uint8Array } | undefined | typeof NEEDS_PRESS> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const hung = new Promise<typeof NEEDS_PRESS>((done) => {
+    timer = setTimeout(() => { controller.abort(); done(NEEDS_PRESS); }, RIGHT_AFTER_CREATE_LIMIT_MS);
+  });
+  const asked = askPlannedPrf(plan, rpId, controller.signal).catch((error: unknown) =>
+    error instanceof Error && error.name === "NotAllowedError" && !controller.signal.aborted ? NEEDS_PRESS : undefined);
+  return Promise.race([asked, hung]).then((result) => {
+    // Too late: the person is offered the press instead, so this answer opens nothing.
+    if (result === NEEDS_PRESS) void asked.then((late) => { if (late && late !== NEEDS_PRESS) late.prf.fill(0); });
+    return result;
+  }).finally(() => { clearTimeout(timer); });
 }
 
 /** Open `entry`'s wrap with its signer PRF output `prf`, or make the account's first seed under it. Never throws. */
@@ -1231,28 +1274,49 @@ async function wrapSeedForPasskey(seed: Uint8Array, userId: string, keyId: strin
   const salt = newSignerSalt();
   const input = await signerPrfInput(salt, userId, keyId);
   if (collidesWithVaultInput(salt, input, vaultInputs)) throw new Error("signer input collides");
-  const answer = await askPlannedPrf([{ keyId, input }], rpId);
+  const answer = await askRightAfterCreate([{ keyId, input }], rpId);
+  if (answer === NEEDS_PRESS) {
+    // The browser wants a fresh press (r4 review P3-2): a copy of the seed waits for "Continue", at most
+    // SETUP_CONTINUE_HOLD_MS, and is wiped however that ends; the caller wipes its own copy as before.
+    const held = seed.slice();
+    const setup = await rosterSetup();
+    setup.offerContinueStep(
+      () => askPlannedPrf([{ keyId, input }], rpId).then(async (pressed) => {
+        if (pressed) await sealAndSaveSigner(held, pressed.prf, userId, keyId, salt);
+      }),
+      () => { held.fill(0); },
+    );
+    return;
+  }
   if (!answer) throw new Error("no signer output");
+  await sealAndSaveSigner(seed, answer.prf, userId, keyId, salt);
+}
+
+/** Seal `seed` for passkey `keyId` under its signer PRF output `prf` (wiped here) and save the wrap. Rejects when it could not. */
+async function sealAndSaveSigner(seed: Uint8Array, prf: Uint8Array, userId: string, keyId: string, salt: Uint8Array): Promise<void> {
   try {
-    const sealed = await sealSignerSeed(answer.prf, seed, userId, keyId, salt);
+    const sealed = await sealSignerSeed(prf, seed, userId, keyId, salt);
     await post("roster-signer-save", { key_id: keyId, sealed: base64url(sealed) });
   } finally {
-    answer.prf.fill(0);
+    prf.fill(0);
   }
 }
 
 /**
  * Make the account's first seed in the owner's setup ceremony, wrapped for its new passkey `keyId` under that
  * passkey's signer input (asked once; bound to its credential ID, so not askable before it exists). The wrap is
- * saved later, once the account exists. `undefined` when the passkey gave no signer output. Never throws.
+ * saved later, once the account exists. `undefined` when the passkey gave no signer output; {@link NEEDS_PRESS} when
+ * the browser wants a fresh press for the prompt (the setup line then offers "Continue"). Never throws.
  */
-async function newSignerForPasskey(userId: string, keyId: string, rpId: string | undefined, vaultInputs: readonly Uint8Array[]): Promise<CeremonySigner | undefined> {
+async function newSignerForPasskey(
+  userId: string, keyId: string, rpId: string | undefined, vaultInputs: readonly Uint8Array[],
+): Promise<CeremonySigner | undefined | typeof NEEDS_PRESS> {
   try {
     const salt = newSignerSalt();
     const input = await signerPrfInput(salt, userId, keyId);
     if (collidesWithVaultInput(salt, input, vaultInputs)) return undefined;
-    const answer = await askPlannedPrf([{ keyId, input }], rpId);
-    if (!answer) return undefined;
+    const answer = await askRightAfterCreate([{ keyId, input }], rpId);
+    if (answer === NEEDS_PRESS || !answer) return answer;
     try {
       return await openOrMakeSigner(userId, { keyId, salt, input }, answer.prf);
     } finally {
@@ -1392,9 +1456,10 @@ export function ownerGenesisSettled(): Promise<void> {
  * The owner's new account page: save the seed made in this setup ceremony and start the setup window with it
  * (`roster-setup.ts`: capped backoff, the line on screen, "Finish setup" once it gives up; orch Q1). Only an owner
  * setup ceremony signs a genesis (review P2-3, narrowed; D501 18:41 amendment). Without a seed (the passkey gave no
- * signer output), the line offers "Finish setup" at once. Takes ownership of `signer`. Never rejects.
+ * signer output, or its wrap was not saved), the line offers "Finish setup" at once; when the prompt for it needed a
+ * fresh press (`needsPress`), "Continue" (r4 review P3-2). Takes ownership of `signer`. Never rejects.
  */
-function startOwnerSetup(userId: string, signer: CeremonySigner | undefined, owner: OwnerSetup): void {
+function startOwnerSetup(userId: string, signer: CeremonySigner | undefined, owner: OwnerSetup, needsPress = false): void {
   rosterSignIn = rosterSignIn
     .then(async () => {
       const made = signer?.wrap;
@@ -1406,6 +1471,7 @@ function startOwnerSetup(userId: string, signer: CeremonySigner | undefined, own
         try {
           const setup = await rosterSetup();
           const ceremony = await setupCeremony(userId, confirmed);
+          if (!seed && needsPress) { setup.offerSetupContinue(ceremony); return; }
           if (!seed) { await setup.noteUnfinishedSetup(serverHasRoster, ceremony); return; }
           const run = genesisRun(userId, seed, owner.base, setup.genesisOutcome);
           seed = undefined;

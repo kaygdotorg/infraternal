@@ -12,8 +12,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { installFakeIndexedDb } from "../test/fake-indexeddb";
 import type { GenesisSigner } from "./roster-genesis.on-demand";
 import {
-  endRosterSetup, finishRosterSetup, genesisOutcome, noteUnfinishedSetup, recheckRosterSetup, rosterSetupPhase,
-  rosterSetupSettled, runSetupCeremony, SETUP_ATTEMPT_FLOOR_MS, SETUP_ATTEMPT_LIMIT_MS, SETUP_BACKOFF_MS, SETUP_FINISH,
+  endRosterSetup, finishRosterSetup, genesisOutcome, noteUnfinishedSetup, offerContinueStep, offerSetupContinue, recheckRosterSetup,
+  rosterSetupPhase, rosterSetupSettled, runSetupCeremony, SETUP_CONTINUE, SETUP_ATTEMPT_FLOOR_MS, SETUP_ATTEMPT_LIMIT_MS, SETUP_BACKOFF_MS, SETUP_FINISH,
   SETUP_GIVE_UP_MS, setupAction, type SetupCeremony, type SetupOutcome, type SetupPhase, type SetupRun, stopForPageHide,
   useSetupClock, watchRosterSetup,
 } from "./roster-setup";
@@ -271,6 +271,52 @@ describe("unfinished server setup (#801 U5, review P2-B)", () => {
       expect(signals).toHaveLength(1);
       expect(run.released.count).toBe(1);
     }
+  });
+
+  test("a step waiting for Continue is dropped once at sign-out and when the page goes away (r4 review P3-2)", async () => {
+    useSetupClock({ now: () => 0, wait: async () => {}, expire: () => new Promise<void>(() => {}) });
+    for (const end of [endRosterSetup, stopForPageHide]) {
+      endRosterSetup();
+      let ran = 0;
+      let dropped = 0;
+      offerContinueStep(async () => { ran += 1; }, () => { dropped += 1; });
+      expect(rosterSetupPhase()).toBe("continue");
+      expect(setupAction()).toBe(SETUP_CONTINUE);
+      end();
+      expect(dropped).toBe(1);
+      expect(rosterSetupPhase()).toBe("none");
+      // Nothing is left to press.
+      await runSetupCeremony();
+      expect(ran).toBe(0);
+      expect(dropped).toBe(1);
+    }
+  });
+
+  test("Continue runs its step once from the press, drops it once after, and a cancelled press asks nothing more (r4 review P3-2)", async () => {
+    useSetupClock({ now: () => 0, wait: async () => {}, expire: () => new Promise<void>(() => {}) });
+    let ran = 0;
+    let dropped = 0;
+    offerContinueStep(async () => { ran += 1; }, () => { dropped += 1; });
+    const pressed = runSetupCeremony();
+    // The step started from the press itself, before any await.
+    expect(ran).toBe(1);
+    expect(rosterSetupPhase()).toBe("authenticating");
+    await pressed;
+    expect(dropped).toBe(1);
+    expect(rosterSetupPhase()).toBe("none");
+    await runSetupCeremony();
+    expect(ran).toBe(1);
+  });
+
+  test("the owner's Continue runs the setup ceremony, and a cancelled one puts Continue back (r4 review P3-2)", async () => {
+    let ceremonies = 0;
+    offerSetupContinue(async () => { ceremonies += 1; return undefined; });
+    expect(rosterSetupPhase()).toBe("continue");
+    expect(setupAction()).toBe(SETUP_CONTINUE);
+    await runSetupCeremony();
+    expect(ceremonies).toBe(1);
+    expect(rosterSetupPhase()).toBe("continue");
+    expect(setupAction()).toBe(SETUP_CONTINUE);
   });
 
   test("an attempt that never answers is cut off at its time limit, so the window still gives up", async () => {

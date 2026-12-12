@@ -14,12 +14,16 @@
  * all-zero input, the vault input here, gives all-zero output; any other input its SHA-256), so a
  * wrap opens only when the ceremony asked for exactly the right input.
  */
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, test } from "bun:test";
 import { installFakeIndexedDb } from "../test/fake-indexeddb";
-import { addSecondPasskey, AuthError, failedAttempt, loginWithPasskey, logout, ownerGenesisSettled, registerOwner, rosterSignInSettled, UnreachableError } from "./auth";
+import {
+  addSecondPasskey, AuthError, failedAttempt, loginWithPasskey, logout, ownerGenesisSettled, registerOwner, RIGHT_AFTER_CREATE_LIMIT_MS,
+  rosterSignInSettled, UnreachableError,
+} from "./auth";
 import { openSignerSeed, rosterAnchorMissing, sealSignerSeed, signerOnOtherPasskey, signerPrfInput } from "./roster-signer";
 import {
-  endRosterSetup, rosterSetupPhase, rosterSetupSettled, runSetupCeremony, setupAction, type SetupPhase, useSetupClock,
+  endRosterSetup, rosterSetupPhase, rosterSetupSettled, runSetupCeremony, SETUP_CONTINUE, SETUP_CONTINUE_HOLD_MS, setupAction, type SetupPhase,
+  useSetupClock,
   watchRosterSetup,
 } from "./roster-setup";
 
@@ -42,10 +46,15 @@ let seen: string[] = [];
 let answers: Record<string, unknown> = {};
 /** The last `roster-signer-save` body the fake server received. */
 let savedWrap: { key_id?: string; sealed?: string } | undefined;
+/**
+ * How the fake passkey handles its next `get` prompts, in order: an entry replaces that prompt's answer (`answer` is
+ * the answer it would give), `undefined` keeps it. Used up as prompts come.
+ */
+let getPlan: (((answer: () => Promise<Credential>, signal: AbortSignal | undefined) => Promise<unknown>) | undefined)[] = [];
 
 beforeEach(() => {
   installFakeIndexedDb();
-  prompts = []; seeds = []; seen = []; answers = {}; savedWrap = undefined;
+  prompts = []; seeds = []; seen = []; answers = {}; savedWrap = undefined; getPlan = [];
   endRosterSetup();
 });
 afterEach(() => { useSetupClock(); endRosterSetup(); });
@@ -119,11 +128,13 @@ async function withFakes<T>(body: () => Promise<T>, getId = new Uint8Array(16), 
   const decrypt = crypto.subtle.decrypt;
   globals.PublicKeyCredential = Credential; globals.AuthenticatorAssertionResponse = Assertion; globals.AuthenticatorAttestationResponse = Attestation;
   Object.defineProperty(navigator, "credentials", { configurable: true, value: {
-    get: (options: { publicKey: Record<string, unknown> }) => {
+    get: (options: { publicKey: Record<string, unknown>; signal?: AbortSignal }) => {
       prompts.push({ kind: "get", options: options.publicKey });
       // A prompt that names credentials is answered by the first it names, as a person picks the only one offered.
       const allowed = (options.publicKey.allowCredentials as { id: BufferSource }[] | undefined)?.[0]?.id;
-      return answerFrom(Credential, allowed ? bytesOf(allowed) : getId, options.publicKey);
+      const answer = () => answerFrom(Credential, allowed ? bytesOf(allowed) : getId, options.publicKey);
+      const planned = getPlan.shift();
+      return planned ? planned(answer, options.signal) : answer();
     },
     create: (options: { publicKey: Record<string, unknown> }) => {
       prompts.push({ kind: "create", options: options.publicKey });
@@ -539,5 +550,120 @@ test("a wrap whose save failed never signs: Finish setup makes and saves a fresh
   expect(bytesOf(inputsFor(prompts[0]!.options, KEY_ID)!.first!)).toEqual(await signerPrfInput(salt, USER, KEY_ID));
   expect(rosterSetupPhase()).toBe("none");
   expect(allSeedsWiped()).toBe(true);
+  await signOut();
+});
+
+/** A passkey prompt the browser refuses because it wants a fresh press. */
+const refused = () => Promise.reject(new DOMException("The request is not allowed without a fresh press.", "NotAllowedError"));
+
+test("a refused prompt right after create offers Continue, whose press makes, saves and signs with one seed (r4 review P3-2)", async () => {
+  getPlan = [refused];
+  const phases = await registerAsOwner({ state: "exists" });
+  // No seed yet and nothing saved: the account exists, and the line asks for one more press.
+  expect(seen).toEqual(["setup-start", "registration-finish"]);
+  expect(phases).toEqual(["none", "continue"]);
+  expect(setupAction()).toBe(SETUP_CONTINUE);
+  expect(seeds).toHaveLength(0);
+
+  prompts = [];
+  await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
+  expect(prompts.map(({ kind }) => kind)).toEqual(["get"]);
+  expect(seen.slice(2)).toEqual(["roster-signer-save", "roster-genesis-start"]);
+  expect(rosterSetupPhase()).toBe("none");
+  expect(seeds).toHaveLength(1);
+  expect(allSeedsWiped()).toBe(true);
+  await signOut();
+});
+
+test("a prompt still open 10 s after it started is aborted, then Continue; its late answer opens nothing (r4 review P3-2)", async () => {
+  let started: () => void = () => {};
+  const asked = new Promise<void>((done) => { started = done; });
+  let aborted = false;
+  // A browser that leaves the prompt hanging, and answers only after it was aborted.
+  getPlan = [(answer, signal) => {
+    started();
+    return new Promise((done) => { signal?.addEventListener("abort", () => { aborted = true; void answer().then(done); }, { once: true }); });
+  }];
+  jest.useFakeTimers();
+  let registered: Promise<SetupPhase[]>;
+  try {
+    registered = registerAsOwner({ state: "exists" });
+    await asked;
+    jest.advanceTimersByTime(RIGHT_AFTER_CREATE_LIMIT_MS - 1);
+    expect(aborted).toBe(false);
+    jest.advanceTimersByTime(1);
+    expect(aborted).toBe(true);
+  } finally {
+    jest.useRealTimers();
+  }
+  const phases = await registered;
+  await withFakes(settle);
+  expect(phases).toEqual(["none", "continue"]);
+  expect(setupAction()).toBe(SETUP_CONTINUE);
+  // The late answer was not used: no seed was made or opened from it, and nothing was saved.
+  expect(seeds).toHaveLength(0);
+  expect(seen).toEqual(["setup-start", "registration-finish"]);
+
+  await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
+  expect(seen.slice(2)).toEqual(["roster-signer-save", "roster-genesis-start"]);
+  expect(seeds).toHaveLength(1);
+  expect(allSeedsWiped()).toBe(true);
+  await signOut();
+});
+
+test("adding a passkey: a refused prompt for the new passkey's wrap waits for Continue with a held copy, wiped after (r4 review P3-2)", async () => {
+  const seed = new Uint8Array(64).fill(7);
+  const old = await signerWrap(seed);
+  signInAnswers([await accountEnvelope(), old.entry], ADD_PASSKEY);
+  // The old passkey's tap is answered; the prompt right after the new passkey is made is refused.
+  getPlan = [undefined, refused];
+  await withFakes(() => addSecondPasskey(USER), new Uint8Array(16), new Uint8Array(16).fill(0x10));
+  expect(savedWrap).toBeUndefined();
+  expect(rosterSetupPhase()).toBe("continue");
+  expect(setupAction()).toBe(SETUP_CONTINUE);
+
+  prompts = [];
+  await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); }, new Uint8Array(16), new Uint8Array(16).fill(0x10));
+  expect(prompts.map(({ kind }) => kind)).toEqual(["get"]);
+  expect(savedWrap?.key_id).toBe(NEW_KEY_ID);
+  const sealed = new Uint8Array(Buffer.from(savedWrap!.sealed!, "base64url"));
+  const input = await signerPrfInput(sealed.slice(0, 32), USER, NEW_KEY_ID);
+  expect(bytesOf(inputsFor(prompts[0]!.options, NEW_KEY_ID)!.first!)).toEqual(input);
+  expect(await openSignerSeed((await fakePrf(input))!, sealed, USER, NEW_KEY_ID)).toEqual(seed);
+  expect(rosterSetupPhase()).toBe("none");
+  await signOut();
+});
+
+test("an unpressed Continue drops its held seed copy once its hold ends (r4 review P3-2)", async () => {
+  const seed = new Uint8Array(64).fill(7);
+  const old = await signerWrap(seed);
+  let now = 0;
+  const holds: number[] = [];
+  let expire: () => void = () => {};
+  useSetupClock({ now: () => now, wait: async () => {}, expire: (ms) => { holds.push(ms); return new Promise<void>((done) => { expire = done; }); } });
+  signInAnswers([await accountEnvelope(), old.entry], ADD_PASSKEY);
+  getPlan = [undefined, refused];
+  // The copy the step holds is the one 64-byte `slice` of the seed made while it waits: watch slices of it.
+  const held: Uint8Array[] = [];
+  const slice = Uint8Array.prototype.slice;
+  Uint8Array.prototype.slice = function (this: Uint8Array, ...args: [number?, number?]) {
+    const out = slice.apply(this, args);
+    if (out.length === 64 && out.every((byte) => byte === 7)) held.push(out);
+    return out;
+  };
+  try {
+    await withFakes(() => addSecondPasskey(USER), new Uint8Array(16), new Uint8Array(16).fill(0x10));
+  } finally {
+    Uint8Array.prototype.slice = slice;
+  }
+  expect(rosterSetupPhase()).toBe("continue");
+  expect(holds).toEqual([SETUP_CONTINUE_HOLD_MS]);
+  expect(held.length).toBeGreaterThan(0);
+  expect(held.some((copy) => copy.some((byte) => byte !== 0))).toBe(true);
+  expire();
+  await settle();
+  expect(held.every((copy) => copy.every((byte) => byte === 0))).toBe(true);
+  expect(rosterSetupPhase()).toBe("none");
+  expect(setupAction()).toBeUndefined();
   await signOut();
 });
