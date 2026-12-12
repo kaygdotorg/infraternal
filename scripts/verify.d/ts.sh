@@ -120,9 +120,10 @@ ts_verify_fast() {
     (cd -- "$repo_dir/apps/tracer" && bun install --frozen-lockfile && bun run check && bun test ./app-icons.test.ts ./browser-build.test.ts ./chunk-classes.test.ts ./docs-anchors.test.ts ./docs-build.test.ts ./docs-dataset.test.ts ./docs-extras.test.ts ./docs-figure.test.ts ./docs-site.test.ts ./entity-palette.test.ts ./entry-preload.test.ts ./favicon-ico.test.ts ./fingerprint.test.ts ./install-release.test.ts ./install-script.test.ts ./precache.test.ts ./wasm-budget.test.ts ./mock-path-gate.test.ts test/layout-coalescing-review.test.ts test/layout-identity-review.test.ts real/attachment-bookkeeping.test.ts real/restart-namespace.test.ts test/no-overshoot.test.ts test/motion-speed.test.ts test/recovery-ui.test.ts test/recovery-crypto.test.ts test/recovery-rotation.test.ts test/add-passkey.test.ts test/recovery-wait.test.ts test/link-doubt.test.ts test/close-reasons.test.ts test/tls-front.test.ts && bun run build && bun run transfer-budget.ts && bun run mock-path-gate.ts) || return $?
 
     # Unit files that sit in no other row (#798): the browser peer's #580 hardening
-    # tests and the scripts' own tests. Each takes well under a second.
-    printf '\n==> Browser peer and script unit tests\n'
-    (cd -- "$repo_dir" && bun test packages/browser-peer/src scripts/release/review.test.ts \
+    # tests, the roster signer loader's (#801 U5) and the scripts' own tests. Each takes
+    # well under a second.
+    printf '\n==> Browser peer, roster signer and script unit tests\n'
+    (cd -- "$repo_dir" && bun test packages/browser-peer/src packages/browser-signer/src scripts/release/review.test.ts \
         scripts/owner-journeys.d/fixtures.test.ts scripts/mesh-contract-review.test.ts) || return $?
 
     printf '\n==> Settings browser specs (production build, Chromium)\n'
