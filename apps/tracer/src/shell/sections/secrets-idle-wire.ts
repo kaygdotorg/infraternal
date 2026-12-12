@@ -13,8 +13,20 @@
  *   under the rule below. Until the first reading arrives the clock reads Careful, so a hold opened
  *   that early fails toward the shortest window (and keeps it, because the clock never lengthens an open hold). The live
  *   source only turns `ready` after a passkey tap, so in practice the reading is in long before.
+ * - It also reads the store each time the person comes back to the tab: a window `focus`, a `pageshow` and a
+ *   `visibilitychange` to visible, the same returns the clock itself checks on. An open hold would otherwise only learn
+ *   of a tightening that no announcement reached when it locked, so a tab that missed another tab's move to Careful kept
+ *   its looser window for up to an hour. A stricter answer locks at once (below); a looser one cannot lengthen the open
+ *   hold, because the clock never does. While a reading is in flight, further asks merge into one more reading after it,
+ *   whose answer is the one applied, so only one reading counts at a time. Against a store that stays hung, at most one
+ *   more read is given up and left pending per Careful window (below).
  * - A reading that has not answered within Careful's own window counts as Careful, so a store that hangs (a blocked
- *   IndexedDB open) cannot keep an older, longer window in force for longer than the strictest preset would allow.
+ *   IndexedDB open) cannot keep an older, longer window in force for longer than the strictest preset would allow. The
+ *   window runs from the oldest reading still unanswered, so asking again (each return to the tab does) never restarts
+ *   it. This locks an open hold at once when it fires, even in the middle of use: that is deliberate, because a store
+ *   that cannot answer for two minutes cannot show that the preset was not tightened, and the lock fails closed. The
+ *   unanswered reading is then given up on, so a store that recovers is read again at the next ask, and that reading's
+ *   own answer is ignored if it ever comes.
  * - A reading that is stricter than the one in force while Secrets are unlocked locks them at once: the paper's rule
  *   "tightening clears every active hold on the surface, unconditionally" (docs/design/secrets-unlock-presets.md, clock
  *   rule 1), and clock A's hold is one of them. The lock goes through the clock (`IdleLock.lockNow`), so one that throws
@@ -22,9 +34,10 @@
  * - The store fails closed by itself (`readPreset` answers Careful when it cannot read), and a reader that rejects anyway
  *   counts as Careful here.
  *
- * Uses are presses and keys inside a Secrets window, which the section reports on `page.activity`.
+ * Uses are presses, keys and entered text (dictation, a long-press paste) inside a Secrets window, which the section
+ * reports on `page.activity`.
  */
-import { idleWindowMs, pageSchedule, watchIdleLock, type IdleLockPage, type LockableSource, type TabClocks } from "./secrets-idle-lock";
+import { idleWindowMs, pageSchedule, RETURN_EVENTS, watchIdleLock, type IdleLockPage, type LockableSource, type TabClocks } from "./secrets-idle-lock";
 import { onPresetChange, readPreset, strictness, type PresetReading, type UnlockPreset } from "./secrets-preset";
 
 /** What {@link wireIdleLock} needs besides the source. Only `page` is required; tests replace the rest. */
@@ -59,8 +72,17 @@ export function wireIdleLock(source: LockableSource, deps: IdleWireDeps): () => 
   const schedule = deps.schedule ?? pageSchedule;
   let applied: UnlockPreset | undefined;
   let gone = false;
-  /** Counts readings asked for; only the newest one's answer is applied, so a slow old read cannot undo a newer one. */
-  let asked = 0;
+  /**
+   * True while the reading that counts is unanswered. Only one counts at a time; a reading given up by the bound
+   * ({@link giveUp}) may still be pending in the store, but its answer is ignored.
+   */
+  let reading = false;
+  /**
+   * Set when a reading is asked for while another is in flight. The answer in flight is then dropped when it comes and
+   * one more reading starts, so the answer applied is always one asked for after the newest ask, and a store that hangs
+   * holds one transaction rather than one per return to the tab.
+   */
+  let again = false;
   /** The clock's listener for a changed preset, handed over through `presetChanged`. */
   const changed = new Set<(tightened: boolean) => void>();
 
@@ -71,25 +93,64 @@ export function wireIdleLock(source: LockableSource, deps: IdleWireDeps): () => 
     for (const listener of [...changed]) listener(tightened);
   };
 
-  /** Cancels the bound on the newest reading while it is pending. */
+  /**
+   * Cancels the bound while a reading is unanswered. It is set when the first unanswered reading is asked for and cleared
+   * when an answer is applied, when the bound fires and gives the reading up ({@link giveUp}), or on stop, so it
+   * measures from the oldest ask still waiting.
+   */
   let cancelBound: (() => void) | undefined;
 
   /**
-   * Reads the store again and applies the answer, unless a newer read was asked for or the wire stopped meanwhile. If the
-   * answer takes longer than Careful's window, Careful is applied meanwhile; a late answer is still applied when it comes.
+   * Numbers the readings started; a reading's answer is used only while its number is still the newest. The bound bumps
+   * it when it gives up on a reading that never answered, so that reading's late answer is ignored if it ever comes.
    */
-  const refresh = (): void => {
-    const mine = ++asked;
-    const current = (): boolean => !gone && mine === asked;
-    cancelBound?.();
-    cancelBound = schedule(idleWindowMs(UNREAD), () => { if (current()) { cancelBound = undefined; apply(UNREAD); } });
+  let started = 0;
+
+  /** Starts one reading of the store, and on its answer either applies it or, when asked again meanwhile, reads again. */
+  const start = (): void => {
+    reading = true;
+    const mine = ++started;
     const settle = (preset: UnlockPreset): void => {
-      if (!current()) return;
+      if (mine !== started) return;
+      reading = false;
+      if (gone) return;
+      if (again) { again = false; start(); return; }
       cancelBound?.();
       cancelBound = undefined;
       apply(preset);
     };
-    read().then((reading) => settle(reading.preset), () => settle(UNREAD));
+    read().then((answer) => settle(answer.preset), () => settle(UNREAD));
+  };
+
+  /**
+   * The bound on a reading: Careful's window has passed since the oldest unanswered ask. Careful goes in force, and the
+   * reading in flight is given up on, so a store that hung and then recovers is read again at the next ask (at once when
+   * an ask is already waiting) rather than never again. Without that, one read that never settles would hold every
+   * later ask behind it for the life of the page.
+   */
+  const giveUp = (): void => {
+    cancelBound = undefined;
+    if (gone) return;
+    started += 1;
+    reading = false;
+    const waiting = again;
+    again = false;
+    // Applying Careful can lock, and the lock asks for a reading itself; that one then covers the waiting ask.
+    apply(UNREAD);
+    if (waiting && !reading) refresh();
+  };
+
+  /**
+   * Asks for a fresh reading of the store and applies its answer, unless the wire stopped meanwhile. A reading already in
+   * flight absorbs the ask (see {@link again}). If no answer has been applied within Careful's window of the oldest ask
+   * still waiting, Careful is applied meanwhile and that reading is given up on ({@link giveUp}).
+   */
+  const refresh = (): void => {
+    // A newer ask keeps the running bound rather than restarting it: returns to the tab can come every few seconds, and
+    // restarting on each would let a hung store keep an older, longer window in force for as long as they kept coming.
+    cancelBound ??= schedule(idleWindowMs(UNREAD), giveUp);
+    if (reading) { again = true; return; }
+    start();
   };
 
   /** The source's status as last seen, so only a move into `locked` or `loading` asks for a reading, not every change. */
@@ -108,13 +169,22 @@ export function wireIdleLock(source: LockableSource, deps: IdleWireDeps): () => 
     ...(deps.clocks ? { clocks: deps.clocks } : {}),
     ...(deps.schedule ? { schedule: deps.schedule } : {}),
   });
+  /**
+   * Reads the preset again when the person comes back to the tab, unless the page is still hidden (a `focus` can reach a
+   * hidden page). The clock checks itself on the same events, so this only adds the fresh reading.
+   */
+  const onReturn = (): void => { if (deps.page.document.visibilityState !== "hidden") refresh(); };
   const stopChange = subscribe(refresh);
   const stopStatus = source.onChange(onStatus);
+  deps.page.document.addEventListener("visibilitychange", onReturn);
+  for (const type of RETURN_EVENTS) deps.page.window.addEventListener(type, onReturn);
   refresh();
   return () => {
     gone = true;
     cancelBound?.();
     cancelBound = undefined;
+    deps.page.document.removeEventListener("visibilitychange", onReturn);
+    for (const type of RETURN_EVENTS) deps.page.window.removeEventListener(type, onReturn);
     stopStatus();
     stopChange();
     stopWatch();

@@ -5,7 +5,8 @@
  */
 import { expect, test } from "bun:test";
 import {
-  createIdleLock, idleWindowMs, LOCK_RETRY_FIRST_MS, LOCK_RETRY_MAX_MS, skewAllowanceMs, unwiredPreset, watchIdleLock, webIdleLockLines,
+  createIdleLock, idleWindowMs, LOCK_RETRY_FIRST_MS, LOCK_RETRY_MAX_MS, skewAllowanceMs, TEXT_USE_BOUND_MS, unwiredPreset, watchIdleLock,
+  webIdleLockLines,
   type IdleLockReason, type LockableSource, type UnlockPreset,
 } from "./secrets-idle-lock";
 
@@ -500,6 +501,123 @@ test("a press or a key in Secrets is a use, and moving the pointer is not", () =
   page.window.dispatchEvent(new Event("focus"));
   expect(source.status()).toBe("locked");
   stop();
+});
+
+/** Moves both of `now`'s clocks forward by `ms`, as on an awake device. */
+const advance = (now: { wall: number; mono: number }, ms: number): void => { now.wall += ms; now.mono += ms; };
+
+/** A Careful hold over a fresh source and page with clocks moved by hand, for the text-event tests below. */
+function carefulHold() {
+  const source = fakeSource();
+  const page = fakePage();
+  const { now, clocks, schedule } = heldClocks();
+  const stop = watchIdleLock(source, page, { preset: () => "careful", clocks, schedule });
+  source.unlock();
+  /** True while Secrets are open, read through a return to the tab, which checks without counting as a use. */
+  const open = (): boolean => { page.window.dispatchEvent(new Event("focus")); return source.status() === "ready"; };
+  return { source, page, now, stop, open };
+}
+
+test("text that arrives soon after a tap, as iOS dictation and a long-press paste send it, is a use", () => {
+  for (const type of ["beforeinput", "input", "paste"]) {
+    const { page, now, stop, open } = carefulHold();
+    page.activity.dispatchEvent(new Event("pointerdown"));
+    // One phrase 90 seconds after the tap slides the hold, so it stays open well past the tap's own two minutes.
+    advance(now, 90_000);
+    page.activity.dispatchEvent(new Event(type));
+    advance(now, 110_000);
+    expect({ type, open: open() }).toEqual({ type, open: true });
+    stop();
+  }
+});
+
+test("text more than Careful's window after the last tap or key is not a use", () => {
+  for (const type of ["beforeinput", "input", "paste"]) {
+    const { page, now, stop, open } = carefulHold();
+    page.activity.dispatchEvent(new Event("keydown"));
+    advance(now, 100_000);
+    page.activity.dispatchEvent(new Event(type));
+    // 120 seconds after the key: past the text allowance, so this one does not slide.
+    advance(now, 20_000);
+    page.activity.dispatchEvent(new Event(type));
+    advance(now, 99_999);
+    expect({ type, open: open() }).toEqual({ type, open: true });
+    advance(now, 1);
+    expect({ type, open: open() }).toEqual({ type, open: false });
+    stop();
+  }
+});
+
+test("a stream of text with no tap or key, as a script making trusted input would send, never keeps Secrets open", () => {
+  const { page, now, stop, open } = carefulHold();
+  page.activity.dispatchEvent(new Event("pointerdown"));
+  const tap = now.mono;
+  // An input every 30 seconds for ten minutes; none of them may move the allowance, which ends two minutes after the tap.
+  let lockedAt: number | undefined;
+  for (let step = 0; step < 20 && lockedAt === undefined; step += 1) {
+    advance(now, 30_000);
+    page.activity.dispatchEvent(new Event("input"));
+    if (!open()) lockedAt = now.mono - tap;
+  }
+  // Text at 30, 60 and 90 s slides; the last slide at 90 s holds to 210 s, so the check at 210 s finds it locked.
+  expect(lockedAt).toBe(210_000);
+  // The bound is Careful's window: no forged stream outlives the last real tap by more than twice it.
+  expect(lockedAt! <= 2 * TEXT_USE_BOUND_MS).toBe(true);
+  stop();
+});
+
+test("a new tap opens the text allowance again", () => {
+  const { page, now, stop, open } = carefulHold();
+  page.activity.dispatchEvent(new Event("pointerdown"));
+  advance(now, 100_000);
+  page.activity.dispatchEvent(new Event("pointerdown"));
+  advance(now, 110_000);
+  // 210 s after the first tap, 110 s after the second: text counts again.
+  page.activity.dispatchEvent(new Event("input"));
+  advance(now, 115_000);
+  expect(open()).toBe(true);
+  stop();
+});
+
+/**
+ * Taps while Secrets are locked, moves the two clocks apart by `wallMs` and `monoMs`, then unlocks and sends one text
+ * event 60 s into the fresh hold. The fresh hold has nothing to refuse, so only the text allowance decides whether the
+ * event slid it.
+ * @returns whether Secrets are still open 160 s into the hold: true only when the text event counted
+ */
+function textCountedAfter(wallMs: number, monoMs: number): boolean {
+  const source = fakeSource();
+  const page = fakePage();
+  const { now, clocks, schedule } = heldClocks();
+  const stop = watchIdleLock(source, page, { preset: () => "careful", clocks, schedule });
+  page.activity.dispatchEvent(new Event("pointerdown"));
+  now.wall += wallMs;
+  now.mono += monoMs;
+  source.unlock();
+  advance(now, 60_000);
+  page.activity.dispatchEvent(new Event("input"));
+  advance(now, 100_000);
+  page.window.dispatchEvent(new Event("focus"));
+  const open = source.status() === "ready";
+  stop();
+  return open;
+}
+
+test("text 90 s after a tap counts when both clocks agree (the control for the tests below)", () => {
+  expect(textCountedAfter(30_000, 30_000)).toBe(true);
+});
+
+test("text gives no allowance after the wall clock was set back ten minutes and the monotonic one passed the bound", () => {
+  expect(textCountedAfter(-10 * 60_000, TEXT_USE_BOUND_MS)).toBe(false);
+});
+
+test("text gives no allowance when the wall clock went back since the tap, even with the monotonic one close", () => {
+  // Set back 90 s right after the tap; with the 60 s into the hold, the wall time since the tap reads -30 s.
+  expect(textCountedAfter(-90_000, 0)).toBe(false);
+});
+
+test("text gives no allowance once the monotonic clock passed the bound, even with the wall clock close", () => {
+  expect(textCountedAfter(0, TEXT_USE_BOUND_MS)).toBe(false);
 });
 
 test("lock clears the held state: the source's own lock wipes the key bytes and the hold is gone", () => {
