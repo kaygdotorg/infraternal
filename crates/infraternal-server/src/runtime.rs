@@ -1601,13 +1601,44 @@ pub(crate) struct SourceBucket {
     requests: u8,
 }
 
+/// The stable reason code [`source_admission`] answers when an `/auth/` path carries a
+/// percent-escape (#932). Clients can match it; the message beside it may change.
+const AUTH_PATH_ENCODED: &str = "auth_path_encoded";
+
+/// Whether `path` is an `/auth/` path written with any percent-escape.
+///
+/// `path` is the request target's path alone (`Uri::path`), so a `%` in the query string
+/// never counts. Our clients always send these paths as plain kebab-case names, so an
+/// escape here can only be an attempt to spell an exact path another way (#932).
+fn encoded_auth_path(path: &str) -> bool {
+    path.starts_with("/auth/") && path.contains('%')
+}
+
 /// Resolve the trusted source and charge auth requests before their bodies are read.
+///
+/// # Exact-path limits match raw bytes
+///
+/// Several `/auth/` routes get stricter limits from their exact path: the device and
+/// join-link source lanes, the machine-join source charge, and the signed-in approval lanes
+/// in [`browser_admission_token`]. These comparisons read the raw path, byte for byte. The
+/// generic `/auth/{action}` route decodes percent-escapes afterwards, so `/auth/machine%2Djoin`
+/// would miss every exact match here and still reach the `machine-join` action on the looser
+/// browser lane. So any escape in an `/auth/` path is refused first, before the source, lane
+/// or budget is read: no encoded spelling can reach a looser lane (#932, #897).
 async fn source_admission(
     State(policy): State<SourceAdmission>,
     mut request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
     let path = request.uri().path();
+    if encoded_auth_path(path) {
+        // The same 400 and message the auth router gives an unknown action, plus a stable code.
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid request","code":AUTH_PATH_ENCODED})),
+        )
+            .into_response();
+    }
     let profile = auth::extension_profile_route(path);
     let auth_route = path.starts_with("/auth/") && path != "/auth/logout";
     let device_route = matches!(path, "/auth/device-start" | "/auth/device-redeem");
