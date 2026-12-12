@@ -25,12 +25,15 @@
  * only when that roster verifies from it, the same check every terminal open runs. A roster that
  * does not verify from it drops it.
  *
- * **Ordering.** The genesis runs beside the sign-in hand-over, not on it: only the final adoption
- * of the anchor is ordered with the hand-over (`ordered`), so a roster check right after sign-in
- * waits for the anchor and nothing else. The server holds one start at a time; while another is
- * pending it answers `busy` with `retry_after` seconds, and this module waits that long once, off
- * the hand-over, and asks again. It never starts when it already has an anchor, so it never leaves
- * a start pending that blocks another admin.
+ * **Ordering.** The genesis runs beside the sign-in hand-over, not on it. Only the final adoption
+ * of the anchor joins the hand-over's chain (`ordered`), and it joins only once the start, sign and
+ * finish round trips are done (or, on resume, once the roster verified). A roster check made before
+ * that finds no anchor yet and treats the roster as unverified, exactly as before any genesis; a
+ * check made after the adoption joined the chain waits for it, and for nothing else. The server
+ * holds one start at a time; while another is pending it answers `busy` with `retry_after` seconds,
+ * and this module waits that long once, off the hand-over, and asks again. It never starts when it
+ * already has an anchor, so it never leaves a start pending that blocks another admin.
+
  *
  * A browser or account that already trusts a roster for this server never signs a second
  * genesis, whatever the server says. Starting over after a real reset is a deliberate step
