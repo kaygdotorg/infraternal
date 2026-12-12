@@ -36,6 +36,9 @@
 
 #![forbid(unsafe_code)]
 
+/// The first roster anchor for the tab and the extension (#897): the link, the check of an
+/// approver's tagged answer, and the extension's open of the sealed pairing payload.
+pub mod first_anchor;
 /// The join-link page's check of a host's request (D498): it verifies the offer against the
 /// link's secret, names "which operation" the tab's roster allows, wipes the secret right after
 /// the check, and gives no answer (web never, kayg 2026-12-11 18:20).

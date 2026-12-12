@@ -2492,6 +2492,7 @@ dependencies = [
  "infraternal-plugin-ssh",
  "infraternal-plugin-vnc",
  "infraternal-protocol",
+ "infraternal-roster",
  "infraternal-search",
  "infraternal-server",
  "infraternal-shim",
@@ -2865,8 +2866,10 @@ dependencies = [
 name = "infraternal-roster"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "base64 0.23.1",
  "getrandom 0.4.3",
+ "hkdf",
  "hmac",
  "infraternal-sig",
  "rusqlite",

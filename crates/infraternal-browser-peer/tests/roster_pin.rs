@@ -466,3 +466,59 @@ fn the_committed_vector_verifies() {
         Err(PinError::Tampered(_))
     ));
 }
+
+/// The tab names the head digest at every generation it verified, so a first anchor's pin can
+/// be checked at its own generation (contract first-anchor §8, #897 FA2). From a saved copy, the
+/// generations below the copy were not re-verified and have no head.
+#[test]
+fn head_at_names_each_verified_generation() {
+    let mut deployment = Deployment::new();
+    deployment.add_host();
+    deployment.add_host();
+    deployment.add_host();
+    let mut replay = Verifier::from_genesis(&deployment.genesis, &deployment.pin).unwrap();
+    let mut heads = vec![replay.head()];
+    for change in &deployment.changes {
+        replay.offer(change).unwrap();
+        heads.push(replay.head());
+    }
+
+    let fresh = TabRoster::open(
+        &deployment.anchor(0),
+        None,
+        Some(&deployment.genesis),
+        &deployment.after(0),
+    )
+    .unwrap();
+    assert_eq!(heads.len(), 4);
+    for head in &heads {
+        assert_eq!(fresh.head_at(head.generation), Some(head.digest));
+    }
+    assert_eq!(fresh.head_at(4), None);
+    assert_eq!(fresh.genesis(), deployment.pin);
+
+    // A tab that stopped at generation 1 saved its copy there; reopening it verifies 2 and 3.
+    let first = TabRoster::open(
+        &deployment.anchor(0),
+        None,
+        Some(&deployment.genesis),
+        &deployment.after(0)[..1],
+    )
+    .unwrap();
+    let (checkpoint, pin) = first.saved();
+    let reopened = TabRoster::open(
+        &deployment.anchor(0),
+        Some(SavedCopy {
+            anchor: first.anchor(),
+            checkpoint: &checkpoint,
+            pin: &pin,
+        }),
+        None,
+        &deployment.after(1),
+    )
+    .unwrap();
+    assert_eq!(reopened.head_at(0), None);
+    for head in &heads[1..] {
+        assert_eq!(reopened.head_at(head.generation), Some(head.digest));
+    }
+}

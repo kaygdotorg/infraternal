@@ -190,8 +190,9 @@ pub enum LinkError {
     Shape(&'static str),
 }
 
-/// HMAC-SHA-256 under `s` over `label ‖ 0x00 ‖ parts`.
-fn hmac(secret: &JoinSecret, label: &str, parts: &[&[u8]]) -> [u8; TAG_BYTES] {
+/// HMAC-SHA-256 under `s` over `label ‖ 0x00 ‖ parts`. The first-anchor
+/// `tag_browser` ([`crate::anchor_record`]) uses it too, under its own label.
+pub(crate) fn hmac(secret: &JoinSecret, label: &str, parts: &[&[u8]]) -> [u8; TAG_BYTES] {
     // HMAC takes keys of any length; a 32-byte key never fails.
     let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.expose()) else {
         unreachable!("HMAC accepts a 32-byte key")
@@ -208,7 +209,7 @@ fn hmac(secret: &JoinSecret, label: &str, parts: &[&[u8]]) -> [u8; TAG_BYTES] {
 
 /// Compare a received tag with the expected one in constant time. A tag of
 /// any length other than 32 bytes is refused before the comparison.
-fn check(expected: &[u8; TAG_BYTES], received: &[u8]) -> Result<(), TagError> {
+pub(crate) fn check(expected: &[u8; TAG_BYTES], received: &[u8]) -> Result<(), TagError> {
     if received.len() != TAG_BYTES {
         return Err(TagError::WrongLength);
     }
@@ -400,34 +401,53 @@ pub fn canonical_origin(input: &str) -> Result<String, LinkError> {
 /// The host still uses [`canonical_origin`].
 #[must_use]
 pub fn is_canonical_origin(origin: &str) -> bool {
-    let Some(rest) = origin.strip_prefix("https://") else {
+    // Byte-level ASCII checks only, no `str` pattern search or integer
+    // parsing: in the browser-peer WASM those pull in core's substring
+    // searcher and `u16::from_str` for one origin check (#897, D511).
+    let Some(rest) = origin.as_bytes().strip_prefix(b"https://") else {
         return false;
     };
-    let (host, port) = match rest.rfind(':') {
-        Some(at) if !rest.ends_with(']') => (&rest[..at], Some(&rest[at + 1..])),
+    let (host, port) = match rest.iter().rposition(|&b| b == b':') {
+        Some(at) if rest.last() != Some(&b']') => (&rest[..at], Some(&rest[at + 1..])),
         _ => (rest, None),
     };
-    let host_ok = if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-        !inner.is_empty()
-            && inner
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b':' || b == b'.')
-    } else {
-        !host.is_empty()
-            && !host.starts_with('.')
-            && !host.ends_with('.')
-            && !host.contains("..")
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+    let host_ok = match host {
+        [b'[', inner @ .., b']'] => {
+            !inner.is_empty()
+                && inner.iter().all(|&b| {
+                    b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b':' || b == b'.'
+                })
+        }
+        _ => {
+            !host.is_empty()
+                && host.first() != Some(&b'.')
+                && host.last() != Some(&b'.')
+                && !host.windows(2).any(|pair| pair == b"..")
+                && host.iter().all(|&b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'
+                })
+        }
     };
-    let port_ok = port.is_none_or(|port| {
-        !port.is_empty()
-            && !port.starts_with('0')
-            && port.bytes().all(|b| b.is_ascii_digit())
-            && port.parse::<u16>().is_ok_and(|p| p != 443)
-    });
+    let port_ok = port.is_none_or(is_port_text);
     host_ok && port_ok
+}
+
+/// A port as the canonical origin writes it: 1 to 5 ASCII digits with no
+/// leading zero, at most 65535, and not 443 (the default the canonical form
+/// drops). Five digits without a leading zero is at least 10000, so the sum
+/// below never overflows a `u32`.
+fn is_port_text(port: &[u8]) -> bool {
+    if port.is_empty()
+        || port.len() > 5
+        || port.first() == Some(&b'0')
+        || !port.iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let value = port
+        .iter()
+        .fold(0_u32, |value, &digit| value * 10 + u32::from(digit - b'0'));
+    u16::try_from(value).is_ok() && value != 443
 }
 
 /// A link the approver accepted: the server's user code and the secret.
@@ -506,28 +526,36 @@ pub fn parse_link(link: &str, origins: &[&str]) -> Result<ParsedLink, LinkError>
     let key = rest
         .strip_prefix("&k=")
         .ok_or(LinkError::Shape("fragment"))?;
-    if key.len() != SECRET_TEXT_BYTES {
-        return Err(LinkError::Shape("key length"));
-    }
-    let mut bytes = Zeroizing::new([0; SECRET_BYTES + 3]);
-    // The decoder refuses non-alphabet bytes and non-zero spare bits, so
-    // only the one canonical text of each secret passes.
-    let len = URL_SAFE_NO_PAD
-        .decode_slice(key, &mut bytes[..])
-        .map_err(|_| LinkError::Shape("key encoding"))?;
-    if len != SECRET_BYTES {
-        return Err(LinkError::Shape("key length"));
-    }
-    let secret = JoinSecret::from_bytes(&bytes[..SECRET_BYTES])
-        .map_err(|_| LinkError::Shape("key length"))?;
+    let secret = decode_secret_text(key).map_err(LinkError::Shape)?;
     Ok(ParsedLink {
         user_code: user_code.to_owned(),
         secret,
     })
 }
 
-/// True for exactly 16 base64url characters.
-fn is_user_code(code: &str) -> bool {
+/// Decode the link's `b64u(s)`: exactly 43 unpadded base64url characters
+/// that decode to 32 bytes. The first-anchor link shares this rule.
+///
+/// The decoder refuses non-alphabet bytes and non-zero spare bits, so only
+/// the one canonical text of each secret passes. The error names the rule
+/// that failed, for [`LinkError::Shape`].
+pub(crate) fn decode_secret_text(key: &str) -> Result<JoinSecret, &'static str> {
+    if key.len() != SECRET_TEXT_BYTES {
+        return Err("key length");
+    }
+    let mut bytes = Zeroizing::new([0; SECRET_BYTES + 3]);
+    let len = URL_SAFE_NO_PAD
+        .decode_slice(key, &mut bytes[..])
+        .map_err(|_| "key encoding")?;
+    if len != SECRET_BYTES {
+        return Err("key length");
+    }
+    JoinSecret::from_bytes(&bytes[..SECRET_BYTES]).map_err(|_| "key length")
+}
+
+/// True for exactly 16 base64url characters. The first-anchor link's code
+/// has the same rule.
+pub(crate) fn is_user_code(code: &str) -> bool {
     code.len() == USER_CODE_BYTES
         && code
             .bytes()

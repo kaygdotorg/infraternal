@@ -129,6 +129,11 @@ pub struct TabRoster {
     verifier: Verifier,
     /// The deployment and genesis the roster was checked against.
     genesis: GenesisPin,
+    /// The head digest at each generation this open verified, ascending: the starting
+    /// generation (genesis or the saved copy) and each applied change. A first anchor's pin
+    /// names a head at one generation, which may be below the newest one (contract
+    /// first-anchor §8); 72 bytes per change, and an open applies few.
+    heads: Vec<(u64, Digest)>,
 }
 
 impl TabRoster {
@@ -174,9 +179,15 @@ impl TabRoster {
             }
             (None, None) => return Err(PinError::Missing),
         };
+        let start = verifier.head();
+        let mut heads = vec![(start.generation, start.digest)];
         for change in changes {
             match verifier.offer(change).map_err(PinError::Tampered)? {
-                Offer::Applied | Offer::Known | Offer::Stale => {}
+                Offer::Applied => {
+                    let head = verifier.head();
+                    heads.push((head.generation, head.digest));
+                }
+                Offer::Known | Offer::Stale => {}
                 // The server skipped a change: keep what verified so far. Withholding is the one
                 // thing a server can do; the floor check below still applies.
                 Offer::Gap { .. } => break,
@@ -189,6 +200,7 @@ impl TabRoster {
         Ok(Self {
             verifier,
             genesis: anchor.genesis,
+            heads,
         })
     }
 
@@ -196,6 +208,28 @@ impl TabRoster {
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.verifier.head().generation
+    }
+
+    /// The head digest at `generation`, when this open verified the chain through it: the
+    /// starting generation or one of the changes it applied. `None` for a generation below the
+    /// start (a saved copy already above it) or above the verified head.
+    ///
+    /// A first anchor (contract first-anchor §8) uses this for its head rule: with no saved copy
+    /// at or above `pin.generation`, the tab verifies to at least that generation and requires
+    /// `head_at(pin.generation) == Some(pin.head)`.
+    #[must_use]
+    pub fn head_at(&self, generation: u64) -> Option<Digest> {
+        let at = self
+            .heads
+            .binary_search_by_key(&generation, |(g, _)| *g)
+            .ok()?;
+        self.heads.get(at).map(|(_, digest)| *digest)
+    }
+
+    /// The deployment and genesis digest this roster was verified against.
+    #[must_use]
+    pub fn genesis(&self) -> GenesisPin {
+        self.genesis
     }
 
     /// The anchor to save and seal now: the same genesis with the floor raised to this roster.
@@ -310,6 +344,20 @@ pub mod wasm {
             TabRoster::open(&anchor, saved, genesis.as_deref(), &changes)
                 .map(Self)
                 .map_err(|e| to_js(&e))
+        }
+
+        /// The head digest (64 bytes) at `generation`, or `undefined` when this open did not
+        /// verify that generation; see [`TabRoster::head_at`]. `generation` is exact (a
+        /// `BigInt`), since it comes from an anchor record.
+        #[must_use]
+        pub fn head_at(&self, generation: u64) -> Option<Vec<u8>> {
+            self.0.head_at(generation).map(|digest| digest.0.to_vec())
+        }
+
+        /// The genesis digest (64 bytes) this roster was verified against.
+        #[must_use]
+        pub fn genesis_digest(&self) -> Vec<u8> {
+            self.0.genesis().digest.0.to_vec()
         }
 
         /// The verified generation (a roster has far fewer than 2^53 generations).

@@ -195,6 +195,11 @@ fn the_shape_check_matches_canonicalisation() {
         "https://[::1]:8443",
         "https://10.0.0.1",
         "https://a-b.example:1",
+        "https://a.example:65535",
+        "https://a.example:442",
+        "https://a.example:444",
+        "https://[2001:db8::1]",
+        "https://a",
     ] {
         assert!(is_canonical_origin(origin), "{origin}");
         assert_eq!(canonical_origin(origin).unwrap(), origin);
@@ -213,6 +218,24 @@ fn the_shape_check_matches_canonicalisation() {
         "https://",
         "https://[::1",
         "https://b\u{fc}cher.example",
+        "https://a.example:65536",
+        "https://a.example:100000",
+        "https://a.example:0",
+        "https://a.example:+443",
+        "https://a.example:1a",
+        "https://a.example:-1",
+        "https://.a.example",
+        "https://a.example..",
+        "https://[",
+        "https://[]",
+        "https://[]:8443",
+        "https://[::1]:",
+        "https://[::G]",
+        "https://a_b.example",
+        "https://a.example/x",
+        "https:/a.example",
+        "https://:8443",
+        "",
     ] {
         assert!(!is_canonical_origin(origin), "{origin}");
     }
