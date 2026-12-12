@@ -91,18 +91,27 @@ test("a budgeted file that is missing, or there twice, turns the gate red", asyn
   });
 });
 
-test("the shipped budgets name the four modules the tracer builds, each with who loads it", () => {
+test("the shipped budgets name the five modules the tracer builds, each with who loads it", () => {
   const names = [
     "ghostty-vt-q6298p4v.wasm", "infraternal_browser_peer_bg-a2dyspaa.wasm", "secrets/infraternal_secrets_wasm_bg.0123456789.wasm",
-    "search/infraternal_search_bg.wasm",
+    "infraternal_browser_signer_bg-4swqeqke.wasm", "search/infraternal_search_bg.wasm",
   ];
   for (const name of names) expect(WASM_BUDGETS.filter((budget) => budget.path.test(name)).length).toBe(1);
   expect(WASM_BUDGETS.map((budget) => [budget.label, budget.loads, budget.optional === true])).toEqual([
     ["terminal engine", "every signed-in user", false],
     ["browser peer", "on demand", false],
     ["secrets vault", "on demand", true],
+    ["roster signer", "on demand", false],
     ["search", "on demand", false],
   ]);
+});
+
+test("the roster signer row is a placeholder until build-std measures it: nothing carrying the signer passes yet", () => {
+  // #801 U5: the owner pre-approved measured + 5%; until the measured values are committed, the row is 0 B, so a
+  // build with the real signer fails its budget instead of shipping unmeasured.
+  const row = WASM_BUDGETS.find((budget) => budget.label === "roster signer")!;
+  expect([row.gzip, row.brotli]).toEqual([0, 0]);
+  expect(row.path.test("infraternal_browser_peer_bg-a2dyspaa.wasm")).toBe(false);
 });
 
 test("the Secrets vault row takes only the content-hashed name secrets-assets.ts writes (#830)", () => {
