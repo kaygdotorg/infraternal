@@ -223,7 +223,7 @@ test("only \"Checking…\" shows until the tag passes, then the host it checked"
   await expect(APPROVE(page)).toHaveCount(0);
   await page.evaluate(() => { (window as { __joinDoubleOpen?: boolean }).__joinDoubleOpen = true; });
   await expect(page.getByRole("heading", { name: "Reconnect build-01" })).toBeVisible();
-  const facts = page.getByRole("list", { name: "Host to approve" });
+  const facts = page.getByRole("list", { name: "Device to approve" });
   await expect(facts.getByText("System service", { exact: true })).toBeVisible();
   await expect(page.getByText(APPROVE_ON_A_DEVICE)).toBeVisible();
   await expect(APPROVE(page)).toHaveCount(0);
@@ -261,8 +261,8 @@ test("a link whose tag or offer doesn't check offers no approval and says to sta
   await installEngine(page, { openFailure: "mismatch" });
   await mockServer(page);
   await page.goto(LINK);
-  await expect(page.getByRole("heading", { name: "Can't add this host" })).toBeVisible();
-  await expect(page.getByRole("alert")).toHaveText("This link doesn't match the request. Start again on the host.");
+  await expect(page.getByRole("heading", { name: "Can't add this device" })).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveText("This link doesn't match the request. Start again on the device.");
   await expect(APPROVE(page)).toHaveCount(0);
   expect((await engineState(page)).secretNow.every(byte => byte === 0)).toBe(true);
 });
@@ -273,17 +273,17 @@ test("a server review that differs from the checked offer is a mismatch", async 
     await mockServer(page);
     await page.goto("about:blank");
     await page.goto(LINK);
-    await expect(page.getByRole("alert")).toHaveText("This link doesn't match the request. Start again on the host.");
+    await expect(page.getByRole("alert")).toHaveText("This link doesn't match the request. Start again on the device.");
     await expect(APPROVE(page)).toHaveCount(0);
   }
 });
 
 test("each roster refusal says why, with no Approve control", async ({ page }) => {
   const texts: Record<string, string> = {
-    "refuse:retired": "This host was removed. Set it up again with a new installation.",
-    "refuse:keys-in-use": "This host's keys are already in use. Set it up again with new keys.",
+    "refuse:retired": "This device was removed. Set it up again with a new installation.",
+    "refuse:keys-in-use": "This device's keys are already in use. Set it up again with new keys.",
     "refuse:remove-first": "Remove build-01, then set it up again.",
-    "refuse:host-limit": "Your roster can't take more hosts. Remove one, then try again.",
+    "refuse:host-limit": "Your roster can't take more devices. Remove one, then try again.",
     "refuse:key-history-full": "This roster has replaced too many host keys. Start a fresh roster to add more.",
   };
   for (const [operation, text] of Object.entries(texts)) {
@@ -350,7 +350,7 @@ test("a host request without a join link can't be approved here", async ({ page 
   await installEngine(page);
   const seen = await mockServer(page, { review: { link: null } });
   await page.goto(LINK);
-  await expect(page.getByRole("alert")).toHaveText("Scan the code on the host's screen to approve.");
+  await expect(page.getByRole("alert")).toHaveText("Scan the code on the device's screen to approve.");
   await expect(APPROVE(page)).toHaveCount(0);
   // The secret was dropped without reaching any engine.
   expect((await engineState(page)).opened).toEqual([]);
@@ -361,7 +361,7 @@ test("a link without its key opens no approval for a host request that has one",
   await installEngine(page);
   await mockServer(page);
   await page.goto(`/#join=${CODE}`);
-  await expect(page.getByRole("alert")).toHaveText("This link is incomplete. Copy or scan it again from the host.");
+  await expect(page.getByRole("alert")).toHaveText("This link is incomplete. Copy or scan it again from the device.");
   await expect(APPROVE(page)).toHaveCount(0);
 });
 
@@ -371,7 +371,7 @@ test("a link that is not exactly the join-link shape is refused before any reque
   for (const link of [`/#join=${CODE}&k=${KEY.slice(1)}`, `/#k=${KEY}&join=${CODE}`, `/?a=1#join=${CODE}&k=${KEY}`, `/#join=${CODE}&k=${KEY.slice(0, -1)}B`]) {
     await page.goto("about:blank");
     await page.goto(link);
-    await expect(page.getByRole("alert")).toHaveText("This link is incomplete. Copy or scan it again from the host.");
+    await expect(page.getByRole("alert")).toHaveText("This link is incomplete. Copy or scan it again from the device.");
     expect(new URL(page.url()).hash).toBe("");
   }
   expect(authRequests).toBe(0);

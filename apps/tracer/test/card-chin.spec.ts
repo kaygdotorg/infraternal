@@ -25,7 +25,7 @@ for (const profile of [
         } }));
         await page.route("**/auth/device-inspect", route => route.fulfill({ status: 401, json: { error: "authorization failed" } }));
         await page.goto(LINK);
-        await expect(page.getByRole("heading", { name: "Can't add this host" })).toBeVisible();
+        await expect(page.getByRole("heading", { name: "Can't add this device" })).toBeVisible();
         if (variant === "approved") {
           await page.evaluate(() => {
             document.querySelector("#device-approval-title")!.textContent = "Host approved";

@@ -375,10 +375,11 @@ export class ProvisioningRun {
     if (this.socket.readyState === WebSocket.OPEN || this.socket.readyState === WebSocket.CONNECTING) this.socket.close(1000);
   }
 
+  /** Sends one command on the batch socket as JSON. Does nothing once the batch has ended. */
   private send(command: Record<string, unknown>): void {
     if (this.ended) return;
     const text = JSON.stringify(command);
-    if (new TextEncoder().encode(text).length > 32768) throw new Error("The sign-in input is too large. Use a smaller key or one host at a time.");
+    if (new TextEncoder().encode(text).length > 32768) throw new Error("The sign-in input is too large. Use a smaller key or one device at a time.");
     if (this.socket.readyState === WebSocket.CONNECTING) {
       if (this.queue.length >= 8) throw new Error("The connection is busy. Wait for it to open.");
       this.queue.push(text);
