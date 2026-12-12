@@ -286,7 +286,7 @@
 .sh-root[data-phone] .sh-main { grid-row: 1; grid-column: 1; }
 .sh-root[data-phone] .ui-window-head { display: none; }
 .sh-root[data-phone] .sh-body > .sh-live-body { margin-block: env(safe-area-inset-top) var(--sh-dock-height, 6rem); padding-block-start: 0; }
-/* A terminal fills a phone down to the dock, and its first line clears the status bar (or keeps the page inset without one). */
+/* A terminal fills a phone down to the dock, and its first line starts 2 rem below the status bar, below every top fade. */
 .sh-root[data-phone] .sh-live-body .terminal-host { padding-block: 2rem var(--sh-space-8); } /* below Safari's own top edge and any fade: nothing of a terminal's visible rows sits under one (owner, 2026-12-03) */
 .sh-root[data-phone] .sh-body { --sh-title-top: 0px; --sh-clear: calc(max(var(--sh-space-16), env(safe-area-inset-top)) + var(--sh-lh-h1) + var(--sh-gap-lead)); }
 .sh-root[data-phone] .sh-body:has(> .sh-h1[hidden]) { --sh-clear: max(var(--sh-space-16), env(safe-area-inset-top)); }

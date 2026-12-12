@@ -28,8 +28,11 @@ for (const width of [390, 820, 1440]) {
       stage.remove();
       return out;
     });
-    // The mockup: the first line is one content gap (12 px) under the header, and one page inset (16 px) from a phone's top.
-    await expect.poll(async () => { const at = await boxes(); return at.text.top - (phone ? 0 : at.head); }).toBe(phone ? 16 : 12);
+    // The first line is one content gap (12 px) under the header. On a phone it starts the safe area plus 2 rem down (32 px
+    // here, where the safe area is 0), below every top fade: the owner's rule of 2026-12-03 in docs/design/taste/phone.md
+    // ("A terminal's visible rows never sit under the top fade", ad5b3e24f3), which replaced the 16 px page inset of the
+    // mockup this check was first written against (#906).
+    await expect.poll(async () => { const at = await boxes(); return at.text.top - (phone ? 0 : at.head); }).toBe(phone ? 32 : 12);
     const at = await boxes();
     expect(at.stage.top).toBe(phone ? 0 : at.head);
     expect(at.text.bottom).toBeLessThanOrEqual(at.end);
