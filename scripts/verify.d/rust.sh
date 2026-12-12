@@ -680,11 +680,15 @@ rust_check_server_features() {
 # linted: code that only the mesh paths use (the browser mesh lease and relay, the
 # coordinator's terminal permit, the relay role) went dead there unseen, and 31 lib
 # errors piled up before anyone ran this set (JU5F land run, #801). The row keeps
-# every target of the server warning-free with every server feature except `mesh`
-# (and what needs it: credential-proxy, the desktop and transport-proof sets). It
-# only lints. Running the server's lib tests under this set too would compile and
-# run the whole server suite a second time in this lane's own target, so that waits
-# on a measured cost (#801).
+# every target of the server warning-free with remote, secrets, proxy, cli-plugin,
+# ssh, release and canvas on and `mesh` off; credential-proxy and
+# mesh-transport-proof turn `mesh` on, so they stay out by definition. Left unlinted
+# without mesh: desktop and native-streams (neither turns mesh on), staging-trust and
+# parser-checks. The row above lints those four only next to mesh-transport-proof,
+# so with mesh on. Widening this row to them waits on its own cost (#801). It only
+# lints. Running the server's lib tests under this set too would compile and run the
+# whole server suite a second time in this lane's own target, so that waits on a
+# measured cost (#801).
 rust_check_server_no_mesh() {
     cargo clippy --locked -p infraternal-server --all-targets --no-default-features \
         --features remote,secrets,proxy,cli-plugin,ssh,release,canvas -- -D warnings
