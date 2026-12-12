@@ -131,7 +131,7 @@ for (const [width, theme] of [[1440, "ink"], [1440, "paper"], [393, "ink"], [393
       await page.unroute("**/remote/hosts/remove/start");
       await page.route("**/remote/hosts/remove/start", (route) => route.fulfill({ status: 429 }));
       await remove(page, HOSTS[0].name);
-      await expect(page.locator(".ui-toast").filter({ hasText: "Too many host removals are running at once. Wait a moment, then try again." })).toBeVisible();
+      await expect(page.locator(".ui-toast").filter({ hasText: "Too many device removals are running at once. Wait a moment, then try again." })).toBeVisible();
       await page.screenshot({ animations: "disabled", path: tracerEvidencePath("parallel-removal", `${width}-${theme}-server-full.png`) });
     });
 
@@ -139,8 +139,8 @@ for (const [width, theme] of [[1440, "ink"], [1440, "paper"], [393, "ink"], [393
     test("two reviewed removals need separate taps", async ({ page }) => {
       const fixture = await open(page, { theme });
       await remove(page, HOSTS[0].name);
-      await page.getByRole("button", { name: "Keep host", exact: true }).click();
-      await expect(page.locator(".ui-toast").filter({ hasText: "Host removal was refused." })).toBeVisible();
+      await page.getByRole("button", { name: "Keep device", exact: true }).click();
+      await expect(page.locator(".ui-toast").filter({ hasText: "Device removal was refused." })).toBeVisible();
       await remove(page, HOSTS[1].name);
       await page.getByRole("button", { name: "Confirm with passkey", exact: true }).click();
       await expect(page.locator(".ui-toast").filter({ hasText: `${HOSTS[1].name} was removed.` })).toHaveCount(1);
@@ -183,7 +183,7 @@ test("overlapping preparations settle both host confirmations", async ({ page })
   await expect(page.getByText(`Remove ${HOSTS[0].name}?`, { exact: true })).toBeVisible();
   waiting[1]!();
   const prompt = page.getByRole("dialog", { name: `Remove ${HOSTS[1].name}?`, exact: true });
-  await prompt.getByRole("button", { name: "Keep host", exact: true }).click();
+  await prompt.getByRole("button", { name: "Keep device", exact: true }).click();
   for (const host of HOSTS) await expect.poll(() => fixture.calls).toContain(`refused:${host.id}`);
 });
 
@@ -214,7 +214,7 @@ test("a lost Finish waits for the same committed removal receipt", async ({ page
   await remove(page, host.name);
   await page.getByRole("button", { name: "Confirm with passkey", exact: true }).click();
   await expect.poll(() => waitCount).toBe(2);
-  const message = page.locator(".ui-toast").filter({ hasText: "Access revoked. Refresh the host list to check cleanup." });
+  const message = page.locator(".ui-toast").filter({ hasText: "Access revoked. Refresh the device list to check cleanup." });
   await expect(message).toHaveCount(0);
   releaseReceipt();
   await expect(message).toHaveCount(1);

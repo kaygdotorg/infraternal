@@ -26,7 +26,7 @@ class RemovalError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
 }
 /** Send a bounded host-management step with the browser session and same-origin checks. */
-async function post<T>(path: string, body: unknown, failure = "Couldn't remove this host. Check your connection and try again."): Promise<T> {
+async function post<T>(path: string, body: unknown, failure = "Couldn't remove this device. Check your connection and try again."): Promise<T> {
   const response = await fetch(`/remote/hosts/${path}`, { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   if (response.status === 428 && path === "remove/finish") {
     const challenge = await response.json() as HostRemovalChallenge;
@@ -35,9 +35,9 @@ async function post<T>(path: string, body: unknown, failure = "Couldn't remove t
       && /^[A-Za-z0-9_-]{43}$/.test(challenge.request_id)) return challenge as T;
   }
   if (!response.ok) throw new RemovalError(response.status === 401 ? "Your session has ended. Sign in again, then try again."
-    : response.status === 403 ? "Your account doesn't have permission for this host. Refresh the host list and try again."
-    : response.status === 429 ? "Too many host removals are running at once. Wait a moment, then try again."
-    : response.status >= 500 ? "Server error while updating this host. Wait a moment and try again." : failure, response.status);
+    : response.status === 403 ? "Your account doesn't have permission for this device. Refresh the device list and try again."
+    : response.status === 429 ? "Too many device removals are running at once. Wait a moment, then try again."
+    : response.status >= 500 ? "Server error while updating this device. Wait a moment and try again." : failure, response.status);
   return await response.json() as T;
 }
 
@@ -58,7 +58,7 @@ let retitle: (() => void) | undefined;
  */
 export function renewalTitle(names: readonly string[]): string {
   const named = names.join(" and ");
-  return names.length === 1 || (names.length === 2 && named.length <= 40) ? `Confirm removal of ${named}` : `Confirm removal of ${names.length} hosts`;
+  return names.length === 1 || (names.length === 2 && named.length <= 40) ? `Confirm removal of ${named}` : `Confirm removal of ${names.length} devices`;
 }
 /** Renew the admin window once for everyone who needs it now; the prompt is titled for every host that has joined it. */
 function renewOnce(id: string, name: string): Promise<void> {
@@ -79,16 +79,16 @@ async function renewWindow(id: string): Promise<void> {
     mountConfirmTip(null, {
       titleNode: title,
       effect: "This renews your browser admin window.",
-      named: true, confirmLabel: "Confirm with passkey", cancelLabel: "Keep host",
-      onCancel: () => reject(new Error("Passkey confirmation was cancelled. The host was not removed.")),
+      named: true, confirmLabel: "Confirm with passkey", cancelLabel: "Keep device",
+      onCancel: () => reject(new Error("Passkey confirmation was cancelled. The device was not removed.")),
       onConfirm: () => {
         // No await before this call: the click itself starts the platform passkey prompt.
         void navigator.credentials.get({ publicKey }).then(async assertion => {
-          if (!(assertion instanceof PublicKeyCredential)) throw new Error("Passkey confirmation was cancelled. The host was not removed.");
+          if (!(assertion instanceof PublicKeyCredential)) throw new Error("Passkey confirmation was cancelled. The device was not removed.");
           await post("reauth/finish", { host_id: id, ceremony: start.ceremony, proof: auth.credentialProof(assertion) }, "Couldn't verify your passkey. Try again.");
           resolve();
         }).catch((error: unknown) => reject(error instanceof DOMException
-          ? new Error(error.name === "NotAllowedError" ? "Passkey confirmation was cancelled or timed out. The host was not removed." : "This browser could not confirm your passkey. Try again.") : error));
+          ? new Error(error.name === "NotAllowedError" ? "Passkey confirmation was cancelled or timed out. The device was not removed." : "This browser could not confirm your passkey. Try again.") : error));
       },
     });
   });
@@ -128,25 +128,25 @@ async function waitForHostApprovalReceipt(requestId: string): Promise<Awaited<Re
 async function removeReviewed(id: string): Promise<Result> {
   const review = await post<RemovalStart>("remove/start", { host_id: id, uninstall: true });
   if (review.action.host_id !== id || review.action.uninstall !== true || typeof review.review !== "string") {
-    throw new Error("Host confirmation changed. Try again.");
+    throw new Error("Device confirmation changed. Try again.");
   }
   const event = await post<HostRemovalChallenge>("remove/finish", { host_id: id, review: review.review });
-  if (event.type !== "challenge") throw new Error("Couldn't start host approval. Try again.");
+  if (event.type !== "challenge") throw new Error("Couldn't start device approval. Try again.");
   const approval = await reviewActionApproval(event.request_id);
   const { kind, host_id, uninstall, host, effect } = approval.action;
   if (kind !== "remote.host.remove" || host_id !== id || uninstall !== true
-    || !host || !effect) throw new Error("Host confirmation changed. Try again.");
+    || !host || !effect) throw new Error("Device confirmation changed. Try again.");
   const ceremony = await startActionApproval(event.request_id);
   return new Promise<Result>((resolve, reject) => {
     const refuse = (): void => {
       void refuseActionApproval(event.request_id).then(
-        () => reject(new Error("Host removal was refused.")), reject,
+        () => reject(new Error("Device removal was refused.")), reject,
       );
     };
     mountConfirmTip(null, {
       titleNode: Object.assign(document.createElement("span"), { textContent: `Remove ${host}?` }),
       effect,
-      named: true, confirmLabel: "Confirm with passkey", cancelLabel: "Keep host",
+      named: true, confirmLabel: "Confirm with passkey", cancelLabel: "Keep device",
       onCancel: refuse,
       onReplace: refuse,
       onConfirm: () => {
@@ -156,7 +156,7 @@ async function removeReviewed(id: string): Promise<Result> {
           if (receipt?.state !== "done" || receipt.action !== "remote.host.remove"
             || receipt.target !== id || !Number.isSafeInteger(receipt.audit_id)) throw error;
           // The durable receipt confirms revocation. Cleanup can still change as the host reconnects.
-          return { state: "pending", host_id: id, host_cleanup: "unknown", message: "Access revoked. Refresh the host list to check cleanup." };
+          return { state: "pending", host_id: id, host_cleanup: "unknown", message: "Access revoked. Refresh the device list to check cleanup." };
         }).then(resolve, reject);
       },
     });
@@ -166,7 +166,7 @@ async function removeReviewed(id: string): Promise<Result> {
 async function forgetReviewed(id: string, name: string): Promise<{ host_id: string; state: string; message: string }> {
   const seen = renewals;
   const run = (): Promise<{ host_id: string; state: string; message: string }> =>
-    post("forget", { host_id: id }, "Couldn't forget this host. Refresh the host list or sign in again, then try again.");
+    post("forget", { host_id: id }, "Couldn't forget this device. Refresh the device list or sign in again, then try again.");
   try { return await run(); }
   catch (error) {
     if (!(error instanceof RemovalError) || error.status !== 428) throw error;
@@ -199,10 +199,10 @@ export async function createHostRemoval(core: CoreScreen, removed: (id: string) 
         if (again()) return;
         running.add(id);
         void forgetReviewed(id, name).then((result) => {
-          if (result.host_id !== id || result.state !== "forgotten") throw new Error("Couldn't confirm that this host was forgotten. Refresh the host list to check its state.");
+          if (result.host_id !== id || result.state !== "forgotten") throw new Error("Couldn't confirm that this device was forgotten. Refresh the device list to check its state.");
           removed(id);
           core.toast.show({ message: result.message, duration: 5000 });
-        }).catch((error: unknown) => core.toast.show({ message: error instanceof Error ? error.message : "Couldn't forget this host. Check your connection and try again.", tone: "error", duration: 6000 })).finally(() => { running.delete(id); });
+        }).catch((error: unknown) => core.toast.show({ message: error instanceof Error ? error.message : "Couldn't forget this device. Check your connection and try again.", tone: "error", duration: 6000 })).finally(() => { running.delete(id); });
       }, returnFocus);
     },
     /**
@@ -215,7 +215,7 @@ export async function createHostRemoval(core: CoreScreen, removed: (id: string) 
      * `undefined`, the card and toasts being its whole answer.
      */
     remove(id: string, name: string, anchor: HTMLElement | null, returnFocus?: () => void, confirmed = false): Promise<RemovalOutcome | undefined> {
-      const refusal = !label ? "Removing hosts is not available to this account." : !isCanonicalUuid(id) ? `${name} can't be removed from here.` : running.has(id) ? `${name} is already being removed.` : undefined;
+      const refusal = !label ? "Removing devices is not available to this account." : !isCanonicalUuid(id) ? `${name} can't be removed from here.` : running.has(id) ? `${name} is already being removed.` : undefined;
       if (refusal !== undefined) {
         if (!confirmed) core.toast.show({ message: refusal, tone: "error", duration: 6000 });
         return Promise.resolve({ state: "refused", message: refusal });
@@ -224,7 +224,7 @@ export async function createHostRemoval(core: CoreScreen, removed: (id: string) 
         running.add(id);
         try {
           const result = await removeReviewed(id);
-          if (!["removed", "pending"].includes(result.state) || result.host_id !== id) throw new Error("Couldn't confirm host removal. Refresh the host list to check its state.");
+          if (!["removed", "pending"].includes(result.state) || result.host_id !== id) throw new Error("Couldn't confirm device removal. Refresh the device list to check its state.");
           if (result.state === "removed") removed(id);
           const manual = result.manual;
           // Pending delivery must keep the same local uninstall action as a completed removal with a leftover installation
@@ -249,7 +249,7 @@ export async function createHostRemoval(core: CoreScreen, removed: (id: string) 
           }
           return { state: result.state === "removed" ? "removed" : "pending", message: refused || result.up_install || result.host_cleanup === "unknown" ? result.message : asking ? `${name}: access revoked. It uninstalls infraternal as soon as it connects.` : result.state === "pending" ? `${name}: access revoked. The uninstall is still pending.` : `${name} was removed.` };
         } catch (error) {
-          const message = error instanceof Error ? error.message : "Host removal failed. Try again.";
+          const message = error instanceof Error ? error.message : "Device removal failed. Try again.";
           if (!(error instanceof Error) || !toasted.has(error)) core.toast.show({ message, tone: "error", duration: 6000 });
           if (error instanceof Error) toasted.add(error);
           return { state: "failed", message };
