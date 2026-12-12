@@ -21,14 +21,15 @@ title such as “studio-mac → Figma”.
 | Web viewer | The signed-in canvas has an on-demand picker for apps and individual displays. Its worker uses WebCodecs and OffscreenCanvas. It supports keyboard, pointer, scroll, cursor updates and viewer-side view-only. Display picks exist today. The D294 Display 1 / 2 / All flow and shared connection across display windows still need work. | [Picker](../../apps/tracer/src/canvas/appwin/picker.ts), [viewer](../../apps/tracer/src/canvas/appwin/body.on-demand.ts), [decode worker](../../apps/tracer/src/canvas/appwin/decode.worker.on-demand.ts), [input protocol](../../packages/protocol/src/desktop-input.ts) |
 | Apple apps | The Mac app supports host setup and permissions. Its Console opens the web app. The iOS project has app and tunnel code. Both need an integrated native desktop viewer. The desktop crate's CLI client is a probe. | [Mac Console](../../apps/macos/App/CanvasArea.swift), [iOS project](../../ios/README.md), [desktop probe](../../crates/plugins/desktop/src/bin/client.rs) |
 
-The top-level Cargo `desktop` feature is opt-in. The signed Linux **server**
-recipe adds `--features desktop` and can relay a Mac source. The removable
-Linux **host** payload omits it, and source registration is macOS-only. The
-signed arm64 macOS **host** recipe uses
+The top-level Cargo `desktop` feature is opt-in. Since #921 (D422 as
+amended 2026-12-11, D491) the server crate has no `desktop` or
+`native-streams` feature, and the signed Linux **server** cannot relay a Mac
+source: a screen travels only on a private path the server cannot read. The
+removable Linux **host** payload omits `desktop`, and source registration is
+macOS-only. The signed arm64 macOS **host** recipe uses
 `--no-default-features --features remote,desktop,plugin-mesh` and packages
 `infraternal-desktop-helper` and `InfraternalCaptureHelper.app`. The
-desktop crate splits `source` and `server` features. D329 requires the
-production server recipe to include desktop. [Release feature sets](../../scripts/release/feature-sets)
+desktop crate splits `source` and `server` features. [Release feature sets](../../scripts/release/feature-sets)
 · [Linux release packaging](../../scripts/package-release)
 · [Mac release packaging](../../scripts/macos-release)
 · [Cargo features](../../crates/infraternal/Cargo.toml)

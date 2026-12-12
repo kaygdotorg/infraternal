@@ -2909,7 +2909,6 @@ dependencies = [
  "infraternal-link",
  "infraternal-plugin-api",
  "infraternal-plugin-canvas",
- "infraternal-plugin-desktop",
  "infraternal-plugin-logs",
  "infraternal-plugin-mesh",
  "infraternal-plugin-relay",
