@@ -19,7 +19,7 @@ Most of these keys you never see. They renew by themselves while a host is onlin
 | Browser sign-in | [Browser session length](#browser-session-length) | The server side slides with use; the browser's copy does not yet | Works, with one gap (see below) |
 | Passkey | No expiry | Never | Works |
 | Recovery words | No expiry | New words after each use | Works |
-| First-owner setup code | 24 hours, one use | A new one at each server start, until an owner exists | Works |
+| First-owner setup code | 30 minutes, used up only when setup finishes | `infraternal server setup-token` prints a new one, until an owner exists | Works |
 | CLI sign-in code | 10 minutes, one use | Not renewable | Works |
 | CLI sign-in API key | [Keys last](#keys-last) | Renewed silently when used | Works |
 | Host join token | [Add link lasts](#add-link-lasts), one use | Not renewable | Works |
@@ -114,12 +114,12 @@ Re-entering your words while a recovery is pending resumes that request, with th
 
 ### First-owner setup code
 
-When a server starts with no owner yet, it prints a one-time setup code in its log. You use it to create the first account.
+While a server has no owner yet, `infraternal server setup-token`, run at the server's console, prints a one-time setup code. You use it to create the first account.
 
-The code lasts 24 hours and works once. It is not renewed while the server runs.
+The code lasts 30 minutes. It is used up only when setup finishes: your account, your passkey and the server's signed list of devices are made together. If setup does not finish in time, nothing is kept: no account, and the code no longer works.
 
 > [!TIP]
-> If the code has run out, restart the server to get a new one. Once an owner exists, there is no setup code.
+> If the code has run out, or setup didn't finish, run the command again for a new code. Running it again also replaces the old code. Once an owner exists, there is no setup code.
 
 ### CLI sign-in code
 

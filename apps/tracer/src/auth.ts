@@ -1590,9 +1590,31 @@ export function setupTokenLife(answer: unknown): number | undefined {
  */
 let setupLoaded: Promise<typeof import("./roster-setup")> | undefined;
 
+/** The setup module once loaded, so a click can run its ceremony without an await first ({@link pressOwnerSetup}). */
+let setupModule: typeof import("./roster-setup") | undefined;
+
 /** Load {@link setupLoaded} once. */
 function rosterSetup(): Promise<typeof import("./roster-setup")> {
-  return setupLoaded ??= onDemand(() => import("./roster-setup"));
+  return setupLoaded ??= onDemand(() => import("./roster-setup")).then((loaded) => { setupModule = loaded; return loaded; });
+}
+
+/**
+ * Follow the owner's setup line from the setup card while it waits for the genesis (D26 amended 2026-12-12): `listener`
+ * gets the line's words and its action label (`undefined` for no line) now and on every change. Returns the call that
+ * stops it. The card draws the line in place of the toast, since the signed-in page cannot open before the setup ends.
+ */
+export async function watchOwnerSetup(listener: (line: { message: string; action?: string } | undefined) => void): Promise<() => void> {
+  const setup = await rosterSetup();
+  return setup.watchRosterSetup((phase) => { listener(setup.setupLine(phase)); });
+}
+
+/**
+ * The setup card's press of the line's action ("Finish setup" or "Continue"). Runs the ceremony from the click itself,
+ * so its passkey prompt keeps the person's activation; does nothing until the setup module has loaded (it has, once a
+ * line with an action is on screen).
+ */
+export function pressOwnerSetup(): void {
+  void setupModule?.runSetupCeremony();
 }
 
 /** Whether the server has a roster at all: one roster page answers `available` (read only). */

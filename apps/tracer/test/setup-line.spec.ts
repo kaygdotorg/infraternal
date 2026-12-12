@@ -5,7 +5,8 @@
  * toast says "Finishing server setup…" while quiet attempts run. Once they gave up, the owner's line
  * says "This server isn't fully set up." with "Finish setup", and choosing it says "Waiting for you
  * to authenticate…" while the passkey prompt is up. A later sign-in's line asks everyone, the owner
- * included, to ask the owner, with no action (orch ruling 2026-12-12: only the setup ceremony signs). When a passkey prompt needs one more press, the line says "One more step to finish
+ * included, to ask the owner, with no action (orch ruling 2026-12-12: only the setup ceremony
+ * signs). When a passkey prompt needs one more press, the line says "One more step to finish
  * setting up." with "Continue" (r4 review P3-2). `&setup=` (preview builds only) picks the phase; its ceremony never answers, so
  * the waiting line stays. The attempts themselves are unit tested (`src/roster-setup.test.ts`).
  * Desktop and phone screenshots go to the evidence folder.
