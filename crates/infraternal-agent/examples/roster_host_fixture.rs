@@ -70,7 +70,7 @@ fn main() -> Result<(), String> {
     if !set_identity_home(IdentityHome {
         data: PathBuf::from(data),
         installation,
-    }) || !host_roster::set_mesh_folder(PathBuf::from(mesh))
+    }) || !host_roster::set_mesh_folder(PathBuf::from(&mesh))
     {
         return Err("could not name the host's folders".to_owned());
     }
