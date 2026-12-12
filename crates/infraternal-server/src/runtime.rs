@@ -4698,7 +4698,7 @@ mod temporal_admission_tests {
 /// which waits on fsync. On a CI host busy linking release builds, that wait passed 30 s and 60 s
 /// and failed two tests with `PoolTimedOut` (#798). Only a disk that is really stuck runs out
 /// this bound. Product pools keep their own acquire timeouts.
-#[cfg(test)]
+#[cfg(all(test, feature = "remote", feature = "ssh"))]
 pub(crate) const TEST_POOL_OPEN_HANG: Duration = Duration::from_secs(300);
 
 /// Share the live runtime pool with verification so connection replacement keeps authority.

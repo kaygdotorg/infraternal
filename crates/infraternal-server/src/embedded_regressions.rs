@@ -525,6 +525,35 @@ async fn output_and_snapshot_spend_remaining_restart_credit() {
     assert_eq!(attachments[&1].last_out_seq, 3);
 }
 
+/// A live viewer receives the device's close code before its route disappears.
+#[tokio::test]
+async fn stream_close_preserves_the_device_code() {
+    let (mut link, _peer) = connection();
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut attachments = HashMap::from([(1, attachment(tx))]);
+    let mut routes = HashMap::from([(2, 1)]);
+    assert!(
+        process_incoming(
+            Incoming::Close {
+                stream_id: 2,
+                code: 4404,
+                reason: "session gone",
+            },
+            &mut link,
+            &mut attachments,
+            &mut routes,
+            &mut HashMap::new(),
+        )
+        .await
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(TerminalOutput::Closed { code: 4404, .. })
+    ));
+    assert!(attachments.is_empty());
+    assert!(routes.is_empty());
+}
+
 #[tokio::test]
 async fn stream_close_must_not_restart_all_sessions() {
     let (mut link, _peer) = connection();
@@ -1973,7 +2002,7 @@ async fn greeted_links_that_die_young_escalate_the_actor_retry_delay() {
         tokio::sync::broadcast::channel(8).0,
         tokio::sync::broadcast::channel(8).0,
         tokio::sync::broadcast::channel(8).0,
-        #[cfg(feature = "remote")]
+        #[cfg(all(feature = "remote", feature = "mesh"))]
         crate::embedded::BrowserLinks::default(),
     ));
     let first = observed.recv().await.unwrap();
@@ -2011,7 +2040,7 @@ async fn embedded_actor_notifies_when_the_infraternal_agent_reconnects() {
         tokio::sync::broadcast::channel(8).0,
         tokio::sync::broadcast::channel(8).0,
         tokio::sync::broadcast::channel(8).0,
-        #[cfg(feature = "remote")]
+        #[cfg(all(feature = "remote", feature = "mesh"))]
         crate::embedded::BrowserLinks::default(),
     ));
 

@@ -304,6 +304,7 @@ impl CertificateAuthority {
     /// with that URI, and leg B refuses any leaf with it, so one key never serves both roles.
     /// # Errors
     /// The refusals of [`Self::sign_server`].
+    #[cfg(any(feature = "mesh", test))]
     pub(crate) fn sign_relay(
         &self,
         name: &str,
@@ -437,7 +438,7 @@ impl CertificateAuthority {
     }
 
     /// Build and sign the server leaf described in [`Self::sign_server`], with the relay
-    /// URI SAN when `relay` is given ([`Self::sign_relay`]).
+    /// URI SAN when `relay` is given (`Self::sign_relay`).
     fn build_server(
         &self,
         name: &str,

@@ -20,8 +20,9 @@ use base64::engine::general_purpose::STANDARD_NO_PAD as FingerprintB64;
 /// The join link's sizes and start fields (D498).
 use infraternal_sign_in::join_link as link;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "remote")]
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, net::IpAddr, time::Duration};
+use std::{collections::HashMap, net::IpAddr};
 use uuid::Uuid;
 
 /// A key's lifetime when the request names none (D333: "short by default, for example 24
@@ -144,6 +145,7 @@ pub(crate) struct JoinMachineRequest {
 }
 
 /// A passkey-approved machine request retained only until its ten-minute receipt expires.
+#[cfg(feature = "remote")]
 pub(crate) struct ApprovedMachineJoin {
     pub(crate) user_id: String,
     pub(crate) session_hash: String,
@@ -250,6 +252,7 @@ impl JoinMachineRequest {
     }
 
     /// Derive one stable, short-lived invitation capability from its exact approval.
+    #[cfg(feature = "remote")]
     pub(crate) fn receipt_token(&self, poll_token: &str) -> Result<String> {
         let poll_bytes = B64.decode(poll_token).map_err(|_| Error::Denied)?;
         if poll_bytes.len() != 32 || B64.encode(&poll_bytes) != poll_token {
@@ -1206,6 +1209,7 @@ impl Auth {
     }
 
     /// Whether a polling token names an approved machine request rather than sign-in.
+    #[cfg(any(test, feature = "remote"))]
     pub(crate) async fn device_join_approved(&self, token: &str, now: i64) -> Result<bool> {
         sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM approvals WHERE token_hash=? AND expires>? \
@@ -1220,11 +1224,12 @@ impl Auth {
 
     /// Wait at most one poll period for a known pending machine approval.
     /// The event is a hint. The caller rereads current durable authority even on timeout.
+    #[cfg(feature = "remote")]
     pub(crate) async fn wait_for_device_join(
         &self,
         token: &str,
         now: i64,
-        wait: Duration,
+        wait: std::time::Duration,
     ) -> Result<()> {
         let deadline = tokio::time::Instant::now() + wait;
         let Ok(_permit) = self.join_approval_waiters.try_acquire() else {
@@ -1247,6 +1252,7 @@ impl Auth {
     }
 
     /// Read a still-live owner approval without consuming its exact-key recovery receipt.
+    #[cfg(feature = "remote")]
     pub(crate) async fn approved_device_join(
         &self,
         token: &str,
@@ -1301,6 +1307,7 @@ impl Auth {
     }
 
     /// Return nonsecret owner and device context for one authenticated action.
+    #[cfg(feature = "remote")]
     pub(crate) async fn api_authorize_context(
         &self,
         token_hash: &str,

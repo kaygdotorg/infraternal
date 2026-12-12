@@ -69,6 +69,7 @@ fn fixture(mut peer: UnixStream) -> Fixture {
     }
 }
 
+/// Filling one stream’s credit must leave the sibling free to publish input.
 #[tokio::test]
 async fn retained_input_credit_parks_only_the_full_writer_until_its_ack() {
     let (socket, peer) = UnixStream::pair().unwrap();
@@ -82,6 +83,7 @@ async fn retained_input_credit_parks_only_the_full_writer_until_its_ack() {
     let sibling = actor.attach([2; 16], 0, 0, 4).await.unwrap();
     let (first, _output) = first.split();
     let (sibling, _sibling_output) = sibling.split();
+    assert_eq!((first.stream_id(), sibling.stream_id()), (2, 4));
     let bytes = vec![b'x'; MAX_FRAME_LEN / 2];
     for sequence in [0, (MAX_FRAME_LEN / 2) as u64] {
         first
@@ -99,6 +101,8 @@ async fn retained_input_credit_parks_only_the_full_writer_until_its_ack() {
             (2, sequence, bytes.len(), b'x')
         );
     }
+    // Drain the forwarder so only byte credit can block the next input.
+    first.publish_queued_input().await.unwrap();
     let input = first.clone();
     let blocked = tokio::spawn(async move {
         input

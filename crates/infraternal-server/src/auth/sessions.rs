@@ -633,6 +633,7 @@ impl Auth {
 
     /// Have `observer` told whenever sign-ins end (a logout, a person's removal, a
     /// recovery), once per server; a second registration is ignored (#580).
+    #[cfg(feature = "remote")]
     pub(crate) fn on_sign_out(&self, observer: super::SessionObserver) {
         let _ = self.sign_out_observer.set(observer);
     }

@@ -205,7 +205,7 @@ pub(crate) struct WebSocketState {
 
 impl WebSocketState {
     /// Create bounded socket admission around the configured auth and agent services.
-    #[cfg(any(not(feature = "remote"), test))]
+    #[cfg(test)]
     pub(crate) async fn new(
         auth: Auth,
         pool: SqlitePool,

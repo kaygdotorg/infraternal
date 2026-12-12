@@ -94,7 +94,7 @@ async fn retired_doubt_never_confirms_a_replacement_link_mid_replay() {
     let (inventory, _snapshot) = watch::channel(SessionInventoryState::Pending);
     #[cfg(feature = "mesh")]
     let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
-    #[cfg(feature = "remote")]
+    #[cfg(all(feature = "remote", feature = "mesh"))]
     let browser_links = crate::embedded::BrowserLinks::default();
     let session_ends = tokio::sync::broadcast::channel(8).0;
     tokio::spawn(run_actor(
@@ -112,7 +112,7 @@ async fn retired_doubt_never_confirms_a_replacement_link_mid_replay() {
         relay_wakes.clone(),
         tokio::sync::broadcast::channel(8).0,
         session_ends.clone(),
-        #[cfg(feature = "remote")]
+        #[cfg(all(feature = "remote", feature = "mesh"))]
         browser_links.clone(),
     ));
     let agent = EmbeddedAgent {
@@ -124,12 +124,13 @@ async fn retired_doubt_never_confirms_a_replacement_link_mid_replay() {
         next_attachment_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         session_inventory: inventory,
         window_requests: tokio::sync::broadcast::channel(8).0,
+        #[cfg(feature = "remote")]
         reported_os: tokio::sync::watch::channel(None).0,
         peer_caps: Arc::default(),
         session_ends,
         #[cfg(feature = "mesh")]
         relay_wakes,
-        #[cfg(feature = "remote")]
+        #[cfg(all(feature = "remote", feature = "mesh"))]
         browser_links,
     };
     let attachment = agent.attach(SESSION, 0, 0, STREAM).await.unwrap();

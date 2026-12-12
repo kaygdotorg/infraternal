@@ -31,6 +31,7 @@
 //! A forward switch appends its immutable admission ID to the stored actor identity, keeping
 //! the same actor prefix. A restored database can reuse a row number but not that admission ID.
 
+#[cfg(any(feature = "remote", test))]
 use crate::auth::Auth;
 use infraternal_plugin_api::{
     ActionDef, AdminWindow, Operation,
@@ -126,6 +127,7 @@ pub(crate) enum Caller {
         token_hash: String,
     },
     /// An API key: the remote command, the HTTP API or MCP.
+    #[cfg(any(feature = "remote", test))]
     Key {
         /// The key store, which owns expiry, renewal and revocation.
         auth: Box<Auth>,
@@ -142,6 +144,7 @@ impl Caller {
         match self {
             Self::Local { uid } => ("local", format!("uid:{uid}")),
             Self::Session { token_hash, .. } => ("session", token_hash.clone()),
+            #[cfg(any(feature = "remote", test))]
             Self::Key { key_hash, .. } => ("key", key_hash.clone()),
         }
     }
@@ -150,6 +153,9 @@ impl Caller {
     fn person(&self) -> Option<&str> {
         match self {
             Self::Local { .. } => None,
+            #[cfg(not(any(feature = "remote", test)))]
+            Self::Session { person, .. } => Some(person),
+            #[cfg(any(feature = "remote", test))]
             Self::Session { person, .. } | Self::Key { person, .. } => Some(person),
         }
     }
@@ -413,6 +419,7 @@ impl Gate {
                 }
                 Ok(Some(person.clone()))
             }
+            #[cfg(any(feature = "remote", test))]
             Caller::Key {
                 auth,
                 person,

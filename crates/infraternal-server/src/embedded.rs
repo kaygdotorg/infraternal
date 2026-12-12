@@ -36,6 +36,7 @@ const COMMAND_CAPACITY: usize = 64;
 /// Largest input of a `privilege.*` call: one pump of relay bytes, base64 in
 /// JSON (D376, #399). Matches the infraternal agent's own bound for these
 /// actions and stays under the protocol's 4 MiB frame.
+#[cfg(feature = "remote")]
 pub(crate) const PRIVILEGE_INPUT_BYTES: usize = 2 * 1024 * 1024;
 // Trusted lifecycle requests have their own mailbox and never consume ordinary
 // command or pending-call quota. Only authorized host removal can produce them.
@@ -350,7 +351,7 @@ pub(crate) struct EmbeddedAgent {
     #[cfg(feature = "mesh")]
     relay_wakes: tokio::sync::broadcast::Sender<infraternal_protocol::RelayWake>,
     /// Browser mesh links this host's infraternal agent accepted, by link (#580).
-    #[cfg(feature = "remote")]
+    #[cfg(all(feature = "remote", feature = "mesh"))]
     browser_links: BrowserLinks,
     /// The next test attachment's id (#893: only tests attach).
     #[cfg(test)]
@@ -365,6 +366,7 @@ pub(crate) struct EmbeddedAgent {
     /// its OS ("macOS" or "Linux") and whether its enrollment has the server's
     /// direct address. `None` before a Hello, for the server itself and for
     /// older agents.
+    #[cfg(feature = "remote")]
     reported_os: watch::Sender<Option<infraternal_agent::host_os::Reported>>,
     /// The capability bits of the latest Hello from this host's infraternal agent
     /// (`infraternal_plugin_api::channel`). Zero before a Hello, and always zero for the
@@ -475,20 +477,20 @@ impl EmbeddedAgent {
 
     /// Receive the node's datagrams for browser `link` until the link or the agent connection
     /// ends (#580). A second registration of the same link replaces the first.
-    #[cfg(feature = "remote")]
+    #[cfg(all(feature = "remote", feature = "mesh"))]
     pub(crate) fn browser_link(&self, link: u32) -> mpsc::Receiver<Vec<u8>> {
         self.browser_links.register(link)
     }
 
     /// Forget browser `link`; its receiver ends.
-    #[cfg(feature = "remote")]
+    #[cfg(all(feature = "remote", feature = "mesh"))]
     pub(crate) fn forget_browser_link(&self, link: u32) {
         self.browser_links.forget(link);
     }
 
     /// Whether browser `link` is still registered with this agent (tests only: a link the
     /// coordinator ended must have been forgotten).
-    #[cfg(all(test, feature = "remote"))]
+    #[cfg(all(test, feature = "remote", feature = "mesh"))]
     pub(crate) fn has_browser_link(&self, link: u32) -> bool {
         self.browser_links.table().contains_key(&link)
     }
@@ -498,7 +500,7 @@ impl EmbeddedAgent {
     ///
     /// # Errors
     /// Reports an agent that is gone.
-    #[cfg(feature = "remote")]
+    #[cfg(all(feature = "remote", feature = "mesh"))]
     pub(crate) async fn send_browser_datagram(
         &self,
         link: u32,
@@ -555,7 +557,7 @@ impl EmbeddedAgent {
         let (session_inventory, _) = watch::channel(SessionInventoryState::Pending);
         let window_requests = tokio::sync::broadcast::channel(8).0;
         let session_ends = tokio::sync::broadcast::channel(SESSION_ENDS).0;
-        #[cfg(feature = "remote")]
+        #[cfg(all(feature = "remote", feature = "mesh"))]
         let browser_links = BrowserLinks::default();
         #[cfg(feature = "mesh")]
         let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
@@ -578,7 +580,7 @@ impl EmbeddedAgent {
             relay_wakes.clone(),
             window_requests.clone(),
             session_ends.clone(),
-            #[cfg(feature = "remote")]
+            #[cfg(all(feature = "remote", feature = "mesh"))]
             browser_links.clone(),
         ));
         Self {
@@ -594,8 +596,9 @@ impl EmbeddedAgent {
             session_ends,
             #[cfg(feature = "mesh")]
             relay_wakes,
-            #[cfg(feature = "remote")]
+            #[cfg(all(feature = "remote", feature = "mesh"))]
             browser_links,
+            #[cfg(feature = "remote")]
             reported_os: watch::channel(None).0,
             peer_caps: Arc::default(),
         }
@@ -615,7 +618,7 @@ impl EmbeddedAgent {
         let (session_inventory, _) = watch::channel(SessionInventoryState::Pending);
         let window_requests = tokio::sync::broadcast::channel(8).0;
         let session_ends = tokio::sync::broadcast::channel(SESSION_ENDS).0;
-        #[cfg(feature = "remote")]
+        #[cfg(all(feature = "remote", feature = "mesh"))]
         let browser_links = BrowserLinks::default();
         #[cfg(feature = "mesh")]
         let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
@@ -632,7 +635,7 @@ impl EmbeddedAgent {
             session_ends,
             #[cfg(feature = "mesh")]
             relay_wakes,
-            #[cfg(feature = "remote")]
+            #[cfg(all(feature = "remote", feature = "mesh"))]
             browser_links,
             reported_os: watch::channel(None).0,
             peer_caps: Arc::default(),
@@ -651,7 +654,7 @@ impl EmbeddedAgent {
         let (session_inventory, _) = watch::channel(SessionInventoryState::Pending);
         let window_requests = tokio::sync::broadcast::channel(8).0;
         let session_ends = tokio::sync::broadcast::channel(SESSION_ENDS).0;
-        #[cfg(feature = "remote")]
+        #[cfg(all(feature = "remote", feature = "mesh"))]
         let browser_links = BrowserLinks::default();
         #[cfg(feature = "mesh")]
         let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
@@ -675,7 +678,7 @@ impl EmbeddedAgent {
             relay_wakes.clone(),
             window_requests.clone(),
             session_ends.clone(),
-            #[cfg(feature = "remote")]
+            #[cfg(all(feature = "remote", feature = "mesh"))]
             browser_links.clone(),
         ));
         (
@@ -692,7 +695,7 @@ impl EmbeddedAgent {
                 session_ends,
                 #[cfg(feature = "mesh")]
                 relay_wakes,
-                #[cfg(feature = "remote")]
+                #[cfg(all(feature = "remote", feature = "mesh"))]
                 browser_links,
                 reported_os,
                 peer_caps,
@@ -866,7 +869,7 @@ impl EmbeddedAgent {
     }
 
     /// Apply a passed enrollment's explicit login restore and require the host's durable receipt.
-    #[cfg(feature = "remote")]
+    #[cfg(all(feature = "remote", any(feature = "mesh", feature = "ssh", test)))]
     pub(crate) async fn restore_login(&self, person: uuid::Uuid) -> Result<(), AgentError> {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -941,6 +944,7 @@ impl EmbeddedAgent {
     /// bytes (install steps and the payload) and so needs up to
     /// [`PRIVILEGE_INPUT_BYTES`]; every other action keeps the 8 KiB bound.
     /// The infraternal agent routes these outside its plugin worker.
+    #[cfg(feature = "remote")]
     pub(crate) async fn privilege_call(
         &self,
         action_id: &'static str,
@@ -965,7 +969,7 @@ impl EmbeddedAgent {
     }
 
     /// Stand in for an agent census in tests of code that reads it.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "remote", feature = "ssh"))]
     pub(crate) fn set_session_inventory_for_test(&self, state: SessionInventoryState) {
         self.session_inventory.send_replace(state);
     }
@@ -1011,6 +1015,7 @@ impl EmbeddedAgent {
     }
 
     /// The OS the host's infraternal agent named in its latest Hello, if it named one.
+    #[cfg(feature = "remote")]
     pub(crate) fn reported_os(&self) -> Option<&'static str> {
         self.reported_os.borrow().map(|reported| reported.os)
     }
@@ -1019,6 +1024,7 @@ impl EmbeddedAgent {
     /// server address, so it links only over HTTPS and can never open App
     /// Windows lanes until it is added again (#146, D349). False when it has
     /// the address, before a Hello, and for agents that do not say.
+    #[cfg(feature = "remote")]
     pub(crate) fn lacks_direct_endpoint(&self) -> bool {
         self.reported_os
             .borrow()
@@ -1119,7 +1125,7 @@ impl EmbeddedAgent {
         let (session_inventory, _) = watch::channel(SessionInventoryState::Pending);
         let window_requests = tokio::sync::broadcast::channel(8).0;
         let session_ends = tokio::sync::broadcast::channel(SESSION_ENDS).0;
-        #[cfg(feature = "remote")]
+        #[cfg(all(feature = "remote", feature = "mesh"))]
         let browser_links = BrowserLinks::default();
         #[cfg(feature = "mesh")]
         let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
@@ -1142,7 +1148,7 @@ impl EmbeddedAgent {
             relay_wakes.clone(),
             window_requests.clone(),
             session_ends.clone(),
-            #[cfg(feature = "remote")]
+            #[cfg(all(feature = "remote", feature = "mesh"))]
             browser_links.clone(),
         ));
         Self {
@@ -1158,8 +1164,9 @@ impl EmbeddedAgent {
             session_ends,
             #[cfg(feature = "mesh")]
             relay_wakes,
-            #[cfg(feature = "remote")]
+            #[cfg(all(feature = "remote", feature = "mesh"))]
             browser_links,
+            #[cfg(feature = "remote")]
             reported_os: watch::channel(None).0,
             peer_caps: Arc::default(),
         }
@@ -1185,7 +1192,7 @@ enum Command {
     #[cfg(feature = "mesh")]
     RelayWake(infraternal_protocol::RelayWake),
     /// One browser mesh datagram for the node's link (#580).
-    #[cfg(feature = "remote")]
+    #[cfg(all(feature = "remote", feature = "mesh"))]
     BrowserPeer(u32, Vec<u8>),
     #[cfg(all(feature = "remote", feature = "ssh"))]
     InstalledRoute(oneshot::Sender<bool>),
@@ -1814,7 +1821,7 @@ async fn run_actor(
     >,
     window_requests: tokio::sync::broadcast::Sender<Bytes>,
     session_ends: tokio::sync::broadcast::Sender<SessionEnd>,
-    #[cfg(feature = "remote")] browser_links: BrowserLinks,
+    #[cfg(all(feature = "remote", feature = "mesh"))] browser_links: BrowserLinks,
 ) {
     let mut attachments = HashMap::<u64, AttachmentState>::new();
     let mut routes = HashMap::<u32, u64>::new();
@@ -1849,7 +1856,7 @@ async fn run_actor(
         if connection.is_none() {
             doubted.clear();
             // The agent's links ended with its connection; their relay pumps end too.
-            #[cfg(feature = "remote")]
+            #[cfg(all(feature = "remote", feature = "mesh"))]
             browser_links.clear();
         }
         #[cfg(feature = "remote")]
@@ -2086,10 +2093,13 @@ async fn run_actor(
                     continue;
                 }
                 #[cfg(feature = "remote")]
-                if matches!(incoming, Incoming::BrowserPeer { .. }) {
-                    if let Incoming::BrowserPeer { link, bytes } = incoming {
-                        browser_links.deliver(link, bytes);
-                    }
+                if let Incoming::BrowserPeer { link, bytes } = incoming {
+                    // A server without mesh has no registered links. As for any unknown
+                    // link, consume the frame without closing the host connection.
+                    #[cfg(feature = "mesh")]
+                    browser_links.deliver(link, bytes);
+                    #[cfg(not(feature = "mesh"))]
+                    let _ = (link, bytes);
                     continue;
                 }
                 // Public plugin events invalidate capability consumers; no feature
@@ -2867,7 +2877,7 @@ async fn process_command(
         Command::RelayWake(wake) => {
             write_frame(connection, CONTROL_STREAM, &Frame::MeshRelayWake(wake)).await
         }
-        #[cfg(feature = "remote")]
+        #[cfg(all(feature = "remote", feature = "mesh"))]
         Command::BrowserPeer(link, bytes) => {
             write_frame(
                 connection,
@@ -4130,6 +4140,7 @@ async fn contain_terminal_failure(connection: &mut AgentConnection, stream_id: u
     false
 }
 
+/// Retire a failed link before notifying viewers and handing it to background cleanup.
 #[cfg_attr(test, track_caller)]
 fn connection_lost(
     mut connection: AgentConnection,
@@ -4425,15 +4436,15 @@ pub(crate) fn test_control_queue_state(peer: std::net::SocketAddr) -> Option<(bo
 /// Where the node's browser mesh datagrams go: one bounded queue per link the coordinator is
 /// pumping (`crate::browser_mesh`, #580). The actor delivers without waiting; a link whose
 /// pump fell [`BROWSER_LINK_QUEUE`] datagrams behind is forgotten, which ends its pump.
-#[cfg(feature = "remote")]
+#[cfg(all(feature = "remote", feature = "mesh"))]
 #[derive(Clone, Default)]
 pub(crate) struct BrowserLinks(Arc<std::sync::Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>);
 
 /// Datagrams queued for one browser link's pump before the link is dropped.
-#[cfg(feature = "remote")]
+#[cfg(all(feature = "remote", feature = "mesh"))]
 const BROWSER_LINK_QUEUE: usize = 512;
 
-#[cfg(feature = "remote")]
+#[cfg(all(feature = "remote", feature = "mesh"))]
 impl BrowserLinks {
     /// The link table, even after a panic elsewhere poisoned its lock (entries stay valid).
     fn table(&self) -> std::sync::MutexGuard<'_, HashMap<u32, mpsc::Sender<Vec<u8>>>> {

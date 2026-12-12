@@ -1,6 +1,7 @@
 //! Real TLS/QUIC actor admission and enrolled UID regression fixtures, #78.
 use infraternal_agent::remote_native::NativeChannel;
 
+use super::admission::OPEN_COUNT_MASK;
 use super::*;
 use crate::{ca::CertificateAuthority, enrollment::EnrollmentStore};
 use infraternal_agent::{
@@ -19,6 +20,7 @@ use openssl::{
         extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName},
     },
 };
+use std::sync::atomic::Ordering as AtomicOrdering;
 use std::time::Duration;
 
 /// A server identity, a host identity, the root and the CA material, for `localhost`.
@@ -1273,7 +1275,7 @@ async fn only_the_promotion_guard_refuses_as_upgrading() {
     );
     full.state.store(0, AtomicOrdering::Release);
 
-    let map = std::sync::Arc::clone(&hosts.8);
+    let map = std::sync::Arc::clone(&hosts.10);
     let poisoned = std::thread::spawn(move || {
         let _held = map.lock().unwrap();
         panic!("poison the admission map on purpose");

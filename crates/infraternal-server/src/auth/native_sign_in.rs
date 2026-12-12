@@ -5,6 +5,7 @@
 //! Keeping the row in `sessions` lets account and passkey revocation keep
 //! their usual authority during the exchange.
 
+#[cfg(feature = "remote")]
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -287,6 +288,7 @@ impl Auth {
     ///
     /// Returns `(user_id, token_hash)` pairs so the caller can close live links with
     /// [`Self::publish_console_revocations`] immediately after the transaction commits.
+    #[cfg(feature = "remote")]
     pub(crate) async fn revoke_host_console_sessions_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         host: Uuid,
@@ -330,6 +332,7 @@ impl Auth {
     /// Publishes a targeted session hash when one session was revoked for an account, or a
     /// broad account wake (`None`) when multiple sessions were revoked together so no watch
     /// hint can be overwritten before a listener wakes.
+    #[cfg(feature = "remote")]
     pub(crate) fn publish_console_revocations(&self, revoked: Vec<(String, String)>) {
         if revoked.is_empty() {
             return;

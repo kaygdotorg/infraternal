@@ -114,6 +114,7 @@ impl Addresses {
 
     /// The address a client reached through, when it is one this server moved away from: the
     /// old address of the open move or of the finished one. `origin` is `https://<Host>`.
+    #[cfg(any(feature = "remote", test))]
     pub(crate) fn moved_from(&self, origin: &str) -> Option<&str> {
         self.previous
             .as_ref()

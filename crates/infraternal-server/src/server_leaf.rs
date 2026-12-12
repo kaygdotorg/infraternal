@@ -33,7 +33,7 @@
 //!
 //! The same machinery keeps the server node's **relay leaf** (D402 Q3, Q4) in
 //! `active/relay-leaf.pem`: a server-purpose leaf for the same name plus one
-//! `urn:infraternal:relay:<uuid>` URI SAN, valid [`RELAY_LIFETIME`] and
+//! `urn:infraternal:relay:<uuid>` URI SAN, valid `RELAY_LIFETIME` and
 //! renewed at half-life while the CA is unlocked, like host leaves (D133). It
 //! is a separate key, so a stolen relay key never answers a leg-B dial (leg B
 //! refuses the relay URI) and the leg-B key never serves relay connections
@@ -79,9 +79,11 @@ const LONGEST_SLEEP: Duration = Duration::from_hours(24);
 /// The current leaf file.
 const FILE: &str = "remote-leaf.pem";
 /// The relay leaf file, beside the leg-B leaf in the CA's `active` directory.
+#[cfg(any(feature = "mesh", test))]
 const RELAY_FILE: &str = "relay-leaf.pem";
 /// How long one relay leaf is valid: 7 days from `notBefore`, renewed at half of it, the
 /// same rule as host leaves (D402 Q3, D133).
+#[cfg(any(feature = "mesh", test))]
 pub(crate) const RELAY_LIFETIME: i64 = 7 * 86_400;
 /// The grant key file, beside the leg-B leaf in the CA's `active` directory.
 const GRANT_FILE: &str = "grant-key.pem";
@@ -155,6 +157,7 @@ fn issue_leaf(
     }
     let lifetime = match kind {
         Kind::LegB => LIFETIME,
+        #[cfg(any(feature = "mesh", test))]
         Kind::Relay(_) => RELAY_LIFETIME,
         Kind::Grant => GRANT_LIFETIME,
     };
@@ -166,6 +169,7 @@ fn issue_leaf(
     let authority = CertificateAuthority::from_material(material.clone())?;
     let certificate = match kind {
         Kind::LegB => authority.sign_server(name, &key, start, end)?,
+        #[cfg(any(feature = "mesh", test))]
         Kind::Relay(relay) => authority.sign_relay(name, relay, &key, start, end)?,
         Kind::Grant => authority.sign_grant_key(&key, start, end)?,
     };
@@ -266,6 +270,7 @@ pub(crate) fn publish(directory: &Path, identity: &Identity) -> Result<(), CaErr
 /// Write `identity` as the relay leaf of `directory`, durably and atomically (D402 Q3).
 /// # Errors
 /// Refuses an unsafe directory or any storage failure; the previous relay leaf stays.
+#[cfg(any(feature = "mesh", test))]
 pub(crate) fn publish_relay(directory: &Path, identity: &Identity) -> Result<(), CaError> {
     publish_file(directory, RELAY_FILE, identity)
 }
@@ -274,6 +279,7 @@ pub(crate) fn publish_relay(directory: &Path, identity: &Identity) -> Result<(),
 /// # Errors
 /// Refuses an unsafe or malformed file, a key that does not match the leaf, or a leaf
 /// without exactly one relay URI.
+#[cfg(any(feature = "mesh", test))]
 pub(crate) fn load_relay(directory: &Path) -> Result<Option<(Identity, uuid::Uuid)>, CaError> {
     let path = directory.join(RELAY_FILE);
     if path.symlink_metadata().is_err() {
@@ -294,6 +300,7 @@ pub(crate) fn load_relay(directory: &Path) -> Result<Option<(Identity, uuid::Uui
 }
 
 /// The relay id in a relay leaf's one `urn:infraternal:relay:<uuid>` URI SAN.
+#[cfg(any(feature = "mesh", test))]
 pub(crate) fn relay_id(certificate: &X509) -> Option<uuid::Uuid> {
     let mut ids = certificate
         .subject_alt_names()?
@@ -352,6 +359,7 @@ pub(crate) enum Kind {
     /// The leg-B TLS leaf.
     LegB,
     /// The server node's relay leaf with this relay id (D402).
+    #[cfg(any(feature = "mesh", test))]
     Relay(uuid::Uuid),
     /// The grant key that signs node permissions (D416).
     Grant,
@@ -361,7 +369,10 @@ impl Kind {
     /// Clock allowance counted inside this certificate's validity window.
     const fn backdate(self) -> i64 {
         match self {
+            #[cfg(any(feature = "mesh", test))]
             Self::LegB | Self::Relay(_) => BACKDATE,
+            #[cfg(not(any(feature = "mesh", test)))]
+            Self::LegB => BACKDATE,
             Self::Grant => GRANT_BACKDATE,
         }
     }
@@ -495,6 +506,7 @@ async fn issue_and_serve(
         let identity = issue_leaf(&material, &name, kind, previous.as_ref(), now)?;
         match kind {
             Kind::LegB => publish(&directory, &identity)?,
+            #[cfg(any(feature = "mesh", test))]
             Kind::Relay(_) => publish_relay(&directory, &identity)?,
             Kind::Grant => publish_file(&directory, GRANT_FILE, &identity)?,
         }

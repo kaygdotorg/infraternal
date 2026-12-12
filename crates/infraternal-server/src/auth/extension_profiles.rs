@@ -8,7 +8,7 @@
 //! reattach, the terminal session. The extension then proves the profile key over each request
 //! that spends it: `{PATH}/pin` reads the host's key without spending it, and
 //! `POST /v1/mesh/browser-lease` spends it (`crate::browser_mesh`). The relay admits the lease
-//! that follows by its profile scope ([`extension_profile_scope`]) for as long as the profile and
+//! that follows by its profile scope (`extension_profile_scope`) for as long as the profile and
 //! its approving web session stay live: removing the profile (disconnect, or sign-out of that
 //! session) drops its tickets and ends its live relays.
 //!
@@ -28,11 +28,19 @@ use infraternal_sig::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
+#[cfg(any(test, all(feature = "mesh", feature = "remote")))]
 use tokio::sync::watch;
 use uuid::Uuid;
+
+/// The tab can mint tickets in any build. Only browser mesh routes can spend them.
+#[cfg(any(test, all(feature = "mesh", feature = "remote")))]
+mod relay;
+#[cfg(all(feature = "mesh", any(test, feature = "remote")))]
+pub(crate) use relay::{ExtensionRelay, extension_proof_headers_well_formed};
+#[cfg(any(test, all(feature = "mesh", feature = "remote")))]
+pub(crate) use relay::{TerminalUse, extension_profile_scope};
 
 /// Cap one-use approvals across all sessions of one account.
 const MAX_APPROVALS: usize = 64;
@@ -45,9 +53,6 @@ const MAX_TERMINAL_TICKETS: usize = MAX_APPROVALS;
 /// A terminal ticket lives as long as an approval: long enough to pin and lease, short enough
 /// that a ticket that leaked from the tab is useless soon after.
 const TERMINAL_TICKET_SECONDS: i64 = 60;
-/// The domain of the relay scope derived from a profile id. Distinct from the cookie session's
-/// domain in `crate::browser_mesh`, so no profile scope can equal a cookie scope.
-const PROFILE_SCOPE_DOMAIN: &[u8] = b"infraternal.browser.extension-profile.v1";
 /// Use one route prefix for handlers and source admission.
 const PATH: &str = "/v1/mesh/browser-extension";
 /// Bounds the JSON key and its field without accepting large approval bodies.
@@ -108,21 +113,27 @@ struct Profile {
     session: WebSession,
     key: [u8; PUBLIC_KEY_BYTES],
     expires: i64,
-    /// The relay scope of this profile's terminals ([`extension_profile_scope`]), kept so the
+    /// The relay scope of this profile's terminals (`extension_profile_scope`), kept so the
     /// relay finds the profile without hashing every id.
+    #[cfg(any(test, all(feature = "mesh", feature = "remote")))]
     scope: [u8; 16],
     /// Never sent on: it is dropped with the profile, which ends every relay that subscribed.
+    #[cfg(any(test, all(feature = "mesh", feature = "remote")))]
     ended: watch::Sender<()>,
 }
 
 impl Profile {
     /// A newly linked installation `id` with key `key`, approved by `session` until `expires`.
     fn new(id: &str, session: WebSession, key: &[u8; PUBLIC_KEY_BYTES], expires: i64) -> Self {
+        #[cfg(not(any(test, all(feature = "mesh", feature = "remote"))))]
+        let _ = id;
         Self {
             session,
             key: *key,
             expires,
+            #[cfg(any(test, all(feature = "mesh", feature = "remote")))]
             scope: extension_profile_scope(id),
+            #[cfg(any(test, all(feature = "mesh", feature = "remote")))]
             ended: watch::channel(()).0,
         }
     }
@@ -135,81 +146,13 @@ struct TerminalTicket {
     /// The profile whose key must prove every use.
     profile: String,
     /// The host the terminal is on.
+    #[cfg(any(test, all(feature = "mesh", feature = "remote")))]
     host: Uuid,
     /// The terminal session to reattach, or `None` for a new shell.
+    #[cfg(any(test, all(feature = "mesh", feature = "remote")))]
     attach: Option<Uuid>,
     /// When the ticket stops working.
     expires: i64,
-}
-
-/// The relay scope of the terminals one browser profile opens: the first 16 bytes of
-/// `SHA-256(domain ":" id)`, the construction `crate::browser_mesh` uses for its cookie scopes,
-/// under the profile's own domain. The lease carries it and the relay looks the profile up by it.
-pub(crate) fn extension_profile_scope(id: &str) -> [u8; 16] {
-    let mut hasher = Sha256::new();
-    hasher.update(PROFILE_SCOPE_DOMAIN);
-    hasher.update(b":");
-    hasher.update(id.as_bytes());
-    let mut scope = [0_u8; 16];
-    scope.copy_from_slice(&hasher.finalize()[..16]);
-    scope
-}
-
-/// What an extension terminal request may do once its ticket and proof verified.
-#[derive(Clone, Copy)]
-pub(crate) enum TerminalUse {
-    /// Read the key of `host` to pin it. Does not spend the ticket.
-    Pin {
-        /// The host the request names.
-        host: Uuid,
-    },
-    /// Lease a link to `host`, for a new shell or to reattach `attach`. Spends the ticket.
-    Lease {
-        /// The host the request names.
-        host: Uuid,
-        /// The terminal session the request names, if any.
-        attach: Option<Uuid>,
-    },
-}
-
-impl TerminalUse {
-    /// The action word signed into the proof's transcript.
-    fn action(self) -> &'static str {
-        match self {
-            Self::Pin { .. } => "pin",
-            Self::Lease { .. } => "lease",
-        }
-    }
-
-    /// Whether the request names exactly what the ticket was minted for. A pin names only the
-    /// host; a lease names the host and the same terminal session (or none, for a new shell).
-    fn matches(self, ticket: &TerminalTicket) -> bool {
-        match self {
-            Self::Pin { host } => host == ticket.host,
-            Self::Lease { host, attach } => host == ticket.host && attach == ticket.attach,
-        }
-    }
-}
-
-/// A verified extension terminal request: who asks, under which web session and profile.
-pub(crate) struct ExtensionTerminal {
-    /// The account.
-    pub(crate) user: String,
-    /// The hash of the web session that approved the profile and minted the ticket. The
-    /// terminal checks and the terminal's record use it as a cookie lease uses its cookie's.
-    pub(crate) session_hash: String,
-    /// The profile id, from which the lease's relay scope is derived.
-    pub(crate) profile: String,
-}
-
-/// A live profile the relay admitted a stream for, with what the stream must watch.
-pub(crate) struct ExtensionRelay {
-    /// The account.
-    pub(crate) user: String,
-    /// The hash of the web session that approved the profile.
-    session_hash: String,
-    /// Closes when the profile is removed (disconnect, sign-out of its session, restart).
-    pub(crate) ended: watch::Receiver<()>,
 }
 
 impl Profiles {
@@ -413,14 +356,6 @@ fn proof_headers(headers: &HeaderMap) -> HttpResult<(&str, Signature)> {
     Ok((ticket, proof))
 }
 
-/// Whether `headers` carry an extension ticket and proof of the right shape: the
-/// `Infraternal-Extension` ticket and a fixed-size composite proof. Routes that take the
-/// ticket check this before they read or parse a body, so a request without them costs
-/// nothing; [`Auth::extension_terminal`] still verifies both in full.
-pub(crate) fn extension_proof_headers_well_formed(headers: &HeaderMap) -> bool {
-    proof_headers(headers).is_ok()
-}
-
 /// Verify both parts of the D434 proof with the deployment-bound transcript.
 fn verify_enrollment_proof(
     key: &[u8; PUBLIC_KEY_BYTES],
@@ -589,6 +524,9 @@ async fn terminal(
         .map(Uuid::parse_str)
         .transpose()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
+    // Still reject malformed ids when this server has no relay to spend the ticket.
+    #[cfg(not(any(test, all(feature = "mesh", feature = "remote"))))]
+    let _ = (host, attach);
     // D478 M2: during a move, no terminal path opens before the passkey for the new address.
     if !auth.may_open_app(&caller.user).await {
         return Err(StatusCode::FORBIDDEN);
@@ -623,7 +561,9 @@ async fn terminal(
             TerminalTicket {
                 session: caller.clone(),
                 profile: body.profile,
+                #[cfg(any(test, all(feature = "mesh", feature = "remote")))]
                 host,
+                #[cfg(any(test, all(feature = "mesh", feature = "remote")))]
                 attach,
                 expires: time + TERMINAL_TICKET_SECONDS,
             },
@@ -639,130 +579,6 @@ async fn terminal(
         return Err(status);
     }
     Ok(Json(json!({ "ticket": ticket })))
-}
-
-impl Auth {
-    /// Verify an extension terminal request and, for a lease, spend its ticket.
-    ///
-    /// `headers` carry `authorization: Infraternal-Extension <ticket>` and `x-infraternal-proof`,
-    /// the profile key's D434 composite signature over the JSON transcript
-    /// `[BROWSER_EXTENSION_CONTEXT, origin, action, ticket, body]` (as `redeem` checks it), with
-    /// `body` the exact request bytes. The ticket must be unexpired, its profile still linked, and
-    /// the request must name what the ticket was minted for (`wants`). The approving web session
-    /// must still be live and unlocked. A lease removes the ticket under the same lock that
-    /// disconnect and sign-out take, so of two concurrent uses only one spends it.
-    ///
-    /// # Errors
-    /// `401` for a missing, unknown, expired, spent or revoked ticket, a bad proof, or an ended
-    /// web session; `403` for a request naming another host or session; `400` for a body that is
-    /// not UTF-8; `503` when the clock or the session store cannot be read.
-    pub(crate) async fn extension_terminal(
-        &self,
-        headers: &HeaderMap,
-        wants: TerminalUse,
-        body: &[u8],
-    ) -> HttpResult<ExtensionTerminal> {
-        let (ticket, proof) = proof_headers(headers)?;
-        let time = now(self)?;
-        let ticket_hash = crypto::hash(ticket);
-        let (session, profile, key, matches) = {
-            let grants = self.extension_profiles.grants();
-            let minted = grants
-                .terminals
-                .get(&ticket_hash)
-                .filter(|minted| minted.expires > time)
-                .ok_or(StatusCode::UNAUTHORIZED)?;
-            let key = grants
-                .profiles
-                .get(&minted.profile)
-                .filter(|profile| profile.session == minted.session && profile.expires > time)
-                .map(|profile| profile.key)
-                .ok_or(StatusCode::UNAUTHORIZED)?;
-            (
-                minted.session.clone(),
-                minted.profile.clone(),
-                key,
-                wants.matches(minted),
-            )
-        };
-        let body = std::str::from_utf8(body).map_err(|_| StatusCode::BAD_REQUEST)?;
-        let transcript = serde_json::to_vec(&[
-            BROWSER_EXTENSION_CONTEXT,
-            &*self.origin(),
-            wants.action(),
-            ticket,
-            body,
-        ])
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-        verify_enrollment_proof(&key, &transcript, &proof)?;
-        if !matches {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        let expires = session_expiry(self, &session, now(self)?).await?;
-        let time = now(self)?;
-        let mut grants = self.extension_profiles.grants();
-        // Recheck under the lock that disconnect and sign-out take: a profile removed or a
-        // ticket spent since the reads above refuses here.
-        let unspent = grants
-            .terminals
-            .get(&ticket_hash)
-            .is_some_and(|minted| minted.expires > time);
-        if !unspent || expires <= time {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        let linked = grants
-            .profiles
-            .get_mut(&profile)
-            .filter(|linked| linked.session == session && linked.key == key)
-            .ok_or(StatusCode::UNAUTHORIZED)?;
-        // A profile in use stays linked as long as its session, as `status` keeps it.
-        linked.expires = expires;
-        if matches!(wants, TerminalUse::Lease { .. }) {
-            grants.terminals.remove(&ticket_hash);
-        }
-        Ok(ExtensionTerminal {
-            user: session.user,
-            session_hash: session.hash,
-            profile,
-        })
-    }
-
-    /// Find the live profile whose terminals carry relay scope `scope`, and subscribe to its
-    /// removal under the lock that removes it, so a disconnect or sign-out that lands after
-    /// this call still ends the stream. `None` for any scope that is not a live profile's.
-    pub(crate) fn extension_relay(&self, scope: [u8; 16]) -> Option<ExtensionRelay> {
-        let time = now(self).ok()?;
-        let grants = self.extension_profiles.grants();
-        grants
-            .profiles
-            .values()
-            .find(|profile| profile.scope == scope && profile.expires > time)
-            .map(|profile| ExtensionRelay {
-                user: profile.session.user.clone(),
-                session_hash: profile.session.hash.clone(),
-                ended: profile.ended.subscribe(),
-            })
-    }
-
-    /// Whether a relay admitted by [`Self::extension_relay`] may go on: its profile is still
-    /// linked, its approving web session still live and unlocked, and the account may open the
-    /// app (D478 M2). Call it after subscribing to the account's revocation events, and again
-    /// on each event.
-    pub(crate) async fn extension_relay_live(&self, relay: &ExtensionRelay) -> bool {
-        if relay.ended.has_changed().is_err() {
-            return false;
-        }
-        let Ok(time) = now(self) else {
-            return false;
-        };
-        let session = WebSession {
-            user: relay.user.clone(),
-            hash: relay.session_hash.clone(),
-        };
-        session_expiry(self, &session, time).await.is_ok()
-            && self.may_open_app(&relay.user).await
-            && relay.ended.has_changed().is_ok()
-    }
 }
 
 /// Shortcuts for tests elsewhere in the crate (the browser mesh routes) that need a linked
@@ -849,6 +665,7 @@ pub(crate) fn test_extension_proof(
 /// Exercise the profile routes through the same admission layer used in production.
 #[cfg(test)]
 mod tests {
+    use super::relay::ExtensionTerminal;
     use super::*;
     use axum::{
         body::{Body, to_bytes},
@@ -1377,7 +1194,7 @@ mod tests {
     /// terminal session, and accepts only a proof over its own action, body, origin and ticket.
     #[tokio::test]
     async fn terminal_ticket_is_one_use_bound_to_its_host_and_proved_over_every_part() {
-        let (auth, _, web, _) = fixture().await;
+        let (auth, token, web, _) = fixture().await;
         let app = crate::runtime::test_auth_admission_router(auth.clone());
         let (key, id) = linked(&app, &web).await;
         let (host, other_host) = (Uuid::new_v4(), Uuid::new_v4());
@@ -1394,6 +1211,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(pinned.profile, id);
+            assert_eq!(pinned.session_hash, crypto::hash(&token));
         }
         let other_pin = json!({ "host_id": other_host }).to_string();
         assert_eq!(

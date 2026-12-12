@@ -941,6 +941,7 @@ fn run_sign_in(_action: &ActionDefinition, matches: &ArgMatches, json_output: bo
     }
     #[cfg(not(feature = "remote"))]
     {
+        let _ = matches;
         run_unavailable(_action, json_output)
     }
 }
@@ -1464,6 +1465,8 @@ fn run_status(registry: &ActionRegistry, matches: &ArgMatches, json_output: bool
     {
         return cli::api_actions::run(action, matches, json_output);
     }
+    #[cfg(not(feature = "remote"))]
+    let _ = matches;
     let (result, down) = status_result(registry, "status");
     finish_status(result, down, json_output)
 }

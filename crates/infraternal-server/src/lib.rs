@@ -106,11 +106,14 @@ pub use infraternal_plugin_mesh::api as mesh_api;
 #[cfg(feature = "remote")]
 mod access_report;
 /// D398: the words of an access report for the owner's Inbox (#355).
+#[cfg(any(feature = "remote", test))]
 mod access_report_text;
 #[cfg(feature = "remote")]
 mod api_actions;
 /// Browser mesh peer lease issuance, relay admission, and single-terminal bridge (D163, #580).
 #[cfg(feature = "mesh")]
+// Only remote servers mount the routes. Unit tests also exercise their fail-closed paths.
+#[cfg_attr(not(any(feature = "remote", test)), path = "browser_mesh/paths.rs")]
 pub mod browser_mesh;
 #[cfg(feature = "remote")]
 pub mod enrollment;
@@ -232,8 +235,9 @@ mod terminal_census;
 mod terminal_device_end;
 mod terminal_exit;
 /// Closes a remote host's terminal row once the host reports its shell gone (#588).
-/// Remote-only: its callers are the remote census and the remote session permit.
-#[cfg(feature = "remote")]
+/// Its callers are the remote census and the remote session permit; test builds keep
+/// it for the expiry tests.
+#[cfg(any(feature = "remote", test))]
 mod terminal_remote_gone;
 /// Periodically prunes closed `terminal_sessions` rows older than 30 days (#571, #579).
 mod terminal_session_prune;

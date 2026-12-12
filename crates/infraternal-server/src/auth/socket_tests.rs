@@ -796,7 +796,7 @@ async fn mesh_calls_and_subscriptions_deliver_scoped_live_inventory() {
     server.abort();
 }
 
-#[cfg(feature = "mesh")]
+#[cfg(all(feature = "mesh", feature = "remote"))]
 #[path = "socket_tests/fresh_delete.rs"]
 mod fresh_delete;
 

@@ -408,6 +408,7 @@ impl AuthProvider for ServerAuthentication {
 }
 
 /// Recheck the exact session or narrow API key before every server-side action boundary.
+#[cfg(feature = "remote")]
 pub(crate) async fn authorize_authority(auth: &Auth, authority: &Authority) -> bool {
     if let Some(session) = authority.session() {
         let Ok(token) = std::str::from_utf8(session.expose()) else {
