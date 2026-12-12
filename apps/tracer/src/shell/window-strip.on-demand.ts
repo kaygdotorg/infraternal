@@ -3,13 +3,18 @@ import { EASE_OUT } from "../../../../packages/ui/src/motion";
 import { createSplitHandle, type SplitHandle } from "../../../../packages/ui/src/split-handle";
 import { createFlip } from "../canvas/layout/flip";
 import { samePlace, type LayoutOperation, type ShellDestination, type ShellArrangement, type ShellDivider, type ShellLayout, type ShellPlace, type ShellTarget, type ShellWindow } from "./layout";
-import { nearestColumn, previewStrip, projectStrip, type StripDrop, type StripFrame, type StripRect, type StripResize } from "./layout-geometry";
+import { hasTrailingHandle, nearestColumn, previewStrip, projectStrip, type StripDrop, type StripFrame, type StripRect, type StripResize } from "./layout-geometry";
 import { paintSideFade } from "./side-fade";
 import { bindStripWheel } from "./strip-wheel";
 import { startWindowDrag } from "./window-drag";
 
 /** Near an edge of the row, in pixels, a drag scrolls it by this much each frame. */
 const EDGE_PX = 56, NUDGE_PX = 18;
+/**
+ * After this many animation frames with the row standing still, a glide is over: it got where it was headed, or the browser
+ * dropped it. A running glide moves the row on every frame; the margin covers a slow first frame after a window opens.
+ */
+const STILL_FRAMES = 6;
 /** How much of a column's side, in pixels, takes a floating card. */
 const CARD_EDGE_PX = 42;
 
@@ -127,6 +132,18 @@ export function mountShellStrip(host: StripHost): ShellStrip {
   let parted: number | undefined;
   /** How far from the row's left edge, in pixels, the closed sidebar's "Show sidebar" button reaches; set in `update`. */
   let reach = 0;
+  /**
+   * Where a smooth `reveal` is gliding the row to, until the row gets there or a person moves it. The browser drops a
+   * glide it is running when it scrolls for any other reason, and it does so for every key typed into a field inside the
+   * row: it brings the caret into view, which aborts the glide even when the caret needs no scrolling (Chromium 158). A new
+   * window that gives a field the keys and is typed into at once was left where the glide stopped, cut off at the screen's
+   * edge, for good (#830, 2026-12-12). Keeping the aim lets the row finish the glide itself (see `finishGlide`).
+   */
+  let aim: number | undefined;
+  /** Whether `settled` already sent the current glide on once after it stopped short. */
+  let aimRetried = false;
+  /** Which `watchGlide` is current; an older one stops at its next frame. */
+  let glideWatch = 0;
 
   /** Apply a stable-ID action and keep the generated slot IDs separate from resource IDs. */
   function apply(operation: LayoutOperation, place = host.layout.current().current): boolean {
@@ -274,9 +291,14 @@ export function mountShellStrip(host: StripHost): ShellStrip {
       if (!box || column.windows.some(({ provisional }) => provisional)) continue;
       const next = frame.columns[index + 1];
       const pair = next && frame.overflow < 1;
-      const minimum = Math.max(...column.windows.map(minWidth));
       const nextColumn = layout.columns[index + 1];
-      if (next || frame.overflow >= 1) divider(`col:${column.id}${pair ? `:${next.id}` : ""}`, {
+      // The last column's own right edge has a handle only when that column is at least a screen wide, alone on the row's
+      // last screen (layout-geometry.ts `hasTrailingHandle`); the handle then never goes below a screen, where widening
+      // would begin, so a drag never jumps. Any other last column's right edge is the screen's edge at rest, as in a row that
+      // fits. Every other edge is drawn at its layout width, so the pointer's place is the width it saves, one to one.
+      const trailing = !next && hasTrailingHandle(frame);
+      const minimum = Math.max(...column.windows.map(minWidth), trailing ? frame.surface.width : 0);
+      if (next || trailing) divider(`col:${column.id}${pair ? `:${next.id}` : ""}`, {
         divider: pair ? { type: "columns", first: column.id, second: next.id } : { type: "column", first: column.id },
         axis: "x", parent: track, x: box.rect.x + box.rect.width, y: box.rect.y, length: box.rect.height,
         value: box.rect.width, total: pair ? box.rect.width + next.rect.width : frame.surface.width,
@@ -296,7 +318,10 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     }
     for (const [id, element] of columns) if (!usedColumns.has(id)) { element.remove(); columns.delete(id); }
     for (const [key, drawn] of handles) if (!usedHandles.has(key)) { drawn.handle.dispose(); handles.delete(key); }
-    if (!frame.covering && (placeChanged || previousCover || root.scrollLeft > frame.overflow)) root.scrollLeft = frame.scroll;
+    if (!frame.covering && (placeChanged || previousCover || root.scrollLeft > frame.overflow)) {
+      aim = undefined;
+      root.scrollLeft = frame.scroll;
+    }
     fadeSides();
     if (animate) flip.play(animate, true, { visualDuration: 0.2 });
   }
@@ -327,6 +352,19 @@ export function mountShellStrip(host: StripHost): ShellStrip {
   /** Saving scroll once at a snap avoids a write or render for every native scroll event. */
   function settled(): void {
     if (!frame?.overflow || sizing || cancelDrag || wheeling()) return;
+    // A glide that something else cut short goes on to where it was headed, not to whichever column is nearest. It goes on
+    // once: a second stop short (the row changed under it) leaves no aim behind for a later key to jump back to.
+    if (aim !== undefined) {
+      const left = Math.min(aim, frame.overflow);
+      const again = !aimRetried && Math.abs(root.scrollLeft - left) > 1;
+      aim = again ? left : undefined;
+      aimRetried = again;
+      if (again) {
+        root.scrollTo({ left, behavior: reduced.matches ? "instant" : "smooth" });
+        watchGlide();
+        return;
+      }
+    }
     const column = nearestColumn(frame, root.scrollLeft);
     if (!column) return;
     if (Math.abs(root.scrollLeft - column.snap) > 1) {
@@ -339,6 +377,44 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     stage: host.stage, row: root, signal, settled, reduced: () => reduced.matches,
     rests: () => !frame?.overflow || frame.covering || host.compact() ? [] : [...new Set(frame.columns.map(({ snap }) => snap))],
   });
+  /**
+   * A key pressed in the row while a glide runs ends the glide at once, where it was headed. The key is the person's action
+   * and keys never animate (TASTE); and the row then stands still before the browser brings the caret into view, so the
+   * browser has no glide to drop. Finishing it later (in `settled`) would not do: a glide dropped before its first frame
+   * scrolls nothing and so ends with no `scrollend`.
+   */
+  function finishGlide(): void {
+    if (aim === undefined) return;
+    const left = aim;
+    aim = undefined;
+    root.scrollTo({ left, behavior: "instant" });
+  }
+  /**
+   * Drops the aim once the glide is over, whichever way it ended. A glide the browser drops before its first frame scrolls
+   * nothing and so ends with no `scrollend`; without this its aim stayed, and a key pressed in the row much later jumped the
+   * row back to it (review of jsec-strip, #830). The row standing still for `STILL_FRAMES` frames is the end.
+   */
+  function watchGlide(): void {
+    const watch = ++glideWatch;
+    let last = root.scrollLeft, still = 0;
+    const tick = (): void => {
+      if (watch !== glideWatch || aim === undefined || signal.aborted) return;
+      const now = root.scrollLeft;
+      if (Math.abs(now - last) > 0.1) { last = now; still = 0; } else still += 1;
+      if (still >= STILL_FRAMES) { aim = undefined; return; }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+  /** A person moving the row takes it over: the glide's aim is dropped, and the row settles wherever they leave it. */
+  function dropAim(): void { aim = undefined; }
+  root.addEventListener("keydown", finishGlide, { signal, capture: true });
+  // Text put in without a key (paste from a menu, dictation) brings the caret into view as well.
+  root.addEventListener("beforeinput", finishGlide, { signal, capture: true });
+  host.stage.addEventListener("wheel", dropAim, { signal, capture: true, passive: true });
+  // A press on the row's own scrollbar or a touch can move it; a mouse press on a window's content (such as a click into the
+  // new window's field mid-glide) cannot, and keeps the aim.
+  root.addEventListener("pointerdown", (event) => { if (event.target === root || event.pointerType === "touch") dropAim(); }, { signal, capture: true, passive: true });
   root.addEventListener("scroll", () => { if (frame) fadeSides(); }, { signal, passive: true });
   if (Reflect.has(root, "onscrollend")) root.addEventListener("scrollend", settled, { signal });
   else root.addEventListener("scroll", () => {
@@ -397,6 +473,7 @@ export function mountShellStrip(host: StripHost): ShellStrip {
   /** Start a pointer-owned drag. The guard keeps all unrelated controls quiet until release. */
   function drag(first: PointerEvent, moving?: ShellWindow, target?: ShellTarget, label?: string, card?: (to: ShellDestination) => void): void {
     if (cancelDrag || host.compact() || !root.isConnected || !frame) return;
+    aim = undefined;
     const place = host.layout.current().current;
     let drop: StripDrop | undefined;
     // Everything a move needs is measured when the drag starts, and again only if the page or a scroll changes it: a move
@@ -494,7 +571,12 @@ export function mountShellStrip(host: StripHost): ShellStrip {
       // such as the list the person is choosing from (#830). Half a pixel covers rounding.
       const left = root.scrollLeft;
       const inView = column.rect.x >= left - 0.5 && column.rect.x + column.rect.width <= left + root.clientWidth + 0.5;
-      if (!inView) root.scrollTo({ left: column.snap, behavior });
+      if (!inView) {
+        aim = behavior === "smooth" ? column.snap : undefined;
+        aimRetried = false;
+        root.scrollTo({ left: column.snap, behavior });
+        if (aim !== undefined) watchGlide();
+      }
       const holder = columns.get(column.id);
       const item = column.windows.find(({ window }) => window.id === id);
       if (!holder || !item) return;

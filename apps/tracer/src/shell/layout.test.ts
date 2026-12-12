@@ -1,7 +1,7 @@
 /** Guards the separation of live mounts, saved IDs and preview geometry. */
 import { expect, test } from "bun:test";
 import { arrangement, createShellLayout, windowOrder, type ShellTarget } from "./layout";
-import { previewStrip, projectStrip } from "./layout-geometry";
+import { hasTrailingHandle, previewStrip, projectStrip } from "./layout-geometry";
 import { createWorkspaceCommands } from "./workspaces";
 
 /** Addresses of real window kinds without mounting a browser or a terminal. */
@@ -127,4 +127,88 @@ test("phone projection shows one focused slot while desktop drop keeps a stable 
   const phone = projectStrip(active, { ...viewport, compact: true });
   expect(phone.columns).toHaveLength(0);
   expect(phone.covering?.window.id).toBe(active.focus!);
+});
+
+/** A row of columns with the given saved widths, one list window each, for the geometry tests below. */
+const row = (...widths: number[]) => ({
+  columns: widths.map((width, index) => ({ id: `c${index}`, width, windows: [{ id: `w${index}`, target: terminal(`t${index}`), share: 1 }] })),
+  focus: null, maximised: null, scroll: null,
+});
+
+test("a row a little wider than the screen widens its last window to fill the last screen, for display only (#830)", () => {
+  // Vaults, a vault and its new login at 1440 px with the sidebar pinned: 1176 px of row for 0.3 + 0.3 + 0.5 of a screen.
+  const layout = row(0.3, 0.3, 0.5);
+  const frame = projectStrip(layout, { width: 1176, height: 900, minHeight: 140, compact: false, minWidth: () => 260 });
+  // The layout is not touched: the widening is in the drawn boxes only.
+  expect(layout.columns.map(({ width }) => width)).toEqual([0.3, 0.3, 0.5]);
+  // Every column but the last is drawn at its layout width; the last takes the rest of its screen.
+  const [vaults, vault, login] = frame.columns;
+  expect(vaults!.rect.width).toBe(0.3 * 1176);
+  expect(vault!.rect.width).toBe(0.3 * 1176);
+  expect(login!.widened).toBeCloseTo(1176 - 0.8 * 1176, 6);
+  expect(login!.rect.width).toBeCloseTo(0.5 * 1176 + login!.widened, 6);
+  expect(vaults!.widened + vault!.widened).toBe(0);
+  // The row's end is the vault's left edge, so the last rest shows the vault and the new login whole and no backdrop.
+  expect(frame.overflow).toBeCloseTo(vault!.rect.x, 6);
+  for (const column of frame.columns) expect(frame.columns.some(({ rect }) => Math.abs(rect.x - column.snap) < 1e-6)).toBe(true);
+  expect(login!.rect.x + login!.rect.width - frame.overflow).toBeCloseTo(1176, 6);
+});
+
+test("a row that fits, or whose last column is wider than the screen, is drawn as before (#830)", () => {
+  const viewport = { width: 1000, height: 800, minHeight: 140, compact: false, minWidth: () => 200 };
+  const fits = projectStrip(row(0.5, 0.5), viewport);
+  expect(fits.overflow).toBe(0);
+  expect(fits.columns.map(({ rect }) => rect.width)).toEqual([500, 500]);
+  expect(fits.columns.map(({ widened }) => widened)).toEqual([0, 0]);
+  const wide = projectStrip(row(0.4, 1.2), viewport);
+  expect(wide.columns.map(({ rect }) => rect.width)).toEqual([400, 1200]);
+  expect(wide.columns.map(({ snap }) => snap)).toEqual([0, 400]);
+  expect(wide.overflow).toBe(600);
+  // Two columns of 0.6: the second is alone on the last screen and fills it (the owner's "Widen to fill", #830).
+  const pair = projectStrip(row(0.6, 0.6), viewport);
+  expect(pair.columns.map(({ rect }) => rect.width)).toEqual([600, 1000]);
+  expect(pair.columns.map(({ snap }) => snap)).toEqual([0, 600]);
+});
+
+test("a drag on an edge other than the last window's draws that column at the dragged width (#830)", () => {
+  // The vault's edge in the 1176 px row, dragged to 280 and to 430 px: the vault is drawn at exactly that width, and only the
+  // last window's drawn width changes with it, so the edge stays under the pointer and nothing moves on release.
+  const viewport = { width: 1176, height: 900, minHeight: 140, compact: false, minWidth: () => 260 };
+  for (const px of [280, 352.8, 430]) {
+    const frame = projectStrip(row(0.3, 0.3, 0.5), viewport, { divider: { type: "column", first: "c1" }, first: px / 1176 });
+    expect(frame.columns[1]!.rect.width).toBeCloseTo(px, 6);
+    expect(frame.columns[0]!.rect.width).toBeCloseTo(0.3 * 1176, 6);
+    const released = projectStrip(row(0.3, px / 1176, 0.5), viewport);
+    expect(released.columns.map(({ rect }) => rect.width)).toEqual(frame.columns.map(({ rect }) => rect.width));
+  }
+});
+
+test("only a last window a screen wide or wider has a right handle of its own, so no edge jumps (#830)", () => {
+  // Three half-screen columns at 1176 px: the vault and the new login share the last screen exactly, nothing widened. A
+  // handle on the new login's right edge would jump: one step wider and it sits alone, widened to the whole screen.
+  const viewport = { width: 1176, height: 900, minHeight: 140, compact: false, minWidth: () => 260 };
+  const exact = projectStrip(row(0.5, 0.5, 0.5), viewport);
+  expect(exact.columns.map(({ rect }) => rect.width)).toEqual([588, 588, 588]);
+  expect(exact.columns.at(-1)!.widened).toBe(0);
+  expect(hasTrailingHandle(exact)).toBe(false);
+  // Widening the vault, the edge that does have a handle, draws it at exactly the new width (one 16 px key step and a
+  // drag), and the new login takes the rest of its screen: the vault's edge follows, then and after release.
+  for (const px of [604, 700]) {
+    const frame = projectStrip(row(0.5, 0.5, 0.5), viewport, { divider: { type: "column", first: "c1" }, first: px / 1176 });
+    expect(frame.columns[1]!.rect.width).toBeCloseTo(px, 6);
+    expect(frame.columns[2]!.rect.x + frame.columns[2]!.rect.width - frame.overflow).toBeCloseTo(1176, 6);
+    expect(hasTrailingHandle(frame)).toBe(false);
+    const released = projectStrip(row(0.5, px / 1176, 0.5), viewport);
+    expect(released.columns.map(({ rect }) => rect.width)).toEqual(frame.columns.map(({ rect }) => rect.width));
+  }
+  // A widened last window has none either; one a screen wide or wider has one, and dragging it draws it one to one.
+  expect(hasTrailingHandle(projectStrip(row(0.3, 0.3, 0.5), viewport))).toBe(false);
+  expect(hasTrailingHandle(projectStrip(row(0.5, 0.5), viewport))).toBe(false);
+  const wide = projectStrip(row(0.4, 1.2), viewport);
+  expect(hasTrailingHandle(wide)).toBe(true);
+  for (const px of [1176, 1300, 1500]) {
+    const frame = projectStrip(row(0.4, 1.2), viewport, { divider: { type: "column", first: "c1" }, first: px / 1176 });
+    expect(frame.columns[1]!.rect.width).toBeCloseTo(px, 6);
+    expect(hasTrailingHandle(frame)).toBe(true);
+  }
 });

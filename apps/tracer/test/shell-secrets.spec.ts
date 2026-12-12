@@ -47,11 +47,11 @@ test("Edit shows a form; Cancel keeps the old value; Save stores the new one", a
   await open(page, "#/secrets/vault/personal/mail");
   await page.getByRole("button", { name: "Edit", exact: true }).click();
   const username = page.getByLabel("Value of Username");
-  await expect(username).toHaveValue("kayg");
+  await expect(username).toHaveValue("alex.demo");
   await username.fill("someone-else");
   await page.getByRole("button", { name: "Cancel" }).click();
   await expect(page.getByRole("textbox")).toHaveCount(0);
-  await expect(shown(page).getByText("kayg", { exact: true }).first()).toBeVisible();
+  await expect(shown(page).getByText("alex.demo", { exact: true }).first()).toBeVisible();
   await page.getByRole("button", { name: "Edit", exact: true }).click();
   await page.getByLabel("Value of Username").fill("someone-else");
   await page.getByRole("button", { name: "Save" }).click();
@@ -117,7 +117,7 @@ test("Escape cancels an edit and Return in a field saves it", async ({ page }) =
   await page.getByLabel("Value of Username").fill("typed-then-dropped");
   await page.keyboard.press("Escape");
   await expect(page.getByRole("textbox")).toHaveCount(0);
-  await expect(fieldRow(page, "Username")).toContainText("kayg@example.com");
+  await expect(fieldRow(page, "Username")).toContainText("alex.demo@example.com");
   await page.getByRole("button", { name: "Edit", exact: true }).click();
   await page.getByLabel("Value of Username").fill("kept@example.com");
   await page.keyboard.press("Enter");
@@ -1103,6 +1103,15 @@ async function watchStripScrolls(page: Page): Promise<void> {
 const stripScrolls = (page: Page) => page.evaluate(() => (window as unknown as { __stripScrolls: string[] }).__stripScrolls);
 /** How far the window strip is scrolled sideways, in CSS pixels. */
 const stripLeft = (page: Page) => page.locator(".sh-window-strip").evaluate((strip) => strip.scrollLeft);
+/**
+ * Whether the strip has come to rest: a column's left edge is at the strip's left edge (every rest is one, layout-geometry.ts).
+ * A window can be whole on screen before the glide that brings it there ends, when the row has room after its last window
+ * (#830), so "whole" alone does not mean the glide is over.
+ */
+const stripAtRest = (page: Page) => page.locator(".sh-window-strip").evaluate((strip) => {
+  const left = strip.getBoundingClientRect().left;
+  return [...strip.querySelectorAll<HTMLElement>(".sh-window-track > .sh-column")].some((column) => !column.hidden && Math.abs(column.getBoundingClientRect().left - left) <= 0.5);
+});
 
 test("a row chosen while its window is already in view does not move the strip (#830)", async ({ page }) => {
   await page.setViewportSize({ width: 1000, height: 800 });
@@ -1111,11 +1120,12 @@ test("a row chosen while its window is already in view does not move the strip (
   await shown(page).getByText("Mail", { exact: true }).first().click();
   const item = page.locator(".sh-root .ui-window:visible", { hasText: "Recovery phone" });
   await expect.poll(() => item.evaluate((element) => element.getBoundingClientRect().right <= innerWidth + 0.5)).toBe(true);
+  await expect.poll(() => stripAtRest(page), { message: "the glide that showed the item is over" }).toBe(true);
   const before = await stripLeft(page);
   await watchStripScrolls(page);
   // The item window is whole on screen: choosing another row shows it in that same window, and the strip stays put.
   await shown(page).getByText("Bank", { exact: true }).first().click();
-  await expect(shown(page).getByText("kayg@example.com", { exact: true }).last()).toBeVisible();
+  await expect(shown(page).getByText("alex.demo@example.com", { exact: true }).last()).toBeVisible();
   expect(await stripScrolls(page)).toEqual([]);
   expect(await stripLeft(page)).toBe(before);
 });
@@ -1127,6 +1137,7 @@ test("arrowing through a list reveals its choice without a smooth scroll (#830)"
   await shown(page).getByText("Mail", { exact: true }).first().click();
   const item = page.locator(".sh-root .ui-window:visible", { hasText: "Recovery phone" });
   await expect.poll(() => item.evaluate((element) => element.getBoundingClientRect().right <= innerWidth + 0.5)).toBe(true);
+  await expect.poll(() => stripAtRest(page), { message: "the glide that showed the item is over" }).toBe(true);
   // Back to the start of the row, so the item window is partly off screen and the next choice must be revealed.
   await page.locator(".sh-window-strip").evaluate((strip) => strip.scrollTo({ left: 0, behavior: "instant" }));
   await expect.poll(() => stripLeft(page)).toBe(0);

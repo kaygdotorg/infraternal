@@ -70,10 +70,13 @@ const login = (id: string, name: string, user: string, site: string, changed: st
   ],
 });
 
-/** The invented vaults the preview starts with. */
+/**
+ * The invented vaults the preview starts with. Usernames are a neutral demo name (`alex.demo`), never a real person's
+ * handle: preview screenshots are shared, and a real handle in them reads as a real account (#830, 2026-12-12).
+ */
 const seed = (): Vault[] => [
   { id: "personal", name: "Personal", items: [
-    login("mail", "Mail", "kayg", "mail.example.com", "Nov 30", [
+    login("mail", "Mail", "alex.demo", "mail.example.com", "Nov 30", [
       { id: "totp", key: "One-time code", type: "otp", value: "EXAMPLESEEDJBSWY3DPEHPK3PXPMAILX" },
       { id: "recovery-email", key: "Recovery email", type: "email", value: "recovery@example.com" },
       { id: "recovery-phone", key: "Recovery phone", type: "phone", value: "+1 555 0100 123" },
@@ -82,8 +85,8 @@ const seed = (): Vault[] => [
       { id: "notes", key: "Security notes", type: "note", value: "Changed after the provider's notice.\nThe recovery phone is the office line." },
       { id: "backup", key: "Backup codes", type: "file", value: "mail-backup-codes.txt", size: "3.2 KB" },
     ]),
-    login("bank", "Bank", "kayg@example.com", "bank.example.com", "Nov 12"),
-    login("forge", "Forge", "kayg", "git.example.com", "Oct 02"),
+    login("bank", "Bank", "alex.demo@example.com", "bank.example.com", "Nov 12"),
+    login("forge", "Forge", "alex.demo", "git.example.com", "Oct 02"),
     { id: "wifi", name: "Home Wi-Fi", kind: "note", changed: "Sep 18", fields: [
       { id: "network", key: "Network", type: "text", value: "example-home" },
       { id: "passphrase", key: "Passphrase", type: "hidden", value: "example-wifi-passphrase" },
