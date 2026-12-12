@@ -15,7 +15,8 @@
 release_server_cargo_args=(--package infraternal)
 # The removable Linux host payload includes the Mesh node, remote runtime and SSH.
 release_host_cargo_args=(--package infraternal --no-default-features --features plugin-host-facts,remote,ssh,plugin-mesh)
-# The macOS host includes desktop capture support and the Mesh node. SSH stays
+# The macOS host includes desktop capture support and the Mesh node. It is a
+# device only: its `desktop` feature no longer links the server (#921). SSH stays
 # off: the Mac does not serve it over the Mesh yet. Host facts are required:
 # the server learns a joined machine's name and OS from them (#716).
 release_macos_host_cargo_args=(--package infraternal --no-default-features --features plugin-host-facts,remote,desktop,plugin-mesh --bin infraternal)

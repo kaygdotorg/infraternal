@@ -20,8 +20,8 @@
 use infraternal_db::rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::{path::Path, time::Duration};
 
-/// The highest valid `terminal_writers.writer_id` (31-bit signed limit so `writer_id * 2`
-/// fits in `u32`, matching `wire_identity::reserve`).
+/// The highest valid `terminal_writers.writer_id` (31-bit signed limit, so `writer_id * 2`
+/// fits in `u32`).
 const MAX_WRITER_ID: i64 = 2_147_483_647;
 
 /// Busy timeout for the pre-startup SQLite open. At startup no server pool holds the file,
@@ -132,8 +132,7 @@ mod tests {
 
     use super::*;
 
-    /// Create the minimal schema that `wire_identity` and `bootstrap_remote` share for
-    /// writer ID allocation.
+    /// Create the minimal schema that `bootstrap_remote` uses for writer ID allocation.
     fn init_writer_schema(connection: &Connection) {
         connection
             .execute_batch(

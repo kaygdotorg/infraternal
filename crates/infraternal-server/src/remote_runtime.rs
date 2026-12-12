@@ -507,6 +507,7 @@ impl PeerRouting {
         }
     }
 }
+/// One admitted device's live link state: its address, identity, authority and actor.
 struct Host {
     peer: Option<SocketAddr>,
     ip: std::net::IpAddr,
@@ -514,8 +515,6 @@ struct Host {
     uid: u32,
     caps: u64,
     authority: AuthorityGuard,
-    #[cfg(any(test, feature = "native-streams"))]
-    admission: Arc<std::sync::RwLock<AuthorityGuard>>,
     actor: EmbeddedAgent,
     accepts: mpsc::Sender<RemoteLink>,
     generation: Uuid,
@@ -566,23 +565,6 @@ impl RemoteHosts {
         self.2.lock().await.upgrade()
     }
 
-    #[cfg(all(feature = "remote", any(test, feature = "native-streams")))]
-    pub(crate) async fn node(
-        &self,
-        id: Uuid,
-        owner: String,
-        pool: sqlx::SqlitePool,
-    ) -> Option<Arc<dyn infraternal_plugin_api::streams::NodeHost>> {
-        let hosts = self.0.lock().await;
-        let host = hosts.get(&id).filter(|host| host.authority.permits())?;
-        Some(Arc::new(crate::node_host::EnrolledNode::new(
-            id,
-            owner,
-            pool,
-            host.actor.clone(),
-            host.admission.clone(),
-        )))
-    }
     /// The handle that signs node permissions; empty until a grant key is kept.
     pub(crate) fn grant_keys(&self) -> &crate::grant_key::GrantKeys {
         &self.9
@@ -958,13 +940,6 @@ impl RemoteHosts {
                 host.actor.clone(),
                 caps & infraternal_plugin_api::channel::LIVE_IDENTITY_ROTATION != 0,
             );
-            #[cfg(any(test, feature = "native-streams"))]
-            {
-                *host
-                    .admission
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = authority.clone();
-            }
             host.authority = authority;
             // Tunnel source addresses are not underlay discovery. Preserve the
             // existing address, including its canonical IPv4 representation.
@@ -1004,8 +979,6 @@ impl RemoteHosts {
                     channel: None,
                     uid,
                     caps,
-                    #[cfg(any(test, feature = "native-streams"))]
-                    admission: Arc::new(std::sync::RwLock::new(authority.clone())),
                     authority,
                     actor,
                     accepts,
@@ -1086,15 +1059,8 @@ impl RemoteHosts {
             actor,
             caps & infraternal_plugin_api::channel::LIVE_IDENTITY_ROTATION != 0,
         );
-        // Retained NodeHost handles follow the promoted certificate and its
-        // subsequent renewals, rather than the retired connection's expiry.
-        #[cfg(any(test, feature = "native-streams"))]
-        {
-            *host
-                .admission
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = authority.clone();
-        }
+        // The host follows the promoted certificate and its renewals from here,
+        // not the retired connection's expiry.
         host.authority = authority;
         self.5.publish();
         // A parked underlay is a path replacement, not a new discovery source.

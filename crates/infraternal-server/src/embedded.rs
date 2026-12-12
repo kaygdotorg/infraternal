@@ -740,32 +740,6 @@ impl EmbeddedAgent {
         .map_err(|_| AgentError::Unavailable)?
     }
 
-    /// Open one compiled native lane on the current admitted remote host. The
-    /// caller has already committed its never-reused, even writer reservation.
-    #[cfg(all(feature = "remote", any(test, feature = "native-streams")))]
-    pub(crate) async fn open_wire(
-        &self,
-        definition: &'static infraternal_plugin_api::streams::WireStreamDef,
-        stream_id: u32,
-        opening: Bytes,
-    ) -> Result<Arc<dyn infraternal_plugin_api::streams::WireLane>, AgentError> {
-        let (reply, result) = oneshot::channel();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            self.commands
-                .send(Command::Wire {
-                    definition,
-                    stream_id,
-                    opening,
-                    reply,
-                })
-                .await
-                .map_err(|_| AgentError::Unavailable)?;
-            result.await.map_err(|_| AgentError::Unavailable)?
-        })
-        .await
-        .map_err(|_| AgentError::Unavailable)?
-    }
-
     /// Close the old identity stream after its candidate certificate was durably acknowledged.
     #[cfg(feature = "remote")]
     pub(crate) async fn retire_connection(&self) -> Result<(), AgentError> {
@@ -1179,14 +1153,6 @@ enum Command {
         link: Box<RemoteLink>,
         reply: oneshot::Sender<Result<(), AgentError>>,
     },
-    #[cfg(all(feature = "remote", any(test, feature = "native-streams")))]
-    Wire {
-        definition: &'static infraternal_plugin_api::streams::WireStreamDef,
-        stream_id: u32,
-        opening: Bytes,
-        reply:
-            oneshot::Sender<Result<Arc<dyn infraternal_plugin_api::streams::WireLane>, AgentError>>,
-    },
     #[cfg(feature = "remote")]
     Control {
         action: &'static str,
@@ -1401,8 +1367,7 @@ async fn connect_remote(
     let mut scratch = vec![0; READ_CHUNK];
     let hello = Frame::Hello {
         version: 1,
-        caps: crate::remote_link::compiled_wire_capabilities()
-            | infraternal_agent::remote_quic::REMOTE_WRITER_BINDING
+        caps: infraternal_agent::remote_quic::REMOTE_WRITER_BINDING
             | infraternal_plugin_api::channel::REMOTE_STANDBY
             | if link.native() {
                 infraternal_plugin_api::channel::REMOTE_PRIMED_WRITERS
@@ -1462,8 +1427,6 @@ async fn connect_remote(
     #[cfg(test)]
     RemoteLink::register_test_probe(&link);
     Ok(AgentConnection {
-        #[cfg(any(test, feature = "native-streams"))]
-        wire_jobs: tokio::task::JoinSet::new(),
         peer: Peer::Remote(link),
         execution_uid: uid,
         pid: None,
@@ -1484,8 +1447,6 @@ async fn connect_remote(
 /// embedded child, stops and reaps that child before its child slot frees (#562).
 struct AgentConnection {
     peer: Peer,
-    #[cfg(all(feature = "remote", any(test, feature = "native-streams")))]
-    wire_jobs: tokio::task::JoinSet<()>,
     execution_uid: u32,
     pid: Option<nix::unistd::Pid>,
     /// The embedded child's turn in its supervisor's one-child slot, if this connection started
@@ -1507,8 +1468,6 @@ impl Drop for AgentConnection {
     fn drop(&mut self) {
         #[cfg(feature = "remote")]
         {
-            #[cfg(all(feature = "remote", any(test, feature = "native-streams")))]
-            self.wire_jobs.abort_all();
             if let Peer::Remote(link) = &self.peer {
                 link.retire();
             }
@@ -1521,30 +1480,12 @@ impl Drop for AgentConnection {
         // `_child_slot` drops after this body, so the next child can start only now.
     }
 }
-#[cfg(feature = "remote")]
 impl AgentConnection {
-    // Terminal retirement is synchronous in every build; only optional opens need joining.
-    fn retire_wire_jobs(&mut self) -> impl std::future::Future<Output = ()> {
-        #[cfg(all(feature = "remote", any(test, feature = "native-streams")))]
-        self.wire_jobs.abort_all();
-        if let Peer::Remote(link) = &self.peer {
-            link.retire();
-        }
-        async move {
-            #[cfg(any(test, feature = "native-streams"))]
-            while self.wire_jobs.join_next().await.is_some() {}
-        }
-    }
-}
-
-impl AgentConnection {
-    /// Fence transport authority synchronously; joining jobs belongs to background cleanup.
+    /// Fence transport authority synchronously.
     fn interrupt(&mut self) {
         #[cfg(feature = "remote")]
         if let Peer::Remote(link) = &self.peer {
             link.retire();
-            #[cfg(all(feature = "remote", any(test, feature = "native-streams")))]
-            self.wire_jobs.abort_all();
         }
     }
 }
@@ -2309,8 +2250,6 @@ async fn connect_agent(
     let (reader, writer) = socket.into_split();
     Ok(AgentConnection {
         peer: Peer::Local { reader, writer },
-        #[cfg(all(feature = "remote", any(test, feature = "native-streams")))]
-        wire_jobs: tokio::task::JoinSet::new(),
         execution_uid: nix::unistd::Uid::effective().as_raw(),
         pid,
         _child_slot: Some(child_slot),
@@ -2655,46 +2594,6 @@ async fn process_command(
         #[cfg(feature = "remote")]
         Command::Prime { reply, .. } => {
             let _ = reply.send(Err(AgentError::Unavailable));
-            true
-        }
-        #[cfg(all(feature = "remote", any(test, feature = "native-streams")))]
-        Command::Wire {
-            definition,
-            stream_id,
-            opening,
-            mut reply,
-        } => {
-            if reply.is_closed() {
-                return true;
-            }
-            let Peer::Remote(link) = &connection.peer else {
-                let _ = reply.send(Err(AgentError::Unsupported));
-                return true;
-            };
-            let link = link.clone();
-            while connection.wire_jobs.try_join_next().is_some() {}
-            if connection.wire_jobs.len() >= COMMAND_CAPACITY {
-                let _ = reply.send(Err(AgentError::Rejected));
-                return true;
-            }
-            let admission = match link.prepare_wire(definition, stream_id, &opening) {
-                Ok(admission) => admission,
-                Err(error) => {
-                    let _ = reply.send(Err(error));
-                    return true;
-                }
-            };
-            // Each task owns an already-counted reservation. Connection cleanup
-            // closes the link and aborts these opens before a replacement starts.
-            connection.wire_jobs.spawn(async move {
-                let result = tokio::select! { biased;
-                    () = reply.closed() => return,
-                    result = link.open_wire(admission, &opening) => result,
-                };
-                if let Err(Ok(lane)) = reply.send(result) {
-                    lane.retire();
-                }
-            });
             true
         }
         #[cfg(feature = "remote")]
@@ -4178,11 +4077,10 @@ fn notify_reconnecting(attachments: &mut HashMap<u64, AttachmentState>) {
     });
 }
 
-/// Retire a lost or replaced connection: stop its wire jobs, then stop and reap its child.
+/// Retire a lost or replaced connection: fence its remote link, then stop and reap its child.
 /// Its child slot is released when `connection` drops at the end, after the reap (#562).
 async fn cleanup_connection(mut connection: AgentConnection) {
-    #[cfg(feature = "remote")]
-    connection.retire_wire_jobs().await;
+    connection.interrupt();
     if let Some(pid) = connection.pid.take() {
         stop_child(pid).await;
     }

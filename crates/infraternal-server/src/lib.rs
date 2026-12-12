@@ -98,8 +98,6 @@ mod liveness;
 pub mod login_access;
 #[cfg(all(feature = "ssh", feature = "mesh", feature = "remote"))]
 mod mesh_ssh;
-#[cfg(all(feature = "remote", any(test, feature = "native-streams")))]
-mod node_host;
 pub mod release_verify;
 /// Compatibility path for existing Rust adapters; implementation belongs to the plugin.
 #[cfg(feature = "mesh")]
@@ -216,13 +214,13 @@ mod send_queue;
 #[cfg(feature = "remote")]
 mod server_leaf;
 mod server_tls;
-#[cfg(any(test, feature = "native-streams"))]
-mod socket_authority;
 mod stream_close;
 /// Closes local terminal rows a fresh shim census no longer lists, on the D379 writer (#562).
 mod terminal_census;
 mod terminal_exit;
 /// Closes a remote host's terminal row once the host reports its shell gone (#588).
+/// Remote-only: its callers are the remote census and the remote session permit.
+#[cfg(feature = "remote")]
 mod terminal_remote_gone;
 /// Periodically prunes closed `terminal_sessions` rows older than 30 days (#571, #579).
 mod terminal_session_prune;
@@ -237,8 +235,6 @@ mod tls_problem;
 mod web_assets;
 mod websocket;
 mod websocket_transport;
-#[cfg(any(test, feature = "native-streams"))]
-mod wire_identity;
 
 #[cfg(feature = "remote")]
 pub use remote_runtime::RemoteService;

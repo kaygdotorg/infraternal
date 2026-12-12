@@ -600,11 +600,10 @@ rust_check_browser_core() {
 }
 
 # The "server feature-gated tests compile" row (#798). Type-checks every server
-# target with the features no other row enables: native-streams, desktop,
-# mesh-transport-proof, staging-trust and parser-checks. Their tests were compiled
-# out of every gate build, so they rotted unseen: a desktop protocol field added
-# later broke two of them, and 23 fail when run (T798-pipe on #798). This row only
-# compiles them; running them waits for those fixes.
+# target with the features no other row enables: mesh-transport-proof,
+# staging-trust and parser-checks. The server's native-streams and desktop
+# features are gone (#921, D422, D491): no server path reads a screen, so their
+# tests went with them. This row only compiles the remaining feature-gated tests.
 #
 # staging-trust bakes a staging signer into the build and refuses to build without
 # INFRATERNAL_STAGING_PUBLIC_KEY, one composite release trust line (#823). The row
@@ -626,7 +625,7 @@ rust_check_server_features() {
         rm -f -- "$keys/staging"
     fi
     INFRATERNAL_STAGING_PUBLIC_KEY="$key" cargo check --locked -p infraternal-server --all-targets \
-        --features native-streams,desktop,mesh-transport-proof,staging-trust,parser-checks
+        --features mesh-transport-proof,staging-trust,parser-checks
 }
 
 # The shim's library tests under each shim feature set the product ships (#555).

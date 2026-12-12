@@ -13,10 +13,6 @@ workspace = true
 parser-checks = ["infraternal-plugin-api/parser-checks"]
 # A host without global plugin workers keeps socket-scoped lifecycle only.
 global-work = ["infraternal-plugin-api/global-work"]
-# Generic plugin media lanes stay absent from terminal-only builds (#146).
-native-streams = ["global-work", "remote", "infraternal-agent/native-streams", "infraternal-plugin-remote/native-streams"]
-# App-window routing reuses the enrolled-host transport [D198,D232].
-desktop = ["native-streams", "remote", "dep:infraternal-plugin-desktop", "infraternal-plugin-desktop/server"]
 staging-trust = []
 default = ["mesh", "proxy", "cli-plugin", "ssh", "release", "canvas", "secrets"]
 # The relay of QR unlock between signed-in browsers (#609).
@@ -36,7 +32,6 @@ release = ["dep:infraternal-plugin-release", "dep:hyper", "dep:hyper-util", "dep
 
 [dependencies]
 base16ct.workspace = true
-infraternal-plugin-desktop = { path = "../plugins/desktop", version = "0.1.0", default-features = false, optional = true }
 infraternal-plugin-canvas = { path = "../plugins/canvas", version = "0.1.0", optional = true }
 infraternal-plugin-secrets = { path = "../plugins/secrets", version = "0.1.0", optional = true, default-features = false }
 infraternal-shim = { path = "../infraternal-shim", version = "0.1.0", default-features = false }
@@ -117,7 +112,8 @@ aws-lc-rs.workspace = true
 infraternal-link = { workspace = true, features = ["quic", "join", "test-support"] }
 # Frozen extension vectors remain covered without adding them to shipping terminals.
 infraternal-protocol = { workspace = true, features = ["desktop"] }
-# Native-lane regressions opt in explicitly; shipping remote terminals do not.
+# The macOS host ships the infraternal agent with native lanes (its `desktop` feature), so the
+# server's tests talk to an agent built that way. The server itself has no native lanes (#921).
 infraternal-agent = { path = "../infraternal-agent", version = "0.1.0", default-features = false, features = ["native-streams"] }
 # The direct session lane is gated off outside tests (D434).
 infraternal-plugin-api = { workspace = true, features = ["socket-host", "direct-lane"] }

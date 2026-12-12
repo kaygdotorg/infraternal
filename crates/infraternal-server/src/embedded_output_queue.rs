@@ -117,7 +117,9 @@ impl OutputQueue {
     }
 
     /// Whether an item carrying `payload` bytes would be queued right now. The priming shadow uses
-    /// it to keep deliveries that would retire a working stream out of the ordinary path.
+    /// it to keep deliveries that would retire a working stream out of the ordinary path. Remote
+    /// only, like the priming module that calls it.
+    #[cfg(feature = "remote")]
     pub(super) fn admits(&self, payload: usize) -> bool {
         let mut ledger = self.lock();
         ledger.settle(self.queued_items());
