@@ -807,7 +807,7 @@ test("a press that finds the server now holds a signer wrap makes no seed, and t
   await signOut();
 });
 
-test("signing out while the pressed Continue prompt is open wipes the held copy, and its late answer saves nothing (r5 re-check P3-C)", async () => {
+test("signing out in this tab while the pressed Continue prompt is open wipes the held copy, and its late answer saves nothing (r5 re-check P3-C)", async () => {
   const seed = new Uint8Array(64).fill(7);
   const old = await signerWrap(seed);
   signInAnswers([await accountEnvelope(), old.entry], ADD_PASSKEY);
@@ -826,7 +826,8 @@ test("signing out while the pressed Continue prompt is open wipes the held copy,
   }
   expect(setupAction()).toBe(SETUP_CONTINUE);
 
-  // The press opens a prompt that answers only after the person signed out (in this tab or another).
+  // The press opens a prompt that answers only after the person signed out in this tab. (Sign-out in another tab does
+  // not reach this page's step; its time limit and page hide do, r6 P3-G.)
   let answerLate: () => void = () => {};
   let askedSignal: AbortSignal | undefined;
   getPlan = [(answer, signal) => { askedSignal = signal; return new Promise((done) => { answerLate = () => { void answer().then(done); }; }); }];
