@@ -56,6 +56,9 @@ export interface TerminalAttachment {
   dispose(): void;
 }
 
+/** What the notice's one button does: a refusal's action, or a new shell after the session ended (#907). */
+type NoticeAction = RefusalAction | "new-shell";
+
 /** Count local views of each shell so closing one copy cannot mark a still-shown session detached. */
 const displayed = new WeakMap<SessionInventory, Map<string, number>>();
 
@@ -95,6 +98,8 @@ export function mountTerminal(services: TerminalServices, view: TerminalMount): 
   let adopted = view.sessionId;
   let releaseMembership: (() => void) | undefined;
   let disposed = false;
+  /** The binding once `sessions.bind` has returned; a notice shown before then cannot ask it what it supports. */
+  let bound: SessionBinding | undefined;
   button.addEventListener("click", () => next?.());
   notice.append(hint, button);
 
@@ -102,7 +107,7 @@ export function mountTerminal(services: TerminalServices, view: TerminalMount): 
   const paint = (): void => {
     const record = model.sessionId ? inventory.get(model.host, model.sessionId) : undefined;
     view.setTitle(record?.name ?? model.session ?? "Terminal", model.host);
-    if (record?.gone) message("This session has ended.");
+    if (record?.gone) message("This session has ended.", "new-shell");
     else paintStatus();
   };
 
@@ -113,13 +118,29 @@ export function mountTerminal(services: TerminalServices, view: TerminalMount): 
     view.setStatus(state.status);
   };
 
-  /** Shows one plain reason and one action supplied by the existing refusal policy. */
-  const message = (text: string | undefined, action?: RefusalAction): void => {
+  /**
+   * Starts a fresh shell on the same device in this window, after its session ended (#907). The binding keeps the
+   * renderer and opens a new session; its id arrives through `changed`, which adopts it as for any new shell, so the
+   * window's address follows. The ended session's membership goes first: this window no longer shows it. A refusal of
+   * the new shell comes back through `refused` with its own reason.
+   */
+  const newShell = (): void => {
+    if (!bound?.openNew) { message("This window can't start a shell. Close it and open a new one."); return; }
+    releaseMembership?.();
+    releaseMembership = undefined;
+    message(undefined);
+    bound.openNew();
+  };
+
+  /** Shows one plain reason and one action supplied by the existing refusal policy, or a new shell for an ended session. */
+  const message = (text: string | undefined, action?: NoticeAction): void => {
     shownReason = text;
     if (text === undefined) notice.remove();
     else if (!notice.isConnected) view.body.append(notice);
     hint.textContent = text ?? "";
     next = undefined;
+    // A binding that cannot start a shell gets no button at all rather than one that fails when pressed; every live binding can.
+    if (action === "new-shell" && bound?.openNew !== undefined) { button.textContent = "New shell"; next = newShell; }
     if (action === "retry") { button.textContent = "Try again"; next = () => { message(undefined); binding.retry?.(); }; }
     if (action === "sessions") { button.textContent = "Sessions"; next = () => view.openSessions(); }
     if (action === "add-host" && services.addHost) { button.textContent = "Add a host"; next = () => services.addHost?.(); }
@@ -150,11 +171,26 @@ export function mountTerminal(services: TerminalServices, view: TerminalMount): 
     },
     exited(status) {
       if (shouldCloseWindowAfterExit(status, view.setupPending?.() ?? false)) view.close();
-      else if (status < 0) message("This session stopped unexpectedly.");
+      else if (status < 0) message("This session stopped unexpectedly.", "new-shell");
     },
     refused(text, action) { message(text, action); return true; },
     unreachable(text) { message(text, text ? "retry" : undefined); },
   });
+  /**
+   * Enter on an ended window starts the new shell, as its button does (#907): typing has nowhere else to go, and a
+   * keyboard user should not have to find the button. It listens before the terminal does, and only while the notice
+   * offers a new shell; a refusal's Try again keeps its button only, so Enter never re-sends a refused open by surprise.
+   */
+  const onKey = (event: KeyboardEvent): void => {
+    // keyCode 229 is a key the input method still owns, which some browsers send with isComposing false.
+    if (next !== newShell || event.key !== "Enter" || event.isComposing || event.keyCode === 229 || event.repeat) return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    event.preventDefault();
+    event.stopPropagation();
+    newShell();
+  };
+  view.body.addEventListener("keydown", onKey, true);
+  bound = binding;
   const off = inventory.onChange(paint);
   binding.mount(view.body);
   paint();
@@ -164,6 +200,7 @@ export function mountTerminal(services: TerminalServices, view: TerminalMount): 
       if (disposed) return;
       disposed = true;
       off();
+      view.body.removeEventListener("keydown", onKey, true);
       releaseMembership?.();
       binding.dispose();
       notice.remove();

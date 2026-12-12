@@ -480,6 +480,14 @@ export class TerminalClient {
    * reconnect to the same session keeps it on, so an idle shell never loses its cursor across a drop.
    */
   private deviceSpoke = false;
+  /**
+   * Whether a cursor may show at all: the device has sent this session's screen, and the session can still take typing.
+   * After the session ends, its shell exits (a reported exit, such as "This session stopped unexpectedly."), or the
+   * person's access ends, typing goes nowhere, so neither cursor shows, not the layer and not the renderer's own: a
+   * cursor under the ended notice would promise a shell that is gone (#907). A new shell in the same window
+   * (`restartOn`) clears all three flags, and its first bytes bring the cursor back.
+   */
+  private get cursorAllowed(): boolean { return this.deviceSpoke && !this.sessionGone && !this.exitReported; }
   private lastThemeColorsMs = 0;
   private lastThemeRenderMs = 0;
   private inputModifiers: InputModifiers = { ctrl: "off", alt: "off" };
@@ -1623,6 +1631,7 @@ export class TerminalClient {
     }
     // The server keeps absorbing this stream's in-flight frames until this Close (contracts/wire.md §4).
     this.conn.closeStream(this.streamId);
+    this.syncCursorLayer();
     if (this.config.hooks?.onSessionGone) { this.setStatus(""); this.config.hooks.onSessionGone(this.sessionGoneStatus); }
     else this.setStatus("This session has ended. Open a new shell to continue.");
   }
@@ -1642,6 +1651,7 @@ export class TerminalClient {
     this.attachRequested = false;
     this.staleWatch?.reset();
     this.conn.closeStream(this.streamId);
+    this.syncCursorLayer();
     // The standard reason keeps the fixed words; any other is a written next step from the server
     // (a terminal whose access cannot be confirmed), shown as it is.
     this.setStatus(
@@ -2487,6 +2497,7 @@ export class TerminalClient {
     if (!exit || exit.retired || this.exitReported || this.lastOutSeq < exit.finalSeq || this.outputWriteInFlight || this.snapshotWriteInFlight || this.pendingSnapshot || this.outputQueue.length > 0) return;
     this.exitReported = true;
     this.cancelStreamRetry();
+    this.syncCursorLayer();
     this.setStatus(exitStatusText(exit.status));
     this.config.hooks?.onExited?.(exit.status);
   }
@@ -3001,7 +3012,7 @@ export class TerminalClient {
     this.predictionCursorHidden = hidden;
     this.syncCursorLayer();
     // A prediction without the layer (the host cursor was drawn by the renderer) still needs the one-row repaint.
-    this.setRendererCursorHidden(this.predictionCursorHidden || this.cursorLayerShown || !this.deviceSpoke);
+    this.setRendererCursorHidden(this.predictionCursorHidden || this.cursorLayerShown || !this.cursorAllowed);
   }
 
   /**
@@ -3010,7 +3021,7 @@ export class TerminalClient {
    */
   private cursorLayerWanted(): boolean {
     const buffer = this.terminal.wasmTerm;
-    return this.deviceSpoke && !this.closed && !this.suspended && !this.surfaceReleased && !this.cursorLayerOffForTest && this.typingReady && !this.predictionCursorHidden
+    return this.cursorAllowed && !this.closed && !this.suspended && !this.surfaceReleased && !this.cursorLayerOffForTest && this.typingReady && !this.predictionCursorHidden
       && this.terminal.viewportY === 0 && Boolean(buffer?.getCursor().visible);
   }
 
@@ -3031,11 +3042,16 @@ export class TerminalClient {
    */
   private syncCursorLayer(): void {
     if (this.synchronizedOutput.holdsPaint) return;
+    // Own state first: a terminal with no cursor layer (disposed, or a partial one the unit tests build without the
+    // constructor) has nothing to place, and must not reach into the engine to find that out. The ended paths call this
+    // directly (#907), so they reach such terminals too. The renderer and canvas checks after it are defensive: a real
+    // terminal has both from its constructor until it is disposed.
     const layer = this.cursorLayer;
+    if (!layer) return;
     const renderer = this.ghostty.renderer;
     const buffer = this.terminal.wasmTerm;
     const canvas = this.terminal.renderer?.getCanvas();
-    if (!layer || !renderer || !buffer || !canvas) return;
+    if (!renderer || !buffer || !canvas) return;
     const shown = this.cursorLayerWanted();
     if (shown) {
       const cursor = buffer.getCursor();
@@ -3054,9 +3070,13 @@ export class TerminalClient {
       layer.hide();
     }
     this.cursorLayerShown = shown;
-    // Before the device has spoken neither cursor shows: not the layer, and not the renderer's own (#893).
-    this.setRendererCursorHidden(this.predictionCursorHidden || shown || !this.deviceSpoke);
-    this.rememberCursorLayerInputs();
+    // Before the device has spoken, or once the session is gone, neither cursor shows: not the layer, and not the
+    // renderer's own (#893, #907).
+    const rendererHidden = this.predictionCursorHidden || shown || !this.cursorAllowed;
+    this.setRendererCursorHidden(rendererHidden);
+    // A hidden snapshot makes the renderer's flag wait. Then this sync is not complete: leave its inputs unrecorded, so
+    // the first pass after the snapshot syncs again rather than skipping as unchanged (#907).
+    if (this.rendererCursorHidden === rendererHidden) this.rememberCursorLayerInputs();
   }
 
   /** Any input, focus or visibility change: blinks again from the visible phase, only while the page is live and focused. */
@@ -3157,7 +3177,8 @@ export class TerminalClient {
   /** The booleans `cursorLayerWanted` reads, packed into one number for the change check. */
   private cursorLayerFlags(): number {
     return (this.closed ? 1 : 0) | (this.suspended ? 2 : 0) | (this.surfaceReleased ? 4 : 0) |
-      (this.cursorLayerOffForTest ? 8 : 0) | (this.typingReady ? 16 : 0) | (this.predictionCursorHidden ? 32 : 0);
+      (this.cursorLayerOffForTest ? 8 : 0) | (this.typingReady ? 16 : 0) | (this.predictionCursorHidden ? 32 : 0) |
+      (this.cursorAllowed ? 64 : 0);
   }
 
   /** Records the inputs a completed cursor-layer sync used. */
