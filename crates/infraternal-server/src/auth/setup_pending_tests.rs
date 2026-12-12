@@ -168,11 +168,14 @@ async fn register_pending(
 /// How many rows `table` holds for `user` (by its `user_id` column, or `id` for `users`).
 async fn rows(auth: &Auth, table: &str, user: &str) -> i64 {
     let column = if table == "users" { "id" } else { "user_id" };
-    sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table} WHERE {column}=?"))
-        .bind(user)
-        .fetch_one(&auth.pool)
-        .await
-        .unwrap()
+    // `table` and `column` come from this test file only, never from input.
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {table} WHERE {column}=?"
+    )))
+    .bind(user)
+    .fetch_one(&auth.pool)
+    .await
+    .unwrap()
 }
 
 /// Whether the setup token row is still stored.

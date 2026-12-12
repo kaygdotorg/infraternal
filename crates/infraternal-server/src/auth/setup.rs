@@ -405,7 +405,7 @@ async fn promote_setup_tx(
         .bind(user)
         .execute(&mut **tx)
         .await?;
-    crate::login_access::add_owner_defaults(&mut **tx, user).await?;
+    crate::login_access::add_owner_defaults(tx, user).await?;
     sqlx::query("UPDATE sessions SET address=NULL WHERE user_id=? AND address=?")
         .bind(user)
         .bind(SETUP_ADDRESS)

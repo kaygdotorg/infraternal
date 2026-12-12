@@ -189,13 +189,12 @@ async fn two_concurrent_saves_of_different_seeds_keep_exactly_one() {
     let first_key = format!("key-{}", &ADMIN[..8]);
     add_passkey(&auth, ADMIN, "key-second").await;
     let (one, two) = (signer_key(), signer_key());
+    // Bound first: `tokio::join!` keeps both futures past this statement, so a temporary
+    // token would be dropped while they still borrow it (E0716).
+    let admin = token(ADMIN);
     let (a, b) = tokio::join!(
-        auth.save_roster_signer(&token(ADMIN), signer_save(&first_key, sealed(1), &one), NOW),
-        auth.save_roster_signer(
-            &token(ADMIN),
-            signer_save("key-second", sealed(2), &two),
-            NOW
-        ),
+        auth.save_roster_signer(&admin, signer_save(&first_key, sealed(1), &one), NOW),
+        auth.save_roster_signer(&admin, signer_save("key-second", sealed(2), &two), NOW),
     );
     let results = [a, b];
     let won: Vec<usize> = (0..2)
