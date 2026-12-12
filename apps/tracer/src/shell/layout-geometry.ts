@@ -27,7 +27,13 @@ export interface ColumnBox {
   readonly id: string;
   readonly rect: StripRect;
   readonly windows: readonly WindowBox[];
+  /** The scroll offset at which this column rests: always a column's left edge at the row's left edge (see `lastScreen`). */
   readonly snap: number;
+  /**
+   * How many pixels wider the column is drawn than its layout width, for display only: 0 except for the last column of a
+   * row wider than the screen, which widens to fill the row's last screen (see `lastScreen`). Nothing saves it.
+   */
+  readonly widened: number;
 }
 
 /** The projected surface for one layout and viewport. Windows fill the whole surface, edge to edge. */
@@ -35,6 +41,7 @@ export interface StripFrame {
   readonly surface: StripRect;
   readonly columns: readonly ColumnBox[];
   readonly covering?: WindowBox;
+  /** How far the row scrolls, in pixels: how much wider the drawn columns are than the screen. 0 when the row fits. */
   readonly overflow: number;
   readonly scroll: number;
 }
@@ -61,6 +68,32 @@ function fit(wanted: readonly number[], floors: readonly number[], space: number
   const minimum = floors.reduce((sum, width) => sum + width, 0);
   if (minimum >= space) return [...floors];
   return wanted.map((width, i) => width - (total - space) * ((width - floors[i]!) / (total - minimum)));
+}
+
+/**
+ * The row's last screen, for a row wider than the screen: the first column on it (the leftmost column from whose left edge
+ * the last column shows whole) and how many pixels the last column widens by so the columns from there fill the screen.
+ *
+ * Why (#830, owner 2026-12-12, "Widen to fill"): a row rests with a column's left edge at its own left edge. Resting at the
+ * row's plain end fell part-way through a column, which left the first visible window cut at the sidebar's edge with its
+ * title hidden (vaults, a vault and a new login at 1440 px rested 118 px into the vaults list). Resting on a column edge
+ * instead left a band of bare backdrop after the last window (235 px there). So the last window widens to fill that room.
+ *
+ * The widening is display only: layout widths are never changed by it and nothing saves it. It goes to the last window
+ * alone, never shared out, so every other column is drawn at exactly its layout width. That keeps a drag on any other edge
+ * one to one: the pointer's place is the column's drawn width and its saved width, before and after release, and the last
+ * window takes up the difference (window-strip.on-demand.ts). A widened last window's own right edge is the screen's edge at
+ * rest and has no handle of its own (see `hasTrailingHandle`).
+ *
+ * Rejected: stretching every column on the last screen in proportion (a drag on a stretched column drifted up to 148 px
+ * from the pointer, since the stretch depended on the width being dragged; review of jsec-strip), shrinking earlier columns
+ * (the person chose those widths), and leaving the room empty (the owner chose against it).
+ */
+function lastScreen(widths: readonly number[], space: number): { start: number; widen: number } {
+  let start = widths.length - 1, last = widths[start] ?? 0;
+  while (start > 0 && last + widths[start - 1]! <= space + 0.5) last += widths[--start]!;
+  // A last column wider than the screen on its own has nothing to fill.
+  return { start, widen: Math.max(0, space - last) };
 }
 
 /** Read a width or share using the matching live divider when its sides remain adjacent. */
@@ -114,15 +147,38 @@ export function projectStrip(layout: ShellArrangement, viewport: StripViewport, 
   const fill = weights.reduce((sum, width) => sum + width, 0) <= 1.001
     && floors.reduce((sum, width) => sum + width, 0) <= available;
   const widths = fit(weights.map((weight, index) => Math.max(floors[index]!, available * weight)), floors, available, true, fill);
-  const overflow = Math.max(0, widths.reduce((sum, width) => sum + width, 0) - surface.width);
+  const beyond = widths.reduce((sum, width) => sum + width, 0) - surface.width;
+  // A row that fits does not scroll. In one wider than the screen the last window widens so its last screen is full, and
+  // the row's end is then exactly that screen's first column edge: every rest is a column's edge.
+  const last = beyond > 0.5 ? lastScreen(widths, surface.width) : undefined;
+  const widen = (index: number): number => last && index === widths.length - 1 ? last.widen : 0;
   let x = surface.x;
-  const columns = layout.columns.map((column, index): ColumnBox => {
-    const rect = { ...surface, x, width: widths[index]! };
-    const snap = Math.max(0, Math.min(overflow, x));
+  const placed = layout.columns.map((column, index) => {
+    const rect = { ...surface, x, width: widths[index]! + widen(index) };
     x += rect.width;
-    return { id: column.id, rect, windows: stackBoxes(column, rect, pixels(viewport.minHeight), resize), snap };
+    return { column, rect, index };
   });
+  const overflow = last ? Math.max(0, x - surface.x - surface.width) : 0;
+  const columns = placed.map(({ column, rect, index }): ColumnBox => ({
+    id: column.id, rect, windows: stackBoxes(column, rect, pixels(viewport.minHeight), resize),
+    snap: Math.max(0, Math.min(overflow, rect.x)), widened: widen(index),
+  }));
   return { surface, columns, overflow, scroll: columns.find(({ id }) => id === layout.scroll)?.snap ?? 0 };
+}
+
+/**
+ * Whether the last column's own right edge gets a handle: only in a row wider than the screen, and only when the last
+ * column is at least a screen wide, so it sits alone on its last screen with nothing to widen. Dragging that edge then
+ * changes the drawn width one to one, from a full screen upward.
+ *
+ * Every other last column has no handle of its own. A widened one would stop dead (no narrower width avoids bare backdrop).
+ * One that shares its last screen exactly, with nothing widened (three half-screen columns), would jump: any wider and it
+ * no longer fits beside its neighbour, so it sits alone and widens to the whole screen (a 16 px key step drew it 588 px
+ * wider at 1440 px, review of jsec-strip round 3, #830). Its left edge is the previous column's handle, which tracks.
+ */
+export function hasTrailingHandle(frame: StripFrame): boolean {
+  const last = frame.columns.at(-1);
+  return frame.overflow >= 1 && last !== undefined && last.widened < 0.5 && last.rect.width >= frame.surface.width - 0.5;
 }
 
 /** Find the nearest column stop, preferring the first stop on an exact tie. */
