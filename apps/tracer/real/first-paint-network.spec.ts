@@ -29,6 +29,7 @@ import { d375Row, FIRST_PAINT_MS, latencyDisplay, PHONE_CPU_SLOWDOWN } from "../
 import { personName, resolveServerProtocol, startRealServer, type RealServerProtocol } from "./server";
 import { percentile } from "./typing-model";
 import { knownRedUntilFirstAnchor } from "./known-red";
+import { openInfraternalAfterSetup } from "../test/helpers/owner-setup";
 
 // Terminals need the private path and a first roster anchor (#897); see known-red.ts.
 knownRedUntilFirstAnchor();
@@ -117,7 +118,7 @@ async function measureProtocol(browser: Browser, protocol: RealServerProtocol, p
     await setupPage.getByRole("button", { name: "Create passkey" }).click();
     await setupPage.getByRole("heading", { name: "Save your recovery key" }).waitFor();
     await setupPage.locator(".auth-check").click();
-    await setupPage.getByRole("button", { name: "Open infraternal" }).click();
+    await openInfraternalAfterSetup(setupPage);
     await setupPage.locator(".terminal-host").first().waitFor();
     const signedIn = await setup.storageState();
     await setup.close();

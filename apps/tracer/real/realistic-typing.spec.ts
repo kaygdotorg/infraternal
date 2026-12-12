@@ -33,6 +33,7 @@ import { d375Row, FRAME_MS, latencyDisplay } from "../test/latency-targets";
 import { personName, startRealServer, type RealServer } from "./server";
 import { humanGaps, paintAfterMessage, percentile, scoreRepetition, TRACES, type RecordedKey, type RecordedOutput, type RecordedOverlay, type TypingTrace } from "./typing-model";
 import { knownRedUntilFirstAnchor } from "./known-red";
+import { openInfraternalAfterSetup } from "../test/helpers/owner-setup";
 
 // Terminals need the private path and a first roster anchor (#897); see known-red.ts.
 knownRedUntilFirstAnchor();
@@ -84,7 +85,7 @@ async function openProbePage(server: RealServer, page: Page, predict: boolean): 
   await page.getByRole("button", { name: "Create passkey" }).click();
   await page.getByRole("heading", { name: "Save your recovery key" }).waitFor();
   await page.locator(".auth-check").click();
-  await page.getByRole("button", { name: "Open infraternal" }).click();
+  await openInfraternalAfterSetup(page);
   await page.locator(".terminal-host").first().waitFor();
 }
 

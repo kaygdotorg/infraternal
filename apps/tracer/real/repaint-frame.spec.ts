@@ -19,6 +19,7 @@ import { writeFile } from "node:fs/promises";
 import { installFrameSampler } from "./frame-sampler";
 import { personName, startRealServer, type RealServer } from "./server";
 import { knownRedUntilFirstAnchor } from "./known-red";
+import { openInfraternalAfterSetup } from "../test/helpers/owner-setup";
 
 // Terminals need the private path and a first roster anchor (#897); see known-red.ts.
 knownRedUntilFirstAnchor();
@@ -63,7 +64,7 @@ test.beforeAll(async ({ browser }) => {
   await page.getByRole("button", { name: "Create passkey" }).click();
   await page.getByRole("heading", { name: "Save your recovery key" }).waitFor();
   await page.locator(".auth-check").click();
-  await page.getByRole("button", { name: "Open infraternal" }).click();
+  await openInfraternalAfterSetup(page);
   await page.locator(".terminal-host").first().waitFor();
 });
 test.afterAll(async () => { await page?.context().close(); await server?.dispose(); });

@@ -11,6 +11,7 @@ import { encodeMuxedFrame, WebSocketFrameDecoder } from "../../../packages/proto
 import { LAYOUT_SESSION_INCARNATION } from "../src/connection";
 import { personName, startRealServer, type RealServer } from "./server";
 import { documentWindows, type CanvasDocument } from "../src/canvas/model/schema";
+import { openInfraternalAfterSetup } from "../test/helpers/owner-setup";
 
 export const windows = (page: Page) => page.locator('.cl[data-view="console"] .ui-window');
 /**
@@ -51,7 +52,7 @@ export async function enrol(page: Page, server: RealServer, options: { username?
   await page.getByRole("button", { name: "Create passkey" }).click();
   await page.getByRole("heading", { name: "Save your recovery key" }).waitFor();
   await page.locator(".auth-check").click();
-  await page.getByRole("button", { name: "Open infraternal" }).click();
+  await openInfraternalAfterSetup(page);
   if (options.anyWindows) {
     await expect.poll(async () => (await cache(page)).initialized, { timeout: 30_000 }).toBe(true);
     await expect.poll(async () => (await cache(page)).pending.length, { timeout: 15_000 }).toBe(0);

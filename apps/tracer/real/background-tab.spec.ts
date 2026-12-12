@@ -22,6 +22,7 @@ import { personName, startRealServer, type RealServer } from "./server";
 import { WebSocketFrameDecoder } from "../../../packages/protocol/src/codec";
 import { hiddenActivity, QUIET_HIDDEN_WORK, watchHiddenWork } from "./hidden-work";
 import { NO_FIRST_ANCHOR_YET } from "./known-red";
+import { openInfraternalAfterSetup } from "../test/helpers/owner-setup";
 
 const strict = process.env.TRACER_MEASURE_ONLY !== "1";
 const linkOnly = process.env.TRACER_BACKGROUND_LINK_ONLY === "1";
@@ -179,8 +180,7 @@ async function exerciseBackgroundTab(browser: Browser, check: "idle" | "resume")
     await page.getByRole("button", { name: "Create passkey" }).click();
     await page.getByRole("heading", { name: "Save your recovery key" }).waitFor();
     await page.locator(".auth-check").click();
-    await page.getByRole("button", { name: "Open infraternal" }).click();
-    await page.locator(".sh-root").waitFor();
+    await openInfraternalAfterSetup(page);
     const terminal = page.locator(".sh-root .ui-window:has(.terminal-host)").first();
     if (!linkOnly) {
       // The shell opens on the Console list: the first "New terminal" row starts a shell on this server's own host.
