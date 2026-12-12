@@ -10,8 +10,11 @@
  * open packaging call (D-M4); the crate's docs say how to fold it in.
  *
  * Load it with {@link loadBrowserSignerWasm} before making a {@link TabSigner} or
- * {@link TabNewSigner}. The web app does that only when the server says a genesis is needed
- * (`apps/tracer/src/roster-genesis.on-demand.ts`), so an ordinary sign-in never fetches it.
+ * {@link TabNewSigner}. The web app does that only on the page that has just made the owner's
+ * account, and only when the server says a genesis is needed
+ * (`apps/tracer/src/roster-genesis.on-demand.ts`). The offline shell leaves the module out
+ * (`apps/tracer/precache.ts`, `SIGNER_WASM`), so neither an ordinary sign-in nor the offline
+ * install ever downloads it.
  *
  * A checkout whose `../vendor/infraternal_browser_signer_bg.wasm` is 8 bytes holds placeholders:
  * the real files come from a build-std run of the build script. The placeholder loader rejects.
