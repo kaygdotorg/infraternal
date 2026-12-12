@@ -295,6 +295,41 @@ impl TerminalOpenGuard {
     }
 }
 
+impl TerminalOpenGuard {
+    /// [`TerminalOpenGuard::restore_approved_login`] in a task of its own, awaited here.
+    ///
+    /// A browser that goes away drops its request's future. Dropped between the device's
+    /// reply and the cleared flag, the restore would stay owed and be sent again on the next
+    /// open. The task finishes the restore whatever happens to the caller, and holds its own
+    /// admission so a root upgrade still waits for it (D393). It is bounded by the restore's
+    /// own 10 s call time.
+    ///
+    /// # Errors
+    /// [`AgentError::Unavailable`](crate::embedded::AgentError) when the admission closed for
+    /// an upgrade or the task failed, else whatever the restore answered.
+    pub(crate) async fn restore_approved_login_to_completion(
+        &self,
+        pool: &sqlx::SqlitePool,
+        host: Uuid,
+        person: Uuid,
+        actor: &EmbeddedAgent,
+    ) -> Result<(), crate::embedded::AgentError> {
+        use crate::embedded::AgentError;
+        let guard = self
+            .admission
+            .admit()
+            .map_err(|_| AgentError::Unavailable)?;
+        let (pool, actor) = (pool.clone(), actor.clone());
+        tokio::spawn(async move {
+            guard
+                .restore_approved_login(&pool, host, person, &actor)
+                .await
+        })
+        .await
+        .map_err(|_| AgentError::Unavailable)?
+    }
+}
+
 /// Keeps a host's terminal-open admission closed for one complete promotion.
 #[cfg(any(feature = "ssh", test))]
 pub(crate) struct TerminalPromotionGuard {
