@@ -74,6 +74,7 @@ export function mountSetup(
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
       <ol class="auth-steps" id="setup-steps" aria-label="Setup progress"></ol>
       <div class="auth-viewport" id="setup-viewport"></div>
+      <p class="auth-error-line" id="setup-line" role="alert" hidden></p>
       <div class="auth-footer" id="setup-footer"></div>
       <div class="auth-note"><div><p class="auth-message" id="auth-error" role="alert"></p></div></div>
     </section>
@@ -187,6 +188,7 @@ export function mountSetup(
     index = next;
     state.error = "";
     host.querySelector<HTMLElement>("#auth-error")!.textContent = "";
+    showSetupLine("");
     renderSteps(instant);
     renderPane(instant ? "none" : direction);
     renderFooter();
@@ -366,9 +368,10 @@ export function mountSetup(
     void watchOwnerSetup((line) => {
       if (stopped) return;
       if (line) state.setupLine = line; else delete state.setupLine;
-      // A line with an action needs the person: its words go on the message line, its action on the button.
-      host.querySelector<HTMLElement>("#auth-error")!.textContent = line?.action ? line.message : "";
+      // A line with an action needs the person: its words sit right above the button that carries its action.
+      showSetupLine(line?.action ? line.message : "");
       renderFooter();
+      revealSetupLine();
     }).then((stop) => {
       if (stopped) stop(); else state.stopSetupLine = () => { stopped = true; stop(); };
     }).catch(() => undefined);
@@ -379,6 +382,27 @@ export function mountSetup(
     state.stopSetupLine?.();
     delete state.stopSetupLine;
     delete state.setupLine;
+    showSetupLine("");
+  }
+
+  /**
+   * Put `message` on the line right above the card's button, or take the line away for `""`. The setup line's words sit
+   * by the action they explain, inside the card, so a phone shows them with the button (JSETUP review P3-5).
+   */
+  function showSetupLine(message: string): void {
+    const line = host.querySelector<HTMLElement>("#setup-line")!;
+    line.textContent = message;
+    line.hidden = !message;
+  }
+
+  /**
+   * Scroll the card's button, and so the line above it, into view when the line shows. On a phone the recovery words
+   * fill the screen and the button sits below them; a line the person cannot see explains nothing (JSETUP review P3-5).
+   * "nearest" leaves a page that already shows both where it is.
+   */
+  function revealSetupLine(): void {
+    if (host.querySelector<HTMLElement>("#setup-line")!.hidden) return;
+    host.querySelector<HTMLElement>("#setup-footer")!.scrollIntoView({ block: "nearest" });
   }
 
   /**
@@ -398,7 +422,8 @@ export function mountSetup(
     renderSteps(true);
     renderPane("none");
     renderFooter();
-    host.querySelector<HTMLElement>("#auth-error")!.textContent = message;
+    showSetupLine(message);
+    revealSetupLine();
   }
 
   async function finishSetup(instant: boolean): Promise<void> {

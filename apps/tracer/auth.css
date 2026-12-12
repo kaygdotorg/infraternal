@@ -210,6 +210,8 @@
 @keyframes auth-pane-forward { from { opacity: 0; transform: translateX(1.5rem); } }
 @keyframes auth-pane-back { from { opacity: 0; transform: translateX(-1.5rem); } }
 .auth-footer { display: flex; min-height: 2.625rem; justify-content: space-between; align-items: center; gap: 0.75rem; margin-top: 1.625rem; }
+/* A scrolled-to button (the setup line's reveal) keeps room below it, clear of the phone's home indicator. */
+.auth-footer { scroll-margin-bottom: max(1.5rem, env(safe-area-inset-bottom)); }
 .auth-primary {
   display: inline-flex;
   min-width: 8.75rem;

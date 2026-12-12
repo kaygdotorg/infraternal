@@ -20,6 +20,19 @@ const TOKEN_LIFE = 4;
 /** The two sizes the owner reviews: a desktop window and an iPhone. */
 const SIZES = { desktop: { width: 1440, height: 900 }, phone: { width: 393, height: 852 } } as const;
 
+/**
+ * The setup line sits by its action (JSETUP review P3-5): right above the card's button, and wholly on screen with it,
+ * so a phone shows why the button changed.
+ */
+async function expectLineAboveButton(page: Page): Promise<void> {
+  const line = page.locator("#setup-line");
+  const button = page.locator("#setup-next");
+  await expect(line).toBeInViewport({ ratio: 1 });
+  await expect(button).toBeInViewport({ ratio: 1 });
+  const [lineBox, buttonBox] = [await line.boundingBox(), await button.boundingBox()];
+  expect(lineBox!.y + lineBox!.height).toBeLessThanOrEqual(buttonBox!.y);
+}
+
 /** Walk the setup card to the recovery key with a virtual authenticator, ready to press "Open infraternal". */
 async function reachRecovery(page: Page): Promise<void> {
   const reset = await page.context().request.post("/__mock/reset", { maxRetries: 1 });
@@ -63,12 +76,14 @@ for (const size of Object.keys(SIZES) as (keyof typeof SIZES)[]) {
     const finish = page.locator("#setup-next");
     await expect(finish).toHaveText("Finish setup");
     await expect(finish).toBeEnabled();
-    await expect(page.locator("#auth-error")).toHaveText(UNFINISHED);
+    await expect(page.locator("#setup-line")).toHaveText(UNFINISHED);
+    await expectLineAboveButton(page);
     await expect(page.locator("#setup-back")).toBeHidden();
     await page.screenshot({ path: tracerEvidencePath("setup-expired", `finish-setup-${size}.png`), animations: "disabled" });
 
     // The token runs out: back to an empty token step, which says what happened and what to do.
-    await expect(page.locator("#auth-error")).toHaveText(EXPIRED, { timeout: TOKEN_LIFE * 1000 + 5_000 });
+    await expect(page.locator("#setup-line")).toHaveText(EXPIRED, { timeout: TOKEN_LIFE * 1000 + 5_000 });
+    await expectLineAboveButton(page);
     await expect(page.getByRole("heading", { name: "Make this server yours" })).toBeVisible();
     await expect(page.locator("#setup-token")).toHaveValue("");
     await expect(page.locator("#setup-token")).toBeFocused();
