@@ -201,7 +201,7 @@ test("a setting has one heading named like its Settings title, and its default a
     try { return await buildDocs(resolve(out, "docs")); } finally { await rm(out, { recursive: true, force: true }); }
   })();
   const headings = index.flatMap((entry) => entry.headings.map((heading) => ({ page: entry.slug, ...heading })));
-  for (const title of ["Offer to switch", "Keys last", "Browser session length", "Add link lasts", "Join code lasts", "Connection keys", "Host identity", "Renewal grace period"]) {
+  for (const title of ["Offer to switch", "Keys last", "Browser session length", "Add link lasts", "Join code lasts", "Connection keys", "Device identity", "Renewal grace period"]) {
     const found = headings.filter((heading) => heading.text === title);
     expect(found.length, `${title}: exactly one heading`).toBe(1);
     expect(found[0]!.facts, `${title}: quick facts with the default`).toMatch(/\bdefault\b/i);

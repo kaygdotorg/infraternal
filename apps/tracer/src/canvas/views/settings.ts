@@ -16,7 +16,7 @@ export const SETTINGS_SECTIONS: Array<{ id: string; title: string; admin?: boole
   { id: "about", title: "About" },
   { id: "users", title: "Users", admin: true },
   { id: "grants", title: "Access", admin: true },
-  { id: "discovery", title: "Found hosts", admin: true },
+  { id: "discovery", title: "Found devices", admin: true },
 ];
 
 /** Sections the app renders itself (the rest come from a `SettingsSource`). */
