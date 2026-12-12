@@ -127,6 +127,35 @@ fn home(data: &Scratch) -> IdentityHome {
     }
 }
 
+/// A host with no anchor admits no peer key, a browser peer's included (#801 U5): not as a new
+/// process, not after a restart with nothing on disk, and not after the server's re-genesis
+/// drops the roster it held, even for the key that roster listed. The first admin's device signs
+/// the genesis now, so there is no window in which an unverified key is trusted.
+#[test]
+fn an_unanchored_host_refuses_every_peer_key() {
+    let browser_peer_key = [0x5a; 32];
+    let fresh = holder();
+    assert!(matches!(*fresh.view.borrow(), Published::Unanchored));
+    assert!(!admits_peer_in(&fresh, &browser_peer_key));
+    assert!(!admits_peer_in(&fresh, &[0x11; 32]));
+
+    let data = Scratch::new();
+    let home = home(&data);
+    let restarted = held_from_disk(Some(&home));
+    assert!(matches!(*restarted.view.borrow(), Published::Unanchored));
+    assert!(!admits_peer_in(&restarted, &browser_peer_key));
+    assert!(!admits_peer_in(&held_from_disk(None), &browser_peer_key));
+
+    let roster = TestRoster::admitting(&home);
+    let held = admitted_host(&home, &roster);
+    assert!(admits_peer_in(&held, &[0x11; 32]));
+    assert!(!admits_peer_in(&held, &browser_peer_key));
+    genesis_reset_in(&held, &home, b"{}").unwrap();
+    assert!(matches!(*held.view.borrow(), Published::Unanchored));
+    assert!(!admits_peer_in(&held, &[0x11; 32]));
+    assert!(!admits_peer_in(&held_from_disk(Some(&home)), &[0x11; 32]));
+}
+
 /// A damaged anchor or an anchor floor above the stored generation closes peering at restart.
 #[test]
 fn a_refused_roster_never_turns_into_unanchored_peer_admission() {

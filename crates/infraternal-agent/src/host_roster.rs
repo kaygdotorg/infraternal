@@ -11,9 +11,10 @@
 //! - `<data>/node-identity/roster/`: the [`HostPin`] store (checkpoint, change log, pin).
 //!
 //! Other code reads [`verified`] or follows [`watch`]; both change only after a newer generation
-//! is verified and stored. A host with no anchor yet has no verified roster (`None`). Exception
-//! dated 2026-12-12: until a fresh install can get a genesis (D-M4), such a host admits every
-//! mesh peer ([`Published::admits`]). The genesis land removes this exception.
+//! is verified and stored. A host with no anchor yet has no verified roster (`None`) and admits
+//! no mesh peer at all ([`Published::admits`]): every peer key, a browser peer's included, must
+//! be listed by a roster this host verified. A fresh deployment gets that roster from its first
+//! admin's device, which signs the genesis (`infraternal-browser-signer`, #801 U5).
 //!
 //! # Sync on reconnect (`roster.sync`)
 //!
@@ -77,8 +78,8 @@ struct Held {
 /// The verified roster and the admission policy in effect at the same instant.
 #[derive(Clone)]
 pub enum Published {
-    /// No anchor has been installed yet. Exception dated 2026-12-12: it admits every mesh peer
-    /// only until a fresh install can get a genesis (D-M4); the genesis land removes that.
+    /// No anchor has been installed yet. Admits no peer: with no verified roster there is no
+    /// key this host can trust.
     Unanchored,
     /// The holder verified and stored this roster.
     Verified(Arc<PinnedView>),
@@ -98,14 +99,12 @@ impl Published {
         }
     }
 
-    /// Read admission at this published position. [`Self::Unanchored`] admits every key only
-    /// until a fresh install can get a genesis (D-M4; exception dated 2026-12-12, removed by
-    /// the genesis land).
+    /// Read admission at this published position: only a key the verified roster lists for a
+    /// live host. Every other position, [`Self::Unanchored`] included, admits nothing.
     pub(crate) fn admits(&self, key: &[u8; 32]) -> bool {
         match self {
-            Self::Unanchored => true,
             Self::Verified(view) => view.peer_by_wireguard(key).is_some(),
-            Self::Rejoining | Self::Closed => false,
+            Self::Unanchored | Self::Rejoining | Self::Closed => false,
         }
     }
 }
@@ -160,8 +159,8 @@ fn held_from_disk(home: Option<&IdentityHome>) -> Held {
 }
 
 /// Whether this host's mesh node may keep a peer with `WireGuard` key `key`: never while it
-/// re-joins (#801 L1), else only a peer its verified roster lists, and every peer before it
-/// holds an anchor (U5 S3).
+/// re-joins (#801 L1) or before it holds an anchor, else only a peer its verified roster lists
+/// (U5 S3).
 #[must_use]
 pub fn admits_peer(key: &[u8; 32]) -> bool {
     admits_peer_in(held(), key)
