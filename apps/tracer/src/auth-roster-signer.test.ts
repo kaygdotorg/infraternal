@@ -438,15 +438,15 @@ async function registerAsOwner(start: unknown, onWait: (answers: Record<string, 
   }
 }
 
+/** Moves the fake setup clock of the running {@link registerPendingOwner} on by `ms`, firing the timers it passes. */
+let advanceSetupClock: (ms: number) => void = () => {};
+
 /**
  * Make the owner's account on a fake server that keeps the setup pending with `life` seconds left on its token (D26
  * amended 2026-12-12), answering `start` to every genesis start. The fake clock's waits advance it, and so do the token
  * timer and each attempt's limit, which fire only once the clock reaches them. Returns the phases seen and how
  * `registerOwner` ended: the account ID, or its error.
  */
-/** Moves the fake setup clock of the running {@link registerPendingOwner} on by `ms`, firing the timers it passes. */
-let advanceSetupClock: (ms: number) => void = () => {};
-
 async function registerPendingOwner(
   start: unknown,
   life: number,
