@@ -214,7 +214,7 @@ const SCREEN = `
         <button class="ui-pill ui-pill-icon tab tab-add" type="button" disabled aria-label="New session">${SVG.plus}</button>
       </nav>
     </header>
-    <aside class="ui-panel ui-overlay-surface sidebar" id="sidebar" data-overlay-size="large" aria-label="Hosts" hidden>
+    <aside class="ui-panel ui-overlay-surface sidebar" id="sidebar" data-overlay-size="large" aria-label="Devices" hidden>
       <div class="sidebar-head"><span class="sidebar-title">Hosts</span></div>
       <div id="tree"></div>
     </aside>
@@ -606,7 +606,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       ...LEVEL_NAMES.map((name, i) => ({ group: "Transparency", glyph: "◫", label: `Window transparency: ${name}`, hint: "terminals and window cards", action: `windows:${i + 1}` })),
     ]),
     ...(options.addHostEntry ? [
-      { group: "Actions", glyph: "+", label: "Add hosts", hint: "", action: "proto:addhost" },
+      { group: "Actions", glyph: "+", label: "Add devices", hint: "", action: "proto:addhost" },
     ] : []),
     ...(options.canvas ? [
       { group: "Help", glyph: "?", label: "Show keyboard shortcuts", hint: keyboardLikely() ? bindingLabel("shortcuts") || "?" : "", action: "shortcuts:open" },

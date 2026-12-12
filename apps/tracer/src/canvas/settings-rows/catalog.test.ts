@@ -95,13 +95,13 @@ test("the table holds no invented data: no lists of facts or keys, and every pan
 test("the owner's map: rows, windows and their order", () => {
   expect(SETTINGS_MAP.map((c) => `${c.title}: ${c.groups.map((g) => g.title).join(", ")}`)).toEqual([
     "Appearance: Presets, Layout",
-    "Terminal: Typing, Hosts, Scrollback, Multiplexer",
+    "Terminal: Typing, Devices, Scrollback, Multiplexer",
     "You: Profile, Passkeys, Admin Window, Recovery, Apps, Browser Extension, Devices",
     // How often Secrets asks on this device, where the unlock presets paper puts it (#830, D503).
     "Secrets: Unlock",
     "People: Everyone",
     // Screen sharing: a note only while it has no private path (#893).
-    "Hosts: New Hosts, Updates, Screen Sharing",
+    "Devices: New Devices, Updates, Screen Sharing",
     "Mesh: Keys, Names, Access, Networks, Connections",
     "Sharing: Published Services, Certificates",
     "About: Version, Licences",
@@ -183,7 +183,7 @@ test("Screen Sharing shows a note, never a switch, and Settings search never off
   expect(spots(visibleMap(true, bare)).map((s) => `${s.comp.id}.${s.group.id}`)).toContain("hosts.app-windows");
   // Search finds the window by its name, and offers no switch inside it, whatever the store says.
   const entries = entriesOf(visibleMap(true), (s) => defaultValue(s.spec), () => true);
-  expect(entries.filter((e) => e.action.startsWith("canvas:settings:hosts.app-windows")).map((e) => e.label)).toEqual(["Hosts › Screen Sharing"]);
+  expect(entries.filter((e) => e.action.startsWith("canvas:settings:hosts.app-windows")).map((e) => e.label)).toEqual(["Devices › Screen Sharing"]);
   expect(entries.some((e) => /screen sharing on or off/i.test(e.hint))).toBe(false);
   // The product's rows store nothing for it either.
   const { createProductRows } = await import("./product-source");

@@ -177,7 +177,7 @@ export class Wizard {
   /** Builds the add-host card and shows it: from a pointer its card and scrim ease in over 260 ms, in place when a key opened it (#427). */
   constructor(private readonly deps: WizardDeps) {
     installFocusRing();
-    this.surface = deps.host.open({ title: "Add hosts" });
+    this.surface = deps.host.open({ title: "Add devices" });
     this.root = this.surface.body;
     this.root.classList.add("ah", "ah-surface");
     // A window closed from its own frame ends the wizard and cancels what is running.
@@ -185,7 +185,7 @@ export class Wizard {
     this.root.innerHTML = `
       <div class="ah-stage">
         <div class="ah-scrim"></div>
-        <section class="ah-float ui-overlay-surface" data-overlay-size="large" role="dialog" aria-modal="${this.root.classList.contains("ah-overlay")}" aria-label="Add hosts">
+        <section class="ah-float ui-overlay-surface" data-overlay-size="large" role="dialog" aria-modal="${this.root.classList.contains("ah-overlay")}" aria-label="Add devices">
           <button class="ah-close" type="button" data-ah="close" aria-label="Close" data-tip="Close">${svg(ICON.close, "")}</button>
           <div class="ah-scroll" data-canvas-scroll><div class="ah-pages"></div></div>
           <footer class="ah-foot"></footer>
@@ -357,7 +357,7 @@ export class Wizard {
 
   /** Offer SSH discovery and a quiet pointer to other ways from the first card. */
   private renderDiscovery(page: HTMLElement): void {
-    page.innerHTML = `<h1 class="ah-title">Add hosts</h1>
+    page.innerHTML = `<h1 class="ah-title">Add devices</h1>
       <p class="ah-lede">Pick a host, type <span class="ah-code">user@host</span>, or paste your SSH config. We won't sign in to anything until you continue.</p>
       <div class="ah-field">${svg(ICON.servers, "ah-field-icon")}</div>
       <p class="ah-hint" id="ah-host-hint">Type user@host, or user@host:2222 for another port</p>

@@ -62,7 +62,7 @@ export function enrolledEntry(host: EnrolledHost, hostId: string): HostEntry & {
 export function registerAddHosts(registry: WindowRegistry, services: AddHostServices): void {
   registry.register({
     ...addHostTarget,
-    title: "Add hosts",
+    title: "Add devices",
     icon: ICONS.plus, order: 90,
     route: suffixRoute(["add-host"]),
     navigation: () => "",
