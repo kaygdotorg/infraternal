@@ -20,6 +20,8 @@ async fn start(app: &axum::Router, source: IpAddr, body: &Value) -> StatusCode {
         .status()
 }
 
+/// A host's join request with no join link, as a host that predates D498 sends it. It can
+/// be started, listed and inspected, never approved (§7 "Downgrade is closed").
 fn join() -> Value {
     json!({
         "kind": "join_machine",
@@ -29,6 +31,22 @@ fn join() -> Value {
             "hostname": "laptop",
             "mode": "system",
             "execution_uid": 0,
+            "key_fingerprint": format!("SHA256:{}", "A".repeat(43)),
+        },
+    })
+}
+
+/// A phone's join request. A host is approved only by its join link (D498 §7), so tests
+/// of the passkey tap itself (one ceremony, one session, one code) join a phone, which is
+/// still approved by a tap on its code (§10).
+fn phone_join() -> Value {
+    json!({
+        "kind": "join_machine",
+        "device": "iphone",
+        "request": {
+            "host_id": Uuid::new_v4(),
+            "hostname": "iphone",
+            "mode": "device",
             "key_fingerprint": format!("SHA256:{}", "A".repeat(43)),
         },
     })
@@ -304,7 +322,7 @@ async fn first_machine_review_after_restart_has_its_own_admission() {
         .unwrap();
     auth.set_test_http_time(NOW);
     let app = crate::runtime::test_auth_admission_router(auth.clone());
-    let response = browser(&app, "device-start", None, &join()).await;
+    let response = browser(&app, "device-start", None, &phone_join()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let new = json!({"code": json_body(response).await["user_code"]});
     for _ in 0..30 {
@@ -537,7 +555,7 @@ async fn a_machine_name_outside_the_cli_set_is_refused() {
     assert_eq!(start(&app, v4_network(99), &body).await, StatusCode::OK);
 }
 
-/// Start a join from its own network and inspect it as the owner; returns its codes.
+/// Start a phone's join from its own network and inspect it as the owner; returns its codes.
 async fn inspected_join(app: &axum::Router, session: &str, network: u32) -> Value {
     let started = app
         .clone()
@@ -547,7 +565,7 @@ async fn inspected_join(app: &axum::Router, session: &str, network: u32) -> Valu
                 .uri("/auth/device-start")
                 .header("content-type", "application/json")
                 .extension(ClientAddress(v4_network(network)))
-                .body(axum::body::Body::from(join().to_string()))
+                .body(axum::body::Body::from(phone_join().to_string()))
                 .unwrap(),
         )
         .await

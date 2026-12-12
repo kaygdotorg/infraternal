@@ -141,12 +141,10 @@ impl SetupKey {
 }
 
 /// Tie the capability to the exact canonical origin, including any non-default port.
-fn origin_digest(origin: &str) -> [u8; 32] {
-    let mut digest = Sha256::new();
-    digest.update(b"infraternal/setup-key/origin/v1\0");
-    digest.update(origin.as_bytes());
-    digest.finalize().into()
-}
+///
+/// One copy for setup keys and the join link (contract `join-link.md` §6, #801): it lives in
+/// the roster crate, which the browser approver also links, and is re-exported here.
+pub use infraternal_roster::join_link::origin_digest;
 
 /// Builders and installers share the exact encoding and reject typographical errors.
 #[cfg(test)]
@@ -176,5 +174,25 @@ mod tests {
         corrupt[10] = if corrupt[10] == b'A' { b'B' } else { b'A' };
         assert!(SetupKey::parse(std::str::from_utf8(&corrupt).unwrap()).is_none());
         assert!(SetupKey::parse(&encoded[..encoded.len() - 1]).is_none());
+    }
+
+    /// Setup keys and join links share one origin digest and one user code length (contract
+    /// join-link §3 and §6): the join-link vector's origin digest checks here too.
+    #[test]
+    fn origin_digest_and_user_code_match_the_join_link() {
+        let digest = origin_digest("https://mesh.example.org:8443");
+        let hex = digest.iter().fold(String::new(), |mut out, b| {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{b:02x}");
+            out
+        });
+        assert_eq!(
+            hex,
+            "25fa808cead619bfdbba323a467b305a0537e3c49b1a168eb19712cba4e52811"
+        );
+        assert_eq!(
+            crate::USER_CODE_LENGTH,
+            infraternal_roster::join_link::USER_CODE_BYTES
+        );
     }
 }

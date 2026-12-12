@@ -79,6 +79,11 @@ struct Link {
 impl Drop for Link {
     fn drop(&mut self) {
         self.task.abort();
+        #[cfg(feature = "remote")]
+        crate::browser_peers::TEST_IDENTITY_HOMES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.state);
         let _ = std::fs::remove_dir_all(&self.state);
     }
 }
@@ -94,12 +99,40 @@ impl Link {
     /// loop starts, so a test can register what the loop picks up from it (a test shell
     /// opener, [`crate::browser_peers::TEST_OPENERS`]).
     async fn start_with(shape: Shape, before: impl FnOnce(&std::path::Path)) -> Self {
+        Self::start_inner(shape, true, before).await
+    }
+
+    /// Like [`Link::start`], but the loop has no durable identity home, as the SSH session
+    /// bridge has none (#801 U5).
+    async fn start_homeless(shape: Shape) -> Self {
+        Self::start_inner(shape, false, |_| {}).await
+    }
+
+    /// Start the loop in `shape`. With `home`, the agent gets a durable identity home in its
+    /// state folder ([`crate::browser_peers::TEST_IDENTITY_HOMES`], removed when the link
+    /// drops), as an enrolled device's infraternal agent service has one.
+    async fn start_inner(shape: Shape, home: bool, before: impl FnOnce(&std::path::Path)) -> Self {
         let fixture = SocketTempDir::in_root(
             crate::test_state_root(),
             "state/sessions/00000000000000000000000000000000.sock",
         )
         .unwrap();
         let state = sessions::state(Some(fixture.path().join("state"))).unwrap();
+        #[cfg(feature = "remote")]
+        if home {
+            crate::browser_peers::TEST_IDENTITY_HOMES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    state.clone(),
+                    crate::browser_peers::IdentityHome {
+                        data: state.clone(),
+                        installation: uuid::Uuid::new_v4(),
+                    },
+                );
+        }
+        #[cfg(not(feature = "remote"))]
+        let _ = home;
         before(&state);
         let (agent_end, server_end) = StdUnixStream::pair().unwrap();
         let agent = Socket::inherited(agent_end.as_raw_fd()).unwrap();
@@ -322,8 +355,9 @@ async fn desktop_actions_are_refused_and_no_desktop_lane_is_offered() {
 }
 
 /// The Hello claims browser mesh peers exactly where the loop serves them: an enrolled
-/// device's authenticated link does, the embedded agent does not (#893). The embedded agent
-/// also refuses every `browser_peer.*` call, so it never opens a private terminal.
+/// device's authenticated link (which has a durable identity home) does, the embedded agent
+/// does not (#893). The embedded agent also refuses every `browser_peer.*` call, so it never
+/// opens a private terminal.
 ///
 /// This is the default build's proof; the workspace test row never enables
 /// `test-only-fd-browser-peers`. In that debug-only build the embedded link serves browser
@@ -352,6 +386,34 @@ async fn only_an_authenticated_link_claims_browser_peers() {
                     "{action}: {seen:?}"
                 );
             }
+        }
+    }
+}
+
+/// A loop without a durable identity home, as the SSH session bridge runs, claims no browser
+/// mesh peers and refuses every `browser_peer.*` call (#801 U5). Claiming them would let the
+/// coordinator lease a private terminal that every open refuses, so the window would retry
+/// until it gave up; without the claim the coordinator says "no private route".
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn a_link_without_an_identity_home_claims_no_browser_peers() {
+    for shape in [Shape::Authenticated, Shape::Reattach] {
+        let mut link = Link::start_homeless(shape).await;
+        assert_eq!(
+            link.caps & infraternal_plugin_api::channel::BROWSER_PEER_CAPABILITY,
+            0,
+            "{shape:?}"
+        );
+        for (call_id, action) in [
+            (51, "browser_peer.identity"),
+            (52, "browser_peer.open"),
+            (53, "browser_peer.close"),
+        ] {
+            let seen = link.call(call_id, action, b"{}").await;
+            assert!(
+                matches!(seen, Seen::Result(0, id, false, _) if id == call_id),
+                "{shape:?} {action}: {seen:?}"
+            );
         }
     }
 }

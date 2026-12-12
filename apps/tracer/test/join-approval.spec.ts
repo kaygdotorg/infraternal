@@ -1,18 +1,17 @@
 /**
- * "Add this machine" approval (D311, #263): a mocked join request on the production build. Checks what the screen says,
- * that the QR link's code is read from the fragment and gone from the address bar before any request, that every machine
- * needs its own passkey tap, that nothing approves by itself, and that the layout is aligned and not clipped.
+ * Join requests opened by their code (D311, #263, #580): a mocked request on the production build. A phone or tablet is
+ * reviewed by its words and approved with a passkey tap. A host is approved only through its join link
+ * (join-link-approval.spec.ts), so a host request opened by its code alone offers no approval (#801). Checks that the
+ * code is read from the fragment and gone from the address bar before any request, that bad answers are refused, and
+ * that the phone review is aligned and not clipped.
  */
 import { expect, test, type Page } from "playwright/test";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { tracerEvidencePath } from "./evidence-path";
-import { expectKeyValueWrapping } from "./helpers/key-value-wrapping";
 
 const CODE = "AbCdEfGhIjKlMnOp";
 const FINGERPRINT = "SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AbCde";
 const LINK = `/#join=${CODE}`;
-const TITLE = (name: string) => `Add ${name} to localhost:${process.env.TRACER_TEST_PORT ?? "4621"}`;
 
 interface Mock {
   requests: string[];
@@ -82,9 +81,10 @@ async function mockJoin(page: Page, request: Record<string, unknown> = {}, optio
   };
 }
 
-const tick = (page: Page) => page.getByText("I checked that the code and key match my terminal");
+/** What a host request without a join link says instead of any Approve control (contracts/join-link.md §7, #801). */
+const SCAN = "Scan the code on the host's screen to approve.";
 
-/** A refused inspection retries the read and leaves the passkey prompt to a fresh user action. */
+/** A refused inspection retries the read; a host request without a join link then offers no approval (#801). */
 test("a throttled host review retries without starting approval", async ({ page }) => {
   const mock = await mockJoin(page);
   await page.clock.install();
@@ -100,82 +100,23 @@ test("a throttled host review retries without starting approval", async ({ page 
   expect(inspections).toBe(1);
   await page.clock.fastForward(3000);
   await page.clock.resume();
-  await expect(page.getByRole("heading", { name: TITLE("build-01") })).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveText(SCAN);
   expect(inspections).toBe(2);
+  await expect(page.getByRole("button", { name: "Approve with passkey" })).toHaveCount(0);
   expect(mock.approvalStarts()).toBe(0);
-  await tick(page).click();
-  await page.getByRole("button", { name: "Approve with passkey" }).click();
-  await expect(page.getByRole("alert").filter({ hasText: "passkey prompt was cancelled" })).toBeVisible();
-  expect(mock.approvalStarts()).toBe(1);
   expect(mock.approvals()).toBe(0);
-});
-
-/** A join refused because host connections are locked says so, says what to do, and leaves the link usable (#799). */
-test("a join refused while host connections are locked tells the approver why", async ({ page }) => {
-  const mock = await mockJoin(page);
-  await page.route("**/auth/device-approve-start", route => route.fulfill({
-    status: 423, json: { error: "host connections are locked", code: "join_ca_locked" },
-  }));
-  await page.goto(LINK);
-  await expect(page.getByRole("heading", { name: TITLE("build-01") })).toBeVisible();
-  await tick(page).click();
-  await page.getByRole("button", { name: "Approve with passkey" }).click();
-  await expect(page.getByRole("alert").filter({ hasText: "Not approved: host connections are locked" })).toBeVisible();
-  await expect(page.getByRole("alert")).toContainText("Unlock host connections, then approve again.");
-  // Nothing was approved, and no passkey prompt was spent on a join that could not succeed.
-  expect(mock.approvals()).toBe(0);
-  expect(await page.evaluate(() => (window as { __passkeyPrompts?: number }).__passkeyPrompts ?? 0)).toBe(0);
-  await expect(page.getByRole("heading", { name: "Host approved" })).toHaveCount(0);
 });
 
 test("the QR link's code is read from the fragment and removed from the address bar before any request", async ({ page }) => {
   const mock = await mockJoin(page);
   await page.goto(LINK);
-  await expect(page.getByRole("heading", { name: TITLE("build-01") })).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveText(SCAN);
   expect(await page.evaluate(() => location.hash)).toBe("");
   expect(await page.evaluate(() => location.href.includes("AbCdEf"))).toBe(false);
   expect(mock.requests.length).toBeGreaterThan(0);
   // No request line mentions the code, and the bar was already clean when the first one went out.
   expect(mock.requests.some(line => line.includes("AbCdEf"))).toBe(false);
   expect(mock.addressAtRequest.every(hash => hash === "")).toBe(true);
-});
-
-test("the screen says what is being approved in plain words", async ({ page }) => {
-  await mockJoin(page);
-  await page.goto(LINK);
-  await expect(page.getByRole("heading", { name: TITLE("build-01") })).toBeVisible();
-  await expect(page.locator("#device-approval-code")).toHaveText(CODE);
-  const facts = page.getByRole("list", { name: "Host to add" });
-  await expect(facts.getByText("Runs as", { exact: true })).toBeVisible();
-  await expect(facts.getByText("System service", { exact: true })).toBeVisible();
-  await expect(facts.getByText("Host key", { exact: true })).toBeVisible();
-  await expect(facts.getByText("AbCd EfGh IjKl MnOp", { exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Approve with passkey" })).toBeDisabled();
-  // None of the CLI sign-in wording appears on the join screen.
-  await expect(page.getByText("Approve device sign-in")).toHaveCount(0);
-  await expect(page.getByText("hosts:read")).toHaveCount(0);
-});
-
-for (const [name, viewport] of [["desktop", { width: 1440, height: 900 }], ["phone", { width: 393, height: 852 }]] as const) {
-  for (const theme of ["ink", "paper"]) {
-    test(`the shared host facts stay readable: ${name} ${theme}`, async ({ browser }) => {
-      const context = await browser.newContext({ viewport, colorScheme: theme === "ink" ? "dark" : "light", ...(name === "phone" ? { hasTouch: true, isMobile: true } : {}) });
-      const page = await context.newPage();
-      await mockJoin(page, { hostname: "home-a-machine-01" });
-      await page.goto(`/?theme=${theme}#join=${CODE}`);
-      const rows = page.locator("#device-approval-facts .ui-kv-row");
-      await expect(rows).toHaveCount(2);
-      await expectKeyValueWrapping(rows, `host approval ${name} ${theme}`);
-      await page.screenshot({ path: tracerEvidencePath("J1416", `machine-approval-${name}-${theme}.png`) });
-      await context.close();
-    });
-  }
-}
-
-test("a user service is named as such", async ({ page }) => {
-  await mockJoin(page, { mode: "user" });
-  await page.goto(LINK);
-  await expect(page.getByText("User service", { exact: true })).toBeVisible();
 });
 
 test("a host name that is not a plain host name is refused, never shown", async ({ page }) => {
@@ -188,36 +129,6 @@ test("a host name that is not a plain host name is refused, never shown", async 
     await expect(page.locator("img")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Approve with passkey" })).toHaveCount(0);
   }
-});
-
-test("the longest host name wraps inside the card", async ({ page }) => {
-  const hostname = "w".repeat(128);
-  await mockJoin(page, { hostname });
-  await page.goto(LINK);
-  await expect(page.locator("#device-approval-title")).toContainText(hostname);
-  const [title, card] = await page.evaluate(() => [".device-approval-title", ".auth-card"].map(selector => {
-    const box = document.querySelector<HTMLElement>(selector)!.getBoundingClientRect();
-    return { left: box.left, right: box.right };
-  }));
-  expect(title!.left).toBeGreaterThanOrEqual(card!.left);
-  expect(title!.right).toBeLessThanOrEqual(card!.right);
-});
-
-test("nothing approves by itself: loading, ticking and a cancelled passkey leave the request pending", async ({ page }) => {
-  const mock = await mockJoin(page);
-  await page.goto(LINK);
-  await expect(page.getByRole("heading", { name: TITLE("build-01") })).toBeVisible();
-  expect(mock.approvals()).toBe(0);
-  expect(mock.approvalStarts()).toBe(0);
-  expect(mock.logins()).toBe(0);
-  await tick(page).click();
-  await expect(page.getByRole("button", { name: "Approve with passkey" })).toBeEnabled();
-  expect(mock.approvals()).toBe(0);
-  await page.getByRole("button", { name: "Approve with passkey" }).click();
-  await expect(page.getByRole("alert").filter({ hasText: "passkey prompt was cancelled" })).toBeVisible();
-  expect(mock.approvalStarts()).toBe(1);
-  expect(mock.logins()).toBe(0);
-  expect(mock.approvals()).toBe(0);
 });
 
 /** Sign a new owner up against the test double with a virtual passkey that counts its prompts. */
@@ -255,81 +166,14 @@ async function signUpWithVirtualPasskey(page: Page): Promise<void> {
 
 }
 
-test("every host needs its own passkey tap", async ({ page }) => {
-  await signUpWithVirtualPasskey(page);
-  const starts: Array<{ code: string; ceremony: string }> = [];
-  const finishes: Array<{ code: string; ceremony: string }> = [];
-  const requests: string[] = [];
-  page.on("request", seen => { const path = new URL(seen.url()).pathname; if (path.startsWith("/auth/")) requests.push(path); });
-  await page.route("**/auth/device-inspect", route => route.fulfill({ json: {
-    kind: "join_machine", hostname: "build-01", mode: "system", key_fingerprint: FINGERPRINT,
-  } }));
-  // The double has no join ceremony: borrow its real login options (so the virtual authenticator answers), and give
-  // each start its own ceremony ID, so the test can see which start a finish belongs to.
-  await page.route("**/auth/device-approve-start", async route => {
-    const login = await route.fetch({ url: new URL("/auth/login-start", route.request().url()).href, postData: "{}" });
-    const ceremony = `approval-${starts.length + 1}`;
-    starts.push({ code: String(route.request().postDataJSON().code), ceremony });
-    await route.fulfill({ json: { ...(await login.json() as object), ceremony } });
-  });
-  await page.route("**/auth/device-approve-finish", async route => {
-    const body = route.request().postDataJSON() as { code: unknown; ceremony: unknown; proof: unknown };
-    expect(typeof body.proof).toBe("object");
-    finishes.push({ code: String(body.code), ceremony: String(body.ceremony) });
-    await route.fulfill({ json: { ok: true } });
-  });
-  for (const code of ["AbCdEfGhIjKlMnOp", "QwErTyUiOpAsDfGh"]) {
-    // A new document each time: a fragment-only navigation would keep the page, and its state, alive.
-    await page.goto("about:blank");
-    await page.goto(`/#join=${code}`);
-    await expect(page.getByRole("heading", { name: TITLE("build-01") })).toBeVisible();
-    await tick(page).click();
-    await page.getByRole("button", { name: "Approve with passkey" }).click();
-    await expect(page.getByRole("heading", { name: "Host approved" })).toBeVisible();
-    expect(await page.evaluate(() => document.documentElement.dataset.passkeyGets)).toBe("1");
-  }
-  // Each approval is its own ceremony, finished with the code it was started for, and no login stands in for it.
-  expect(starts).toEqual([
-    { code: "AbCdEfGhIjKlMnOp", ceremony: "approval-1" }, { code: "QwErTyUiOpAsDfGh", ceremony: "approval-2" },
-  ]);
-  expect(finishes).toEqual(starts);
-  expect(requests.filter(path => path === "/auth/device-approve")).toEqual([]);
-});
-
-test("Escape cancels without approving and returns to the app", async ({ page }) => {
-  const mock = await mockJoin(page);
+test("a host request without a join link offers no approval and never starts a passkey tap (#801)", async ({ page }) => {
+  // A host's request carries `link: null` when it came without a join link (§7 "Downgrade is closed").
+  const mock = await mockJoin(page, { mode: "user", link: null });
   await page.goto(LINK);
-  await expect(page.getByRole("heading", { name: TITLE("build-01") })).toBeVisible();
-  await tick(page).click();
-  await page.keyboard.press("Escape");
-  await expect(page.getByRole("heading", { name: TITLE("build-01") })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Can't add this host" })).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveText(SCAN);
   await expect(page.getByRole("button", { name: "Approve with passkey" })).toHaveCount(0);
-  expect(mock.approvals()).toBe(0);
   expect(mock.approvalStarts()).toBe(0);
-  expect(mock.logins()).toBe(0);
-});
-
-test("Escape does nothing while the passkey prompt is open", async ({ page }) => {
-  const mock = await mockJoin(page, {}, { cancelPasskey: false });
-  await page.goto(LINK);
-  await expect(page.getByRole("heading", { name: TITLE("build-01") })).toBeVisible();
-  await tick(page).click();
-  await page.getByRole("button", { name: "Approve with passkey" }).click();
-  await expect.poll(() => page.evaluate(() => (window as { __passkeyPrompts?: number }).__passkeyPrompts ?? 0)).toBe(1);
-  await page.keyboard.press("Escape");
-  await expect(page.getByRole("heading", { name: TITLE("build-01") })).toBeVisible();
-  expect(mock.approvals()).toBe(0);
-});
-
-test("going back leaves the page without approving", async ({ page }) => {
-  const mock = await mockJoin(page);
-  await page.goto("/?mock=1#top");
-  await page.goto(LINK);
-  await expect(page.getByRole("heading", { name: TITLE("build-01") })).toBeVisible();
-  await page.goBack();
-  expect(mock.approvals()).toBe(0);
-  expect(mock.approvalStarts()).toBe(0);
-  expect(mock.logins()).toBe(0);
 });
 
 test("a request that has expired offers no approval and says what to do", async ({ page }) => {
@@ -359,149 +203,18 @@ test("two codes in one link are refused before any request", async ({ page }) =>
   expect(authRequests).toBe(0);
 });
 
-test("clicking the host key copies the whole fingerprint and answers in place", async ({ page, context }) => {
-  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-  await mockJoin(page);
-  await page.goto(LINK);
-  await expect(page.getByRole("heading", { name: TITLE("build-01") })).toBeVisible();
-  await page.getByText("AbCd EfGh IjKl MnOp", { exact: true }).click();
-  await expect(page.getByText("Copied", { exact: true })).toBeVisible();
-  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(FINGERPRINT);
-});
-
-for (const profile of [
-  { name: "desktop", viewport: { width: 1440, height: 900 }, scale: 2, touch: false },
-  { name: "phone", viewport: { width: 393, height: 852 }, scale: 3, touch: true },
-]) {
-  test.describe(`layout, ${profile.name} ${profile.viewport.width}×${profile.viewport.height} at ${profile.scale}×`, () => {
-    test.use({ viewport: profile.viewport, deviceScaleFactor: profile.scale, hasTouch: profile.touch, isMobile: profile.touch });
-
-    test("text and icons line up and nothing is clipped", async ({ page }) => {
-      await mockJoin(page);
-      await page.goto(LINK);
-      await expect(page.getByRole("heading", { name: TITLE("build-01") })).toBeVisible();
-
-      const measured = await page.evaluate(() => {
-        const box = (selector: string, root: ParentNode = document) => {
-          const element = root.querySelector<HTMLElement>(selector);
-          if (!element) throw new Error(`Missing alignment element: ${selector}`);
-          const rect = element.getBoundingClientRect();
-          return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, centerY: rect.top + rect.height / 2 };
-        };
-        // The shared list pads its highlight run by 6 px and cancels it with a negative margin, so the text itself
-        // (not the run's box) is what has to line up.
-        const textBox = (selector: string, root: ParentNode) => {
-          const run = root.querySelector<HTMLElement>(selector);
-          if (!run) throw new Error(`Missing alignment element: ${selector}`);
-          const range = document.createRange();
-          range.selectNodeContents(run);
-          const rect = range.getBoundingClientRect();
-          return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, centerY: rect.top + rect.height / 2 };
-        };
-        const rows = [...document.querySelectorAll<HTMLElement>(".ui-kv-row")].map(row => ({
-          key: textBox(".ui-kv-key .ui-kv-text", row),
-          value: textBox(".ui-kv-value .ui-kv-text", row),
-        }));
-        return {
-          title: box("#device-approval-title"),
-          lede: box(".auth-lede"),
-          label: box(".auth-label"),
-          code: box("#device-approval-code"),
-          hint: box(".auth-hint"),
-          facts: box(".device-approval-kv"),
-          rows,
-          checkbox: box("#device-approval-code-match"),
-          checkText: box(".auth-check span"),
-          check: box(".auth-check"),
-          note: box(".device-approval-note"),
-          button: box("#device-approval-approve"),
-          icon: box("#device-approval-approve svg"),
-          text: box("#device-approval-approve > span:not(.busy-count)"),
-          card: box(".auth-card"),
-        };
-      });
-      const near = (actual: number, expected: number, what: string): void => {
-        expect(Math.abs(actual - expected), what).toBeLessThanOrEqual(0.5);
-      };
-      // One left edge for the title, lede, label, code, hint, checkbox row and note.
-      for (const [name, edge] of Object.entries({ title: measured.title, lede: measured.lede, code: measured.code, hint: measured.hint, check: measured.check, note: measured.note, facts: measured.facts })) {
-        near(edge.left, measured.label.left, `${name} left edge`);
-      }
-      // The facts span the same width as the code field: keys on the left edge, values on the right edge.
-      near(measured.facts.right, measured.code.right, "facts right edge");
-      expect(measured.rows).toHaveLength(2);
-      for (const row of measured.rows) {
-        near(row.key.left, measured.label.left, "key left edge");
-        near(row.value.right, measured.code.right, "value right edge");
-        near(row.key.centerY, row.value.centerY, "key and value share a centre line");
-      }
-      near(measured.checkbox.centerY, measured.checkText.centerY, "tick and its text share a centre line");
-      near(measured.icon.centerY, measured.text.centerY, "passkey icon and label share a centre line");
-      near((measured.icon.left + measured.text.right) / 2, (measured.button.left + measured.button.right) / 2, "button content is centred");
-      // 4 px grid: the gap under the last action equals the card's top padding is the card's job; here only check fit.
-      expect(measured.button.bottom).toBeLessThanOrEqual(measured.card.bottom);
-      expect(measured.card.left).toBeGreaterThanOrEqual(0);
-      expect(measured.card.right).toBeLessThanOrEqual(profile.viewport.width);
-      expect(measured.card.bottom).toBeLessThanOrEqual(profile.viewport.height);
-
-      // Phone sizes: reading text 15 px or larger for the title, 13 px or larger for the rest.
-      const sizes = await page.evaluate(() => [".auth-lede", ".ui-kv-value", ".ui-kv-key", ".auth-check span", ".device-approval-note"].map(selector => Number.parseFloat(getComputedStyle(document.querySelector(selector)!).fontSize)));
-      for (const size of sizes) expect(size).toBeGreaterThanOrEqual(12);
-
-      const evidence = process.env.INFRATERAL_SIGNIN_EVIDENCE_DIR;
-      if (evidence) {
-        await mkdir(evidence, { recursive: true });
-        for (const theme of ["dark", "light"] as const) {
-          await page.emulateMedia({ colorScheme: theme });
-          await page.screenshot({ path: join(evidence, `join-${profile.name}-${theme}.png`), animations: "disabled" });
-        }
-        await page.emulateMedia({ colorScheme: "dark" });
-        await tick(page).click();
-        await page.screenshot({ path: join(evidence, `join-${profile.name}-ticked.png`), animations: "disabled" });
-        // A fresh page for the keyboard part: the click above left focus on the tick.
-        await page.goto("about:blank");
-        await page.goto(LINK);
-        await expect(page.getByRole("heading", { name: TITLE("build-01") })).toBeVisible();
-      }
-
-      // Tab to the tick: its ring is drawn, and every ancestor that clips still contains it.
-      await page.keyboard.press("Tab");
-      for (let step = 0; step < 6 && !(await page.evaluate(() => document.activeElement?.id === "device-approval-code-match")); step += 1) await page.keyboard.press("Tab");
-      expect(await page.evaluate(() => document.activeElement?.id)).toBe("device-approval-code-match");
-      const clipped = await page.evaluate(() => {
-        const tickBox = document.querySelector<HTMLElement>(".auth-check .tick")!.getBoundingClientRect();
-        // The ring is a 2 px outline offset 2 px (auth.css): 4 px beyond the tick's box.
-        const ring = { left: tickBox.left - 4, right: tickBox.right + 4, top: tickBox.top - 4, bottom: tickBox.bottom + 4 };
-        const outside: string[] = [];
-        for (let node = document.querySelector<HTMLElement>(".auth-check .tick")!.parentElement; node; node = node.parentElement) {
-          const style = getComputedStyle(node);
-          if (style.overflow === "visible" && style.overflowX === "visible" && style.overflowY === "visible") continue;
-          const clip = node.getBoundingClientRect();
-          if (ring.left < clip.left - 0.01 || ring.right > clip.right + 0.01 || ring.top < clip.top - 0.01 || ring.bottom > clip.bottom + 0.01) {
-            outside.push(`${node.tagName.toLowerCase()}.${node.className}`);
-          }
-        }
-        return outside;
-      });
-      expect(clipped).toEqual([]);
-      if (process.env.INFRATERAL_SIGNIN_EVIDENCE_DIR) {
-        await page.screenshot({ path: join(process.env.INFRATERAL_SIGNIN_EVIDENCE_DIR, `join-${profile.name}-focus.png`), animations: "disabled" });
-      }
-
-    });
-  });
-}
-
-/** A waiting phone as the server reviews it (#580). */
-const PHONE = { hostname: "iphone", mode: "device", match_words: ["unit", "shock", "unhappy"], account: "Fixture owner" };
+/** A waiting phone as the server reviews it (#580): no match words (Q-U5DEV (b), contracts/join-link.md §10). */
+const PHONE = { hostname: "iphone", mode: "device", account: "Fixture owner" };
+/** The tick a phone's review asks for instead of words. */
+const SETTING_UP = "I'm setting up this device right now";
 /** An entry of the waiting list: a 32-byte digest in unpadded base64url. */
 const ENTRY = "E".repeat(43);
 
-test("a phone is reviewed by its name, type, account and three words, from its link", async ({ page }) => {
+test("a phone is reviewed by its name, type and account, from its link, with no words", async ({ page }) => {
   const mock = await mockJoin(page, PHONE);
   await page.goto(LINK);
   await expect(page.getByRole("heading", { name: "Approve iphone?" })).toBeVisible();
-  await expect(page.getByRole("list", { name: "Match words" }).getByRole("listitem")).toHaveText(PHONE.match_words);
+  await expect(page.getByText("Match words")).toHaveCount(0);
   const facts = page.getByRole("list", { name: "Device to approve" });
   await expect(facts.getByText("Phone or tablet", { exact: true })).toBeVisible();
   await expect(facts.getByText("Fixture owner", { exact: true })).toBeVisible();
@@ -510,15 +223,15 @@ test("a phone is reviewed by its name, type, account and three words, from its l
   await expect(page.getByText("Host key", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Back to infraternal" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Approve with passkey" })).toBeDisabled();
-  await page.getByText("The device shows the same words").click();
+  await page.getByText(SETTING_UP).click();
   await page.getByRole("button", { name: "Approve with passkey" }).click();
   await expect(page.getByRole("alert").filter({ hasText: "passkey prompt was cancelled" })).toBeVisible();
   expect(mock.approvalStarts()).toBe(1);
   expect(mock.approvals()).toBe(0);
 });
 
-test("a phone review without its three words or its account offers no approval", async ({ page }) => {
-  for (const bad of [{ match_words: ["unit", "shock"] }, { match_words: ["unit", "shock", "<b>"] }, { match_words: undefined }, { account: undefined }]) {
+test("a phone review without its account offers no approval", async ({ page }) => {
+  for (const bad of [{ account: undefined }, { account: "" }]) {
     await mockJoin(page, { ...PHONE, ...bad });
     await page.goto("about:blank");
     await page.goto(LINK);
@@ -550,7 +263,7 @@ test("a waiting-list entry is approved by one passkey tap and offers the way bac
   await expect(page.getByRole("heading", { name: "Approve iphone?" })).toBeVisible();
   expect(await page.evaluate(() => location.hash)).toBe("");
   await expect(page.getByRole("button", { name: "Back to infraternal" })).toBeVisible();
-  await page.getByText("The device shows the same words").click();
+  await page.getByText(SETTING_UP).click();
   await page.getByRole("button", { name: "Approve with passkey" }).click();
   await expect(page.getByRole("heading", { name: "Device approved" })).toBeVisible();
   await expect(page.getByText("iphone connects by itself now.", { exact: true })).toBeVisible();
@@ -586,7 +299,7 @@ for (const profile of [
 
     for (const [label, hostname] of [["iphone", "iphone"], ["long", `ipad-${"studio".repeat(20)}`]] as const) {
       test(`blocks share one left edge and nothing leaves the card (${label} name)`, async ({ page }) => {
-        await mockJoin(page, { ...PHONE, hostname, match_words: ["umbrella", "mountain", "discover"] });
+        await mockJoin(page, { ...PHONE, hostname });
         await page.goto(`/#waiting=${ENTRY}`);
         await expect(page.getByRole("heading", { name: `Approve ${hostname}?` })).toBeVisible();
         const measured = await page.evaluate(() => {
@@ -595,24 +308,17 @@ for (const profile of [
             return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, centerY: rect.top + rect.height / 2 };
           };
           return {
-            blocks: ["#device-approval-title", ".auth-lede", ".auth-label", ".device-approval-words", ".device-approval-kv", ".auth-check", ".device-approval-note", "#device-approval-approve"].map(selector => ({ selector, ...box(selector) })),
-            words: [...document.querySelectorAll<HTMLElement>(".device-approval-words li")].map(word => { const rect = word.getBoundingClientRect(); return { left: rect.left, right: rect.right }; }),
-            field: box(".device-approval-words"),
+            blocks: ["#device-approval-title", ".auth-lede", ".device-approval-kv", ".auth-check", ".device-approval-note", "#device-approval-approve"].map(selector => ({ selector, ...box(selector) })),
             tick: box("#device-approval-code-match"),
             tickText: box(".auth-check span"),
             card: box(".auth-card"),
             scroll: document.documentElement.scrollWidth,
           };
         });
-        const edge = measured.blocks.find(block => block.selector === ".auth-label")!.left;
+        const edge = measured.blocks.find(block => block.selector === ".auth-lede")!.left;
         for (const block of measured.blocks) {
           expect(Math.abs(block.left - edge), `${block.selector} left edge`).toBeLessThanOrEqual(0.5);
           expect(block.right, `${block.selector} stays in the card`).toBeLessThanOrEqual(measured.card.right);
-        }
-        expect(measured.words).toHaveLength(3);
-        for (const word of measured.words) {
-          expect(word.left).toBeGreaterThanOrEqual(measured.field.left);
-          expect(word.right).toBeLessThanOrEqual(measured.field.right);
         }
         expect(Math.abs(measured.tick.centerY - measured.tickText.centerY)).toBeLessThanOrEqual(0.5);
         expect(measured.scroll).toBeLessThanOrEqual(profile.viewport.width);

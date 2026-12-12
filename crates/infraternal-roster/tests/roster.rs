@@ -150,10 +150,12 @@ fn signatures_are_required_and_role_bound() {
     let stranger = LocalAdminKey::generate(AccountId::random().unwrap()).unwrap();
     let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
     let mut forged = proposal.clone();
-    forged.admin_id = Some(infraternal_roster::AdminSigner::admin_id(&stranger));
+    forged.approver = Some(infraternal_roster::Approver::Admin(
+        infraternal_roster::AdminSigner::admin_id(&stranger),
+    ));
     forged.subject_sig = Some(proof);
     let digest = forged.digest();
-    forged.admin_sig = Some(
+    forged.approver_sig = Some(
         infraternal_roster::AdminSigner::sign(&stranger, "infraternal/roster/change/v1", &digest.0)
             .unwrap(),
     );
@@ -655,9 +657,11 @@ fn decoder_refuses_non_canonical_input() {
     // A huge declared tag count is refused without allocating.
     let mut huge = change.clone();
     // Tag count sits right before the admin presence byte: header + op tag +
-    // fixed record fields; find it from the end of the record encoding.
+    // fixed record fields (ID, owner, key, ...); find it from the end of the
+    // record encoding.
     let tag_count_at = infraternal_roster::object::HEADER_BYTES
         + 1
+        + 16
         + 16
         + infraternal_roster::record::COMPOSITE_KEY_BYTES
         + 33

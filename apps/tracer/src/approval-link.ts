@@ -16,8 +16,12 @@ export type ApprovalKind = "sign_in" | "join_machine";
 
 /** An error still names the kind of link it came from, so the failure screen speaks about the right thing. */
 export type ApprovalLink =
-  /** `listed` marks `code` as an entry of the waiting list rather than a user code. */
-  | { code: string; kind: ApprovalKind; listed?: true }
+  /**
+   * `listed` marks `code` as an entry of the waiting list rather than a user code. `secret` is a host's join-link
+   * secret (`#join=<code>&k=<key>`, contracts/join-link.md §3), read by `join-link.ts`, never by this module; whoever
+   * drops the link zeroes it.
+   */
+  | { code: string; kind: ApprovalKind; listed?: true; secret?: Uint8Array }
   | { error: string; kind: ApprovalKind }
   | undefined;
 

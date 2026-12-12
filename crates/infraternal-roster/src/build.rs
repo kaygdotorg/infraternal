@@ -13,9 +13,10 @@ use crate::admin::{AdminSigner, SignError};
 use crate::error::RosterError;
 use crate::ids::{DelegationId, DeploymentId};
 use crate::object::{
-    Delta, Genesis, GenesisPin, Header, ObjectType, Operation, RawSignature, contexts,
+    Approver, Delta, Genesis, GenesisPin, Header, ObjectType, Operation, RawSignature, contexts,
     possession_context, possession_statement,
 };
+use crate::person::PersonSigner;
 use crate::record::{AdminRecord, CompositeKey, Delegation, MachineRecord, Role};
 use crate::state::RosterState;
 
@@ -216,10 +217,13 @@ pub fn prove_possession(
     op: &Operation,
     secret: &infraternal_sig::SecretKey,
 ) -> Result<RawSignature, RosterError> {
-    let statement = possession_statement(deployment, op)
-        .ok_or(RosterError::Refused("operation adds no key"))?;
+    let (Some(statement), Some(context)) =
+        (possession_statement(deployment, op), possession_context(op))
+    else {
+        return Err(RosterError::Refused("operation adds no key"));
+    };
     secret
-        .sign(possession_context(op), &statement.0)
+        .sign(context, &statement.0)
         .map(|s| RawSignature::from_sig(&s))
         .map_err(|_| RosterError::Signature("possession proof failed"))
 }
@@ -239,9 +243,55 @@ pub fn propose(
     admin: &dyn AdminSigner,
     subject_sig: Option<RawSignature>,
 ) -> Result<Delta, RosterError> {
-    if !op.needs_admin() {
+    if !op.needs_approver() {
         return Err(RosterError::Refused("setup claims are built by the keeper"));
     }
+    let approver = Approver::Admin(admin.admin_id());
+    signed_proposal(state, op, approver, subject_sig, |context, digest| {
+        admin.sign(context, digest)
+    })
+}
+
+/// Build a proposal approved by a person's own roster key, for a change to a
+/// host their account owns: adding it, removing it (R1-N (b), kayg F1) or
+/// replacing its key (kayg F2). The keeper adds its countersignature before
+/// peers accept it.
+///
+/// Like [`propose`], every rule is checked against `state` before the
+/// person is asked to sign, so a person never signs a change the roster
+/// would refuse.
+///
+/// # Errors
+///
+/// [`RosterError::Refused`] for an operation a person may not approve or a
+/// host of another account, [`RosterError::Signature`] when the person has
+/// no key in the roster, or a signing error.
+pub fn propose_as_person(
+    state: &RosterState,
+    op: Operation,
+    person: &dyn PersonSigner,
+    subject_sig: Option<RawSignature>,
+) -> Result<Delta, RosterError> {
+    if !op.person_may_sign() {
+        return Err(RosterError::Refused(
+            "a person's key approves only changes to their own hosts",
+        ));
+    }
+    let approver = Approver::Person(person.account_id());
+    signed_proposal(state, op, approver, subject_sig, |context, digest| {
+        person.sign(context, digest)
+    })
+}
+
+/// Build the proposal for `approver`, sign its generation ID with `sign`
+/// under the approver's context, and check it against `state`.
+fn signed_proposal(
+    state: &RosterState,
+    op: Operation,
+    approver: Approver,
+    subject_sig: Option<RawSignature>,
+    sign: impl FnOnce(&str, &[u8]) -> Result<RawSignature, SignError>,
+) -> Result<Delta, RosterError> {
     let mut delta = Delta {
         header: Header {
             deployment: state.deployment(),
@@ -250,18 +300,22 @@ pub fn propose(
             object_type: ObjectType::Delta,
         },
         op,
-        admin_id: Some(admin.admin_id()),
+        approver: Some(approver),
         keeper_id: state.keeper().delegation_id,
         subject_sig,
-        admin_sig: None,
+        approver_sig: None,
         keeper_sig: None,
     };
+    // Every rule first: a change the roster would refuse is never put in
+    // front of the person or admin, whose signing may be a passkey prompt.
+    crate::apply::check_unsigned(state, &delta)?;
     let digest = delta.digest();
-    delta.admin_sig = Some(
-        admin
-            .sign(contexts::CHANGE, &digest.0)
-            .map_err(|_| RosterError::Signature("admin could not sign"))?,
+    delta.approver_sig = Some(
+        sign(approver.context(), &digest.0)
+            .map_err(|_| RosterError::Signature("approver could not sign"))?,
     );
+    // The signer's output is checked too, so a faulty signer never yields a
+    // proposal peers would refuse.
     crate::apply::check_change(state, &delta, &digest)?;
     Ok(delta)
 }

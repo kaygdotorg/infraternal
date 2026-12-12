@@ -42,11 +42,12 @@ use tokio::sync::oneshot;
 /// The pre-sent QUIC greeting and daemon greeting must serialize identically:
 /// the control adapter consumes the daemon's greeting only after exact comparison.
 ///
-/// The pre-sent greeting is always an enrolled device's leg B, which serves browser mesh
-/// peers wherever this build has them and answers the device-side readiness check, so it
-/// carries [`BROWSER_PEER`] and [`DEVICE_READINESS`] here. The daemon's own greeting keeps
-/// each bit only when its channel loop really serves it (see [`writer`]), so the embedded
-/// agent never claims browser peers and the first-prompt image claims neither.
+/// The pre-sent greeting is always an enrolled device's leg B, which answers the device-side
+/// readiness check, so [`DEVICE_READINESS`] is set here. [`BROWSER_PEER`] is set too, wherever
+/// this build has browser mesh peers; the QUIC client clears it again when its loop will have
+/// no identity home and so serve none (#801 U5). The daemon's own greeting keeps each bit only
+/// when its channel loop really serves it (see [`writer`]), so the embedded agent never claims
+/// browser peers and the first-prompt image claims neither.
 pub(crate) fn hello_capabilities(native: bool, renewal: bool, identity_rotation: bool) -> u64 {
     BROWSER_PEER
         | DEVICE_READINESS

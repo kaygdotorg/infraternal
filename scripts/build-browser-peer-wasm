@@ -25,6 +25,12 @@ export CARGO_INCREMENTAL=0
 
 # The manifest declares only an rlib, so native builds that depend on the crate never link a
 # dynamic library (#899 U8-1); this build alone asks for the cdylib that becomes the module.
+#
+# The roster crate (the tab's roster and join-link verifier) is built for size here, and only
+# here: `--config` scopes the override to this wasm build, so native builds keep opt-level 3.
+# Measured on 2026-12-11 (#801, JU5-WASMBENCH, Chromium 158): about 121 KB smaller after
+# wasm-opt (300,855 B gzip instead of 323,564), with no slowdown outside run-to-run noise on
+# roster verify, join checks, LocalKey or the PQ hello.
 cargo rustc \
   --manifest-path "$repo_root/Cargo.toml" \
   --package infraternal-browser-peer \
@@ -33,7 +39,8 @@ cargo rustc \
   --release \
   --target wasm32-unknown-unknown \
   --locked \
-  -j 3
+  -j 3 \
+  --config 'profile.release.package.infraternal-roster.opt-level="s"'
 
 # Stage all wasm-bindgen and wasm-opt outputs in temp_dir before publishing atomically to out_dir.
 stage_dir="$temp_dir/stage"

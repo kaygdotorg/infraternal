@@ -1165,7 +1165,11 @@ async fn backup_published_during_candidate_proof_keeps_enrolled_control_live() {
     let (send, receive) = connection.open_bi().await.unwrap();
     let control = NativeChannel::control(send, receive).unwrap();
     Transmit::default()
-        .send(&control, 0, &super::super::client_greeting(false, false))
+        .send(
+            &control,
+            0,
+            &super::super::client_greeting(false, false, true),
+        )
         .await
         .unwrap();
     assert!(matches!(
@@ -1267,7 +1271,11 @@ async fn invalid_mesh_hint_cannot_complete_fresh_path_proof() {
     let (send, receive) = connection.open_bi().await.unwrap();
     let control = NativeChannel::control(send, receive).unwrap();
     Transmit::default()
-        .send(&control, 0, &super::super::client_greeting(false, false))
+        .send(
+            &control,
+            0,
+            &super::super::client_greeting(false, false, true),
+        )
         .await
         .unwrap();
     assert!(matches!(
@@ -2111,7 +2119,11 @@ async fn backed_candidate_fixture() -> (
     let (send, receive) = connection.open_bi().await.unwrap();
     let control = NativeChannel::control(send, receive).unwrap();
     Transmit::default()
-        .send(&control, 0, &super::super::client_greeting(false, false))
+        .send(
+            &control,
+            0,
+            &super::super::client_greeting(false, false, true),
+        )
         .await
         .unwrap();
     assert!(matches!(

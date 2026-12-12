@@ -3,8 +3,9 @@
  * Devices waiting to be approved (#580): one Inbox line per phone or tablet that asked to join, for the people who may
  * approve it.
  *
- * Each line names the device and, opened, shows the three match words its screen shows, with Review. Review opens the
- * approval page for that entry; nothing is approved from the Inbox itself. The server keeps the list and answers only a
+ * Each line names the device, with Review. A device brings no words to compare (Q-U5DEV (b), contracts/join-link.md
+ * §10), so the person approves only a device they are setting up. Review opens the approval page for that entry; nothing
+ * is approved from the Inbox itself. The server keeps the list and answers only a
  * person who may approve. The connection signals list changes. A visible tab also wakes once at the next deadline.
  */
 import { deviceIcon } from "../../../../packages/ui/src/settings-panels";
@@ -19,8 +20,6 @@ export interface WaitingDevice {
   request: string;
   /** The name the device asked under (letters, digits, periods, underscores and hyphens). */
   name: string;
-  /** The words its screen shows. */
-  match_words: string[];
   /** Seconds until the server excludes this pending entry. */
   expires_in: number;
 }
@@ -42,9 +41,7 @@ function isWaitingDevice(value: unknown): value is WaitingDevice {
   const device = value as Partial<WaitingDevice> | null;
   return typeof device?.request === "string" && /^[A-Za-z0-9_-]{43}$/.test(device.request)
     && typeof device.name === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(device.name)
-    && typeof device.expires_in === "number" && Number.isInteger(device.expires_in) && device.expires_in > 0 && device.expires_in <= 600
-    && Array.isArray(device.match_words) && device.match_words.length === 3
-    && device.match_words.every((word) => typeof word === "string" && /^[a-z]{3,8}$/.test(word));
+    && typeof device.expires_in === "number" && Number.isInteger(device.expires_in) && device.expires_in > 0 && device.expires_in <= 600;
 }
 
 /** The product's service: a same-origin POST with the browser session. */
@@ -65,8 +62,7 @@ export function waitingDeviceItem(device: WaitingDevice, review: (device: Waitin
     id: `device-waiting:${device.request}`,
     icon: deviceIcon("phone"),
     title: `${device.name} is waiting`,
-    body: "This device asked to join. Approve it only if its screen shows these words.",
-    details: [device.match_words.join("  ")],
+    body: "This device asked to join. Approve it only if you're setting it up right now.",
     actions: [{ label: "Review", primary: true, run: () => review(device) }],
   };
 }

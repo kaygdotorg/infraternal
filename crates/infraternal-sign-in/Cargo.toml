@@ -7,8 +7,9 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
-# The word list of the match words; the server already uses it for recovery words.
-bip39.workspace = true
+# The join link's shared core (D498, #801): one `origin_digest` for setup keys and join links.
+# The verifier alone, no keeper or SQLite.
+infraternal-roster = { path = "../infraternal-roster", version = "0.1.0", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

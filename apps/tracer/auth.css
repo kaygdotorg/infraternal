@@ -265,8 +265,6 @@
 .device-approval-facts dt { color: var(--fg-2); font-size: var(--ui-size-label); }
 .device-approval-facts dd { min-width: 0; margin: 0; overflow-wrap: anywhere; font-weight: var(--fw-label); }
 .device-approval-code { display: flex; align-items: center; }
-/* The match words: one field, each word whole, wrapping on a narrow card. */
-.device-approval-words { display: flex; height: auto; min-height: 3rem; flex-wrap: wrap; align-items: center; gap: 0.5rem 1.25rem; margin: 0 0 1.25rem; padding-block: 0.875rem; list-style: none; font-weight: var(--fw-title); }
 /* "Add <name> to <server>" is a sentence, not a label: a long machine name wraps instead of widening the card. */
 .device-approval-title { overflow-wrap: anywhere; }
 /* The way back on a screen the Inbox opened: one quiet action, centred under what came before. */
@@ -286,6 +284,8 @@
 .auth-note { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--t-panel) var(--ease-out); }
 .auth-note > div { min-height: 0; overflow: hidden; }
 .auth-note:has(.auth-message:not(:empty), .busy-count:not([hidden])) { grid-template-rows: 1fr; }
+/* A join link's approval says what it is waiting for ("Waiting for <host>…", contracts/join-link.md §7 step 3.5): its status shows. */
+.auth-note[data-status-shown]:has(.auth-loading:not(:empty)) { grid-template-rows: 1fr; }
 @media (prefers-reduced-motion: reduce) { .auth-note { transition: none; } }
 /* A failure of the primary action sits in the notice row directly above it, centred, never below the quiet action. */
 .auth-signin .auth-message { margin: 0 0 0.75rem; text-align: center; }

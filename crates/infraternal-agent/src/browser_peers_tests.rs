@@ -143,13 +143,13 @@ async fn exchange(
     pq::initiator_finish(&binding, &kem, &reply, verifier)
 }
 
-/// A node's browser links with its state in `scratch` and no infraternal executable.
+/// A node's browser links with its state and identity in `scratch` and no infraternal
+/// executable.
 fn peers(scratch: &Scratch) -> Peers {
-    Peers::new(Host::new(
-        scratch.0.clone(),
-        PathBuf::from("/nonexistent"),
-        None,
-    ))
+    Peers::new(
+        Host::new(scratch.0.clone(), PathBuf::from("/nonexistent"), None)
+            .with_identity_home(test_home(&scratch.0)),
+    )
 }
 
 /// What a stand-in shell opener returns.
@@ -157,7 +157,8 @@ type Opening = std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 /// Like [`peers`], but every shell open runs `opener` instead of starting a real shell.
 fn stubbed(scratch: &Scratch, opener: impl Fn(Uuid) -> Opening + Send + Sync + 'static) -> Peers {
-    let mut host = Host::new(scratch.0.clone(), PathBuf::from("/nonexistent"), None);
+    let mut host = Host::new(scratch.0.clone(), PathBuf::from("/nonexistent"), None)
+        .with_identity_home(test_home(&scratch.0));
     host.opener = Some(Arc::new(opener));
     Peers::new(host)
 }
@@ -204,6 +205,16 @@ fn greet_as_shim(state: &std::path::Path, id: Uuid) -> io::Result<()> {
     Ok(())
 }
 
+/// A durable identity home for a test host whose state is `dir`: the key goes in
+/// `dir/node-identity`, bound to a fresh installation. Without one a host refuses every browser
+/// open (#801 U5), so every test that expects an open to reach its shell gives its host one.
+fn test_home(dir: &std::path::Path) -> IdentityHome {
+    IdentityHome {
+        data: dir.to_path_buf(),
+        installation: Uuid::new_v4(),
+    }
+}
+
 /// A state directory whose session sockets fit the socket path limit, kept for the test.
 fn shim_state() -> (infraternal_test_support::SocketTempDir, PathBuf) {
     let fixture = crate::socket_test_dir(format!("state/sessions/{}.sock", Uuid::nil().simple()));
@@ -215,7 +226,8 @@ fn shim_state() -> (infraternal_test_support::SocketTempDir, PathBuf) {
 /// be read back, as a real shell does.
 fn opening_shims(state: &std::path::Path) -> Peers {
     let state = state.to_path_buf();
-    let mut host = Host::new(state.clone(), PathBuf::from("/nonexistent"), None);
+    let mut host = Host::new(state.clone(), PathBuf::from("/nonexistent"), None)
+        .with_identity_home(test_home(&state));
     host.opener = Some(Arc::new(move |id: Uuid| -> Opening {
         let state = state.clone();
         Box::pin(async move { greet_as_shim(&state, id) })
@@ -307,27 +319,124 @@ fn send_frame(
     }
 }
 
-/// The identity seed is created once, 0600, and read back as the same key; a file another
+/// The identity key is created once, 0600, and read back as the same key; a file another
 /// account could read is refused instead of trusted.
 #[test]
 fn identity_key_is_private_stable_and_refused_when_readable() {
     let scratch = Scratch::new();
-    let directory = scratch.0.join("browser-peer");
-    let first = load_or_create_identity(&directory).unwrap();
-    let mode = std::fs::metadata(directory.join("identity"))
+    let directory = scratch.0.join(IDENTITY_DIRECTORY);
+    let installation = Uuid::new_v4();
+    let first = load_or_create_identity(&directory, installation).unwrap();
+    let file = directory.join(IDENTITY_FILE);
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let again = load_or_create_identity(&directory, installation).unwrap();
+    assert_eq!(first.public_key().to_bytes(), again.public_key().to_bytes());
+
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(load_or_create_identity(&directory, installation).is_err());
+}
+
+/// The key survives what a reboot does to the agent: the process starts again and the runtime
+/// folder is emptied. It lives in the data folder, so the same key comes back (#801 U5).
+#[test]
+fn identity_key_survives_a_cleared_runtime_folder_and_a_new_process() {
+    let data = Scratch::new();
+    let runtime = Scratch::new();
+    let home = IdentityHome {
+        data: data.0.clone(),
+        installation: Uuid::new_v4(),
+    };
+    let before = Peers::new(
+        Host::new(runtime.0.clone(), PathBuf::from("/nonexistent"), None)
+            .with_identity_home(home.clone()),
+    );
+    let before: serde_json::Value =
+        serde_json::from_slice(&before.identity_json().unwrap()).unwrap();
+    // Nothing about the identity is kept in the runtime folder any more.
+    assert_eq!(std::fs::read_dir(&runtime.0).unwrap().count(), 0);
+    // A reboot: the runtime folder is gone, and the new process reads the key from disk.
+    std::fs::remove_dir_all(&runtime.0).unwrap();
+    let after =
+        load_or_create_identity(&data.0.join(IDENTITY_DIRECTORY), home.installation).unwrap();
+    assert_eq!(
+        before["identity"].as_str().unwrap(),
+        BASE64.encode(after.public_key().to_bytes())
+    );
+}
+
+/// A key file left by an earlier installation in the same data folder is replaced with a fresh
+/// key, because a reinstall is a new host; going back to the earlier ID does not revive it.
+#[test]
+fn a_key_from_another_installation_is_replaced_not_reused() {
+    let scratch = Scratch::new();
+    let directory = scratch.0.join(IDENTITY_DIRECTORY);
+    let earlier = Uuid::new_v4();
+    let current = Uuid::new_v4();
+    let old = load_or_create_identity(&directory, earlier).unwrap();
+    let new = load_or_create_identity(&directory, current).unwrap();
+    assert_ne!(old.public_key().to_bytes(), new.public_key().to_bytes());
+    let bytes = std::fs::read(directory.join(IDENTITY_FILE)).unwrap();
+    assert_eq!(bytes.len(), IDENTITY_FILE_BYTES);
+    assert_eq!(&bytes[..4], &IDENTITY_MARKER);
+    assert_eq!(&bytes[4..20], current.as_bytes());
+    let mode = std::fs::metadata(directory.join(IDENTITY_FILE))
         .unwrap()
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o600);
-    let again = load_or_create_identity(&directory).unwrap();
-    assert_eq!(first.public_key().to_bytes(), again.public_key().to_bytes());
+    let back = load_or_create_identity(&directory, earlier).unwrap();
+    assert_ne!(old.public_key().to_bytes(), back.public_key().to_bytes());
+    // No temporary file is left behind.
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+}
 
-    std::fs::set_permissions(
-        directory.join("identity"),
-        std::fs::Permissions::from_mode(0o640),
-    )
-    .unwrap();
-    assert!(load_or_create_identity(&directory).is_err());
+/// A damaged key file (wrong size or unknown marker) is refused and left in place for a person
+/// to look at; it is never silently replaced by a new key.
+#[test]
+fn a_damaged_key_file_is_refused_and_kept() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let scratch = Scratch::new();
+    let directory = scratch.0.join(IDENTITY_DIRECTORY);
+    let installation = Uuid::new_v4();
+    load_or_create_identity(&directory, installation).unwrap();
+    let file = directory.join(IDENTITY_FILE);
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[0] ^= 0xff;
+    std::fs::write(&file, &bytes).unwrap();
+    // The secret key has no `Debug` (it must never print), so match the error out instead of `unwrap_err`.
+    let Err(error) = load_or_create_identity(&directory, installation) else {
+        panic!("a damaged key file must be refused");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+
+    std::fs::remove_file(&file).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&file)
+        .unwrap();
+    assert!(load_or_create_identity(&directory, installation).is_err());
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), 0);
+}
+
+/// Without an identity home (a process that never named its installation) the node refuses to
+/// answer for its identity instead of minting a throwaway key.
+#[test]
+fn a_host_without_an_identity_home_has_no_identity() {
+    let scratch = Scratch::new();
+    let Err(error) = identity(None) else {
+        panic!("a host without an identity home must have no identity");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    let peers = Peers::new(Host {
+        identity: None,
+        ..Host::new(scratch.0.clone(), PathBuf::from("/nonexistent"), None)
+    });
+    assert!(peers.identity_json().is_err());
+    assert!(!scratch.0.join(IDENTITY_DIRECTORY).exists());
 }
 
 /// A browser that pinned this node's identity completes the post-quantum exchange, builds the
@@ -503,11 +612,10 @@ async fn an_attach_grant_never_starts_a_shell() {
 #[tokio::test]
 async fn a_failed_terminal_relay_closes_its_stream() {
     let (_fixture, state) = shim_state();
-    let mut peers = Peers::new(Host::new(
-        state.clone(),
-        PathBuf::from("/nonexistent"),
-        None,
-    ));
+    let mut peers = Peers::new(
+        Host::new(state.clone(), PathBuf::from("/nonexistent"), None)
+            .with_identity_home(test_home(&state)),
+    );
     greet_as_shim(&state, SESSION).unwrap();
     let browser = Browser::new(Uuid::from_bytes([9; 16]));
     let (link, mut tunnel) = welcomed(&mut peers, &browser).await;
@@ -579,11 +687,10 @@ async fn quiet_on(
 #[tokio::test]
 async fn a_closed_terminal_stream_gets_no_failure_close() {
     let (_fixture, state) = shim_state();
-    let mut peers = Peers::new(Host::new(
-        state.clone(),
-        PathBuf::from("/nonexistent"),
-        None,
-    ));
+    let mut peers = Peers::new(
+        Host::new(state.clone(), PathBuf::from("/nonexistent"), None)
+            .with_identity_home(test_home(&state)),
+    );
     greet_as_shim(&state, SESSION).unwrap();
     let browser = Browser::new(Uuid::from_bytes([9; 16]));
     let (link, mut tunnel) = welcomed(&mut peers, &browser).await;

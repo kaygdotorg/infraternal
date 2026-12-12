@@ -207,11 +207,35 @@ export interface JoinApprovalReview {
   /** `device` is a phone or tablet: it joins the mesh and never runs the infraternal agent. */
   mode: "system" | "user" | "device";
   keyFingerprint: string;
-  /** The three words a phone or tablet shows while it waits; set for `device`. */
-  matchWords?: string[];
   /** The account the phone or tablet would join; set for `device`. */
   account?: string;
+  /**
+   * A host's join-link start fields, exactly as the host sent them (contracts/join-link.md §5, §7 step 2). `null` is a
+   * host request without them: it can't be approved, only scanned again from the host's screen (§7 "Downgrade is
+   * closed"). Never set for `device`.
+   */
+  link?: JoinLinkFields | null;
 }
+
+/**
+ * The bytes a host's join request carries for the approver (contracts/join-link.md §5). The server only stores and
+ * returns them; nothing here is trusted until the page has checked `tagMachine` with the link's secret.
+ */
+export interface JoinLinkFields {
+  /** The raw offer bytes the tags cover (58 to 221 bytes). */
+  offer: Uint8Array;
+  /** The host's 1,984-byte composite identity key. */
+  identityKey: Uint8Array;
+  /** `tag_machine`, 32 bytes. */
+  tagMachine: Uint8Array;
+}
+
+/** Shortest and longest offer the server stores (`MIN_OFFER_BYTES`, `MAX_OFFER_BYTES` in crates/infraternal-sign-in). */
+const LINK_OFFER_BYTES = [58, 221] as const;
+/** The composite identity key's size (`COMPOSITE_KEY_BYTES` in crates/infraternal-roster). */
+const LINK_IDENTITY_KEY_BYTES = 1984;
+/** Every join-link tag is one HMAC-SHA-256 output. */
+const LINK_TAG_BYTES = 32;
 
 export type ApprovalReview = DeviceApprovalReview | JoinApprovalReview;
 
@@ -233,9 +257,6 @@ export function isApprovalName(name: string, listed = false): boolean {
 function approvalName(name: string, listed: boolean): { code: string } | { request: string } {
   return listed ? { request: name } : { code: name };
 }
-
-/** One of the words a waiting phone shows: short lower-case letters from the server's word list. */
-const MATCH_WORD = /^[a-z]{3,8}$/;
 
 /**
  * A name a person will read: non-empty, bounded, and free of control and format characters. Format characters (bidi
@@ -262,7 +283,7 @@ export async function inspectDeviceApproval(code: string, expected: "join_machin
 /** The implementation of the two overloads above: one inspection, checked against the kind the link expects. */
 export async function inspectDeviceApproval(code: string, expected: ApprovalReview["kind"] = "sign_in", listed = false): Promise<ApprovalReview> {
   if (!isApprovalName(code, listed)) throw invalidDeviceApprovalLink(expected);
-  let review: { kind?: unknown; device?: unknown; scopes?: unknown; lifetime_seconds?: unknown; hostname?: unknown; mode?: unknown; key_fingerprint?: unknown; match_words?: unknown; account?: unknown };
+  let review: { kind?: unknown; device?: unknown; scopes?: unknown; lifetime_seconds?: unknown; hostname?: unknown; mode?: unknown; key_fingerprint?: unknown; account?: unknown; link?: unknown };
   try {
     review = await post("device-inspect", approvalName(code, listed));
   } catch (error: unknown) {
@@ -276,11 +297,15 @@ export async function inspectDeviceApproval(code: string, expected: ApprovalRevi
       && typeof review.key_fingerprint === "string"
       && FINGERPRINT.test(review.key_fingerprint)) {
       const facts = { kind: "join_machine", hostname: review.hostname, mode: review.mode, keyFingerprint: review.key_fingerprint } as const;
-      if (facts.mode !== "device") return facts;
-      // A phone is approved by its words, so a review without all three, or without the account, is no review.
-      const words = review.match_words;
-      if (Array.isArray(words) && words.length === 3 && words.every((word) => typeof word === "string" && MATCH_WORD.test(word)) && isShownName(review.account)) {
-        return { ...facts, matchWords: [...words] as string[], account: review.account };
+      if (facts.mode !== "device") {
+        // A host is approved only through its join link, so its review carries the link's start fields or says it
+        // has none. Fields that are present but malformed are no review at all.
+        const link = joinLinkFields(review.link);
+        if (link !== undefined) return { ...facts, link };
+      } else if (isShownName(review.account)) {
+        // A phone brings nothing to check who it is (Q-U5DEV (b), contracts/join-link.md §10): its review is its name
+        // and the account it joins, and a review without the account is no review.
+        return { ...facts, account: review.account };
       }
     }
     throw new AuthError("Couldn't review the request to add this host. Check that the server is up to date, then start the join again.");
@@ -300,6 +325,33 @@ export async function inspectDeviceApproval(code: string, expected: ApprovalRevi
     throw new AuthError("Couldn't review the sign-in request. Check that the server is up to date, then ask for a new link.");
   }
   return { kind: "sign_in", device: review.device as string, scopes: [...scopes] as string[], lifetimeSeconds: review.lifetime_seconds };
+}
+
+/**
+ * The join-link start fields of a host review: the bytes when all three are whole, `null` when the request has none (a
+ * server that predates join links sends no field at all, which means the same), and `undefined` when they are malformed.
+ */
+function joinLinkFields(value: unknown): JoinLinkFields | null | undefined {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "object") return undefined;
+  const { offer, identity_key: identityKey, tag_machine: tagMachine } = value as Record<string, unknown>;
+  const bytes = (text: unknown, min: number, max = min): Uint8Array | undefined => {
+    if (typeof text !== "string") return undefined;
+    try {
+      const decoded = decodeBase64url(text);
+      return decoded.length >= min && decoded.length <= max && base64url(decoded) === text ? decoded : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const fields = {
+    offer: bytes(offer, LINK_OFFER_BYTES[0], LINK_OFFER_BYTES[1]),
+    identityKey: bytes(identityKey, LINK_IDENTITY_KEY_BYTES),
+    tagMachine: bytes(tagMachine, LINK_TAG_BYTES),
+  };
+  return fields.offer && fields.identityKey && fields.tagMachine
+    ? { offer: fields.offer, identityKey: fields.identityKey, tagMachine: fields.tagMachine }
+    : undefined;
 }
 
 /** `SHA256:` and the 43 unpadded base64 characters of a SHA-256 digest. */
@@ -325,6 +377,9 @@ export async function approveDeviceApproval(code: string, kind: ApprovalReview["
   }
 }
 
+/** What a page shows for a host request that came without a join link, in place of any Approve control (§7). */
+export const JOIN_LINK_REQUIRED = "Scan the code on the host's screen to approve.";
+
 /** What the approver reads when a machine join is refused because host connections are locked (#799). */
 export const JOIN_CA_LOCKED = "Not approved: host connections are locked, so the server can't add this host yet. Unlock host connections, then approve again. This link still works.";
 
@@ -347,6 +402,10 @@ function deviceApprovalError(error: unknown, kind: ApprovalReview["kind"]): unkn
   // approved, and the link stays open: unlocking and approving again is enough (#799).
   if (join && error instanceof AuthError && error.status === 423) {
     return new AuthError(JOIN_CA_LOCKED, 423);
+  }
+  // 409: a host request that carries no join link; only the code on the host's screen can approve it (§7).
+  if (join && error instanceof AuthError && error.status === 409) {
+    return new AuthError(JOIN_LINK_REQUIRED, 409);
   }
   if (error instanceof AuthError && error.status === 404) {
     return new AuthError(join

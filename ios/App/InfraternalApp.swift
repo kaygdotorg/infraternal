@@ -596,7 +596,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             guard let link = URL(string: approval.approvalUrl) else { throw JoinFlowError.badURL }
             status = "Waiting for approval"
             detail = "This iPhone connects to your mesh after the approval."
-            waiting = WaitingApproval(link: link, words: approval.matchWords)
+            waiting = WaitingApproval(link: link)
             phase = phase.next("join.approval", "expires in \(approval.expiresInSeconds) s")
 
             var polls = 0
@@ -1648,33 +1648,16 @@ private struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
-/// The match words of a waiting request and the three ways to approve it: on
-/// this device, by sending the link, or by showing its QR code to another one.
+/// The three ways to approve a waiting request: on this device, by sending the
+/// link, or by showing its QR code to another one.
 private struct ApprovalSections: View {
     /// The request that waits.
     let waiting: WaitingApproval
     /// Opens the approval page on this device.
     let approveHere: () -> Void
 
-    /// Words first, because they are what the person compares.
+    /// The ways to approve, in one section.
     var body: some View {
-        Section {
-            // One word to a line, so no screen width breaks the row unevenly.
-            VStack(spacing: 4) {
-                ForEach(Array(waiting.words.enumerated()), id: \.offset) { _, word in
-                    Text(word)
-                }
-            }
-            .canvasFont(.title3, semibold: true)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 4)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Match words: \(waiting.words.joined(separator: ", "))")
-        } header: {
-            SectionHeading("Match words")
-        } footer: {
-            Text("Approve only if the approval page shows these words.")
-        }
         Section {
             Button(action: approveHere) {
                 Label("Approve on this device", systemImage: "person.badge.key")

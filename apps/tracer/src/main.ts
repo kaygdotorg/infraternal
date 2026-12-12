@@ -1,6 +1,7 @@
 /** Starts auth and the terminal, keeping the terminal bundle off the unauthenticated path. */
 import { AuthError, serverUnreachable, checkStatus, checkSession, countDownToRetry, recoveryAuth, isApprovalName, type AuthSession, type AuthStatus } from "./auth";
 import { readApprovalLink, type ApprovalKind, type ApprovalLink } from "./approval-link";
+import { takeJoinLink } from "./join-link";
 import { registerSignOut } from "./sign-out";
 import { registerOfflineShell } from "./offline-cache";
 import { offlineReason, offlineSentence } from "../../../packages/ui/src/offline-reason";
@@ -557,10 +558,20 @@ async function approveAfterSignIn(open: () => void): Promise<void> {
   open();
 }
 
-/** Shows the request and requires a separate, user-initiated fresh passkey tap to approve it. */
+/**
+ * Shows the request and requires a separate, user-initiated fresh passkey tap to approve it. A host's join-link secret
+ * is handed to the screen once and dropped from the page's link, so a second showing never reuses it.
+ */
 async function showDeviceApproval(kind: ApprovalKind, code?: string, error?: string, listed?: boolean): Promise<void> {
   authLight();
   document.documentElement.removeAttribute("data-ui-font");
+  let link: import("./device-approval.on-demand").JoinLinkSecret | undefined;
+  if (deviceApprovalLink && "code" in deviceApprovalLink && deviceApprovalLink.secret) {
+    const { secret } = deviceApprovalLink;
+    deviceApprovalLink = { code: deviceApprovalLink.code, kind: deviceApprovalLink.kind };
+    if (activeUserId) link = { secret };
+    else secret.fill(0);
+  }
   try {
     const { mountDeviceApproval } = await onDemand(() => import("./device-approval.on-demand"));
     await mountDeviceApproval(app, kind, code ?? null, error, {
@@ -571,8 +582,9 @@ async function showDeviceApproval(kind: ApprovalKind, code?: string, error?: str
         deviceApprovalComplete = undefined;
         void showTerminal(undefined, true);
       },
-    }, listed);
+    }, listed, link);
   } catch {
+    link?.secret.fill(0);
     renderUnavailable("Could not load device sign-in. Check your connection and reopen the link.");
     return;
   }
@@ -598,6 +610,22 @@ async function showDeviceApprovalSuccess(): Promise<void> {
  * request. A link that cannot be cleared is refused: a code left in the bar would sit in history and screenshots.
  */
 function consumeDeviceApprovalLink(): ApprovalLink {
+  // A host's join link carries its secret as `k` (contracts/join-link.md §3). It is parsed exactly, the secret kept only
+  // as bytes, and the address replaced, all before any request. A phone's `#join=<code>` has no `k` and keeps the
+  // older reading below.
+  if (/(^#|&)k=/i.test(location.hash)) {
+    let joinLink: ReturnType<typeof takeJoinLink>;
+    try {
+      joinLink = takeJoinLink(location, history);
+    } catch {
+      return { error: "Couldn't clear this link from the address bar. Close this page and open the link again.", kind: "join_machine" };
+    }
+    if (!joinLink || "error" in joinLink) return { error: joinLink?.error ?? "", kind: "join_machine" };
+    const { secret } = joinLink;
+    // Leaving the page drops the secret: a sign-in that had to navigate away starts from the host again.
+    addEventListener("pagehide", () => secret.fill(0), { once: true });
+    return { code: joinLink.userCode, kind: "join_machine", secret };
+  }
   const { link, cleaned } = readApprovalLink(location);
   if (cleaned === undefined) return link;
   try {

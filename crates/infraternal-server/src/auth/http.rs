@@ -344,6 +344,8 @@ struct PeopleRole {
     id: String,
     role: super::people::Role,
 }
+/// A device-start body: a CLI sign-in, a phone's join, or a host's join with its join-link
+/// start fields (`link`, contracts/join-link.md §7 step 1.3).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeviceStart {
@@ -358,6 +360,17 @@ struct DeviceStart {
     lifetime_seconds: Option<i64>,
     #[serde(default)]
     request: Option<super::devices::JoinMachineRequest>,
+    /// The join link's offer, identity key and `tag_machine`, for a host (D498 §7 step 1.3).
+    #[serde(default)]
+    link: Option<infraternal_sign_in::join_link::LinkStart>,
+}
+/// The approver asks where its join-link request stands.
+#[cfg(feature = "remote")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkStatusRequest {
+    /// The user code from the link.
+    code: String,
 }
 /// One approval request, named by its code or by its entry in the waiting list.
 #[derive(Deserialize)]
@@ -777,6 +790,18 @@ async fn dispatch(
             Json(json!({"error":"enrollment unavailable"})),
         )
             .into_response(),
+        // 409: the request exists but carries no join link; the page shows how to approve it.
+        Err(Error::LinkRequired) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"scan the code on the host's screen to approve","code":"join_link_required"})),
+        )
+            .into_response(),
+        // 409: the answer the host holds went stale; it keeps waiting on link-wait (§7 step 5.3).
+        Err(Error::LinkStale) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"the roster moved on; wait for a newer answer","code":"join_link_stale"})),
+        )
+            .into_response(),
         Err(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error":"auth unavailable"})),
@@ -784,6 +809,17 @@ async fn dispatch(
             .into_response(),
     };
     refresh_session_cookie(&state.auth, &action, &headers, response).await
+}
+
+/// A `Prefer: wait=10` header asks a join-link read to wait up to 10 seconds for a change,
+/// as `device-redeem` does. Nothing else is honoured.
+#[cfg(feature = "remote")]
+fn wait_preference(headers: &HeaderMap) -> Option<std::time::Duration> {
+    headers
+        .get("prefer")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(',').any(|value| value.trim() == "wait=10"))
+        .then(|| std::time::Duration::from_secs(10))
 }
 
 /// Whether this server can sign a machine certificate now: locked only when
@@ -1380,13 +1416,19 @@ async fn execute(
         }
         "device-start" => {
             let b: DeviceStart = body(value)?;
-            match (b.kind.as_deref(), b.scopes, b.request, b.lifetime_seconds) {
-                (None | Some("sign_in"), Some(scopes), None, lifetime) => {
+            match (
+                b.kind.as_deref(),
+                b.scopes,
+                b.request,
+                b.lifetime_seconds,
+                b.link,
+            ) {
+                (None | Some("sign_in"), Some(scopes), None, lifetime, None) => {
                     auth.device_start_for(&b.device, scopes, lifetime, source, now)
                         .await?
                 }
-                (Some("join_machine"), None, Some(request), None) => {
-                    auth.device_join_start(&b.device, request, source, now)
+                (Some("join_machine"), None, Some(request), None, link) => {
+                    auth.device_join_start(&b.device, request, link.as_ref(), source, now)
                         .await?
                 }
                 _ => return Err(Error::Invalid),
@@ -1421,6 +1463,44 @@ async fn execute(
             )
             .await?;
             json!({"ok":true})
+        }
+        // The join link (D498 §7). The approver sends its answer and reads its status
+        // with its session; the host waits, fetches the checkpoint and sends its proof with
+        // its poll token, like `device-redeem`.
+        #[cfg(feature = "remote")]
+        "link-propose" => {
+            let b: super::join_link::LinkPropose = body(value)?;
+            auth.link_propose(cookie(headers)?, b, now).await?
+        }
+        #[cfg(feature = "remote")]
+        "link-status" => {
+            let b: LinkStatusRequest = body(value)?;
+            auth.link_status(cookie(headers)?, &b.code, now, wait_preference(headers))
+                .await?
+        }
+        #[cfg(feature = "remote")]
+        "link-wait" => {
+            let b: infraternal_sign_in::join_link::LinkWaitRequest = body(value)?;
+            serde_json::to_value(
+                auth.link_wait(&b.token, b.after, now, wait_preference(headers))
+                    .await?,
+            )?
+        }
+        #[cfg(feature = "remote")]
+        "link-checkpoint" => {
+            use base64::Engine as _;
+            let b: infraternal_sign_in::join_link::LinkCheckpointRequest = body(value)?;
+            serde_json::to_value(infraternal_sign_in::join_link::LinkCheckpoint {
+                checkpoint: super::B64.encode(auth.link_checkpoint(&b.token, &b.pin, now).await?),
+            })?
+        }
+        #[cfg(feature = "remote")]
+        "link-subject" => {
+            let b: infraternal_sign_in::join_link::LinkSubjectRequest = body(value)?;
+            serde_json::to_value(
+                auth.link_subject(&b.token, b.seq, &b.subject_sig, now)
+                    .await?,
+            )?
         }
         "device-redeem" => {
             let b: Token = body(value)?;
@@ -1816,6 +1896,9 @@ async fn redeem_machine_join(
                 .into_response());
         }
     };
+    // The host has its certificate: its join-link relay, if it joined by link, keeps only the
+    // outcome for the approver's next read.
+    auth.link_forget(token, now).await;
     let mut response = Json(invitation).into_response();
     if allow_retirement {
         response.headers_mut().insert(
@@ -1876,6 +1959,9 @@ async fn ingress(
             "device-start"
                 | "device-redeem"
                 | "machine-join"
+                | "link-wait"
+                | "link-checkpoint"
+                | "link-subject"
                 | "people-command-start"
                 | "people-command-result"
                 | "proxy-grant-start"
@@ -1906,7 +1992,15 @@ async fn ingress(
     // spend it and refuse every other `up` and sign-in (#263, J122 P2). They are
     // limited per source network by the runtime's source admission, and the
     // state they create is bounded by the pending-approval caps instead.
-    if matches!(action, "device-start" | "device-redeem" | "machine-join") {
+    if matches!(
+        action,
+        "device-start"
+            | "device-redeem"
+            | "machine-join"
+            | "link-wait"
+            | "link-checkpoint"
+            | "link-subject"
+    ) {
         return Ok(());
     }
     // Browser actions are budgeted per enclosing network (IPv6 /48, IPv4

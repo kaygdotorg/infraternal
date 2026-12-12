@@ -86,10 +86,10 @@ fn revoked_setup_policy_refuses_keeper_and_peer_claims() {
             accepted_at: 1_001,
             record: next.record.clone(),
         }),
-        admin_id: None,
+        approver: None,
         keeper_id: fx.keeper.delegation_id,
         subject_sig: Some(next.proof),
-        admin_sig: None,
+        approver_sig: None,
         keeper_sig: None,
     };
     assert!(matches!(
@@ -402,6 +402,73 @@ fn ephemeral_removal_stays_with_its_policy_and_continuous_offline_window() {
         .set(clock.monotonic.get() + Duration::from_secs(5));
     assert!(keeper.process_due_setup_removal(&clock).unwrap());
     assert!(keeper.next_setup_removal().is_none());
+}
+
+/// A setup host reinstalled while offline gets a fresh offline window when
+/// its key is replaced, so the removal timer started for the old install
+/// cannot retire the new one before it first connects (review of
+/// a4855b5c7f). A host that then stays offline for a full window is still
+/// removed, and the removal retires the new key too.
+#[test]
+fn a_key_replacement_restarts_the_offline_window() {
+    let (fx, mut keeper, _dir) = keeper();
+    let start = Instant::now();
+    let clock = PresenceClock {
+        wall: Cell::new(1_000),
+        monotonic: Cell::new(start),
+    };
+    let window = std::num::NonZeroU32::new(600);
+    let (policy, secret) =
+        issue_policy_with_window(&fx, &mut keeper, (500, 1_100), 1, vec![], window);
+    let host = claim(&fx, policy, vec![]);
+    let id = host.record.installation_id;
+    keeper.claim_setup_use(&host, &secret, &clock).unwrap();
+    keeper.observe_setup_offline(id, &clock).unwrap();
+
+    clock.wall.set(1_598);
+    clock.monotonic.set(start + Duration::from_secs(598));
+    let (fresh, fresh_secret) = machine(vec![]);
+    let op = Operation::ReplaceMachineKey(infraternal_roster::MachineKeyReplacement {
+        installation_id: id,
+        identity_key: fresh.identity_key.clone(),
+        wireguard_key: None,
+    });
+    let proof = prove_possession(&fx.deployment, &op, &fresh_secret).unwrap();
+    let proposal = propose(&keeper.view(), op, &fx.admin, Some(proof)).unwrap();
+    keeper.order(&proposal.to_bytes(), &clock).unwrap();
+
+    clock.wall.set(1_700);
+    clock.monotonic.set(start + Duration::from_secs(700));
+    assert!(!keeper.process_due_setup_removal(&clock).unwrap());
+    assert!(
+        keeper
+            .remove_offline_setup_machine(policy, id, &clock)
+            .is_err()
+    );
+    assert!(keeper.view().authorizes(&id, &fresh.identity_key));
+
+    clock.wall.set(2_200);
+    clock.monotonic.set(start + Duration::from_secs(1_198));
+    keeper
+        .remove_offline_setup_machine(policy, id, &clock)
+        .unwrap();
+    let view = keeper.view();
+    assert!(view.is_retired(&id));
+    let mut peer = fx.verifier();
+    for bytes in keeper.changes_after(0).unwrap() {
+        assert_eq!(peer.offer(&bytes).unwrap(), Offer::Applied);
+    }
+    let (bytes, pin) = peer.checkpoint();
+    let reloaded = Verifier::from_checkpoint(&bytes, &pin).unwrap();
+    let (mut again, _) = machine(vec![]);
+    again.identity_key = fresh.identity_key;
+    again.wireguard_key = None;
+    let op = Operation::AddMachine(again);
+    let proof = prove_possession(&fx.deployment, &op, &fresh_secret).unwrap();
+    assert!(matches!(
+        propose(&reloaded.view(), op, &fx.admin, Some(proof)),
+        Err(RosterError::Refused(_))
+    ));
 }
 
 /// A claim with a valid possession proof for a fresh machine.

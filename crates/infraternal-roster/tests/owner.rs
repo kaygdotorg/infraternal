@@ -1,0 +1,605 @@
+//! Owner-scoped roster records (#580, #763, R1-N (b), D496): every host names
+//! the account that owns it, and every person who may sign for their own
+//! hosts has one signing key in the roster.
+//!
+//! Admins add and remove person keys. A person key signs only changes to
+//! the hosts its account owns: adding one, removing one (kayg F1,
+//! 2026-12-09) and, in a later commit, replacing its key.
+
+#![allow(clippy::unwrap_used)]
+
+/// Shared fixtures: a one-admin genesis, machine keys and keeper signing.
+mod common;
+
+use common::{Fixture, add_machine_change, junk_signature, machine, order, plain_change};
+use infraternal_roster::object::{Approver, contexts, possession_statement};
+use infraternal_roster::{
+    AccountId, Checkpoint, DecodeError, Delta, LocalAdminKey, LocalPersonKey, Offer, Operation,
+    PersonSigner, RosterError, RosterState, Verifier, propose, propose_as_person, prove_possession,
+};
+
+/// An ordered `AddPerson` change for `person`, proved by the person's own key.
+fn add_person_change(fx: &Fixture, state: &RosterState, person: &LocalPersonKey) -> Vec<u8> {
+    let op = Operation::AddPerson(person.record());
+    let statement = possession_statement(&fx.deployment, &op).unwrap();
+    let proof = PersonSigner::sign(person, contexts::PERSON_POSSESSION, &statement.0).unwrap();
+    order(
+        propose(state, op, &fx.admin, Some(proof)).unwrap(),
+        &fx.keeper,
+    )
+}
+
+/// A host's owner travels with it through a change and a checkpoint.
+#[test]
+fn a_host_keeps_its_owner_through_a_change_and_a_checkpoint() {
+    let fx = Fixture::new();
+    let mut verifier = fx.verifier();
+    let owner = AccountId::random().unwrap();
+    let (mut record, secret) = machine(vec![]);
+    record.owner = owner;
+    let change = add_machine_change(&fx, &verifier.view(), &record, &secret);
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+    assert_eq!(
+        verifier
+            .view()
+            .machine(&record.installation_id)
+            .unwrap()
+            .owner,
+        owner
+    );
+
+    let (bytes, pin) = verifier.checkpoint();
+    let reloaded = Verifier::from_checkpoint(&bytes, &pin).unwrap();
+    assert_eq!(
+        reloaded
+            .view()
+            .machine(&record.installation_id)
+            .unwrap()
+            .owner,
+        owner
+    );
+}
+
+/// An admin adds a person's key with the key's own possession proof; the
+/// key then shows in the roster and survives a checkpoint.
+#[test]
+fn an_admin_adds_a_person_key_that_proves_itself() {
+    let fx = Fixture::new();
+    let mut verifier = fx.verifier();
+    let account = AccountId::random().unwrap();
+    let person = LocalPersonKey::generate(account).unwrap();
+    let change = add_person_change(&fx, &verifier.view(), &person);
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+    assert_eq!(
+        verifier.view().person(&account).unwrap().key,
+        PersonSigner::public_key(&person)
+    );
+
+    let (bytes, pin) = verifier.checkpoint();
+    let reloaded = Verifier::from_checkpoint(&bytes, &pin).unwrap();
+    assert_eq!(
+        reloaded.view().person(&account),
+        verifier.view().person(&account)
+    );
+    assert_eq!(reloaded.view().people().count(), 1);
+}
+
+/// A person key whose possession proof does not verify is refused.
+#[test]
+fn a_person_key_without_its_own_proof_is_refused() {
+    let fx = Fixture::new();
+    let verifier = fx.verifier();
+    let person = LocalPersonKey::generate(AccountId::random().unwrap()).unwrap();
+    let result = propose(
+        &verifier.view(),
+        Operation::AddPerson(person.record()),
+        &fx.admin,
+        Some(junk_signature()),
+    );
+    assert!(matches!(result, Err(RosterError::Signature(_))));
+}
+
+/// One key per person, and a person key may not share a half with any other
+/// live key (here the admin's).
+#[test]
+fn one_key_per_person_and_no_shared_keys() {
+    let fx = Fixture::new();
+    let mut verifier = fx.verifier();
+    let account = AccountId::random().unwrap();
+    let person = LocalPersonKey::generate(account).unwrap();
+    let change = add_person_change(&fx, &verifier.view(), &person);
+    verifier.offer(&change).unwrap();
+
+    let second = LocalPersonKey::generate(account).unwrap();
+    let op = Operation::AddPerson(second.record());
+    let statement = possession_statement(&fx.deployment, &op).unwrap();
+    let proof = PersonSigner::sign(&second, contexts::PERSON_POSSESSION, &statement.0).unwrap();
+    assert!(matches!(
+        propose(&verifier.view(), op, &fx.admin, Some(proof)),
+        Err(RosterError::Refused(_))
+    ));
+
+    // The admin's own key, offered as a person key for another account.
+    let mut borrowed = second.record();
+    borrowed.account_id = AccountId::random().unwrap();
+    borrowed.key = infraternal_roster::AdminSigner::public_key(&fx.admin);
+    let op = Operation::AddPerson(borrowed);
+    let statement = possession_statement(&fx.deployment, &op).unwrap();
+    let proof =
+        infraternal_roster::AdminSigner::sign(&fx.admin, contexts::PERSON_POSSESSION, &statement.0)
+            .unwrap();
+    assert!(matches!(
+        propose(&verifier.view(), op, &fx.admin, Some(proof)),
+        Err(RosterError::Refused(_))
+    ));
+}
+
+/// Removing a person retires their key for good; the account may come back
+/// later only with a new key.
+#[test]
+fn a_removed_person_key_never_returns() {
+    let fx = Fixture::new();
+    let mut verifier = fx.verifier();
+    let account = AccountId::random().unwrap();
+    let person = LocalPersonKey::generate(account).unwrap();
+    verifier
+        .offer(&add_person_change(&fx, &verifier.view(), &person))
+        .unwrap();
+    let change = plain_change(&fx, &verifier.view(), Operation::RemovePerson(account));
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+    assert!(verifier.view().person(&account).is_none());
+
+    let op = Operation::AddPerson(person.record());
+    let statement = possession_statement(&fx.deployment, &op).unwrap();
+    let proof = PersonSigner::sign(&person, contexts::PERSON_POSSESSION, &statement.0).unwrap();
+    assert!(matches!(
+        propose(&verifier.view(), op, &fx.admin, Some(proof)),
+        Err(RosterError::Refused(_))
+    ));
+
+    // The retired key stays retired after a checkpoint reload.
+    let (bytes, pin) = verifier.checkpoint();
+    let mut reloaded = Verifier::from_checkpoint(&bytes, &pin).unwrap();
+    let op = Operation::AddPerson(person.record());
+    let proof = PersonSigner::sign(
+        &person,
+        contexts::PERSON_POSSESSION,
+        &possession_statement(&fx.deployment, &op).unwrap().0,
+    )
+    .unwrap();
+    assert!(propose(&reloaded.view(), op, &fx.admin, Some(proof)).is_err());
+
+    let fresh = LocalPersonKey::generate(account).unwrap();
+    let change = add_person_change(&fx, &reloaded.view(), &fresh);
+    assert_eq!(reloaded.offer(&change).unwrap(), Offer::Applied);
+
+    // Removing a person who is not in the roster is refused.
+    assert!(matches!(
+        propose(
+            &reloaded.view(),
+            Operation::RemovePerson(AccountId::random().unwrap()),
+            &fx.admin,
+            None
+        ),
+        Err(RosterError::Refused(_))
+    ));
+}
+
+/// Removing an account removes its person key along with its admin keys,
+/// and an account with neither is refused.
+#[test]
+fn removing_an_account_removes_its_person_key() {
+    let fx = Fixture::new();
+    let mut verifier = fx.verifier();
+    let account = AccountId::random().unwrap();
+    let person = LocalPersonKey::generate(account).unwrap();
+    verifier
+        .offer(&add_person_change(&fx, &verifier.view(), &person))
+        .unwrap();
+    let change = plain_change(&fx, &verifier.view(), Operation::RemoveAccount(account));
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+    assert!(verifier.view().person(&account).is_none());
+
+    assert!(matches!(
+        propose(
+            &verifier.view(),
+            Operation::RemoveAccount(account),
+            &fx.admin,
+            None
+        ),
+        Err(RosterError::Refused(_))
+    ));
+}
+
+/// Objects of the previous roster format are refused outright: there is no
+/// compatibility path (D433).
+#[test]
+fn the_previous_format_is_refused() {
+    let fx = Fixture::new();
+    let mut old = fx.genesis.clone();
+    old[..4].copy_from_slice(b"IFR1");
+    assert!(matches!(
+        Verifier::from_genesis(&old, &fx.pin),
+        Err(RosterError::Decode(DecodeError::WrongFormat))
+    ));
+    let (bytes, pin) = fx.verifier().checkpoint();
+    let mut old = bytes.clone();
+    old[..4].copy_from_slice(b"IFR1");
+    assert!(Checkpoint::verify(&old, &pin).is_err());
+}
+
+/// A second admin's account can also hold a person key: the two key kinds
+/// are separate records, and the person key is not the admin key.
+#[test]
+fn an_admin_account_can_also_have_a_person_key() {
+    let fx = Fixture::new();
+    let mut verifier = fx.verifier();
+    let admin_account = fx.admin.record().account_id;
+    let person = LocalPersonKey::generate(admin_account).unwrap();
+    verifier
+        .offer(&add_person_change(&fx, &verifier.view(), &person))
+        .unwrap();
+    assert!(verifier.view().person(&admin_account).is_some());
+    let other_admin = LocalAdminKey::generate(admin_account).unwrap();
+    assert_ne!(
+        verifier.view().person(&admin_account).unwrap().key,
+        infraternal_roster::AdminSigner::public_key(&other_admin)
+    );
+}
+
+/// A host record for `owner` with fresh keys, and its secret. Like any host
+/// a person adds, it has no tags and no mesh addresses: only an admin
+/// assigns those.
+fn host_of(
+    owner: AccountId,
+) -> (
+    infraternal_roster::MachineRecord,
+    infraternal_sig::SecretKey,
+) {
+    let (mut record, secret) = machine(vec![]);
+    record.owner = owner;
+    record.mesh_v4 = None;
+    record.mesh_v6 = None;
+    (record, secret)
+}
+
+/// A roster with one person key for a fresh account, and that key.
+fn with_person(fx: &Fixture) -> (Verifier, LocalPersonKey) {
+    let mut verifier = fx.verifier();
+    let person = LocalPersonKey::generate(AccountId::random().unwrap()).unwrap();
+    let change = add_person_change(fx, &verifier.view(), &person);
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+    (verifier, person)
+}
+
+/// A person adds a host to their own account and removes it again, with no
+/// admin involved; the keeper still orders both changes.
+#[test]
+fn a_person_adds_and_removes_their_own_host() {
+    let fx = Fixture::new();
+    let (mut verifier, person) = with_person(&fx);
+    let (record, secret) = host_of(person.account_id());
+    let op = Operation::AddMachine(record.clone());
+    let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+    let proposal = propose_as_person(&verifier.view(), op, &person, Some(proof)).unwrap();
+    assert_eq!(
+        proposal.approver,
+        Some(Approver::Person(person.account_id()))
+    );
+    assert_eq!(
+        verifier.offer(&order(proposal, &fx.keeper)).unwrap(),
+        Offer::Applied
+    );
+    assert!(verifier.view().machine(&record.installation_id).is_some());
+
+    let remove = Operation::RemoveMachine(record.installation_id);
+    let proposal = propose_as_person(&verifier.view(), remove, &person, None).unwrap();
+    assert_eq!(
+        verifier.offer(&order(proposal, &fx.keeper)).unwrap(),
+        Offer::Applied
+    );
+    assert!(verifier.view().is_retired(&record.installation_id));
+}
+
+/// A person can neither add a host for another account nor remove a host
+/// that another account owns, even one an admin added.
+#[test]
+fn a_person_never_signs_for_another_accounts_host() {
+    let fx = Fixture::new();
+    let (mut verifier, person) = with_person(&fx);
+    let (theirs, secret) = host_of(AccountId::random().unwrap());
+    let op = Operation::AddMachine(theirs.clone());
+    let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+    assert!(matches!(
+        propose_as_person(&verifier.view(), op, &person, Some(proof)),
+        Err(RosterError::Refused(_))
+    ));
+
+    let change = add_machine_change(&fx, &verifier.view(), &theirs, &secret);
+    verifier.offer(&change).unwrap();
+    assert!(matches!(
+        propose_as_person(
+            &verifier.view(),
+            Operation::RemoveMachine(theirs.installation_id),
+            &person,
+            None
+        ),
+        Err(RosterError::Refused(_))
+    ));
+}
+
+/// Only an admin adds or removes people, admins, delegations or join keys:
+/// a person key never widens who may sign.
+#[test]
+fn a_person_signs_nothing_but_their_own_hosts() {
+    let fx = Fixture::new();
+    let (verifier, person) = with_person(&fx);
+    let view = verifier.view();
+    let other = LocalPersonKey::generate(AccountId::random().unwrap()).unwrap();
+    for op in [
+        Operation::AddPerson(other.record()),
+        Operation::RemovePerson(person.account_id()),
+        Operation::RemoveAccount(person.account_id()),
+        Operation::AddAdmin(
+            LocalAdminKey::generate(person.account_id())
+                .unwrap()
+                .record(),
+        ),
+        Operation::RemoveAdmin(fx.admin.record().admin_id),
+    ] {
+        assert!(op.needs_approver());
+        assert!(!op.person_may_sign(), "{op:?}");
+        assert!(matches!(
+            propose_as_person(&view, op, &person, Some(junk_signature())),
+            Err(RosterError::Refused(_))
+        ));
+    }
+}
+
+/// A verifier refuses a hand-built change where a person approves an
+/// admin-only operation, even with a valid person signature: the rule lives
+/// in the shared check, not only in `propose_as_person`.
+#[test]
+fn a_verifier_refuses_a_person_signature_on_an_admin_operation() {
+    let fx = Fixture::new();
+    let (mut verifier, person) = with_person(&fx);
+    let view = verifier.view();
+    let mut delta = propose(
+        &view,
+        Operation::RemovePerson(person.account_id()),
+        &fx.admin,
+        None,
+    )
+    .unwrap();
+    delta.approver = Some(Approver::Person(person.account_id()));
+    let digest = delta.digest();
+    delta.approver_sig =
+        Some(PersonSigner::sign(&person, contexts::PERSON_CHANGE, &digest.0).unwrap());
+    assert!(matches!(
+        verifier.offer(&order(delta, &fx.keeper)),
+        Err(RosterError::Refused(_))
+    ));
+}
+
+/// Person and admin approvals use separate signature contexts: a person's
+/// signature made under the admin context, or an admin's under the person
+/// context, never verifies.
+#[test]
+fn person_and_admin_approvals_never_cross() {
+    let fx = Fixture::new();
+    let (mut verifier, person) = with_person(&fx);
+    let (record, secret) = host_of(person.account_id());
+    let op = Operation::AddMachine(record);
+    let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+    let mut delta =
+        propose_as_person(&verifier.view(), op.clone(), &person, Some(proof.clone())).unwrap();
+    let digest = delta.digest();
+    delta.approver_sig = Some(PersonSigner::sign(&person, contexts::CHANGE, &digest.0).unwrap());
+    assert!(matches!(
+        verifier.offer(&order(delta, &fx.keeper)),
+        Err(RosterError::Signature(_))
+    ));
+
+    let mut delta = propose(&verifier.view(), op, &fx.admin, Some(proof)).unwrap();
+    let digest = delta.digest();
+    delta.approver_sig = Some(
+        infraternal_roster::AdminSigner::sign(&fx.admin, contexts::PERSON_CHANGE, &digest.0)
+            .unwrap(),
+    );
+    assert!(matches!(
+        verifier.offer(&order(delta, &fx.keeper)),
+        Err(RosterError::Signature(_))
+    ));
+}
+
+/// Once an admin removes a person, that person's signature approves nothing,
+/// and the same holds after their account is removed.
+#[test]
+fn a_removed_person_approves_nothing() {
+    for removal in [Operation::RemovePerson, Operation::RemoveAccount] {
+        let fx = Fixture::new();
+        let (mut verifier, person) = with_person(&fx);
+        let (record, secret) = host_of(person.account_id());
+        let op = Operation::AddMachine(record);
+        let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+        let change = plain_change(&fx, &verifier.view(), removal(person.account_id()));
+        verifier.offer(&change).unwrap();
+
+        assert!(matches!(
+            propose_as_person(&verifier.view(), op.clone(), &person, Some(proof.clone())),
+            Err(RosterError::Signature(_))
+        ));
+        // Built by hand on the new head with the old key: still refused.
+        let mut delta = propose(&verifier.view(), op, &fx.admin, Some(proof)).unwrap();
+        delta.approver = Some(Approver::Person(person.account_id()));
+        let digest = delta.digest();
+        delta.approver_sig =
+            Some(PersonSigner::sign(&person, contexts::PERSON_CHANGE, &digest.0).unwrap());
+        assert!(matches!(
+            verifier.offer(&order(delta, &fx.keeper)),
+            Err(RosterError::Signature(_))
+        ));
+    }
+}
+
+/// An approver is part of the generation ID: swapping a person approver for
+/// another account's changes the digest, so a signature never moves between
+/// approvers.
+#[test]
+fn the_approver_is_bound_into_the_change_id() {
+    let fx = Fixture::new();
+    let (verifier, person) = with_person(&fx);
+    let (record, secret) = host_of(person.account_id());
+    let op = Operation::AddMachine(record);
+    let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+    let delta = propose_as_person(&verifier.view(), op, &person, Some(proof)).unwrap();
+    let mut moved = delta.clone();
+    moved.approver = Some(Approver::Person(AccountId::random().unwrap()));
+    assert_ne!(delta.digest(), moved.digest());
+    let mut as_admin = delta.clone();
+    as_admin.approver = Some(Approver::Admin(fx.admin.record().admin_id));
+    assert_ne!(delta.digest(), as_admin.digest());
+    // And the encoding round-trips the person approver.
+    let bytes = order(delta.clone(), &fx.keeper);
+    assert_eq!(
+        Delta::from_bytes(&bytes).unwrap().approver,
+        Some(Approver::Person(person.account_id()))
+    );
+}
+
+/// Tags are access rules, and D491 Q4 has only an admin device sign rule and
+/// tag changes; mesh addresses are assigned, never chosen by the host. So a
+/// person may add their own host only with neither (review of a4855b5c7f).
+#[test]
+fn a_person_never_sets_tags_or_mesh_addresses() {
+    let fx = Fixture::new();
+    let (verifier, person) = with_person(&fx);
+    let tagged = |record: &mut infraternal_roster::MachineRecord| {
+        record.tags = vec![infraternal_roster::TagId([7; 16])];
+    };
+    let v4 = |record: &mut infraternal_roster::MachineRecord| {
+        record.mesh_v4 = Some([100, 80, 0, 1]);
+    };
+    let v6 = |record: &mut infraternal_roster::MachineRecord| {
+        record.mesh_v6 = Some([0xfd; 16]);
+    };
+    for change in [
+        &tagged as &dyn Fn(&mut infraternal_roster::MachineRecord),
+        &v4,
+        &v6,
+    ] {
+        let (mut record, secret) = host_of(person.account_id());
+        change(&mut record);
+        let op = Operation::AddMachine(record.clone());
+        let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+        assert!(matches!(
+            propose_as_person(&verifier.view(), op.clone(), &person, Some(proof.clone())),
+            Err(RosterError::Refused(_))
+        ));
+        // An admin may still add the same record.
+        assert!(propose(&verifier.view(), op, &fx.admin, Some(proof)).is_ok());
+    }
+}
+
+/// A person key that counts its signatures, to prove a refused proposal is
+/// never put in front of the person (a passkey prompt) at all.
+struct CountingPerson {
+    /// The real key.
+    inner: LocalPersonKey,
+    /// Signatures asked for.
+    asked: std::cell::Cell<u32>,
+}
+
+impl PersonSigner for CountingPerson {
+    fn account_id(&self) -> AccountId {
+        self.inner.account_id()
+    }
+
+    fn public_key(&self) -> infraternal_roster::CompositeKey {
+        self.inner.public_key()
+    }
+
+    fn sign(
+        &self,
+        context: &str,
+        message: &[u8],
+    ) -> Result<infraternal_roster::object::RawSignature, infraternal_roster::SignError> {
+        self.asked.set(self.asked.get() + 1);
+        PersonSigner::sign(&self.inner, context, message)
+    }
+}
+
+/// A proposal the roster would refuse is never signed: not for another
+/// account's host, not with tags, not with a retired key.
+#[test]
+fn a_refused_proposal_is_never_signed() {
+    let fx = Fixture::new();
+    let (mut verifier, person) = with_person(&fx);
+    let counting = CountingPerson {
+        inner: person,
+        asked: std::cell::Cell::new(0),
+    };
+    let (theirs, secret) = host_of(AccountId::random().unwrap());
+    let op = Operation::AddMachine(theirs);
+    let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+    assert!(propose_as_person(&verifier.view(), op, &counting, Some(proof)).is_err());
+
+    let (mut tagged, secret) = host_of(counting.account_id());
+    tagged.tags = vec![infraternal_roster::TagId([7; 16])];
+    let op = Operation::AddMachine(tagged);
+    let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+    assert!(propose_as_person(&verifier.view(), op, &counting, Some(proof)).is_err());
+
+    // A host key that was removed, offered again.
+    let (record, secret) = host_of(counting.account_id());
+    let op = Operation::AddMachine(record.clone());
+    let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+    let change = order(
+        propose_as_person(&verifier.view(), op.clone(), &counting, Some(proof.clone())).unwrap(),
+        &fx.keeper,
+    );
+    verifier.offer(&change).unwrap();
+    let removal = propose_as_person(
+        &verifier.view(),
+        Operation::RemoveMachine(record.installation_id),
+        &counting,
+        None,
+    )
+    .unwrap();
+    verifier.offer(&order(removal, &fx.keeper)).unwrap();
+    let before = counting.asked.get();
+    assert!(propose_as_person(&verifier.view(), op, &counting, Some(proof)).is_err());
+    assert_eq!(counting.asked.get(), before);
+    assert_eq!(before, 2);
+}
+
+/// Each change a person approves is counted against that person, in the
+/// roster itself, so every peer refuses the same change at the limit. An
+/// admin's changes to the same host are not counted.
+#[test]
+fn a_persons_changes_are_counted_and_survive_a_checkpoint() {
+    let fx = Fixture::new();
+    let (mut verifier, person) = with_person(&fx);
+    let account = person.account_id();
+    assert_eq!(verifier.view().person_changes(&account), Some(0));
+    let (record, secret) = host_of(account);
+    let op = Operation::AddMachine(record.clone());
+    let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+    let change = order(
+        propose_as_person(&verifier.view(), op, &person, Some(proof)).unwrap(),
+        &fx.keeper,
+    );
+    verifier.offer(&change).unwrap();
+    assert_eq!(verifier.view().person_changes(&account), Some(1));
+    let removal = plain_change(
+        &fx,
+        &verifier.view(),
+        Operation::RemoveMachine(record.installation_id),
+    );
+    verifier.offer(&removal).unwrap();
+    assert_eq!(verifier.view().person_changes(&account), Some(1));
+    let (bytes, pin) = verifier.checkpoint();
+    let reloaded = Verifier::from_checkpoint(&bytes, &pin).unwrap();
+    assert_eq!(reloaded.view().person_changes(&account), Some(1));
+    const { assert!(infraternal_roster::limits::MAX_PERSON_HOST_CHANGES >= 256) };
+}

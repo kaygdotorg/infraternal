@@ -1,19 +1,25 @@
 //! The rules for one roster change: who may sign it and what it may do.
 //!
+//! An admin may approve every operation that needs an approver. A person's
+//! key may approve only adding, removing or replacing the key of a host its
+//! own account owns ([`check_person_scope`], R1-N (b)).
+//!
 //! Applying a change is two steps. [`check_change`] verifies the header,
-//! the admin signature, any possession proof and every operation rule
+//! the approver's signature, any possession proof and every operation rule
 //! against the parent state, without touching it. [`commit_change`] then
 //! mutates the state and cannot fail, so a refused change never leaves a
 //! half-applied state behind. The keeper countersignature is checked
 //! separately ([`check_order`]) because the keeper itself runs
 //! [`check_change`] on a proposal before it countersigns.
 
+use std::sync::Arc;
+
 use crate::error::RosterError;
 use crate::ids::{Digest, InstallationId};
 use crate::limits;
 use crate::object::{
-    Delta, OfflineSetupRemoval, Operation, SetupClaimOp, contexts, possession_context,
-    possession_statement, verify_with,
+    Approver, Delta, MachineKeyReplacement, OfflineSetupRemoval, Operation, SetupClaimOp, contexts,
+    possession_context, possession_statement, verify_with,
 };
 use crate::record::{MachineRecord, Retirement, Role};
 use crate::state::{OfflineAdmission, PolicyState, RosterState};
@@ -28,6 +34,103 @@ pub(crate) fn check_change(
     delta: &Delta,
     digest: &Digest,
 ) -> Result<(), RosterError> {
+    check_unsigned(state, delta)?;
+    check_approver_sig(state, delta, digest)
+}
+
+/// Verify a join-link proposal (contract `join-link.md` §7): every rule of
+/// [`check_change`] except the possession proof and the keeper
+/// countersignature, which do not exist yet when the host checks it.
+///
+/// Callers must have refused a possession proof or keeper signature on the
+/// proposal already (`Proposal::from_bytes` does): this function does not
+/// look at either, so it must never be the only check on a change.
+///
+/// # Errors
+///
+/// The first rule that refuses the proposal.
+pub(crate) fn check_proposal_rules(
+    state: &RosterState,
+    delta: &Delta,
+    digest: &Digest,
+) -> Result<(), RosterError> {
+    check_proposal_unsigned(state, delta)?;
+    check_approver_sig(state, delta, digest)
+}
+
+/// The rules of a join-link proposal that need no signature at all: the
+/// header, who approves and what they may approve, and the operation rules.
+/// The join-link builders run this before they ask anyone to sign.
+///
+/// # Errors
+///
+/// The first rule that refuses the proposal.
+pub(crate) fn check_proposal_unsigned(
+    state: &RosterState,
+    delta: &Delta,
+) -> Result<(), RosterError> {
+    let admin = check_header_and_approver(state, delta)?;
+    check_operation(state, &delta.op, admin)
+}
+
+/// Verify the approver's signature over the generation ID, under the
+/// approver's own context. A change with no approver passes only when the
+/// operation needs none, which [`check_header_and_approver`] checked.
+fn check_approver_sig(
+    state: &RosterState,
+    delta: &Delta,
+    digest: &Digest,
+) -> Result<(), RosterError> {
+    match (&delta.approver, &delta.approver_sig) {
+        (Some(approver), Some(sig)) => {
+            // check_header_and_approver already found the approver's key.
+            let (key, what) = match approver {
+                Approver::Admin(id) => (state.admin(id).map(|a| &a.key), "admin"),
+                Approver::Person(account) => (state.person(account).map(|p| &p.key), "person"),
+            };
+            let key = key.ok_or(RosterError::Signature("change signed by an unknown key"))?;
+            verify_with(key, approver.context(), &digest.0, sig, what)
+        }
+        (None, None) => Ok(()),
+        _ => Err(RosterError::Signature(
+            "an approver and its signature come together",
+        )),
+    }
+}
+
+/// Every rule of `delta` except the approver's and the keeper's
+/// signatures: the header, who approves and what they may approve, the
+/// possession proof and the operation rules. The builders run this before
+/// they ask anyone to sign, so a refused change is never put in front of a
+/// person or an admin at all.
+///
+/// # Errors
+///
+/// The first rule that refuses the change.
+pub(crate) fn check_unsigned(state: &RosterState, delta: &Delta) -> Result<(), RosterError> {
+    let admin = check_header_and_approver(state, delta)?;
+    if let (Some(statement), Some(context)) = (
+        possession_statement(&state.deployment, &delta.op),
+        possession_context(&delta.op),
+    ) {
+        let key = subject_key(&delta.op);
+        let sig = delta
+            .subject_sig
+            .as_ref()
+            .ok_or(RosterError::Signature("missing possession proof"))?;
+        verify_with(key, context, &statement.0, sig, "possession")?;
+    }
+    check_operation(state, &delta.op, admin)
+}
+
+/// The header rules (deployment, generation, parent, current keeper) and
+/// the approver rules (an approver exactly when the operation needs one, a
+/// known key, and a person only within their own hosts). Returns the admin
+/// who approves, when it is an admin, for the setup policy issuer rule.
+fn check_header_and_approver<'d>(
+    state: &RosterState,
+    delta: &'d Delta,
+) -> Result<Option<&'d crate::ids::AdminId>, RosterError> {
     let header = &delta.header;
     if header.deployment != state.deployment {
         return Err(RosterError::WrongDeployment);
@@ -46,27 +149,82 @@ pub(crate) fn check_change(
             "change names a keeper that is not current",
         ));
     }
-    if let (Some(admin_id), Some(sig)) = (&delta.admin_id, &delta.admin_sig) {
-        let admin = state
-            .admin(admin_id)
-            .ok_or(RosterError::Signature("change signed by an unknown admin"))?;
-        verify_with(&admin.key, contexts::CHANGE, &digest.0, sig, "admin")?;
+    // Fail closed: an approver exactly when the operation needs one.
+    match (&delta.approver, delta.op.needs_approver()) {
+        (Some(Approver::Admin(id)), true) => {
+            state
+                .admin(id)
+                .ok_or(RosterError::Signature("change signed by an unknown admin"))?;
+            Ok(Some(id))
+        }
+        (Some(Approver::Person(account)), true) => {
+            state
+                .person(account)
+                .ok_or(RosterError::Signature("change signed by an unknown person"))?;
+            check_person_scope(state, &delta.op, account)?;
+            Ok(None)
+        }
+        (None, false) => Ok(None),
+        _ => Err(RosterError::Signature(
+            "the approver does not match the operation",
+        )),
     }
-    if let Some(statement) = possession_statement(&state.deployment, &delta.op) {
-        let key = subject_key(&delta.op);
-        let sig = delta
-            .subject_sig
-            .as_ref()
-            .ok_or(RosterError::Signature("missing possession proof"))?;
-        verify_with(
-            key,
-            possession_context(&delta.op),
-            &statement.0,
-            sig,
-            "possession",
-        )?;
+}
+
+/// Check that a person approves only a change to a host their own account
+/// owns (R1-N (b)): adding a host owned by them, or removing or replacing
+/// the key of one of theirs, within their change allowance. Every other
+/// operation needs an admin.
+///
+/// A host a person adds carries no tags and no mesh addresses. Tags are
+/// access rules, which only an admin device signs (D491 Q4); mesh
+/// addresses are assigned, never chosen by the host (a setup claim may not
+/// carry them either).
+fn check_person_scope(
+    state: &RosterState,
+    op: &Operation,
+    account: &crate::ids::AccountId,
+) -> Result<(), RosterError> {
+    let owner = match op {
+        Operation::AddMachine(record) => {
+            if !record.tags.is_empty() {
+                return Err(RosterError::Refused("only an admin assigns tags"));
+            }
+            if record.mesh_v4.is_some() || record.mesh_v6.is_some() {
+                return Err(RosterError::Refused("only an admin assigns mesh addresses"));
+            }
+            record.owner
+        }
+        Operation::RemoveMachine(id)
+        | Operation::ReplaceMachineKey(MachineKeyReplacement {
+            installation_id: id,
+            ..
+        }) => {
+            state
+                .machine(id)
+                .ok_or(RosterError::Refused("host is not in the roster"))?
+                .owner
+        }
+        _ => {
+            return Err(RosterError::Refused(
+                "a person's key approves only changes to their own hosts",
+            ));
+        }
+    };
+    if owner != *account {
+        return Err(RosterError::Refused(
+            "a person's key approves only changes to their own hosts",
+        ));
     }
-    check_operation(state, &delta.op, delta.admin_id.as_ref())
+    if state
+        .person_changes(account)
+        .is_some_and(|n| n >= limits::MAX_PERSON_HOST_CHANGES)
+    {
+        return Err(RosterError::OverLimit(
+            "host changes by this person; an admin can renew their key",
+        ));
+    }
+    Ok(())
 }
 
 /// Verify the keeper countersignature on a change already checked.
@@ -98,6 +256,10 @@ fn subject_key(op: &Operation) -> &crate::record::CompositeKey {
         Operation::AddMachine(record) => &record.identity_key,
         Operation::ClaimSetupUse(claim) => &claim.record.identity_key,
         Operation::AddAdmin(record) => &record.key,
+        Operation::AddPerson(crate::record::PersonRecord { key, .. })
+        | Operation::ReplaceMachineKey(MachineKeyReplacement {
+            identity_key: key, ..
+        }) => key,
         Operation::SetDelegation(delegation) => &delegation.key,
         // check_change only asks for operations that add a key.
         _ => unreachable!("possession proof requested for an operation without a new key"),
@@ -145,11 +307,39 @@ fn check_operation(
                 .values()
                 .filter(|a| a.account_id == *account)
                 .count();
+            if removed == 0 && state.person(account).is_none() {
+                return Err(RosterError::Refused("account has no admin or person keys"));
+            }
             if removed == 0 {
-                return Err(RosterError::Refused("account has no admin keys"));
+                return Ok(());
             }
             check_admins_remain(state, removed)
         }
+        Operation::AddPerson(record) => {
+            if state.person(&record.account_id).is_some() {
+                return Err(RosterError::Refused(
+                    "account already has a person key; remove it first",
+                ));
+            }
+            if state.people.len() >= limits::MAX_PEOPLE {
+                return Err(RosterError::OverLimit("people"));
+            }
+            if !state.signing_key_room() {
+                return Err(RosterError::OverLimit("retired signing keys"));
+            }
+            record.key.parse()?;
+            if state.key_in_use(&record.key) {
+                return Err(RosterError::Refused("person key is in use or retired"));
+            }
+            Ok(())
+        }
+        Operation::RemovePerson(account) => {
+            if state.person(account).is_none() {
+                return Err(RosterError::Refused("person is not in the roster"));
+            }
+            Ok(())
+        }
+        Operation::ReplaceMachineKey(replacement) => check_key_replacement(state, replacement),
         Operation::SetDelegation(delegation) => check_delegation(state, delegation),
         Operation::WithdrawDelegation(id) => match state.delegations.get(id) {
             None => Err(RosterError::Refused("delegation is not in the roster")),
@@ -239,7 +429,10 @@ fn check_admins_remain(state: &RosterState, removing: usize) -> Result<(), Roste
 }
 
 /// Check a machine about to be admitted, by an admin or a setup claim.
-fn check_new_machine(state: &RosterState, record: &MachineRecord) -> Result<(), RosterError> {
+pub(crate) fn check_new_machine(
+    state: &RosterState,
+    record: &MachineRecord,
+) -> Result<(), RosterError> {
     record.check_fields()?;
     record.identity_key.parse()?;
     let id = &record.installation_id;
@@ -257,7 +450,7 @@ fn check_new_machine(state: &RosterState, record: &MachineRecord) -> Result<(), 
         return Err(RosterError::Refused("identity key is in use or retired"));
     }
     if let Some(wg) = &record.wireguard_key
-        && (state.by_wireguard.contains_key(wg) || state.retired_keys.contains(wg))
+        && (state.by_wireguard.contains_key(wg) || state.retired_wireguard.contains(wg))
     {
         return Err(RosterError::Refused("WireGuard key is in use or retired"));
     }
@@ -265,9 +458,47 @@ fn check_new_machine(state: &RosterState, record: &MachineRecord) -> Result<(), 
         return Err(RosterError::OverLimit("hosts"));
     }
     // Keep room to retire every live machine later (#763 F8).
-    if state.machines.len() + state.retired_machines.len() >= limits::MAX_RETIRED_MACHINES {
+    if state.host_entries() >= limits::MAX_RETIRED_MACHINES {
         return Err(RosterError::OverLimit(
             "installations ever admitted; re-pair with a fresh genesis",
+        ));
+    }
+    Ok(())
+}
+
+/// Check new keys for a live host (kayg F2, 2026-12-09). The host keeps its
+/// ID and attributes, so its record with the new keys must pass the same
+/// field rules as an add, and the new keys must be fresh: no half of the
+/// identity key and no `WireGuard` key already live (the host's own old
+/// ones included) or ever retired.
+pub(crate) fn check_key_replacement(
+    state: &RosterState,
+    replacement: &MachineKeyReplacement,
+) -> Result<(), RosterError> {
+    if state.machine(&replacement.installation_id).is_none() {
+        return Err(RosterError::Refused(
+            "only a host in the roster can get new keys",
+        ));
+    }
+    // The rest of the record was checked when the host was added; only the
+    // new WireGuard key needs the field rule.
+    if replacement.wireguard_key == Some([0; 32]) {
+        return Err(RosterError::Refused("all-zero WireGuard key"));
+    }
+    replacement.identity_key.parse()?;
+    if state.key_in_use(&replacement.identity_key) {
+        return Err(RosterError::Refused("identity key is in use or retired"));
+    }
+    if let Some(wg) = &replacement.wireguard_key
+        && (state.by_wireguard.contains_key(wg) || state.retired_wireguard.contains(wg))
+    {
+        return Err(RosterError::Refused("WireGuard key is in use or retired"));
+    }
+    // The old keys take one retirement entry; keep room to retire every
+    // live host later (#763 F8).
+    if state.host_entries() >= limits::MAX_RETIRED_MACHINES {
+        return Err(RosterError::OverLimit(
+            "host keys ever replaced; re-pair with a fresh genesis",
         ));
     }
     Ok(())
@@ -346,6 +577,17 @@ fn check_claim(state: &RosterState, claim: &SetupClaimOp) -> Result<(), RosterEr
         return Err(RosterError::SetupUsesExhausted);
     }
     let record = &claim.record;
+    // A host admitted by a join key belongs to the account of the admin who
+    // issued the key: that admin chose to let it in (R1-N (b)).
+    let issuer = state
+        .admins
+        .get(&policy.issuer)
+        .ok_or(RosterError::Refused("setup policy issuer is not an admin"))?;
+    if record.owner != issuer.account_id {
+        return Err(RosterError::Refused(
+            "a host admitted by a join key belongs to the key's issuer",
+        ));
+    }
     if policy.allowed_kinds & record.kind.mask_bit() == 0 {
         return Err(RosterError::Refused(
             "setup policy does not allow this host kind",
@@ -383,7 +625,17 @@ pub(crate) fn commit_change(state: &mut RosterState, delta: &Delta, digest: Dige
             for id in ids {
                 retire_admin(state, id);
             }
+            retire_person(state, account);
         }
+        Operation::AddPerson(record) => {
+            // check_change refused an account that already has a key.
+            if let Err(at) = state.person_index(&record.account_id) {
+                state.people.insert(at, record.clone());
+                state.person_changes.insert(at, 0);
+            }
+        }
+        Operation::RemovePerson(account) => retire_person(state, account),
+        Operation::ReplaceMachineKey(replacement) => replace_machine_key(state, replacement),
         Operation::SetDelegation(delegation) => {
             if delegation.role == Role::Keeper
                 && !state.delegations.contains_key(&delegation.delegation_id)
@@ -436,6 +688,12 @@ pub(crate) fn commit_change(state: &mut RosterState, delta: &Delta, digest: Dige
             state.last_accepted_at = removal.removed_at;
         }
     }
+    // check_person_scope kept the count below its limit.
+    if let Some(Approver::Person(account)) = &delta.approver
+        && let Ok(at) = state.person_index(account)
+    {
+        state.person_changes[at] = state.person_changes[at].saturating_add(1);
+    }
     state.generation = delta.header.generation;
     state.head = digest;
 }
@@ -448,23 +706,57 @@ fn retire_machine(state: &mut RosterState, id: &InstallationId) {
         let rho = record.identity_key.mldsa_rho();
         state.by_identity.remove(&half);
         state.by_mldsa.remove(&rho);
-        state.retired_keys.insert(half);
-        state.retired_keys.insert(rho);
-        let mut wg_bytes = [0; 32];
         if let Some(wg) = record.wireguard_key {
             state.by_wireguard.remove(&wg);
-            state.retired_keys.insert(wg);
-            wg_bytes = wg;
         }
-        state.retired_machines.insert(
-            *id,
-            Retirement {
-                installation_id: *id,
-                identity_ed25519: half,
-                identity_mldsa: rho,
-                wireguard_key: wg_bytes,
-            },
-        );
+        let entry = Retirement {
+            installation_id: *id,
+            identity_ed25519: half,
+            identity_mldsa: rho,
+            wireguard_key: record.wireguard_key.unwrap_or([0; 32]),
+        };
+        state.retire_host_keys(&entry);
+        state.retired_machines.insert(*id, entry);
+    }
+}
+
+/// Swap a live host's keys and retire the old ones in
+/// [`RosterState::replaced_machine_keys`]. The offline-removal permission of
+/// a setup host stays: it is tied to the installation, not to its key.
+fn replace_machine_key(state: &mut RosterState, replacement: &MachineKeyReplacement) {
+    let id = replacement.installation_id;
+    let Some(old) = state.machines.remove(&id) else {
+        return;
+    };
+    let mut record = Arc::unwrap_or_clone(old);
+    let half = record.identity_key.ed25519_half();
+    let rho = record.identity_key.mldsa_rho();
+    state.by_identity.remove(&half);
+    state.by_mldsa.remove(&rho);
+    if let Some(wg) = record.wireguard_key {
+        state.by_wireguard.remove(&wg);
+    }
+    let entry = Retirement {
+        installation_id: id,
+        identity_ed25519: half,
+        identity_mldsa: rho,
+        wireguard_key: record.wireguard_key.unwrap_or([0; 32]),
+    };
+    // check_change refused any key that was ever retired, so all are new.
+    state.retire_host_keys(&entry);
+    state.replaced_machine_keys.push(entry);
+    record.identity_key = replacement.identity_key.clone();
+    record.wireguard_key = replacement.wireguard_key;
+    state.insert_machine(record);
+}
+
+/// Remove a person's signing key and retire it, so it never signs again
+/// and cannot be added back.
+fn retire_person(state: &mut RosterState, account: &crate::ids::AccountId) {
+    if let Ok(at) = state.person_index(account) {
+        let old = state.people.remove(at);
+        state.person_changes.remove(at);
+        state.retire_signing_key(&old.key);
     }
 }
 
@@ -530,6 +822,7 @@ mod tests {
     fn machine(identity_key: CompositeKey) -> MachineRecord {
         MachineRecord {
             installation_id: InstallationId::random().unwrap(),
+            owner: AccountId::random().unwrap(),
             identity_key,
             wireguard_key: None,
             kind: MachineKind::Host,
@@ -593,5 +886,107 @@ mod tests {
         ));
         retire_machine(&mut state, &record.installation_id);
         state.check_invariants().unwrap();
+    }
+
+    /// F8 for key replacements: the old keys take a retirement entry, so at
+    /// the limit a replacement is refused like an add, and a removal of the
+    /// host still fits. Below the limit the replacement applies and keeps
+    /// every invariant.
+    #[test]
+    fn a_full_retired_list_refuses_key_replacements() {
+        let (mut state, record) = state_with_machine();
+        let replace = Operation::ReplaceMachineKey(MachineKeyReplacement {
+            installation_id: record.installation_id,
+            identity_key: fresh_key(),
+            wireguard_key: Some([7; 32]),
+        });
+        assert!(check_operation(&state, &replace, None).is_ok());
+        let Operation::ReplaceMachineKey(replacement) = &replace else {
+            unreachable!()
+        };
+        replace_machine_key(&mut state, replacement);
+        state.check_invariants().unwrap();
+        assert_eq!(state.replaced_machine_keys.len(), 1);
+        assert_eq!(state.host_entries(), 2);
+
+        for n in 0..limits::MAX_RETIRED_MACHINES - 2 {
+            let mut id = [0xff; 16];
+            id[..8].copy_from_slice(&u64::try_from(n).unwrap().to_be_bytes());
+            let id = InstallationId(id);
+            state.retired_machines.insert(
+                id,
+                Retirement {
+                    installation_id: id,
+                    identity_ed25519: [0; 32],
+                    identity_mldsa: [0; 32],
+                    wireguard_key: [0; 32],
+                },
+            );
+        }
+        state.check_invariants().unwrap();
+        let again = Operation::ReplaceMachineKey(MachineKeyReplacement {
+            installation_id: record.installation_id,
+            identity_key: fresh_key(),
+            wireguard_key: None,
+        });
+        assert!(matches!(
+            check_operation(&state, &again, None),
+            Err(RosterError::OverLimit(_))
+        ));
+        let remove = Operation::RemoveMachine(record.installation_id);
+        assert!(check_operation(&state, &remove, None).is_ok());
+    }
+
+    /// A person's change budget: the last allowed change passes, the next
+    /// one is refused, and an admin is never limited by it.
+    #[test]
+    fn a_person_is_refused_past_their_change_budget() {
+        let (mut state, _) = state_with_machine();
+        let person = crate::person::LocalPersonKey::generate(AccountId::random().unwrap()).unwrap();
+        let account = person.record().account_id;
+        state.people.push(person.record());
+        state
+            .person_changes
+            .push(limits::MAX_PERSON_HOST_CHANGES - 1);
+        state.check_invariants().unwrap();
+        let mut record = machine(fresh_key());
+        record.owner = account;
+        let add = Operation::AddMachine(record);
+        assert!(check_person_scope(&state, &add, &account).is_ok());
+        state.person_changes[0] = limits::MAX_PERSON_HOST_CHANGES;
+        assert!(matches!(
+            check_person_scope(&state, &add, &account),
+            Err(RosterError::OverLimit(_))
+        ));
+        assert!(check_operation(&state, &add, None).is_ok());
+    }
+
+    /// Ed25519 halves, ML-DSA rhos and `WireGuard` keys are checked only
+    /// against keys of their own kind: equal bytes across kinds are not a
+    /// reuse, so the snapshot checks accept them.
+    #[test]
+    fn key_kinds_are_checked_apart() {
+        let (mut state, record) = state_with_machine();
+        let admin_key = state.admins.values().next().unwrap().key.clone();
+        let [ed25519, rho] = admin_key.halves();
+        let id = InstallationId::random().unwrap();
+        state.retired_machines.insert(
+            id,
+            Retirement {
+                installation_id: id,
+                identity_ed25519: fresh_key().ed25519_half(),
+                identity_mldsa: fresh_key().mldsa_rho(),
+                wireguard_key: ed25519,
+            },
+        );
+        state.retire_host_keys(&state.retired_machines[&id].clone());
+        state.check_invariants().unwrap();
+        let mut host = machine(fresh_key());
+        host.wireguard_key = Some(rho);
+        assert!(check_new_machine(&state, &host).is_ok());
+        let mut taken = machine(fresh_key());
+        taken.wireguard_key = Some(ed25519);
+        assert!(check_new_machine(&state, &taken).is_err());
+        assert!(state.key_in_use(&record.identity_key));
     }
 }

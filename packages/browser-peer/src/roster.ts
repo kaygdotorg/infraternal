@@ -89,6 +89,12 @@ export interface VerifiedRoster {
   saved: SavedRoster;
   /** The node identity key the roster lists for a 16-byte host ID, or `undefined` for a non-member. */
   nodeIdentity(hostId: Uint8Array): Uint8Array | undefined;
+  /**
+   * The WASM verifier itself, for code that works on the verified state in WASM (the join-link
+   * approver signs its proposal on this head, contracts/join-link.md §7). Valid until
+   * {@link release}; never free it directly.
+   */
+  verifier(): RosterPin;
   /** Free the WASM verifier. Call it once the lookups are done. */
   release(): void;
 }
@@ -174,6 +180,7 @@ export async function verifyRoster(options: VerifyRosterOptions): Promise<Verifi
     generation,
     saved: copy,
     nodeIdentity: (hostId) => roster.node_identity(hostId),
+    verifier: () => roster,
     release: () => roster.free(),
   };
 }

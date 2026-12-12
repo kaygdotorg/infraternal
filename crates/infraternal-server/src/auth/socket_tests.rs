@@ -1245,6 +1245,7 @@ async fn inbox_waiting_devices_refresh_only_approvers_and_resync_on_reconnect() 
                         FINGERPRINT_B64.encode(rand::random::<[u8; 32]>())
                     ),
                 },
+                None,
                 TEST_SOURCE,
                 now,
             )

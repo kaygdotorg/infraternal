@@ -1,6 +1,6 @@
 /** The browser reviews a join request only in the exact shape the server promises, for the link form that opened it (#263). */
 import { afterEach, expect, test } from "bun:test";
-import { AuthError, approveDeviceApproval, inspectDeviceApproval } from "./auth";
+import { AuthError, JOIN_LINK_REQUIRED, approveDeviceApproval, inspectDeviceApproval } from "./auth";
 import { shortFingerprint } from "./key-fingerprint";
 
 const FINGERPRINT = "SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AbCde";
@@ -22,7 +22,7 @@ const join = { kind: "join_machine", hostname: "build-01", mode: "system", key_f
 test("a join request is read as hostname, mode and key fingerprint, and the code goes in the body", async () => {
   const seen = server(join);
   expect(await inspectDeviceApproval(CODE, "join_machine")).toEqual({
-    kind: "join_machine", hostname: "build-01", mode: "system", keyFingerprint: FINGERPRINT,
+    kind: "join_machine", hostname: "build-01", mode: "system", keyFingerprint: FINGERPRINT, link: null,
   });
   expect(seen).toEqual([{ url: "/auth/device-inspect", body: { code: CODE } }]);
 });
@@ -91,27 +91,24 @@ test("the short fingerprint is the first sixteen characters in groups of four", 
   expect(shortFingerprint(FINGERPRINT)).toBe("AbCd EfGh IjKl MnOp");
 });
 
-/** A waiting phone as the server reviews it. */
-const phone = { kind: "join_machine", hostname: "iphone", mode: "device", key_fingerprint: FINGERPRINT, match_words: ["unit", "shock", "unhappy"], account: "Fixture owner" };
+/** A waiting phone as the server reviews it: no match words (Q-U5DEV (b), contracts/join-link.md §10). */
+const phone = { kind: "join_machine", hostname: "iphone", mode: "device", key_fingerprint: FINGERPRINT, account: "Fixture owner" };
 /** An entry of the waiting list: a 32-byte digest in unpadded base64url. */
 const ENTRY = "E".repeat(43);
 
-test("a phone is read with its words and account, by its code or by its waiting-list entry", async () => {
-  const expected = { kind: "join_machine", hostname: "iphone", mode: "device", keyFingerprint: FINGERPRINT, matchWords: ["unit", "shock", "unhappy"], account: "Fixture owner" } as const;
+test("a phone is read with its account, by its code or by its waiting-list entry", async () => {
+  const expected = { kind: "join_machine", hostname: "iphone", mode: "device", keyFingerprint: FINGERPRINT, account: "Fixture owner" } as const;
   let seen = server(phone);
-  expect(await inspectDeviceApproval(CODE, "join_machine")).toEqual({ ...expected, matchWords: [...expected.matchWords] });
+  expect(await inspectDeviceApproval(CODE, "join_machine")).toEqual(expected);
   expect(seen).toEqual([{ url: "/auth/device-inspect", body: { code: CODE } }]);
   seen = server(phone);
-  expect(await inspectDeviceApproval(ENTRY, "join_machine", true)).toEqual({ ...expected, matchWords: [...expected.matchWords] });
+  expect(await inspectDeviceApproval(ENTRY, "join_machine", true)).toEqual(expected);
   expect(seen).toEqual([{ url: "/auth/device-inspect", body: { request: ENTRY } }]);
 });
 
-test("a phone answer without its words or account, and a host behind a waiting-list entry, are refused", async () => {
+test("a phone answer without its account, and a host behind a waiting-list entry, are refused", async () => {
   for (const bad of [
-    { ...phone, match_words: ["unit", "shock"] },
-    { ...phone, match_words: ["unit", "shock", "Unhappy"] },
-    { ...phone, match_words: ["unit", "shock", "two words"] },
-    { ...phone, match_words: undefined },
+    { ...phone, account: undefined },
     { ...phone, account: "" },
     { ...phone, account: "evil\u202ename" },
   ]) {
@@ -128,4 +125,47 @@ test("a code is never taken for an entry, nor an entry for a code, and neither r
   await expect(inspectDeviceApproval(ENTRY, "join_machine")).rejects.toBeInstanceOf(AuthError);
   await expect(approveDeviceApproval(ENTRY, "join_machine")).rejects.toBeInstanceOf(AuthError);
   expect(seen).toEqual([]);
+});
+
+/** Unpadded base64url of `length` bytes of `fill`. */
+function b64(length: number, fill = 7): string {
+  return Buffer.from(new Uint8Array(length).fill(fill)).toString("base64url");
+}
+
+/** Whole join-link start fields as the server returns them. */
+const link = { offer: b64(80), identity_key: b64(1984), tag_machine: b64(32) };
+
+test("a host's join-link fields are read as bytes, exactly as the server returned them (#801)", async () => {
+  server({ ...join, link });
+  const review = await inspectDeviceApproval(CODE, "join_machine");
+  expect(review.link?.offer).toEqual(new Uint8Array(80).fill(7));
+  expect(review.link?.identityKey.length).toBe(1984);
+  expect(review.link?.tagMachine.length).toBe(32);
+});
+
+test("a host review without link fields says so, and malformed fields are no review at all (#801)", async () => {
+  server({ ...join, link: null });
+  expect((await inspectDeviceApproval(CODE, "join_machine")).link).toBeNull();
+  for (const bad of [
+    { ...link, offer: b64(57) },
+    { ...link, offer: b64(222) },
+    { ...link, identity_key: b64(1983) },
+    { ...link, tag_machine: b64(31) },
+    { ...link, tag_machine: `${b64(32)}=` },
+    { offer: link.offer, identity_key: link.identity_key },
+    "link",
+  ]) {
+    server({ ...join, link: bad });
+    await expect(inspectDeviceApproval(CODE, "join_machine")).rejects.toBeInstanceOf(AuthError);
+  }
+});
+
+test("an untagged host's approval is refused with the scan sentence (#801)", async () => {
+  server({ error: "scan the code on the host's screen to approve", code: "join_link_required" }, 409);
+  await expect(approveDeviceApproval(CODE, "join_machine")).rejects.toMatchObject({ message: JOIN_LINK_REQUIRED, status: 409 });
+});
+
+test("the page has no way to answer a host's join link: web never (kayg 2026-12-11 18:20, #801)", async () => {
+  const auth = await import("./auth");
+  for (const name of ["proposeJoinAnswer", "readJoinLinkStatus"]) expect(name in auth).toBe(false);
 });

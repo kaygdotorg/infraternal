@@ -42,6 +42,9 @@ mod join_key_settings;
 /// The D449 keeper adapter for the join API.
 #[cfg(feature = "remote")]
 mod join_keys;
+/// The server's part of the join link: store, relay and order, vouching for nothing (D498).
+#[cfg(feature = "remote")]
+mod join_link;
 /// Same-account API key inventory and revocation.
 pub(crate) mod keys;
 /// Passkey handoff from the system web sheet to a native person session.
@@ -270,6 +273,15 @@ pub enum Error {
     /// open, so the same link works after an unlock.
     #[error("host connections are locked")]
     JoinCaLocked,
+    /// A host join request without the join link's offer and `tag_machine` can't be
+    /// approved: the person must scan the code on the host's screen (D498 §7).
+    #[error("scan the code on the host's screen to approve")]
+    LinkRequired,
+    /// A joining host asked for the checkpoint at its answer's pin after the server let it go:
+    /// the roster moved on past it, so that answer can't be ordered any more. The request goes
+    /// on; the host keeps waiting for a newer answer (contracts/join-link.md §7 step 5.3).
+    #[error("the roster moved on; wait for a newer answer")]
+    LinkStale,
     /// The QR unlock relay refused the call (#609).
     #[cfg(feature = "secrets")]
     #[error("unlock request refused")]
@@ -409,6 +421,9 @@ pub struct Auth {
     ingress: Arc<Mutex<http::Ingress>>,
     device_sources: Arc<Mutex<devices::PendingSources>>,
     approval_ceremonies: Arc<Mutex<devices::ApprovalCeremonies>>,
+    /// Join-link requests a person has tapped to approve, in memory only (D498).
+    #[cfg(feature = "remote")]
+    link_relays: Arc<Mutex<join_link::LinkRelays>>,
     /// Requests from action adapters share the device approval ceremonies.
     #[cfg(feature = "remote")]
     action_approvals: people_command::PeopleCommands,
@@ -705,6 +720,8 @@ impl Auth {
             ingress: Arc::default(),
             device_sources: Arc::default(),
             approval_ceremonies: Arc::default(),
+            #[cfg(feature = "remote")]
+            link_relays: Arc::default(),
             #[cfg(feature = "remote")]
             action_approvals: people_command::PeopleCommands::default(),
             join_approval_changes: Arc::default(),

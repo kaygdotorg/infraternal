@@ -687,12 +687,37 @@ async fn quic_connect(
 }
 
 /// The Hello this agent sends, offering renewal and identity rotation when available.
-fn client_greeting(renewal: bool, identity_rotation: bool) -> infraternal_protocol::Frame<'static> {
+///
+/// `browser_peers` says whether the channel loop that follows will serve browser links (it
+/// has an identity home, #801 U5). The loop's own Hello must equal this one byte for byte, so
+/// without a home the bit is cleared here too.
+fn client_greeting(
+    renewal: bool,
+    identity_rotation: bool,
+    browser_peers: bool,
+) -> infraternal_protocol::Frame<'static> {
+    let caps = daemon::hello_capabilities(true, renewal, identity_rotation);
     infraternal_protocol::Frame::Hello {
         version: 1,
-        caps: daemon::hello_capabilities(true, renewal, identity_rotation),
+        caps: if browser_peers {
+            caps
+        } else {
+            caps & !crate::daemon_writer::BROWSER_PEER
+        },
         client_info: crate::host_os::client_info(),
     }
+}
+
+/// Whether the channel loop on `state` will claim browser peers; only Linux builds have them.
+#[cfg(target_os = "linux")]
+fn claims_browser_peers(state: &std::path::Path) -> bool {
+    crate::browser_peers::claims_browser_peers(state)
+}
+
+/// Builds without browser mesh peers never claim them.
+#[cfg(not(target_os = "linux"))]
+const fn claims_browser_peers(_: &std::path::Path) -> bool {
+    false
 }
 
 /// A proved native stream retains the decoder that consumed its nonce reply.
@@ -732,6 +757,7 @@ async fn quic_session_on(
         let mut greeting = client_greeting(
             renewal.is_some(),
             renewal.is_some_and(crate::remote_renewal::RenewalIdentity::supports_identity_rotation),
+            claims_browser_peers(&state),
         );
         #[cfg(not(any(test, feature = "native-streams")))]
         let native_caps = 0;

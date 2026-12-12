@@ -17,6 +17,8 @@ use super::{
     random, require_live_session_tx,
 };
 use base64::engine::general_purpose::STANDARD_NO_PAD as FingerprintB64;
+/// The join link's sizes and start fields (D498).
+use infraternal_sign_in::join_link as link;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, net::IpAddr, time::Duration};
@@ -186,6 +188,8 @@ struct ApprovalDraft<'a> {
     request: Option<&'a str>,
     /// Whether starting this request adds a waiting Inbox item.
     waiting_device: bool,
+    /// A host's join-link fields, stored unchanged for the approver (D498).
+    link: Option<&'a LinkFields>,
     /// The key lifetime the approval page shows and the redeemed key keeps (D333).
     lifetime: i64,
     now: i64,
@@ -355,6 +359,69 @@ pub(crate) fn check_join_machine_sample(data: &[u8]) {
     }
 }
 
+/// A host request's join-link fields, decoded from the start request and size-checked. The
+/// bytes are kept exactly as the host sent them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LinkFields {
+    /// The exact offer bytes (§5).
+    pub(crate) offer: Vec<u8>,
+    /// The raw composite identity key.
+    pub(crate) identity_key: Vec<u8>,
+    /// `tag_machine`.
+    pub(crate) tag_machine: Vec<u8>,
+}
+
+impl LinkFields {
+    /// Decode the start fields: canonical unpadded base64url of the contract's sizes. Nothing
+    /// else is checked here; `join_link::offer_matches` compares the offer with the machine facts.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for any other encoding or size.
+    pub(crate) fn decode(start: &link::LinkStart) -> Result<Self> {
+        Ok(Self {
+            offer: decode_sized(&start.offer, link::MIN_OFFER_BYTES, link::MAX_OFFER_BYTES)?,
+            identity_key: decode_sized(
+                &start.identity_key,
+                link::IDENTITY_KEY_BYTES,
+                link::IDENTITY_KEY_BYTES,
+            )?,
+            tag_machine: decode_sized(&start.tag_machine, link::TAG_BYTES, link::TAG_BYTES)?,
+        })
+    }
+
+    /// The three fields as the approver receives them, unchanged.
+    pub(crate) fn to_json(&self) -> Value {
+        json!({
+            "offer": B64.encode(&self.offer),
+            "identity_key": B64.encode(&self.identity_key),
+            "tag_machine": B64.encode(&self.tag_machine),
+        })
+    }
+}
+
+/// Decode canonical unpadded base64url of `min..=max` bytes.
+pub(super) fn decode_sized(text: &str, min: usize, max: usize) -> Result<Vec<u8>> {
+    // Four characters carry three bytes; refuse long text before decoding it.
+    if text.len() > max.div_ceil(3) * 4 {
+        return Err(Error::Invalid);
+    }
+    let bytes = B64.decode(text).map_err(|_| Error::Invalid)?;
+    if !(min..=max).contains(&bytes.len()) || B64.encode(&bytes) != text {
+        return Err(Error::Invalid);
+    }
+    Ok(bytes)
+}
+
+/// Whether a stored request is a host's join (`system` or `user`), which only a join link may
+/// approve (D498 §7). A phone's join (`device`) and a sign-in are not.
+fn is_host_join(kind: &str, request_json: Option<&str>) -> bool {
+    kind == "join_machine"
+        && matches!(
+            super::device_approval::join_mode(request_json).as_deref(),
+            Some("system" | "user")
+        )
+}
+
 /// Whether a requester-chosen device label is safe to show on the approval page.
 ///
 /// The label is the name the owner reads before tapping, and later the name of the
@@ -430,6 +497,7 @@ impl Auth {
                 device,
                 request: None,
                 waiting_device: false,
+                link: None,
                 lifetime,
                 now,
             },
@@ -439,10 +507,16 @@ impl Auth {
     }
 
     /// Start a D311-style fresh-passkey approval that requests one machine identity [#263].
+    ///
+    /// A host sends its join-link fields with it (D498 §7 step 1.3). They are stored unchanged
+    /// for the approver and must name the same host as `request`; a phone sends none. A host
+    /// request without them is still stored, but no one can approve it: the approval page asks
+    /// the person to scan the code on the host's screen instead.
     pub(crate) async fn device_join_start(
         &self,
         device: &str,
         request: JoinMachineRequest,
+        link: Option<&infraternal_sign_in::join_link::LinkStart>,
         source: IpAddr,
         now: i64,
     ) -> Result<Value> {
@@ -450,6 +524,22 @@ impl Auth {
             return Err(Error::Invalid);
         }
         request.validate()?;
+        let link = match link {
+            Some(_) if request.mode == "device" => return Err(Error::Invalid),
+            Some(start) => {
+                let fields = LinkFields::decode(start)?;
+                // Without the keeper (`remote`) no host can be approved by link at all.
+                #[cfg(feature = "remote")]
+                let matches = super::join_link::offer_matches(&fields, &request);
+                #[cfg(not(feature = "remote"))]
+                let matches = false;
+                if !matches {
+                    return Err(Error::Invalid);
+                }
+                Some(fields)
+            }
+            None => None,
+        };
         let token = random();
         let code = B64.encode(rand::random::<[u8; 12]>());
         let waiting_device = request.mode == "device";
@@ -463,6 +553,7 @@ impl Auth {
                 device,
                 request: Some(&request),
                 waiting_device,
+                link: link.as_ref(),
                 // A machine join issues no API key; the column keeps its default.
                 lifetime: DEFAULT_KEY_LIFETIME_SECONDS,
                 now,
@@ -501,8 +592,8 @@ impl Auth {
             return Err(Error::Throttled);
         }
         sqlx::query(
-            "INSERT INTO approvals(token_hash,code_hash,scopes,device,expires,kind,request_json,lifetime) \
-             VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO approvals(token_hash,code_hash,scopes,device,expires,kind,request_json,lifetime,\
+             link_offer,link_identity_key,link_tag) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         )
         .bind(hash(approval.token))
         .bind(hash(approval.code))
@@ -512,6 +603,9 @@ impl Auth {
         .bind(approval.kind)
         .bind(approval.request)
         .bind(approval.lifetime)
+        .bind(approval.link.map(|link| link.offer.as_slice()))
+        .bind(approval.link.map(|link| link.identity_key.as_slice()))
+        .bind(approval.link.map(|link| link.tag_machine.as_slice()))
         .execute(&mut *tx)
         .await?;
         let device_waiting = approval.waiting_device;
@@ -586,7 +680,7 @@ impl Auth {
         let target = target.into();
         let session = self.session(session_token, now).await?;
         let row = sqlx::query(
-            "SELECT kind,request_json FROM approvals \
+            "SELECT kind,request_json,link_offer IS NOT NULL AS tagged FROM approvals \
              WHERE code_hash=? AND expires>? AND user_id IS NULL \
              AND (kind='sign_in' OR (kind='join_machine' AND inspect_attempts>0))",
         )
@@ -609,6 +703,10 @@ impl Auth {
             return Err(Error::Denied);
         }
         // Only someone who may approve this join learns why it cannot be approved yet.
+        // A host is approved only through its join link (D498 §7 "Downgrade is closed").
+        if is_host_join(&kind, request_json.as_deref()) && !row.get::<bool, _>("tagged") {
+            return Err(Error::LinkRequired);
+        }
         if kind == "join_machine" && signing == JoinSigning::Locked {
             return Err(Error::JoinCaLocked);
         }
@@ -775,6 +873,31 @@ impl Auth {
         if entry.kind == "join_machine" && signing == JoinSigning::Locked {
             return Err(Error::JoinCaLocked);
         }
+        // A host's tap binds the person to its join link; the request is approved only when
+        // the roster admits the host (D498 §7, `join_link`). A phone keeps its words (§10).
+        if entry.kind == "join_machine" {
+            let request_json: Option<String> =
+                sqlx::query_scalar("SELECT request_json FROM approvals WHERE code_hash=?")
+                    .bind(&entry.code_hash)
+                    .fetch_optional(&self.pool)
+                    .await?
+                    .flatten();
+            if is_host_join(&entry.kind, request_json.as_deref()) {
+                #[cfg(feature = "remote")]
+                return self
+                    .link_bind(
+                        session_token,
+                        &entry.user_id,
+                        &entry.code_hash,
+                        verified.credential(),
+                        entry.via,
+                        now,
+                    )
+                    .await;
+                #[cfg(not(feature = "remote"))]
+                return Err(Error::LinkRequired);
+            }
+        }
         self.approve_code(
             session_token,
             ApprovalGrant {
@@ -905,6 +1028,15 @@ impl Auth {
         if kind == "join_machine" && !can_approve_devices(&mut *tx, user, mode.as_deref()).await? {
             return Err(Error::Denied);
         }
+        // The legacy passkey approval of a host is gone (D498 §7): a host is approved by its
+        // committed join link. Only the test helper, which passes no passkey, still approves a
+        // host here, standing in for that commit in tests of what follows approval.
+        if kind == "join_machine"
+            && matches!(mode.as_deref(), Some("system" | "user"))
+            && credential.is_some()
+        {
+            return Err(Error::LinkRequired);
+        }
         // `user_id IS NULL` makes a link single use: a second approval finds no row.
         let row = sqlx::query(
             "UPDATE approvals SET user_id=?,approved_session_hash=? \
@@ -948,8 +1080,9 @@ impl Auth {
     /// A machine join opens only while it waits, and only for a person who may
     /// approve it: an approved link shows nothing more, and each look spends one
     /// of [`JOIN_INSPECTIONS`]. A phone's or tablet's answer also carries the
-    /// match words its screen shows and the account it would join; a machine's
-    /// answer is what `infraternal up` can be compared with, and is unchanged.
+    /// account it would join, and no words to compare (Q-U5DEV (b)); a
+    /// machine's answer is what `infraternal up` can be compared with, and is
+    /// unchanged.
     pub(crate) async fn device_inspect<'a>(
         &self,
         token: &str,
@@ -961,8 +1094,8 @@ impl Auth {
         let code_hash = target.code_hash();
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
-            "SELECT device,scopes,kind,request_json,lifetime FROM approvals \
-             WHERE code_hash=? AND expires>? \
+            "SELECT device,scopes,kind,request_json,lifetime,link_offer,link_identity_key,link_tag \
+             FROM approvals WHERE code_hash=? AND expires>? \
              AND (kind='sign_in' OR (kind='join_machine' AND user_id IS NULL \
              AND inspect_attempts<?))",
         )
@@ -1010,17 +1143,35 @@ impl Auth {
                     "mode": request.mode,
                     "key_fingerprint": request.fingerprint()?,
                 });
+                // A host's join link goes to the approver unchanged; the page shows nothing
+                // from it until `tag_machine` checks (D498 §7 step 2.3). `null` means the host
+                // sent none, and the page asks the person to scan the code on its screen.
+                if request.mode != "device" {
+                    let link = match (
+                        row.get::<Option<Vec<u8>>, _>("link_offer"),
+                        row.get::<Option<Vec<u8>>, _>("link_identity_key"),
+                        row.get::<Option<Vec<u8>>, _>("link_tag"),
+                    ) {
+                        (Some(offer), Some(identity_key), Some(tag_machine)) => LinkFields {
+                            offer,
+                            identity_key,
+                            tag_machine,
+                        }
+                        .to_json(),
+                        _ => Value::Null,
+                    };
+                    review["link"] = link;
+                }
+                // A device brings nothing to check who it is: no words, no link (Q-U5DEV (b),
+                // contracts/join-link.md §10). The approver sees its name and the account it
+                // joins, and approves only a device they are setting up.
                 if request.mode == "device" {
-                    let words =
-                        infraternal_sign_in::stored_match_words(&code_hash, &request.key_digest()?)
-                            .map_err(|_| Error::Invalid)?;
                     let account: String = sqlx::query_scalar(
                         "SELECT COALESCE(NULLIF(display_name,''),name) FROM users WHERE id=?",
                     )
                     .bind(&session.user_id)
                     .fetch_one(&mut *tx)
                     .await?;
-                    review["match_words"] = json!(words);
                     review["account"] = json!(account);
                 }
                 review

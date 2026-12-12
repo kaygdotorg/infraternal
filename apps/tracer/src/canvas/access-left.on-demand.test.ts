@@ -92,7 +92,7 @@ test("a 503 on the waiting-device read keeps one visible retry and recovers with
     list: async () => {
       reads++;
       if (down) throw new DevicesWaitingError(503);
-      return [{ request: "A".repeat(43), name: "phone-1", match_words: ["apple", "brick", "cloud"], expires_in: 600 }];
+      return [{ request: "A".repeat(43), name: "phone-1", expires_in: 600 }];
     },
   }, () => {});
   try {
@@ -220,8 +220,7 @@ test("only the earliest visible pending device has a timer; expiry rereads the l
     list: async () => {
       reads++;
       return [1, 3].filter((seconds) => seconds * 1000 > now).map((seconds) => ({
-        request: String(seconds).repeat(43), name: "Phone", match_words: ["unit", "shock", "unhappy"],
-        expires_in: seconds - now / 1000,
+        request: String(seconds).repeat(43), name: "Phone", expires_in: seconds - now / 1000,
       }));
     },
   }, () => {});

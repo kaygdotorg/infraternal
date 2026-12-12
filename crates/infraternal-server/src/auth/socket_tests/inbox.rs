@@ -174,6 +174,7 @@ async fn start_waiting_phone(f: &Fixture, name: &str, now: i64) {
                     FINGERPRINT_B64.encode(rand::random::<[u8; 32]>())
                 ),
             },
+            None,
             TEST_SOURCE,
             now,
         )
