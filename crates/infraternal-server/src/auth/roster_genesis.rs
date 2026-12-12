@@ -459,18 +459,20 @@ impl Auth {
         // Countersign and check first: pure work, nothing written yet.
         let deployment = pending.deployment;
         let keeper_key = pending.keeper;
-        let (countersigned, keeper_key) = tokio::task::spawn_blocking(move || {
+        let (countersigned, keeper_key, admin_key) = tokio::task::spawn_blocking(move || {
             let countersigned =
                 countersign_genesis(&signed, &keeper_key).map_err(|_| Error::Invalid)?;
-            let mut admins = countersigned.state.admins();
-            let only_caller = admins
-                .next()
-                .is_some_and(|record| record.account_id == account)
-                && admins.next().is_none();
+            let (only_caller, admin_key) = {
+                let mut admins = countersigned.state.admins();
+                let first = admins.next();
+                let only = first.is_some_and(|record| record.account_id == account)
+                    && admins.next().is_none();
+                (only, first.map(|record| B64.encode(&record.key.0[..])))
+            };
             if !only_caller || countersigned.pin.deployment != deployment {
                 return Err(Error::Invalid);
             }
-            Ok((countersigned, keeper_key))
+            Ok((countersigned, keeper_key, admin_key.unwrap_or_default()))
         })
         .await
         .map_err(|_| Error::RemoteUnavailable)??;
@@ -484,7 +486,7 @@ impl Auth {
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
         if setup {
             // The setup finishes here, or not at all (D26 as amended by kayg on 2026-12-12).
-            super::setup::finish_setup_tx(&mut tx, &pending.user, now).await?;
+            super::setup::finish_setup_tx(&mut tx, &pending.user, &admin_key, now).await?;
         } else {
             // Authority is read again here, under the writer, not taken from the session read.
             let admin: bool = sqlx::query_scalar(

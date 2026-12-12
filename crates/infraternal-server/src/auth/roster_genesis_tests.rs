@@ -408,8 +408,31 @@ async fn a_lapsed_pending_start_lets_a_new_start_in() {
     assert_eq!(later.deployment, first.deployment);
 }
 
-/// Sign `offer` on "the device" with a fresh key for `user`'s account.
+/// `user`'s roster signer seed "on the device": the same for every signature of one account, as
+/// the wrapped seed is, so a setup account's saved wrap can name its key ([`device_key`]).
+fn device_secret(user: &str) -> infraternal_sig::SecretKey {
+    infraternal_sig::SecretKey::from_seed_bytes(zeroize::Zeroizing::new(
+        [user.as_bytes()[0]; infraternal_sig::SECRET_KEY_BYTES],
+    ))
+}
+
+/// The base64url public key of [`device_secret`], as a signer wrap carries it.
+fn device_key(user: &str) -> String {
+    B64.encode(device_secret(user).public_key().to_bytes())
+}
+
+/// Sign `offer` on "the device" with `user`'s signer seed and a fresh admin key ID.
 fn sign(offer: GenesisOffer, user: &str) -> String {
+    let admin = LocalAdminKey::new(
+        infraternal_roster::AdminId::random().unwrap(),
+        account(user),
+        device_secret(user),
+    );
+    B64.encode(sign_offer(offer, &admin, admin.record()).unwrap().bytes)
+}
+
+/// Sign `offer` for `user`'s account with a fresh key no wrap of theirs carries.
+fn sign_with_another_key(offer: GenesisOffer, user: &str) -> String {
     let admin = LocalAdminKey::generate(account(user)).unwrap();
     B64.encode(sign_offer(offer, &admin, admin.record()).unwrap().bytes)
 }
@@ -911,7 +934,7 @@ async fn seed_pending_setup(auth: &Auth, wrapped: bool) {
         let saved = auth
             .save_roster_signer(
                 &token(ADMIN),
-                signer_save("key-setup", sealed(7), &signer_key()),
+                signer_save("key-setup", sealed(7), &device_key(ADMIN)),
                 NOW,
             )
             .await
@@ -1032,7 +1055,7 @@ async fn a_finish_after_the_token_went_spends_nothing() {
 
     let mut tx = auth.pool.begin().await.unwrap();
     assert!(matches!(
-        super::super::setup::finish_setup_tx(&mut tx, ADMIN, NOW + 1).await,
+        super::super::setup::finish_setup_tx(&mut tx, ADMIN, &device_key(ADMIN), NOW + 1).await,
         Err(Error::SetupUnfinished)
     ));
     drop(tx);
@@ -1208,6 +1231,40 @@ async fn a_different_genesis_after_a_committed_one_is_refused() {
     ));
     assert_eq!(pin(), before, "the committed genesis is unchanged");
     assert!(set_aside_folders(&folder).is_empty(), "nothing was moved");
+}
+
+/// The genesis admin key must be the key the account's signer wrap carries (JSIGNER r6 review
+/// P3-E): a genesis signed with another seed (a replanned page, a second tab) is refused and
+/// nothing is spent; the same setup then finishes with the wrapped seed.
+#[tokio::test]
+async fn a_setup_genesis_signed_by_another_key_than_the_wrap_is_refused() {
+    let (auth, storage) = pending_setup(true).await;
+    let offer = start(&auth, ADMIN).await;
+    assert!(matches!(
+        auth.roster_genesis_finish(
+            &token(ADMIN),
+            GenesisFinish {
+                signed: sign_with_another_key(offer, ADMIN)
+            },
+            NOW
+        )
+        .await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(setup_state(&auth).await, (true, 0, true, false));
+    assert!(!storage.path().join("keeper").join("keeper.db").exists());
+
+    let offer = start(&auth, ADMIN).await;
+    auth.roster_genesis_finish(
+        &token(ADMIN),
+        GenesisFinish {
+            signed: sign(offer, ADMIN),
+        },
+        NOW,
+    )
+    .await
+    .unwrap();
+    assert_eq!(setup_state(&auth).await, (false, 1, false, true));
 }
 
 /// The setup account must hold a saved roster signer wrap: a genesis signed with a seed the

@@ -325,23 +325,30 @@ pub(super) async fn require_live_setup_tx(
 /// account and its token is live at `now`, then finish the setup: spend the token, make the
 /// account the owner with the owner's defaults, and let its sessions authenticate. The caller
 /// commits this together with the genesis rows; any refusal or error leaves the token unspent and
-/// nobody owner. Refused with [`Error::Denied`] when the account holds no roster signer wrap, and
-/// with [`Error::SetupUnfinished`] when the token is gone or expired, or another registration
-/// replaced the account.
+/// nobody owner. `admin_key` is the base64url composite public key of the genesis's one admin
+/// record. Refused with [`Error::Denied`] when the account holds no roster signer wrap of that
+/// key, and with [`Error::SetupUnfinished`] when the token is gone or expired, or another
+/// registration replaced the account.
 pub(super) async fn finish_setup_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     user: &str,
+    admin_key: &str,
     now: i64,
 ) -> Result<()> {
-    // The genesis must have been signed with a seed whose wrap the server holds: a seed whose
+    // The genesis must have been signed with the seed whose wrap the server holds: a seed whose
     // wrap never saved would leave the owner unable to sign again (#801 JSIGNER r4 P2-1; a second
-    // guard beside the page's own).
-    let wrapped: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM wraps WHERE user_id=? AND kind=?)")
-            .bind(user)
-            .bind(super::roster_genesis::SIGNER_KIND)
-            .fetch_one(&mut **tx)
-            .await?;
+    // guard beside the page's own), and every wrap of the account carries the same signer key
+    // (JSIGNER r6 review P3-E), so the genesis admin key must be that one. The save stores the
+    // key in canonical base64url, so the text compare is exact.
+    let wrapped: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM wraps WHERE user_id=? AND kind=?
+             AND json_extract(blob,'$.signer_public')=?)",
+    )
+    .bind(user)
+    .bind(super::roster_genesis::SIGNER_KIND)
+    .bind(admin_key)
+    .fetch_one(&mut **tx)
+    .await?;
     if !wrapped {
         return Err(Error::Denied);
     }
