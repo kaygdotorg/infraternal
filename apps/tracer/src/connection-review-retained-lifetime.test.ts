@@ -52,6 +52,8 @@ function fixture() {
     parsedOutputVersion: 0,
     closed: false, attachmentConfirmed: false, inputNeedsResend: false, retainedInput: undefined,
     inputQueue: queue, inputScratch: new Uint8Array(16 * 1024),
+      // The input pump's state (#913): `Object.create` skips the constructor that sets it.
+      inputSendScratch: new Uint8Array(16 * 1024), sentInSeq: 0n, sendInSeq: 0n, inputFramesInFlight: [], tracedInput: [],
     inputModifiers: { ctrl: "off", alt: "off" }, cursorEpoch: 0,
     nextInSeq: 0n, ackedInSeq: 0n, sessionId: new Uint8Array(16),
     outputQueue: { clear() {} }, terminal: { reset() {}, focus() {} },

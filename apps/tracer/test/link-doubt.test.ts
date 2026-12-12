@@ -20,6 +20,7 @@ interface DoubtProbe {
   handleTerminalFrame(frame: WireFrame, message: Uint8Array, at: number): void;
 }
 
+/** A terminal fake with a confirmed attachment, its sent frames, readiness reports and connection failures; `status` is its status line. */
 function confirmedClient(status = "") {
   const sent: WireFrame[] = [];
   const readiness: boolean[] = [];
@@ -39,7 +40,9 @@ function confirmedClient(status = "") {
     closed: false, attached: true, attachmentConfirmed: true, sessionGone: false,
     suppressReplayResponses: false, replayResponseFence: undefined,
     inputModifiers: { ctrl: "off", alt: "off" }, inputQueue: queue,
-    inputScratch: new Uint8Array(16 * 1024), nextInSeq: 0n, ackedInSeq: 0n,
+    inputScratch: new Uint8Array(16 * 1024),
+      // The input pump's state (#913): `Object.create` skips the constructor that sets it.
+      inputSendScratch: new Uint8Array(16 * 1024), sentInSeq: 0n, sendInSeq: 0n, inputFramesInFlight: [], tracedInput: [], nextInSeq: 0n, ackedInSeq: 0n,
     streamId: 1, lastOutSeq: 0n, receivedOutSeq: 0n, sessionId: new Uint8Array(16),
     config: { hooks: {}, status: { textContent: status, hidden: status === "" } },
     conn: { streamAttached: (ready: boolean) => readiness.push(ready), retryForInput: () => {} }, keyAck: new KeyAckRtt(),
