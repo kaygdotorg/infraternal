@@ -69,7 +69,7 @@ export function showStartupNotice(input: StartupNoticeInput): void {
     icon: ICONS.terminal, duration: 0, actionGroupLabel: "Switch to the Infraternal Multiplexer?",
     iconActions: [
       { label: proposal ? "Switch to the Infraternal Multiplexer" : "Copy the line that switches", icon: ICON_CHECK, onSelect: switchChoice },
-      { label: `Keep ${other}, don't ask again on this host`, icon: ICON_X, onSelect() {} },
+      { label: `Keep ${other}, don't ask again on this device`, icon: ICON_X, onSelect() {} },
       { label: "About the Infraternal Multiplexer", icon: ICON_HELP, keepOpen: true, onSelect: () => { openDocs(docsUrl); } },
     ],
   };

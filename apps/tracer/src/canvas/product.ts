@@ -184,7 +184,7 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
     accountId: options.accountId,
     host: options.host.name,
     async requestEnd(id) { await connection.call("terminal.end", { session_id: id }); },
-    onEndError() { core.toast.show({ message: "Couldn't end the session. Check the host connection and try again.", tone: "error" }); },
+    onEndError() { core.toast.show({ message: "Couldn't end the session. Check the device connection and try again.", tone: "error" }); },
   });
   let disposed = false, hostsStarted = false;
   let startHosts = (): void => {};
@@ -301,7 +301,7 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
     welcomedOnce = true;
   });
   let readyRemoval: import("./context").Adapters["hostRemoval"];
-  const removal: NonNullable<import("./context").Adapters["hostRemoval"]> = { label: () => readyRemoval?.label(), forget: (id, name, anchor, returnFocus) => readyRemoval?.forget?.(id, name, anchor, returnFocus), remove: (id, name, anchor, returnFocus, confirmed) => readyRemoval?.remove(id, name, anchor, returnFocus, confirmed) ?? Promise.resolve({ state: "refused" as const, message: "Host removal is still loading. Try again in a moment." }) };
+  const removal: NonNullable<import("./context").Adapters["hostRemoval"]> = { label: () => readyRemoval?.label(), forget: (id, name, anchor, returnFocus) => readyRemoval?.forget?.(id, name, anchor, returnFocus), remove: (id, name, anchor, returnFocus, confirmed) => readyRemoval?.remove(id, name, anchor, returnFocus, confirmed) ?? Promise.resolve({ state: "refused" as const, message: "Device removal is still loading. Try again in a moment." }) };
   const offStartup = connection.onWelcome(() => {
     startup.welcomed();
     updateShellLink({ status: "connected", path: "Via coordinator" });

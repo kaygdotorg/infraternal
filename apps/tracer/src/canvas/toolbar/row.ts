@@ -78,7 +78,7 @@ export function createToolbar(cx: Ctx, phoneContext?: typeof createPhoneContextB
     { id: "new-window-right", label: "New window right", icon: ICONS.newRight, onSelect: () => windowAction((w) => cx.win.newWindow(w, "right")) },
     { id: "new-window-below", label: "New window below", icon: ICONS.newBelow, onSelect: () => windowAction((w) => cx.win.newWindow(w, "below")) },
     ...(cx.adapters.inventory ? [{ id: "sessions", label: "Sessions", icon: SESSION_ICON.sessions, onSelect: openSessions }] : []),
-    ...(cx.adapters.addHost ? [{ id: "add", label: "Add host", icon: ICONS.plus, onSelect: () => cx.adapters.addHost?.() }] : []),
+    ...(cx.adapters.addHost ? [{ id: "add", label: "Add devices", icon: ICONS.plus, onSelect: () => cx.adapters.addHost?.() }] : []),
     { id: "sidebar", label: "Sidebar", icon: ICONS.sidebar, onSelect: () => stage.querySelector<HTMLButtonElement>("#sidebar-toggle")?.click() },
   ];
   const row: ToolbarRow = core.setCanvasRow(items);

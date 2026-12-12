@@ -52,7 +52,7 @@ export const consoleLeaves = (cx: Ctx): BranchSection["leaves"] => {
     const label = shared && entry.user ? `${entry.user}@${host}` : host;
     return [
       // A host is renamed through the Mesh (its node name), so only a host the Mesh knows can be.
-      { id: shared ? `h:${entry.id}` : `h:${host}`, label, heading: true, ...(note ? { meta: note } : {}), ...(!shared && meshHosts?.has(host) && cx.mesh ? { renamable: true, renameLabel: "Host name" } : {}) },
+      { id: shared ? `h:${entry.id}` : `h:${host}`, label, heading: true, ...(note ? { meta: note } : {}), ...(!shared && meshHosts?.has(host) && cx.mesh ? { renamable: true, renameLabel: "Device name" } : {}) },
       ...(note === "locked" ? [{ id: `${UNLOCK_ROW_PREFIX}${entry.id}`, label: "Unlock to connect", glyph: "◇", depth: 1 as const }] : []),
     ];
   };

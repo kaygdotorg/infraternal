@@ -60,12 +60,12 @@ export interface VaultListSource {
 }
 
 /** The refusal when no host of the account keeps Secrets. */
-export const NO_STORAGE = "Turn on Secrets storage on a host first.";
+export const NO_STORAGE = "Turn on Secrets storage on a device first.";
 /**
  * The refusal when more than one host could store a new vault. Choosing one is not built: it waits on the owner's questions
  * about device-signed role changes and the list's home (P1-2 on #830), so the source refuses rather than guess.
  */
-export const CHOOSE_HOST = "More than one host stores Secrets. Choosing a host for a new vault isn’t available yet.";
+export const CHOOSE_HOST = "More than one device stores Secrets. Choosing a device for a new vault isn’t available yet.";
 
 /** Most pages one host's list may take: a guard against a host that never says it is done. */
 const MAX_LIST_PAGES = 1024;
@@ -90,7 +90,7 @@ export function createOwnerListSource(transport: SecretsTransport, hosts: () => 
       for (const host of await storing()) {
         let after: string | undefined;
         for (let page = 0; ; page += 1) {
-          if (page >= MAX_LIST_PAGES) throw new Error("the host's list has more pages than it may");
+          if (page >= MAX_LIST_PAGES) throw new Error("the device's list has more pages than it may");
           const reply = await transport.list(host, after);
           for (const entry of reply.vaults) {
             const earlier = at.get(entry.vault_id);

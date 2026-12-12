@@ -72,7 +72,7 @@ export function canvasEntries(cx: Ctx): PaletteEntry[] {
     // Every session on every host (D178), by name, with its state in the hint so "detached" or "exited" finds them.
     const inv = cx.adapters.inventory;
     if (inv?.status() === "ready") {
-      if (state.activeWin && isTerminal(state.activeWin)) out.push({ group: "Sessions", glyph: "▤", icon: SESSION_ICON.sessions, label: "Sessions on this host", hint: "session manager", action: "canvas:sessions" });
+      if (state.activeWin && isTerminal(state.activeWin)) out.push({ group: "Sessions", glyph: "▤", icon: SESSION_ICON.sessions, label: "Sessions on this device", hint: "session manager", action: "canvas:sessions" });
       const allowed = new Set(cx.adapters.sessions.hosts().map((h) => h.name));
       for (const host of inv.hosts().filter((h) => allowed.has(h))) {
         for (const s of [...inv.list(host)].sort(byFrecency)) {

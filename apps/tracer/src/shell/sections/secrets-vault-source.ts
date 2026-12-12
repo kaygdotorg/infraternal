@@ -75,9 +75,9 @@ const DEVICE_ID = "browser";
 const PROBLEMS = {
   changedElsewhere: "Changed outside your devices, so it stays closed.",
   unreadable: "Couldn’t open this vault. It stays closed.",
-  unreachable: "Couldn’t reach the host that keeps this vault.",
+  unreachable: "Couldn’t reach the device that keeps this vault.",
   rolledBack: "An older copy came back, so this vault stays closed.",
-  onSeveralHosts: "This vault is listed by more than one host.",
+  onSeveralHosts: "This vault is listed by more than one device.",
 } as const;
 
 /** The refusal of any work that a lock overtook. */

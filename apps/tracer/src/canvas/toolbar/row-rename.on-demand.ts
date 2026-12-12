@@ -37,7 +37,7 @@ export function createRowRename(cx: Ctx, editing: (open: boolean) => void): (row
     editing(true);
     renaming = beginInlineRename({
       value: was,
-      label: row.dataset.renameLabel ?? "Host name",
+      label: row.dataset.renameLabel ?? "Device name",
       place: (input) => { restore = placeOverName(label, container, input); },
       commit: (value) => {
         const next = value.trim();
