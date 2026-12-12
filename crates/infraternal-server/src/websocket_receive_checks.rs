@@ -11,36 +11,22 @@
 //!   frames together are a prefix of the Binary bytes received;
 //! - the receive buffer never grows past [`MAX_SOCKET_BUFFER`];
 //! - a protocol failure is reported only for bytes the decoder itself
-//!   refuses, Text messages are always refused, and a Close keeps only an
-//!   allow-listed reason (`safe_websocket_reason`);
+//!   refuses, Text messages are always refused, and a Close ends the
+//!   receive with nothing kept from its code or text;
 //! - the end of the stream leaves at most one unfinished frame behind.
 //!
-//! The same input also drives the two JSON bodies a browser sends to open a
-//! terminal (`TerminalOpen` and the startup-hint `Request`), which must never
-//! panic and must accept only in-range sizes.
+//! Inputs whose first byte has its high bit set once drove the terminal-open and
+//! startup-hint bodies. Those parsers went with the server terminal path (#893,
+//! D422 as amended, D491); such inputs are now ignored, so committed seeds keep
+//! their meaning.
 //!
 //! Only built for tests and the `parser-checks` feature (the fuzz harness).
 
-use super::{
-    BrowserTerminalOpen, Inbound, MAX_SOCKET_BUFFER, ReceiveFailure, TerminalOpen, receive_wire,
-};
+use super::{Inbound, MAX_SOCKET_BUFFER, ReceiveFailure, receive_wire};
 use axum::extract::ws::Message;
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use infraternal_protocol::{DecodeError, decode_muxed_frame};
-
-/// Close reasons `safe_websocket_reason` may hand on; anything else a
-/// browser sends must come out as one of these.
-const ALLOWED_REASONS: [&str; 8] = [
-    "",
-    "connection unresponsive",
-    "tracer connection rotation",
-    "tracer resume probe",
-    "window closed",
-    "connection closed",
-    "connection ended",
-    "other",
-];
 
 /// Split one fuzz input into WebSocket messages.
 ///
@@ -80,7 +66,6 @@ pub fn verify_receive_wire_sample(data: &[u8]) {
         return;
     };
     if selector & 0x80 != 0 {
-        check_open_bodies(data);
         return;
     }
     let messages = messages(data);
@@ -135,10 +120,7 @@ pub fn verify_receive_wire_sample(data: &[u8]) {
                     }
                 }
                 Ok(Some(Inbound::TransportPing(_) | Inbound::TransportPong(_))) => {}
-                Ok(Some(Inbound::SocketClose { reason, .. })) => {
-                    assert!(reason.is_none_or(|reason| ALLOWED_REASONS.contains(&reason)));
-                    break;
-                }
+                Ok(Some(Inbound::SocketClose)) => break,
                 Ok(Some(Inbound::Failure(failure))) => {
                     if let ReceiveFailure::Protocol = failure {
                         // Either a Text message arrived, or the decoder itself
@@ -168,17 +150,6 @@ pub fn verify_receive_wire_sample(data: &[u8]) {
             }
         }
     });
-}
-
-/// Feed the bytes to the two terminal-open JSON bodies; accepted sizes must be in range.
-fn check_open_bodies(data: &[u8]) {
-    if let Ok(open) = serde_json::from_slice::<TerminalOpen>(data)
-        && open.valid()
-    {
-        assert!((1..=500).contains(&open.cols) && (1..=300).contains(&open.rows));
-    }
-    let _ = serde_json::from_slice::<BrowserTerminalOpen>(data);
-    let _ = crate::terminal_startup::Request::parse(data);
 }
 
 /// Replays the committed seed corpus through the fuzz entry point, so the

@@ -973,9 +973,6 @@ mod plugin_no_features;
 #[path = "socket_tests/claude_review_visible_liveness.rs"]
 mod claude_review_visible_liveness;
 
-#[path = "socket_tests/terminal_exit.rs"]
-mod terminal_exit;
-
 #[path = "socket_tests/authority_stall_soak.rs"]
 mod authority_stall_soak;
 #[cfg(feature = "desktop")]

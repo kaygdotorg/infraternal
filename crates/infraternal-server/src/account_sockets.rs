@@ -126,18 +126,6 @@ impl AccountSockets {
         victim.claim().then_some(victim)
     }
 
-    /// Asks every live socket of the account to prove its browser still answers. Returns at once: the sockets' own
-    /// transports send the probe and end a socket that stays silent.
-    pub(crate) fn challenge_all(&self) {
-        let Ok(mut viewers) = self.viewers.lock() else {
-            return;
-        };
-        viewers.retain(|viewer| viewer.strong_count() != 0);
-        for viewer in viewers.iter().filter_map(Weak::upgrade) {
-            viewer.challenged.notify_one();
-        }
-    }
-
     /// Registers a fresh viewer for a socket that got `permit`.
     fn admit(self: &Arc<Self>, permit: OwnedSemaphorePermit) -> Option<AccountSlot> {
         let viewer = Arc::new(Viewer::default());

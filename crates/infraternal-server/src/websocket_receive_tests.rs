@@ -43,8 +43,10 @@ async fn buffered_control_frames_cannot_monopolize_a_transport_turn() {
     assert!(received.get() < 4096);
 }
 
+/// A browser's Close, whatever its code and text, comes out as a bare
+/// [`Inbound::SocketClose`]: none of that untrusted input is kept (#893).
 #[tokio::test]
-async fn browser_websocket_close_keeps_its_code_and_discards_unknown_reason_text() {
+async fn browser_websocket_close_keeps_nothing_of_its_code_or_text() {
     let close = Message::Close(Some(axum::extract::ws::CloseFrame {
         code: 4001,
         reason: "private terminal contents".into(),
@@ -54,10 +56,7 @@ async fn browser_websocket_close_keeps_its_code_and_discards_unknown_reason_text
     let mut deadline = None;
     assert!(matches!(
         receive_wire(&mut source, &mut buffered, &mut deadline).await,
-        Ok(Some(Inbound::SocketClose {
-            code: Some(4001),
-            reason: Some("other"),
-        }))
+        Ok(Some(Inbound::SocketClose))
     ));
 }
 

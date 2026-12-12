@@ -49,10 +49,13 @@ const BACKGROUND_CALL_BITS: u32 = PREPARATION_CALL_BIT | RETIREMENT_CALL_BIT;
 /// Each browser stream's output queue, bounded in bytes tied to the credit window [D381, #477].
 #[path = "embedded_output_queue.rs"]
 mod output_queue;
-use output_queue::{OUTPUT_QUEUE_SLOTS, OutputQueue};
+#[cfg(test)]
+use output_queue::OUTPUT_QUEUE_SLOTS;
+use output_queue::OutputQueue;
 /// The most unspent output credit one browser stream may hold; it also sizes the queue cap.
 const MAX_OUTPUT_CREDIT: u64 = 8 * 1024 * 1024;
 // Bounded actor input queues backpressure each attachment forwarding worker.
+#[cfg(test)]
 const INPUT_CAPACITY: usize = 4;
 const READ_CHUNK: usize = 16 * 1024;
 const MAX_BUFFERED_WIRE: usize = MAX_FRAME_LEN + READ_CHUNK + 10;
@@ -182,8 +185,13 @@ pub(crate) struct TerminalSize {
     pub px_h: u16,
 }
 
-/// Output returned by one attached terminal stream.
+/// Output returned by one attached terminal stream. Only tests read it: no production code
+/// attaches to a terminal since the server relay went (#893, D422 as amended, D491).
 #[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "#893: only tests read leg-A terminal output")
+)]
 pub(crate) enum TerminalOutput {
     /// PTY bytes and their absolute offset.
     Output { out_seq: u64, bytes: Bytes },
@@ -204,22 +212,29 @@ pub(crate) enum TerminalOutput {
     Recovered,
     /// The server or infraternal agent retired one terminal stream with a safe reason.
     Closed {
+        #[expect(dead_code, reason = "#893: only the removed relay close log read it")]
         who: CloseWho,
         code: u16,
+        #[expect(dead_code, reason = "#893: only the removed relay close log read it")]
         reason: &'static str,
     },
 }
 
 /// A single client attachment to a terminal session owned by its host infraternal agent.
+/// Test-only since the server relay went (#893): tests drive the leg-B engine through it.
+#[cfg(test)]
 pub(crate) struct TerminalAttachment {
     handle: AttachmentHandle,
     output: mpsc::Receiver<TerminalOutput>,
 }
 
-/// A cloneable attachment sender; its last drop detaches the leg-B stream.
+/// A cloneable attachment sender; its last drop detaches the leg-B stream. Test-only (#893).
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct AttachmentHandle(Arc<AttachmentHandleInner>);
 
+/// The shared state behind [`AttachmentHandle`]: its ids, input queue and Ack cursor.
+#[cfg(test)]
 struct AttachmentHandleInner {
     id: u64,
     stream_id: u32,
@@ -229,28 +244,14 @@ struct AttachmentHandleInner {
 }
 
 /// A fence completes only after all earlier frames reached the host command FIFO.
+#[cfg(test)]
 enum ForwardInput {
     Frame(Bytes),
     Fence(oneshot::Sender<()>),
 }
 
+#[cfg(test)]
 impl AttachmentHandle {
-    /// A handle on no host: its channels have no receivers, so every send fails.
-    /// For tests of the socket's bookkeeping, which never reach a host.
-    #[cfg(test)]
-    pub(crate) fn detached_for_test(stream_id: u32) -> Self {
-        let (commands, _) = mpsc::channel(1);
-        let (input, _) = mpsc::channel(1);
-        let (_, input_acked) = watch::channel(0);
-        Self(Arc::new(AttachmentHandleInner {
-            id: 1,
-            stream_id,
-            input,
-            input_acked,
-            commands,
-        }))
-    }
-
     /// The server-opened, even-numbered leg-B stream corresponding to this client attachment.
     #[must_use]
     pub fn stream_id(&self) -> u32 {
@@ -280,43 +281,7 @@ impl AttachmentHandle {
             .await
             .map_err(|_| AgentError::Unavailable)
     }
-    /// Replies are best effort, separately bounded, and retain their query deadline
-    /// through the host command queue. They never park a keyboard-credit waiter.
-    pub(crate) fn reply(&self, query_seq: u64, bytes: Bytes, expires: std::time::Instant) -> bool {
-        !bytes.is_empty()
-            && bytes.len() <= 1024
-            && self
-                .0
-                .commands
-                .try_send(Command::Reply {
-                    attachment_id: self.0.id,
-                    query_seq,
-                    bytes,
-                    expires,
-                })
-                .is_ok()
-    }
 
-    /// Preserve browser wire order across the asynchronous input forwarder.
-    /// The direct reply API still bypasses keyboard credit; this fence only
-    /// waits for earlier admitted frames to be published, within reply expiry.
-    pub(crate) async fn reply_after_queued_input(
-        &self,
-        query_seq: u64,
-        bytes: Bytes,
-        expires: std::time::Instant,
-    ) -> bool {
-        if std::time::Instant::now() >= expires {
-            return false;
-        }
-        if !matches!(
-            tokio::time::timeout_at(expires.into(), self.publish_queued_input()).await,
-            Ok(Ok(()))
-        ) {
-            return false;
-        }
-        self.reply(query_seq, bytes, expires)
-    }
     /// Wait until the input forwarder has put every preceding frame in the
     /// host command FIFO. The caller can then enqueue work behind those frames.
     pub(crate) async fn publish_queued_input(&self) -> Result<(), AgentError> {
@@ -330,6 +295,7 @@ impl AttachmentHandle {
     }
 }
 
+#[cfg(test)]
 impl Drop for AttachmentHandleInner {
     fn drop(&mut self) {
         let _ = self.commands.try_send(Command::Detach {
@@ -338,6 +304,7 @@ impl Drop for AttachmentHandleInner {
     }
 }
 
+#[cfg(test)]
 impl TerminalAttachment {
     /// Separate the cloneable input handle from its single output receiver.
     pub fn split(self) -> (AttachmentHandle, mpsc::Receiver<TerminalOutput>) {
@@ -369,6 +336,8 @@ pub(crate) struct EmbeddedAgent {
     /// Browser mesh links this host's infraternal agent accepted, by link (#580).
     #[cfg(feature = "remote")]
     browser_links: BrowserLinks,
+    /// The next test attachment's id (#893: only tests attach).
+    #[cfg(test)]
     next_attachment_id: Arc<AtomicU64>,
     session_inventory: watch::Sender<SessionInventoryState>,
     /// `infraternal windows` requests from the host's sessions (D493), for [`crate::windows`].
@@ -593,6 +562,7 @@ impl EmbeddedAgent {
             cleanup,
             changes: notice,
             restarts: restart_notice,
+            #[cfg(test)]
             next_attachment_id: Arc::new(AtomicU64::new(1)),
             session_inventory,
             window_requests,
@@ -628,6 +598,7 @@ impl EmbeddedAgent {
             cleanup,
             changes: notice,
             restarts: restart_notice,
+            #[cfg(test)]
             next_attachment_id: Arc::new(AtomicU64::new(1)),
             session_inventory,
             window_requests,
@@ -684,6 +655,7 @@ impl EmbeddedAgent {
                 cleanup,
                 changes: notice,
                 restarts: restart_notice,
+                #[cfg(test)]
                 next_attachment_id: Arc::new(AtomicU64::new(1)),
                 session_inventory,
                 window_requests,
@@ -1042,6 +1014,8 @@ impl EmbeddedAgent {
 
     /// Attach one stream to a terminal session and ask for replay from its last offsets.
     /// The host actor reports liveness for the shared link while the stream is attached.
+    /// Test-only (#893): no production code attaches since the server relay went.
+    #[cfg(test)]
     pub async fn attach(
         &self,
         session_id: [u8; 16],
@@ -1054,6 +1028,7 @@ impl EmbeddedAgent {
     }
 
     /// Attach one terminal stream and carry its cursor and credit state into the actor.
+    #[cfg(test)]
     async fn attach_session(
         &self,
         session_id: [u8; 16],
@@ -1160,6 +1135,7 @@ impl EmbeddedAgent {
             cleanup,
             changes: notice,
             restarts: restart_notice,
+            #[cfg(test)]
             next_attachment_id: Arc::new(AtomicU64::new(1)),
             session_inventory,
             window_requests,
@@ -1239,6 +1215,10 @@ enum Command {
         input_json: Vec<u8>,
         reply: ActionReply,
     },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "#893: only test attachments send it")
+    )]
     Attach {
         id: u64,
         session_id: [u8; 16],
@@ -1249,19 +1229,26 @@ enum Command {
         input_credit: watch::Sender<u64>,
         reply: oneshot::Sender<Result<(u64, u32), AgentError>>,
     },
-    Input {
-        attachment_id: u64,
-        frame: Bytes,
-    },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "#893: only test attachments send it")
+    )]
+    Input { attachment_id: u64, frame: Bytes },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "#893: only test attachments send it")
+    )]
     Reply {
         attachment_id: u64,
         query_seq: u64,
         bytes: Bytes,
         expires: std::time::Instant,
     },
-    Detach {
-        attachment_id: u64,
-    },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "#893: only test attachments send it")
+    )]
+    Detach { attachment_id: u64 },
 }
 
 /// The host-link actor's state for one browser attachment: its cursors, retained unacknowledged
@@ -1778,6 +1765,13 @@ struct OpenResult {
     note: Option<String>,
 }
 /// Trusted host open metadata; account fallback is visible without exposing uid selection to clients.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "#893: only the removed relay showed the account metadata; tests still check it"
+    )
+)]
 pub struct TerminalOpened {
     pub session_id: [u8; 16],
     pub account: Option<String>,
@@ -1786,6 +1780,8 @@ pub struct TerminalOpened {
     pub note: Option<String>,
 }
 
+/// Forward one test attachment's queued input frames, in order, to the host actor.
+#[cfg(test)]
 async fn forward_inputs(
     attachment_id: u64,
     mut input: mpsc::Receiver<ForwardInput>,
@@ -4372,10 +4368,6 @@ pub(crate) static TEST_CLOSE_LINES: std::sync::Mutex<Vec<u32>> = std::sync::Mute
 pub(crate) fn test_control_queue_state(peer: std::net::SocketAddr) -> Option<(bool, usize)> {
     writes::test_control_queue_state(peer)
 }
-
-#[cfg(test)]
-#[path = "embedded_reply_order_tests.rs"]
-mod reply_order_tests;
 
 /// Where the node's browser mesh datagrams go: one bounded queue per link the coordinator is
 /// pumping (`crate::browser_mesh`, #580). The actor delivers without waiting; a link whose

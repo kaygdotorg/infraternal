@@ -1,19 +1,23 @@
 //! When someone last typed or attached a terminal, for the update quiet window (#211 S4, D251).
 //!
 //! D251 applies a staged update only "in a quiet window (the server is idle for a few
-//! minutes: no typing, no attach in progress)". The terminal input and attach paths
-//! call [`note`]. The updater asks [`idle_for`] how long it has been since then.
+//! minutes: no typing, no attach in progress)". Activity is recorded with [`note`], and
+//! the updater asks [`idle_for`] how long it has been since then.
+//!
+//! The server terminal relay used to call [`note`] on every typed frame and attach. It is
+//! gone (#893, D422 as amended, D491), so for now nothing calls it and the server reads as
+//! idle since its clock started. The owner chose (2026-12-12, #893: "Devices report") that
+//! devices send a content-free "busy typing" flag instead, which calls [`note`] again; that
+//! is the next #893 slice.
 //!
 //! **Frozen during a switch (J1085).** From the moment the server starts the D295
-//! database copy until it execs the new release, terminal input, attach and open are
-//! refused ([`frozen`]): the socket closes, and the browser keeps its unacknowledged
-//! input and sends it again to the next process. Otherwise input acknowledged after
-//! the copy would be rewound by an undo while the shim keeps the newer cursor, and
-//! the session would refuse to reattach.
+//! database copy until it execs the new release, the requests that write terminal rows
+//! are refused ([`frozen`]): session permits, browser mesh leases and terminal ends.
+//! Otherwise a row written after the copy would be rewound by an undo.
 //!
-//! **Cost.** [`note`] runs on every terminal input frame. It reads the coarse monotonic
-//! clock (a vDSO read with no system call, a few nanoseconds) and does one relaxed
-//! atomic store. Nothing waits on it and nothing is allocated.
+//! **Cost.** [`note`] reads the coarse monotonic clock (a vDSO read with no system call,
+//! a few nanoseconds) and does one relaxed atomic store. Nothing waits on it and nothing
+//! is allocated.
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(any(feature = "release", test))]
 use std::time::Duration;
@@ -21,13 +25,13 @@ use std::time::Duration;
 /// Set while an update switch is between its database copy and its exec.
 static FROZEN: AtomicBool = AtomicBool::new(false);
 
-/// Refuse (or admit again) terminal input, attach and open for an update switch.
+/// Refuse (or admit again) the terminal-row writes for an update switch.
 #[cfg(any(feature = "release", test))]
 pub(crate) fn freeze(frozen: bool) {
     FROZEN.store(frozen, Ordering::Relaxed);
 }
 
-/// Whether terminal input, attach and open must be refused now (see the module docs).
+/// Whether terminal-row writes must be refused now (see the module docs).
 #[must_use]
 pub(crate) fn frozen() -> bool {
     FROZEN.load(Ordering::Relaxed)
@@ -49,7 +53,15 @@ fn seconds() -> u64 {
         .max(1)
 }
 
-/// Record terminal activity now: a keystroke or other input frame, or an attach.
+/// Record terminal activity now: someone typed or attached.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "#893: the relay that called it is removed; the devices' typing flag calls it \
+                  next (owner answer 2026-12-12, S10e)"
+    )
+)]
 pub(crate) fn note() {
     LAST.store(seconds(), Ordering::Relaxed);
 }

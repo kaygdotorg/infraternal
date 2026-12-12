@@ -135,19 +135,14 @@ async fn review3_identified_privacy_timing_and_binding_replays() {
     println!("foreign jar denied; original success; replay/reuse after success denied");
 }
 
+/// A socket for the review-3 regressions, with a 30 s authority read bound.
 async fn review3_socket() -> (Fixture, SocketAddr, tokio::task::JoinHandle<()>, UnixStream) {
-    review3_socket_with_timeouts(None, Duration::from_secs(30)).await
+    review3_socket_with_authority_read_timeout(Duration::from_secs(30)).await
 }
 
-/// Override authority reads for regressions that need to exercise the production interval.
+/// A socket whose authority reads use `authority_read_timeout`, so regressions can exercise
+/// the production interval.
 async fn review3_socket_with_authority_read_timeout(
-    timeout: Duration,
-) -> (Fixture, SocketAddr, tokio::task::JoinHandle<()>, UnixStream) {
-    review3_socket_with_timeouts(None, timeout).await
-}
-
-async fn review3_socket_with_timeouts(
-    terminal_timeout: Option<Duration>,
     authority_read_timeout: Duration,
 ) -> (Fixture, SocketAddr, tokio::task::JoinHandle<()>, UnixStream) {
     let f = fixture().await;
@@ -161,11 +156,6 @@ async fn review3_socket_with_timeouts(
     .unwrap()
     .with_handshake_timeout(Duration::from_secs(30))
     .with_authority_read_timeout(authority_read_timeout);
-    let state = if let Some(timeout) = terminal_timeout {
-        state.with_terminal_connect_timeout(timeout)
-    } else {
-        state
-    };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {

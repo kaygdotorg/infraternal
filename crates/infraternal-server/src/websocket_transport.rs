@@ -82,11 +82,6 @@ impl EndReason {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct SocketClose {
-    pub(super) code: Option<u16>,
-    pub(super) reason: Option<&'static str>,
-}
 type Writer = Arc<Mutex<SplitSink<WebSocket, Message>>>;
 
 struct Queued {
@@ -143,7 +138,6 @@ struct Context {
     viewer: Arc<crate::account_sockets::Viewer>,
     // The first classified end wins so teardown cannot turn malformed input into an ordinary disconnect.
     ended: AtomicU8,
-    socket_close: LeaseMutex<SocketClose>,
     closed: Notify,
     proof_changed: Notify,
     /// Messages received from the browser, of any kind: proof that it was there when each
@@ -163,23 +157,9 @@ impl Context {
         }
     }
 
+    /// Why the socket ended: the first classified end wins.
     fn end_reason(&self) -> EndReason {
         EndReason::from_code(self.ended.load(Ordering::Acquire))
-    }
-
-    fn socket_close(&self) -> SocketClose {
-        *self
-            .socket_close
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn set_socket_close(&self, close: SocketClose) {
-        if let Ok(mut current) = self.socket_close.lock()
-            && current.code.is_none()
-        {
-            *current = close;
-        }
     }
 
     /// Restarts the browser liveness lease after an activation change and wakes the proof loop.
@@ -264,6 +244,12 @@ impl Context {
 /// the reader, writer, session capability and queued payloads before SQL cleanup.
 pub(super) struct Transport {
     input: mpsc::Receiver<Queued>,
+    /// Kept alive even though nothing sends on it (#893): the probe loop ends when its
+    /// sender drops, which would end the socket.
+    #[expect(
+        dead_code,
+        reason = "#893: only `active` read it; holding it keeps the probe loop's channel open"
+    )]
     active: watch::Sender<bool>,
     context: Arc<Context>,
     tasks: tokio::task::JoinSet<()>,
@@ -300,7 +286,6 @@ impl Transport {
             viewer_visibility,
             viewer,
             ended: AtomicU8::new(0),
-            socket_close: LeaseMutex::new(SocketClose::default()),
             closed: Notify::new(),
             proof_changed: Notify::new(),
             heard: AtomicU64::new(0),
@@ -360,6 +345,12 @@ impl Transport {
         )
     }
 
+    /// Turn the route's liveness probes on or off. Only attached terminal streams turned them
+    /// on, so nothing calls this since the server relay went (#893); the probes stay off.
+    #[expect(
+        dead_code,
+        reason = "#893: only terminal attachments activated route probes; the U11 sweep removes the probe path"
+    )]
     pub(super) fn active(&self, active: bool) {
         self.active.send_if_modified(|current| {
             if *current == active {
@@ -370,12 +361,9 @@ impl Transport {
         });
     }
 
+    /// Why the socket ended, once [`Self::recv`] has stopped yielding input.
     pub(super) fn end_reason(&self) -> EndReason {
         self.context.end_reason()
-    }
-
-    pub(super) fn socket_close(&self) -> SocketClose {
-        self.context.socket_close()
     }
 
     pub(super) async fn recv(&mut self) -> Result<Option<Inbound>, ()> {
@@ -513,8 +501,7 @@ async fn read(
         };
         context.heard.fetch_add(1, Ordering::Relaxed);
         let (incoming, size) = match incoming {
-            Inbound::SocketClose { code, reason } => {
-                context.set_socket_close(SocketClose { code, reason });
+            Inbound::SocketClose => {
                 context.retire(EndReason::ClientWentAway);
                 break;
             }

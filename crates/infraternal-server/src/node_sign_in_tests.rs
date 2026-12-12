@@ -1244,7 +1244,6 @@ async fn the_verdict_for_a_shell_follows_the_rules_read_now() {
     // Restored: allowed again (a later attach or the next revision keeps the stream).
     rule("a").await;
     assert_eq!(verdict().await, Some(true));
-    assert!(!world.ends.account_unrecorded(*session.as_bytes()).await);
     // An unknown account is refused for a limited person.
     sqlx::query("UPDATE node_shells SET account=NULL WHERE session=?")
         .bind(session.as_bytes().as_slice())
@@ -1252,8 +1251,6 @@ async fn the_verdict_for_a_shell_follows_the_rules_read_now() {
         .await
         .unwrap();
     assert_eq!(verdict().await, Some(false));
-    // The person is told the next step for it, not that access ended.
-    assert!(world.ends.account_unrecorded(*session.as_bytes()).await);
     // An unreadable record gives no verdict, and so cuts nothing.
     sqlx::query("DROP TABLE node_shells")
         .execute(&world.pool)

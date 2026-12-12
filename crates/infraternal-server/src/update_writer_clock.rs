@@ -21,7 +21,7 @@ use infraternal_db::rusqlite::{Connection, OpenFlags, OptionalExtension, Transac
 use std::{path::Path, time::Duration};
 
 /// The highest valid `terminal_writers.writer_id` (31-bit signed limit so `writer_id * 2`
-/// fits in `u32`, matching `wire_identity::reserve` and `terminal_writer_claim`).
+/// fits in `u32`, matching `wire_identity::reserve`).
 const MAX_WRITER_ID: i64 = 2_147_483_647;
 
 /// Busy timeout for the pre-startup SQLite open. At startup no server pool holds the file,
@@ -132,8 +132,8 @@ mod tests {
 
     use super::*;
 
-    /// Create the minimal schema that `terminal_writer_claim`, `wire_identity` and
-    /// `bootstrap_remote` share for writer ID allocation.
+    /// Create the minimal schema that `wire_identity` and `bootstrap_remote` share for
+    /// writer ID allocation.
     fn init_writer_schema(connection: &Connection) {
         connection
             .execute_batch(
@@ -265,7 +265,7 @@ mod tests {
         assert_eq!(clock, 135);
         assert_eq!(seq, 135);
 
-        // Next allocation (same formula as terminal_writer_claim::SQL_INSERT) must be 136.
+        // The next allocation (the formula the removed terminal writer claim used, #893) must be 136.
         restored
             .execute(
                 "INSERT INTO terminal_writers(writer_id, tag)
