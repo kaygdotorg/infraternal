@@ -33,8 +33,11 @@
 //!    writer transaction, it records the genesis rows and, for the setup account, checks its
 //!    setup token is still live, spends it and makes the account the owner (`setup.rs`
 //!    `finish_setup_tx`). It creates the keeper folder while that transaction is open and commits
-//!    only once the folder exists; a failed commit removes the new folder again, so a failure
-//!    leaves no keeper, no owner and the token unspent. The keeper is installed for every later
+//!    only once the folder exists; a failed commit, or a `Keeper::create` that failed part way,
+//!    removes the new folder again, so a failure leaves no keeper, no owner and the token
+//!    unspent. A process killed between the folder and the commit cannot clean up; while no
+//!    account is the owner, the next server start and the next genesis start move such a folder
+//!    aside (`set_aside_unowned_keeper`), so setup never sticks on it. The keeper is installed for every later
 //!    request, host link and roster page, with no restart.
 //!
 //!    The keeper defends itself against a second genesis: `Keeper::create` refuses a folder
@@ -71,7 +74,7 @@ use infraternal_roster::{
     AccountId, DelegationId, DeploymentId, Role, RoleKey,
     ceremony::{GenesisOffer, countersign_genesis},
     cutover::{GenesisRoles, InventoryEntry},
-    keeper::Keeper,
+    keeper::{Keeper, KeeperError},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -300,6 +303,9 @@ impl Auth {
             let retry_after = live.expires.saturating_sub(now).saturating_add(1);
             return Ok(json!({ "state": "busy", "retry_after": retry_after }));
         }
+        if let Some(dir) = self.join_keeper.dir() {
+            self.set_aside_unowned_keeper(dir, now).await?;
+        }
         let (deployment, keeper, reset) = self.genesis_identity(now).await?;
         let collected = match self.genesis.inventory.get() {
             Some(inventory) => inventory.collect(deployment, reset).await,
@@ -391,6 +397,50 @@ impl Auth {
         .map_err(|_| Error::RemoteUnavailable)?
     }
 
+    /// Move the keeper folder `dir` aside when no account is the owner (#801 JSETUP review
+    /// P2-1, orch ruling 2026-12-12).
+    ///
+    /// Only the setup finish makes the owner and the first keeper, in one commit, so with no
+    /// owner no keeper folder can be one a committed genesis speaks for: it is what a crash
+    /// between writing the folder and the commit left, and it would answer every later setup
+    /// with "exists" and refuse its genesis. It goes to `<dir>.unfinished-<Unix second>`, never
+    /// deleted, under the keeper's own folder lock, so a keeper a finish is creating right now
+    /// (or one that serves) is never moved: that answers `Busy` and is left alone. With an
+    /// owner nothing is moved and `Keeper::create` keeps refusing a second genesis.
+    ///
+    /// # Errors
+    ///
+    /// A database error; a folder that cannot be moved is logged and left.
+    pub(super) async fn set_aside_unowned_keeper(
+        &self,
+        dir: &std::path::Path,
+        now: i64,
+    ) -> Result<()> {
+        let owned: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE owner=1)")
+            .fetch_one(&self.pool)
+            .await?;
+        let Some(name) = dir.file_name().filter(|_| !owned) else {
+            return Ok(());
+        };
+        let mut aside_name = name.to_owned();
+        aside_name.push(format!(".unfinished-{now}"));
+        let aside = dir.with_file_name(aside_name);
+        let folder = dir.to_owned();
+        let moved = tokio::task::spawn_blocking(move || Keeper::set_aside(&folder, &aside))
+            .await
+            .map_err(|_| Error::RemoteUnavailable)?;
+        match moved {
+            Ok(true) => tracing::warn!(
+                "Moved aside a roster keeper folder no owner account speaks for: a setup stopped before it finished"
+            ),
+            Ok(false) | Err(KeeperError::Busy) => {}
+            Err(_) => tracing::warn!(
+                "Could not move aside a roster keeper folder no owner account speaks for"
+            ),
+        }
+        Ok(())
+    }
+
     /// Validate and install the keeper while the ceremony holds the finish slot (module docs,
     /// step 3). With `setup`, the caller is the pending setup account: the same transaction that
     /// records the genesis spends the setup token and makes it the owner.
@@ -466,11 +516,27 @@ impl Auth {
         let folder = dir.clone();
         let genesis = countersigned.genesis;
         let keeper = tokio::task::spawn_blocking(move || {
-            Keeper::create(folder, &genesis, &pin, *keeper_key)
+            // A folder this call makes is this call's to take back: `create` can fail after
+            // writing part of it (the key file, say, on a full disk), and that part would
+            // refuse every later genesis. A folder that was there is never touched here.
+            let existed = folder.try_exists()?;
+            let created = Keeper::create(&folder, &genesis, &pin, *keeper_key);
+            if created.is_err() && !existed && std::fs::remove_dir_all(&folder).is_err() {
+                tracing::warn!("Could not remove the keeper folder a failed genesis left");
+            }
+            created
         })
         .await
         .map_err(|_| Error::RemoteUnavailable)?
         .map_err(|_| Error::RemoteUnavailable)?;
+        #[cfg(test)]
+        if crash::armed() {
+            // A process killed here: the folder stays, the transaction never commits, and the
+            // folder lock goes with the process.
+            drop(keeper);
+            drop(tx);
+            return Err(Error::RemoteUnavailable);
+        }
         if let Err(error) = tx.commit().await {
             // Nothing committed: take the new keeper back off the disk, so a retry can make it
             // again and the server never holds a roster whose admin is not an account.
@@ -591,3 +657,30 @@ impl Auth {
 #[cfg(test)]
 #[path = "roster_genesis_tests.rs"]
 mod tests;
+
+/// A fault-injection point for the genesis finish, compiled only into this crate's own unit
+/// tests (`cfg(test)`), so no build a person runs can contain it. (The test-only genesis helper
+/// needs a `compile_error!` guard because it is a cargo feature another crate can switch on;
+/// this is not a feature at all.) Arming it makes the next finish on this thread stop as a
+/// killed process would: after the keeper folder is written and before the transaction commits
+/// (#801 JSETUP review P2-1). `#[tokio::test]` runs one thread, so the flag never reaches
+/// another test.
+#[cfg(test)]
+pub(super) mod crash {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Whether the next finish on this thread stops before its commit.
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Make the next genesis finish on this thread stop before its commit.
+    pub(in crate::auth) fn arm() {
+        ARMED.with(|armed| armed.set(true));
+    }
+
+    /// Whether to stop now; disarms, so only one finish stops.
+    pub(super) fn armed() -> bool {
+        ARMED.with(|armed| armed.replace(false))
+    }
+}

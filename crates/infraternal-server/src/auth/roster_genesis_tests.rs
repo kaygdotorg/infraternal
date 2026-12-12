@@ -870,26 +870,41 @@ async fn pending_setup(wrapped: bool) -> (Auth, infraternal_test_support::Socket
     .await
     .unwrap();
     auth.set_test_http_time(NOW);
+    seed_pending_setup(&auth, wrapped).await;
+    let storage = infraternal_test_support::SocketTempDir::new("setup-genesis").unwrap();
+    auth.join_keeper =
+        super::super::join_keys::KeeperSlot::opened(storage.path().join("keeper")).await;
+    auth.set_genesis_inventory(Arc::new(OneHost {
+        secret: infraternal_sig::SecretKey::generate().unwrap(),
+    }));
+    (auth, storage)
+}
+
+/// The database half of [`pending_setup`]: the live token, the pending account, its stamped
+/// session, its passkey and, with `wrapped`, its roster signer wrap. A test calls it again
+/// after a restart, which purges the pending account, as running the setup command again does.
+async fn seed_pending_setup(auth: &Auth, wrapped: bool) {
+    let pool = &auth.pool;
     sqlx::query("INSERT INTO setup(singleton,token_hash,expires) VALUES (1,?,?)")
         .bind(hash(SETUP_TOKEN))
         .bind(NOW + super::super::setup::SETUP_TOKEN_LIFE)
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
     sqlx::query("INSERT INTO users(id,name,owner,admin,recovery_hash,username,display_name) VALUES (?,'owner',0,0,'unused','owner','owner')")
-        .bind(ADMIN).execute(&pool).await.unwrap();
+        .bind(ADMIN).execute(pool).await.unwrap();
     sqlx::query("INSERT INTO setup_pending(singleton,user_id,token_hash) VALUES (1,?,?)")
         .bind(ADMIN)
         .bind(hash(SETUP_TOKEN))
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
     sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,address) VALUES (?,?,'enrollment',?,?,?)")
         .bind(hash(&token(ADMIN))).bind(ADMIN).bind(NOW + 1_000).bind(NOW)
-        .bind(super::super::setup::SETUP_ADDRESS).execute(&pool).await.unwrap();
+        .bind(super::super::setup::SETUP_ADDRESS).execute(pool).await.unwrap();
     sqlx::query("INSERT INTO passkeys(id,user_id,credential) VALUES ('key-setup',?,'{}')")
         .bind(ADMIN)
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
     if wrapped {
@@ -907,13 +922,6 @@ async fn pending_setup(wrapped: bool) -> (Auth, infraternal_test_support::Socket
             "the setup account saves its wrap"
         );
     }
-    let storage = infraternal_test_support::SocketTempDir::new("setup-genesis").unwrap();
-    auth.join_keeper =
-        super::super::join_keys::KeeperSlot::opened(storage.path().join("keeper")).await;
-    auth.set_genesis_inventory(Arc::new(OneHost {
-        secret: infraternal_sig::SecretKey::generate().unwrap(),
-    }));
-    (auth, storage)
 }
 
 /// What the setup has spent and made: whether the token is still stored, how many owners
@@ -1029,6 +1037,177 @@ async fn a_finish_after_the_token_went_spends_nothing() {
     ));
     drop(tx);
     assert_eq!(setup_state(&auth).await, (true, 0, true, false));
+}
+
+/// The folders a keeper folder `folder` was moved aside to.
+fn set_aside_folders(folder: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let prefix = format!(
+        "{}.unfinished-",
+        folder.file_name().unwrap().to_str().unwrap()
+    );
+    std::fs::read_dir(folder.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .collect()
+}
+
+/// A server killed after writing the keeper folder and before the finish commits leaves a
+/// keeper no committed record speaks for. The restart, finding no owner, moves the folder
+/// aside unopened (nothing deleted), and the next setup (a new token and account: the restart
+/// purged the old) finishes with no manual fix (#801 JSETUP review P2-1, orch ruling).
+#[tokio::test]
+async fn a_setup_killed_before_its_commit_finishes_after_a_restart() {
+    let (mut auth, storage) = pending_setup(true).await;
+    let folder = storage.path().join("keeper");
+    let offer = start(&auth, ADMIN).await;
+    super::crash::arm();
+    assert!(matches!(
+        auth.roster_genesis_finish(
+            &token(ADMIN),
+            GenesisFinish {
+                signed: sign(offer, ADMIN)
+            },
+            NOW
+        )
+        .await,
+        Err(Error::RemoteUnavailable)
+    ));
+    assert!(
+        folder.join("keeper.db").exists(),
+        "the crash left the folder"
+    );
+    assert_eq!(setup_state(&auth).await, (true, 0, true, false));
+
+    // The restart: the folder is moved aside, not served; the setup is reset.
+    restart(&auth).await;
+    auth.join_keeper = Arc::default();
+    let auth = auth.with_join_keeper(folder.clone()).await;
+    auth.reset_setup_on_start().await.unwrap();
+    assert_eq!(setup_state(&auth).await, (false, 0, false, false));
+    assert!(!folder.exists());
+    let aside = set_aside_folders(&folder);
+    assert_eq!(aside.len(), 1);
+    assert!(aside[0].join("keeper.key").exists(), "nothing is deleted");
+
+    // The setup command runs again, and this setup finishes.
+    seed_pending_setup(&auth, true).await;
+    let offer = start(&auth, ADMIN).await;
+    auth.roster_genesis_finish(
+        &token(ADMIN),
+        GenesisFinish {
+            signed: sign(offer, ADMIN),
+        },
+        NOW + 1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(setup_state(&auth).await, (false, 1, false, true));
+    assert!(auth.session(&token(ADMIN), NOW + 1).await.unwrap().owner);
+}
+
+/// A crash leaves the folder in the same process too (no restart, the next start of the same
+/// setup): the genesis start moves it aside while no account is the owner, and the retry
+/// finishes.
+#[tokio::test]
+async fn a_genesis_start_with_no_owner_moves_a_left_keeper_aside() {
+    let (auth, storage) = pending_setup(true).await;
+    let folder = storage.path().join("keeper");
+    let offer = start(&auth, ADMIN).await;
+    super::crash::arm();
+    assert!(
+        auth.roster_genesis_finish(
+            &token(ADMIN),
+            GenesisFinish {
+                signed: sign(offer, ADMIN)
+            },
+            NOW
+        )
+        .await
+        .is_err()
+    );
+    let offer = start(&auth, ADMIN).await;
+    assert_eq!(set_aside_folders(&folder).len(), 1);
+    auth.roster_genesis_finish(
+        &token(ADMIN),
+        GenesisFinish {
+            signed: sign(offer, ADMIN),
+        },
+        NOW,
+    )
+    .await
+    .unwrap();
+    assert_eq!(setup_state(&auth).await, (false, 1, false, true));
+}
+
+/// Once a genesis committed, nothing moves or replaces its keeper: a normal restart serves it
+/// and a start answers `exists`. Even a server that failed to serve it (a slot that only names
+/// the folder) and offers a different genesis is refused by the folder, which keeps the
+/// committed genesis and stays where it is.
+#[tokio::test]
+async fn a_different_genesis_after_a_committed_one_is_refused() {
+    let (mut auth, storage) = pending_setup(true).await;
+    let folder = storage.path().join("keeper");
+    let offer = start(&auth, ADMIN).await;
+    let first = auth
+        .roster_genesis_finish(
+            &token(ADMIN),
+            GenesisFinish {
+                signed: sign(offer, ADMIN),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+
+    // A normal restart serves the committed keeper.
+    restart(&auth).await;
+    auth.join_keeper = Arc::default();
+    let mut auth = auth.with_join_keeper(folder.clone()).await;
+    assert!(auth.join_keeper.get().is_some());
+    assert!(set_aside_folders(&folder).is_empty());
+    let started = auth
+        .roster_genesis_start(&token(ADMIN), NOW + 1)
+        .await
+        .unwrap();
+    assert_eq!(started["state"], "exists");
+
+    // A slot that names the folder but does not serve its keeper.
+    auth.join_keeper = Arc::default();
+    let pin = || {
+        infraternal_roster::keeper::Keeper::open(&folder)
+            .unwrap()
+            .genesis_pin()
+            .unwrap()
+    };
+    let before = pin();
+    assert_eq!(
+        before.deployment.0.to_vec(),
+        B64.decode(first["deployment"].as_str().unwrap()).unwrap()
+    );
+    auth.join_keeper = super::super::join_keys::KeeperSlot::naming(folder.clone());
+    let offer = start(&auth, ADMIN).await;
+    assert_ne!(
+        offer.deployment, before.deployment,
+        "a fresh deployment is drawn"
+    );
+    assert!(matches!(
+        auth.roster_genesis_finish(
+            &token(ADMIN),
+            GenesisFinish {
+                signed: sign(offer, ADMIN)
+            },
+            NOW + 1
+        )
+        .await,
+        Err(Error::RemoteUnavailable)
+    ));
+    assert_eq!(pin(), before, "the committed genesis is unchanged");
+    assert!(set_aside_folders(&folder).is_empty(), "nothing was moved");
 }
 
 /// The setup account must hold a saved roster signer wrap: a genesis signed with a seed the
