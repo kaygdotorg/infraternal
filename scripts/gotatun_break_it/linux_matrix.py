@@ -28,6 +28,7 @@ from .app_fixture import (
     CoordinatorFixture,
     MeshNode,
     ServerProcessFixture,
+    anchor_nodes,
     new_private_agent_runtime_root,
 )
 from .dns_probe import query_a
@@ -340,8 +341,16 @@ class NamespacePair:
         *,
         extra_members: int = 0,
         with_server: bool = False,
+        roster_fixtures: tuple[Path, Path],
     ) -> None:
-        """Create a fresh peer namespace and apply one allow-all coordinator snapshot."""
+        """Create a fresh peer namespace and apply one allow-all coordinator snapshot.
+
+        `roster_fixtures` names the debug-only test genesis helpers (`roster_host_fixture`,
+        `roster_genesis_fixture`): both agents are anchored in one roster before the snapshot,
+        since an agent admits only the mesh peers its roster lists (#801 U5, D491). The
+        coordinator's extra members are not in that roster; they are synthetic and never
+        handshake.
+        """
         self.binary = binary
         self.coordinator_binary = coordinator_binary
         self.scratch = scratch
@@ -374,6 +383,7 @@ class NamespacePair:
                 label="a",
                 environment=environment,
                 log_root=log_root,
+                identity=True,
             )
             self.right = MeshNode(
                 binary,
@@ -382,7 +392,9 @@ class NamespacePair:
                 namespace_pid=self.peer_namespace.pid,
                 environment=environment,
                 log_root=log_root,
+                identity=True,
             )
+            anchor_nodes([self.left, self.right], *roster_fixtures)
             self.resource_before = {
                 "a": process_counters(self.left.pid),
                 "b": process_counters(self.right.pid),
@@ -1134,6 +1146,7 @@ def _run_case(
     binary: Path,
     coordinator_binary: Path,
     output: Path,
+    roster_fixtures: tuple[Path, Path],
 ) -> dict[str, Any]:
     """Run one fault with fresh namespaces and return its recovery and integrity record."""
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -1150,6 +1163,7 @@ def _run_case(
             output / "fixture",
             extra_members=scale,
             with_server=case.kind == "server-restart",
+            roster_fixtures=roster_fixtures,
         )
         traffic = Traffic(pair, output, duration_seconds=duration)
         fault_started_ns = time.monotonic_ns()
@@ -1238,8 +1252,13 @@ def main() -> None:
     parser.add_argument("--coordinator", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--case", action="append", dest="cases")
+    parser.add_argument("--roster-host-fixture", required=True, type=Path,
+                        help="the infraternal-agent roster_host_fixture example (test-only-roster-genesis)")
+    parser.add_argument("--roster-genesis-fixture", required=True, type=Path,
+                        help="the infraternal-roster roster_genesis_fixture example (test-only-roster-genesis)")
     arguments = parser.parse_args()
-    for path in (arguments.binary, arguments.coordinator):
+    for path in (arguments.binary, arguments.coordinator, arguments.roster_host_fixture,
+                 arguments.roster_genesis_fixture):
         if not path.is_file() or not os.access(path, os.X_OK):
             parser.error(f"required executable is missing or not executable: {path}")
     cases = select_fault_cases(arguments.cases)
@@ -1271,6 +1290,7 @@ def main() -> None:
             binary=arguments.binary,
             coordinator_binary=arguments.coordinator,
             output=arguments.output / case.name,
+            roster_fixtures=(arguments.roster_host_fixture.resolve(), arguments.roster_genesis_fixture.resolve()),
         )
         reports.append(report)
         print(json.dumps(report, separators=(",", ":"), sort_keys=True), flush=True)

@@ -185,6 +185,66 @@ class BinaryNode:
         shutil.rmtree(self.state, ignore_errors=True)
 
 
+class HostFixtures:
+    """The two test genesis helpers (#801 U5): `roster_host_fixture` and `roster_genesis_fixture`.
+
+    A host admits a mesh peer only when its own roster lists that peer, and serves a role only
+    while that roster tags it (D491). These two debug-only examples (feature
+    `test-only-roster-genesis`) give real hosts one shared roster: each stopped host signs its
+    record, one genesis lists them all, and each host keeps it, so its next normal start loads
+    it from disk. Nothing goes over the infraternal agent's inherited socket.
+    """
+
+    def __init__(self, host_fixture, genesis_fixture):
+        """Name both helper binaries by absolute path."""
+        self.host_fixture = str(host_fixture)
+        self.genesis_fixture = str(genesis_fixture)
+
+    def host_step(self, step, home, stdin):
+        """Run one `roster_host_fixture` step for a stopped host; returns its standard output."""
+        (identity, installation), mesh = home
+        done = subprocess.run([self.host_fixture, step, str(identity), str(installation), str(mesh)],
+                              input=stdin, capture_output=True, text=True, timeout=120, check=False)
+        if done.returncode:
+            raise RuntimeError(f"roster_host_fixture {step} failed: {done.stderr.strip()[:256]}")
+        return done.stdout
+
+    def anchor(self, homes, roles=None, stand_ins=()):
+        """Put stopped hosts in one fresh roster and keep it in each host's folders.
+
+        `homes` maps a name to `((identity, installation), mesh_state)` of a host whose
+        infraternal agent is stopped and has made its `WireGuard` key (`mesh.up` ran once).
+        `roles` maps a name to the role names its genesis entry gets. `stand_ins` are 32-byte
+        `WireGuard` keys of peers that are not real processes; each gets a throwaway record.
+        """
+        roles = roles or {}
+        deployment = base64.b64encode(os.urandom(32)).decode()
+        owner = base64.b64encode(os.urandom(16)).decode()
+        lines = [deployment, owner]
+        for name, home in homes.items():
+            record, proof = self.host_step("record", home, f"{deployment}\n{owner}\n").split()
+            lines += [record, proof, ",".join(roles.get(name, ()))]
+        lines += ["wireguard " + base64.b64encode(key).decode() for key in stand_ins]
+        signed = subprocess.run([self.genesis_fixture], input="\n".join(lines) + "\n", capture_output=True,
+                                text=True, timeout=600, check=False)
+        if signed.returncode:
+            raise RuntimeError(f"roster_genesis_fixture failed: {signed.stderr.strip()[:256]}")
+        for home in homes.values():
+            self.host_step("admit", home, signed.stdout)
+
+
+def first_start(binary, scratch, namespace_pid=None):
+    """Start a new host with an identity once so it makes its `WireGuard` key, then stop it.
+
+    Returns its home, `((identity, installation), state)`, for `HostFixtures.anchor` and for
+    the real start afterwards (`BinaryNode(..., state_path=state, identity=(identity,
+    installation))`), which then loads the roster from disk.
+    """
+    node = BinaryNode(binary, scratch, namespace_pid, identity=True)
+    node.crash()
+    return (node.identity, node.installation), node.state
+
+
 class CoordinatorFixture:
     """Run the production-schema coordinator compiler without writing private material."""
     def __init__(self, executable, extra_members=0):

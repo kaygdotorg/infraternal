@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
-"""Measure shipping infraternal agent apply and idle cost with 1,000 public peers [169,170]."""
+"""Measure shipping infraternal agent apply and idle cost with 1,000 public peers [169,170].
+
+A node admits only the mesh peers its own roster lists (D491, #801 U5), so the node starts once
+to make its keys, stops, and is anchored in one genesis that lists it and the 1,000 peers'
+`WireGuard` keys (as stand-in hosts) with the debug-only test genesis helpers
+(`--roster-host-fixture`, `--roster-genesis-fixture`, feature `test-only-roster-genesis`). Its
+real start loads that roster from disk. The binary under test can still be the shipping one.
+"""
 import argparse, hashlib, ipaddress, json, os, subprocess, sys, time
 from pathlib import Path
-from mesh_agent_fixture import BinaryNode
+from mesh_agent_fixture import BinaryNode, HostFixtures, first_start
 
 def usage(pid):
     fields=Path(f"/proc/{pid}/stat").read_text().split()
@@ -12,9 +19,17 @@ def usage(pid):
 
 def main():
     assert Path("/proc/self/uid_map").read_text().split()[2:]==["1"], "isolated user namespace required"
-    a=argparse.ArgumentParser();a.add_argument("--binary",required=True);a.add_argument("--scratch",required=True);args=a.parse_args()
+    a=argparse.ArgumentParser();a.add_argument("--binary",required=True);a.add_argument("--scratch",required=True)
+    a.add_argument("--roster-host-fixture",required=True,help="absolute path of the infraternal-agent roster_host_fixture example")
+    a.add_argument("--roster-genesis-fixture",required=True,help="absolute path of the infraternal-roster roster_genesis_fixture example")
+    args=a.parse_args()
     subprocess.run(["ip","link","set","lo","up"],check=True)
-    node=BinaryNode(args.binary,args.scratch)
+    home=first_start(args.binary,args.scratch)
+    started=time.monotonic_ns()
+    HostFixtures(args.roster_host_fixture,args.roster_genesis_fixture).anchor(
+        {"node":home},stand_ins=[hashlib.sha256(f"public-peer-{i}".encode()).digest() for i in range(2,1002)])
+    anchor_ms=(time.monotonic_ns()-started)//1_000_000
+    node=BinaryNode(args.binary,args.scratch,state_path=home[1],identity=home[0])
     try:
         peers={}
         for i in range(2,1002):
@@ -74,7 +89,7 @@ def main():
                 actions=json.loads(proc.stdout)["data"]["commands"]
                 assert {x["command"] for x in actions}>={"mesh status","mesh peers","mesh up","mesh down"}
                 assert all(x["description"] for x in actions)
-        print(json.dumps({"peer_count":1000,"chunks":len(chunks),"apply_us_including_fsync":apply,"one_endpoint_us_including_fsync":changed["apply_us"],"down_us":down_us,"idle_ticks_10s_on":after-before,"idle_ticks_10s_off":after_off-before_off,"rss_bytes_on":rss_on,"rss_bytes_off":rss_off,"rss_bytes_at_1000_nodes":rss_on*1000,"load":Path("/proc/loadavg").read_text().strip(),"public_cli":"pass"},sort_keys=True))
+        print(json.dumps({"peer_count":1000,"chunks":len(chunks),"apply_us_including_fsync":apply,"one_endpoint_us_including_fsync":changed["apply_us"],"down_us":down_us,"idle_ticks_10s_on":after-before,"idle_ticks_10s_off":after_off-before_off,"rss_bytes_on":rss_on,"rss_bytes_off":rss_off,"rss_bytes_at_1000_nodes":rss_on*1000,"anchor_ms_test_helpers":anchor_ms,"load":Path("/proc/loadavg").read_text().strip(),"public_cli":"pass"},sort_keys=True))
     finally:node.close()
 
 if __name__=="__main__":main()

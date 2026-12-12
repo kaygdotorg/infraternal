@@ -32,9 +32,20 @@ must not already exist because the matrix creates and owns that directory:
     scripts/gotatun_break_it/run_linux_matrix.sh \
       --binary /mnt/build/targets/J526/release/infraternal \
       --coordinator /mnt/build/targets/J526/release/examples/coordinator_fixture \
+      --roster-host-fixture /mnt/build/targets/J526/debug/examples/roster_host_fixture \
+      --roster-genesis-fixture /mnt/build/targets/J526/debug/examples/roster_genesis_fixture \
       --output /home/claude/.cache/codex-scratch/J526/evidence/linux-YYYYMMDD-runN
   '
 ```
+
+An agent admits only the mesh peers its own roster lists (#801 U5), so both
+agents are anchored in one roster before the coordinator snapshot. The two
+roster helpers are debug-only examples (they refuse to build without debug
+assertions); build them with
+`cargo build -p infraternal-agent --features test-only-roster-genesis --example roster_host_fixture`
+and
+`cargo build -p infraternal-roster --features test-only-roster-genesis --example roster_genesis_fixture`.
+The agent under test can still be the release binary.
 
 Pass `--case CASE_ID` one or more times to run a subset. The default runs the
 full matrix. Each case writes `case.json`; the run writes `host.json` and
@@ -122,6 +133,8 @@ mkdir -m 700 -p ~/.j967
   --command python3 scripts/gotatun_break_it/three_node_walk_restarts.py \
     --binary /mnt/build/targets/J967/release/infraternal \
     --coordinator /mnt/build/targets/J967/release/examples/coordinator_fixture \
+    --roster-host-fixture /mnt/build/targets/J967/debug/examples/roster_host_fixture \
+    --roster-genesis-fixture /mnt/build/targets/J967/debug/examples/roster_genesis_fixture \
     --scratch /root/.j967 --report /root/.j967/three-node-report.json
 ```
 

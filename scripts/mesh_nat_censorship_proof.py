@@ -63,9 +63,14 @@ no handshake 5.5 s after its configuration was installed. Each row records wheth
 went direct or through the relay, why, and what the relay counted. `--relay-fixture` names the
 `relay_fixture` example that issues the certificates. A host serves the relay role only while
 its own verified roster tags it `relay` (D491), so the relay node starts with an identity folder,
-is first asked to serve without a roster (and must be refused), then admits a one-host genesis
-from the `roster_genesis_fixture` example (`--roster-genesis-fixture`) that gives it the tag,
-and only then serves. To enable TCP 443 too,
+is first asked to serve without a roster (and must be refused), and stops.
+
+Every model anchors its nodes (#801 U5): a node with no roster admits no mesh peer. Each node
+starts once with an identity folder to make its keys and stops; the test genesis helpers
+(`--roster-host-fixture` and `--roster-genesis-fixture`, both built with the debug-only
+`test-only-roster-genesis` feature) put every node in one genesis, with the relay node tagged
+`relay`, and keep it in each node's folders; the real starts then load it from disk, on the
+infraternal agent's normal start path. To enable TCP 443 too,
 build the CLI with `mesh-transport-proof` and pass the server's
 `mesh_relay_https_fixture` example as `--relay-https-fixture`. The example serves
 the app's HTTPS route on the fixture core with no route to the host network.
@@ -1022,7 +1027,22 @@ class Observer:
                 return at - start
 
 
-def run_product_profile(scenario: Scenario, binary: str, coordinator_path: str, scratch: str) -> dict[str, object]:
+def anchored_homes(binary, scratch, topology, sides, fixtures) -> dict:
+    """Start each side once, put all of them in one fresh roster, and return their homes.
+
+    A node admits only the mesh peers its own roster lists (D491, #801 U5). Each side starts
+    once to make its keys and stops (`first_start`); the test genesis helpers list every side
+    in one genesis and keep it in each side's folders; the caller's real start of each side
+    (`BinaryNode(..., state_path=state, identity=identity)`) loads it from disk.
+    """
+    from mesh_agent_fixture import first_start
+    homes = {side: first_start(binary, scratch, topology.node_pid[side]) for side in sides}
+    fixtures.anchor(homes)
+    return homes
+
+
+def run_product_profile(scenario: Scenario, binary: str, coordinator_path: str, scratch: str,
+                        fixtures) -> dict[str, object]:
     """The product model: the shipped candidate code decides every address (module docs)."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from mesh_agent_fixture import BinaryNode, CoordinatorFixture
@@ -1037,8 +1057,11 @@ def run_product_profile(scenario: Scenario, binary: str, coordinator_path: str, 
         topology.create()
         topology.add_server()
         members = ["S", "A", "B"]
+        # Each node admits only peers its own roster lists (D491, #801 U5): anchor all three.
+        homes = anchored_homes(binary, scratch, topology, members, fixtures)
         for side in members:
-            nodes.append(BinaryNode(binary, scratch, topology.node_pid[side]))
+            (identity, state) = homes[side]
+            nodes.append(BinaryNode(binary, scratch, topology.node_pid[side], state_path=state, identity=identity))
         identities = [json.loads(node.stdout.readline()) for node in nodes]
         ports = {side: identity["port"] for side, identity in zip(members, identities)}
         row["engine"] = "gotatun"  # the only mesh engine (#260)
@@ -2006,10 +2029,12 @@ def run_relay_profile(
     direct_case: str = "one-sided",
     measure_idle: bool = True,
     genesis_fixture: str | None = None,
+    host_fixture: str | None = None,
 ) -> dict[str, object]:
     """The relay model: candidates plus a relay node on the public core (module docs)."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from mesh_agent_fixture import BinaryNode, CoordinatorFixture, switch_growth, thread_switches
+    from mesh_agent_fixture import (BinaryNode, CoordinatorFixture, HostFixtures, first_start, switch_growth,
+                                    thread_switches)
 
     topology = Topology(scenario)
     nodes: list[BinaryNode] = []
@@ -2034,9 +2059,30 @@ def run_relay_profile(
                 drop_data=direct_case == "restart-linked-handoff",
             )
             replacement = {"relays": [{"name": name, "port": port, "addresses": [SERVER_ADDRESS]}]}
-        relay = BinaryNode(binary, scratch, topology.node_pid["S"], identity=True)
-        nodes.append(relay)
         leaf = certificates["relays"][RELAY_NAME]
+        serve = {"serve": {
+            "name": RELAY_NAME, "port": RELAY_PORT, "leaf": leaf["cert"] + leaf["key"],
+            "roots": [certificates["ca"]], "websocket": bool(relay_https_fixture)}}
+        # Every node admits only peers its own roster lists, and S serves only with a relay tag
+        # there (D491, #801 U5). Each node starts once to make its keys and stops; one genesis
+        # lists all three with their `WireGuard` keys and tags S `relay`; each keeps it, and the
+        # real starts below load it from disk.
+        unanchored = BinaryNode(binary, scratch, topology.node_pid["S"], identity=True)
+        try:
+            if direct_case != "stalled-relay":
+                # A coordinator's push alone never starts the role: without a roster that tags
+                # this host `relay`, the same request is refused and nothing listens.
+                refused = unanchored.call("mesh.relays", serve)
+                row["relay_refused_without_role"] = refused
+                assert refused.get("accepted") is False and not refused.get("serving"), refused
+        finally:
+            unanchored.crash()
+        homes = {"S": ((unanchored.identity, unanchored.installation), unanchored.state)}
+        homes.update({side: first_start(binary, scratch, topology.node_pid[side]) for side in ("A", "B")})
+        HostFixtures(host_fixture, genesis_fixture).anchor(homes, roles={"S": ["relay"]})
+        (relay_identity, relay_state) = homes["S"][0], homes["S"][1]
+        relay = BinaryNode(binary, scratch, topology.node_pid["S"], state_path=relay_state, identity=relay_identity)
+        nodes.append(relay)
         if relay_https_fixture:
             # The profile's mount namespace gets a private resolver override so even the
             # TCP-only profile can find the fixture before any UDP packet is sent.
@@ -2048,15 +2094,6 @@ def run_relay_profile(
             )
             served = {"serving": original_port}
         else:
-            serve = {"serve": {
-                "name": RELAY_NAME, "port": RELAY_PORT, "leaf": leaf["cert"] + leaf["key"],
-                "roots": [certificates["ca"]], "websocket": bool(relay_https_fixture)}}
-            # A coordinator's push alone never starts the role (D491): without a roster that
-            # tags this host `relay`, the same request is refused and nothing listens.
-            refused = relay.call("mesh.relays", serve)
-            row["relay_refused_without_role"] = refused
-            assert refused.get("accepted") is False and not refused.get("serving"), refused
-            relay.admit_genesis(genesis_fixture, ["relay"])
             served = relay.until_accepted("mesh.relays", serve, FUNCTIONAL_EVENT_TIMEOUT_SECONDS)
         row["relay_served"] = served
         assert served.get("serving"), served
@@ -2078,7 +2115,9 @@ def run_relay_profile(
             if relay_https_fixture:
                 os.environ["INFRATERNAL_TEST_RELAY_HTTPS_ORIGIN"] = f"https://{RELAY_NAME}"
             try:
-                nodes.append(BinaryNode(binary, scratch, topology.node_pid[side]))
+                (identity, state) = homes[side]
+                nodes.append(BinaryNode(binary, scratch, topology.node_pid[side], state_path=state,
+                                        identity=identity))
             finally:
                 os.environ.pop("INFRATERNAL_TEST_RELAY_HOST_LEAF", None)
                 os.environ.pop("INFRATERNAL_TEST_RELAY_CA", None)
@@ -2167,7 +2206,8 @@ def run_relay_profile(
                 os.environ["INFRATERNAL_TEST_RELAY_HOST_LEAF"] = str(Path(scratch) / "host-A.pem")
                 os.environ["INFRATERNAL_TEST_RELAY_CA"] = str(ca)
                 try:
-                    restored = BinaryNode(binary, scratch, topology.node_pid["A"], member.state)
+                    restored = BinaryNode(binary, scratch, topology.node_pid["A"], member.state,
+                                          identity=(member.identity, member.installation))
                 finally:
                     os.environ.pop("INFRATERNAL_TEST_RELAY_HOST_LEAF", None)
                     os.environ.pop("INFRATERNAL_TEST_RELAY_CA", None)
@@ -2267,16 +2307,19 @@ def run_profile(
     direct_case: str = "one-sided",
     measure_idle: bool = True,
     genesis_fixture: str | None = None,
+    host_fixture: str | None = None,
 ) -> dict[str, object]:
     """Build the network, start both nodes, connect them as production would, and measure."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from mesh_agent_fixture import BinaryNode, CoordinatorFixture, HostFixtures
     if model == "product":
-        return run_product_profile(scenario, binary, coordinator_path, scratch)
+        return run_product_profile(scenario, binary, coordinator_path, scratch,
+                                   HostFixtures(host_fixture, genesis_fixture))
     if model == "relay":
         return run_relay_profile(scenario, binary, coordinator_path, scratch, relay_fixture,
                                  relay_https_fixture, block_quic_relay, cut_phase_ms,
-                                 direct_cut_phase_ms, direct_case, measure_idle, genesis_fixture)
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from mesh_agent_fixture import BinaryNode, CoordinatorFixture
+                                 direct_cut_phase_ms, direct_case, measure_idle, genesis_fixture,
+                                 host_fixture)
 
     topology = Topology(scenario)
     nodes: list[BinaryNode] = []
@@ -2285,8 +2328,11 @@ def run_profile(
     row: dict[str, object] = {"scenario": scenario.name, "summary": scenario.summary}
     try:
         topology.create()
+        # Each node admits only peers its own roster lists (D491, #801 U5): anchor both.
+        homes = anchored_homes(binary, scratch, topology, ("A", "B"), HostFixtures(host_fixture, genesis_fixture))
         for side in ("A", "B"):
-            nodes.append(BinaryNode(binary, scratch, topology.node_pid[side]))
+            (identity, state) = homes[side]
+            nodes.append(BinaryNode(binary, scratch, topology.node_pid[side], state_path=state, identity=identity))
         identities = [json.loads(node.stdout.readline()) for node in nodes]
         ports = {"A": identities[0]["port"], "B": identities[1]["port"]}
         status = nodes[0].call("mesh.status", {})
@@ -2384,7 +2430,7 @@ def inner(args: argparse.Namespace) -> int:
         row = run_profile(scenario, args.binary, args.coordinator, args.scratch, args.model,
                           args.relay_fixture, args.relay_https_fixture, args.block_quic_relay,
                           args.cut_phase_ms, args.direct_cut_phase_ms, args.direct_case,
-                          not args.skip_direct_idle, args.roster_genesis_fixture)
+                          not args.skip_direct_idle, args.roster_genesis_fixture, args.roster_host_fixture)
     except Exception as error:
         # The traceback names the step that failed, for example which node call hung.
         row = {"scenario": scenario.name, "harness_error": f"{type(error).__name__}: {error}",
@@ -2420,8 +2466,8 @@ def outer(args: argparse.Namespace) -> int:
                    "--scratch", str(state), "--scenario", scenario.name, "--model", args.model]
         if args.relay_fixture:
             command += ["--relay-fixture", args.relay_fixture]
-        if args.roster_genesis_fixture:
-            command += ["--roster-genesis-fixture", args.roster_genesis_fixture]
+        command += ["--roster-genesis-fixture", args.roster_genesis_fixture,
+                    "--roster-host-fixture", args.roster_host_fixture]
         if args.relay_https_fixture:
             command += ["--relay-https-fixture", args.relay_https_fixture]
         if args.block_quic_relay:
@@ -2684,7 +2730,11 @@ def main() -> None:
     parser.add_argument("--relay-fixture", help="absolute path of the relay_fixture example (--model relay)")
     parser.add_argument("--roster-genesis-fixture",
                         help="absolute path of the infraternal-roster roster_genesis_fixture example "
-                             "(--model relay: tags the relay node `relay` in its own roster)")
+                             "(feature test-only-roster-genesis): one genesis lists every node, and "
+                             "tags the relay node `relay` (--model relay)")
+    parser.add_argument("--roster-host-fixture",
+                        help="absolute path of the infraternal-agent roster_host_fixture example "
+                             "(feature test-only-roster-genesis): anchors each stopped node in that genesis")
     parser.add_argument("--relay-https-fixture", help="absolute path of mesh_relay_https_fixture (optional TCP 443)")
     parser.add_argument("--block-quic-relay", action="store_true", help="drop UDP to the fixture relay port only")
     parser.add_argument("--quic-cuts", type=int, default=0, help="repeat the live symmetric-NAT QUIC cut")
@@ -2717,9 +2767,11 @@ def main() -> None:
             parser.error(f"--{name} must be an absolute path")
     if args.model == "relay" and not (args.relay_fixture and Path(args.relay_fixture).is_absolute()):
         parser.error("--model relay needs --relay-fixture as an absolute path")
-    if args.model == "relay" and not (args.roster_genesis_fixture
-                                      and Path(args.roster_genesis_fixture).is_absolute()):
-        parser.error("--model relay needs --roster-genesis-fixture as an absolute path")
+    # A node with no roster admits no peer (D491, #801 U5), so every model anchors its nodes.
+    for name in ("roster_genesis_fixture", "roster_host_fixture"):
+        value = getattr(args, name)
+        if not value or not Path(value).is_absolute():
+            parser.error(f"--{name.replace('_', '-')} must be an absolute path")
     if args.relay_https_fixture and (args.model != "relay" or not Path(args.relay_https_fixture).is_absolute()):
         parser.error("--relay-https-fixture needs --model relay and an absolute path")
     if args.block_quic_relay and not args.relay_https_fixture:

@@ -101,9 +101,27 @@ verify_mesh_carriers() (
     cargo build --locked -p infraternal --no-default-features --features mesh-transport-proof || return
     cargo build --locked -p infraternal-plugin-mesh --features relay,test-support \
         --example coordinator_fixture --example relay_fixture || return
-    # The relay node serves only with a signed relay tag in its own roster (D491, #801).
+    # Every node admits only peers its own roster lists, and the relay node serves only with a
+    # signed relay tag there (D491, #801 U5): the test genesis helpers anchor all three nodes
+    # in one roster before they start. Examples with unmet required features are skipped by
+    # the workspace clippy row, so these two are linted here.
+    cargo clippy --locked -p infraternal-roster --features test-only-roster-genesis \
+        --example roster_genesis_fixture -- -D warnings || return
+    cargo clippy --locked -p infraternal-agent --features test-only-roster-genesis \
+        --example roster_host_fixture -- -D warnings || return
     cargo build --locked -p infraternal-roster --features test-only-roster-genesis \
         --example roster_genesis_fixture || return
+    cargo build --locked -p infraternal-agent --features test-only-roster-genesis \
+        --example roster_host_fixture || return
+    # Both helpers carry the marker the static release gate refuses: proof that it survives
+    # linking, so a shipped image holding either would be caught.
+    local helper
+    for helper in roster_genesis_fixture roster_host_fixture; do
+        if ! grep -Fqa 'infraternal-test-only-roster-genesis-v1' "$CARGO_TARGET_DIR/debug/examples/$helper"; then
+            printf 'the test-only-roster-genesis marker is missing from %s\n' "$helper" >&2
+            return 1
+        fi
+    done
     # GotaTun is the only mesh engine (#260).
     for case in restart-linked-handoff restart-dead-saved-relay candidate-idle \
         successful-handoff unproved-handoff stalled-relay one-way-dead-address; do
@@ -113,7 +131,8 @@ verify_mesh_carriers() (
             --binary "$CARGO_TARGET_DIR/debug/infraternal" \
             --coordinator "$CARGO_TARGET_DIR/debug/examples/coordinator_fixture" \
             --relay-fixture "$CARGO_TARGET_DIR/debug/examples/relay_fixture" \
-            --roster-genesis-fixture "$CARGO_TARGET_DIR/debug/examples/roster_genesis_fixture" || return
+            --roster-genesis-fixture "$CARGO_TARGET_DIR/debug/examples/roster_genesis_fixture" \
+            --roster-host-fixture "$CARGO_TARGET_DIR/debug/examples/roster_host_fixture" || return
     done
 )
 

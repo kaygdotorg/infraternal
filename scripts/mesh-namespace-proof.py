@@ -199,6 +199,10 @@ def main():
     parser.add_argument("--coordinator")
     parser.add_argument("--scratch")
     parser.add_argument("--extra-members", type=int, default=0)
+    parser.add_argument("--roster-host-fixture",
+                        help="with --binary: the infraternal-agent roster_host_fixture example (test-only-roster-genesis)")
+    parser.add_argument("--roster-genesis-fixture",
+                        help="with --binary: the infraternal-roster roster_genesis_fixture example (test-only-roster-genesis)")
     parser.add_argument("--nf-tables", action="store_true")
     parser.add_argument(
         "--underlay-mtu",
@@ -226,6 +230,8 @@ def main():
         parser.error("choose --fixture or --binary")
     if args.binary and (not args.coordinator or not args.scratch or args.nf_tables):
         parser.error("--binary requires --coordinator and --scratch; fallback is tested with --fixture")
+    if args.binary and not (args.roster_host_fixture and args.roster_genesis_fixture):
+        parser.error("--binary requires --roster-host-fixture and --roster-genesis-fixture (#801 U5)")
     if args.extra_members < 0 or (args.extra_members and not args.binary):
         parser.error("--extra-members requires the production coordinator")
     if args.mtu_boundary_only and not args.drop_outer_fragments:
@@ -262,9 +268,14 @@ def main():
         underlay_mbps = throughput(child.pid, "10.220.0.2", 5201)
         started = time.monotonic_ns()
         if args.binary:
-            from mesh_agent_fixture import BinaryNode, CoordinatorFixture
-            left = BinaryNode(args.binary, args.scratch)
-            right = BinaryNode(args.binary, args.scratch, child.pid)
+            from mesh_agent_fixture import BinaryNode, CoordinatorFixture, HostFixtures, first_start
+            # Each node admits only peers its own roster lists (D491, #801 U5): both start once
+            # to make their keys, one test genesis lists both, and the real starts load it.
+            homes = {"left": first_start(args.binary, args.scratch), "right": first_start(args.binary, args.scratch, child.pid)}
+            HostFixtures(args.roster_host_fixture, args.roster_genesis_fixture).anchor(homes)
+            left = BinaryNode(args.binary, args.scratch, state_path=homes["left"][1], identity=homes["left"][0])
+            right = BinaryNode(args.binary, args.scratch, child.pid, state_path=homes["right"][1],
+                               identity=homes["right"][0])
             coordinator = CoordinatorFixture(args.coordinator, args.extra_members)
         else:
             left = subprocess.Popen([args.fixture, *frontend], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
