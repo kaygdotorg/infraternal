@@ -27,7 +27,7 @@ GATE_ROWS = [
     "macOS compile", "iOS compile", "iOS dependency guard", "native and fuzz crypto providers",
     "test-only features absent", "stand-in browser oracles", "terminal relay guard",
     "terminal relay guard tests",
-    "Windows compile", "browser core",
+    "Windows compile", "browser core", "browser wasm32 clippy",
     "SSH runtime test helper", "real-binary fixture paths", "latency report (D375)",
     "latency fixture (D375)", "nightly latency run", "head-to-head kit tests",
     "Traefik component manifest", "release component publication", "release signer",
