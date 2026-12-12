@@ -9,7 +9,7 @@
 import { ICON_INFO } from "../../../../packages/ui/src/icons";
 import { mountConfirmTip } from "../../../../packages/ui/src/tooltip";
 import { ActionApprovalCancelled, finishActionApproval, readHostApprovalReceipt, recoveryAuth as auth, refuseActionApproval, reviewActionApproval, startActionApproval, type AuthStart } from "../auth";
-import { confirmHostForget, confirmHostRemoval } from "./host-removal-confirm";
+import { confirmHostForget, confirmHostRemoval, REMOVE_DEVICE_LABEL } from "./host-removal-confirm";
 import type { CoreScreen } from "../core-screen";
 import type { RemovalOutcome } from "./context";
 import { isCanonicalUuid } from "../identifiers";
@@ -179,7 +179,7 @@ async function forgetReviewed(id: string, name: string): Promise<{ host_id: stri
 export async function createHostRemoval(core: CoreScreen, removed: (id: string) => void) {
   // The server's `label` is a sentence describing the action; rows and buttons use this short name instead.
   let label: string | undefined;
-  try { const action = await post<{ id: string; label: string }>("actions", {}); if (action.id === "remote.host.remove" && typeof action.label === "string") label = "Remove host"; } catch { /* The optional remote component or owner authority is unavailable. */ }
+  try { const action = await post<{ id: string; label: string }>("actions", {}); if (action.id === "remote.host.remove" && typeof action.label === "string") label = REMOVE_DEVICE_LABEL; } catch { /* The optional remote component or owner authority is unavailable. */ }
   /** Hosts with a removal or forget under way. Per host, so two different hosts never wait for each other (#519). */
   const running = new Set<string>();
   /**

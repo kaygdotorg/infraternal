@@ -63,8 +63,8 @@ async function removeOffline(
   // The palette's host rows belong to the shell, so it must be up (and the hosts listed in it) before the palette opens.
   await expect(page.locator(".sh-root")).toBeVisible({ timeout: 20_000 });
   await page.keyboard.press("Control+Shift+K");
-  await page.locator("#palette-input").fill(`Remove host: ${name}`);
-  await page.getByRole("option").filter({ hasText: `Remove host: ${name}` }).click();
+  await page.locator("#palette-input").fill(`Remove device: ${name}`);
+  await page.getByRole("option").filter({ hasText: `Remove device: ${name}` }).click();
   await page.getByRole("button", { name: "Remove", exact: true }).click();
   if (!holdApproval) await page.getByRole("button", { name: "Confirm with passkey", exact: true }).click();
   if (repeat) {
@@ -74,8 +74,8 @@ async function removeOffline(
     await expect(pendingToast).toHaveCount(0);
     await page.keyboard.press("Control+Shift+K");
     await expect(page.locator("#palette-input")).toBeVisible();
-    await page.locator("#palette-input").fill(`Remove host: ${name}`);
-    await page.getByRole("option").filter({ hasText: `Remove host: ${name}` }).click();
+    await page.locator("#palette-input").fill(`Remove device: ${name}`);
+    await page.getByRole("option").filter({ hasText: `Remove device: ${name}` }).click();
     const repeatedResponse = page.waitForResponse(response => response.url().endsWith("/auth/action-approve-finish"));
     await page.getByRole("button", { name: "Remove", exact: true }).click();
     await page.getByRole("button", { name: "Confirm with passkey", exact: true }).click();

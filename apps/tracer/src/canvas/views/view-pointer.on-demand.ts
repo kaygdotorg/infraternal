@@ -110,7 +110,7 @@ export function createViewPointer(cx: Ctx, host: ViewPointerHost): ViewPointer {
     (summary.querySelector(".cl-summary-name") as HTMLElement).textContent = c.view.name;
     const list = summary.querySelector(".cl-summary-rows") as HTMLElement;
     if (c.view.layout === "graph") {
-      const rows = cx.mesh?.summaryRows(c) ?? [["Hosts", String(c.view.nodes.filter((v) => v.kind === "host").length)]];
+      const rows = cx.mesh?.summaryRows(c) ?? [["Devices", String(c.view.nodes.filter((v) => v.kind === "host").length)]];
       if (!rows.length) rows.push(["No windows", ""]);
       for (const [k, v] of rows) list.append(summaryRow(k!, v!));
     } else {

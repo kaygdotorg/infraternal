@@ -30,7 +30,7 @@ export type RemovalStatus = "ready" | "offline" | "gone";
 
 /** The card's one destructive action. */
 export interface DetailsAction {
-  /** The row's short name ("Remove host"). */
+  /** The row's short name ("Remove device"). */
   label: string;
   /** What it does, in one sentence. */
   hint: string;
