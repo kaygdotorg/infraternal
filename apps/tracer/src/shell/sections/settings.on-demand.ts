@@ -76,6 +76,7 @@ const PAGE_ICON: Readonly<Record<string, string>> = {
   "you-apps": ICONS.views,
   "you-browser-extension": SECTION_ICON.extension!,
   "you-devices": SESSION_ICON.laptop,
+  "secrets-unlock": ICONS.unlock,
   "hosts-new-hosts": ICONS.plus,
   "hosts-updates": DOWNLOAD,
   "hosts-app-windows": SECTION_ICON.windows!,
@@ -267,7 +268,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
         },
       },
       async mount(context) {
-        context.setTitle(title, group.themes ? undefined : comp.title);
+        context.setTitle(title, group.themes ? undefined : comp.crumb ?? comp.title);
         if (!isAvailable()) {
           status(context.body, "This setting is unavailable.");
           return { dispose() {} };

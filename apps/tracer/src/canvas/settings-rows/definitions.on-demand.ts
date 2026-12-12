@@ -23,6 +23,8 @@ const minutes = (m: number, min: number, max: number): ValueSpec => ({ kind: "du
 
 /** Every setting the table names, by id: its title, help, allowed values and search words. */
 export const SETTING_DEFS: Readonly<Record<string, SettingDef>> = Object.fromEntries(([
+{ id: "secrets-unlock", title: "How often to unlock", explain: "Asks now and then. Good for most people.", keywords: "secrets vault preset relaxed balanced careful passkey ask unlock lock",
+        spec: { kind: "choice", options: [{ id: "relaxed", label: "Relaxed" }, { id: "balanced", label: "Balanced" }, { id: "careful", label: "Careful" }], default: "balanced" } },
 { id: "ligatures", title: "Ligatures", explain: "Join symbols such as -> and != into one shape, in fonts that have them.", spec: { kind: "switch", default: true }, keywords: "ligatures font code arrows operators calt typography" },
 { id: "scrollback-lines", title: "Lines kept", explain: "How many lines each terminal keeps for you to scroll back through.", spec: { kind: "number", unit: "lines", default: 10000, min: 1000, max: 100000 }, keywords: "scrollback history buffer" },
 { id: "multiplexer-offer", title: "Offer to switch", explain: "Ask, in a new shell, whether to switch to the Infraternal Multiplexer.", spec: { kind: "switch", default: true }, keywords: "multiplexer tmux switch" },

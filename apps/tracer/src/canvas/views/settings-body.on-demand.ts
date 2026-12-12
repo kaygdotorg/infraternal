@@ -34,6 +34,8 @@ export interface SettingsSource {
   backing?(settingId: string): import("./settings-outline").SettingBacking | undefined;
   /** Lists of facts and keys for a group of the table (component id, group id); absent: the group has none. */
   data?(component: string, group: string): import("../settings-rows/catalog").GroupData | undefined;
+  /** Draws this device's Secrets preset in the Secrets Unlock window (#830, D503); absent when the page has no vault source. */
+  secretsPreset?(pane: HTMLElement): () => void;
 }
 
 /**

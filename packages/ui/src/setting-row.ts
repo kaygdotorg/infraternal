@@ -41,6 +41,11 @@ export interface SettingRowOptions {
   title: string;
   /** One line, plain words. */
   explain: string;
+  /**
+   * The help line for a value, when it says what the selected option means (a choice of presets). The line follows the value
+   * on screen, saved or put in by `set`; `explain` is only the first paint's fallback.
+   */
+  explainFor?(value: SettingValue): string;
   spec: ValueSpec;
   /** The saved value to start from; the default when absent. */
   value?: SettingValue;
@@ -197,14 +202,26 @@ export function createSettingRow(options: SettingRowOptions): SettingRow {
     // The text stays while it slides away, so the row does not collapse on an empty box.
     if (message !== undefined) refusalText.textContent = message;
   };
-  const show = (): void => { paintControl(saved); refuse(undefined); paintReset(); };
+  const show = (): void => {
+    paintControl(saved);
+    if (options.explainFor) explain.textContent = options.explainFor(saved);
+    refuse(undefined);
+    paintReset();
+  };
   const save = (value: SettingValue): void => {
     const before = saved;
     saved = value;
     show();
     const outcome = options.onSave?.(saved);
     if (!(outcome instanceof Promise)) return;
-    const undo = (message: string): void => { if (saved !== value) return; saved = before; paintControl(saved); paintReset(); refuse(message); };
+    const undo = (message: string): void => {
+      if (saved !== value) return;
+      saved = before;
+      paintControl(saved);
+      if (options.explainFor) explain.textContent = options.explainFor(saved);
+      paintReset();
+      refuse(message);
+    };
     outcome.then((message) => { if (typeof message === "string") undo(message); }, () => undo("Couldn't save this setting. Keeping the previous value."));
   };
 

@@ -7,6 +7,16 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { installFakeIndexedDb } from "../test/fake-indexeddb";
 
+/**
+ * The global IndexedDB as this file found it, put back when the file ends. In the gate every test file shares one process,
+ * and a double left installed here would be the one a later file's sign-in opens and keeps (#830).
+ */
+const originalIndexedDb = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+afterAll(() => {
+  if (originalIndexedDb) Object.defineProperty(globalThis, "indexedDB", originalIndexedDb);
+  else delete (globalThis as unknown as { indexedDB?: unknown }).indexedDB;
+});
+
 /** Requests the module sent to the server, in order. */
 const posted: Array<{ action: string; body: unknown }> = [];
 /** The real `fetch`, put back after these tests. */

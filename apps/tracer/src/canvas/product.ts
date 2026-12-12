@@ -366,8 +366,13 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
   };
   // The Browser Extension window asks for the same passkey sheet when linking a browser needs the admin window (#580, J1879).
   const unregisterExtensionConfirm = registerExtensionConfirm(() => confirmAndReconnect());
-  // Screen Sharing has no switch while it has no private path (#893): its Settings window shows a note instead.
-  const productRows = createProductRows(() => options.peopleAdmin !== false, options.peopleAdmin === true);
+  /** The real Secrets source this page made, if any; disposed with the shell. */
+  let liveSecrets: LiveVaultSource | undefined;
+  // Screen Sharing has no switch while it has no private path (#893): its Settings window shows a note instead. The Secrets
+  // Unlock window reads the vault source when it draws, because the live one is made below, once the shell module loads.
+  const productRows = createProductRows(
+    () => options.peopleAdmin !== false, options.peopleAdmin === true, () => options.secrets ?? liveSecrets,
+  );
   // Desktop streams and their icon calls have their own lazy socket. A video
   // frame already queued in TCP cannot hold a terminal reply behind it.
   const appWindows = createAppWindowsAdapter(connection, () => new MuxConnection({
@@ -426,8 +431,6 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
     startHosts();
   });
   let dropStyles: (() => void) | undefined;
-  /** The real Secrets source this page made, if any; disposed with the shell. */
-  let liveSecrets: LiveVaultSource | undefined;
   try {
     const { mountProductShell, loadShellStyles } = await shellModule;
     dropStyles = await loadShellStyles();

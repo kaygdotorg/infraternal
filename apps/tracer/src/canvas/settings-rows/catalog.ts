@@ -69,6 +69,11 @@ export interface GroupDef {
    * this." A window with a note is always shown. Screen Sharing uses it while screen sharing has no private path (#893).
    */
   note?: string;
+  /**
+   * The Secrets Unlock window (#830, D503): how often Secrets asks on this device (`shell/sections/secrets-preset-row.on-demand.ts`),
+   * drawn only when the account has Secrets (a vault source that is not `unavailable`).
+   */
+  secretsPreset?: boolean;
   docs?: DocsLink;
 }
 
@@ -77,8 +82,14 @@ export interface ComponentDef {
   id: string;
   title: string;
   /** Key into `ICON_OF` (settings-rows/model.ts). */
-  icon: "appearance" | "terminal" | "you" | "people" | "hosts" | "mesh" | "sharing" | "about";
+  icon: "appearance" | "terminal" | "you" | "secrets" | "people" | "hosts" | "mesh" | "sharing" | "about";
   admin?: boolean;
+  /**
+   * The breadcrumb before a window's name, when the title would mislead there. Secrets is also a top-level section of the
+   * sidebar, so "Secrets → Unlock" would place its window in that section; it says "Settings → Unlock", where the sidebar
+   * shows it. Absent: the title.
+   */
+  crumb?: string;
   groups: GroupDef[];
 }
 
@@ -104,6 +115,10 @@ export const SETTINGS_MAP: readonly ComponentDef[] = [
     { id: "apps", title: "Apps", docs: { page: "reference/keys", heading: "keys-last" }, settings: ["app-key"], rowCard: true },
     { id: "browser-extension", title: "Browser Extension", browserExtension: true },
     { id: "devices", title: "Devices", docs: { page: "reference/keys", heading: "browser-session-length" }, panel: "devices", settings: ["browser-session"], rowCard: true },
+  ] },
+  // Per device, never synced (D503): each device chooses for itself, so this lives beside You rather than with the admin rows.
+  { id: "secrets", title: "Secrets", icon: "secrets", crumb: "Settings", groups: [
+    { id: "unlock", title: "Unlock", secretsPreset: true, embedded: ["secrets-unlock"] },
   ] },
   { id: "people", title: "People", icon: "people", admin: true, groups: [
     { id: "everyone", title: "Everyone", people: true },

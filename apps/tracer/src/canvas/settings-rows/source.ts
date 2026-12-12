@@ -26,6 +26,12 @@ export interface RowsOptions {
   sections?: readonly string[];
   /** Render the People group for the signed-in administrator. */
   people?: SettingsSource["render"];
+  /**
+   * The Secrets Unlock window (#830, D503): `shown` is whether the account has Secrets right now, `render` draws this
+   * device's preset in a pane and returns the way to take it down. Absent when this page has no vault source, which hides
+   * the window.
+   */
+  secretsPreset?: { shown(): boolean; render(pane: HTMLElement): () => void };
   /** The value ⌘K shows beside a setting; its default when absent. */
   value?(setting: SettingDef, standard: SettingValue): SettingValue;
 }
@@ -34,7 +40,7 @@ export interface RowsOptions {
  * What the Settings view is built from: the rows and windows this viewer's source has something to show in. The view, the
  * sidebar, the breadcrumb and ⌘K all read it, so a window with nothing in it is hidden everywhere at once (#568).
  */
-export type RowsSource = Pick<SettingsSource, "outline" | "render" | "backing" | "data"> & { map(): ComponentDef[] };
+export type RowsSource = Pick<SettingsSource, "outline" | "render" | "backing" | "data" | "secretsPreset"> & { map(): ComponentDef[] };
 
 /** Builds the Settings source (outline, render, `map`) from what `options` back and fill in; the product and the test double both use it. */
 export function createRowsSource(options: RowsOptions): RowsSource {
@@ -46,6 +52,7 @@ export function createRowsSource(options: RowsOptions): RowsSource {
     networks: routesSource() !== undefined,
     updates: updatesSource() !== undefined,
     people: options.people !== undefined,
+    secretsPreset: options.secretsPreset?.shown() === true,
   });
   // The wording of every setting loads when ⌘K first asks for the rows (D188); the palette is told when it has arrived.
   let entries: typeof import("./entries.on-demand") | undefined, loading = false;
@@ -54,6 +61,7 @@ export function createRowsSource(options: RowsOptions): RowsSource {
     map,
     ...(options.backing ? { backing: options.backing } : {}),
     ...(options.data ? { data: options.data } : {}),
+    ...(options.secretsPreset ? { secretsPreset: options.secretsPreset.render } : {}),
     outline: { rows: () => rowsOf(map()), entries: (): OutlineEntry[] => {
       if (entries) return entries.entriesOf(map(), options.value ?? ((_s, standard) => standard), backed);
       if (!loading) {
@@ -73,6 +81,7 @@ export function createRowsSource(options: RowsOptions): RowsSource {
       const spot = spotBySection(map(), section);
       if (!spot) return undefined;
       if (spot.group.people) return options.people?.(section, pane, cx);
+      if (spot.group.secretsPreset) return options.secretsPreset?.render(pane);
       let gone = false, stop: (() => void) | undefined;
       void onDemand(() => import("./body.on-demand")).then((mod) => {
         if (!gone) stop = mod.renderGroup(

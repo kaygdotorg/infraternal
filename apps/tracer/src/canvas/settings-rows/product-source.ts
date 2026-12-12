@@ -14,6 +14,7 @@ import type { SettingsSource } from "../views/settings-body.on-demand";
 import { onDemand } from "../../on-demand";
 import { createRowsSource } from "./source";
 import { lookBridge } from "../themes/controller";
+import type { VaultSource } from "../../shell/sections/secrets-source";
 
 /** Durations are held in minutes (packages/ui/src/setting-value.ts); the server stores whole days. */
 const DAY = 1440;
@@ -54,10 +55,43 @@ const data: NonNullable<SettingsSource["data"]> = (component, group) => componen
  *
  * The server-wide Screen Sharing switch (the server's `desktop` feature, `server-features.ts`) is not backed any more: screen
  * sharing can't run until it has a private path (#893, D422, D491), so its window shows a note instead of a switch.
+ *
+ * `secrets` reads the account's vault source; the Secrets Unlock window draws this device's preset (#830, D503) whenever it
+ * returns a source that is not `unavailable`. It is a reader, not a value, because the live source is built after these rows
+ * (`product.ts` loads the vault module on demand, D188), and the window must appear once it exists.
  */
-export const createProductRows = (admin: () => boolean, people = false) => {
+export const createProductRows = (admin: () => boolean, people = false, secrets?: () => VaultSource | undefined) => {
   const backing: NonNullable<SettingsSource["backing"]> = (id) => id === "app-key" ? keyLifetime : id === "admin-window" ? adminWindow : undefined;
-  return createRowsSource({ admin, backing, data, value: liveValue, ...(people ? { people: renderPeople } : {}) });
+  return createRowsSource({
+    admin, backing, data, value: liveValue,
+    ...(people ? { people: renderPeople } : {}),
+    ...(secrets ? { secretsPreset: {
+      shown: () => { const source = secrets(); return source !== undefined && source.status() !== "unavailable"; },
+      render: renderSecretsPreset(secrets),
+    } } : {}),
+  });
+};
+
+/**
+ * The Secrets Unlock window (#830, D503): this device's preset, drawn by its own chunk the first time the window draws
+ * (D188). A chunk that fails to load leaves one line saying so.
+ */
+const renderSecretsPreset = (secrets: () => VaultSource | undefined) => (pane: HTMLElement): (() => void) => {
+  let gone = false;
+  let stop: (() => void) | undefined;
+  void onDemand(() => import("../../shell/sections/secrets-preset-row.on-demand")).then(({ mountSecretsPreset }) => {
+    // The window is drawn only while a source exists (`shown`), so a missing one here means the shell is going away.
+    const source = secrets();
+    if (!gone && source) stop = mountSecretsPreset(pane, source);
+  }).catch(() => {
+    if (gone) return;
+    const line = document.createElement("p");
+    line.className = "cl-settings-later";
+    line.textContent = "Couldn't load this setting. Reopen this window to try again.";
+    pane.append(line);
+    stop = () => line.remove();
+  });
+  return () => { gone = true; stop?.(); };
 };
 
 /**

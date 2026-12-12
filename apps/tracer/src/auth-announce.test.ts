@@ -1,6 +1,6 @@
 /** A passkey sign-in made from this page announces the new session's lifetime before that session is switched on (#706). */
 import { expect, test } from "bun:test";
-import { loginWithPasskey } from "./auth";
+import { loginWithPasskey, rosterSignInSettled } from "./auth";
 import { onSignedInAgain } from "./session-lifetime";
 
 /** The account the fake server signs in. */
@@ -43,6 +43,11 @@ test.each([false, true])("the announced lifetime follows the exact confirmation,
   const saved = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
   const savedCredentials = Object.getOwnPropertyDescriptor(navigator, "credentials");
   const original = globalThis.fetch;
+  // This sign-in must not open whatever IndexedDB double an earlier file left behind: the roster pin's store would keep it
+  // for the rest of the process, and a later file's own double would never see a request. A double whose open fails is
+  // forgotten by the store, so nothing is kept.
+  const savedIndexedDb = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  globals.indexedDB = { open() { throw new Error("no storage in this test"); } };
   globals.PublicKeyCredential = Credential; globals.AuthenticatorAssertionResponse = Assertion; globals.AuthenticatorAttestationResponse = class {};
   Object.defineProperty(navigator, "credentials", { configurable: true, value: { get: async () => new Credential(loseReply) } });
   const seen: string[] = [];
@@ -80,6 +85,11 @@ test.each([false, true])("the announced lifetime follows the exact confirmation,
       expect(seen).toEqual([...start, `retracted ${USER} next`, "logout"]);
     }
   } finally {
+    // A sign-in that succeeds hands the roster pin its key in the background (#580 JPIN). Let that hand-over and the sealing
+    // it starts finish against this test's failing storage, so neither runs on into the next test file.
+    await rosterSignInSettled();
+    await (await import("./roster-anchor.on-demand")).sealingSettled();
+    if (savedIndexedDb) Object.defineProperty(globalThis, "indexedDB", savedIndexedDb); else delete globals.indexedDB;
     off(); globalThis.fetch = original;
     names.forEach((name, index) => { const was = saved[index]; if (was) Object.defineProperty(globalThis, name, was); else delete globals[name]; });
     if (savedCredentials) Object.defineProperty(navigator, "credentials", savedCredentials); else delete (navigator as unknown as Record<string, unknown>).credentials;

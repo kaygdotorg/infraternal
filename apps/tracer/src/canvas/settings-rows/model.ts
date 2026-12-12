@@ -17,6 +17,7 @@
 import type { ColumnModel, ViewModel, WindowModel } from "../model/types";
 import type { Metrics } from "../layout/geometry";
 import { defaultWidth } from "../layout/geometry";
+import { ICONS } from "../../../../../packages/ui/src/icons";
 import { ICON, SECTION_ICON } from "../views/icons";
 import type { OutlineRow } from "../views/settings-outline";
 import { SETTINGS_MAP, type ComponentDef, type GroupDef } from "./catalog";
@@ -42,6 +43,8 @@ export interface Showing {
   updates?: boolean;
   /** Live Community People settings. */
   people?: boolean;
+  /** Whether the account has Secrets, so the Secrets Unlock window has a preset to show (#830, D503). */
+  secretsPreset?: boolean;
 }
 
 /** True when the window has a themes editor, a note, a panel the source offers, a backed setting, or data to list. */
@@ -51,6 +54,7 @@ export function hasContent(comp: ComponentDef, group: GroupDef, showing: Showing
   // Without the controls the window can still list facts the source holds, so this only adds a reason to show it.
   if (group.updates && showing.updates === true) return true;
   if (group.people) return showing.people === true;
+  if (group.secretsPreset) return showing.secretsPreset === true;
   const panels = group.panel === undefined ? [] : typeof group.panel === "string" ? [group.panel] : group.panel;
   if (panels.some((id) => id !== "devices" || showing.devices)) return true;
   if ((group.settings ?? []).some((id) => showing.backed(id))) return true;
@@ -76,7 +80,7 @@ export const spotBySection = (map: readonly ComponentDef[], section: string): Sp
 const section = (id: string): string => SECTION_ICON[id] ?? ICON.host;
 /** Icons used by the sidebar and command palette. */
 export const ICON_OF: Record<ComponentDef["icon"], string> = {
-  appearance: section("appearance"), terminal: ICON.terminal, you: section("account"), people: '<circle cx="9" cy="8.5" r="3"/><path d="M3.5 19c0-3 2.5-5 5.5-5s5.5 2 5.5 5M16 5.8a3 3 0 0 1 0 5.4M18 14.4c1.8.6 3 2.3 3 4.6"/>', hosts: ICON.host, mesh: ICON.node, sharing: ICON.port, about: section("about"),
+  appearance: section("appearance"), terminal: ICON.terminal, you: section("account"), secrets: ICONS.secrets, people: '<circle cx="9" cy="8.5" r="3"/><path d="M3.5 19c0-3 2.5-5 5.5-5s5.5 2 5.5 5M16 5.8a3 3 0 0 1 0 5.4M18 14.4c1.8.6 3 2.3 3 4.6"/>', hosts: ICON.host, mesh: ICON.node, sharing: ICON.port, about: section("about"),
 };
 
 export function rowsOf(map: readonly ComponentDef[]): OutlineRow[] {

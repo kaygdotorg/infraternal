@@ -27,11 +27,10 @@
 import { checkSession, post, rosterSignInSettled } from "./auth";
 import { anchorFloor, decodeAnchorCode, encodeAnchorCode, higherAnchor, sameRoster } from "../../../packages/browser-peer/src/anchor";
 import type { SavedRoster } from "../../../packages/browser-peer/src/roster";
+import { createKvStore } from "./kv-store";
 
-/** IndexedDB database of this origin's roster trust. */
-const DB_NAME = "infraternal-roster";
-/** Its one key-value store. */
-const STORE = "kv";
+/** This origin's roster trust, in its own IndexedDB database ("infraternal-roster", unchanged since #580 JPIN). */
+const { read, write, readModifyWrite } = createKvStore("infraternal-roster", "roster storage");
 /** Key of the trusted anchor (from the sealed copy, a pin code or a verified roster). */
 const ANCHOR_KEY = "anchor";
 /** Key of the verified roster copy ({@link SavedRoster}). */
@@ -59,36 +58,6 @@ interface SealEntry {
 /** UTF-8 bytes of `text`. */
 const utf8 = (text: string): Uint8Array<ArrayBuffer> => new TextEncoder().encode(text);
 
-/** The open database, opened once per page and forgotten when the browser closes it. */
-let database: Promise<IDBDatabase> | undefined;
-
-/**
- * Open (and create on first use) the roster database.
- *
- * The handle is cached, but never past its life (#893, plan r6 §3): when the browser closes it (site data cleared, the
- * storage evicted) or another context deletes the database (`versionchange`), the cache is dropped, so the next read
- * opens a fresh, empty database and finds no anchor. A tab that lost its anchor therefore reads "no anchor" and
- * refuses, instead of failing on a dead handle or reading a stale one.
- */
-function open(): Promise<IDBDatabase> {
-  if (database) return database;
-  const opening: Promise<IDBDatabase> = new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 1);
-    request.onupgradeneeded = () => request.result.createObjectStore(STORE);
-    request.onsuccess = () => {
-      const db = request.result;
-      const forget = (): void => { if (database === opening) database = undefined; };
-      db.onclose = forget;
-      db.onversionchange = () => { forget(); db.close(); };
-      resolve(db);
-    };
-    request.onerror = () => reject(request.error ?? new Error("roster storage unavailable"));
-  });
-  database = opening;
-  opening.catch(() => { if (database === opening) database = undefined; });
-  return opening;
-}
-
 /** Listeners told when this browser gains a trusted anchor or raises it ({@link onAnchorChanged}). */
 const anchorListeners = new Set<() => void>();
 
@@ -107,46 +76,6 @@ function anchorChanged(): void {
   for (const listener of [...anchorListeners]) {
     try { listener(); } catch { /* a window's own problem */ }
   }
-}
-
-/** Read one value. */
-async function read<T>(key: string): Promise<T | undefined> {
-  const db = await open();
-  return new Promise((resolve, reject) => {
-    const request = db.transaction(STORE, "readonly").objectStore(STORE).get(key);
-    request.onsuccess = () => resolve(request.result as T | undefined);
-    request.onerror = () => reject(request.error ?? new Error("roster storage read failed"));
-  });
-}
-
-/** Write one value and wait until it is durable in the transaction. */
-async function write(key: string, value: unknown): Promise<void> {
-  const db = await open();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE, "readwrite");
-    tx.objectStore(STORE).put(value, key);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? new Error("roster storage write failed"));
-    tx.onabort = () => reject(tx.error ?? new Error("roster storage write aborted"));
-  });
-}
-
-/**
- * Read and write in one readwrite transaction, so two tabs (or two checks in one tab) can never
- * interleave a read and a write and lower what the other just raised. `body` places its requests
- * on `store` (further requests go in their `onsuccess`, which keeps the transaction open) and
- * reports its answer through `done`; the promise settles once the transaction commits.
- */
-async function readModifyWrite<T>(body: (store: IDBObjectStore, done: (result: T) => void) => void): Promise<T> {
-  const db = await open();
-  return new Promise<T>((resolve, reject) => {
-    const tx = db.transaction(STORE, "readwrite");
-    let result: T | undefined;
-    tx.oncomplete = () => resolve(result as T);
-    tx.onerror = () => reject(tx.error ?? new Error("roster storage update failed"));
-    tx.onabort = () => reject(tx.error ?? new Error("roster storage update aborted"));
-    body(tx.objectStore(STORE), (value) => { result = value; });
-  });
 }
 
 /** Standard base64 of `bytes`. */
