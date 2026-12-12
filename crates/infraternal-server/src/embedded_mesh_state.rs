@@ -1590,8 +1590,6 @@ mod tests {
         process::Command,
     };
 
-    use sha2::Digest as _;
-
     /// How long a test waits for a migration to reach a registered copy pause before calling it
     /// stuck. A hang guard, not a speed check: the copy normally gets there in milliseconds, but a
     /// loaded CI host can leave the migration thread unscheduled for tens of seconds (#798).
@@ -2044,6 +2042,8 @@ mod tests {
             dataplane::{Config, DefaultPolicy},
             policy::model::{Addresses, NodeId, PublicKey},
         };
+        // Only this test hashes, and it needs `mesh`; a module-level import is unused without it.
+        use sha2::Digest as _;
 
         let root = fixture_root();
         let (volatile, durable) = private_directories(&root);
