@@ -12,7 +12,7 @@ use axum::{
     Router,
     body::Body,
     extract::ConnectInfo,
-    http::{Request, StatusCode},
+    http::{Request, StatusCode, header},
 };
 use infraternal_test_support::SocketTempDir;
 use serde_json::{Value, json};
@@ -71,6 +71,9 @@ async fn server() -> (Router, SocketTempDir, tokio::net::UnixStream) {
 }
 
 /// POST `body` to `uri` from `source` and return the status and the JSON body (or null).
+///
+/// Every admission refusal it sees must also say `Cache-Control: no-store`: that answer is
+/// written outside the auth router, whose own no-store layer never runs on it.
 async fn post(app: &Router, uri: &str, source: [u8; 4], body: &Value) -> (StatusCode, Value) {
     let response = app
         .clone()
@@ -86,13 +89,19 @@ async fn post(app: &Router, uri: &str, source: [u8; 4], body: &Value) -> (Status
         .await
         .expect("auth response");
     let status = response.status();
+    let cache = response.headers().get(header::CACHE_CONTROL).cloned();
     let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
         .await
         .expect("auth response body");
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    if body["code"] == AUTH_PATH_ENCODED {
+        assert_eq!(
+            cache.as_ref().and_then(|value| value.to_str().ok()),
+            Some("no-store"),
+            "{uri}"
+        );
+    }
+    (status, body)
 }
 
 /// The rule reads only `/auth/` paths, any escape counts, and the query is not part of it.

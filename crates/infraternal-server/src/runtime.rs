@@ -1633,8 +1633,10 @@ async fn source_admission(
     let path = request.uri().path();
     if encoded_auth_path(path) {
         // The same 400 and message the auth router gives an unknown action, plus a stable code.
+        // The auth router's own no-store layer never sees this answer, so it carries it here.
         return (
             StatusCode::BAD_REQUEST,
+            [(header::CACHE_CONTROL, "no-store")],
             Json(json!({"error":"invalid request","code":AUTH_PATH_ENCODED})),
         )
             .into_response();
