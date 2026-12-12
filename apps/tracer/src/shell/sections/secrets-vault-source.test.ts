@@ -13,7 +13,7 @@ import { describe, expect, test } from "bun:test";
 import { createCipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { VaultModule, VaultSession } from "./secrets-module";
+import { FOREIGN_WRITE_KEY, type VaultModule, type VaultSession } from "./secrets-module";
 import { createHostsDouble, fakeSignUpload, fakeWriteKey, keyShortForm, type HostsDouble } from "../../../test/secrets-host-double";
 import { SecretsMessage } from "./secrets-source";
 import { createConnectionTransport } from "./secrets-transport";
@@ -72,12 +72,15 @@ function fakeModule(): VaultModule & { sessions: { freed: boolean }[]; misuse: s
           vaults.set(id, { key, name, generation: 0, items: [] });
           return JSON.stringify({ vault_id: id, wrap: { key, account_key_binding: binding(key) }, binding: binding(key) });
         },
-        openVault(id, wrapJson, envelopeJson, pinned, min) {
+        openVault(id, wrapJson, envelopeJson, pinned, min, writeKey) {
           if (!unlocked) throw new Error("locked");
           const { key, account_key_binding } = JSON.parse(wrapJson) as { key: string; account_key_binding: string };
           const envelope = JSON.parse(envelopeJson) as { vault_id: string; generation: number; ciphertext: string; account_key_binding: string };
           if (account_key_binding !== binding(key) || (pinned && pinned !== account_key_binding)) throw new Error("another key");
           if (envelope.vault_id !== id || envelope.generation < min || envelope.account_key_binding !== binding(key)) throw new Error("refused");
+          // The reported write key, short form or full, must be the one this vault's key makes; the module's exact reason.
+          const own = fakeWriteKey(key);
+          if (writeKey !== own && writeKey !== keyShortForm(own)) throw new Error(FOREIGN_WRITE_KEY);
           const inside = JSON.parse(Buffer.from(envelope.ciphertext, "base64url").toString()) as { name: string; items: FakeItem[] };
           vaults.set(id, { key, name: inside.name, generation: envelope.generation, items: inside.items });
         },
@@ -99,7 +102,6 @@ function fakeModule(): VaultModule & { sessions: { freed: boolean }[]; misuse: s
         },
         vaultGeneration: (id) => open(id).generation,
         sealVault: (id, requestId) => { const vault = open(id); return file(id, vault.key, vault.name, vault.generation + 1, vault.items, requestId); },
-        vaultWriteKeyHash: (id) => keyShortForm(fakeWriteKey(open(id).key)),
         vaultSignUpload(id, envelope, wrap, first, rest) {
           const vault = open(id);
           if ((vault.generation === 0) !== (wrap !== "")) throw new Error("a create needs its wrap, and only a create");
@@ -243,6 +245,25 @@ function scenarios(name: string, setup: () => Promise<{ module: VaultModule; prf
       expect(storedFiles(double).get(id)!.envelope).toBe(file.envelope);
     });
 
+    test("a refused write reopens under the full key a head reports, and a foreign one keeps the vault closed (JU5 P2)", async () => {
+      const double = createHostsDouble(["host-1"], { proofs });
+      const laptop = await source(double);
+      await laptop.unlock!();
+      const id = await laptop.createVault!("Personal");
+      const itemId = await laptop.createItem!(id, { name: "Mail", kind: "login", fields: [{ id: "note", key: "Note", type: "text", value: "first" }] });
+      const phone = await source(double);
+      await phone.unlock!();
+      await phone.save!(id, itemId, [{ id: "note", key: "Note", type: "text", value: "from the phone" }]);
+      // The head after the refused write names another party's key in full: the module refuses to reopen under it.
+      const file = storedFiles(double).get(id)!;
+      double.hosts.get("host-1")!.vaults.set(id, { ...file, writePublicKey: fakeWriteKey("someone else") });
+      await expect(laptop.save!(id, itemId, [{ id: "note", key: "Note", type: "text", value: "from the laptop" }])).rejects.toBeInstanceOf(SecretsMessage);
+      const [vault] = laptop.vaults();
+      expect(vault!.problem).toContain("Changed outside your devices");
+      expect(vault!.items).toEqual([]);
+      expect(storedFiles(double).get(id)!.envelope).toBe(file.envelope);
+    });
+
     test("no host keeps Secrets: a new vault is refused in the person's words", async () => {
       const double = createHostsDouble(["host-1", "host-2"], { notStoring: ["host-2"], proofs });
       const vaults = await source(double);
@@ -342,7 +363,7 @@ test("a vault is never opened without a key binding to check (#830, P1-3)", asyn
   module.newSession = (account, device) => {
     const session = newSession(account, device);
     const openVault = session.openVault.bind(session);
-    session.openVault = (vaultId, wrap, envelope, binding, min) => { bindings.push(binding); openVault(vaultId, wrap, envelope, binding, min); };
+    session.openVault = (vaultId, wrap, envelope, binding, min, writeKey) => { bindings.push(binding); openVault(vaultId, wrap, envelope, binding, min, writeKey); };
     return session;
   };
   // A fresh device (no pins yet) and the same device after a reload both pass a binding.

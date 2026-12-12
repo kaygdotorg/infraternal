@@ -31,8 +31,11 @@ export interface ListedVault {
   readonly generation: number;
   /** The vault key wrap as JSON text, or null when the host has none (the vault then cannot open here). */
   readonly wrap: string | null;
-  /** The short form of the vault's write key (lowercase hex SHA-256) as the host keeps it, or null. */
-  readonly write_key_sha256: string | null;
+  /**
+   * The vault's write key as its storing device reports it, or null when it reports none: the short form (lowercase hex
+   * SHA-256) from a list, the full key (base64url) after a head. Only the module compares it, when it opens the vault.
+   */
+  readonly write_key: string | null;
   /**
    * True when more than one storing host lists this vault id. Which copy is the real one cannot be told from the list, so the
    * vault stays closed and is never written until multi-host storage has a design (Q-S4a on #830); the entry then names the
@@ -98,7 +101,7 @@ export function createOwnerListSource(transport: SecretsTransport, hosts: () => 
               continue;
             }
             at.set(entry.vault_id, found.length);
-            found.push({ vault_id: entry.vault_id, host_id: host, generation: entry.generation, wrap: entry.wrap, write_key_sha256: entry.write_key_sha256 });
+            found.push({ vault_id: entry.vault_id, host_id: host, generation: entry.generation, wrap: entry.wrap, write_key: entry.write_key_sha256 });
           }
           if (reply.next === null) break;
           after = reply.next;

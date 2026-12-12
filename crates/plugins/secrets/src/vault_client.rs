@@ -301,6 +301,10 @@ impl OpenVault {
     /// [`VaultClientError::InvalidItem`] for an empty or too long name.
     pub fn rename(&mut self, name: &str) -> Result<(), VaultClientError> {
         check_name(name)?;
+        // The old name is as private as the vault's items; wipe it rather than leave it in freed memory.
+        if let Some(previous) = self.db.meta.database_name.as_mut() {
+            previous.zeroize();
+        }
         self.db.meta.database_name = Some(name.to_owned());
         Ok(())
     }

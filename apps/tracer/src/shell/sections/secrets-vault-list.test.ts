@@ -40,8 +40,8 @@ test("the list names every storing host's vaults with the host that keeps each",
   double.hosts.get("a")!.vaults.set(id(1), { envelope: JSON.stringify({ generation: 3 }), writePublicKey: fakeWriteKey("k1"), wrap: "w1" });
   double.hosts.get("b")!.vaults.set(id(2), { envelope: JSON.stringify({ generation: 1 }), writePublicKey: fakeWriteKey("k2"), wrap: "w2" });
   expect(await list.list()).toEqual([
-    { vault_id: id(1), host_id: "a", generation: 3, wrap: "w1", write_key_sha256: keyShortForm(fakeWriteKey("k1")) },
-    { vault_id: id(2), host_id: "b", generation: 1, wrap: "w2", write_key_sha256: keyShortForm(fakeWriteKey("k2")) },
+    { vault_id: id(1), host_id: "a", generation: 3, wrap: "w1", write_key: keyShortForm(fakeWriteKey("k1")) },
+    { vault_id: id(2), host_id: "b", generation: 1, wrap: "w2", write_key: keyShortForm(fakeWriteKey("k2")) },
   ]);
 });
 
@@ -49,5 +49,5 @@ test("a vault id that two hosts list comes back once, marked, never as two entri
   const { double, list } = listOver(["a", "b"]);
   const id = `vault_${"1".padStart(32, "0")}`;
   for (const host of ["a", "b"]) double.hosts.get(host)!.vaults.set(id, { envelope: JSON.stringify({ generation: 3 }), writePublicKey: fakeWriteKey("k"), wrap: "w" });
-  expect(await list.list()).toEqual([{ vault_id: id, host_id: "a", generation: 3, wrap: "w", write_key_sha256: keyShortForm(fakeWriteKey("k")), onSeveralHosts: true }]);
+  expect(await list.list()).toEqual([{ vault_id: id, host_id: "a", generation: 3, wrap: "w", write_key: keyShortForm(fakeWriteKey("k")), onSeveralHosts: true }]);
 });

@@ -255,13 +255,13 @@ function stackHygiene() {
     const wrapText = JSON.stringify(made.wrap);
     const key = stackAfter(() => session.vaultWriteKey(made.vault_id));
     const sign = stackAfter(() => session.vaultSignUpload(made.vault_id, sealed, wrapText, 256, 4096));
-    // Time for one scrubbed call that derives the write key and hashes it. The 256 KiB wipe is part of it, so the
-    // log shows what the wipe costs next to the key work.
+    // Time for one scrubbed call that derives the write key. The 256 KiB wipe is part of it, so the log shows what
+    // the wipe costs next to the key work; `openVault` pays the same once to compare the key a device reports.
     const runs = 200;
     const started = performance.now();
-    for (let i = 0; i < runs; i += 1) session.vaultWriteKeyHash(made.vault_id);
-    const keyHashMicros = +(((performance.now() - started) * 1000) / runs).toFixed(1);
-    console.log(JSON.stringify({ stack_write_key: key, stack_sign_upload: sign, write_key_hash_us: keyHashMicros }));
+    for (let i = 0; i < runs; i += 1) session.vaultWriteKey(made.vault_id);
+    const keyMicros = +(((performance.now() - started) * 1000) / runs).toFixed(1);
+    console.log(JSON.stringify({ stack_write_key: key, stack_sign_upload: sign, write_key_us: keyMicros }));
     expect(key.left_bytes === 0, `deriving the write key left ${key.left_bytes} bytes on the stack`);
     expect(sign.left_bytes === 0, `signing left ${sign.left_bytes} bytes on the stack`);
     session.free();
@@ -293,7 +293,6 @@ function flow() {
     const writeKey = laptop.vaultWriteKey(created.vault_id);
     expect(/^[A-Za-z0-9_-]{2646}$/.test(writeKey), "the write key is the 1,984-byte composite key in base64url");
     const keyHash = createHash("sha256").update(Buffer.from(writeKey, "base64url")).digest("hex");
-    expect(laptop.vaultWriteKeyHash(created.vault_id) === keyHash, "the key hash is the SHA-256 of the raw key");
     const wrapJson = JSON.stringify(created.wrap);
     refused(() => laptop.vaultSignUpload(created.vault_id, envelope1, "", 256, 4096), "a create without its wrap");
     refused(() => laptop.vaultSignUpload(created.vault_id, envelope1, wrapJson, 0, 4096), "a zero chunk size");
@@ -312,10 +311,26 @@ function flow() {
 
     // A second device opens what is stored, and edits it.
     const phone = unlocked("phone");
-    phone.openVault(created.vault_id, wrapJson, envelope1, created.binding, 1);
+    // The write key a storing device reports must be this vault's own, as its short form or in full (JU5 P2).
+    const otherKey = laptop.vaultWriteKey(JSON.parse(laptop.createVault("Other")).vault_id);
+    const otherHash = createHash("sha256").update(Buffer.from(otherKey, "base64url")).digest("hex");
+    refused(() => phone.openVault(created.vault_id, wrapJson, envelope1, created.binding, 1, otherKey), "another vault's full write key");
+    refused(() => phone.openVault(created.vault_id, wrapJson, envelope1, created.binding, 1, otherHash), "another vault's short write key");
+    refused(() => phone.openVault(created.vault_id, wrapJson, envelope1, created.binding, 1, ""), "no write key at all");
+    refused(() => phone.openVault(created.vault_id, wrapJson, envelope1, created.binding, 1, keyHash.toUpperCase()), "the short form in capitals");
+    refused(() => phone.openVault(created.vault_id, wrapJson, envelope1, created.binding, 1, `${writeKey}A`), "a full key with a byte more");
+    try {
+        phone.openVault(created.vault_id, wrapJson, envelope1, created.binding, 1, otherKey);
+    } catch (error) {
+        expect(String(error.message) === "the vault's stored write key is not its own", "a foreign key says so, so the page can tell it apart");
+    }
+    refused(() => phone.vaultItems(created.vault_id), "a vault a refused open kept");
+    phone.openVault(created.vault_id, wrapJson, envelope1, created.binding, 1, writeKey);
+    phone.closeVault(created.vault_id);
+    phone.openVault(created.vault_id, wrapJson, envelope1, created.binding, 1, keyHash);
     expect(phone.revealField(created.vault_id, itemId, "password") === first[1].value, "the second device reads the same value");
-    refused(() => phone.openVault(created.vault_id, wrapJson, envelope1, created.binding, 2), "an older file than seen");
-    refused(() => phone.openVault(created.vault_id, wrapJson, envelope1, "00".repeat(32), 1), "a pinned binding that differs");
+    refused(() => phone.openVault(created.vault_id, wrapJson, envelope1, created.binding, 2, keyHash), "an older file than seen");
+    refused(() => phone.openVault(created.vault_id, wrapJson, envelope1, "00".repeat(32), 1, keyHash), "a pinned binding that differs");
     const changed = [...first.slice(0, 2), { id: "pin", key: "PIN", type: "hidden", value: "0042" }];
     phone.replaceItem(created.vault_id, itemId, "renamed", JSON.stringify(changed));
     const envelope2 = phone.sealVault(created.vault_id, "req-2");
@@ -371,7 +386,7 @@ function forgetsAfterLock() {
     session.vaultCommitted(created.vault_id, sealed);
     expect(session.revealField(created.vault_id, itemId, "pin") === pin, "reveal after commit");
     const reader = unlocked("scan-reader");
-    reader.openVault(created.vault_id, JSON.stringify(created.wrap), sealed, created.binding, 1);
+    reader.openVault(created.vault_id, JSON.stringify(created.wrap), sealed, created.binding, 1, session.vaultWriteKey(created.vault_id));
     expect(reader.revealField(created.vault_id, itemId, "password") === password, "reveal on a second copy");
     session.lock();
     reader.lock();
@@ -400,7 +415,9 @@ function bench(count) {
     const [commitMs] = time(() => session.vaultCommitted(made.vault_id, sealed));
     const [listMs] = time(() => session.vaultItems(made.vault_id));
     const reader = unlocked("bench-reader");
-    const [openMs] = time(() => reader.openVault(made.vault_id, JSON.stringify(made.wrap), sealed, made.binding, 1));
+    // The open compares the reported key, which derives the vault's own: that cost is part of every open.
+    const writeKey = session.vaultWriteKey(made.vault_id);
+    const [openMs] = time(() => reader.openVault(made.vault_id, JSON.stringify(made.wrap), sealed, made.binding, 1, writeKey));
     const first = JSON.parse(session.vaultItems(made.vault_id))[0];
     const [editSealMs] = time(() => {
         session.replaceItem(made.vault_id, first.id, "edited", JSON.stringify(login(0)));

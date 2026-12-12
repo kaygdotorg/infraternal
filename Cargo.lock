@@ -2367,6 +2367,7 @@ dependencies = [
  "infraternal-plugin-mesh",
  "infraternal-plugin-proxy",
  "infraternal-plugin-remote",
+ "infraternal-plugin-secrets",
  "infraternal-protocol",
  "infraternal-shim",
  "infraternal-sig",

@@ -1213,14 +1213,12 @@ fn staged_uploads_expire_enforce_per_actor_and_total_byte_caps_and_handle_interl
         .unwrap();
     assert_eq!(plugin.staged_count(), 1);
 
-    // 6. Disabling the secrets role via ComponentPlugin::set_enabled(false) immediately clears staged uploads.
-    let mut fut = plugin.set_enabled(false);
-    let waker = std::task::Waker::noop();
-    let mut cx = std::task::Context::from_waker(waker);
-    assert!(matches!(
-        fut.as_mut().poll(&mut cx),
-        std::task::Poll::Ready(Ok(()))
+    // 6. A role source that withdraws the secrets role (here the default, which
+    // grants nothing until U5's signed role tags) immediately clears staged uploads.
+    let plugin = plugin.with_role_source(std::sync::Arc::new(
+        infraternal_plugin_secrets::role_source::NoSignedRoles,
     ));
+    assert!(!plugin.store().is_role_enabled());
     assert_eq!(plugin.staged_count(), 0);
     assert_eq!(plugin.staged_bytes(), 0);
     assert_eq!(plugin.staged_reserved_bytes(), 0);
