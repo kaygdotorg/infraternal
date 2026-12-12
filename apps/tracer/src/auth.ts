@@ -1060,7 +1060,7 @@ interface CeremonySigner {
   /** The 64-byte seed; whoever takes this object wipes it. */
   seed: Uint8Array;
   /** The new seed's wrap for `roster-signer-save`; absent for a seed opened from a saved wrap. */
-  wrap?: { key_id: string; sealed: string };
+  wrap?: SignerWrap;
 }
 
 /**
@@ -1240,13 +1240,38 @@ function askRightAfterCreate(
   }).finally(() => { clearTimeout(timer); });
 }
 
+/**
+ * A new signer wrap as `roster-signer-save` takes it: the passkey, the sealed seed, and the seed's public key
+ * (base64url). The server refuses a wrap whose key differs from the account's stored one (JSIGNER r6 review P3-E).
+ */
+interface SignerWrap {
+  key_id: string;
+  sealed: string;
+  signer_public: string;
+}
+
+/** The seed's public key, from the signer WASM; tests swap in a stand-in ({@link useSignerPublicKey}). */
+let publicKeyOf = async (seed: Uint8Array): Promise<Uint8Array> =>
+  (await onDemand(() => import("./roster-genesis.on-demand"))).signerPublicKey(seed);
+
+/** Tests only (the unit suite has no signer WASM): derive the public key with `derive`; without one, the WASM again. */
+export function useSignerPublicKey(derive?: (seed: Uint8Array) => Promise<Uint8Array>): void {
+  publicKeyOf = derive ?? (async (seed) => (await onDemand(() => import("./roster-genesis.on-demand"))).signerPublicKey(seed));
+}
+
+/** Seal `seed` for passkey `keyId` under `prf` and return the wrap to save, with the seed's public key. */
+async function signerWrapFor(prf: Uint8Array, seed: Uint8Array, userId: string, keyId: string, salt: Uint8Array): Promise<SignerWrap> {
+  const sealed = base64url(await sealSignerSeed(prf, seed, userId, keyId, salt));
+  return { key_id: keyId, sealed, signer_public: base64url(await publicKeyOf(seed)) };
+}
+
 /** Open `entry`'s wrap with its signer PRF output `prf`, or make the account's first seed under it. Never throws. */
 async function openOrMakeSigner(userId: string, entry: SignerPlanEntry, prf: Uint8Array): Promise<CeremonySigner | undefined> {
   try {
     if (entry.sealed) return { seed: await openSignerSeed(prf, entry.sealed, userId, entry.keyId) };
     const seed = newSignerSeed();
     try {
-      return { seed, wrap: { key_id: entry.keyId, sealed: base64url(await sealSignerSeed(prf, seed, userId, entry.keyId, entry.salt)) } };
+      return { seed, wrap: await signerWrapFor(prf, seed, userId, entry.keyId, entry.salt) };
     } catch (error: unknown) {
       seed.fill(0);
       throw error;
@@ -1310,10 +1335,10 @@ async function wrapSeedForPasskey(seed: Uint8Array, userId: string, keyId: strin
  */
 async function sealAndSaveSigner(seed: Uint8Array, prf: Uint8Array, userId: string, keyId: string, salt: Uint8Array, signal?: AbortSignal): Promise<void> {
   try {
-    const sealed = await sealSignerSeed(prf, seed, userId, keyId, salt);
+    const wrap = await signerWrapFor(prf, seed, userId, keyId, salt);
     // Checked again after the sealing await: a step aborted meanwhile saves nothing.
     signal?.throwIfAborted();
-    await post("roster-signer-save", { key_id: keyId, sealed: base64url(sealed) }, {}, signal);
+    await post("roster-signer-save", wrap, {}, signal);
   } finally {
     prf.fill(0);
   }
@@ -1376,8 +1401,8 @@ async function serverWraps(): Promise<StoredWrap[] | undefined> {
 }
 
 /** `wrap` as the account's stored signer wrap, once the server confirmed saving it. */
-function confirmedSignerWrap(wrap: { key_id: string; sealed: string }): StoredWrap {
-  return { kind: SIGNER_KIND, key_id: wrap.key_id, wrap: { sealed: wrap.sealed } as unknown as Wrap };
+function confirmedSignerWrap(wrap: SignerWrap): StoredWrap {
+  return { kind: SIGNER_KIND, key_id: wrap.key_id, wrap: { sealed: wrap.sealed, signer_public: wrap.signer_public } as unknown as Wrap };
 }
 
 /**

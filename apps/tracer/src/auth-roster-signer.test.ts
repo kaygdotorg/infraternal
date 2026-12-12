@@ -21,7 +21,7 @@ import { afterEach, beforeEach, expect, jest, test } from "bun:test";
 import { installFakeIndexedDb } from "../test/fake-indexeddb";
 import {
   addSecondPasskey, AuthError, failedAttempt, loginWithPasskey, logout, ownerGenesisSettled, registerOwner, RIGHT_AFTER_CREATE_LIMIT_MS,
-  rosterSignInSettled, setupTokenLife, UnreachableError,
+  rosterSignInSettled, setupTokenLife, UnreachableError, useSignerPublicKey,
 } from "./auth";
 import { openSignerSeed, rosterAnchorMissing, sealSignerSeed, signerOnOtherPasskey, signerPrfInput } from "./roster-signer";
 import {
@@ -48,7 +48,7 @@ let seen: string[] = [];
 /** Answers of the fake server by action; a number answers that HTTP status. */
 let answers: Record<string, unknown> = {};
 /** The last `roster-signer-save` body the fake server received. */
-let savedWrap: { key_id?: string; sealed?: string } | undefined;
+let savedWrap: { key_id?: string; sealed?: string; signer_public?: string } | undefined;
 /**
  * How the fake passkey handles its next `get` prompts, in order: an entry replaces that prompt's answer (`answer` is
  * the answer it would give), `undefined` keeps it. Used up as prompts come.
@@ -57,17 +57,34 @@ let getPlan: (((answer: () => Promise<Credential>, signal: AbortSignal | undefin
 /**
  * A fake server that keeps the account's wraps as the real one does, when a test asks for it ({@link keepWraps}):
  * `wraps` lists its passkeys and the signer wraps it holds; `roster-signer-save` keeps the first wrap per passkey and
- * answers `saved: false` to any later one (ON CONFLICT DO NOTHING). Its next `lose` save answers are lost (500) even
- * though the save was kept, and its next `refuse` saves fail (500) and keep nothing.
+ * answers `saved: false` to any later one (ON CONFLICT DO NOTHING). Like the real server (JSIGNER r6 review P3-E), it
+ * refuses (409 `signer_mismatch`) a wrap whose signer public key differs from one it holds. Its next `lose` save
+ * answers are lost (500) even though the save was kept, and its next `refuse` saves fail (500) and keep nothing. With
+ * `late`, the next save answers 502 and is kept only when the save after it arrives: a commit that lands after the page
+ * planned again.
  */
-let server: { passkeys: unknown[]; signers: { key_id: string; sealed: string }[]; lose: number; refuse?: number } | undefined;
+let server: {
+  passkeys: unknown[]; signers: SignerWrap[]; lose: number; refuse?: number; late?: boolean; landing?: SignerWrap;
+} | undefined;
+
+/** A signer wrap as the fake {@link server} keeps it. */
+type SignerWrap = { key_id: string; sealed: string; signer_public?: string };
+
+/**
+ * The stand-in for the signer WASM's public key (the unit suite ships placeholder vendor files): SHA-512 of the seed,
+ * so one seed always gives one key and two seeds give two.
+ */
+async function standInPublicKey(seed: Uint8Array): Promise<Uint8Array> {
+  return new Uint8Array(await crypto.subtle.digest("SHA-512", seed.slice()));
+}
 
 beforeEach(() => {
   installFakeIndexedDb();
   prompts = []; seeds = []; seen = []; answers = {}; savedWrap = undefined; getPlan = []; server = undefined;
+  useSignerPublicKey(standInPublicKey);
   endRosterSetup();
 });
-afterEach(() => { useSetupClock(); endRosterSetup(); });
+afterEach(() => { useSetupClock(); useSignerPublicKey(); endRosterSetup(); });
 
 /** base64url without padding. */
 function b64url(bytes: Uint8Array): string {
@@ -167,11 +184,18 @@ async function withFakes<T>(body: () => Promise<T>, getId = new Uint8Array(16), 
     seen.push(action);
     if (action === "roster-signer-save") savedWrap = JSON.parse(String(init?.body)) as typeof savedWrap;
     if (server && action === "wraps") {
-      return Response.json([...server.passkeys, ...server.signers.map((wrap) => ({ kind: "roster_signer", key_id: wrap.key_id, wrap: { sealed: wrap.sealed } }))]);
+      return Response.json([...server.passkeys, ...server.signers.map((wrap) => ({
+        kind: "roster_signer", key_id: wrap.key_id, wrap: { sealed: wrap.sealed, signer_public: wrap.signer_public },
+      }))]);
     }
     if (server && action === "roster-signer-save") {
-      const body = savedWrap as { key_id: string; sealed: string };
+      if (server.landing) { server.signers.push(server.landing); delete server.landing; }
+      const body = savedWrap as SignerWrap;
+      if (server.signers.some((wrap) => wrap.signer_public !== body.signer_public)) {
+        return Response.json({ error: "this account already has another roster signer", code: "signer_mismatch" }, { status: 409 });
+      }
       if (server.refuse) { server.refuse -= 1; return new Response(null, { status: 500 }); }
+      if (server.late) { server.late = false; server.landing = body; return new Response(null, { status: 502 }); }
       const fresh = !server.signers.some((wrap) => wrap.key_id === body.key_id);
       if (fresh) server.signers.push(body);
       if (server.lose > 0) { server.lose -= 1; return new Response(null, { status: 500 }); }
@@ -397,6 +421,8 @@ test("adding a passkey is a ceremony: the old passkey's tap answers its signer i
   const newInput = bytesOf(inputsFor(prompts.at(-1)!.options, NEW_KEY_ID)!.first!);
   expect(newInput).toEqual(await signerPrfInput(sealed.slice(0, 32), USER, NEW_KEY_ID));
   expect(await openSignerSeed((await fakePrf(newInput))!, sealed, USER, NEW_KEY_ID)).toEqual(seed);
+  // It carries the account's one seed's public key, so the server keeps it beside the old wrap (JSIGNER r6 P3-E, D510).
+  expect(savedWrap?.signer_public).toBe(b64url(await standInPublicKey(seed)));
   // Prompts: the old passkey's tap, the new passkey, and its signer input; the seed the tap opened is wiped.
   expect(prompts.map(({ kind }) => kind)).toEqual(["get", "create", "get"]);
   expect(seeds.length).toBeGreaterThan(0);
@@ -575,6 +601,10 @@ test("the owner's new account is a setup ceremony: its own signer input, then th
   expect(signerAsk?.second).toBeUndefined();
   const sealed = new Uint8Array(Buffer.from(savedWrap!.sealed!, "base64url"));
   expect(bytesOf(signerAsk!.first!)).toEqual(await signerPrfInput(sealed.slice(0, 32), USER, KEY_ID));
+  // The save names the new seed's public key (JSIGNER r6 P3-E): the opened seed gives the same key.
+  const opened = await openSignerSeed((await fakePrf(bytesOf(signerAsk!.first!)))!, sealed, USER, KEY_ID);
+  expect(savedWrap?.signer_public).toBe(b64url(await standInPublicKey(opened)));
+  opened.fill(0);
   expect(ownerSeed().every((byte) => byte === 0)).toBe(true);
   await signOut();
 });
@@ -873,7 +903,8 @@ test("a lost save answer mid-page: the next press opens the kept seed, with no r
 });
 
 // r5 re-check P3-B's two-passkey retry needs a later sign-in that offers Finish setup. With D26 as amended a pending
-// setup account has one passkey and cannot sign in, and no sign-in offers Finish setup, so that path is gone.
+// setup account has one passkey and cannot sign in, and no sign-in offers Finish setup, so that path is gone; the server
+// now refuses a second seed outright (JSIGNER r6 review P3-E), tested below and in the server's roster_genesis tests.
 
 test("a press that finds the server now holds a signer wrap makes no seed, and the next press opens it (r5 re-check P3-B)", async () => {
   // The owner's page: the registration's save never reached the server, so the page offers Finish setup.
@@ -885,7 +916,9 @@ test("a press that finds the server now holds a signer wrap makes no seed, and t
   // Another tab of the same setup saved the account's seed after this page planned.
   const otherSeed = new Uint8Array(64).fill(9);
   const other = await signerWrap(otherSeed, KEY_ID);
-  server.signers.push({ key_id: KEY_ID, sealed: (other.entry.wrap as { sealed: string }).sealed });
+  server.signers.push({
+    key_id: KEY_ID, sealed: (other.entry.wrap as { sealed: string }).sealed, signer_public: b64url(await standInPublicKey(otherSeed)),
+  });
   seen = []; seeds = [];
   await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
   expect(seen).toEqual(["wraps"]);
@@ -899,6 +932,33 @@ test("a press that finds the server now holds a signer wrap makes no seed, and t
   expect(allowed).toEqual([KEY_ID]);
   expect(seen).toEqual(["roster-genesis-start"]);
   expect(server.signers).toHaveLength(1);
+  await signOut();
+});
+
+test("a seed whose save committed after the page planned again is the one that signs; the server refuses a second (JSIGNER r6 review P3-E)", async () => {
+  // The registration's save answers 502 and commits only when the next save arrives (R6-C).
+  server = { passkeys: [{ kind: "passkey", key_id: KEY_ID, prf_input: VAULT_INPUT, wrap: {} }], signers: [], lose: 0, late: true };
+  answers["roster"] = { available: false };
+  await registerAsOwner({ state: "exists" });
+  await withFakes(async () => { await settle(); await rosterSetupSettled(); await settle(); });
+  expect(setupAction()).toBe("Finish setup");
+  expect(server.signers).toHaveLength(0);
+
+  // Press 1: the server still lists no signer, so the page makes a second seed; the late save lands first, and the
+  // server refuses the second seed's key. Nothing signs, and the page plans again from what the server now holds.
+  seen = [];
+  await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
+  expect(seen).toEqual(["wraps", "roster-signer-save", "wraps"]);
+  expect(server.signers).toHaveLength(1);
+  const kept = server.signers[0]!;
+
+  // Press 2 opens the seed the server kept and signs with it.
+  seen = []; prompts = [];
+  await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
+  expect(seen).toEqual(["roster-genesis-start"]);
+  expect(server.signers).toEqual([kept]);
+  expect(rosterSetupPhase()).toBe("none");
+  expect(allSeedsWiped()).toBe(true);
   await signOut();
 });
 

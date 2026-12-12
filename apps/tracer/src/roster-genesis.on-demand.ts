@@ -195,6 +195,21 @@ function untilAborted<T>(step: Promise<T>, signal: AbortSignal | undefined): Pro
   });
 }
 
+/**
+ * The composite public key of `seed` (1,984 bytes, the roster's admin key), from the WASM signer. A new signer wrap
+ * carries it to `roster-signer-save`, which keeps every wrap of one account to one key (JSIGNER r6 review P3-E). The
+ * module copies `seed` into its own memory and wipes that copy; the caller still owns and wipes `seed`.
+ */
+export async function signerPublicKey(seed: Uint8Array): Promise<Uint8Array> {
+  await loadBrowserSignerWasm();
+  const signer = new TabSigner(seed);
+  try {
+    return signer.public_key();
+  } finally {
+    signer.free();
+  }
+}
+
 /** The WASM signer for `seed`, fetching the signer module first. */
 async function wasmSigner(seed: Uint8Array): Promise<GenesisSigner> {
   await loadBrowserSignerWasm();
