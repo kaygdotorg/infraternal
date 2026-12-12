@@ -51,10 +51,17 @@ let savedWrap: { key_id?: string; sealed?: string } | undefined;
  * the answer it would give), `undefined` keeps it. Used up as prompts come.
  */
 let getPlan: (((answer: () => Promise<Credential>, signal: AbortSignal | undefined) => Promise<unknown>) | undefined)[] = [];
+/**
+ * A fake server that keeps the account's wraps as the real one does, when a test asks for it ({@link keepWraps}):
+ * `wraps` lists its passkeys and the signer wraps it holds; `roster-signer-save` keeps the first wrap per passkey and
+ * answers `saved: false` to any later one (ON CONFLICT DO NOTHING). Its next `lose` save answers are lost (500) even
+ * though the save was kept.
+ */
+let server: { passkeys: unknown[]; signers: { key_id: string; sealed: string }[]; lose: number } | undefined;
 
 beforeEach(() => {
   installFakeIndexedDb();
-  prompts = []; seeds = []; seen = []; answers = {}; savedWrap = undefined; getPlan = [];
+  prompts = []; seeds = []; seen = []; answers = {}; savedWrap = undefined; getPlan = []; server = undefined;
   endRosterSetup();
 });
 afterEach(() => { useSetupClock(); endRosterSetup(); });
@@ -156,6 +163,16 @@ async function withFakes<T>(body: () => Promise<T>, getId = new Uint8Array(16), 
     const action = String(url).replace("/auth/", "");
     seen.push(action);
     if (action === "roster-signer-save") savedWrap = JSON.parse(String(init?.body)) as typeof savedWrap;
+    if (server && action === "wraps") {
+      return Response.json([...server.passkeys, ...server.signers.map((wrap) => ({ kind: "roster_signer", key_id: wrap.key_id, wrap: { sealed: wrap.sealed } }))]);
+    }
+    if (server && action === "roster-signer-save") {
+      const body = savedWrap as { key_id: string; sealed: string };
+      const fresh = !server.signers.some((wrap) => wrap.key_id === body.key_id);
+      if (fresh) server.signers.push(body);
+      if (server.lose > 0) { server.lose -= 1; return new Response(null, { status: 500 }); }
+      return Response.json({ saved: fresh });
+    }
     const answer = answers[action];
     if (typeof answer === "number") return new Response(null, { status: answer });
     return Response.json(answer ?? {});
@@ -398,6 +415,8 @@ async function registerAsOwner(start: unknown, onWait: (answers: Record<string, 
     "roster-signer-save": { saved: true },
     "roster-genesis-start": start,
   });
+  // The server's wraps right after registration: the new passkey (a test may say otherwise, or keep them for real).
+  answers["wraps"] ??= [{ kind: "passkey", key_id: KEY_ID, prf_input: VAULT_INPUT, wrap: {} }];
   let now = 0;
   useSetupClock({ now: () => now, wait: async (ms) => { now += ms; onWait(answers); } });
   const phases: SetupPhase[] = [];
@@ -507,7 +526,8 @@ test("a wrap whose save failed never signs: Finish setup makes and saves a fresh
   // The server would offer a genesis to sign; with the save failing, nothing may reach it.
   const phases = await registerAsOwner({ state: "needed", offer: "AQ" });
   await withFakes(async () => { await settle(); await rosterSetupSettled(); await settle(); });
-  expect(seen).toEqual(["setup-start", "registration-finish", "roster-signer-save", "roster"]);
+  // The save failed, so the ceremony asked the server which wraps it holds (none) before offering Finish setup.
+  expect(seen).toEqual(["setup-start", "registration-finish", "roster-signer-save", "wraps", "roster"]);
   expect(phases).toEqual(["none", "unfinished"]);
   expect(setupAction()).toBe("Finish setup");
   const unsaved = savedWrap!.sealed!;
@@ -516,7 +536,8 @@ test("a wrap whose save failed never signs: Finish setup makes and saves a fresh
   // Finish setup while the save still fails: a fresh seed under a fresh salt, its save refused, no genesis asked.
   seen = []; prompts = [];
   await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
-  expect(seen).toEqual(["roster-signer-save"]);
+  // The server still holds no signer wrap, so a seed is made; its save fails, so the plan is drawn again.
+  expect(seen).toEqual(["wraps", "roster-signer-save", "wraps"]);
   expect(savedWrap!.sealed).not.toBe(unsaved);
   const askedFirst = bytesOf(inputsFor(prompts[0]!.options, KEY_ID)!.first!);
   expect(askedFirst).not.toEqual(await signerPrfInput(new Uint8Array(Buffer.from(unsaved, "base64url")).slice(0, 32), USER, KEY_ID));
@@ -529,9 +550,9 @@ test("a wrap whose save failed never signs: Finish setup makes and saves a fresh
   answers["roster-genesis-start"] = { state: "unavailable" };
   seen = [];
   await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
-  expect(seen[0]).toBe("roster-signer-save");
-  expect(seen.slice(1).length).toBeGreaterThan(0);
-  expect(seen.slice(1).every((action) => action === "roster-genesis-start")).toBe(true);
+  expect(seen.slice(0, 2)).toEqual(["wraps", "roster-signer-save"]);
+  expect(seen.slice(2).length).toBeGreaterThan(0);
+  expect(seen.slice(2).every((action) => action === "roster-genesis-start")).toBe(true);
   expect(setupAction()).toBe("Finish setup");
   // Three seeds drawn in all (registration, two Finish setups), every one wiped; the saved wrap opens a real seed.
   expect(seeds).toHaveLength(3);
@@ -560,7 +581,7 @@ test("a refused prompt right after create offers Continue, whose press makes, sa
   getPlan = [refused];
   const phases = await registerAsOwner({ state: "exists" });
   // No seed yet and nothing saved: the account exists, and the line asks for one more press.
-  expect(seen).toEqual(["setup-start", "registration-finish"]);
+  expect(seen).toEqual(["setup-start", "registration-finish", "wraps"]);
   expect(phases).toEqual(["none", "continue"]);
   expect(setupAction()).toBe(SETUP_CONTINUE);
   expect(seeds).toHaveLength(0);
@@ -568,7 +589,7 @@ test("a refused prompt right after create offers Continue, whose press makes, sa
   prompts = [];
   await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
   expect(prompts.map(({ kind }) => kind)).toEqual(["get"]);
-  expect(seen.slice(2)).toEqual(["roster-signer-save", "roster-genesis-start"]);
+  expect(seen.slice(3)).toEqual(["wraps", "roster-signer-save", "roster-genesis-start"]);
   expect(rosterSetupPhase()).toBe("none");
   expect(seeds).toHaveLength(1);
   expect(allSeedsWiped()).toBe(true);
@@ -602,10 +623,10 @@ test("a prompt still open 10 s after it started is aborted, then Continue; its l
   expect(setupAction()).toBe(SETUP_CONTINUE);
   // The late answer was not used: no seed was made or opened from it, and nothing was saved.
   expect(seeds).toHaveLength(0);
-  expect(seen).toEqual(["setup-start", "registration-finish"]);
+  expect(seen).toEqual(["setup-start", "registration-finish", "wraps"]);
 
   await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
-  expect(seen.slice(2)).toEqual(["roster-signer-save", "roster-genesis-start"]);
+  expect(seen.slice(3)).toEqual(["wraps", "roster-signer-save", "roster-genesis-start"]);
   expect(seeds).toHaveLength(1);
   expect(allSeedsWiped()).toBe(true);
   await signOut();
@@ -665,5 +686,121 @@ test("an unpressed Continue drops its held seed copy once its hold ends (r4 revi
   expect(held.every((copy) => copy.every((byte) => byte === 0))).toBe(true);
   expect(rosterSetupPhase()).toBe("none");
   expect(setupAction()).toBeUndefined();
+  await signOut();
+});
+
+/** The seed `wrap` holds, opened as the fake passkey would open it (its salt's input, the fake PRF). */
+async function seedOf(wrap: { key_id: string; sealed: string }): Promise<Uint8Array> {
+  const sealed = new Uint8Array(Buffer.from(wrap.sealed, "base64url"));
+  const input = await signerPrfInput(sealed.slice(0, 32), USER, wrap.key_id);
+  return openSignerSeed((await fakePrf(input))!, sealed, USER, wrap.key_id);
+}
+
+test("a save the server kept but whose answer was lost is opened, not replaced, without a reload (r5 re-check P3-A)", async () => {
+  server = { passkeys: [{ kind: "passkey", key_id: KEY_ID, prf_input: VAULT_INPUT, wrap: {} }], signers: [], lose: 1 };
+  answers["roster"] = { available: false };
+  // The owner's first save is kept, but its answer is lost.
+  const phases = await registerAsOwner({ state: "exists" });
+  await withFakes(async () => { await settle(); await rosterSetupSettled(); await settle(); });
+  expect(server.signers).toHaveLength(1);
+  expect(phases).toEqual(["none", "unfinished"]);
+  expect(setupAction()).toBe("Finish setup");
+
+  // The ceremony asked the server before offering Finish setup, so the one press opens the kept seed and signs.
+  seen = []; prompts = [];
+  const kept = await seedOf(server.signers[0]!);
+  await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
+  expect(prompts.map(({ kind }) => kind)).toEqual(["get"]);
+  const sealed = new Uint8Array(Buffer.from(server.signers[0]!.sealed, "base64url"));
+  expect(bytesOf(inputsFor(prompts[0]!.options, KEY_ID)!.first!)).toEqual(await signerPrfInput(sealed.slice(0, 32), USER, KEY_ID));
+  expect(seen).toEqual(["roster-genesis-start"]);
+  expect(server.signers).toHaveLength(1);
+  expect(rosterSetupPhase()).toBe("none");
+  // The seed that signed was the kept one: it was opened (and wiped) in this press, and no new seed was drawn.
+  expect(seeds.filter((seed) => seed.length === 64)).toHaveLength(2);
+  expect(allSeedsWiped()).toBe(true);
+  expect(kept.some((byte) => byte !== 0)).toBe(true);
+  kept.fill(0);
+  await signOut();
+});
+
+test("a lost save answer mid-page: the next press opens the kept seed, with no reload (r5 re-check P3-A)", async () => {
+  // Registration's prompt needed a press, so the first seed is made by Finish setup on this page.
+  server = { passkeys: [{ kind: "passkey", key_id: KEY_ID, prf_input: VAULT_INPUT, wrap: {} }], signers: [], lose: 0 };
+  getPlan = [refused];
+  await registerAsOwner({ state: "exists" });
+  expect(setupAction()).toBe(SETUP_CONTINUE);
+  // Press 1 makes the seed; the server keeps it but its answer is lost: nothing signs, and the plan is drawn again.
+  server.lose = 1;
+  seen = [];
+  await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
+  expect(seen).toEqual(["wraps", "roster-signer-save", "wraps"]);
+  expect(server.signers).toHaveLength(1);
+  // Press 2, same page: opens the kept seed (no new seed, no new save) and signs.
+  seen = []; prompts = [];
+  await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
+  expect(seen).toEqual(["roster-genesis-start"]);
+  expect(server.signers).toHaveLength(1);
+  expect(rosterSetupPhase()).toBe("none");
+  expect(allSeedsWiped()).toBe(true);
+  await signOut();
+});
+
+test("two passkeys: a retry with the second after a lost answer on the first binds the same seed, never a second (r5 re-check P3-B)", async () => {
+  // Two passkeys, no signer wrap yet (an earlier signer prompt gave nothing): the plan offers both.
+  const passkeys = [await accountEnvelope(KEY_ID), await accountEnvelope(NEW_KEY_ID)];
+  server = { passkeys, signers: [], lose: 1 };
+  signInAnswers(passkeys, {
+    "unlock-session": { user_id: USER, session_incarnation: "next", people_admin: true },
+    "account-summary": { user_id: USER, session_incarnation: "next", role: "owner", passkeys: 2, recovery_set_up: true },
+    roster: { available: false },
+    "roster-genesis-start": { state: "exists" },
+  });
+  await withFakes(async () => { await loginWithPasskey("Browser"); await rosterSignInSettled(); await settle(); await settle(); });
+  expect(setupAction()).toBe("Finish setup");
+
+  // Press 1 with the first passkey: its seed is kept, the answer lost. Nothing signs.
+  seen = [];
+  await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
+  expect(seen).not.toContain("roster-genesis-start");
+  expect(server.signers.map((wrap) => wrap.key_id)).toEqual([KEY_ID]);
+
+  // Press 2: the person would pick the second passkey, but the plan now names only the passkey that holds the seed,
+  // so the prompt offers the first alone, and the genesis is signed with the kept seed.
+  seen = []; prompts = [];
+  await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
+  const allowed = (prompts[0]!.options.allowCredentials as { id: BufferSource }[]).map((credential) => b64url(bytesOf(credential.id)));
+  expect(allowed).toEqual([KEY_ID]);
+  expect(seen).toEqual(["roster-genesis-start"]);
+  expect(server.signers.map((wrap) => wrap.key_id)).toEqual([KEY_ID]);
+  expect(rosterSetupPhase()).toBe("none");
+  expect(allSeedsWiped()).toBe(true);
+  await signOut();
+});
+
+test("a press that finds the server now holds a signer wrap makes no seed, and the next press opens it (r5 re-check P3-B)", async () => {
+  const passkeys = [await accountEnvelope(KEY_ID), await accountEnvelope(NEW_KEY_ID)];
+  server = { passkeys, signers: [], lose: 0 };
+  signInAnswers(passkeys, {
+    "unlock-session": { user_id: USER, session_incarnation: "next", people_admin: true },
+    "account-summary": { user_id: USER, session_incarnation: "next", role: "owner", passkeys: 2, recovery_set_up: true },
+    roster: { available: false },
+    "roster-genesis-start": { state: "exists" },
+  });
+  await withFakes(async () => { await loginWithPasskey("Browser"); await rosterSignInSettled(); await settle(); await settle(); });
+  // Another device saved the account's seed for the second passkey after this page planned.
+  const other = await signerWrap(new Uint8Array(64).fill(9), NEW_KEY_ID);
+  server.signers.push({ key_id: NEW_KEY_ID, sealed: (other.entry.wrap as { sealed: string }).sealed });
+  seen = []; seeds = [];
+  await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
+  expect(seen).toEqual(["wraps"]);
+  expect(seeds).toHaveLength(0);
+  expect(setupAction()).toBe("Finish setup");
+  seen = []; prompts = [];
+  await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
+  const allowed = (prompts[0]!.options.allowCredentials as { id: BufferSource }[]).map((credential) => b64url(bytesOf(credential.id)));
+  expect(allowed).toEqual([NEW_KEY_ID]);
+  expect(seen).toEqual(["roster-genesis-start"]);
+  expect(server.signers).toHaveLength(1);
   await signOut();
 });

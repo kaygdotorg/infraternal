@@ -1032,7 +1032,7 @@ async function unlockWithPasskey(
     signer = undefined;
     // The setup line's ceremony plans from the server's wraps, plus a new one only once its save was confirmed (r4 P2-1).
     const held = ceremonySeed && made ? [...stored, confirmedSignerWrap(made)] : stored;
-    checkRosterAnchor(userId, admin, accountSealed, { base: roster?.base, rpId: publicKey.rpId, stored: held });
+    checkRosterAnchor(userId, admin, accountSealed, { base: roster?.base, rpId: publicKey.rpId, stored: held, fromServer: true });
     try {
       if (useKey && unlockedKey) await useKey(unlockedKey, ceremonySeed);
     } finally { ceremonySeed?.fill(0); }
@@ -1340,6 +1340,22 @@ interface OwnerSetup {
    * listed, so no ceremony opens a seed the server does not store and signs a genesis with it (r4 review P2-1).
    */
   stored: readonly StoredWrap[];
+  /**
+   * Whether `stored` was just fetched from the server (`wraps`). When it was not and lists no signer wrap (the owner's
+   * new account, whose first save failed or whose prompt needed a press), the ceremony asks the server first: a save
+   * the server kept but whose answer was lost is then opened, not replaced (r5 re-check P3-A).
+   */
+  fromServer?: boolean;
+}
+
+/** The account's wraps as the server holds them now, or `undefined` when it could not say. Needs a session. */
+async function serverWraps(): Promise<StoredWrap[] | undefined> {
+  try {
+    const stored = await post<unknown>("wraps", {});
+    return Array.isArray(stored) ? stored as StoredWrap[] : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** `wrap` as the account's stored signer wrap, once the server confirmed saving it. */
@@ -1353,19 +1369,47 @@ function confirmedSignerWrap(wrap: { key_id: string; sealed: string }): StoredWr
  * saves its wrap), and returns the signing window, which holds the seed until the window ends. A new seed signs only
  * once the server confirmed its wrap (`savedSigner`); the confirmed wrap then replaces the plan, so a later "Finish
  * setup" opens that seed instead of making another (r4 review P2-1).
+ *
+ * The account has one seed, whichever passkey made it (r5 re-check P3-A, P3-B). A save the server kept but whose answer
+ * was lost would otherwise leave the plan stale: every press would make a seed the server refuses (one passkey), or a
+ * press with another passkey would save a second seed and bind the genesis to it (two). So the plan is drawn from the
+ * server's own `wraps` whenever it may be stale: when the ceremony is built from wraps the server was not just asked
+ * for, before a press makes a new seed, and after any save that did not go through. A press that finds the server now
+ * holds a signer wrap makes nothing; the plan then names that wrap, and the next press opens it. The prompt answers only
+ * the input planned before the press, so the stored wrap cannot be opened in the same press.
  */
 async function setupCeremony(userId: string, owner: OwnerSetup): Promise<SetupCeremony> {
   const setup = await rosterSetup();
   let stored = owner.stored;
+  const hasSignerWrap = (wraps: readonly StoredWrap[]) => wraps.some((wrap) => wrap.kind === SIGNER_KIND);
+  if (!owner.fromServer && !hasSignerWrap(stored)) stored = (await serverWraps()) ?? stored;
   let plan = await signerPlan(userId, stored);
+  /** Draw the plan again from the server's wraps; keeps the old plan when the server cannot say. */
+  const replan = async (): Promise<readonly StoredWrap[] | undefined> => {
+    const fresh = await serverWraps();
+    if (fresh) { stored = fresh; plan = await signerPlan(userId, stored); }
+    return fresh;
+  };
   return () => askPlannedPrf(plan, owner.rpId).then(async (answer) => {
     if (!answer) return undefined;
     try {
       const entry = plan.find((planned) => planned.keyId === answer.keyId);
+      if (entry && !entry.sealed) {
+        // About to make the account's seed: only when the server confirms it holds none yet.
+        const fresh = await replan();
+        if (!fresh || hasSignerWrap(fresh)) {
+          console.info("ROSTER_SIGNER_PLAN_REFRESHED");
+          return undefined;
+        }
+      }
       const signer = entry ? await openOrMakeSigner(userId, entry, answer.prf) : undefined;
       const made = signer?.wrap;
       const seed = signer ? await savedSigner(signer) : undefined;
-      if (!seed) return undefined;
+      if (!seed) {
+        // The save failed or was refused: the server may hold a wrap after all; the next press plans from what it holds.
+        if (made) await replan();
+        return undefined;
+      }
       if (made) {
         stored = [...stored, confirmedSignerWrap(made)];
         plan = await signerPlan(userId, stored);
