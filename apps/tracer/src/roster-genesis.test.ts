@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * Silent roster genesis tests (#801 U5, D449, G6): the tab signs the server's offer with the
- * person's seed only when the server says a genesis is needed and this browser and account trust
- * no roster yet, sends the signed bytes, checks the answer against its own signature, and keeps
- * (and seals) the anchor from that signature. The WASM signer is replaced by a stand-in.
+ * Silent roster genesis tests (#801 U5, D449, G6): the owner's new account page signs the server's
+ * offer with the person's seed only when the server says a genesis is needed and this browser and
+ * account trust no roster yet (checked before the server is asked), keeps the anchor as pending
+ * before the finish leaves, checks the answer against its own signature, and keeps (and seals) the
+ * anchor from that signature. A lost finish answer leaves the anchor pending; the next sign-in
+ * adopts it only when the server's roster verifies from it. The WASM signer and the roster check
+ * are replaced by stand-ins.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { installFakeIndexedDb } from "../test/fake-indexeddb";
@@ -16,6 +19,8 @@ const USER = "0b6c6f86-6a1e-4c8b-9f1e-3f0b8d1c2a11";
 const posted: Array<{ action: string; body: Record<string, unknown> }> = [];
 /** Answers of the fake server by action. */
 let answers: Record<string, unknown> = {};
+/** Runs when the finish request arrives, before it is answered; throwing loses the answer. */
+let onFinish: (() => Promise<void>) | undefined;
 /** The real fetch, put back after the suite. */
 const realFetch = globalThis.fetch;
 
@@ -25,6 +30,7 @@ beforeAll(() => {
     const json = (value: unknown) => new Response(JSON.stringify(value), { status: 200, headers: { "Content-Type": "application/json" } });
     if (action === "session") return json({ user_id: USER });
     posted.push({ action, body: JSON.parse(String(init?.body)) });
+    if (action === "roster-genesis-finish" && onFinish) await onFinish();
     return json(answers[action] ?? { ok: true });
   }) as typeof fetch;
 });
@@ -63,6 +69,7 @@ async function load() {
   posted.length = 0;
   signed.length = 0;
   answers = {};
+  onFinish = undefined;
   const fresh = Math.random();
   const roster = await import(`./roster-anchor.on-demand?fresh=${fresh}`);
   const genesis = await import(`./roster-genesis.on-demand?fresh=${fresh}`);
@@ -106,13 +113,21 @@ describe("silent roster genesis (#801 U5)", () => {
     expect(signed).toHaveLength(0);
   });
 
-  test("a needed genesis is signed, sent, checked, kept and sealed for the account", async () => {
+  test("a needed genesis is signed, kept pending, sent, checked, kept and sealed for the account", async () => {
     const { roster, genesis } = await load();
     const offer = new Uint8Array([1, 2, 3, 4]);
     answers["roster-genesis-start"] = { state: "needed", offer: b64url(offer) };
     answers["roster-genesis-finish"] = { deployment: b64url(anchor(1).slice(4, 36)), digest: b64url(anchor(1).slice(36, 100)) };
+    let pendingAtFinish: Uint8Array | undefined;
+    onFinish = async () => { pendingAtFinish = await roster.pendingGenesis(); };
+    const ordered: string[] = [];
+    const order = async <T>(step: () => Promise<T>): Promise<T> => { ordered.push("adopt"); return step(); };
     const base = await crypto.subtle.importKey("raw", new Uint8Array(32).fill(7), "HKDF", false, ["deriveKey"]);
-    expect(await genesis.makeRosterGenesis({ userId: USER, seed, base, makeSigner: standIn, store: roster })).toBe("made");
+    expect(await genesis.makeRosterGenesis({ userId: USER, seed, base, makeSigner: standIn, store: roster, ordered: order })).toBe("made");
+    // The anchor was pending before the finish left, and only the adoption was ordered.
+    expect(pendingAtFinish).toEqual(anchor(1));
+    expect(await roster.pendingGenesis()).toBeUndefined();
+    expect(ordered).toEqual(["adopt"]);
     expect(signed).toHaveLength(1);
     expect(signed[0]?.seed).toEqual(seed);
     expect(signed[0]?.offer).toEqual(offer);
@@ -123,14 +138,57 @@ describe("silent roster genesis (#801 U5)", () => {
     expect(posted.map((p) => p.action)).toContain("roster-anchor-save");
   });
 
-  test("a browser or account that already trusts a roster never signs a second genesis", async () => {
+  test("a browser or account that already trusts a roster never asks the server or signs", async () => {
     const { roster, genesis } = await load();
     answers["roster-genesis-start"] = { state: "needed", offer: b64url(new Uint8Array([1])) };
     expect(await genesis.makeRosterGenesis({ userId: USER, seed, sealed: "c2VhbGVk", makeSigner: standIn, store: roster })).toBe("held");
     await roster.adoptAnchor(anchor(2));
     expect(await genesis.makeRosterGenesis({ userId: USER, seed, makeSigner: standIn, store: roster })).toBe("held");
     expect(signed).toHaveLength(0);
-    expect(posted.map((p) => p.action)).not.toContain("roster-genesis-finish");
+    // No start was asked for, so no offer is left pending to block another admin.
+    expect(posted).toHaveLength(0);
+  });
+
+  test("a lost finish answer keeps the anchor pending, untrusted, for the next sign-in", async () => {
+    const { roster, genesis } = await load();
+    answers["roster-genesis-start"] = { state: "needed", offer: b64url(new Uint8Array([1])) };
+    onFinish = async () => { throw new Error("the network went away"); };
+    await expect(genesis.makeRosterGenesis({ userId: USER, seed, makeSigner: standIn, store: roster })).rejects.toThrow();
+    expect(await roster.pendingGenesis()).toEqual(anchor(1));
+    expect(await roster.localAnchor()).toBeUndefined();
+
+    // The next sign-in on this browser adopts it once the server's roster verifies from it.
+    const checked: Uint8Array[] = [];
+    const verify = async (pending: Uint8Array) => { checked.push(pending); };
+    expect(await genesis.resumePendingGenesis({ store: roster, verify })).toBe("adopted");
+    expect(checked).toEqual([anchor(1)]);
+    expect(await roster.localAnchor()).toEqual(anchor(1));
+    expect(await roster.pendingGenesis()).toBeUndefined();
+    expect(await genesis.resumePendingGenesis({ store: roster, verify })).toBe("none");
+  });
+
+  test("a pending anchor the server's roster does not verify from is dropped; an unreachable check keeps it", async () => {
+    const { roster, genesis } = await load();
+    await roster.keepPendingGenesis(anchor(1));
+    const unreachable = async () => { throw new Error("offline"); };
+    expect(await genesis.resumePendingGenesis({ store: roster, verify: unreachable })).toBe("kept");
+    expect(await roster.pendingGenesis()).toEqual(anchor(1));
+    const refused = async () => { throw Object.assign(new Error("Roster refused (tampered)"), { name: "RosterRefusedError" }); };
+    expect(await genesis.resumePendingGenesis({ store: roster, verify: refused })).toBe("dropped");
+    expect(await roster.pendingGenesis()).toBeUndefined();
+    expect(await roster.localAnchor()).toBeUndefined();
+    expect(posted).toHaveLength(0);
+  });
+
+  test("the owner's page resumes its own pending anchor instead of starting a second genesis", async () => {
+    const { roster, genesis } = await load();
+    await roster.keepPendingGenesis(anchor(1));
+    answers["roster-genesis-start"] = { state: "needed", offer: b64url(new Uint8Array([1])) };
+    const verify = async () => undefined;
+    expect(await genesis.makeRosterGenesis({ userId: USER, seed, makeSigner: standIn, store: roster, verify })).toBe("made");
+    expect(signed).toHaveLength(0);
+    expect(posted).toHaveLength(0);
+    expect(await roster.localAnchor()).toEqual(anchor(1));
   });
 
   test("a finish answer that names another roster is refused and nothing is kept", async () => {
@@ -139,5 +197,6 @@ describe("silent roster genesis (#801 U5)", () => {
     answers["roster-genesis-finish"] = { deployment: b64url(anchor(9).slice(4, 36)), digest: b64url(anchor(1).slice(36, 100)) };
     await expect(genesis.makeRosterGenesis({ userId: USER, seed, makeSigner: standIn, store: roster })).rejects.toThrow();
     expect(await roster.localAnchor()).toBeUndefined();
+    expect(await roster.pendingGenesis()).toBeUndefined();
   });
 });

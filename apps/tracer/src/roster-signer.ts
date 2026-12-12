@@ -98,6 +98,9 @@ let held: { userId: string; seed: Uint8Array } | undefined;
 /** The account whose sign-in passkey has no wrap while another of its passkeys holds the seed. */
 let onOtherPasskey: string | undefined;
 
+/** The admin account whose sign-in found no roster anchor anywhere (see {@link markRosterAnchorMissing}). */
+let anchorMissing: string | undefined;
+
 /** Hold a copy of `seed` for `userId`'s session, replacing (and wiping) any earlier one. */
 export function holdSignerSeed(userId: string, seed: Uint8Array): void {
   forgetSignerSeed();
@@ -123,6 +126,25 @@ export function signerOnOtherPasskey(userId: string): boolean {
   return onOtherPasskey === userId;
 }
 
+/**
+ * Note that admin `userId` signed in on a browser that trusts no roster, with no sealed anchor on
+ * the account and no pending genesis (#801 U5, D498; orch 2026-12-12 on review P2-3). Only the
+ * owner's new account page signs a genesis, so this session signs nothing: it is either a new
+ * account on a server whose roster another device made, or a person who lost every admin device.
+ * The D498 path asks which, and a reset waits 3 days. Call it after {@link holdSignerSeed}.
+ */
+export function markRosterAnchorMissing(userId: string): void {
+  anchorMissing = userId;
+}
+
+/**
+ * Whether `userId`'s session found no roster anchor at sign-in. The hook for the D498 question
+ * ("new account, or lost every admin device?"); the screen itself is not built yet.
+ */
+export function rosterAnchorMissing(userId: string): boolean {
+  return anchorMissing === userId;
+}
+
 /** A copy of the held seed when it belongs to `userId`; the caller wipes the copy after use. */
 export function heldSignerSeed(userId: string): Uint8Array | undefined {
   return held?.userId === userId ? held.seed.slice() : undefined;
@@ -133,4 +155,5 @@ export function forgetSignerSeed(): void {
   held?.seed.fill(0);
   held = undefined;
   onOtherPasskey = undefined;
+  anchorMissing = undefined;
 }

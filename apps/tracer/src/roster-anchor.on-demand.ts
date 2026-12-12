@@ -39,6 +39,8 @@ const SAVED_KEY = "saved";
 const SEAL_KEY = "seal";
 /** Key of the highest floor already sealed to the server, so an unchanged anchor is not resent. */
 const SEALED_FLOOR_KEY = "sealed-floor";
+/** Key of a genesis anchor this browser signed whose finish answer it has not heard yet (#801 U5). */
+const PENDING_KEY = "pending-genesis";
 
 /** HKDF salt of the sealing key: its own context, apart from the account-key envelopes (D151). */
 const SEAL_SALT = "infraternal roster anchor key";
@@ -185,6 +187,28 @@ export async function keepOwnGenesis(anchor: Uint8Array): Promise<boolean> {
   if (!(await adoptAnchor(anchor))) return false;
   void sealForAccount(anchor).catch(() => undefined);
   return true;
+}
+
+/**
+ * Keep the anchor of a genesis this browser signed, before its finish request leaves (#801 U5).
+ * It is not trusted: nothing checks a roster from it until the next sign-in verifies the server's
+ * roster from it (`resumePendingGenesis`) and adopts it.
+ */
+export async function keepPendingGenesis(anchor: Uint8Array): Promise<void> {
+  anchorFloor(anchor);
+  await write(PENDING_KEY, anchor.slice());
+}
+
+/** The pending genesis anchor ({@link keepPendingGenesis}), or `undefined` when there is none. */
+export function pendingGenesis(): Promise<Uint8Array | undefined> {
+  return read<Uint8Array>(PENDING_KEY);
+}
+
+/** Drop the pending genesis anchor, once it was adopted or refused. */
+export async function dropPendingGenesis(): Promise<void> {
+  await readModifyWrite<void>((store) => {
+    store.delete(PENDING_KEY);
+  });
 }
 
 /** This browser's verified roster copy. */

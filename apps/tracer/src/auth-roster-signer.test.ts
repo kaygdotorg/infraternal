@@ -2,12 +2,14 @@
 /**
  * The roster signer seed at passkey sign-in (#801 U5, Q5 (c), Q-U5KEY, G6): the passkey's own
  * wrap opens with the PRF output sign-in already has and the seed is held for the session; a
- * passkey without a wrap, while another passkey holds the seed, makes no second seed; an admin's
- * sign-in asks whether the deployment needs its roster genesis.
+ * passkey without a wrap, while another passkey holds the seed, makes no second seed. Only the
+ * page that has just made the owner's account asks for a roster genesis (review P2-3): an admin's
+ * ordinary sign-in never asks or signs, and with no anchor anywhere it flags the D498 question.
  */
 import { expect, test } from "bun:test";
-import { loginWithPasskey, logout, rosterSignInSettled } from "./auth";
-import { heldSignerSeed, sealSignerSeed, signerOnOtherPasskey } from "./roster-signer";
+import { installFakeIndexedDb } from "../test/fake-indexeddb";
+import { loginWithPasskey, logout, ownerGenesisSettled, registerOwner, rosterSignInSettled } from "./auth";
+import { heldSignerSeed, rosterAnchorMissing, sealSignerSeed, signerOnOtherPasskey } from "./roster-signer";
 
 /** The signed-in account. */
 const USER = "11111111-1111-4111-8111-111111111111";
@@ -111,13 +113,75 @@ test("a seed another device saved first for this passkey is not held", async () 
   expect(heldSignerSeed(USER)).toBeUndefined();
 });
 
-test("an admin's sign-in asks whether the roster genesis is needed", async () => {
+test("an admin's sign-in never asks for or signs a genesis, and with no anchor flags the D498 question", async () => {
+  installFakeIndexedDb();
   const seed = new Uint8Array(64).fill(4);
   const sealed = await sealSignerSeed(new Uint8Array(32), seed, USER, KEY_ID);
-  const after = await signIn(
-    [await accountEnvelope(), { kind: "roster_signer", key_id: KEY_ID, wrap: { sealed: Buffer.from(sealed).toString("base64url") } }],
-    { "unlock-session": { user_id: USER, session_incarnation: "next", people_admin: true }, "roster-genesis-start": { state: "exists" } },
-  );
-  expect(after).toEqual(["roster-genesis-start"]);
+  const signerWrap = { kind: "roster_signer", key_id: KEY_ID, wrap: { sealed: Buffer.from(sealed).toString("base64url") } };
+  // The server would say a genesis is needed; a sign-in must not even ask.
+  const admin = { "unlock-session": { user_id: USER, session_incarnation: "next", people_admin: true }, "roster-genesis-start": { state: "needed", offer: "AQ" } };
+  const after = await signIn([await accountEnvelope(), signerWrap], admin);
+  expect(after).not.toContain("roster-genesis-start");
+  expect(after).not.toContain("roster-genesis-finish");
+  expect(heldSignerSeed(USER)).toEqual(seed);
+  expect(rosterAnchorMissing(USER)).toBe(true);
+  await signOut();
+  expect(rosterAnchorMissing(USER)).toBe(false);
+
+  // An account with a sealed anchor is not the D498 case.
+  const withSealed = await signIn([await accountEnvelope(), signerWrap, { kind: "roster_anchor", wrap: { sealed: "c2VhbGVk" } }], admin);
+  expect(withSealed).not.toContain("roster-genesis-start");
+  expect(rosterAnchorMissing(USER)).toBe(false);
+  await signOut();
+});
+
+/** The fake passkey's attestation response at registration; its bytes are never checked here. */
+class Attestation {
+  clientDataJSON = new Uint8Array(1); attestationObject = new Uint8Array(1);
+  /** The transports the fake passkey reports. */
+  getTransports(): string[] { return ["internal"]; }
+}
+/** A new passkey with PRF enabled whose output is 32 zero bytes. */
+class NewCredential {
+  id = "key"; type = "public-key"; rawId = new Uint8Array(16); response = new Attestation();
+  /** The PRF state the passkey returns at creation. */
+  getClientExtensionResults(): Record<string, unknown> { return { prf: { enabled: true, results: { first: new Uint8Array(32) } } }; }
+}
+
+test("the owner's new account page, and only it, asks for the roster genesis", async () => {
+  installFakeIndexedDb();
+  const names = ["PublicKeyCredential", "AuthenticatorAssertionResponse", "AuthenticatorAttestationResponse"] as const;
+  const globals = globalThis as unknown as Record<string, unknown>;
+  const saved = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
+  const savedCredentials = Object.getOwnPropertyDescriptor(navigator, "credentials");
+  const original = globalThis.fetch;
+  globals.PublicKeyCredential = NewCredential; globals.AuthenticatorAssertionResponse = class {}; globals.AuthenticatorAttestationResponse = Attestation;
+  Object.defineProperty(navigator, "credentials", { configurable: true, value: { create: async () => new NewCredential() } });
+  const seen: string[] = [];
+  const answers: Record<string, unknown> = {
+    "setup-start": { ceremony: "ceremony", user_id: USER, options: { publicKey: {
+      challenge: "AAAA", rp: { id: "localhost", name: "infraternal" }, user: { id: "AAAA", name: "owner", displayName: "Owner" },
+      extensions: { prf: { eval: { first: "A".repeat(43) } } },
+    } } },
+    "registration-finish": { ok: true },
+    "roster-signer-save": { saved: true },
+    "roster-genesis-start": { state: "exists" },
+  };
+  globalThis.fetch = Object.assign(async (url: string | URL | Request) => {
+    const action = String(url).replace("/auth/", "");
+    seen.push(action);
+    return Response.json(answers[action] ?? {});
+  }, { preconnect: original.preconnect }) as typeof fetch;
+  try {
+    await registerOwner("token", "owner", "Owner", async (_words, finish) => { await finish(); });
+    await rosterSignInSettled();
+    await ownerGenesisSettled();
+    expect(seen).toEqual(["setup-start", "registration-finish", "roster-signer-save", "roster-genesis-start"]);
+    expect(heldSignerSeed(USER)?.length).toBe(64);
+  } finally {
+    globalThis.fetch = original;
+    names.forEach((name, index) => { const was = saved[index]; if (was) Object.defineProperty(globalThis, name, was); else delete globals[name]; });
+    if (savedCredentials) Object.defineProperty(navigator, "credentials", savedCredentials); else delete (navigator as unknown as Record<string, unknown>).credentials;
+  }
   await signOut();
 });

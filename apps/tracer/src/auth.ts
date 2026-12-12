@@ -1,6 +1,6 @@
 /** Implements the same-origin passkey ceremonies and browser-only key wrapping contract. */
 import { onDemand } from "./on-demand";
-import { forgetSignerSeed, holdSignerSeed, markSignerOnOtherPasskey, newSignerSeed, openSignerSeed, sealSignerSeed, SIGNER_KIND } from "./roster-signer";
+import { forgetSignerSeed, holdSignerSeed, markRosterAnchorMissing, markSignerOnOtherPasskey, newSignerSeed, openSignerSeed, sealSignerSeed, SIGNER_KIND } from "./roster-signer";
 import { announceSignedInAgain, retractSignedInAgain, type SignedInAgain } from "./session-lifetime";
 
 const KEY_CONTEXT = "infraternal/keywrap/v1";
@@ -600,7 +600,7 @@ export async function registerInvitedPerson(
   showRecoveryWords: (words: string, finishRegistration: () => Promise<void>) => Promise<void>,
 ): Promise<string> {
   const start = await post<AuthStart>("people-invite-start", { token, display_name: displayName });
-  // An invited admin makes a missing roster genesis at their next sign-in instead.
+  // Only the owner's new account signs a roster genesis; an invited admin never does (review P2-3).
   return registerNewAccount(start, showRecoveryWords, false);
 }
 
@@ -608,7 +608,7 @@ export async function registerInvitedPerson(
 async function registerNewAccount(
   start: AuthStart,
   showRecoveryWords: (words: string, finishRegistration: () => Promise<void>) => Promise<void>,
-  /** Whether the new account is the server's owner, who makes the roster genesis right away. */
+  /** Whether the new account is the server's owner: only that page makes the roster genesis. */
   owner: boolean,
 ): Promise<string> {
   const userId = canonicalUuid(start.user_id, "new account id");
@@ -661,9 +661,10 @@ async function registerNewAccount(
         return finishPromise;
       });
       // The account and its session exist once the finish went through; the new owner then
-      // makes the server's roster genesis (G6: no screen). Not awaited.
+      // makes the server's roster genesis (G6: no screen). This page is the only one that ever
+      // signs a genesis (review P2-3). Not awaited.
       if (signer && finishPromise) {
-        keepRosterSigner(userId, signer, owner, rosterBase, undefined);
+        keepRosterSigner(userId, signer, owner ? rosterBase : undefined, owner);
         signer = undefined;
       }
       return userId;
@@ -914,7 +915,6 @@ async function unlockWithPasskey(
   let unlockedKey: Uint8Array | undefined;
   let roster: { base: CryptoKey | undefined; sealed: string | undefined } | undefined;
   let signer: RosterSignerAtSignIn | undefined;
-  let signerBase: CryptoKey | undefined;
   let admin = false;
   let accountSealed: string | undefined;
 
@@ -960,8 +960,6 @@ async function unlockWithPasskey(
       roster = { base: await rosterKeyBase(unlockedKey), sealed: sealedRosterAnchor(stored) };
       signer = await rosterSignerAtSignIn(prf, stored, userId, keyId);
       accountSealed = roster.sealed;
-      // An admin may make the roster genesis, whose anchor is sealed with the same base.
-      if (signer && admin) signerBase = roster.base;
       if (!useKey) { unlockedKey.fill(0); unlockedKey = undefined; }
     } catch (error: unknown) {
       // Local unwrap failed before activation, so this page can retract immediately.
@@ -986,9 +984,11 @@ async function unlockWithPasskey(
     // Only a seed this passkey opened goes to `useKey`: a new one is not saved yet.
     const openedSeed = signer && !signer.wrap ? signer.seed.slice() : undefined;
     if (signer) {
-      keepRosterSigner(userId, signer, admin, signerBase, accountSealed);
+      // A sign-in never signs a genesis (review P2-3): it holds the seed and nothing more.
+      keepRosterSigner(userId, signer, undefined, false);
       signer = undefined;
     }
+    checkRosterAnchor(userId, admin, accountSealed);
     try {
       if (useKey && unlockedKey) await useKey(unlockedKey, openedSeed);
     } finally { openedSeed?.fill(0); }
@@ -1038,12 +1038,16 @@ async function rosterSignerAtSignIn(prf: Uint8Array, stored: StoredWrap[], userI
 }
 
 /**
- * After an active sign-in: save a new seed's wrap, hold the seed for the session (Q-U5KEY) and,
- * for an admin, make the deployment's roster genesis if it has none (G6, silent). Chained on the
- * roster hand-over, so the roster check waits for it. Takes ownership of `signer` and wipes its
- * seed. Never rejects.
+ * After an active sign-in or a new account: save a new seed's wrap and hold the seed for the
+ * session (Q-U5KEY). Chained on the roster hand-over, so the roster check waits for it. Takes
+ * ownership of `signer` and wipes its seed. Never rejects.
+ *
+ * `makesGenesis` is true only on the page that has just made the server's owner account
+ * (`registerOwner`): that page, and no other, makes the deployment's roster genesis if it has
+ * none (G6, silent; orch 2026-12-12 on review P2-3). The genesis runs beside the hand-over, not on
+ * it ({@link startOwnerGenesis}); `base` seals its anchor for the account.
  */
-function keepRosterSigner(userId: string, signer: RosterSignerAtSignIn, admin: boolean, base: CryptoKey | undefined, sealed: string | undefined): void {
+function keepRosterSigner(userId: string, signer: RosterSignerAtSignIn, base: CryptoKey | undefined, makesGenesis: boolean): void {
   rosterSignIn = rosterSignIn
     .then(async () => {
       try {
@@ -1053,15 +1057,68 @@ function keepRosterSigner(userId: string, signer: RosterSignerAtSignIn, admin: b
           if (saved?.saved !== true) return;
         }
         holdSignerSeed(userId, signer.seed);
-        if (!admin) return;
-        const genesis = await onDemand(() => import("./roster-genesis.on-demand"));
-        const result = await genesis.makeRosterGenesis({ userId, seed: signer.seed, base, sealed });
-        if (result === "made" || result === "held") console.info("ROSTER_GENESIS", result);
-      } catch (error) {
-        console.warn("ROSTER_GENESIS_FAILED", error instanceof AuthError && error.status !== undefined ? error.status : "");
+        if (makesGenesis) startOwnerGenesis(userId, signer.seed.slice(), base);
+      } catch {
+        console.warn("ROSTER_SIGNER_UNAVAILABLE");
       } finally {
         signer.seed.fill(0);
       }
+    })
+    .catch(() => undefined);
+}
+
+/**
+ * Run `step` in order with the roster hand-over and resolve with its result: a roster check that
+ * starts later waits for it. The genesis orders only its final adoption of the anchor this way,
+ * so the hand-over never waits on a server round trip, a retry wait or WebAssembly (review P2-5).
+ */
+function orderedWithSignIn<T>(step: () => Promise<T>): Promise<T> {
+  const run = rosterSignIn.then(step);
+  rosterSignIn = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+/** The owner's genesis in progress ({@link startOwnerGenesis}); settled when there is none. */
+let ownerGenesis: Promise<void> = Promise.resolve();
+
+/** Settles once the owner's genesis started on this page has finished or failed (tests wait on it). */
+export function ownerGenesisSettled(): Promise<void> {
+  return ownerGenesis;
+}
+
+/**
+ * Make the roster genesis for the owner's new account (`roster-genesis.on-demand.ts`), beside the
+ * hand-over. Takes ownership of `seed` and wipes it. Never rejects.
+ */
+function startOwnerGenesis(userId: string, seed: Uint8Array, base: CryptoKey | undefined): void {
+  ownerGenesis = onDemand(() => import("./roster-genesis.on-demand"))
+    .then((genesis) => genesis.makeRosterGenesis({ userId, seed, base, ordered: orderedWithSignIn }))
+    .then((result) => { console.info("ROSTER_GENESIS", result); })
+    .catch((error: unknown) => {
+      console.warn("ROSTER_GENESIS_FAILED", error instanceof AuthError && error.status !== undefined ? error.status : "");
+    })
+    .finally(() => { seed.fill(0); });
+}
+
+/**
+ * After an active sign-in, once the account's sealed anchor is handed over: settle a genesis this
+ * browser signed but never heard back about (beside the hand-over; its adoption is ordered), or,
+ * for an admin whose browser and account trust no roster at all, flag the D498 question
+ * (`markRosterAnchorMissing`). Signs nothing and asks the server nothing. Never rejects.
+ */
+function checkRosterAnchor(userId: string, admin: boolean, sealed: string | undefined): void {
+  rosterSignIn = rosterSignIn
+    .then(async () => {
+      const roster = await onDemand(() => import("./roster-anchor.on-demand"));
+      if (await roster.localAnchor()) return;
+      if (await roster.pendingGenesis()) {
+        void onDemand(() => import("./roster-genesis.on-demand"))
+          .then((genesis) => genesis.resumePendingGenesis({ ordered: orderedWithSignIn }))
+          .then((result) => { console.info("ROSTER_GENESIS_RESUMED", result); })
+          .catch(() => { console.warn("ROSTER_GENESIS_RESUME_FAILED"); });
+        return;
+      }
+      if (admin && !sealed) markRosterAnchorMissing(userId);
     })
     .catch(() => undefined);
 }
