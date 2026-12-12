@@ -1,5 +1,6 @@
 /** Implements the same-origin passkey ceremonies and browser-only key wrapping contract. */
 import { onDemand } from "./on-demand";
+import { forgetSignerSeed, holdSignerSeed, markSignerOnOtherPasskey, newSignerSeed, openSignerSeed, sealSignerSeed, SIGNER_KIND } from "./roster-signer";
 import { announceSignedInAgain, retractSignedInAgain, type SignedInAgain } from "./session-lifetime";
 
 const KEY_CONTEXT = "infraternal/keywrap/v1";
@@ -560,6 +561,8 @@ export async function logout(): Promise<void> {
  * key. Never rejects; sign-out waits for it so a reload right after cannot cut the delete short.
  */
 function forgetRosterKey(): Promise<void> {
+  // The roster signer seed belongs to the session too (Q-U5KEY).
+  forgetSignerSeed();
   rosterSignIn = rosterSignIn
     .then(() => onDemand(() => import("./roster-anchor.on-demand")))
     .then((roster) => roster.forgetRosterKey())
@@ -575,7 +578,7 @@ export async function registerOwner(
   showRecoveryWords: (words: string, finishRegistration: () => Promise<void>) => Promise<void>,
 ): Promise<string> {
   const start = await post<AuthStart>("setup-start", { token, username, display_name: displayName });
-  return registerNewAccount(start, showRecoveryWords);
+  return registerNewAccount(start, showRecoveryWords, true);
 }
 
 /** The account details a person can read by opening an unspent invite. */
@@ -597,13 +600,16 @@ export async function registerInvitedPerson(
   showRecoveryWords: (words: string, finishRegistration: () => Promise<void>) => Promise<void>,
 ): Promise<string> {
   const start = await post<AuthStart>("people-invite-start", { token, display_name: displayName });
-  return registerNewAccount(start, showRecoveryWords);
+  // An invited admin makes a missing roster genesis at their next sign-in instead.
+  return registerNewAccount(start, showRecoveryWords, false);
 }
 
 /** Register a new passkey and recovery key. Both secrets stay inside the browser. */
 async function registerNewAccount(
   start: AuthStart,
   showRecoveryWords: (words: string, finishRegistration: () => Promise<void>) => Promise<void>,
+  /** Whether the new account is the server's owner, who makes the roster genesis right away. */
+  owner: boolean,
 ): Promise<string> {
   const userId = canonicalUuid(start.user_id, "new account id");
   const recoveryWords = await generateRecoveryWords();
@@ -611,6 +617,7 @@ async function registerNewAccount(
   const prfInput = prfInputFrom(publicKey);
   let prf: Uint8Array | undefined;
   let dek: Uint8Array | undefined;
+  let signer: RosterSignerAtSignIn | undefined;
 
   try {
     const created = await navigator.credentials.create({ publicKey });
@@ -631,6 +638,9 @@ async function registerNewAccount(
 
       dek = crypto.getRandomValues(new Uint8Array(32));
       const passkeyWrap = await wrapDek(prf, dek, userId, "passkey");
+      // The person's roster signer seed, wrapped by this first passkey (#801 U5, Q5 (c)).
+      signer = await rosterSignerAtSignIn(prf, [], userId, base64url(copyBytes(created.rawId, "rawId")));
+      const rosterBase = signer && owner ? await rosterKeyBase(dek) : undefined;
       const recoveryWrap = await wrapDek(recovery.wrap, dek, userId, "recovery");
       let finishPromise: Promise<void> | undefined;
       await showRecoveryWords(recoveryWords, () => {
@@ -650,6 +660,12 @@ async function registerNewAccount(
         }
         return finishPromise;
       });
+      // The account and its session exist once the finish went through; the new owner then
+      // makes the server's roster genesis (G6: no screen). Not awaited.
+      if (signer && finishPromise) {
+        keepRosterSigner(userId, signer, owner, rosterBase, undefined);
+        signer = undefined;
+      }
       return userId;
     } finally {
       recovery.wrap.fill(0);
@@ -658,6 +674,7 @@ async function registerNewAccount(
     prf?.fill(0);
     dek?.fill(0);
     prfInput.fill(0);
+    signer?.seed.fill(0);
   }
 }
 
@@ -849,7 +866,7 @@ export async function addMovePasskey(userId?: string, device = "Browser"): Promi
 
 /** The shared add-passkey flow: a `passkey.add` tap that unwraps the account key, then the new passkey wrapped with it. */
 async function addPasskeyAfterTap(expectedUser: string | undefined, previous: boolean, device = "Browser"): Promise<string> {
-  return unlockWithPasskey(device, expectedUser, async (dek) => {
+  return unlockWithPasskey(device, expectedUser, async (dek, signerSeed) => {
     const start = await post<AuthStart>("add-start", {});
     const startedFor = canonicalUuid(start.user_id, "passkey user id");
     if (expectedUser && startedFor !== expectedUser) throw new AuthError("Your signed-in account changed. Reload and try again.");
@@ -863,6 +880,14 @@ async function addPasskeyAfterTap(expectedUser: string | undefined, previous: bo
       prf = prfFrom(created) ?? await credentialPrf(created, publicKey.rp.id, input);
       const wrap = await wrapDek(prf, dek, startedFor, "passkey");
       await post("registration-finish", { ceremony: requiredString(start.ceremony, "registration ceremony"), proof: credentialProof(created), passkey_wrap: wrap });
+      // The new passkey wraps the same roster signer seed; the person authenticates once (#801 U5). The
+      // passkey is already added, so a failure here only costs this passkey its seed.
+      if (signerSeed) {
+        const keyId = base64url(copyBytes(created.rawId, "rawId"));
+        await sealSignerSeed(prf, signerSeed, startedFor, keyId)
+          .then((sealed) => post("roster-signer-save", { key_id: keyId, sealed: base64url(sealed) }))
+          .catch(() => console.warn("ROSTER_SIGNER_REWRAP_FAILED"));
+      }
     } finally { prf?.fill(0); input.fill(0); }
   }, { kind: "passkey.add" }, finishUnlock, previous);
 }
@@ -871,7 +896,8 @@ async function addPasskeyAfterTap(expectedUser: string | undefined, previous: bo
 async function unlockWithPasskey(
   device: string,
   expectedUser?: string,
-  useKey?: (key: Uint8Array) => Promise<void>,
+  /** Runs after activation with the account key and, when this passkey opened one, a copy of the roster signer seed. */
+  useKey?: (key: Uint8Array, signerSeed?: Uint8Array) => Promise<void>,
   action?: TapAction,
   completeUnlock = finishUnlock,
   /** Use a passkey made for the server's old address, through Related Origin Requests (D478). */
@@ -887,6 +913,10 @@ async function unlockWithPasskey(
   let userId: string;
   let unlockedKey: Uint8Array | undefined;
   let roster: { base: CryptoKey | undefined; sealed: string | undefined } | undefined;
+  let signer: RosterSignerAtSignIn | undefined;
+  let signerBase: CryptoKey | undefined;
+  let admin = false;
+  let accountSealed: string | undefined;
 
   try {
     const assertion = await navigator.credentials.get({ publicKey });
@@ -904,6 +934,7 @@ async function unlockWithPasskey(
     try {
       const session = await post<AuthSession>("unlock-session", { pending_transaction: transaction });
       userId = canonicalUuid(session?.user_id, "session user id");
+      admin = session.people_admin === true;
       if (expectedUser && userId !== expectedUser) throw new AuthError("Choose a passkey for the account you are adding to.");
       // Told before the new session is switched on, so a reconnect that lands in between already belongs to it (#706).
       if (session.session_incarnation) announceSignedInAgain(announced = { userId, incarnation: session.session_incarnation });
@@ -927,6 +958,10 @@ async function unlockWithPasskey(
       // Only the HKDF base leaves the unwrapped key, here; it is used after activation succeeds, below.
       // Every browser's terminals check device keys against the roster (#893), so every sign-in hands its key over.
       roster = { base: await rosterKeyBase(unlockedKey), sealed: sealedRosterAnchor(stored) };
+      signer = await rosterSignerAtSignIn(prf, stored, userId, keyId);
+      accountSealed = roster.sealed;
+      // An admin may make the roster genesis, whose anchor is sealed with the same base.
+      if (signer && admin) signerBase = roster.base;
       if (!useKey) { unlockedKey.fill(0); unlockedKey = undefined; }
     } catch (error: unknown) {
       // Local unwrap failed before activation, so this page can retract immediately.
@@ -948,12 +983,87 @@ async function unlockWithPasskey(
     }
     // The session is active now, so the roster pin may save to it; a sign-in that failed above kept nothing.
     if (roster?.base) keepRosterKey(roster.base, userId, roster.sealed);
-    if (useKey && unlockedKey) await useKey(unlockedKey);
+    // Only a seed this passkey opened goes to `useKey`: a new one is not saved yet.
+    const openedSeed = signer && !signer.wrap ? signer.seed.slice() : undefined;
+    if (signer) {
+      keepRosterSigner(userId, signer, admin, signerBase, accountSealed);
+      signer = undefined;
+    }
+    try {
+      if (useKey && unlockedKey) await useKey(unlockedKey, openedSeed);
+    } finally { openedSeed?.fill(0); }
     return userId;
   } finally {
     prf?.fill(0);
     unlockedKey?.fill(0);
+    signer?.seed.fill(0);
   }
+}
+
+/**
+ * The roster signer seed a sign-in has (#801 U5, Q5 (c)): opened from this passkey's wrap, or
+ * new, with the wrap to save, when the account has none yet.
+ */
+interface RosterSignerAtSignIn {
+  /** The 64-byte seed; whoever takes this object wipes it. */
+  seed: Uint8Array;
+  /** The new seed's wrap for `roster-signer-save`; absent for a seed opened from a saved wrap. */
+  wrap?: { key_id: string; sealed: string };
+}
+
+/**
+ * Open this passkey's roster signer wrap with the PRF output sign-in already has, or make the
+ * account's first seed. `undefined` when another of the person's passkeys holds the seed and
+ * this one has no wrap: making a second seed would give the person a second, unknown key.
+ * Never throws; a sign-in never fails over the signer.
+ */
+async function rosterSignerAtSignIn(prf: Uint8Array, stored: StoredWrap[], userId: string, keyId: string): Promise<RosterSignerAtSignIn | undefined> {
+  try {
+    const mine = stored.find((entry) => entry.kind === SIGNER_KIND && entry.key_id === keyId);
+    if (mine) {
+      const sealed = (mine.wrap as { sealed?: unknown } | undefined)?.sealed;
+      if (typeof sealed !== "string") return undefined;
+      return { seed: await openSignerSeed(prf, decodeBase64url(sealed), userId, keyId) };
+    }
+    if (stored.some((entry) => entry.kind === SIGNER_KIND)) {
+      markSignerOnOtherPasskey(userId);
+      return undefined;
+    }
+    const seed = newSignerSeed();
+    return { seed, wrap: { key_id: keyId, sealed: base64url(await sealSignerSeed(prf, seed, userId, keyId)) } };
+  } catch {
+    console.warn("ROSTER_SIGNER_UNAVAILABLE");
+    return undefined;
+  }
+}
+
+/**
+ * After an active sign-in: save a new seed's wrap, hold the seed for the session (Q-U5KEY) and,
+ * for an admin, make the deployment's roster genesis if it has none (G6, silent). Chained on the
+ * roster hand-over, so the roster check waits for it. Takes ownership of `signer` and wipes its
+ * seed. Never rejects.
+ */
+function keepRosterSigner(userId: string, signer: RosterSignerAtSignIn, admin: boolean, base: CryptoKey | undefined, sealed: string | undefined): void {
+  rosterSignIn = rosterSignIn
+    .then(async () => {
+      try {
+        if (signer.wrap) {
+          const saved = await post<{ saved?: unknown }>("roster-signer-save", signer.wrap);
+          // Another device saved this passkey's wrap first: that seed is the person's, not this one.
+          if (saved?.saved !== true) return;
+        }
+        holdSignerSeed(userId, signer.seed);
+        if (!admin) return;
+        const genesis = await onDemand(() => import("./roster-genesis.on-demand"));
+        const result = await genesis.makeRosterGenesis({ userId, seed: signer.seed, base, sealed });
+        if (result === "made" || result === "held") console.info("ROSTER_GENESIS", result);
+      } catch (error) {
+        console.warn("ROSTER_GENESIS_FAILED", error instanceof AuthError && error.status !== undefined ? error.status : "");
+      } finally {
+        signer.seed.fill(0);
+      }
+    })
+    .catch(() => undefined);
 }
 
 /**

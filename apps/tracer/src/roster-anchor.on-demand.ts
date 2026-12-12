@@ -168,6 +168,25 @@ export async function trustedAnchor(): Promise<Uint8Array | undefined> {
   return read<Uint8Array>(ANCHOR_KEY);
 }
 
+/**
+ * This browser's trusted anchor without waiting for a sign-in hand-over, for code that runs
+ * inside that hand-over (the genesis after sign-in), where {@link trustedAnchor} would wait on
+ * itself.
+ */
+export function localAnchor(): Promise<Uint8Array | undefined> {
+  return read<Uint8Array>(ANCHOR_KEY);
+}
+
+/**
+ * Keep the anchor of a genesis this browser just signed (#801 U5) and seal it for the account.
+ * Returns `false`, keeping everything, when this browser already trusts another roster.
+ */
+export async function keepOwnGenesis(anchor: Uint8Array): Promise<boolean> {
+  if (!(await adoptAnchor(anchor))) return false;
+  void sealForAccount(anchor).catch(() => undefined);
+  return true;
+}
+
 /** This browser's verified roster copy. */
 export function savedRoster(): Promise<SavedRoster | undefined> {
   return read<SavedRoster>(SAVED_KEY);
