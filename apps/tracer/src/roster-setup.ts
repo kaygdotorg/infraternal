@@ -421,19 +421,28 @@ export function offerSetupContinue(ceremony: SetupCeremony): void {
  * await) with a signal that aborts when its time is up or its window ends. `drop` wipes what the
  * step holds; it is called exactly once: when the pressed step ends or is aborted
  * ({@link SETUP_CONTINUE_PROMPT_MS}), after {@link SETUP_CONTINUE_HOLD_MS} unpressed, at sign-out
- * or when the page is hidden. A setup window in
- * progress keeps its line; the step then waits unseen until its hold ends.
+ * or when the page is hidden. While a setup window runs (or a ceremony waits for the person),
+ * its line stays and the step is dropped at once: its passkey is left without a signer wrap, which
+ * the log notes (`ROSTER_SETUP_CONTINUE_DROPPED`) until a follow-up offers to finish that
+ * passkey's setup.
  */
 export function offerContinueStep(run: ContinueRun, drop: () => void): void {
   dropPendingStep();
-  if (phase === "finishing" || phase === "authenticating") { drop(); return; }
+  if (phase === "finishing" || phase === "authenticating") {
+    // Names the reason only: nothing about the account, the passkey or the seed.
+    console.info("ROSTER_SETUP_CONTINUE_DROPPED", "window running");
+    drop();
+    return;
+  }
   const expiry = new AbortController();
   const step = { run, drop, back: phase, expiry };
   pendingStep = step;
   listenForPageHide();
   setPhase("continue");
   void (clock.expire ?? realExpire)(SETUP_CONTINUE_HOLD_MS, expiry.signal).then(() => {
-    if (pendingStep === step) dropPendingStep();
+    if (pendingStep !== step) return;
+    console.info("ROSTER_SETUP_CONTINUE_DROPPED", "not pressed in time");
+    dropPendingStep();
   });
 }
 

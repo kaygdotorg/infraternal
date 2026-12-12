@@ -229,6 +229,26 @@ describe("an attempt's time limit (review P3-4)", () => {
     expect(posted.map(({ action }) => action)).toEqual(["roster-genesis-start"]);
   });
 
+  test("a signer whose module loads after the abort is freed without signing (r5 re-check P3-D)", async () => {
+    const { roster, genesis } = await load();
+    answers["roster-genesis-start"] = { state: "needed", offer: "AQI" };
+    const stop = new AbortController();
+    let freed = 0;
+    let signedHere = 0;
+    // The module arrives only after the attempt's window ended.
+    const late = async (): Promise<GenesisSigner> => {
+      stop.abort();
+      return {
+        sign_genesis() { signedHere += 1; throw new Error("must not sign"); },
+        free() { freed += 1; },
+      };
+    };
+    await expect(genesis.makeRosterGenesis({ userId: USER, seed, makeSigner: late, store: roster, signal: stop.signal })).rejects.toThrow();
+    expect(signedHere).toBe(0);
+    expect(freed).toBe(1);
+    expect(posted.map(({ action }) => action)).toEqual(["roster-genesis-start"]);
+  });
+
   test("a pending anchor's roster check gets the attempt's signal (r4 review P3-1)", async () => {
     const { roster, genesis } = await load();
     await roster.keepPendingGenesis(anchor(1));
