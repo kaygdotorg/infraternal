@@ -1191,7 +1191,7 @@ async fn a_different_genesis_after_a_committed_one_is_refused() {
     auth.join_keeper = Arc::default();
     let mut auth = auth.with_join_keeper(folder.clone()).await;
     assert!(auth.join_keeper.get().is_some());
-    assert!(set_aside_folders(&folder).is_empty());
+    assert_eq!(set_aside_folders(&folder), Vec::<std::path::PathBuf>::new());
     let started = auth
         .roster_genesis_start(&token(ADMIN), NOW + 1)
         .await

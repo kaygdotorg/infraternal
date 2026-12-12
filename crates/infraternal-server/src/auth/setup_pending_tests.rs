@@ -31,7 +31,12 @@ const BODIES: &[(&str, Option<&str>, &str)] = &[
     ("people-invite-rotate", None, r#"{"id":"walk"}"#),
     ("people-invite-cancel", None, r#"{"id":"walk"}"#),
     ("people-role", None, r#"{"id":"walk","role":"member"}"#),
-    ("move-start", None, r#"{"address":"walk.example.test"}"#),
+    // A move start takes only a serialized origin (`https://host`), checked before the session.
+    (
+        "move-start",
+        None,
+        r#"{"address":"https://walk.example.test"}"#,
+    ),
     ("move-check", None, r#"{"nonce":"walk","proof":"walk"}"#),
     ("move-end", None, r#"{"keep":"new"}"#),
     (
@@ -313,12 +318,15 @@ fn dispatched_actions() -> Vec<String> {
 }
 
 /// Programmatic check over every action the auth API dispatches (JSETUP review P1-2, P3-3).
-/// Outside the setup's own routes, the pending account's session gets exactly the answer an
-/// anonymous caller gets, from every route: people, keys, devices, moves, security settings
-/// and every other admin route. Routes that decode their body first get a valid-shaped one
-/// ([`BODIES`]), and each of those must get past decoding, so none passes by answering 400 to
-/// both. The setup routes get valid bodies too, and each must answer the pending session
-/// otherwise than an anonymous caller: it reaches them. The pending session succeeds exactly at
+/// Outside the setup's own routes, the pending account's session gets exactly the answer a
+/// caller with an unknown session cookie gets, from every route: people, keys, devices, moves,
+/// security settings and every other admin route. The baseline carries a cookie, so a route
+/// that checks its input before it looks the session up refuses both the same way; a caller
+/// with no cookie at all is refused before that check, which says nothing about the session.
+/// Routes that decode their body first get a valid-shaped one ([`BODIES`]), and each of those
+/// must get past decoding for a cookie-less caller, so none passes by answering 400 to all.
+/// The setup routes get valid bodies too, and each must answer the pending session otherwise
+/// than an anonymous caller: it reaches them. The pending session succeeds exactly at
 /// `roster`, `wraps` and, with `remote`, the genesis start and the signer save.
 #[tokio::test]
 async fn a_pending_session_reaches_nothing_beyond_the_setup_routes() {
@@ -366,6 +374,13 @@ async fn a_pending_session_reaches_nothing_beyond_the_setup_routes() {
         _ => json!({}),
     };
     let setup = setup_routes();
+    // A well-formed session cookie, under the pending session's cookie name, that names no
+    // session: the baseline the pending session is compared with.
+    let unknown = format!(
+        "{}={}",
+        cookie.split_once('=').unwrap().0,
+        crate::auth::B64.encode(rand::random::<[u8; 32]>())
+    );
     let mut granted = Vec::new();
     let mut differs = Vec::new();
     let mut undecoded = Vec::new();
@@ -389,6 +404,9 @@ async fn a_pending_session_reaches_nothing_beyond_the_setup_routes() {
         auth.ingress.lock().await.clear_for_test();
         let (anonymous, _, _) = http_post_json(&app, action, body.clone()).await;
         auth.ingress.lock().await.clear_for_test();
+        let (stranger, _, _) =
+            http_post_json_with_cookie(&app, action, body.clone(), &unknown).await;
+        auth.ingress.lock().await.clear_for_test();
         let (pending, _, _) = http_post_json_with_cookie(&app, action, body, &cookie).await;
         if pending.is_success() && !anonymous.is_success() {
             granted.push(action.clone());
@@ -399,9 +417,9 @@ async fn a_pending_session_reaches_nothing_beyond_the_setup_routes() {
                 pending, anonymous,
                 "the setup route {action} refused the pending session"
             );
-        } else if pending != anonymous {
+        } else if pending != stranger {
             differs.push(format!(
-                "{action}: pending {pending}, anonymous {anonymous}"
+                "{action}: pending {pending}, unknown session {stranger}"
             ));
         }
         if listed.is_some() && anonymous == axum::http::StatusCode::BAD_REQUEST {
