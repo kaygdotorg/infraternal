@@ -931,7 +931,8 @@ async fn build_router_core(
     )
     .await?;
     // The genesis ceremony asks the server host's own infraternal agent, and no remote host,
-    // for its record when an admin signs in with no roster yet (#801 U5, join link §9 (b)).
+    // for its record when the owner's setup (or a deliberate re-genesis) starts one (#801 U5,
+    // join link §9 (b)).
     #[cfg(feature = "remote")]
     crate::genesis_inventory::HostInventory {
         pool: pool.clone(),

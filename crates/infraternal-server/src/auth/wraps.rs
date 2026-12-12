@@ -33,9 +33,15 @@ impl Wrap {
 impl Auth {
     /// Return only authenticated user's envelopes. No PRF output or DEK is accepted.
     pub async fn wraps(&self, token: &str, now: i64) -> Result<Value> {
-        let session = self.unlock_session(token, now).await?;
+        // The pending setup account reads its own envelopes too: its setup ceremony plans the
+        // signer from the wraps the server holds (`setup.rs`, D26 as amended on 2026-12-12).
+        let user_id = match self.unlock_session(token, now).await {
+            Ok(session) => session.user_id,
+            Err(Error::Denied) => self.setup_caller(token, now).await?.user_id,
+            Err(error) => return Err(error),
+        };
         let rows = sqlx::query("SELECT wraps.kind,wraps.key_id,wraps.blob,passkeys.prf_input,users.recovery_wrap_version FROM wraps JOIN users ON users.id=wraps.user_id LEFT JOIN passkeys ON passkeys.id=wraps.key_id AND passkeys.user_id=wraps.user_id WHERE wraps.user_id=?")
-            .bind(session.user_id)
+            .bind(user_id)
             .fetch_all(&self.pool)
             .await?;
         let wraps: Vec<Value> = rows

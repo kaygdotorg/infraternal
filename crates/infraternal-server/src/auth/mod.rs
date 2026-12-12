@@ -255,6 +255,11 @@ pub enum Error {
     InviteSignedIn,
     #[error("owner setup is no longer available")]
     SetupClosed,
+    /// The account was made by a setup that never finished (D26 as amended by kayg on
+    /// 2026-12-12): it cannot sign in or prove anything until the setup command is run again and
+    /// the setup finishes. Also the answer when its setup token went away before the finish.
+    #[error("setup didn't finish")]
+    SetupUnfinished,
     #[error("storage unavailable")]
     Storage(#[from] sqlx::Error),
     /// A statement on the D379 pool failed (see [`Auth::new`]). Same meaning

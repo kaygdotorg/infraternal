@@ -46,6 +46,7 @@ async fn disk_fixture() -> (Fixture, PathBuf) {
         )
         .await
         .unwrap();
+    auth.finish_setup_for_test(&user, NOW).await.unwrap();
     (
         Fixture {
             auth,

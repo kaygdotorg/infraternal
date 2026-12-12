@@ -700,3 +700,272 @@ async fn a_marked_regenesis_resets_the_server_host_once() {
     .unwrap();
     assert_eq!(regenesis_markers(&auth).await, 0);
 }
+
+// The setup ceremony's genesis (D26 as amended by kayg on 2026-12-12, `setup.rs`): the token is
+// spent, and the account made the owner, only in the finish's own transaction.
+
+/// The setup token of [`pending_setup`].
+const SETUP_TOKEN: &str = "setup-token-for-the-genesis-tests-000000000";
+
+/// A server whose only account is a pending setup account (with `ADMIN`'s ID, which the test
+/// host names as its owner), signed in with a session stamped for the setup, holding a live
+/// setup token and, with `wrapped`, a roster signer wrap. It has a keeper folder and one host.
+async fn pending_setup(wrapped: bool) -> (Auth, infraternal_test_support::SocketTempDir) {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let mut auth = Auth::new(
+        pool.clone(),
+        "auth.example.test",
+        "https://auth.example.test",
+    )
+    .await
+    .unwrap();
+    auth.set_test_http_time(NOW);
+    sqlx::query("INSERT INTO setup(singleton,token_hash,expires) VALUES (1,?,?)")
+        .bind(hash(SETUP_TOKEN))
+        .bind(NOW + super::super::setup::SETUP_TOKEN_LIFE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO users(id,name,owner,admin,recovery_hash,username,display_name) VALUES (?,'owner',0,0,'unused','owner','owner')")
+        .bind(ADMIN).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO setup_pending(singleton,user_id,token_hash) VALUES (1,?,?)")
+        .bind(ADMIN)
+        .bind(hash(SETUP_TOKEN))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,address) VALUES (?,?,'enrollment',?,?,?)")
+        .bind(hash(&token(ADMIN))).bind(ADMIN).bind(NOW + 1_000).bind(NOW)
+        .bind(super::super::setup::SETUP_ADDRESS).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO passkeys(id,user_id,credential) VALUES ('key-setup',?,'{}')")
+        .bind(ADMIN)
+        .execute(&pool)
+        .await
+        .unwrap();
+    if wrapped {
+        let saved = auth
+            .save_roster_signer(
+                &token(ADMIN),
+                SignerSave {
+                    key_id: "key-setup".into(),
+                    sealed: sealed(7),
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            saved,
+            json!({ "saved": true }),
+            "the setup account saves its wrap"
+        );
+    }
+    let storage = infraternal_test_support::SocketTempDir::new("setup-genesis").unwrap();
+    auth.join_keeper =
+        super::super::join_keys::KeeperSlot::opened(storage.path().join("keeper")).await;
+    auth.set_genesis_inventory(Arc::new(OneHost {
+        secret: infraternal_sig::SecretKey::generate().unwrap(),
+    }));
+    (auth, storage)
+}
+
+/// What the setup has spent and made: whether the token is still stored, how many owners
+/// exist, whether the pending row is still there, and whether a keeper serves.
+async fn setup_state(auth: &Auth) -> (bool, i64, bool, bool) {
+    let token: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM setup)")
+        .fetch_one(&auth.pool)
+        .await
+        .unwrap();
+    let owners: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE owner=1")
+        .fetch_one(&auth.pool)
+        .await
+        .unwrap();
+    let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM setup_pending)")
+        .fetch_one(&auth.pool)
+        .await
+        .unwrap();
+    (token, owners, pending, auth.join_keeper.get().is_some())
+}
+
+/// A failed genesis leaves the token live, nobody owner and no keeper; a retry with the same
+/// token then finishes, and only that finish spends the token, in the same transaction that
+/// makes the account the owner, gives it the owner's defaults and lets its session sign in.
+#[tokio::test]
+async fn the_setup_token_is_spent_only_by_the_genesis_finish() {
+    let (auth, storage) = pending_setup(true).await;
+    let consumed = auth.subscribe_setup_consumed();
+    assert!(matches!(
+        auth.session(&token(ADMIN), NOW).await,
+        Err(Error::Denied)
+    ));
+
+    // A genesis signed for another account fails: nothing is spent or made.
+    let offer = start(&auth, ADMIN).await;
+    assert!(matches!(
+        auth.roster_genesis_finish(
+            &token(ADMIN),
+            GenesisFinish {
+                signed: sign(offer, OTHER_ADMIN)
+            },
+            NOW
+        )
+        .await,
+        Err(Error::Invalid)
+    ));
+    assert_eq!(setup_state(&auth).await, (true, 0, true, false));
+    assert!(!storage.path().join("keeper").join("keeper.db").exists());
+    assert!(!consumed.has_changed().unwrap());
+
+    // The retry with the same token finishes the setup.
+    let offer = start(&auth, ADMIN).await;
+    auth.roster_genesis_finish(
+        &token(ADMIN),
+        GenesisFinish {
+            signed: sign(offer, ADMIN),
+        },
+        NOW + 1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(setup_state(&auth).await, (false, 1, false, true));
+    let session = auth.session(&token(ADMIN), NOW + 1).await.unwrap();
+    assert!(session.owner, "the setup session is the owner's now");
+    let ca: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ca_administrators WHERE user_id=? AND active=1")
+            .bind(ADMIN)
+            .fetch_one(&auth.pool)
+            .await
+            .unwrap();
+    assert_eq!(ca, 1);
+    let defaults: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM login_rules WHERE subject=?")
+        .bind(ADMIN)
+        .fetch_one(&auth.pool)
+        .await
+        .unwrap();
+    assert_eq!(defaults, 1);
+    assert!(
+        consumed.has_changed().unwrap(),
+        "the setup socket is told to close"
+    );
+}
+
+/// A token that expired (or was replaced) before the finish spends nothing: the finish is
+/// refused, no keeper is left on disk and nobody is the owner. The transaction's own check
+/// refuses too when the token goes between the caller check and the finish.
+#[tokio::test]
+async fn a_finish_after_the_token_went_spends_nothing() {
+    let (auth, storage) = pending_setup(true).await;
+    let offer = start(&auth, ADMIN).await;
+    sqlx::query("UPDATE setup SET expires=?")
+        .bind(NOW)
+        .execute(&auth.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        auth.roster_genesis_finish(
+            &token(ADMIN),
+            GenesisFinish {
+                signed: sign(offer, ADMIN)
+            },
+            NOW + 1
+        )
+        .await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(setup_state(&auth).await, (true, 0, true, false));
+    assert!(!storage.path().join("keeper").join("keeper.db").exists());
+
+    let mut tx = auth.pool.begin().await.unwrap();
+    assert!(matches!(
+        super::super::setup::finish_setup_tx(&mut tx, ADMIN, NOW + 1).await,
+        Err(Error::SetupUnfinished)
+    ));
+    drop(tx);
+    assert_eq!(setup_state(&auth).await, (true, 0, true, false));
+}
+
+/// The setup account must hold a saved roster signer wrap: a genesis signed with a seed the
+/// server never stored is refused, and nothing is spent (#801 JSIGNER r4 P2-1, second guard).
+#[tokio::test]
+async fn a_setup_finish_without_a_saved_signer_wrap_is_refused() {
+    let (auth, storage) = pending_setup(false).await;
+    let offer = start(&auth, ADMIN).await;
+    assert!(matches!(
+        auth.roster_genesis_finish(
+            &token(ADMIN),
+            GenesisFinish {
+                signed: sign(offer, ADMIN)
+            },
+            NOW
+        )
+        .await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(setup_state(&auth).await, (true, 0, true, false));
+    assert!(!storage.path().join("keeper").join("keeper.db").exists());
+}
+
+/// The keeper refuses a second genesis for its deployment: once a keeper serves, a finish
+/// for a fresh offer (as a replayed or forged pending start would give) is refused and the
+/// keeper's genesis is unchanged. Only `infraternal server roster regenesis` moves it aside.
+#[tokio::test]
+async fn the_keeper_refuses_a_second_genesis() {
+    let (auth, _storage) = with_keeper_folder().await;
+    let offer = start(&auth, ADMIN).await;
+    let first = auth
+        .roster_genesis_finish(
+            &token(ADMIN),
+            GenesisFinish {
+                signed: sign(offer.clone(), ADMIN),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    // A second pending start, put back by hand: the server would never offer one now.
+    *auth.genesis.pending.lock().await = Slot::Pending(Box::new(super::Pending {
+        user: ADMIN.to_owned(),
+        deployment: offer.deployment,
+        keeper: Box::new(infraternal_roster::RoleKey::generate().unwrap()),
+        expires: NOW + super::PENDING_LIFETIME,
+    }));
+    assert!(matches!(
+        auth.roster_genesis_finish(
+            &token(ADMIN),
+            GenesisFinish {
+                signed: sign(offer, ADMIN)
+            },
+            NOW
+        )
+        .await,
+        Err(Error::Denied)
+    ));
+    let page = auth
+        .roster_page(
+            &token(ADMIN),
+            super::super::roster::RosterRequest { after: None },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let genesis = B64.decode(page["genesis"].as_str().unwrap()).unwrap();
+    let pin = infraternal_roster::GenesisPin {
+        deployment: infraternal_roster::DeploymentId(
+            B64.decode(first["deployment"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        ),
+        digest: infraternal_roster::Digest(
+            B64.decode(first["digest"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        ),
+    };
+    Verifier::from_genesis(&genesis, &pin).expect("the first genesis still serves");
+}

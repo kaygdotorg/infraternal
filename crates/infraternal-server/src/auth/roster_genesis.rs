@@ -3,11 +3,14 @@
 //!
 //! # Genesis
 //!
-//! A deployment gets its signed roster the first time an admin signs in while it has none: a new
-//! account right after its passkey is made, or an existing account (a server that ran before U5)
-//! on its next admin sign-in. Both take the same silent path (owner G6: no review screen):
+//! A deployment gets its signed roster in the owner's setup ceremony: the account the setup
+//! registration made, still pending (`setup.rs`), signs it right after its passkey is made, and
+//! the finish makes that account the owner and spends the setup token in the same transaction
+//! (D26 as amended by kayg on 2026-12-12). A signed-in owner or admin may also start and finish
+//! one, for a deliberate re-genesis (owner R1 (a)); no page signs one at an ordinary sign-in. The
+//! path is silent (owner G6: no review screen):
 //!
-//! 1. `roster-genesis-start`: for a signed-in admin, the server takes the deployment ID and
+//! 1. `roster-genesis-start`: for the pending setup account or an admin, the server takes the deployment ID and
 //!    keeper key, asks only its own host for that host's record and possession proof, and reads
 //!    that host's roles ([`GenesisInventory`]). It answers the encoded [`GenesisOffer`]. No
 //!    remote host is asked or offered: every host that predates the roster re-joins by link
@@ -26,9 +29,17 @@
 //! 2. The device keeps only the server's own host, checks its proof, adds a fresh admin record
 //!    and signs (`infraternal_roster::ceremony::sign_offer`, in the browser-peer wasm).
 //! 3. `roster-genesis-finish`: the server checks the signed genesis names exactly the pending
-//!    keeper and exactly one admin, the caller's own account, and countersigns. It creates the
-//!    keeper folder with the result and installs the keeper for every later request, host link
-//!    and roster page, with no restart.
+//!    keeper and exactly one admin, the caller's own account, and countersigns. Then, in one
+//!    writer transaction, it records the genesis rows and, for the setup account, checks its
+//!    setup token is still live, spends it and makes the account the owner (`setup.rs`
+//!    `finish_setup_tx`). It creates the keeper folder while that transaction is open and commits
+//!    only once the folder exists; a failed commit removes the new folder again, so a failure
+//!    leaves no keeper, no owner and the token unspent. The keeper is installed for every later
+//!    request, host link and roster page, with no restart.
+//!
+//!    The keeper defends itself against a second genesis: `Keeper::create` refuses a folder
+//!    that already holds one, and the finish refuses once a keeper is installed. Only the
+//!    explicit `infraternal server roster regenesis` moves the folder aside.
 //!
 //! The server signs nothing for the admin. A genesis it altered fails the admin signature,
 //! and one it invented has no admin signature at all.
@@ -260,8 +271,8 @@ impl Auth {
     /// `{"state":"busy","retry_after":<seconds>}` while another start is pending (it is never
     /// replaced; a restart drops it), and otherwise `{"state":"needed","offer":<base64url>}`.
     pub(super) async fn roster_genesis_start(&self, token: &str, now: i64) -> Result<Value> {
-        let session = self.session(token, now).await?;
-        if !session.people_admin {
+        let session = self.setup_caller(token, now).await?;
+        if !session.may_sign_genesis {
             return Err(Error::Denied);
         }
         account_of(&session.user_id)?;
@@ -298,7 +309,7 @@ impl Auth {
             return Err(Error::RemoteUnavailable);
         }
         // K1: the server host's own infraternal agent is the default Secrets host, so a genesis
-        // without it is refused here, loudly, and the next admin sign-in tries again.
+        // without it is refused here, loudly, and the setup's next attempt tries again.
         if collected.roles.server_host.is_none() {
             tracing::warn!(
                 "Roster genesis waits: the server's host did not answer with its record"
@@ -326,7 +337,8 @@ impl Auth {
     /// Answers the new roster's `deployment` and genesis `digest` (base64url). Refused with
     /// [`Error::Denied`] for anyone but the admin who started it, after the offer lapsed, or once
     /// the deployment has a roster; [`Error::Invalid`] for a genesis that does not name exactly
-    /// the offered keeper and one admin of the caller's account.
+    /// the offered keeper and one admin of the caller's account; [`Error::SetupUnfinished`] for
+    /// the setup account once its setup token is gone or expired.
     pub(super) async fn roster_genesis_finish(
         &self,
         token: &str,
@@ -334,10 +346,11 @@ impl Auth {
         now: i64,
     ) -> Result<Value> {
         let signed = B64.decode(&finish.signed).map_err(|_| Error::Invalid)?;
-        let session = self.session(token, now).await?;
-        if !session.people_admin {
+        let session = self.setup_caller(token, now).await?;
+        if !session.may_sign_genesis {
             return Err(Error::Denied);
         }
+        let setup = session.pending;
         let account = account_of(&session.user_id)?;
         let dir = self
             .join_keeper
@@ -363,7 +376,7 @@ impl Auth {
         let auth = self.clone();
         tokio::spawn(async move {
             let result = auth
-                .finish_started_genesis(pending, dir, signed, account, now)
+                .finish_started_genesis(pending, dir, signed, account, setup, now)
                 .await;
             *auth.genesis.pending.lock().await = Slot::Empty;
             result
@@ -372,64 +385,63 @@ impl Auth {
         .map_err(|_| Error::RemoteUnavailable)?
     }
 
-    /// Validate and install the keeper while the ceremony holds the finish slot.
+    /// Validate and install the keeper while the ceremony holds the finish slot (module docs,
+    /// step 3). With `setup`, the caller is the pending setup account: the same transaction that
+    /// records the genesis spends the setup token and makes it the owner.
     async fn finish_started_genesis(
         &self,
         pending: Pending,
         dir: std::path::PathBuf,
         signed: Vec<u8>,
         account: AccountId,
+        setup: bool,
         now: i64,
     ) -> Result<Value> {
         if self.join_keeper.get().is_some() {
             return Err(Error::Denied);
         }
-        // Authority is read again here, not taken from the session row read above.
-        let admin: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1) AND removed_at IS NULL)",
-        )
-        .bind(&pending.user)
-        .fetch_one(&self.pool)
-        .await?;
-        if !admin {
-            return Err(Error::Denied);
-        }
-        let (keeper, pin, state_hosts) = tokio::task::spawn_blocking(move || {
+        // Countersign and check first: pure work, nothing written yet.
+        let deployment = pending.deployment;
+        let keeper_key = pending.keeper;
+        let (countersigned, keeper_key) = tokio::task::spawn_blocking(move || {
             let countersigned =
-                countersign_genesis(&signed, &pending.keeper).map_err(|_| Error::Invalid)?;
+                countersign_genesis(&signed, &keeper_key).map_err(|_| Error::Invalid)?;
             let mut admins = countersigned.state.admins();
             let only_caller = admins
                 .next()
                 .is_some_and(|record| record.account_id == account)
                 && admins.next().is_none();
-            if !only_caller || countersigned.pin.deployment != pending.deployment {
+            if !only_caller || countersigned.pin.deployment != deployment {
                 return Err(Error::Invalid);
             }
-            let keeper = Keeper::create(
-                dir,
-                &countersigned.genesis,
-                &countersigned.pin,
-                *pending.keeper,
-            )
-            .map_err(|_| Error::RemoteUnavailable)?;
-            let hosts: Vec<[u8; 16]> = countersigned
-                .state
-                .machines()
-                .map(|record| record.installation_id.0)
-                .collect();
-            Ok((keeper, countersigned.pin, hosts))
+            Ok((countersigned, keeper_key))
         })
         .await
         .map_err(|_| Error::RemoteUnavailable)??;
-        if !self.join_keeper.install(JoinKeys::new(keeper)) {
-            // Unreachable while `Keeper::create` refuses a folder already in use; kept so a
-            // second keeper is never silently dropped.
-            return Err(Error::Conflict);
-        }
-        tracing::info!("Roster genesis created by the account's admin");
-        // Every host in genesis gets the same "<host> joined" note a later join sends.
-        let joined: Vec<[u8; 16]> = state_hosts;
+        let pin = countersigned.pin;
+        let joined: Vec<[u8; 16]> = countersigned
+            .state
+            .machines()
+            .map(|record| record.installation_id.0)
+            .collect();
+
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
+        if setup {
+            // The setup finishes here, or not at all (D26 as amended by kayg on 2026-12-12).
+            super::setup::finish_setup_tx(&mut tx, &pending.user, now).await?;
+        } else {
+            // Authority is read again here, under the writer, not taken from the session read.
+            let admin: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1) AND removed_at IS NULL)",
+            )
+            .bind(&pending.user)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !admin {
+                return Err(Error::Denied);
+            }
+        }
+        // Every host in genesis gets the same "<host> joined" note a later join sends.
         super::roster_joined::record(
             &mut tx,
             &joined,
@@ -441,7 +453,40 @@ impl Auth {
         // The ID served its retries. A later genesis is a deliberate re-genesis (owner R1 (a))
         // and draws a new one; remote hosts come back by a link re-join (join link §9).
         crate::roster_regenesis::clear_genesis_state(&mut tx).await?;
-        tx.commit().await?;
+
+        // The keeper folder is made while the transaction holds the writer, and the transaction
+        // commits only once the folder exists. `Keeper::create` refuses a folder that already
+        // holds a keeper: the keeper's own defence against a second genesis.
+        let folder = dir.clone();
+        let genesis = countersigned.genesis;
+        let keeper = tokio::task::spawn_blocking(move || {
+            Keeper::create(folder, &genesis, &pin, *keeper_key)
+        })
+        .await
+        .map_err(|_| Error::RemoteUnavailable)?
+        .map_err(|_| Error::RemoteUnavailable)?;
+        if let Err(error) = tx.commit().await {
+            // Nothing committed: take the new keeper back off the disk, so a retry can make it
+            // again and the server never holds a roster whose admin is not an account.
+            drop(keeper);
+            if std::fs::remove_dir_all(&dir).is_err() {
+                tracing::warn!(
+                    "Could not remove the keeper of a roster genesis that did not commit"
+                );
+            }
+            return Err(error.into());
+        }
+        if !self.join_keeper.install(JoinKeys::new(keeper)) {
+            // Unreachable while `Keeper::create` refuses a folder already in use; kept so a
+            // second keeper is never silently dropped.
+            return Err(Error::Conflict);
+        }
+        if setup {
+            tracing::info!("Server setup finished: the owner and the roster genesis exist");
+            self.setup_consumed.send_replace(());
+        } else {
+            tracing::info!("Roster genesis created by the account's admin");
+        }
         #[cfg(target_os = "linux")]
         if let (Some(inventory), Some(feed)) = (self.genesis.inventory.get(), self.roster_feed()) {
             inventory.admit_genesis(feed).await;
@@ -469,10 +514,17 @@ impl Auth {
         if save.key_id.is_empty() || save.key_id.len() > MAX_KEY_ID_CHARS {
             return Err(Error::Invalid);
         }
-        let session = self.session(token, now).await?;
+        // The setup account saves its first wrap before its setup finishes (`setup.rs`).
+        let session = self.setup_caller(token, now).await?;
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
-        // A logout, removal or recovery reset that committed first refuses the write.
-        require_live_session_tx(&mut tx, &hash(token), &session.user_id, now).await?;
+        // A logout, removal, recovery reset or (for the setup account) a replacement
+        // registration or new setup token that committed first refuses the write.
+        if session.pending {
+            super::setup::require_live_setup_tx(&mut tx, &hash(token), &session.user_id, now)
+                .await?;
+        } else {
+            require_live_session_tx(&mut tx, &hash(token), &session.user_id, now).await?;
+        }
         let owned: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM passkeys WHERE id=? AND user_id=?)")
                 .bind(&save.key_id)

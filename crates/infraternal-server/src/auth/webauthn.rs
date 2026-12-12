@@ -135,7 +135,7 @@ impl Auth {
             .registrations
             .remove(id)
             .ok_or(Error::Denied)?;
-        let setup_consumed = matches!(&registration.authority, Authority::Setup(_));
+        let setup_pending = matches!(&registration.authority, Authority::Setup(_));
         if registration.expires <= now {
             return Err(Error::Denied);
         }
@@ -167,18 +167,21 @@ impl Auth {
         }
         match &registration.authority {
             Authority::Setup(token) => {
-                if sqlx::query("DELETE FROM setup WHERE token_hash=? AND expires>MAX(?,unixepoch()) AND ?>MAX(?,unixepoch())")
+                // The token is not spent here: only the genesis finish spends it, together with
+                // making this account the owner (D26 as amended by kayg on 2026-12-12, `setup.rs`).
+                let live: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM setup WHERE token_hash=? AND expires>MAX(?,unixepoch()) AND ?>MAX(?,unixepoch()))")
                     .bind(token)
                     .bind(now)
                     .bind(registration.expires)
                     .bind(now)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected()
-                    != 1
-                {
+                    .fetch_one(&mut *tx)
+                    .await?;
+                if !live {
                     return Err(Error::Denied);
                 }
+                // A second registration with the live token replaces the pending account, so a
+                // retried setup can take the same username again.
+                super::setup::purge_setup_pending(&mut tx, now, true).await?;
                 let username_exists: bool =
                     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE username=?)")
                         .bind(&registration.username)
@@ -187,7 +190,9 @@ impl Auth {
                 if username_exists {
                     return Err(Error::Conflict);
                 }
-                sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name,recovery_version,recovery_wrap_version,joined_at) VALUES (?,?,1,?,?,?,?,?,?)")
+                // A plain account until the setup finishes: not owner, not admin, no owner
+                // defaults. The genesis finish promotes it (`setup::finish_setup_tx`).
+                sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name,recovery_version,recovery_wrap_version,joined_at) VALUES (?,?,0,?,?,?,?,?,?)")
                     .bind(&registration.user)
                     .bind(&registration.display_name)
                     .bind(registration.recovery_hash.as_ref().ok_or(Error::Invalid)?)
@@ -197,7 +202,13 @@ impl Auth {
                     .bind(now)
                     .execute(&mut *tx)
                     .await?;
-                crate::login_access::add_owner_defaults(&mut tx, &registration.user).await?;
+                sqlx::query(
+                    "INSERT INTO setup_pending(singleton,user_id,token_hash) VALUES (1,?,?)",
+                )
+                .bind(&registration.user)
+                .bind(token)
+                .execute(&mut *tx)
+                .await?;
             }
             Authority::Invite(token) => {
                 super::people::redeem(&mut tx, &registration, token, version, now).await?;
@@ -250,6 +261,15 @@ impl Auth {
         }
         let token = random();
         insert_session(&mut tx, &token, user, "enrollment", now, Some(&key_id)).await?;
+        if setup_pending {
+            // The pending setup account's session authenticates nothing but the setup ceremony's
+            // own routes until the setup finishes (`setup::SETUP_ADDRESS`).
+            sqlx::query("UPDATE sessions SET address=? WHERE token_hash=?")
+                .bind(super::setup::SETUP_ADDRESS)
+                .bind(hash(&token))
+                .execute(&mut *tx)
+                .await?;
+        }
         if matches!(registration.authority, Authority::Recovery(_)) {
             self.recovery_changes
                 .commit(tx, user, Some(self.revocations.clone()))
@@ -258,9 +278,6 @@ impl Auth {
             self.sessions_ended();
         } else {
             tx.commit().await?;
-        }
-        if setup_consumed {
-            self.setup_consumed.send_replace(());
         }
         Ok(token)
     }
@@ -608,6 +625,16 @@ impl Auth {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::Denied)?;
+        // A setup that never finished leaves an account that may not sign in or prove anything
+        // (D26 as amended by kayg on 2026-12-12); the page says to run the setup command again.
+        let unfinished: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM setup_pending WHERE user_id=?)")
+                .bind(&user)
+                .fetch_one(&mut *tx)
+                .await?;
+        if unfinished {
+            return Err(Error::SetupUnfinished);
+        }
         let mut key: Passkey = serde_json::from_str(row.get("credential"))?;
         let verifier = login.verifier;
         let result = match login.state {

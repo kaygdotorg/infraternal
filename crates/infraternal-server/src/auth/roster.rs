@@ -56,13 +56,16 @@ impl Auth {
     ///
     /// Answers `{"available": false}` when this deployment has no roster yet, and otherwise
     /// `{"available": true, "genesis": <base64 or null>, "changes": [<base64>...]}`.
+    ///
+    /// The pending setup account may read it too (`setup.rs`): its genesis attempt checks an
+    /// earlier answer it never heard against this page.
     pub(super) async fn roster_page(
         &self,
         token: &str,
         request: RosterRequest,
         now: i64,
     ) -> Result<Value> {
-        self.session(token, now).await?;
+        self.setup_caller(token, now).await?;
         #[cfg(feature = "remote")]
         if let Some(keeper) = self.join_keeper.get() {
             let (genesis, changes) = keeper.roster_page(request.after).await?;

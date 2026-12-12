@@ -1308,6 +1308,7 @@ async fn parent_fixture() -> (Fixture, SqlitePool) {
         )
         .await
         .unwrap();
+    auth.finish_setup_for_test(&user, NOW).await.unwrap();
     sqlx::query("UPDATE server_settings SET passkey_rp_id='example.test' WHERE id=1")
         .execute(&pool)
         .await
