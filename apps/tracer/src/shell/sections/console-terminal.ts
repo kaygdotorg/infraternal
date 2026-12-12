@@ -81,7 +81,7 @@ export function mountTerminal(services: TerminalServices, view: TerminalMount): 
   const { sessions, inventory } = services;
   const model = sessions.open(view.hostId, view.sessionId ? { session: view.sessionId } : undefined);
   if (model.noAccess) {
-    view.body.textContent = "This host is unavailable. Check the host in Console, then try again.";
+    view.body.textContent = "This device is unavailable. Check the device in Console, then try again.";
     return undefined;
   }
 
@@ -145,7 +145,7 @@ export function mountTerminal(services: TerminalServices, view: TerminalMount): 
     if (action === "new-shell" && bound?.openNew !== undefined) { button.textContent = "New shell"; next = newShell; }
     if (action === "retry") { button.textContent = "Try again"; next = () => { message(undefined); binding.retry?.(); }; }
     if (action === "sessions") { button.textContent = "Sessions"; next = () => view.openSessions(); }
-    if (action === "add-host" && services.addHost) { button.textContent = "Add a host"; next = () => services.addHost?.(); }
+    if (action === "add-host" && services.addHost) { button.textContent = "Add a device"; next = () => services.addHost?.(); }
     // A host whose identity doesn't match (#580 JPIN B): the only way forward is adding it again. There is deliberately
     // no "Try again" and no override: the window never falls back to the server.
     if (action === "add-again" && services.addHost) { button.textContent = "Add it again"; next = () => services.addHost?.(); }

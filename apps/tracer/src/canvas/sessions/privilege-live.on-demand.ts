@@ -251,7 +251,7 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
       misses = 0;
       const step = answer.body.step;
       if (step === "done") return { ok: true };
-      if (step === "rolled-back") return refused(`Installing the system service on ${nameOf(id)} didn't finish, so the host was put back as it was. Its terminals and files are untouched.`);
+      if (step === "rolled-back") return refused(`Installing the system service on ${nameOf(id)} didn't finish, so the device was put back as it was. Its terminals and files are untouched.`);
       if (step === "checking" || step === "elevated") stage?.("checking");
       else if (step === "installing") stage?.("installing");
       else if (step === "starting") stage?.("starting");
@@ -262,10 +262,10 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
 
   /** Why a password couldn't be sealed, in the person's words: what to fix when it is the input, the browser otherwise. */
   const sealRefusal = (id: string, error: unknown): string => {
-    if (!(error instanceof SealError)) return "This browser can't seal the password for the host (it needs X25519). Nothing was sent.";
+    if (!(error instanceof SealError)) return "This browser can't seal the password for the device (it needs X25519). Nothing was sent.";
     switch (error.kind) {
       case "empty": return "Type the password first.";
-      case "too-long": return "That password is longer than the host takes (1,024 bytes at most). Nothing was sent.";
+      case "too-long": return "That password is longer than the device takes (1,024 bytes at most). Nothing was sent.";
       case "bad-key":
       case "bad-binding": return `The server's answer for ${nameOf(id)} didn't fit. Nothing was sent.`;
     }

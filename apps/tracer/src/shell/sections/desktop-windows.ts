@@ -98,7 +98,7 @@ function mountInventory(context: ViewContext, machines: Machines, sessions: Sess
     const groups: ListGroup[] = hosts.map((machine) => {
       const state = machines.state(machine.id);
       const entries = state?.inventory ? [...state.inventory.windows, ...state.inventory.screens] : [];
-      const detail = machine.direct === false ? "Add this host again to use screen sharing."
+      const detail = machine.direct === false ? "Add this device again to use screen sharing."
         : state?.status === "error" ? "Could not get screens and apps. Make sure the Mac is awake and online; this list tries again by itself."
         : state?.inventory?.permissions.screenRecording === false ? "Allow Screen Recording on this Mac."
         : state?.status === "ready" ? "No screens or apps."
@@ -156,7 +156,7 @@ async function mountSource(context: ViewContext, machines: Machines, sessions: S
     if (!source || binding || connecting || context.signal.aborted) return;
     const machine = machines.streamable().find((host) => host.id === source.hostId);
     if (!machine || machine.direct === false) {
-      notice.textContent = machine?.direct === false ? "Add this host again to use screen sharing." : "This Mac is unavailable. Check its connection and try again.";
+      notice.textContent = machine?.direct === false ? "Add this device again to use screen sharing." : "This Mac is unavailable. Check its connection and try again.";
       retry.hidden = machine?.direct === false;
       return;
     }

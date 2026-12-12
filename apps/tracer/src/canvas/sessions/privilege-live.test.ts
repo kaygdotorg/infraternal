@@ -151,7 +151,7 @@ describe("a password that can't be sealed", () => {
   };
 
   test("too long says so, not that the browser lacks X25519", async () => {
-    expect(await sentence(basePoint, "x".repeat(1025))).toBe("That password is longer than the host takes (1,024 bytes at most). Nothing was sent.");
+    expect(await sentence(basePoint, "x".repeat(1025))).toBe("That password is longer than the device takes (1,024 bytes at most). Nothing was sent.");
   });
   test("a malformed seal key is the server's answer not fitting", async () => {
     expect(await sentence("!!not base64!!", "hunter2")).toBe("The server's answer for build-07 didn't fit. Nothing was sent.");
