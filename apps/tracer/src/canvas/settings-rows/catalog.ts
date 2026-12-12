@@ -103,7 +103,7 @@ export const SETTINGS_MAP: readonly ComponentDef[] = [
   ] },
   { id: "terminal", title: "Terminal", icon: "terminal", groups: [
     { id: "typing", title: "Typing", panel: ["shortcuts", "toolbar"] },
-    { id: "hosts", title: "Hosts", panel: "hosts" },
+    { id: "hosts", title: "Devices", panel: "hosts" },
     { id: "scrollback", title: "Scrollback", settings: ["scrollback-lines"], rowCard: true },
     { id: "multiplexer", title: "Multiplexer", docs: { page: "terminal/multiplexer", heading: "offer-to-switch" }, settings: ["multiplexer-offer"], rowCard: true },
   ] },
@@ -123,8 +123,8 @@ export const SETTINGS_MAP: readonly ComponentDef[] = [
   { id: "people", title: "People", icon: "people", admin: true, groups: [
     { id: "everyone", title: "Everyone", people: true },
   ] },
-  { id: "hosts", title: "Hosts", icon: "hosts", admin: true, groups: [
-    { id: "new-hosts", title: "New Hosts", docs: { page: "reference/keys", heading: "add-link-lasts" }, settings: ["add-link", "join-code", "install-mode", "sign-in-account", "join-mesh"], rowCard: true },
+  { id: "hosts", title: "Devices", icon: "hosts", admin: true, groups: [
+    { id: "new-hosts", title: "New Devices", docs: { page: "reference/keys", heading: "add-link-lasts" }, settings: ["add-link", "join-code", "install-mode", "sign-in-account", "join-mesh"], rowCard: true },
     { id: "updates", title: "Updates", updates: true },
     // No switch (#893, D422, D491): screen sharing can't run until it has a private path, and the server-wide switch would turn
     // on nothing. The window says so instead, and there is no setting here for the window or Settings search to offer.

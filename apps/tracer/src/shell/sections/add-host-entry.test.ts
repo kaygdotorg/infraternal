@@ -3,7 +3,8 @@
 import { describe, expect, test } from "bun:test";
 import type { EnrolledHost } from "../../canvas/addhost/service";
 import { canRaise } from "../../canvas/sessions/privilege-hosts";
-import { enrolledEntry } from "./add-host.on-demand";
+import { enrolledEntry, registerAddHosts } from "./add-host.on-demand";
+import type { WindowRegistry } from "../registry";
 
 /** The id the server gave the added host. */
 const ID = "14326102-a78e-4806-b955-365560b7e364";
@@ -21,5 +22,14 @@ describe("enrolledEntry", () => {
     const entry = enrolledEntry(added("root"), ID);
     expect(entry.mode).toBe("rootful");
     expect(canRaise({ ...entry, online: true }, true)).toBe(false);
+  });
+});
+
+describe("registerAddHosts", () => {
+  test("the window and its place say devices, never hosts (D469 as amended 2026-12-11)", () => {
+    const titles: string[] = [];
+    const registry = { register: (definition: { title: string }) => { titles.push(definition.title); } } as unknown as WindowRegistry;
+    registerAddHosts(registry, {} as Parameters<typeof registerAddHosts>[1]);
+    expect(titles).toEqual(["Add devices"]);
   });
 });
