@@ -1625,6 +1625,8 @@ enum Incoming {
     SessionInventory(Vec<[u8; 16]>),
     /// A device's `terminal.session.ended` report (#893, #770).
     SessionEnded(SessionEnd),
+    /// A device's content-free `terminal.activity` flag (#893, D251).
+    Activity,
     /// An `infraternal windows` request from one of the host's sessions (D493).
     WindowRequest(Bytes),
     Ack {
@@ -2157,6 +2159,12 @@ async fn run_actor(
                 if let Incoming::WindowRequest(event) = incoming {
                     // No receiver just means nobody serves windows here; the command times out.
                     let _ = window_requests.send(event);
+                    continue;
+                }
+                if matches!(incoming, Incoming::Activity) {
+                    // Someone typed or attached on this device: keep the update
+                    // quiet window closed (D251). Nothing else is learned.
+                    crate::update_activity::note();
                     continue;
                 }
                 if let Incoming::SessionEnded(end) = incoming {
@@ -3821,6 +3829,7 @@ async fn process_incoming(
         Incoming::ControlEvent
         | Incoming::SessionInventory(_)
         | Incoming::SessionEnded(_)
+        | Incoming::Activity
         | Incoming::WindowRequest(_) => true,
         Incoming::Disconnected | Incoming::Hello { .. } => false,
     }
@@ -3899,6 +3908,25 @@ fn decode_session_ended(event: &[u8]) -> Option<SessionEnd> {
     })
 }
 
+/// The exact `terminal.activity` flag: its type and no other field
+/// (contracts/wire.md). A struct with a field, not a unit variant, so that
+/// `deny_unknown_fields` applies.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActivityFlag {
+    /// The Event type; only `terminal.activity` is a flag.
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+/// Whether the Event is exactly a device's activity flag, at most 64 bytes.
+fn is_activity_flag(event: &[u8]) -> bool {
+    event.len() <= 64
+        && is_json_object(event)
+        && serde_json::from_slice::<ActivityFlag>(event)
+            .is_ok_and(|flag| flag.kind == "terminal.activity")
+}
+
 /// Leave other bounded control Events available for protocol extensions.
 fn is_session_inventory_event(event: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(event).is_ok_and(|value| {
@@ -3917,6 +3945,9 @@ fn decode_event(stream_id: u32, sub_id: u32, event_json: &[u8], wire: &Bytes) ->
         }
         if let Some(end) = decode_session_ended(event_json) {
             return Some(Incoming::SessionEnded(end));
+        }
+        if is_activity_flag(event_json) {
+            return Some(Incoming::Activity);
         }
         // An `infraternal windows` request has its own, larger bound for its note (D493).
         if event_json.len() <= crate::WINDOW_REQUEST_BYTES
@@ -4429,7 +4460,7 @@ mod regressions;
 #[path = "session_exit_latency_tests.rs"]
 mod exit_latency_tests;
 
-/// Decoding and census checks for device session-ended reports (#893, #770).
+/// Decoding and census checks for device session-ended reports and activity flags (#893, #770, D251).
 #[cfg(test)]
 #[path = "embedded_session_end_tests.rs"]
 mod session_end_tests;

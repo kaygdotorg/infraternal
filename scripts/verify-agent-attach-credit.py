@@ -58,6 +58,10 @@ def run(binary):
         client.send(1, 0x14, struct.pack('<I', 1048575))
         client.until(b'shell-ready-check', credit=False)
         assert client.out > 0, 'funded replay omitted retained prompt'
+        # The attach and the typed marker are activity: the device sends the server its one
+        # content-free flag on the control lane, exactly this object (#893, D251).
+        assert client.wait_device_notice('terminal.activity') == {'type': 'terminal.activity'}, \
+            'the activity flag carried more than its type'
         print(f'Attach without Credit: no Output/Snapshot for 350 ms; control responsive; funded replay {client.out} bytes in {(time.monotonic()-start)*1000:.1f} ms: PASS')
     finally:
         client.kill()

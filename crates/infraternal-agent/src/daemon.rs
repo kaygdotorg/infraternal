@@ -1502,6 +1502,16 @@ fn publish_ended(
     Ok(())
 }
 
+/// Sends one `terminal.activity` flag, or drops it when the control lane is full
+/// (contracts/wire.md). It carries nothing but its type.
+fn publish_activity(tx: &mpsc::Sender<Message>) -> io::Result<()> {
+    let json = terminal_events::Notice::Activity.json()?;
+    match tx.try_send(Message::Event(0, json)) {
+        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+        Err(mpsc::error::TrySendError::Closed(_)) => Err(io::ErrorKind::BrokenPipe.into()),
+    }
+}
+
 /// Run until the trusted server closes its inherited channel.
 /// # Errors
 /// Rejects invalid fd, unsafe state, malformed wire requests and resource limits.
@@ -1947,6 +1957,11 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                     if !census_pending {
                         publish_ended(&control, &mut registry)?;
                     }
+                }
+                () = crate::terminal_activity::due(), if control_ready => {
+                    // A content-free "someone is typing here" flag (#893, D251). A
+                    // full lane drops it; the first mark after the interval sends the next.
+                    publish_activity(&control)?;
                 }
                 result=async { match plugin_calls.as_mut() { Some(control) => control.completed().await, None => std::future::pending().await } }, if !SESSION_ONLY && control_ready && plugin_calls.as_ref().is_some_and(crate::plugin_control::Control::pending) => {
                     let (call_id,result)=result?;
@@ -3057,6 +3072,8 @@ async fn terminal_run(
     // come back here as credit (#477, J799).
     let (refund_cell, mut refunds) = crate::daemon_writer::refunds();
     emit(&tx, Message::Attached(stream, attachment, refund_cell)).await?;
+    // An attach is activity for the server's update quiet window (#893, D251).
+    crate::terminal_activity::mark();
     // Install ownership before output requests can exhaust credit. Dropping this
     // guard on cancellation/ordered exit releases only this window, even when
     // several windows or daemon connections share a shim.
@@ -3520,6 +3537,9 @@ async fn terminal_run(
                             }
                             Command::Input(seq, bytes) => {
                                 if !bytes.is_empty() {
+                                    // Typing keeps the server's update quiet window
+                                    // closed; a load per key, a flag per ten seconds.
+                                    crate::terminal_activity::mark();
                                     // A small prior write is not a blocked flood;
                                     // this also catches a key just before bulk credit runs out.
                                     let output_waiting = output_waiting_for_key_repaint(

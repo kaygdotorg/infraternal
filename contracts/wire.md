@@ -328,6 +328,34 @@ quiet because the server remembers the sessions it already announced. What
 the server learns is one bit per ended session, whether it ended by itself or
 was taken down; when it ended is already visible from the census.
 
+A device also tells the server, without saying what, that someone is using a
+terminal there, so the D251 update quiet window still sees typing now that no
+server relay carries it (#893, D422 as amended, D491; owner answer 2026-12-12,
+"Devices report"). The infraternal agent sends a complete `Event` on control
+stream 0 with `sub_id: 0` and exactly `{"type":"terminal.activity"}`, with no
+other field: no session, no account, no count, no time. Non-empty terminal
+input and the start of a terminal attachment on that device mark activity.
+The agent sends at most one such Event per ten seconds, and only when
+activity was marked since the last one; it has no timer (D81), so a device
+where nobody types sends nothing. An Event that finds the control lane full
+is dropped; activity marked after that interval ends sends the next one, so two
+flags are at most about twenty seconds apart while someone keeps typing. Activity
+marked while no control loop runs (between reconnects) sends one flag as soon
+as the next loop starts. The server accepts it on both the embedded link and
+leg B, ignores any other shape, and records only that terminal activity
+happened now, for the quiet window. Ten seconds stays far below the shortest
+quiet window an owner can set (one minute), so an update never starts while
+someone types.
+
+What the server learns, per device: the first mark after a gap of ten seconds
+or more is sent at once, so the server learns when each burst of typing or an
+attach began, to within the link's latency. A gap of more than about ten
+seconds between flags also tells it that nobody typed during that time. It
+learns no session, account, key count or content. For typing through a browser
+link the server's relay already sees when encrypted datagrams pass, so the
+flag adds nothing there. For other viewers (a direct viewer, the SSH bridge)
+it is new information.
+
 Bodies of control frames are JSON. They are not on the hot path, and JSON
 lets the HTTP API, CLI, MCP and the wire share one schema per action. Terminal
 frames are binary, because they carry each keystroke and each output chunk.

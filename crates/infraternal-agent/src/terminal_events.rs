@@ -19,6 +19,11 @@ pub(super) enum Notice<'a> {
     /// position or time (D475). See contracts/wire.md.
     #[serde(rename = "terminal.session.ended")]
     SessionEnded { session_id: Uuid, retired: bool },
+    /// Someone typed or attached a terminal on this device in the last few
+    /// seconds (#893, D251). No session, account, count or time; see
+    /// contracts/wire.md and `terminal_activity`.
+    #[serde(rename = "terminal.activity")]
+    Activity,
     /// Sent when a session's replay has caught up. `out_seq` is the output cursor,
     /// written as a decimal string; `cols` and `rows` are the terminal size.
     #[serde(rename = "terminal.replay_complete")]
@@ -142,6 +147,16 @@ mod tests {
                 serde_json::json!({"type":"terminal.session.ended", "session_id":id.to_string(), "retired":retired})
             );
         }
+    }
+
+    /// The activity flag is its type and nothing else.
+    #[test]
+    fn activity_is_only_its_type() {
+        let event = Notice::Activity.json().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&event).unwrap(),
+            serde_json::json!({"type":"terminal.activity"})
+        );
     }
 
     #[test]

@@ -5,10 +5,10 @@
 //! the updater asks [`idle_for`] how long it has been since then.
 //!
 //! The server terminal relay used to call [`note`] on every typed frame and attach. It is
-//! gone (#893, D422 as amended, D491), so for now nothing calls it and the server reads as
-//! idle since its clock started. The owner chose (2026-12-12, #893: "Devices report") that
-//! devices send a content-free "busy typing" flag instead, which calls [`note`] again; that
-//! is the next #893 slice.
+//! gone (#893, D422 as amended, D491). The owner chose (2026-12-12, #893: "Devices report")
+//! that devices send a content-free `terminal.activity` flag instead, at most one per ten
+//! seconds while someone types or attaches (contracts/wire.md); the link's actor calls
+//! [`note`] for each one.
 //!
 //! **Frozen during a switch (J1085).** From the moment the server starts the D295
 //! database copy until it execs the new release, the requests that write terminal rows
@@ -53,17 +53,16 @@ fn seconds() -> u64 {
         .max(1)
 }
 
-/// Record terminal activity now: someone typed or attached.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "#893: the relay that called it is removed; the devices' typing flag calls it \
-                  next (owner answer 2026-12-12, S10e)"
-    )
-)]
+/// Record terminal activity now: a device says someone typed or attached.
 pub(crate) fn note() {
     LAST.store(seconds(), Ordering::Relaxed);
+}
+
+/// Forget all activity, as if nothing was noted since the clock started, so a test can see
+/// a later [`note`] move [`idle_for`] back to zero.
+#[cfg(test)]
+pub(crate) fn forget_for_test() {
+    LAST.store(0, Ordering::Relaxed);
 }
 
 /// How long the server has been quiet: the time since the last [`note`], or since the

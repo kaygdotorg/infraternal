@@ -1,6 +1,7 @@
-//! A device's `terminal.session.ended` report is decoded only in its exact
-//! shape, and the actor passes on only a report whose session its latest
-//! census no longer lists (#893, #770, contracts/wire.md).
+//! A device's `terminal.session.ended` report and `terminal.activity` flag are
+//! decoded only in their exact shapes, and the actor passes on only a report
+//! whose session its latest census no longer lists (#893, #770, D251,
+//! contracts/wire.md).
 use super::*;
 
 /// The exact report decodes; any other shape is not a report.
@@ -132,4 +133,84 @@ async fn the_actor_passes_on_only_reports_the_census_agrees_with() {
         ends.try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
     ));
+}
+
+/// Only the bare activity flag counts; any field or another type does not.
+#[test]
+fn only_the_bare_activity_flag_decodes() {
+    assert!(is_activity_flag(br#"{"type":"terminal.activity"}"#));
+    for refused in [
+        br#"{"type":"terminal.activity","session_id":"01010101-0101-0101-0101-010101010101"}"#
+            .as_slice(),
+        br#"{"type":"terminal.activity","count":3}"#,
+        br#"{"type":"terminal.activities"}"#,
+        b"{}",
+        br#"["terminal.activity"]"#,
+    ] {
+        assert!(
+            !is_activity_flag(refused),
+            "{}",
+            String::from_utf8_lossy(refused)
+        );
+    }
+    let padded = format!(r#"{{"type":"terminal.activity"}}{}"#, " ".repeat(64));
+    assert!(!is_activity_flag(padded.as_bytes()));
+}
+
+/// A device's activity flag reaches the update quiet window: after the actor
+/// handles one, the server's idle time is back to (about) zero (#893, D251). A
+/// census sent after the flag is the fence: the actor handles Events in order,
+/// so once the census shows, the flag was handled too.
+#[tokio::test]
+async fn the_actor_notes_a_device_activity_flag() {
+    let (server, mut peer) = UnixStream::pair().unwrap();
+    let agent = EmbeddedAgent::from_test_socket(server);
+    let mut inventory = agent.session_inventory();
+    // Wait for the actor's Hello, then greet it.
+    let mut receive = BytesMut::with_capacity(4096);
+    let mut scratch = [0; 4096];
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let read = peer.read(&mut scratch).await.unwrap();
+            assert_ne!(read, 0, "actor closed before greeting");
+            receive.extend_from_slice(&scratch[..read]);
+            if let Ok(decoded) = decode_muxed_frame(&receive)
+                && matches!(decoded.frame, Frame::Hello { version: 1, .. })
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let mut greeting = Vec::new();
+    encode_muxed_frame_into(
+        CONTROL_STREAM,
+        &Frame::Hello {
+            version: 1,
+            caps: 0,
+            client_info: "activity flag fixture",
+        },
+        &mut greeting,
+    )
+    .unwrap();
+    peer.write_all(&greeting).await.unwrap();
+
+    // Another test's note can only make this pass early, never fail it; the
+    // flag is what the final check waits on.
+    crate::update_activity::forget_for_test();
+    send_event(&mut peer, &serde_json::json!({"type":"terminal.activity"})).await;
+    send_event(
+        &mut peer,
+        &serde_json::json!({"type":"terminal.sessions.snapshot","session_ids":[]}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(1), inventory.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        crate::update_activity::idle_for() <= Duration::from_secs(1),
+        "the flag did not reach the quiet window"
+    );
 }
