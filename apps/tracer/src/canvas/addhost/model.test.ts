@@ -11,7 +11,7 @@ const fold = (...events: BootstrapEvent[]) => events.reduce(foldEvent, pendingTa
 const states = (...events: BootstrapEvent[]) => stagesOf(fold(...events)).map((stage) => stage.state);
 
 describe("stagesOf", () => {
-  test("a host with no event is waiting everywhere", () => {
+  test("a device with no event is waiting everywhere", () => {
     expect(states()).toEqual(["pending", "pending", "pending", "pending", "pending"]);
   });
 
@@ -38,7 +38,7 @@ describe("stagesOf", () => {
     const failure = { kind: "auth" as const, message: "No sign-in method was accepted.", log_tail: [], choose_method: true };
     const stages = stagesOf(fold(event("check"), event("failed", { message: failure.message, failure })));
     expect(stages.map((stage) => stage.state)).toEqual(["failed", "pending", "pending", "pending", "pending"]);
-    expect(stages[0]!.detail).toBe("Couldn't sign in to this host");
+    expect(stages[0]!.detail).toBe("Couldn't sign in to this device");
     expect(JSON.stringify(stages)).not.toContain("No sign-in method was accepted");
   });
 
@@ -133,7 +133,7 @@ describe("parseTarget", () => {
     expect(parseTarget("sshfoo user@host")).toBeUndefined();
   });
   // Partial tokens (`kayg@`, `@o2`) must be refused, not guessed, so the wizard waits or shows the hint.
-  test("refuses what cannot name a host, including partial and malformed tokens", () => {
+  test("refuses what cannot name a device, including partial and malformed tokens", () => {
     for (const token of ["two words", "host:99999", "-oProxyCommand=x", "", "kayg@", "@o2", "o2:0", "o2:70000", "kayg@@o2"]) {
       expect(parseTarget(token)).toBeUndefined();
     }
@@ -197,12 +197,12 @@ test("only a completed canonical host identity becomes terminal authority", () =
 describe("matchListed", () => {
   const hosts = [{ id: "o2", address: "10.0.0.2" }, { id: "o2-prod", address: "10.0.1.2" }, { id: "web-01", address: "10.0.0.9" }];
 
-  test("a name that is exactly one host's id or address names that host", () => {
+  test("a name that is exactly one device's id or address names that device", () => {
     expect(matchListed(parseTarget("web-01")!, hosts)).toEqual({ named: hosts[2], prefixed: false });
     expect(matchListed(parseTarget("10.0.0.9")!, hosts)).toEqual({ named: hosts[2], prefixed: false });
   });
 
-  test("a name that is also the start of another host's name is named but still prefixed", () => {
+  test("a name that is also the start of another device's name is named but still prefixed", () => {
     // Typing `o2` must not chip the first host before `o2-prod` is ruled out, so it waits for a delimiter.
     expect(matchListed(parseTarget("o2")!, hosts)).toEqual({ named: hosts[0], prefixed: true });
   });
@@ -211,13 +211,13 @@ describe("matchListed", () => {
     expect(matchListed(parseTarget("o")!, hosts)).toEqual({ named: undefined, prefixed: true });
   });
 
-  test("a new name that starts no host is neither named nor waiting", () => {
+  test("a new name that starts no device is neither named nor waiting", () => {
     expect(matchListed(parseTarget("kayg@o9")!, hosts)).toEqual({ named: undefined, prefixed: false });
   });
 });
 
 test("install diagnostics name the failed step and public host error", () => {
-  const failure = { kind: "install" as const, message: "Joining the host to this server failed.", failed_step: "join" as const, log_tail: ["Join DNS lookup failed: Temporary failure in name resolution."] };
+  const failure = { kind: "install" as const, message: "Joining the device to this server failed.", failed_step: "join" as const, log_tail: ["Join DNS lookup failed: Temporary failure in name resolution."] };
   expect(failureLine(failure)).toContain("Joining");
   expect(guideFor("worker", failure).happened).toContain("Temporary failure in name resolution");
 });
@@ -227,7 +227,7 @@ test("missing payload tells the operator the architecture and expected server pa
   expect(guideFor("worker", failure).happened).toContain("/release/infraternal-aarch64-musl");
 });
 test("an already added host says so and offers opening its existing terminal", () => {
-  const failure = { kind: "install" as const, message: "This host is already added. Open its terminal from Console.", log_tail: [], already_added: true };
+  const failure = { kind: "install" as const, message: "This device is already added. Open its terminal from Console.", log_tail: [], already_added: true };
   expect(guideFor("worker", failure).title).toBe("worker is already added");
   expect(guideFor("worker", failure, true)).toMatchObject({ happened: "It's already in Console.", next: "" });
   // No button to press: the copy names the key instead, written for this platform (no Apple glyphs on Linux).
@@ -278,7 +278,7 @@ test("early terminal publication selects only its canonical host-bound shim sess
 /** #433 P3: the takeover failure page preserves the server's cause and close state. */
 test("takeover failures show the trusted manager and terminal messages unchanged", () => {
   for (const [exit_status, message] of [
-    [73, "This host has an infraternal agent from an earlier setup, but Take over could not confirm that only its own terminals were using it. No terminal was closed, and the old install's files were kept. Try again."],
+    [73, "This device has an infraternal agent from an earlier setup, but Take over could not confirm that only its own terminals were using it. No terminal was closed, and the old install's files were kept. Try again."],
     [74, "Take over closed the terminals you confirmed, but could not confirm that the old infraternal agent was no longer in use. The old install's files were kept, and those terminals stay closed. Try again."],
     [75, "This install or its open terminals changed since you reviewed them, so no terminal was closed and the old install was left as it was found. Try again to review it before taking over."],
     [79, "A terminal you confirmed would not close, so Take over stopped. Some terminals may already be closed; any that closed stay closed. The old install was put back as it was. Try again."],
@@ -304,7 +304,7 @@ test("manager failures without exit status have a generic setup headline and ret
     const guide = guideFor("fixture", failure);
     expect(guide.title).toBe("Setting up fixture didn't finish");
     expect(guide.happened).toBe(message);
-    expect(failureLine(failure)).toBe("Installing on the host didn't finish");
+    expect(failureLine(failure)).toBe("Installing on the device didn't finish");
     expect(guide.fix).toBe("retry");
   }
 });
@@ -323,7 +323,7 @@ describe("web install wizard link (#799)", () => {
     expect(opened(webInstallWizardUrl("https://ssh.example.org:8443", { channel: "edge" }))).toMatchObject({ channel: "edge", server: "https://ssh.example.org:8443" });
   });
 
-  test("a host found to be a Mac opens the wizard on macOS", () => {
+  test("a device found to be a Mac opens the wizard on macOS", () => {
     expect(opened(webInstallWizardUrl("https://ssh.example.org", { channel: "edge", platform: "macos" }))).toMatchObject({ platform: "macos", channel: "edge" });
   });
 

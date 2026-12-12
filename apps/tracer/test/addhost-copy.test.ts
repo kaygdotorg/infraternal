@@ -22,20 +22,20 @@ test("leftovers offer one way forward in plain words, with a neutral tone", () =
   const guide = guideFor("host", { kind: "stale_previous_attempt", message: "x", log_tail: [] });
   expect(guide.fix).toBe("start-fresh");
   expect(guide.tone).toBe("info");
-  expect(guide.title).toBe("This host has leftovers from an earlier setup");
+  expect(guide.title).toBe("This device has leftovers from an earlier setup");
   expect(guide.happened).toBe("infraternal didn't finish setting up here before. Start fresh to remove what it left behind and continue.");
   expect(`${guide.happened} ${guide.next}`).not.toMatch(/cleanup|rollback|restore access|~\//i);
 });
 
 test("a setup already running says to wait", () => {
   const guide = guideFor("host", { kind: "setup_running", message: "x", log_tail: [] });
-  expect(guide).toMatchObject({ title: "Setup is already running on this host", fix: "retry", tone: "info" });
+  expect(guide).toMatchObject({ title: "Setup is already running on this device", fix: "retry", tone: "info" });
 });
 
 test("a held setup lock identifies its host, attempt, process and age", () => {
   const failure = {
     kind: "setup_running",
-    message: "Setup is already running on this host.",
+    message: "Setup is already running on this device.",
     log_tail: [],
     setup_lock: { machine: "build-node", pid: 254, since: "2026-11-02T04:05:06Z", active: true },
   } as unknown as FailureDetail;
@@ -74,7 +74,7 @@ test("a stuck-install replacement says its open terminal sessions carry over (#3
   expect(guide(3).next).toBe("3 open terminal sessions will carry over.");
 });
 
-test("a host enrolled with another server asks to join as a new host (D335)", () => {
+test("a device enrolled with another server asks to join as a new device (D335)", () => {
   const failure = {
     kind: "stale_previous_attempt",
     message: "x",
@@ -83,12 +83,12 @@ test("a host enrolled with another server asks to join as a new host (D335)", ()
   } as unknown as FailureDetail;
   expect(guideFor("code", failure)).toMatchObject({
     title: "code is enrolled with another server",
-    happened: "It belongs to monitor01.example. Join it to this server as a new host with a new key. Its old infraternal agent is stopped, and deleted with its key once the host has joined.",
+    happened: "It belongs to monitor01.example. Join it to this server as a new device with a new key. Its old infraternal agent is stopped, and deleted with its key once the device has joined.",
     next: "2 open terminal sessions will end.",
     fix: "replace-stuck-install",
   });
   const unnamed = { ...failure, setup_lock: { ...failure.setup_lock!, enrolled_with: "" } } as FailureDetail;
-  expect(guideFor("code", unnamed).happened).toBe("Join it to this server as a new host with a new key. Its old infraternal agent is stopped, and deleted with its key once the host has joined.");
+  expect(guideFor("code", unnamed).happened).toBe("Join it to this server as a new device with a new key. Its old infraternal agent is stopped, and deleted with its key once the device has joined.");
 });
 
 test("another server's install running with open terminals is refused by name, with no action (D337)", () => {
@@ -123,7 +123,7 @@ test("an install an earlier add-host set aside is offered back, not installed be
   expect(guideFor("code", failure)).toMatchObject({
     title: "code's infraternal agent was set aside",
     happened: "An earlier add-host set it aside and could not put it back. Nothing was deleted.",
-    next: "Put it back as it was found, then add the host again to continue.",
+    next: "Put it back as it was found, then add the device again to continue.",
     fix: "replace-stuck-install",
   });
 });
@@ -138,7 +138,7 @@ test("install advice follows the step that stopped, and never tells people to re
 
 test("connect failure says what failed once and does not invent a dropped connection", () => {
   const guide = guideFor("host", { kind: "install", failed_step: "connect", message: "Connecting to the host failed. Check SSH access and the host service, then try again.", log_tail: ["The SSH helper could not start."] });
-  expect(guide.happened).toBe("Connecting to the host failed.");
+  expect(guide.happened).toBe("Connecting to the device failed.");
   expect(guide.next).not.toContain("dropped");
   expect(guide.happened).not.toContain("The SSH helper");
 });
@@ -155,7 +155,7 @@ test("an install this server didn't make is named once, with no chore and no pat
   const failure = {
     kind: "unrecognized_install",
     failed_step: "connect",
-    message: "This host already has an infraternal agent from an earlier setup, so nothing was changed. If an infraternal server still lists it, remove it there to uninstall it, then add it here again.",
+    message: "This device already has an infraternal agent from an earlier setup, so nothing was changed. If an infraternal server still lists it, remove it there to uninstall it, then add it here again.",
     log_tail: ["Setup location: /var/lib/infraternal"],
   } as const;
   const detail = { ...failure, log_tail: [...failure.log_tail] };
@@ -170,7 +170,7 @@ test("an install this server didn't make is named once, with no chore and no pat
 });
 
 test("a login name with no account says so, by name, and offers the two ways forward", () => {
-  const failure = { kind: "no_account", message: "This host couldn't find an account with that user name.", log_tail: [] } as const;
+  const failure = { kind: "no_account", message: "This device couldn't find an account with that user name.", log_tail: [] } as const;
   const guide = guideFor("minipc01", { ...failure, log_tail: [] }, false, "kayg");
   expect(guide.title).toBe("minipc01 couldn't find an account named kayg");
   expect(guide.happened).toBe("Use an account that exists there, or add it as root.");
@@ -178,7 +178,7 @@ test("a login name with no account says so, by name, and offers the two ways for
 });
 
 test("a locked authority offers the card's own Unlock, not a dead end or a plain retry (#510)", () => {
-  const guide = guideFor("minipc01", { kind: "authority_locked", message: "Set up or unlock host connections with an administrator passkey before adding a host.", log_tail: [] });
+  const guide = guideFor("minipc01", { kind: "authority_locked", message: "Set up or unlock host connections with an administrator passkey before adding a device.", log_tail: [] });
   expect(guide.fix).toBe("unlock");
   expect(guide.title).toBe("Host connections are locked");
   expect(guide.next).toContain("minipc01");
@@ -186,7 +186,7 @@ test("a locked authority offers the card's own Unlock, not a dead end or a plain
 
 test("the progress row's line for every install step is one short phrase, never the server's paragraph", () => {
   for (const failed_step of ["connect", "upload", "install", "join", "start", "readiness"] as const) {
-    const line = failureLine({ kind: "install", failed_step, message: "A long server sentence. Check things, then try again.", log_tail: ["The command on the host could not finish."] });
+    const line = failureLine({ kind: "install", failed_step, message: "A long server sentence. Check things, then try again.", log_tail: ["The command on the device could not finish."] });
     expect(line.length).toBeLessThan(48);
     expect(line).not.toContain("server sentence");
     expect(line).not.toContain("failure status");
@@ -212,7 +212,7 @@ test("each staging refusal has its own title and no retry", () => {
 // D359: a root-mode add may take a finished install of another server over. The page offers Take over only when
 // the server sent the offer (its old install's id); without it the page stays a plain "try again".
 test("an install of another server offers Take over only with the server's offer", () => {
-  const base = { kind: "unrecognized_install", failed_step: "connect", message: "This host already has an infraternal agent from an earlier setup that isn't one of this server's hosts. Take it over to set it up here.", log_tail: ["Setup location: /var/lib/infraternal"] } as const;
+  const base = { kind: "unrecognized_install", failed_step: "connect", message: "This device already has an infraternal agent from an earlier setup that isn't one of this server's hosts. Take it over to set it up here.", log_tail: ["Setup location: /var/lib/infraternal"] } as const;
   const offered = guideFor("minipc01", { ...base, log_tail: [...base.log_tail], takeover: { install: "c10909d16e8147a3b0f2e5d4c3b2a190", live: true } });
   expect(offered.fix).toBe("take-over");
   expect(offered.tone).toBe("info");
@@ -240,7 +240,7 @@ test("Mac join-locally, host-key, and fallback copy follow COPY.md", () => {
     fix: "none",
     tone: "info",
   });
-  expect(failureLine({ kind: "host-key", message: "m", log_tail: [] })).toBe("Verify this host's key");
+  expect(failureLine({ kind: "host-key", message: "m", log_tail: [] })).toBe("Verify this device's key");
   expect(guideFor("edge-arm", { kind: "host-key", message: "m", log_tail: [] }).title).toBe("Verify edge-arm's host key");
   const fallback = guideFor("edge-arm", undefined);
   expect(fallback.title).toBe("Couldn't finish setting up edge-arm");

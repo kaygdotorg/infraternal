@@ -59,7 +59,7 @@ describe("a server that lacks an endpoint", () => {
     const service = createRealProvisioning();
     const reference = await service.mintCredential({ kind: "password", text: "fixture-input" }, "one", "one");
     const run = service.open({ onEvent() {} }, { url: "ws://fixture.invalid" });
-    expect(() => run.start([{ id: "two", address: { kind: "manual", value: "two" }, credential: reference }])).toThrow("another host");
+    expect(() => run.start([{ id: "two", address: { kind: "manual", value: "two" }, credential: reference }])).toThrow("another device");
     expect(Socket.last.sent.length).toBe(0);
     run.close();
   });
@@ -67,7 +67,7 @@ describe("a server that lacks an endpoint", () => {
     const service = createRealProvisioning();
     const reference = await service.mintCredential({ kind: "password", text: "fixture-input" }, "one", "one:22");
     const run = service.open({ onEvent() {} }, { url: "ws://fixture.invalid" });
-    expect(() => run.start([{ id: "one", address: { kind: "manual", value: "two:22" }, credential: reference }])).toThrow("another host");
+    expect(() => run.start([{ id: "one", address: { kind: "manual", value: "two:22" }, credential: reference }])).toThrow("another device");
     expect(Socket.last.sent.length).toBe(0);
     run.close();
   });
@@ -182,12 +182,12 @@ describe("bootstrap failure parsing", () => {
       target: "one",
       attempt: 1,
       step: "failed",
-      message: "This host is already added.",
+      message: "This device is already added.",
       elapsed_ms: 1,
       log_tail: [],
       failure: {
         kind: "install",
-        message: "This host is already added.",
+        message: "This device is already added.",
         log_tail: [],
         already_added: true,
         host_id: "00000000-0000-0000-0000-00000000002a",
@@ -202,7 +202,7 @@ describe("bootstrap failure parsing", () => {
     const run = new ProvisioningRun({ onEvent(event) { failures.push(event.failure); } }, { url: "ws://fixture.invalid" });
     for (const [sequence, failure] of [
       [1, { kind: "auth", message: "Sign in again.", log_tail: [], host_id: "00000000-0000-0000-0000-00000000002a" }],
-      [2, { kind: "install", message: "This host is already added.", log_tail: [], already_added: true, host_id: "not-a-host-id" }],
+      [2, { kind: "install", message: "This device is already added.", log_tail: [], already_added: true, host_id: "not-a-host-id" }],
     ] as const) {
       Socket.last.message({
         sequence,

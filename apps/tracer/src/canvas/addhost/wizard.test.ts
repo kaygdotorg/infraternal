@@ -119,7 +119,7 @@ test("a retry after a one-off password says password, after the unlock line (#80
   expect(wizard.chooseLede).toBe("Host connections are unlocked. Your password was used once and isn't kept, so sign in to box again.");
 });
 
-test("a host the server signs in to by itself is simply retried (#807)", () => {
+test("a device the server signs in to by itself is simply retried (#807)", () => {
   for (const method of ["server-key", "network", undefined]) {
     const { wizard, job, observed } = retryWizard(method);
     wizard.retryOrSignInAgain(job);
