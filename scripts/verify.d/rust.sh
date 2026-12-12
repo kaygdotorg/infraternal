@@ -623,6 +623,22 @@ rust_require_no_ring() {
     printf 'ring absent: %s\n' "$graph"
 }
 
+# The "browser wasm32 clippy" row (#801 U5, review P3). The browser mesh peer and the
+# roster signer ship only as WebAssembly, and their `wasm` binding modules compile only
+# for wasm32, so the workspace clippy row (native) never lints them. Both are linted for
+# wasm32 here with their build scripts' settings (no C compiler, the Web Crypto random
+# backend). Both packages are checked even after a failure, so one log shows both.
+rust_check_browser_wasm_clippy() {
+    local package failed=0
+    for package in infraternal-browser-peer infraternal-browser-signer; do
+        CC_wasm32_unknown_unknown=false AR_wasm32_unknown_unknown=false \
+            CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS='--cfg getrandom_backend="wasm_js"' \
+            cargo clippy --locked --target wasm32-unknown-unknown --package "$package" --lib \
+            -- -D warnings || failed=1
+    done
+    return "$failed"
+}
+
 # The "browser core" row (#609). Lints and builds the Secrets unlock core for
 # WebAssembly and runs one unlock through the built module in Node, so a change
 # that breaks the build, the loader or the module fails here.
@@ -1056,6 +1072,8 @@ rust_lane_cross() {
     rust_run_gate_skippable "Windows compile" rust_check_windows_compile
     # The Secrets core as the web app runs it (#609).
     rust_run_gate "browser core" rust_check_browser_core
+    # The browser peer and roster signer, linted as the WebAssembly they ship as.
+    rust_run_gate "browser wasm32 clippy" rust_check_browser_wasm_clippy
     if [[ "$mode" == final ]]; then
         rust_run_gate "probe release exclusion" python3 scripts/test-runtime-probe-gating.py
         rust_run_gate "static builds" rust_static_build_check
