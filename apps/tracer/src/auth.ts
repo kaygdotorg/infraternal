@@ -1574,6 +1574,8 @@ function startOwnerSetup(
     const confirmed: OwnerSetup = seed && made ? { ...owner, stored: [...owner.stored, confirmedSignerWrap(made)] } : owner;
     try {
       const setup = await rosterSetup();
+      // The page's deadline starts here, a save round trip after the server's, so it ends a little late; a press in that
+      // gap is refused by the server (Denied ends the setup as expired), so it fails closed (JSETUP review P3-4).
       const result = tokenLife === undefined ? undefined : setup.bindSetupToken(tokenLife * 1000);
       ownerGenesis = (async () => {
         try {
