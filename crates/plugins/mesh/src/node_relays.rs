@@ -2778,6 +2778,8 @@ mod tests {
             node: None,
             path: None,
             restore_failed: false,
+            #[cfg(target_os = "linux")]
+            peer_gate: None,
             applying: None,
         }));
         RelayManager::new(owner, &RelayList::default())
