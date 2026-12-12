@@ -50,7 +50,7 @@ export function hostEntries(cx: Ctx): PaletteEntry[] {
       const baseHint = host.state === "pending" ? "removal pending, access revoked" : canForget ? "unreachable" : "removed, unreachable, cleanup stopped";
       const hint = info?.duplicated && info.detail ? `${baseHint}, ${info.detail}` : baseHint;
       out.push({
-        group: "Hosts",
+        group: "Devices",
         glyph: canForget ? "×" : "…",
         label: canForget ? `Forget ${host.name}` : host.name,
         ...(canForget ? { action: `canvas:forgethost:${host.id}` } : {}),
@@ -62,7 +62,7 @@ export function hostEntries(cx: Ctx): PaletteEntry[] {
     if (host.id !== "embedded" && removal?.label()) {
       const hint = info?.detail || "revoke access, uninstall";
       out.push({
-        group: "Hosts",
+        group: "Devices",
         glyph: "×",
         label: `${removal.label()}: ${host.name}`,
         hint,
@@ -72,7 +72,7 @@ export function hostEntries(cx: Ctx): PaletteEntry[] {
       });
     }
     // The consent for full access: found by typing, like every action; it opens the machine's details on the row.
-    if (cx.adapters.privilege && !cx.adapters.privilege.isFull(host.name)) out.push({ group: "Hosts", glyph: "✓", icon: ICON_KEY, label: `Allow full access on ${host.name}`, hint: "host, privileged access", action: `canvas:access:${encodeURIComponent(host.name)}`, queryOnly: true });
+    if (cx.adapters.privilege && !cx.adapters.privilege.isFull(host.name)) out.push({ group: "Devices", glyph: "✓", icon: ICON_KEY, label: `Allow full access on ${host.name}`, hint: "host, privileged access", action: `canvas:access:${encodeURIComponent(host.name)}`, queryOnly: true });
   }
   // A phone or tablet can be removed like a host, but it has no terminal and no uninstall, so that is the only row it gets (#580).
   for (const device of devices) {
@@ -80,7 +80,7 @@ export function hostEntries(cx: Ctx): PaletteEntry[] {
       const info = details.get(device.id);
       const hint = info?.detail || "device, revoke access";
       out.push({
-        group: "Hosts",
+        group: "Devices",
         glyph: "×",
         label: `${removal.label()}: ${device.name}`,
         hint,

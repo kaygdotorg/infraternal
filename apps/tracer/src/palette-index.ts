@@ -6,11 +6,11 @@ import type { SearchIndex, SearchRow } from "./search-contract";
 /** The result window requested at a time as the user reads or steps through the list. */
 const PAGE_SIZE = 64;
 
-/** The palette group that lists hosts (J1958). */
-const HOSTS_GROUP = "Hosts";
+/** The palette group that lists devices (J1958; named Devices by D469 as amended 2026-12-11, #955). */
+const HOSTS_GROUP = "Devices";
 
-/** Hidden search words: a person who types "machine" still finds hosts. They are never shown. */
-const OTHER_WORD_FOR_HOSTS = " machine machines";
+/** Hidden search words: a person who types "machine" or "host" still finds devices. They are never shown. */
+const OTHER_WORD_FOR_HOSTS = " machine machines host hosts";
 
 /** One palette open owns one catalogue and releases it on close. */
 export function createPaletteIndex(index: SearchIndex, labelOf: (entry: PaletteEntry) => string) {

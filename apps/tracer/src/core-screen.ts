@@ -215,7 +215,7 @@ const SCREEN = `
       </nav>
     </header>
     <aside class="ui-panel ui-overlay-surface sidebar" id="sidebar" data-overlay-size="large" aria-label="Devices" hidden>
-      <div class="sidebar-head"><span class="sidebar-title">Hosts</span></div>
+      <div class="sidebar-head"><span class="sidebar-title">Devices</span></div>
       <div id="tree"></div>
     </aside>
     <div class="palette-scrim" id="scrim" hidden></div>
@@ -590,7 +590,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
 
   const baseEntries = (): PaletteEntry[] => [
     { group: "Sessions", glyph: "›_", label: "SSH shell", hint: hostName, action: "session:current" },
-    { group: "Hosts", glyph: "●", label: hostName, hint: "current", action: "host:current" },
+    { group: "Devices", glyph: "●", label: hostName, hint: "current", action: "host:current" },
     ...Object.entries(THEMES).map(([id, theme]) => ({
       group: "Colour", glyph: "◉", label: theme.name, hint: theme.dark ? "dark" : "light", action: `theme:${id}`, swatch: theme,
     })),

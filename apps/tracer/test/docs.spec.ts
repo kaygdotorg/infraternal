@@ -49,7 +49,7 @@ for (const size of SIZES) for (const scheme of ["dark", "light"] as const) {
       await expect(page.locator(".doc .lede")).toHaveText("Guides for using Infraternal, written for the people who use it.");
       // The sections of D317, in Settings order; the pages of a section are listed on its own overview.
       const listed = await page.locator(".pages a strong").allTextContents();
-      expect(listed).toEqual(["Get started", "Console", "Hosts", "Mesh", "Access", "You", "Sharing", "Appearance", "Reference"]);
+      expect(listed).toEqual(["Get started", "Console", "Devices", "Mesh", "Access", "You", "Sharing", "Appearance", "Reference"]);
       // By the title line, not by any text: the summaries mention other sections by name.
       for (const name of listed) await expect(page.locator(".pages a").filter({ has: page.locator("strong", { hasText: new RegExp(`^${name}$`) }) }).locator("span")).not.toHaveText("");
       await page.screenshot({ path: `${OUT}/${size.name}-${scheme}-index.png` });
