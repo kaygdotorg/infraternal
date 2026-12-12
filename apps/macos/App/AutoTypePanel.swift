@@ -526,6 +526,9 @@ final class AutoTypeCardPresenter {
         let root = card
             .environment(\.autoTypeCardMetrics, placed.metrics)
             .environment(\.autoTypeCardTitleBar, panel.windowButtonsPlace ?? .standard)
+            // The card sets the same fonts itself; every panel root sets them
+            // too, so no hosted view falls back to the defaults (#888).
+            .environment(\.appFonts, LookFonts.current())
             // The card fills the whole window, under the see-through title bar
             // too, so the frame and the card are one surface.
             .ignoresSafeArea()

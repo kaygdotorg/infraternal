@@ -69,7 +69,10 @@ final class MacAutoTypeStatus {
     /// always kept out of captures.
     fileprivate func present(_ outcome: AutoTypeOutcome, adjust: (NSPanel) -> Void) {
         dismiss()
-        let hosting = NSHostingController(rootView: AutoTypeStatusLine(outcome: outcome))
+        // The line sits in its own panel, outside the app window's root, so it
+        // hands the settings fonts down itself (#888).
+        let line = AutoTypeStatusLine(outcome: outcome).environment(\.appFonts, LookFonts.current())
+        let hosting = NSHostingController(rootView: line)
         hosting.sizingOptions = [.preferredContentSize]
         // The frame's title bar would otherwise add an empty band under the line.
         hosting.safeAreaRegions = []

@@ -546,9 +546,16 @@ struct AutoTypeCard<Source: AutoTypeCardSource>: View {
                 .padding(.bottom, 8)
             }
         } else {
-            Text("Pick an entry with \u{2191} \u{2193} to see what it can type.")
+            // Two lines of even length, broken where the sense breaks. On one line
+            // the hint is about 374 points in the default fonts and the column
+            // holds about 362, so it wraps anyway, and the system's line breaker
+            // then left "can type." alone on the second line. It still takes the
+            // column's width, so a narrow column wraps each line in place.
+            Text("Pick an entry with \u{2191} \u{2193}\nto see what it can type.")
                 .typeRole(.label)
                 .foregroundStyle(Ink.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(16)
         }
     }

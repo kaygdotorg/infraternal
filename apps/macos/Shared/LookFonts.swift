@@ -6,8 +6,10 @@
 /// arrives with its look session (plan slice S9). Until then `current()` gives the
 /// web's defaults (Maple Mono NF, Victor Mono, Departure Mono), still honouring the
 /// review arguments (`-AppearanceInterface` and the rest), so a launch can show any
-/// font. When the Mac reads the look, only this function's body changes: the app's
-/// root and the auto-type card already draw what it returns.
+/// font. When the Mac reads the look, only this function's body changes: every
+/// root that hosts SwiftUI (the app window, the auto-type card's panel and the
+/// status line's panel) already draws what it returns, and a test checks that
+/// each `NSHostingController` root sets it.
 
 import CoreText
 import Foundation

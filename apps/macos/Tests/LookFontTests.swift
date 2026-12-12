@@ -107,10 +107,31 @@ func lookFontTests() {
         let geist = AppFonts(interface: "geist-mono", headings: "", numbers: "").face(for: .interface(.label))
         checks.expect(geist.axis != nil, "Geist Mono is a variable face")
         checks.expect(geist.coreTextFont(size: 13) === geist.coreTextFont(size: 13), "a weighted variable face is reused")
-        // A face that is not registered comes back as a stand-in and is not kept.
+        // A face that is not registered draws the system's monospaced font, made
+        // once per size, so its text keeps its columns.
         let missing = AppFontFace(postScript: "IFR-not-bundled", axis: nil, sizeAdjust: 1)
-        checks.expect(missing.coreTextFont(size: 14) !== missing.coreTextFont(size: 14),
-                      "a stand-in is made afresh each time")
+        let stand = missing.coreTextFont(size: 14)
+        checks.expect(stand === missing.coreTextFont(size: 14), "the stand-in is made once per size")
+        checks.expect(CTFontGetSymbolicTraits(stand).contains(.traitMonoSpace), "the stand-in is monospaced")
+        checks.expect(CTFontCopyPostScriptName(stand) as String != "IFR-not-bundled", "and is not the face")
+        // It is kept apart from the faces: a face registered later is drawn at once.
+        checks.expect(missing.coreTextFont(size: 15) !== stand, "another size is another stand-in")
+    }
+
+    checks.test("threads asking for one face at once all get the same font") {
+        try registerBundledFonts()
+        // A size no other test draws, so the face is made here, by many threads.
+        let face = TypeRole.body.face(in: .standard)
+        let lock = NSLock()
+        var fonts: [CTFont] = []
+        DispatchQueue.concurrentPerform(iterations: 32) { _ in
+            let font = face.coreTextFont(size: 31)
+            lock.lock()
+            fonts.append(font)
+            lock.unlock()
+        }
+        checks.equal(fonts.count, 32)
+        checks.expect(fonts.allSatisfy { $0 === fonts[0] }, "every thread got the font in the table")
     }
 
     checks.test("the app loads the look's fonts at launch, off the main thread") {
@@ -121,6 +142,27 @@ func lookFontTests() {
         checks.expect(beforeDebug.contains("LookFonts.warm()"), "release and Debug builds both warm the fonts")
         let look = try String(contentsOf: app.appendingPathComponent("Shared/LookFonts.swift"), encoding: .utf8)
         checks.expect(look.contains("DispatchQueue.global(qos: .utility).async"), "on a utility queue")
+    }
+
+    checks.test("every SwiftUI root the Mac hosts in a panel draws in the look's fonts") {
+        let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        var hosts = 0
+        for folder in ["App", "Shared", "Core"] {
+            for file in try FileManager.default.contentsOfDirectory(atPath: app.appendingPathComponent(folder).path)
+            where file.hasSuffix(".swift") {
+                let text = try String(contentsOf: app.appendingPathComponent("\(folder)/\(file)"), encoding: .utf8)
+                let parts = text.components(separatedBy: "NSHostingController(rootView:")
+                // The function each host is made in, up to the host: its root
+                // view is built there and must carry the fonts.
+                for index in 1 ..< parts.count {
+                    hosts += 1
+                    let before = parts[index - 1].components(separatedBy: "func ").last ?? ""
+                    checks.expect(before.contains(".environment(\\.appFonts, LookFonts.current())"),
+                                  "\(file): host \(index) sets the look's fonts on its root")
+                }
+            }
+        }
+        checks.expect(hosts >= 2, "found the card's and the status line's hosts (\(hosts))")
     }
 
     checks.test("both Mac bundles carry and register the settings fonts") {

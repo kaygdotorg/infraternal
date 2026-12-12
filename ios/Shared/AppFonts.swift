@@ -126,8 +126,9 @@ struct AppFontFace: Equatable {
 /// every change, and making a font from a descriptor looks the face up by name
 /// each time; on mac01 the first look-font build opened the auto-type card about
 /// 22 ms slower than the system font (median of 8 against 9). Reusing the font
-/// also hands SwiftUI an equal `Font` on every pass. Only the face asked for is
-/// kept, never a stand-in for a face not registered yet. The table holds a few dozen
+/// also hands SwiftUI an equal `Font` on every pass. Only a registered face is
+/// kept; one not registered draws the system monospaced font (`fallback`). The
+/// table holds a few dozen
 /// entries at most (the bundled faces times the sizes the app draws), so it is
 /// never trimmed. Any thread may call it.
 enum CoreTextFonts {
@@ -141,29 +142,67 @@ enum CoreTextFonts {
         let size: CGFloat
     }
 
-    /// Guards `made`.
+    /// Guards `made`, `fallbacks` and `missing`.
     private static let lock = NSLock()
     /// The fonts made so far.
     nonisolated(unsafe) private static var made: [Key: CTFont] = [:]
+    /// The system monospaced font by drawn size, for faces not registered.
+    nonisolated(unsafe) private static var fallbacks: [CGFloat: CTFont] = [:]
+    /// The faces Debug builds have already reported missing.
+    nonisolated(unsafe) private static var missing: Set<String> = []
 
     /// The font for `face` at `size` points, as drawn (after any size adjustment).
+    /// CoreText does the making outside the lock; the lock only guards the
+    /// table, so threads making different faces never wait on each other.
     static func font(_ face: AppFontFace, size: CGFloat) -> CTFont {
         let key = Key(postScript: face.postScript, axis: face.axis, size: size)
-        lock.lock()
-        defer { lock.unlock() }
-        if let font = made[key] { return font }
+        if let font = locked({ made[key] }) { return font }
+        // Keep only a registered face. The face made by name alone answers to
+        // its own name only when it is registered; the font with a weight set
+        // may not (a variable face reports its named instance, such as
+        // GeistMono-Medium for IFR-geist-mono-Var at 500).
+        let named = CTFontCreateWithName(face.postScript as CFString, size, nil)
+        guard CTFontCopyPostScriptName(named) as String == face.postScript else {
+            return fallback(for: face, size: size)
+        }
         let font = CTFontCreateWithFontDescriptor(
             CTFontDescriptorCreateWithAttributes(face.attributes as CFDictionary), size, nil)
-        // Keep only a registered face. One not registered yet comes back as the
-        // system's stand-in, which must not outlive the registration. The face
-        // made by name alone answers to its own name only when it is registered;
-        // the font with a weight set may not (a variable face reports its named
-        // instance, such as GeistMono-Medium for IFR-geist-mono-Var at 500).
-        let named = CTFontCreateWithName(face.postScript as CFString, size, nil)
-        if CTFontCopyPostScriptName(named) as String == face.postScript {
+        // Another thread may have made the same face meanwhile: hand back the
+        // one in the table, so every caller gets the same font.
+        return locked {
+            if let first = made[key] { return first }
             made[key] = font
+            return font
         }
-        return font
+    }
+
+    /// The system's monospaced font at `size`, for a face that is not registered,
+    /// so the text keeps its columns instead of falling back to a proportional
+    /// face. It is kept by size in its own table, never in the face's place, so
+    /// the face is drawn as soon as it is registered (a test process registers
+    /// the faces after earlier tests have drawn). Debug builds say once per face
+    /// that it is missing.
+    private static func fallback(for face: AppFontFace, size: CGFloat) -> CTFont {
+        #if DEBUG
+        if locked({ missing.insert(face.postScript).inserted }) {
+            print("APP_FONTS missing face=\(face.postScript): drawing the system monospaced font")
+        }
+        #endif
+        if let font = locked({ fallbacks[size] }) { return font }
+        let font = CTFontCreateUIFontForLanguage(.userFixedPitch, size, nil)
+            ?? CTFontCreateWithName("Menlo-Regular" as CFString, size, nil)
+        return locked {
+            if let first = fallbacks[size] { return first }
+            fallbacks[size] = font
+            return font
+        }
+    }
+
+    /// Runs `body` holding the lock.
+    private static func locked<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
     }
 }
 
