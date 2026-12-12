@@ -1,5 +1,5 @@
 /** Independent recovery ordering and notice regressions for #250; virtual time is functional evidence only. */
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
 import { ServerCanvasStore, type LayoutTransport } from "./server-store";
 import type { CanvasDocument } from "./schema";
 import type { Intent } from "./operations";
@@ -34,12 +34,14 @@ const native = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.cle
 let now = 0, timerId = 0;
 const timers = new Map<number, { at: number; run: () => void }>();
 const stores: ServerCanvasStore[] = [];
+/** The storage globals the process had before this file, restored once it ends (#904). */
+const priorStorage = (["localStorage", "sessionStorage"] as const).map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
 beforeEach(() => {
   now = 0; timerId = 0; timers.clear();
   const values = new Map<string, string>();
   const storage = { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => values.set(key, value), removeItem: (key: string) => values.delete(key), key: (index: number) => [...values.keys()][index] ?? null, get length() { return values.size; } };
-  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: storage });
-  Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: storage });
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, writable: true, value: storage });
+  Object.defineProperty(globalThis, "sessionStorage", { configurable: true, writable: true, value: storage });
   globalThis.setTimeout = ((run: () => void, delay = 0) => { timers.set(++timerId, { at: now + delay, run }); return timerId; }) as unknown as typeof setTimeout;
   globalThis.clearTimeout = ((id: number) => { timers.delete(id); }) as unknown as typeof clearTimeout;
   Object.defineProperty(performance, "now", { configurable: true, value: () => now });
@@ -49,6 +51,16 @@ afterEach(() => {
   for (const store of stores.splice(0)) store.dispose();
   globalThis.setTimeout = native.setTimeout; globalThis.clearTimeout = native.clearTimeout;
   Object.defineProperty(performance, "now", { configurable: true, value: native.now }); Math.random = native.random;
+});
+/**
+ * Puts both storage globals back as they were. Without it this file's stand-in outlived the file, and being
+ * non-writable it made later files that assign their own fake throw (#904: account-storage, 6 failures).
+ */
+afterAll(() => {
+  for (const [name, descriptor] of priorStorage) {
+    if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+    else Reflect.deleteProperty(globalThis, name);
+  }
 });
 async function advance(until: number): Promise<void> {
   for (let n = 0; n < 1000; n++) {

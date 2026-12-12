@@ -3,9 +3,25 @@ import { expect, test } from "bun:test";
 import { TerminalClient } from "./terminal";
 import type { WireFrame } from "../../../packages/protocol/src/codec";
 
+/**
+ * Installs page globals for one test and returns the function that puts the process back as it was.
+ * It saves and restores property descriptors rather than values: bun has no `document` or `matchMedia`,
+ * and writing the saved `undefined` back would leave an own property that later files read as present
+ * (#904: settings-icons then skipped its `matchMedia` stand-in, canvas/dom.ts failed to load, and every
+ * later importer got that cached failure).
+ */
+function stubGlobals(values: Record<string, unknown>): () => void {
+  const saved = Object.keys(values).map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
+  for (const [name, value] of Object.entries(values)) Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+  return () => {
+    for (const [name, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else Reflect.deleteProperty(globalThis, name);
+    }
+  };
+}
+
 for (const snapshot of [false, true]) test(`a hidden shell reports exit after its final ${snapshot ? "snapshot" : "160 KiB of output"}`, () => {
-  const originalDocument = globalThis.document;
-  const originalChannel = globalThis.MessageChannel;
   const posted: Array<() => void> = [];
   const writes: Uint8Array[] = [];
   const credits: number[] = [];
@@ -50,12 +66,14 @@ for (const snapshot of [false, true]) test(`a hidden shell reports exit after it
       credits.push(frame.bytes);
     },
   }) as { handleTerminalFrame(frame: WireFrame, message: Uint8Array, at: number): void; lastOutSeq: bigint };
-  try {
-    globalThis.document = { visibilityState: "hidden" } as Document;
-    globalThis.MessageChannel = class {
+  const restore = stubGlobals({
+    document: { visibilityState: "hidden" },
+    MessageChannel: class {
       port1 = { onmessage: () => {} };
       port2 = { postMessage: () => posted.push(() => this.port1.onmessage()) };
-    } as unknown as typeof MessageChannel;
+    },
+  });
+  try {
     const bytes = snapshot ? output.subarray(0, 48 * 1024) : output;
     client.handleTerminalFrame(snapshot
       ? { type: "Snapshot", outSeq: BigInt(output.length), bytes }
@@ -81,15 +99,11 @@ for (const snapshot of [false, true]) test(`a hidden shell reports exit after it
     expect(client.lastOutSeq).toBe(BigInt(output.length));
     expect(outputQueue.length).toBe(0);
   } finally {
-    globalThis.document = originalDocument;
-    globalThis.MessageChannel = originalChannel;
+    restore();
   }
 });
 
 for (const hidden of [true, false]) test(`a stale ${hidden ? "hidden task" : "paint callback"} leaves the replacement snapshot in flight`, () => {
-  const documentBefore = globalThis.document;
-  const channelBefore = globalThis.MessageChannel;
-  const mediaBefore = globalThis.matchMedia;
   const page = { visibilityState: hidden ? "hidden" : "visible" };
   const tasks: Array<() => void> = [];
   const callbacks: Array<() => void> = [];
@@ -112,13 +126,15 @@ for (const hidden of [true, false]) test(`a stale ${hidden ? "hidden task" : "pa
       if (onPaint) callbacks.push(onPaint);
     },
   });
-  try {
-    globalThis.document = page as Document;
-    globalThis.matchMedia = (() => ({ matches: true })) as unknown as typeof matchMedia;
-    globalThis.MessageChannel = class {
+  const restore = stubGlobals({
+    document: page,
+    matchMedia: () => ({ matches: true }),
+    MessageChannel: class {
       port1 = { onmessage: () => {} };
       port2 = { postMessage: () => tasks.push(() => this.port1.onmessage()) };
-    } as unknown as typeof MessageChannel;
+    },
+  });
+  try {
     client.acceptSnapshot(50_000n, new Uint8Array(48 * 1024));
     if (hidden) {
       tasks.shift()!();
@@ -144,8 +160,6 @@ for (const hidden of [true, false]) test(`a stale ${hidden ? "hidden task" : "pa
     expect(client.lastOutSeq).toBe(5000n);
     expect(returned).toEqual([100]);
   } finally {
-    globalThis.document = documentBefore;
-    globalThis.MessageChannel = channelBefore;
-    globalThis.matchMedia = mediaBefore;
+    restore();
   }
 });

@@ -15,10 +15,11 @@ import type { SettingsDependencies } from "./settings.on-demand";
 /**
  * The page module reads `matchMedia` while it loads (canvas/dom.ts keeps the result). A stand-in that never matches is
  * installed only when this process has none, so a real or earlier stub is never replaced, and it is removed even if the
- * import throws.
+ * import throws. "None" means no callable `matchMedia`: a file that restores an absent global by assigning `undefined`
+ * leaves the name present but unusable, and a failed load of canvas/dom.ts stays cached for the whole run (#904).
  */
 const { registerSettings } = await (async () => {
-  if ("matchMedia" in globalThis) return import("./settings.on-demand");
+  if (typeof globalThis.matchMedia === "function") return import("./settings.on-demand");
   globalThis.matchMedia = (() => ({ matches: false, addEventListener() {}, removeEventListener() {} })) as unknown as typeof matchMedia;
   try {
     return await import("./settings.on-demand");
