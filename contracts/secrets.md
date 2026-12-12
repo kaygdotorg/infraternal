@@ -98,40 +98,45 @@ Q6 on #830 asked what lets a host trust a vault call when the server is untruste
 
 **Owner calls.** `secrets.vault.owner_list`, `owner_head`, `owner_get_chunk` and `owner_put_chunk` carry no grant. They reach the host through the infraternal agent's authenticated link after the server checked the caller's permission, as every node action does. The host mints a grant for actor `owner` (node ID `local`, valid 120 s) and runs the same grant-checked store paths, so the role, binding, generation and request ID checks stay in one place. The minting sits behind the `OwnerAuthority` trait (`crates/plugins/secrets/src/owner.rs`). A server that calls the read actions itself gets only ciphertext it cannot open.
 
-**Write key.** The client derives `seed = HKDF-SHA256(ikm = vault key, salt = empty, info = "infraternal/secrets/write-key/v1|" || vault_id)` and the Ed25519 key of that seed. The host only ever sees the 32-byte public key. Keys and signatures travel as unpadded base64url. The shared code is `crates/plugins/secrets/src/write_proof.rs`.
+**Write key (D434).** A composite ML-DSA-65 + Ed25519 key (RFC 10073, `infraternal-sig`); a proof holds only when both halves verify. The client derives `seeds = HKDF-SHA256(ikm = vault key, salt = empty, info = "infraternal/secrets/write-key/v2|" || vault_id)`, 64 bytes: the ML-DSA-65 seed, then the Ed25519 seed. The host only ever sees the 1,984-byte public key (2,646 base64url characters); a proof is 3,373 bytes (4,498 characters). The key's short form is the SHA-256 of its raw 1,984 bytes, no label and no length prefix (U5 contract §6), as lowercase hex. Keys, proofs and links travel as unpadded base64url. The shared code is `crates/plugins/secrets/src/write_proof.rs`; the design and its threat analysis are in `docs/design/secrets-write-proof.md`, and the vectors in `contracts/vectors/secrets/write-proof-v2-chain.json`. This replaces the Ed25519-only `v1` format, which never left tests.
 
-**Signed write message** (UTF-8):
+**Chunk chain.** A proof does not fit beside a full chunk in one 8 KiB call, so it is sent once, on chunk 0, and every chunk carries `next_link`, the link of the chunk after it. With the file `F` (the exact envelope JSON bytes sent) cut into `N` chunks, chunk `i` covering `F[o_i .. o_i + n_i]`, `n_i >= 1`:
 
-`"infraternal/secrets/write/v1|" || vault_id || "|" || expected_generation || "|" || envelope.generation || "|" || envelope.account_key_binding || "|" || envelope.nonce || "|" || envelope.ciphertext_sha256 || "|" || envelope.request_id`
+```text
+h(N) = SHA-256("infraternal secrets write end v1\0" || u64be(|F|) || u32be(N) || 0x00)                    a write
+h(N) = SHA-256("infraternal secrets write end v1\0" || u64be(|F|) || u32be(N) || 0x01 || SHA-256(wrap))  a create
+h(i) = SHA-256("infraternal secrets write link v1\0" || u32be(i) || u64be(o_i) || u32be(n_i) || F[o_i..o_i+n_i] || h(i+1))
+```
 
-with both generations in decimal. `expected_generation` is the generation the writer replaces, `0` for a create.
+Chunk `i` carries `h(i+1)`; the last chunk carries the terminator `h(N)`.
 
-**`owner_put_chunk`** carries `write_proof` on every chunk (the final chunk's is checked) and, on a create only, `write_public_key`. Under the store's write lock, before anything is written, the host checks in this order:
+**Signed write message** (binary; integers big-endian; `vault` is the 16 raw bytes of `vault_<32 hex>`), signed under the RFC 10073 context `infraternal/secrets/write/v2`:
 
-1. the minted grant (node, vault, action, `expected_generation`, request ID);
-2. the envelope structure, which includes `SHA-256(decoded ciphertext) == ciphertext_sha256` (`validate_envelope_structure`), so the signed digest covers the bytes stored;
-3. `envelope.generation == expected_generation + 1`, `envelope.vault_id` and `envelope.request_id` equal the request's;
-4. the key rules and the proof:
-   - no vault yet: the request must carry `write_public_key`, and the proof must verify with it; the key is stored with the vault. The final chunk must also carry `wrap` (the vault's `VaultKeyWrap` JSON, ciphertext under the account key, at most 2,048 bytes), and the proof must sign `create_proof_message`: the write message above for generation `0`, then `"|"`, then the lowercase hex SHA-256 of the exact wrap bytes. The host hashes the wrap it received and will store, so a swapped wrap fails the proof; there is no separate digest field. The wrap is stored with the vault;
-   - an existing vault: `wrap` is refused and the proof signs the plain write message (re-wrapping, with a proof over `"infraternal/secrets/wrap/v1|" || vault_id || "|" || wrap_sha256`, is not built yet);
-   - an existing vault: the request must not carry a key (a key is never replaced), and the proof must verify against the stored key;
-   - the same create or write sent again after a lost reply (the stored envelope equals the one sent, the same key) verifies and returns the earlier receipt;
-   - a second create of an existing vault, a create without a key, and a write to a vault with no stored key are refused.
-5. Only then the generation (`StaleGeneration` otherwise, section 5).
+`vault [16] || expected_generation u64 || generation u64 || request_id_len u8 || request_id || total_bytes u64 || ciphertext_sha256 [32] || h(0) [32]`
 
-Every refusal is the same generic error. A proof binds both generations, the request ID and the ciphertext digest, so it cannot be replayed onto another write.
+`expected_generation` is the generation the writer replaces, `0` for a create, and `generation` is `expected_generation + 1`. `h(0)` commits to every byte of the file and, on a create, to the wrap. `write_digest`, the SHA-256 of exactly these bytes, names the write in a host's save receipt (U5 contract §5, #887).
 
-**Key storage.** `<vault_id>.wkey`, 32 raw bytes, and `<vault_id>.wrap`, the wrap bytes, both `0600`, written by temp file and rename before the first envelope. The envelope's rename is what makes the vault exist, so a crash in between leaves unused files that the next create replaces.
+**`owner_put_chunk`** carries `next_link` on every chunk. Chunk 0 also carries `write_proof` and `ciphertext_sha256` (64 lowercase hex, the value signed), and on a create `write_public_key`; no later chunk carries them. The final chunk of a create carries `wrap` (the vault's `VaultKeyWrap` JSON, ciphertext under the account key, at most 2,048 bytes); no other chunk does. The host checks (`ChainCheck` in `write_proof.rs`):
 
-**Request size.** A request carrying a 2 KiB wrap cannot also carry a full 4 KiB chunk within 8 KiB, so only the final chunk carries the wrap and a client sends a create in chunks of at most 2 KiB.
+1. at chunk 0, before it stages anything: the minted grant (node, vault, action, `expected_generation`, request ID); the key rules (no vault yet: the request carries `write_public_key`, which must parse, Ed25519 half canonical and not of small order; an existing vault: no key is sent, and the stored one is used; a key is never replaced); then it computes `h(0)` from the chunk and its `next_link` and verifies `write_proof` over the signed message under the write context. Only then is the chunk staged;
+2. each later chunk: it starts where the last one ended, stays within `total_bytes`, and hashes to the link the chunk before it carried;
+3. at the final chunk: every byte arrived and the last link equals the terminator the host computes from `total_bytes`, the chunk count and the `wrap` it received (none on a later write), then the envelope structure, which includes `SHA-256(decoded ciphertext) == ciphertext_sha256` (`validate_envelope_structure`), that this digest is the signed one, and `envelope.generation == expected_generation + 1`, `envelope.vault_id` and `envelope.request_id` equal the request's;
+4. the same create or write sent again after a lost reply (the stored envelope equals the one sent, the same key and wrap) verifies and returns the earlier receipt; a second create of an existing vault, a create without a key, and a write to a vault with no stored key are refused;
+5. only then the generation (`StaleGeneration` otherwise, section 5).
+
+Every refusal is the same generic error. The proof binds the vault, both generations, the request ID, the file length, the ciphertext digest and the chain head, so it cannot be replayed onto another write, and no chunk can be changed, moved, cut or spliced from another write. Re-wrapping a vault's key (a proof over a new wrap) is not built yet.
+
+**Key storage.** `<vault_id>.wkey`, the 1,984 raw key bytes, and `<vault_id>.wrap`, the wrap bytes, both `0600`, written by temp file and rename before the first envelope. The envelope's rename is what makes the vault exist, so a crash in between leaves unused files that the next create replaces.
+
+**Request size.** Every call fits the 8 KiB action limit. Chunk 0 of a create carries the proof, the key, the digest and a link (about 7.3 KiB with its framing), so it holds at most 256 bytes of the file; chunk 0 of a later write holds at most 2 KiB. A create's final chunk also carries the wrap, so a client sends a create's later chunks in chunks of at most 2 KiB; a later write's are at most 4 KiB.
 
 **Paths without a proof.** The grant-only paths (`put_chunk` with a grant, write streams, backup restore) refuse a vault that has a write key. Backups export envelopes only, without write keys; restoring a proven vault onto a fresh host is not designed yet.
 
-**`owner_head`** returns `{vault_id, generation, ciphertext_sha256, write_public_key, wrap}`, the key as unpadded base64url or `null` and the wrap as its JSON text or `null`, so a device can refuse a vault another party (a relay racing the first write) created.
+**`owner_head`** returns `{vault_id, generation, ciphertext_sha256, write_public_key, wrap}`, the full key as unpadded base64url or `null` and the wrap as its JSON text or `null`, so a device can refuse a vault another party (a relay racing the first write) created.
 
-**`owner_list`** is the account's vault list for this host: `{after}` (optional cursor) returns `{vaults: [{vault_id, generation, size, write_public_key, wrap}], next}` in vault ID order. A page holds the entries that fit about 7.9 KiB; `next` is the cursor for the following page and `null` on the last.
+**`owner_list`** is the account's vault list for this host: `{after}` (optional cursor) returns `{vaults: [{vault_id, generation, size, write_key_sha256, wrap}], next}` in vault ID order. An entry names the write key by its short form (lowercase hex, or `null`), because a full key would leave room for only two vaults per page; a device derives the key and compares the hash. A page holds the entries that fit about 7.9 KiB; `next` is the cursor for the following page and `null` on the last.
 
-**Delete.** A delete must carry a proof over `"infraternal/secrets/delete/v1|" || vault_id || "|" || generation`. No delete path exists yet.
+**Delete.** A delete must carry a proof under the context `infraternal/secrets/delete/v2` over `vault [16] || generation u64`, the generation being deleted. No delete path exists yet.
 
 ## 5. Conditional writes, atomicity, and retries
 
@@ -143,7 +148,7 @@ Every refusal is the same generic error. A proof binds both generations, the req
    - Otherwise: refuse with `StaleGeneration { current: current_generation }` without modifying disk.
 4. **Durability.** An error means the stored file is unchanged. A receipt means the new file is in place; its `durable` field is `false` when flushing the vault directory (or, on the first write, its new parent directories) failed, so a power loss may bring back the previous generation. Sending the same envelope again flushes and confirms. A restore reports such vaults as `unconfirmed_vaults`.
 5. **Leftovers.** Enabling the role removes temp files a crash left behind (`.vault_*.tmp` and unowned `.stream.*.tmp`).
-6. **Deleted vaults stay deleted.** Deleting a vault writes a tombstone, `<vault_id>.deleted` (`0600`, flushed with its directory), and only then removes `<vault_id>.env.json`. A tombstoned `vault_id` is never stored again: every conditional write, stream commit and restore of it fails with `Deleted`, and `head` and `get` answer `Deleted` instead of "generation 0" or "not found". Without this, a relay that kept a vault's first file and its create proof could replay them after the delete and bring the vault back with its old key and contents. A tombstone is never removed; it holds no data, only the id. The delete action itself (authorised by the owner's delete proof, `infraternal/secrets/delete/v1|<vault_id>|<generation>`) is not built yet; it calls the store's tombstone hook once it is. A backup bundle carries no tombstones, so restoring a bundle onto a different node can bring back a vault deleted after the bundle was taken; restoring onto the node that deleted it cannot.
+6. **Deleted vaults stay deleted.** Deleting a vault writes a tombstone, `<vault_id>.deleted` (`0600`, flushed with its directory), and only then removes `<vault_id>.env.json`. A tombstoned `vault_id` is never stored again: every conditional write, stream commit and restore of it fails with `Deleted`, and `head` and `get` answer `Deleted` instead of "generation 0" or "not found". Without this, a relay that kept a vault's first file and its create proof could replay them after the delete and bring the vault back with its old key and contents. A tombstone is never removed; it holds no data, only the id. The delete action itself (authorised by the owner's delete proof, section 4a) is not built yet; it calls the store's tombstone hook once it is. A backup bundle carries no tombstones, so restoring a bundle onto a different node can bring back a vault deleted after the bundle was taken; restoring onto the node that deleted it cannot.
 
 ## 6. Client verification on download
 
@@ -178,7 +183,7 @@ Before decrypting or exposing any vault data, the client MUST verify all of the 
 - `secrets.vault.owner_list` (read): one page of the host's vaults (section 4a).
 - `secrets.vault.owner_head` (read): section 4a.
 - `secrets.vault.owner_get_chunk` (read): `{vault_id, offset, max_bytes}`; the reply is that of `get_chunk`.
-- `secrets.vault.owner_put_chunk` (write): the `put_chunk` fields without `grant`, plus `write_proof` and, on a create, `write_public_key` and `wrap` (section 4a); the reply is that of `put_chunk`.
+- `secrets.vault.owner_put_chunk` (write): the `put_chunk` fields without `grant`, plus `next_link` on every chunk, `write_proof` and `ciphertext_sha256` on chunk 0, and, on a create, `write_public_key` on chunk 0 and `wrap` on the final chunk (section 4a); the reply is that of `put_chunk`.
 
 The stream lanes (`open_read_stream`, `open_write_stream`) are not bound to the node transport yet; vaults move through the chunked actions (about 40 KB at 500 items).
 

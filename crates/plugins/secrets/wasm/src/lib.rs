@@ -28,9 +28,13 @@ use serde::{Serialize, de::DeserializeOwned};
 use wasm_bindgen::prelude::{JsError, JsValue, wasm_bindgen};
 use zeroize::{Zeroize, Zeroizing};
 
-/// How much of the stack below a call is wiped afterwards; the key operations use
-/// far less.
-const SCRUBBED_STACK_BYTES: usize = 32 * 1024;
+/// How much of the stack below a call is wiped afterwards. Composite ML-DSA-65 +
+/// Ed25519 key derivation and signing (the vault write key, D434) reach about
+/// 129 KiB below the export's frame (measured by `tests/vault.mjs`, 2026-12-10).
+/// With the old 32 KiB wipe, key bytes were left below the wiped area, so this is
+/// twice the measured depth. The stack is 1 MiB, so the wipe frame fits. Zeroing
+/// 256 KiB costs microseconds; one signature costs milliseconds.
+const SCRUBBED_STACK_BYTES: usize = 256 * 1024;
 
 /// Runs `operation` and then wipes the stack it used. Moves and library internals
 /// leave copies of keys there, and in a browser the stack is part of the module's

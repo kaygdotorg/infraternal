@@ -4,8 +4,12 @@
  * With `--bench N` it also times each step over a vault of N logins and prints one JSON line of milliseconds.
  *
  * It fails if a hidden value reaches the page in a list, a refused write changes anything, an older file is taken, a
- * vault opens after its session locked, a write proof does not verify with Node's own Ed25519 over the message rebuilt
- * here, or a secret value is still in the module's memory after the session locked.
+ * vault opens after its session locked, or a secret value is still in the module's memory after the session locked.
+ * Write proofs (#830, D434) are checked against an independent recomputation here of the chunk chain, of the signed
+ * message, and of the Ed25519 half of the composite signature with Node's own Ed25519 (the Rust tests check the ML-DSA
+ * half), and against the chain and signature vectors in contracts/vectors/secrets/write-proof-v2-chain.json and
+ * write-proof-v2-signature.json. Deriving the write key and signing must leave nothing on the module's stack below what
+ * the module wipes.
  *
  * Usage: node vault.mjs <out-dir of INFRATERNAL_SECRETS_WASM_FEATURES=vault scripts/build-secrets-wasm> [--bench N]
  */
@@ -79,21 +83,189 @@ const login = (n) => [
     { id: "site", key: "Website", type: "url", value: `https://site${n}.example.com/login` },
 ];
 
-/**
- * The bytes a write proof signs, rebuilt here from contracts/secrets.md rather than taken from the module, so a
- * proof that verifies proves the two agree: `write/v1 | vault | expected | generation | binding | nonce | digest |
- * request`, and for a vault's first write `| sha256(wrap)` after it.
- */
-function proofMessage(vaultId, expected, envelope, wrap) {
-    const parts = ["infraternal/secrets/write/v1", vaultId, expected, envelope.generation, envelope.account_key_binding, envelope.nonce, envelope.ciphertext_sha256, envelope.request_id];
-    if (wrap !== undefined) parts.push(createHash("sha256").update(wrap).digest("hex"));
-    return Buffer.from(parts.join("|"));
+/** RFC 10073's fixed prefix of the composite message representative, for checking the Ed25519 half here. */
+const COMPOSITE_PREFIX = Buffer.from("CompositeAlgorithmSignatures2025");
+/** RFC 10073's label of ML-DSA-65 + Ed25519 with SHA-512. */
+const COMPOSITE_LABEL = Buffer.from("COMPSIG-MLDSA65-Ed25519-SHA512");
+/** The context of a write proof (write_proof.rs `labels`, contracts/u5-roles.md §7). */
+const WRITE_CONTEXT = "infraternal/secrets/write/v2";
+/** The context of a delete proof. */
+const DELETE_CONTEXT = "infraternal/secrets/delete/v2";
+
+/** A big-endian unsigned integer of `size` bytes. */
+const be = (value, size) => {
+    const out = Buffer.alloc(8);
+    out.writeBigUInt64BE(BigInt(value));
+    return out.subarray(8 - size);
+};
+/** The 16 raw bytes of `vault_<32 hex>`. */
+const vaultBytes = (vaultId) => Buffer.from(vaultId.slice("vault_".length), "hex");
+/** The signed write message, laid out as docs/design/secrets-write-proof.md says. */
+const writeMessage = (vaultId, expected, requestId, total, ciphertextHex, head) => Buffer.concat([
+    vaultBytes(vaultId), be(expected, 8), be(expected + 1, 8), Buffer.from([requestId.length]), Buffer.from(requestId, "ascii"), be(total, 8),
+    Buffer.from(ciphertextHex, "hex"), head,
+]);
+/** Link `h(i)` of a chunk, recomputed from the spec in docs/design/secrets-write-proof.md. */
+const link = (index, offset, chunk, next) => createHash("sha256")
+    .update("infraternal secrets write link v1\0")
+    .update(be(index, 4)).update(be(offset, 8)).update(be(chunk.length, 4)).update(chunk).update(next).digest();
+/** The terminator: file length, chunk count, and the wrap's SHA-256 on a create (`wrap` null on any other write). */
+const end = (total, count, wrap) => {
+    const hash = createHash("sha256").update("infraternal secrets write end v1\0").update(be(total, 8)).update(be(count, 4));
+    if (wrap === null) hash.update(Buffer.from([0]));
+    else hash.update(Buffer.from([1])).update(createHash("sha256").update(wrap).digest());
+    return hash.digest();
+};
+/** Recomputes the chain of `file` over `chunks` and returns its head, checking every link the module gave. */
+function chainHead(file, chunks, wrap) {
+    let next = end(file.length, chunks.length, wrap);
+    let at = file.length;
+    for (let i = chunks.length - 1; i >= 0; i -= 1) {
+        const { offset, len, next_link } = chunks[i];
+        expect(offset + len === at && len > 0, `chunk ${i} ends where the next begins`);
+        expect(Buffer.from(next_link, "base64url").equals(next), `chunk ${i} carries the next link`);
+        next = link(i, offset, file.subarray(offset, offset + len), next);
+        at = offset;
+    }
+    expect(at === 0, "the chunks start at 0");
+    return next;
+}
+/** Checks the Ed25519 half of a composite proof over `message` with the Ed25519 half of `key` (both base64url). */
+function ed25519HalfHolds(key, message, proof, context = WRITE_CONTEXT) {
+    const keyBytes = Buffer.from(key, "base64url");
+    const proofBytes = Buffer.from(proof, "base64url");
+    const ctx = Buffer.from(context);
+    const representative = Buffer.concat([
+        COMPOSITE_PREFIX, COMPOSITE_LABEL, Buffer.from([ctx.length]), ctx, createHash("sha512").update(message).digest(),
+    ]);
+    const publicKey = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: keyBytes.subarray(1952).toString("base64url") }, format: "jwk" });
+    return verify(null, representative, publicKey, proofBytes.subarray(3309));
+}
+/** Checks an upload plan from `vaultSignUpload` against `envelope` (and `wrap` on a create) and the module's key. */
+function checkPlan(plan, envelope, wrap, { vaultId, expected, writeKey, keyHash }) {
+    const file = Buffer.from(envelope, "utf8");
+    expect(plan.expected_generation === expected && plan.total_bytes === file.length, "the plan names the write");
+    expect(plan.request_id === JSON.parse(envelope).request_id, "the plan carries the envelope's request id");
+    expect(plan.write_key_sha256 === keyHash, "the plan names the key hash");
+    expect(/^[A-Za-z0-9_-]{4498}$/.test(plan.write_proof), "the proof is a 3,373-byte composite signature");
+    const head = chainHead(file, plan.chunks, wrap === null ? null : Buffer.from(wrap, "utf8"));
+    const message = writeMessage(vaultId, expected, plan.request_id, file.length, JSON.parse(envelope).ciphertext_sha256, head);
+    expect(plan.write_digest === createHash("sha256").update(message).digest("hex"), "write_digest is the SHA-256 of the signed bytes");
+    expect(ed25519HalfHolds(writeKey, message, plan.write_proof), "the proof's Ed25519 half signs the documented message");
+    expect(!ed25519HalfHolds(writeKey, message, plan.write_proof, DELETE_CONTEXT), "under the write context only");
+    expect(!ed25519HalfHolds(writeKey, Buffer.concat([message, Buffer.from([0])]), plan.write_proof), "and nothing else");
 }
 
-/** Whether `proof` verifies under the 32-byte `writeKey` with Node's Ed25519 (both unpadded base64url). */
-function nodeVerifies(writeKey, message, proof) {
-    const key = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: writeKey }, format: "jwk" });
-    return verify(null, message, key, Buffer.from(proof, "base64url"));
+/** The chain vector holds under this independent recomputation (the Rust test checks the same file). */
+function chainVector() {
+    const vector = JSON.parse(readFileSync(new URL("../../../../../contracts/vectors/secrets/write-proof-v2-chain.json", import.meta.url), "utf8"));
+    const file = Buffer.from(vector.file, "utf8");
+    const wrap = Buffer.from(vector.wrap, "utf8");
+    expect(vector.write_context === WRITE_CONTEXT && vector.delete_context === DELETE_CONTEXT, "the vector's contexts");
+    const chunks = vector.chunks.map((chunk, i) => ({ ...chunk, next_link: Buffer.from(vector.next_links_hex[i], "hex").toString("base64url") }));
+    const head = chainHead(file, chunks, wrap);
+    expect(head.toString("hex") === vector.chain_head_hex, "the vector's head");
+    expect(end(file.length, chunks.length, wrap).toString("hex") === vector.end_hex, "the vector's terminator");
+    expect(end(file.length, chunks.length, null).toString("hex") === vector.plain_end_hex, "the vector's plain terminator");
+    expect(vector.generation === vector.expected_generation + 1, "the vector's generations");
+    const message = writeMessage(vector.vault_id, vector.expected_generation, vector.request_id, file.length, vector.ciphertext_sha256_hex, head);
+    expect(message.toString("hex") === vector.message_hex, "the vector's message");
+    expect(createHash("sha256").update(message).digest("hex") === vector.write_digest_hex, "the vector's write_digest");
+    const deleteMessage = Buffer.concat([vaultBytes(vector.vault_id), be(vector.delete_generation, 8)]);
+    expect(deleteMessage.toString("hex") === vector.delete_message_hex, "the vector's delete message");
+    console.log("write-proof chain vector: ok");
+}
+
+/**
+ * The signature vector's short form and the Ed25519 halves of its two proofs hold under Node's own SHA-256 and Ed25519,
+ * over the chain vector's messages. The Rust test the_signature_vector_holds checks the key derivation and both halves.
+ */
+function signatureVector() {
+    const read = (name) => JSON.parse(readFileSync(new URL(`../../../../../contracts/vectors/secrets/${name}`, import.meta.url), "utf8"));
+    const chain = read("write-proof-v2-chain.json");
+    const vector = read("write-proof-v2-signature.json");
+    expect(vector.vault_id === chain.vault_id, "the signature vector signs the chain vector's vault");
+    const keyBytes = Buffer.from(vector.write_key_b64, "base64url");
+    expect(keyBytes.length === 1984, "the vector's key is a 1,984-byte composite key");
+    expect(createHash("sha256").update(keyBytes).digest("hex") === vector.write_key_sha256, "the vector's short form");
+    const message = Buffer.from(chain.message_hex, "hex");
+    const deleteMessage = Buffer.from(chain.delete_message_hex, "hex");
+    expect(ed25519HalfHolds(vector.write_key_b64, message, vector.proof_b64), "the vector's write proof");
+    expect(ed25519HalfHolds(vector.write_key_b64, deleteMessage, vector.delete_proof_b64, DELETE_CONTEXT), "the vector's delete proof");
+    expect(!ed25519HalfHolds(vector.write_key_b64, deleteMessage, vector.delete_proof_b64), "the delete proof under its own context only");
+    console.log("write-proof signature vector: ok");
+}
+
+/**
+ * The initial value of the module's stack pointer: the first mutable i32 global, which the linker sets to the top of
+ * the stack (the stack grows down from it).
+ */
+function stackTop(wasm) {
+    let at = 8;
+    const leb = () => { let value = 0, shift = 0, byte; do { byte = wasm[at++]; value += (byte & 0x7f) * 2 ** shift; shift += 7; } while (byte & 0x80); return value; };
+    while (at < wasm.length) {
+        const id = wasm[at++];
+        const size = leb();
+        const sectionEnd = at + size;
+        if (id === 6) {
+            for (let count = leb(); count > 0; count -= 1) {
+                const type = wasm[at++];
+                const mutable = wasm[at++];
+                const op = wasm[at++];
+                const value = op === 0x41 ? leb() : undefined;
+                while (wasm[at] !== 0x0b) at += 1;
+                at += 1;
+                if (type === 0x7f && mutable === 1 && value !== undefined) return value;
+            }
+        }
+        at = sectionEnd;
+    }
+    throw new Error("check failed: the module has no stack pointer global");
+}
+
+/**
+ * Fills a window of free stack with a pattern, runs `call`, and returns how deep it went and how many bytes it left
+ * behind. The window is the 496 KiB below the top 16 KiB (which hold the export's own frames); the module wipes 256 KiB
+ * below its caller's frame, so anything left in the window under that is a leftover. The stack is 1 MiB, so the window
+ * is stack whatever the memory layout. The call must reach into the window, or the check would prove nothing.
+ */
+function stackAfter(call) {
+    const top = stackTop(bytes);
+    const from = top - (512 << 10);
+    const below = top - (16 << 10);
+    expect(from >= 0, `the stack top is above 512 KiB (top ${top})`);
+    const held = new Uint8Array(memory.buffer);
+    held.fill(0xa5, from, below);
+    call();
+    let deepest = below;
+    let left = 0;
+    for (let i = from; i < below; i += 1) {
+        if (held[i] !== 0xa5) { deepest = Math.min(deepest, i); if (held[i] !== 0) left += 1; }
+    }
+    expect(deepest > from, "the call stayed inside the window");
+    expect(deepest < below, "the call reached into the window, so the check is not vacuous");
+    return { used_below_kib: +((below - deepest) / 1024).toFixed(1), left_bytes: left };
+}
+
+/** Deriving the write key and signing leave nothing on the stack below the wiped area. */
+function stackHygiene() {
+    const session = unlocked("stack");
+    const made = JSON.parse(session.createVault("Stack"));
+    const sealed = session.sealVault(made.vault_id, "stack-1");
+    const wrapText = JSON.stringify(made.wrap);
+    const key = stackAfter(() => session.vaultWriteKey(made.vault_id));
+    const sign = stackAfter(() => session.vaultSignUpload(made.vault_id, sealed, wrapText, 256, 4096));
+    // Time for one scrubbed call that derives the write key and hashes it. The 256 KiB wipe is part of it, so the
+    // log shows what the wipe costs next to the key work.
+    const runs = 200;
+    const started = performance.now();
+    for (let i = 0; i < runs; i += 1) session.vaultWriteKeyHash(made.vault_id);
+    const keyHashMicros = +(((performance.now() - started) * 1000) / runs).toFixed(1);
+    console.log(JSON.stringify({ stack_write_key: key, stack_sign_upload: sign, write_key_hash_us: keyHashMicros }));
+    expect(key.left_bytes === 0, `deriving the write key left ${key.left_bytes} bytes on the stack`);
+    expect(sign.left_bytes === 0, `signing left ${sign.left_bytes} bytes on the stack`);
+    session.free();
+    console.log("stack: ok");
 }
 
 /** Makes, fills, seals and commits a vault, opens it on a second session, edits it, then locks. */
@@ -119,22 +291,27 @@ function flow() {
     expect(!envelope1.includes(first[1].value) && !envelope1.includes("site1"), "the sealed file is ciphertext");
     expect(laptop.vaultGeneration(created.vault_id) === 0, "sealing alone changes nothing");
     const writeKey = laptop.vaultWriteKey(created.vault_id);
-    expect(/^[A-Za-z0-9_-]{43}$/.test(writeKey), "the write key is 32 bytes of base64url");
-    const proof1 = laptop.vaultCreateProof(created.vault_id, envelope1, JSON.stringify(created.wrap));
-    expect(/^[A-Za-z0-9_-]{86}$/.test(proof1), "the write proof is a 64-byte signature");
-    expect(proof1 === laptop.vaultCreateProof(created.vault_id, envelope1, JSON.stringify(created.wrap)), "a proof is deterministic");
-    expect(proof1 !== laptop.vaultWriteProof(created.vault_id, envelope1), "a create proof also binds the wrap");
-    const sealed1 = JSON.parse(envelope1);
-    expect(nodeVerifies(writeKey, proofMessage(created.vault_id, 0, sealed1, JSON.stringify(created.wrap)), proof1), "Node's Ed25519 verifies the create proof");
-    expect(!nodeVerifies(writeKey, proofMessage(created.vault_id, 0, sealed1), proof1), "the create proof is not a plain write proof");
-    expect(nodeVerifies(writeKey, proofMessage(created.vault_id, 0, sealed1), laptop.vaultWriteProof(created.vault_id, envelope1)), "Node's Ed25519 verifies the write proof");
+    expect(/^[A-Za-z0-9_-]{2646}$/.test(writeKey), "the write key is the 1,984-byte composite key in base64url");
+    const keyHash = createHash("sha256").update(Buffer.from(writeKey, "base64url")).digest("hex");
+    expect(laptop.vaultWriteKeyHash(created.vault_id) === keyHash, "the key hash is the SHA-256 of the raw key");
+    const wrapJson = JSON.stringify(created.wrap);
+    refused(() => laptop.vaultSignUpload(created.vault_id, envelope1, "", 256, 4096), "a create without its wrap");
+    refused(() => laptop.vaultSignUpload(created.vault_id, envelope1, wrapJson, 0, 4096), "a zero chunk size");
+    refused(() => laptop.vaultSignUpload(created.vault_id, ` ${envelope1}`, wrapJson, 256, 4096), "the sealed file spelled differently");
+    refused(() => laptop.vaultSignUpload(created.vault_id, envelope1, "corrupt-wrap", 256, 4096), "a wrap that is not one");
+    refused(() => laptop.vaultSignUpload(created.vault_id, envelope1, JSON.stringify({ ...created.wrap, ciphertext: created.wrap.ciphertext.split("").reverse().join("") }), 256, 4096), "a wrap this vault was not created with");
+    const plan1 = JSON.parse(laptop.vaultSignUpload(created.vault_id, envelope1, wrapJson, 256, 4096));
+    checkPlan(plan1, envelope1, wrapJson, { vaultId: created.vault_id, expected: 0, writeKey, keyHash });
+    expect(plan1.write_public_key === writeKey && plan1.chunks[0].len <= 256, "a create sends its key on a small chunk 0");
+    const again = JSON.parse(laptop.vaultSignUpload(created.vault_id, envelope1, wrapJson, 256, 4096));
+    expect(again.chunks.every((chunk, i) => chunk.next_link === plan1.chunks[i].next_link), "the chain is deterministic");
+    expect(again.write_proof !== plan1.write_proof, "the ML-DSA half is hedged, so each proof differs");
     laptop.vaultCommitted(created.vault_id, envelope1);
     expect(laptop.vaultGeneration(created.vault_id) === 1, "the stored file is taken");
     refused(() => laptop.vaultCommitted(created.vault_id, envelope1), "the same file twice");
 
     // A second device opens what is stored, and edits it.
     const phone = unlocked("phone");
-    const wrapJson = JSON.stringify(created.wrap);
     phone.openVault(created.vault_id, wrapJson, envelope1, created.binding, 1);
     expect(phone.revealField(created.vault_id, itemId, "password") === first[1].value, "the second device reads the same value");
     refused(() => phone.openVault(created.vault_id, wrapJson, envelope1, created.binding, 2), "an older file than seen");
@@ -143,11 +320,11 @@ function flow() {
     phone.replaceItem(created.vault_id, itemId, "renamed", JSON.stringify(changed));
     const envelope2 = phone.sealVault(created.vault_id, "req-2");
     expect(phone.vaultWriteKey(created.vault_id) === writeKey, "a second device derives the same write key");
-    const proof2 = phone.vaultWriteProof(created.vault_id, envelope2);
-    expect(proof2 !== proof1, "each write has its own proof");
-    expect(nodeVerifies(writeKey, proofMessage(created.vault_id, 1, JSON.parse(envelope2)), proof2), "Node's Ed25519 verifies the second write's proof");
-    refused(() => phone.vaultWriteProof(created.vault_id, envelope1), "a proof for a file this copy did not seal");
-    refused(() => phone.vaultCreateProof(created.vault_id, envelope2, wrapJson), "a create proof for a stored vault");
+    refused(() => phone.vaultSignUpload(created.vault_id, envelope2, wrapJson, 2048, 4096), "a later write with a wrap");
+    refused(() => phone.vaultSignUpload(created.vault_id, envelope1, "", 2048, 4096), "a file this copy did not seal");
+    const plan2 = JSON.parse(phone.vaultSignUpload(created.vault_id, envelope2, "", 2048, 4096));
+    checkPlan(plan2, envelope2, null, { vaultId: created.vault_id, expected: 1, writeKey, keyHash });
+    expect(plan2.write_public_key === null, "a later write sends no key");
     phone.vaultCommitted(created.vault_id, envelope2);
     const after = JSON.parse(phone.vaultItems(created.vault_id))[0];
     expect(after.name === "renamed" && after.fields.map((field) => field.id).join() === "user,password,pin", "the change is stored");
@@ -190,7 +367,7 @@ function forgetsAfterLock() {
     session.replaceItem(created.vault_id, itemId, "scan.example.com", JSON.stringify([...fields, { id: "pin", key: "PIN", type: "hidden", value: pin }]));
     const sealed = session.sealVault(created.vault_id, "scan-1");
     session.vaultWriteKey(created.vault_id);
-    session.vaultCreateProof(created.vault_id, sealed, JSON.stringify(created.wrap));
+    session.vaultSignUpload(created.vault_id, sealed, JSON.stringify(created.wrap), 256, 4096);
     session.vaultCommitted(created.vault_id, sealed);
     expect(session.revealField(created.vault_id, itemId, "pin") === pin, "reveal after commit");
     const reader = unlocked("scan-reader");
@@ -237,5 +414,8 @@ function bench(count) {
 }
 
 flow();
+chainVector();
+signatureVector();
+stackHygiene();
 forgetsAfterLock();
 if (BENCH > 0) bench(BENCH);
