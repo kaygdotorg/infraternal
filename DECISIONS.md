@@ -8065,3 +8065,177 @@ access (#341 B19).
        infraternal agent on the server's computer, which joins as a device.
      - That agent runs under its own account, as on any device (D436). It
        sees only traffic meant for the server's computer itself.
+
+513. **Removing a device's Secrets role deletes its vault files (owner,
+     2026-12-12 22:35 IST, #830; follows D416 and D497):** asked what
+     happens to the encrypted vault files on a device whose Secrets role
+     is taken away (Q-S3; the built default kept them so that giving the
+     role back restored them), kayg said "no point in keeping those files
+     right? delete on removal".
+     - When a device loses its Secrets role, it deletes the encrypted
+       vault files it stored for that role. It does not keep them for a
+       later re-grant.
+     - Nothing is lost by this alone: every device that opens a vault
+       keeps a full encrypted copy (D497 K2), and the other storing
+       devices keep theirs.
+     - **Supersedes** the built default of keeping the files after the
+       role is removed.
+     - **Rejected.** Keeping the files so that giving the role back
+       restores them.
+
+514. **A device managed over SSH needs the infraternal agent (owner,
+     2026-12-12 23:10 IST, #801 D-M6; follows D449 and D469):** asked
+     whether a machine reached only over SSH should keep working without
+     the infraternal agent, kayg first said "the whole point is that i
+     can access terminals from any device and there's no way to do that
+     without the agent, right?" (22:35 IST), then "yeah this was the plan
+     anyways, agent installation / rolling into the mesh is needed, yes.
+     this is what the add-host flow is also supposed to achieve. adding a
+     device would be the following: → add-host flow → running infraternal
+     up from the device → installing the app from the app store".
+     - A machine opens terminals only once the infraternal agent runs on
+       it and it has joined the mesh. There is no agentless SSH path.
+     - Adding a device is three steps: the Add devices flow (D469 calls
+       hosts devices in user-facing text), then `infraternal up` on the
+       device, then the app from the App Store where the device has one.
+     - **Rejected.** Keeping SSH-only machines as a separate kind of
+       device without the agent.
+
+515. **`infraternal device reset` replaces roster regenesis: owner only,
+     at the console, for 30 minutes (owner, 2026-12-12 23:10 IST and
+     2026-12-13 00:10 IST, #801; follows D201, D498 and D507):** asked
+     about the root command that starts a deployment's roster again
+     (`infraternal server roster regenesis`), kayg said "first of all,
+     roster regenisis is a terrible command name. please use simpler/
+     human-readable words like the rest. I agree with what you said but
+     what about if a normal user (not an admin) loses all of their
+     devices?".
+     - **Name.** The command is `infraternal device reset`, in D201's
+       `infraternal <component> <action>` shape. Shown that name and its
+       plain description, kayg said "yes please think of simplicity like
+       this" (23:20 IST). Its documentation uses plain words; "regenesis"
+       does not appear in user-facing text.
+     - **Who and where.** Only the owner may run it. It opens a
+       30-minute window, and only from the server's console. On console
+       only, kayg said "console yes but since apps are remote, how would
+       they work?" (00:10 IST); no app or browser route opens or extends
+       the window.
+     - **A person who is not an admin and loses their devices**
+       (answered 23:20 IST). With a passkey still in hand, they sign in on
+       a new device and it gets approved: kayg, "good!". With every
+       passkey lost, an admin invites them again, the Secrets that only
+       the lost passkeys could open are gone, and setup offers a second
+       passkey (D510): kayg, "agreed!".
+     - **Rejected.** The name `roster regenesis`.
+
+516. **Making the Secrets lock stricter locks at once (owner, 2026-12-13
+     00:10 IST, #830; follows D503):** asked whether a tab or app that is
+     unlocked should lock right away when the person tightens its unlock
+     preset, kayg chose "Lock right away (Recommended)".
+     - Moving to a stricter preset while unlocked locks Secrets at once.
+       The person unlocks again under the new preset.
+     - This confirms what is built (the presets paper's first clock rule).
+     - **Rejected.** Keeping the session open until the new, shorter idle
+       time runs out.
+
+517. **The owner's own server moves to `kayg.my.infraternal.cloud` and
+     listens on port 443 only (owner, 2026-12-13 00:10 IST, #801; follows
+     D391 and D477):** asked about the install's names and ports, kayg
+     said "why is 7011 and 7443 even important? I thought we only need
+     7443? remember we are going to move to kayg.my.infraternal.cloud on a
+     proxmox vm?".
+     - The owner's install is a hosted-style address,
+       `kayg.my.infraternal.cloud` (D477's naming), on a virtual machine
+       of its own.
+     - It is reachable on port 443 only, TCP and UDP. No other port is
+       opened for it.
+
+518. **Signed web: no waiting, cancel or activation steps (owner,
+     2026-12-12 23:40 IST, #931; amends D508):** the signed-web paper (r8)
+     held every new grant for a waiting period with a cancel window and a
+     separate activation step. After eight strict review rounds, asked
+     whether to drop that machinery (`docs/design/trust-compare.md`, branch
+     `trust-compare`), kayg chose "Drop it (Recommended)".
+     - New grants have no waiting period, no cancel window and no
+       activation step. Adding still needs authenticate (D504).
+     - **Amends D508.** "Signed web pages come sooner" stands, without
+       these steps.
+     - **Rejected.** The waiting-and-cancel design of signed web r1 to r8.
+     - **Still open.** The comparison paper pairs the drop with serving
+       proxied apps under a sibling name by default, instead of under the
+       account's name. That part is not decided here.
+
+519. **The extension comes only from the browser stores and
+     infraternal.com (owner, 2026-12-12 23:40 IST, #931; amends D427 and
+     #784):** asked where the browser extension may be downloaded from,
+     kayg chose "Stores + infraternal.com only (Recommended)".
+     - The extension is installed only from the browsers' stores and from
+       `infraternal.com`.
+     - The server's own copy at `/downloads/` is removed. A server never
+       offers an extension file, so a replaced page cannot point a person
+       at a trojan build.
+     - **Amends D427.** Its 2026-12-11 amendment ("store links only")
+       gains `infraternal.com` as a second source, and its interim line
+       "the ZIP the server offers is the only install path" ends.
+     - **Rejected.** Each server offering its own build (#784).
+     - **Still open.** Whether the Chrome listing is private or unlisted.
+
+520. **A person is all of their keys, and an admin cannot act on another
+     person's devices (owner, 2026-12-12 23:31 IST, #931, #801; follows
+     D491, D504 and D509):** the trust-design questions.
+     - **A person is their set of keys.** Shown a design that tied a
+       person to their first key, kayg asked "why not tie it to all of
+       their passkeys and why only the first key?". A person's identity is
+       every key they hold, not the first one. Losing any one key, the
+       first included, is not losing the person.
+     - **No admin adds or grants on someone else's devices.** Asked
+       whether an admin may add a device to someone else's account, or
+       grant access to it, without that person approving, kayg said
+       "agreed but for all of these questions, please think about it from
+       an enterprise perspective as well that a company needs its
+       employees to have access to al ldevices, would this design work
+       there?". The answer is no: the person approves every change that
+       touches their own devices.
+     - **Every trust question gets an enterprise check.** The same quote
+       is a standing rule: each trust design question is answered for a
+       company as well as for a person.
+     - **Devices decide.** Asked whether devices should check access
+       themselves, kayg said "agreed but wasn't this already in the
+       untrusted server plan?". It was: this is D491 Q3, unchanged.
+     - **Amends D509.** "The account's signing key" there becomes one of
+       the person's keys. The rule that it opens only while approving
+       stands.
+     - **Still open.** Whether a plain browser tab served by the server
+       can be private from the server's admin, and when a person becomes
+       private: kayg said "Decide after revision" (23:31 IST) to both.
+       D508's tab signer stands until they are answered.
+     - **Also open.** Whether admins may grant on company-owned devices
+       (the paper's enterprise answer) is not decided by the "agreed"
+       above, which answered a question about a person's own devices.
+
+521. **Every client holds an approval key with full powers: the Secure
+     Enclave where there is one, a file otherwise, always post-quantum
+     (owner, 2026-12-12 23:40 IST, #931; amends D506):** asked where the
+     approval key lives, with a design that tied it to the Secure
+     Enclave, kayg said "then how does the CLI now have full
+     functionality? i think tying a secure enclave to this is the wrong
+     idea. It should be possible to store keys normally as a file too."
+     Asked about devices with no Secure Enclave, "for example a linux vps
+     that runs the CLI agent", and shown a ladder of key kinds, kayg said
+     "nah this won't work!", then settled it: "secure enclave where
+     available and automatic OR use a file." On file keys, kayg added
+     (23:43 IST): "just make sure that the key is PQC".
+     - **Full powers everywhere.** Every client, the apps, the extension
+       and the CLI on a laptop or a VPS, holds an approval key and can
+       approve anything a person may approve (D506's full functionality,
+       now including approvals).
+     - **Where the key lives.** In the Secure Enclave, chosen
+       automatically, where the device has one. Otherwise in a file.
+     - **Post-quantum.** The key is post-quantum, wherever it lives.
+     - **Amends D506.** "Full functionality in every client" now covers
+       approval keys, including on the CLI.
+     - **Rejected.** Approval keys only in a Secure Enclave; a ladder of
+       key kinds that left servers without approvals.
+     - **Still open.** Whether a Mac without a Secure Enclave keeps the
+       key in the Keychain (D506's A3) or in a file, and whether a file
+       key gets an optional passphrase.
