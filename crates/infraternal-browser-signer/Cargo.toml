@@ -25,9 +25,5 @@ wasm-bindgen = "=0.2.130"
 # Browser entropy (Web Crypto) for the seed and the admin ID.
 getrandom = { version = "0.4", features = ["wasm_js"] }
 
-[dev-dependencies]
-# Pins the anchor this crate encodes to the browser peer's own `roster::Anchor`, byte for byte.
-infraternal-browser-peer.workspace = true
-
 [lints]
 workspace = true

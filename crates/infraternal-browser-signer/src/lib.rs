@@ -29,6 +29,10 @@
 //!   peer's module, and the web app imports them from `packages/browser-peer` instead (one
 //!   import in `apps/tracer/src/roster-genesis.on-demand.ts`). Once merged for good, move the
 //!   file into the peer and delete this crate.
+//!
+//! The test that pins the signer's anchor to the peer's `roster::Anchor` lives in the peer
+//! (`crates/infraternal-browser-peer/tests/signer_anchor.rs`) and compiles `src/signer.rs` from
+//! its path, so it runs unchanged in both layouts and this crate needs no dependency on the peer.
 
 #![forbid(unsafe_code)]
 
@@ -36,43 +40,3 @@
 pub mod signer;
 
 pub use signer::{ANCHOR_BYTES, RosterSigner, SignedGenesis};
-
-/// The anchor this crate encodes is the browser peer's own, byte for byte.
-#[cfg(test)]
-mod anchor_tests {
-    #![allow(clippy::unwrap_used)]
-
-    use super::{ANCHOR_BYTES, SignedGenesis};
-    use infraternal_browser_peer::roster::Anchor;
-    use infraternal_roster::{DeploymentId, Digest, GenesisPin};
-
-    /// A signed genesis's anchor decodes with the peer's `Anchor` to the same genesis at
-    /// generation zero, and the peer encodes that anchor to the same bytes. If either encoding
-    /// changes alone, the tab would keep an anchor its own roster check (and the infraternal
-    /// agent) refuses.
-    #[test]
-    fn the_signer_anchor_is_the_peer_anchor() {
-        let pin = GenesisPin {
-            deployment: DeploymentId([0x21; 32]),
-            digest: Digest([0x43; 64]),
-        };
-        let signed = SignedGenesis {
-            bytes: Vec::new(),
-            pin,
-            set_aside: 0,
-        };
-        let bytes = signed.anchor();
-        assert_eq!(ANCHOR_BYTES, Anchor::BYTES);
-        let decoded = Anchor::from_bytes(&bytes).unwrap();
-        assert_eq!(decoded.genesis, pin);
-        assert_eq!(decoded.floor, 0);
-        assert_eq!(
-            Anchor {
-                genesis: pin,
-                floor: 0
-            }
-            .to_bytes(),
-            bytes
-        );
-    }
-}
