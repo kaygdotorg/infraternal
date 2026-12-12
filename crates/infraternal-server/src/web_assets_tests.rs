@@ -13,6 +13,7 @@ fn fixture() -> (PathBuf, Router) {
         .join(format!("web-assets-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     std::fs::create_dir_all(root.join("fonts/a")).unwrap();
+    std::fs::create_dir_all(root.join("secrets")).unwrap();
     std::fs::create_dir_all(root.join("downloads")).unwrap();
     for (name, bytes) in [
         ("chunk-1234abcd.js", b"identity payload".as_slice()),
@@ -31,6 +32,10 @@ fn fixture() -> (PathBuf, Router) {
             b"fingerprinted font".as_slice(),
         ),
         ("favicon.ico", b"\0\0\x01\0icon".as_slice()),
+        (
+            "secrets/infraternal_secrets_wasm_bg.0a1b2c3d4e.wasm",
+            b"\0asm vault".as_slice(),
+        ),
         (
             "downloads/infraternal-browser-extension-chromium.zip",
             b"PK\x03\x04zip".as_slice(),
@@ -600,6 +605,8 @@ async fn fingerprinted_files_are_immutable_and_look_alikes_are_not() {
         "/main.0123456789.js",
         "/ui.89abcdef01.css",
         "/fonts/a/roman.latin.2468ace135.woff2",
+        // The Secrets vault module's wasm (#830): fingerprinted by the tracer build like the files above.
+        "/secrets/infraternal_secrets_wasm_bg.0a1b2c3d4e.wasm",
     ] {
         let response = get(&app, path, &[]).await;
         assert_eq!(response.status(), 200, "{path}");

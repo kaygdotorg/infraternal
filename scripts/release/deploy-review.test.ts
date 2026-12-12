@@ -55,7 +55,10 @@ with tempfile.TemporaryDirectory(dir=scratch) as temporary:
   await Bun.write(join(process.env.HOME!, ".cache/codex-scratch/deploy-pipeline-review/artifact-admission.log"), stdout + stderr);
   console.log(stdout.trim());
   expect(exit).toBe(0);
-});
+  // The fixture builds the release_key example with cargo before it signs anything. Built already, that takes under a
+  // second; after a checkout that touches the Cargo graph it took 38-46 s on a busy build host, so the default 5 s
+  // test budget failed this check for reasons that have nothing to do with admission.
+}, 600_000);
 
 test("web-only deployment does not record the candidate as the running binary", async () => {
   const child = Bun.spawn(["python3", "-c", `

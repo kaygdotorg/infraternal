@@ -91,12 +91,70 @@ test("a budgeted file that is missing, or there twice, turns the gate red", asyn
   });
 });
 
-test("the shipped budgets name the three modules the tracer builds, each with who loads it", () => {
-  const names = ["ghostty-vt-q6298p4v.wasm", "infraternal_browser_peer_bg-a2dyspaa.wasm", "search/infraternal_search_bg.wasm"];
+test("the shipped budgets name the four modules the tracer builds, each with who loads it", () => {
+  const names = [
+    "ghostty-vt-q6298p4v.wasm", "infraternal_browser_peer_bg-a2dyspaa.wasm", "secrets/infraternal_secrets_wasm_bg.0123456789.wasm",
+    "search/infraternal_search_bg.wasm",
+  ];
   for (const name of names) expect(WASM_BUDGETS.filter((budget) => budget.path.test(name)).length).toBe(1);
-  expect(WASM_BUDGETS.map((budget) => [budget.label, budget.loads])).toEqual([
-    ["terminal engine", "every signed-in user"],
-    ["browser peer", "on demand"],
-    ["search", "on demand"],
+  expect(WASM_BUDGETS.map((budget) => [budget.label, budget.loads, budget.optional === true])).toEqual([
+    ["terminal engine", "every signed-in user", false],
+    ["browser peer", "on demand", false],
+    ["secrets vault", "on demand", true],
+    ["search", "on demand", false],
   ]);
+});
+
+test("the Secrets vault row takes only the content-hashed name secrets-assets.ts writes (#830)", () => {
+  const row = WASM_BUDGETS.find((budget) => budget.label === "secrets vault")!;
+  expect(row.path.test("secrets/infraternal_secrets_wasm_bg.0123456789.wasm")).toBe(true);
+  for (const name of ["secrets/infraternal_secrets_wasm_bg.wasm", "infraternal_secrets_wasm_bg.0123456789.wasm", "secrets/other_bg.0123456789.wasm"]) {
+    expect(row.path.test(name)).toBe(false);
+  }
+});
+
+/** The two test budgets plus an optional one, as a module only some builds carry. */
+const withOptional: WasmBudget[] = [...budgets, { label: "vault", path: /^vault\/vault_bg\.[0-9a-f]{4}\.wasm$/, loads: "on demand", gzip: 300, brotli: 200, optional: true }];
+
+test("an optional budget may match no file: a build without that module passes", async () => {
+  await withDist(within, async (dist) => {
+    const report = await checkWasm(dist, withOptional);
+    expect(report.failures).toEqual([]);
+    expect(report.lines.length).toBe(2);
+  });
+});
+
+test("an optional budget that matches a file holds it to its limits", async () => {
+  await withDist({ ...within, "vault/vault_bg.ab12.wasm": bytes(900), "vault/vault_bg.ab12.wasm.gz": bytes(300), "vault/vault_bg.ab12.wasm.br": bytes(201) }, async (dist) => {
+    expect((await checkWasm(dist, withOptional)).failures).toEqual([
+      "vault/vault_bg.ab12.wasm exceeds its WebAssembly transfer budget (on demand): gzip=300/300 brotli=201/200 bytes",
+    ]);
+  });
+  await withDist({ ...within, "vault/vault_bg.ab12.wasm": bytes(900), "vault/vault_bg.ab12.wasm.gz": bytes(300), "vault/vault_bg.ab12.wasm.br": bytes(200) }, async (dist) => {
+    const report = await checkWasm(dist, withOptional);
+    expect(report.failures).toEqual([]);
+    expect(report.lines).toContain("WebAssembly vault vault/vault_bg.ab12.wasm (on demand): identity=900 gzip=300/300 brotli=200/200 bytes");
+  });
+});
+
+test("an optional budget that matches two files turns the gate red", async () => {
+  await withDist({ ...within, "vault/vault_bg.ab12.wasm": bytes(10), "vault/vault_bg.cd34.wasm": bytes(10) }, async (dist) => {
+    expect((await checkWasm(dist, withOptional)).failures).toEqual([
+      "WebAssembly budget vault matched 2 files: vault/vault_bg.ab12.wasm, vault/vault_bg.cd34.wasm",
+    ]);
+  });
+});
+
+test("the Secrets vault row holds its measured size plus 4 KiB, and a module one byte over fails (#830)", async () => {
+  const row = WASM_BUDGETS.find((budget) => budget.label === "secrets vault")!;
+  expect([row.gzip, row.brotli]).toEqual([376 * 1024, 291 * 1024]);
+  const name = "secrets/infraternal_secrets_wasm_bg.0123456789.wasm";
+  await withDist({ [name]: bytes(10), [`${name}.gz`]: bytes(row.gzip), [`${name}.br`]: bytes(row.brotli) }, async (dist) => {
+    expect((await checkWasm(dist, [row])).failures).toEqual([]);
+  });
+  await withDist({ [name]: bytes(10), [`${name}.gz`]: bytes(row.gzip + 1), [`${name}.br`]: bytes(row.brotli) }, async (dist) => {
+    expect((await checkWasm(dist, [row])).failures).toEqual([
+      `${name} exceeds its WebAssembly transfer budget (on demand): gzip=${row.gzip + 1}/${row.gzip} brotli=${row.brotli}/${row.brotli} bytes`,
+    ]);
+  });
 });

@@ -229,3 +229,137 @@ fn a_retried_stream_commit_reports_unconfirmed_until_flushed() {
     let confirmed = stream_commit();
     assert!(confirmed.idempotent_retry && confirmed.durable);
 }
+
+/// A deleted vault's id stays used: replaying its first file (with the old key and file a relay kept), streaming it
+/// or restoring an old backup of it is refused, also after the node restarts (Neon review of 8ca16b3a4b, P2-4).
+#[test]
+fn a_deleted_vault_cannot_be_created_again() {
+    let node = Fixture::new();
+    let first = node.envelope(1);
+    node.put(&first).expect("first write");
+    node.put(&node.envelope(2)).expect("second write");
+    node.store.tombstone_vault(&node.vault_id).expect("delete");
+    assert_eq!(node.stored_generation(), 0, "the file is gone");
+    assert!(!node.store.envelope_path(&node.vault_id).exists());
+
+    let replayed = node.put(&first);
+    assert!(
+        matches!(replayed, Err(StorageError::Deleted)),
+        "replayed create: {replayed:?}"
+    );
+    let bytes = serde_json::to_vec(&first).expect("serialize");
+    let streamed = VaultWriteStream::open(
+        &node.store,
+        &node.grant(1),
+        &node.vault_id,
+        0,
+        "req-1",
+        bytes.len(),
+        NOW,
+    )
+    .and_then(|mut stream| {
+        stream.write_frame(&bytes, NOW)?;
+        stream.finish(NOW)
+    });
+    assert!(
+        matches!(streamed, Err(StorageError::Deleted)),
+        "streamed create: {streamed:?}"
+    );
+    let restored = node.store.restore_encrypted_backup(&BackupBundle {
+        version: 1,
+        envelopes: vec![first.clone()],
+    });
+    assert!(
+        matches!(restored, Err(StorageError::Deleted)),
+        "restored backup: {restored:?}"
+    );
+    let read = node
+        .authority
+        .issue(
+            "node-crash",
+            &node.vault_id,
+            TransferAction::Read,
+            None,
+            "actor",
+            "req-read",
+            NOW + 60,
+        )
+        .expect("grant");
+    assert!(matches!(
+        node.store.head(&read, &node.vault_id, NOW),
+        Err(StorageError::Deleted)
+    ));
+    assert!(matches!(
+        node.store.get(&read, &node.vault_id, NOW),
+        Err(StorageError::Deleted)
+    ));
+
+    // The mark is on disk, so a restarted node keeps refusing.
+    let restarted = SecretsNodeStore::new(
+        "node-crash",
+        node.store.root_dir().to_path_buf(),
+        node.authority.clone(),
+    );
+    restarted.set_role_enabled(true);
+    let again = restarted.put_conditional(&node.grant(1), 0, &first, NOW);
+    assert!(
+        matches!(again, Err(StorageError::Deleted)),
+        "after restart: {again:?}"
+    );
+    assert_eq!(restarted.vault_count().expect("count"), 0);
+    // Deleting twice is fine, and another vault on the node is untouched.
+    node.store
+        .tombstone_vault(&node.vault_id)
+        .expect("delete again");
+    let other = Fixture {
+        vault_id: VaultId::generate().expect("os random"),
+        ..node
+    };
+    other.put(&other.envelope(1)).expect("another vault");
+}
+
+/// A crash after the tombstone was flushed but before the vault's file was removed leaves both on disk. The tombstone
+/// wins: reads, chunk reads, the vault count and a backup export all treat the vault as deleted, so a deleted vault is
+/// never handed out or carried into a backup (Neon re-review of f1e59325ee, P3-1).
+#[test]
+fn a_tombstone_wins_over_a_file_a_crash_left_behind() {
+    let node = Fixture::new();
+    node.put(&node.envelope(1)).expect("write");
+    // What a crash between the two steps of `tombstone_vault` leaves: the mark, and the file still there.
+    let mark = node
+        .store
+        .root_dir()
+        .join(format!("{}.deleted", node.vault_id.as_str()));
+    fs::write(&mark, b"").expect("tombstone");
+    assert!(node.store.envelope_path(&node.vault_id).exists());
+
+    let read = node
+        .authority
+        .issue(
+            "node-crash",
+            &node.vault_id,
+            TransferAction::Read,
+            None,
+            "actor",
+            "req-read",
+            NOW + 60,
+        )
+        .expect("grant");
+    let head = node.store.head(&read, &node.vault_id, NOW);
+    assert!(matches!(head, Err(StorageError::Deleted)), "head: {head:?}");
+    let get = node.store.get(&read, &node.vault_id, NOW);
+    assert!(matches!(get, Err(StorageError::Deleted)), "get: {get:?}");
+    let chunk = node
+        .store
+        .get_chunk_slice(&read, &node.vault_id, 0, 64, NOW);
+    assert!(
+        matches!(chunk, Err(StorageError::Deleted)),
+        "chunk: {chunk:?}"
+    );
+    assert_eq!(node.store.vault_count().expect("count"), 0);
+    let backup = node.store.export_encrypted_backup().expect("export");
+    assert!(
+        backup.envelopes.is_empty(),
+        "a deleted vault left in a backup"
+    );
+}

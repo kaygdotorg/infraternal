@@ -259,15 +259,17 @@ pub fn validate_request_id(request_id: &str) -> Result<(), EnvelopeError> {
     Ok(())
 }
 
-/// Validates the structure, bounds, and ciphertext digest of an envelope without decrypting it.
+/// Validates every envelope field except the ciphertext itself: the version, a generation of at least 1, the request
+/// id, both SHA-256 hex digests and a canonical 12-byte nonce.
 ///
-/// Storage nodes call this before accepting a write or restoring an encrypted
-/// backup so malformed or corrupted ciphertext is rejected at the boundary.
+/// What passes holds only ASCII letters, digits, `-` and `_`, so these fields can be joined with `|` into signed text
+/// without two envelopes giving the same bytes (the write proofs, `write_proof` with `codec`). It costs no more than
+/// the fields' length; use
+/// [`validate_envelope_structure`] where the ciphertext must also match its digest.
 ///
 /// # Errors
-/// Returns an [`EnvelopeError`] if the version, generation, encoding, size
-/// ceiling, or `ciphertext_sha256` digest is invalid.
-pub fn validate_envelope_structure(envelope: &VaultEnvelope) -> Result<Vec<u8>, EnvelopeError> {
+/// The [`EnvelopeError`] of the first field that is not valid, in the order above.
+pub fn validate_envelope_header(envelope: &VaultEnvelope) -> Result<(), EnvelopeError> {
     if envelope.version != ENVELOPE_VERSION_V1 {
         return Err(EnvelopeError::UnsupportedVersion(envelope.version));
     }
@@ -277,11 +279,23 @@ pub fn validate_envelope_structure(envelope: &VaultEnvelope) -> Result<Vec<u8>, 
     validate_request_id(&envelope.request_id)?;
     validate_sha256_hex(&envelope.account_key_binding, "account_key_binding")?;
     validate_sha256_hex(&envelope.ciphertext_sha256, "ciphertext_sha256")?;
-
     let nonce = decode_canonical_b64(&envelope.nonce, "nonce")?;
     if nonce.len() != NONCE_BYTES {
         return Err(EnvelopeError::InvalidEncoding("nonce"));
     }
+    Ok(())
+}
+
+/// Validates the structure, bounds, and ciphertext digest of an envelope without decrypting it.
+///
+/// Storage nodes call this before accepting a write or restoring an encrypted
+/// backup so malformed or corrupted ciphertext is rejected at the boundary.
+///
+/// # Errors
+/// Returns an [`EnvelopeError`] if the version, generation, encoding, size
+/// ceiling, or `ciphertext_sha256` digest is invalid.
+pub fn validate_envelope_structure(envelope: &VaultEnvelope) -> Result<Vec<u8>, EnvelopeError> {
+    validate_envelope_header(envelope)?;
 
     // Bound base64 length before decoding so a huge input cannot allocate unbounded memory.
     let max_b64_len = MAX_VAULT_CIPHERTEXT_BYTES.div_ceil(3).saturating_mul(4);
@@ -312,9 +326,9 @@ pub fn validate_envelope_structure(envelope: &VaultEnvelope) -> Result<Vec<u8>, 
 /// # Errors
 /// Returns an [`EnvelopeError`] if `generation` is zero, `request_id` is
 /// invalid, `payload` exceeds the size ceiling, or encryption fails.
-// Its callers are the host's vault writers (and tests), so a build without them
-// leaves it out.
-#[cfg(any(feature = "host", test))]
+// Its callers are the vault writers (the host's and the device's vault client)
+// and tests, so a build without the vault codec leaves it out.
+#[cfg(any(feature = "codec", test))]
 pub(crate) fn seal_vault_envelope(
     vault_id: &VaultId,
     generation: u64,

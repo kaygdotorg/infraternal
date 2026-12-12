@@ -42,7 +42,12 @@ This reuses `scripts/package-release`, `.cargo/musl-{cc,ar}.sh` and
 complete immutable bundle in `$CARGO_TARGET_DIR/releases/<version>`. It also
 builds the web app (`scripts/release/web-archive`, which needs `bun`) and packs it
 as `infraternal-web.tar`: the browser app the release's images serve (see
-"Starting the boot pointer" below). New
+"Starting the boot pointer" below). Its web step, `scripts/release/web-build`,
+first builds the Secrets vault module that `scripts/release/feature-sets` expects
+(`release_secrets_wasm_features`) with `scripts/build-secrets-wasm`, so the builder
+also needs the `wasm32-unknown-unknown` Rust target, `wasm-bindgen` at the
+Cargo.lock version and `wasm-opt` (the repository's dev shell has all three). A web
+build without both module files is refused (#830). New
 publication requires both Linux host images, both session images, and the
 notarized Mac CLI and helper bundle before network work begins. Every image is uploaded and included in the signer-generated
 checksums. Public verification still accepts older signed releases without

@@ -18,6 +18,7 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { brotliCompressSync, gzipSync } from "node:zlib";
 import { SEARCH_LOADER_PATH, SEARCH_WASM_PATH } from "./src/search-wire";
 import { FINGERPRINTED_NAME } from "./fingerprint";
+import { SECRETS_LOADER_PATH } from "./secrets-assets";
 import { checkWasm } from "./wasm-budget";
 
 /** The build output folder to measure; `TRACER_DIST`, default `dist`. */
@@ -69,7 +70,8 @@ for (const name of await readdir(dist, { recursive: true })) {
   // app's entry carries a fingerprint too (fingerprint.ts); the workers are named for their role (code loads them by that name)
   // and revalidate with a conditional request.
   const entry = /^main\.[0-9a-f]{10}\.js$/.test(name) || name.endsWith(".worker.js") || name.endsWith(".worker.on-demand.js")
-    || name === SEARCH_LOADER_PATH; // The generated worker binding revalidates under its known name.
+    || name === SEARCH_LOADER_PATH // The generated worker binding revalidates under its known name.
+    || SECRETS_LOADER_PATH.test(name); // The vault module's loader carries a content hash of its own (secrets-assets.ts).
   if (!entry && !/^chunk-[0-9a-z]{8}\.js$/.test(name)) throw new Error(`${name} has no content-hashed chunk name`);
   const identity = (await stat(`${dist}/${name}`)).size;
   const gzip = await stat(`${dist}/${name}.gz`).then((file) => file.size).catch(() => identity);

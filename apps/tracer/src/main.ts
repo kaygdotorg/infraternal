@@ -771,7 +771,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   shellAccount = useShell ? identity.user_id : undefined;
   const scrollbackLimit = mockMode ? testScrollbackLimit(query.get("scrollback")) : undefined;
   let screen: import("./core-screen").CoreScreen | undefined;
-  // Start every signed-in module, the terminal engine and the deferred canvas styles in parallel instead of chaining them (#573).
+  // Start every signed-in module, the terminal's code and the deferred canvas styles in parallel instead of chaining them (#573).
   const coreScreenPromise = import("./core-screen");
   const productShellPromise = useShell ? import("./canvas/product") : undefined;
   const terminalPromise = import("./terminal");
@@ -783,7 +783,10 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
     ? import("./canvas/model/store") : undefined;
   previewSourcesPromise?.catch(() => undefined);
   previewStorePromise?.catch(() => undefined);
-  void terminalPromise.then(({ TerminalClient }) => TerminalClient.warmEngine()).catch(() => undefined);
+  // The single terminal screen shows a terminal at once, so its engine compiles alongside the rest. The shell often opens on
+  // a screen with no terminal (Settings, Mesh); there the first terminal loads the engine itself (TerminalClient.prepareResources),
+  // so a session that never opens one never holds the compiled engine, about 5 MB of the page's memory (#879).
+  if (!useShell) void terminalPromise.then(({ TerminalClient }) => TerminalClient.warmEngine()).catch(() => undefined);
   const font = initialFont(activeUserId);
   const fontPromise = loadFont(font);
   const sansPromise = uiFont === "sans" ? document.fonts.load('450 14px "Geist Sans"') : Promise.resolve();
@@ -839,7 +842,8 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
         },
         ...(identity?.username ? { person: { name: identity.display_name ?? "", username: identity.username } } : {}),
         // Reload/reconnect regressions can select the real server store while retaining preview-only probes.
-        // The preview build has invented vaults to try the Secrets section with; a production build has no source, so no section.
+        // The preview build has invented vaults to try the Secrets section with; a production build that carries the vault
+        // module gets the real source in canvas/product.ts (#830), and any other build has no Secrets section.
         ...(__CLUSTERS_PREVIEW__ && previewSourcesPromise ? await (async () => {
           const [vaults, records] = await previewSourcesPromise;
           const secrets = vaults.createPreviewVaultSource();

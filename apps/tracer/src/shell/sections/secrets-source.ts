@@ -3,9 +3,12 @@
  * What the Secrets section needs from a data source, and nothing more.
  *
  * The section draws vaults, the items in them and one item's fields. It never talks to a server itself. A source says
- * whether this account has vaults at all (`unavailable` hides the section), lists them, and saves an edit. A real source
- * belongs to the Secrets plugin's client, which does not exist yet: today only the preview build has one
- * (`secrets-preview.ts`), so a production build shows no Secrets section and no fake data (owner rule, #691).
+ * whether this account has vaults at all (`unavailable` hides the section), lists them, and saves an edit. The real source
+ * is `secrets-vault-source.ts`, over the vault module and a transport; the preview build has invented vaults
+ * (`secrets-preview.ts`). A build or server that cannot keep vaults shows no Secrets section and no fake data (owner rule, #691).
+ *
+ * The real source keeps secret values (hidden fields, one-time-code setup keys) out of its lists: such a field's `value` is
+ * empty there, and {@link VaultSource.reveal} reads the one value when the section shows, copies or edits it.
  *
  * A field is one of the nine types of D455 (`packages/ui/src/item-field-types.ts`): any item can carry any of them, in the
  * order the person chose.
@@ -24,11 +27,15 @@ export interface VaultItem {
   readonly fields: readonly VaultField[];
 }
 
-/** A vault and its items. `shared` names who else can open it, when anyone can. */
+/**
+ * A vault and its items. `shared` names who else can open it, when anyone can. `problem` says why a vault the account lists
+ * is kept closed (it has no items then, and nothing can be written to it).
+ */
 export interface Vault {
   readonly id: string;
   readonly name: string;
   readonly shared?: string;
+  readonly problem?: string;
   readonly items: readonly VaultItem[];
 }
 
@@ -62,6 +69,17 @@ export interface VaultSource {
    * stamps `changed`. Absent when the vault is read-only.
    */
   createItem?(vaultId: string, item: Omit<VaultItem, "id" | "changed">): Promise<string>;
+  /**
+   * One field's stored value, for a source whose lists leave secret values out. The section calls it only for the item on
+   * screen, when it draws, copies or edits a secret field. Absent when the lists already carry every value.
+   */
+  reveal?(vaultId: string, itemId: string, fieldId: string): string;
+}
+
+/** A refusal whose message is written for the person (COPY rules) and may stand in a toast as it is. */
+export class SecretsMessage extends Error {
+  /** A refusal that says `message` to the person. */
+  constructor(message: string) { super(message); this.name = "SecretsMessage"; }
 }
 
 /** Finds a vault by its id. */

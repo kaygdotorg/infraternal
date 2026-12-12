@@ -12,6 +12,7 @@ import type { BunPlugin, PluginBuilder } from "bun";
 import { docsDatasetPlugin } from "./docs-dataset";
 import { fingerprintAssets, withHashedReferences } from "./fingerprint";
 import { writePrecache } from "./precache";
+import { placeSecretsModule } from "./secrets-assets";
 
 // TRACER_DIST builds elsewhere (a build next to a running preview server must not replace its files).
 const dist = process.env.TRACER_DIST ?? "dist";
@@ -39,6 +40,12 @@ const commit = process.env.INFRATERNAL_BUILD_COMMIT ?? Bun.spawnSync(["git", "re
  */
 const releaseVersion = process.env.INFRATERNAL_RELEASE_VERSION ?? "";
 /**
+ * The Secrets vault module (#830), prebuilt by scripts/build-secrets-wasm, so this build never needs cargo (secrets-assets.ts).
+ * Without a folder the app has no Secrets section; with one, the page learns the two hashed paths and the full SHA-256 of each
+ * through a define below, and runs neither file unless the fetched bytes match (#830, P1-5).
+ */
+const secretsModule = await placeSecretsModule(process.env.TRACER_SECRETS_WASM_DIR || undefined, dist);
+/**
  * The bundler plugins for this build: the docs' dataset transform when the docs ask for it, the browser file loader, and
  * in a production build the plugin that turns every preview-only module (the mockups, the layout review double and the
  * test double's private terminal path) into an empty module, so none of them ships.
@@ -65,7 +72,7 @@ const build = await Bun.build({
   minify: process.env.TRACER_NO_MINIFY === undefined && process.env.TRACER_BUILD_READABLE !== "1",
   target: "browser",
   splitting: true, // the terminal chunk loads after sign-in (see src/main.ts)
-  define: { __CLUSTERS_PREVIEW__: JSON.stringify(clustersPreview), __RECOVERY_UI_MODE__: JSON.stringify(recoveryUiMode), __BUILD_DATE__: JSON.stringify(process.env.INFRATERNAL_BUILD_DATE ?? new Date().toISOString()), __BUILD_COMMIT__: JSON.stringify(/^[0-9a-f]{40}$/.test(commit) ? commit : ""), __RELEASE_VERSION__: JSON.stringify(releaseVersion) },
+  define: { __CLUSTERS_PREVIEW__: JSON.stringify(clustersPreview), __RECOVERY_UI_MODE__: JSON.stringify(recoveryUiMode), __BUILD_DATE__: JSON.stringify(process.env.INFRATERNAL_BUILD_DATE ?? new Date().toISOString()), __BUILD_COMMIT__: JSON.stringify(/^[0-9a-f]{40}$/.test(commit) ? commit : ""), __RELEASE_VERSION__: JSON.stringify(releaseVersion), __SECRETS_MODULE__: JSON.stringify(secretsModule) },
   metafile: true,
   plugins,
 });
@@ -129,6 +136,8 @@ for (const output of build.outputs) {
 }
 // The generated binding is loaded by name from the worker after its first request.
 classes.onDemand.push(SEARCH_LOADER_PATH);
+// The vault module's loader is fetched and checked when Secrets opens, never imported by the bundle (secrets-module.ts).
+if (secretsModule) classes.onDemand.push(secretsModule.loader);
 await Bun.write(`${dist}/chunks.json`, JSON.stringify(classes, null, 1));
 // The first screen's code is fetched in parallel with the page instead of one import level per round trip (entry-preload.ts).
 // A device that has signed in before also gets the code of the screen it is about to open, so the terminal does not wait for the session answer.

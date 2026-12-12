@@ -34,6 +34,10 @@ import type { CanvasStore } from "./model/store";
 import { FORMAT, VERSION, type CanvasDocument } from "./model/schema";
 import type { ConnectionSnapshot } from "../shell/sections/connection";
 import type { HostSetupHandoffs } from "../shell/sections/add-host.on-demand";
+import type { LiveVaultSource } from "../shell/sections/secrets-vault-source";
+
+/** Set by the build: the vault module's files when this build carries one, else null (apps/tracer/secrets-assets.ts). */
+declare const __SECRETS_MODULE__: unknown;
 import type { EncryptedWorkspaceBinding } from "../shell/workspaces";
 import { watchPendingNotice } from "./pending-notice";
 import { mountStartupNotice, startupProblem, watchStartup } from "./startup-notice";
@@ -46,7 +50,10 @@ export interface ProductShellOptions {
   workspace?: EncryptedWorkspaceBinding;
   /** Isolated preview documents never use the production transport. */
   previewStore?: CanvasStore;
-  /** The vaults the Secrets section shows. Only the preview build supplies one today (no client for the Secrets plugin exists yet). */
+  /**
+   * The vaults the Secrets section shows, when the caller has its own (the preview's invented ones). Without it, a build that
+   * carries the vault module uses the real source over this connection (#830); any other build has no Secrets section.
+   */
   secrets?: import("../shell/sections/secrets-source").VaultSource;
   /** Published services and containers: same rule as `secrets`, preview only until the machines report them. */
   publish?: import("../shell/sections/publish.on-demand").PublishSource;
@@ -419,16 +426,29 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
     startHosts();
   });
   let dropStyles: (() => void) | undefined;
+  /** The real Secrets source this page made, if any; disposed with the shell. */
+  let liveSecrets: LiveVaultSource | undefined;
   try {
     const { mountProductShell, loadShellStyles } = await shellModule;
     dropStyles = await loadShellStyles();
     if (options.isCurrent?.() === false) throw new Error("The signed-in screen changed while the shell was loading.");
     const setupHandoffs: HostSetupHandoffs = new Map();
+    // The real Secrets source is built only where the vault module ships; its code and the module load on demand (#830).
+    // The define is tested first: in a build without the module it is `null`, so the whole branch folds away at build time
+    // and the on-demand chunk is never emitted; `options.secrets` (a preview or test source) is a run-time value.
+    liveSecrets = typeof __SECRETS_MODULE__ !== "undefined" && __SECRETS_MODULE__ && !options.secrets
+      ? (await onDemand(() => import("../shell/sections/secrets-live.on-demand"))).createLiveSecrets({
+        accountId: options.accountId,
+        call: (actionId, input) => connection.call(actionId, input),
+        hosts: () => sessions.hosts().map((host) => host.id).filter((id) => id !== "embedded"),
+      })
+      : undefined;
+    const secrets = options.secrets ?? liveSecrets;
     const shell = await mountProductShell({
       core, connection, mesh, peopleAdmin: options.peopleAdmin === true,
       ...(options.person ? { person: options.person } : {}),
       ...(options.workspace ? { workspace: options.workspace } : {}),
-      ...(options.secrets ? { secrets: options.secrets } : {}),
+      ...(secrets ? { secrets } : {}),
       ...(options.publish ? { publish: options.publish } : {}),
       ...(options.containers ? { containers: options.containers } : {}),
       console: { sessions, inventory, authority, appWindows, setupHandoffs, canManageHosts: () => removal.label() !== undefined },
@@ -439,8 +459,10 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
         subscribe(listener) { linkListeners.add(listener); return () => linkListeners.delete(listener); },
       },
     }, options.isCurrent);
-    return { sessions, connection, dispose() { shell.dispose(); dropStyles?.(); release(); } };
+    // Sign-out and an account change dispose the shell, which locks Secrets: the module forgets every key.
+    return { sessions, connection, dispose() { shell.dispose(); liveSecrets?.dispose(); dropStyles?.(); release(); } };
   } catch (error) {
+    liveSecrets?.dispose();
     dropStyles?.();
     release();
     throw error;

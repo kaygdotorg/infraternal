@@ -16,8 +16,16 @@
  *
  * Secrets on screen: a hidden field's value is written into the page only while it is revealed, and then only as the text on
  * screen, never in an attribute (a copy reads it from memory at the press), and a new item starts with
- * every field masked. An open "Show large" or "Show as QR" view closes at once when the list shows another item or is
- * disposed, so nothing secret outlives the page that showed it.
+ * every field masked.
+ *
+ * Secrets in memory: a page whose source keeps secret values out of its lists passes `resolve`, and the list then holds a
+ * secret value only from the moment the person asks for it. Reveal, Copy, Show large, Show as QR and Edit each read the one
+ * value they need; a one-time code reads its setup key each time it makes a code and keeps only the code. Hide, another
+ * item, a lock (the page sets no fields), the tab being hidden (`visibilitychange`, as the QR view covers itself) and the
+ * end of the list drop what was read; a hidden tab masks a revealed edit input again and keeps what was typed. A value that cannot be read is never
+ * stood in for: the action is refused and the page is told (`onRevealFailed`), so an edit never saves an empty string over
+ * a secret it did not read. An open "Show large" or "Show as QR" view closes at once when the list shows another item, when
+ * the tab is hidden, or when the list is disposed, so nothing secret outlives the page that showed it.
  *
  * What wakes up: nothing while idle. A code row watches the 30-second clock (`otp-ring.ts`) only while it is drawn.
  */
@@ -57,6 +65,14 @@ export interface ItemFieldsOptions {
   canRename?: boolean;
   /** What the empty Name field says it will become, for an item that has no name yet. Default: "Name". */
   namePlaceholder?: string;
+  /**
+   * Reads one secret field's stored value (a hidden value or a one-time code's setup key) at the moment an action needs it.
+   * Pass it when the fields given to `set` leave secret values empty; absent, the given values are used as they are. It may
+   * throw: the action is then refused and {@link onRevealFailed} is called.
+   */
+  resolve?(field: ItemField): string;
+  /** A secret value could not be read for an action the person asked for; the page says so (a toast). */
+  onRevealFailed?(field: ItemField): void;
 }
 
 /** A built list of fields. */
@@ -128,6 +144,10 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
   let fields: ItemField[] = [];
   let editing = false;
   const revealed = new Set<string>();
+  /** The values of the revealed hidden fields, read at their Reveal and dropped at Hide: the only secrets kept while reading. */
+  const values = new Map<string, string>();
+  /** The secret values an open edit read at its start, for its inputs; dropped when the edit ends. */
+  let editValues = new Map<string, string>();
   const root = el("div", "ui-kv ui-fields");
   const section = el("div", "ui-kv-section");
   section.setAttribute("role", "group");
@@ -141,6 +161,59 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
 
   const byId = (id: string): ItemField | undefined => fields.find((field) => field.id === id);
   const hiddenOnes = (): ItemField[] => fields.filter((field) => field.type === "hidden");
+
+  /** True when `field`'s value must be read through `resolve`: a secret type, on a page that keeps secrets out of its lists. */
+  const lazy = (field: ItemField): boolean => Boolean(options.resolve) && isSecretType(field.type);
+  /**
+   * The stored value of `field`, read now when it is a secret the list does not hold; undefined when it cannot be read. Unless
+   * `quiet`, a failed read is reported to the page.
+   */
+  const read = (field: ItemField, quiet = false): string | undefined => {
+    if (!lazy(field)) return field.value;
+    try { return options.resolve!(field); } catch {
+      if (!quiet) options.onRevealFailed?.(field);
+      return undefined;
+    }
+  };
+  /** Reveals one hidden field: reads its value and keeps it until Hide. False when the value could not be read. */
+  const reveal = (field: ItemField): boolean => {
+    const value = read(field);
+    if (value === undefined) return false;
+    values.set(field.id, value);
+    revealed.add(field.id);
+    return true;
+  };
+  /** Hides one field or, without an id, every field, and drops what their reveals read. */
+  const hide = (id?: string): void => {
+    if (id === undefined) { revealed.clear(); values.clear(); } else { revealed.delete(id); values.delete(id); }
+  };
+  /**
+   * Forgets every reveal whose field is gone or is no longer a hidden field (#830). Only a hidden field is ever revealed on
+   * the page; a reveal kept past a type change would show a one-time code's setup key in the clear at the next Edit, or
+   * unmask the field the moment it turns hidden again. Call it each time `fields` is replaced.
+   */
+  const forgetStaleReveals = (): void => {
+    for (const id of [...revealed]) if (byId(id)?.type !== "hidden") hide(id);
+  };
+
+  /**
+   * The tab was hidden (another tab, the app switcher, a locked phone): every revealed value is masked again and what its
+   * reveal read is dropped, so a secret is never left in the clear on a page nobody is looking at (#830). No timer: the
+   * browser says when. A plain switch back shows the item masked; nothing locks. An open full-screen view (Show large, Show
+   * as QR) closes first, whatever is revealed: a one-time code's QR view holds its setup key without a page reveal, and
+   * closing is what wipes the view's copy of the value.
+   */
+  const onHidden = (): void => {
+    if (document.visibilityState !== "hidden") return;
+    view?.close(true);
+    if (!revealed.size) return;
+    hide();
+    // Mid-edit the inputs are masked in place, not redrawn: a redraw would put back the stored values over what was typed.
+    if (editing) { for (const editor of editors.values()) if (editor.value instanceof HTMLInputElement && isSecretType(editor.field.type)) editor.value.type = "password"; }
+    else drawRead();
+    options.onState();
+  };
+  document.addEventListener("visibilitychange", onHidden);
 
   // ---- reading ---------------------------------------------------------------------------------------------------------
 
@@ -168,8 +241,8 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
     if (field.type !== "hidden") value.dataset.copy = copyText(field);
     value.setAttribute("aria-description", "Copies to the clipboard");
     if (field.type === "hidden") {
-      const shown = revealed.has(field.id);
-      run.textContent = shown ? field.value : MASK;
+      const shown = revealed.has(field.id) && values.has(field.id);
+      run.textContent = shown ? values.get(field.id)! : MASK;
       run.dataset.mono = shown ? "revealed" : "masked";
       if (!shown) value.setAttribute("aria-label", `${field.key}, hidden`);
     } else if (field.type === "otp") {
@@ -202,11 +275,16 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
     return row;
   };
 
-  /** Writes the live code into every one-time-code row, at a new period. A row redrawn meanwhile is skipped. */
+  /**
+   * Writes the live code into every one-time-code row, at a new period. A row redrawn meanwhile is skipped. The setup key is
+   * read for this one code and not kept; a key that cannot be read shows a dash (quietly: the clock is not an action).
+   */
   const renewCodes = (): void => {
     const now = Date.now();
     for (const { ring, code, cell, field } of rings) {
-      void totpCode(field.value, now).then((made) => {
+      const key = read(field, true);
+      if (key === undefined) { code.textContent = spacedCode(undefined); cell.dataset.copy = ""; continue; }
+      void totpCode(key, now).then((made) => {
         if (!code.isConnected) return;
         code.textContent = spacedCode(made);
         cell.dataset.copy = copyText(field, made ?? "");
@@ -246,15 +324,27 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
   const open = (field: ItemField, mode: "large" | "qr", opener: HTMLElement, source: "pointer" | "keyboard"): void => {
     view?.close(true);
     const shared = field.type === "hidden";
+    // The view's own copy of the field. A hidden value comes in only at a reveal (the page's, or the view's cover); a code's
+    // setup key is read now, since the view shows its live code at once.
+    const shown: ItemField = { ...field, value: "" };
+    if (shared && revealed.has(field.id) && values.has(field.id)) shown.value = values.get(field.id)!;
+    else if (!shared) {
+      const value = read(field);
+      if (value === undefined) return;
+      shown.value = value;
+    }
     const opened: FieldView = openFieldView({
-      stage, field, item, mode, opener, source,
+      stage, field: shown, item, mode, opener, source,
       revealed: shared && revealed.has(field.id),
       reveal: () => {
         if (!shared) return true;
-        revealed.add(field.id); repaintRow(field.id); options.onState(); return true;
+        if (!reveal(field)) return false;
+        shown.value = values.get(field.id)!;
+        repaintRow(field.id); options.onState(); return true;
       },
-      qrText: () => qrText(field, item),
-      onClosed: () => { if (view === opened) view = undefined; },
+      qrText: () => qrText(shown, item),
+      // The view's copy of the value goes with the view.
+      onClosed: () => { shown.value = ""; if (view === opened) view = undefined; },
     });
     view = opened;
   };
@@ -270,11 +360,18 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
       if (save) list.push({ id: "save-file", label: "Save file…", icon: ICON.save, run: () => save(field) });
     } else {
       // A code copies the code on screen (the cell's own copy text), never its setup key.
-      list.push({ id: "copy", label: field.type === "otp" ? "Copy code" : "Copy", icon: ICON.copy, run: () => { void copyTextInPlace(cell, field.type === "otp" ? cell.dataset.copy ?? "" : copyText(field), false); } });
+      list.push({ id: "copy", label: field.type === "otp" ? "Copy code" : "Copy", icon: ICON.copy, run: () => {
+        // A hidden value is read at the press and handed to the clipboard, never kept.
+        const text = field.type === "otp" ? cell.dataset.copy ?? "" : read(field);
+        if (text !== undefined) void copyTextInPlace(cell, field.type === "otp" ? text : copyText({ ...field, value: text }), false);
+      } });
     }
     if (field.type === "hidden") {
       const on = revealed.has(field.id);
-      list.push({ id: "reveal", label: on ? "Hide" : "Reveal", icon: ICON.eye, run: () => { if (on) revealed.delete(field.id); else revealed.add(field.id); repaintRow(field.id); options.onState(); } });
+      list.push({ id: "reveal", label: on ? "Hide" : "Reveal", icon: ICON.eye, run: () => {
+        if (on) hide(field.id); else if (!reveal(field)) return;
+        repaintRow(field.id); options.onState();
+      } });
     }
     if (hasCharacters(field.type)) {
       list.push(
@@ -287,7 +384,11 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
       {
         id: "delete", label: "Delete field…", icon: TRASH, danger: true,
         confirm: { title: `Delete ${field.key}?`, question: "Delete field?", shortQuestion: "Delete?", effect: `${field.key} leaves this item. The old version stays in the history.`, confirmLabel: "Delete" },
-        run: () => { options.deleteField(fields.filter((entry) => entry.id !== field.id)); },
+        run: () => {
+          // The rest of the item is stored as it is, so every other secret is read first; one that cannot be read stops the delete.
+          const rest = complete(fields.filter((entry) => entry.id !== field.id));
+          if (rest) options.deleteField(rest);
+        },
       },
     );
     return list;
@@ -308,11 +409,24 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
     event.stopPropagation();
     menu?.open(row, event.detail === 0 ? "keyboard" : "pointer");
   });
-  /** The copy text of a hidden field's value cell, read from the fields in memory; undefined for every other cell. */
-  const hiddenCopyOf = (cell: HTMLElement): string | undefined => {
+  /**
+   * The copy text of a hidden field's value cell, read at the press; undefined for every other cell, and null (nothing to copy,
+   * say so) when the value cannot be read.
+   */
+  const hiddenCopyOf = (cell: HTMLElement): string | null | undefined => {
     if (!cell.classList.contains("ui-kv-value")) return undefined;
     const field = byId(cell.closest<HTMLElement>(".ui-field")?.dataset.id ?? "");
-    return field?.type === "hidden" ? field.value : undefined;
+    return field?.type === "hidden" ? read(field) ?? null : undefined;
+  };
+  /** `list` with every secret value read, for a save of the whole item; undefined when one cannot be read. */
+  const complete = (list: readonly ItemField[]): ItemField[] | undefined => {
+    const out: ItemField[] = [];
+    for (const field of list) {
+      const value = read(field);
+      if (value === undefined) return undefined;
+      out.push({ ...field, value });
+    }
+    return out;
   };
   // The shared copy gesture of every value: a click on desktop, a double tap on touch, Enter on a focused cell.
   const copyGesture = installCopyCells(root, () => undefined, hiddenCopyOf);
@@ -349,7 +463,7 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
       if (field.type === "phone") input.inputMode = "tel";
       if (field.type === "email") input.inputMode = "email";
     }
-    input.value = field.value;
+    input.value = editValues.get(field.id) ?? field.value;
     input.autocomplete = "off";
     input.spellcheck = false;
     input.setAttribute("autocapitalize", "off");
@@ -529,6 +643,16 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
 
   function startEdit(focusId?: string): void {
     if (editing) return;
+    // An edit stores every field, so it reads every secret first; one that cannot be read refuses the edit rather than offer
+    // an empty input that would be saved over the stored value.
+    const got = new Map<string, string>();
+    for (const field of fields) {
+      if (!lazy(field)) continue;
+      const value = read(field);
+      if (value === undefined) return;
+      got.set(field.id, value);
+    }
+    editValues = got;
     editing = true;
     beforeEdit = fields.slice();
     menu?.close();
@@ -564,12 +688,16 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
     editing = false;
     delete root.dataset.editing;
     if (result) {
-      fields = result;
-      for (const id of [...revealed]) if (!byId(id)) revealed.delete(id);
+      // The list keeps no secret it does not show: a revealed field takes its new value, the rest go back to empty.
+      // Only a hidden field keeps a reveal: a one-time code's setup key is never held here.
+      for (const field of result) if (field.type === "hidden" && lazy(field) && revealed.has(field.id)) values.set(field.id, field.value);
+      fields = result.map((field) => (lazy(field) ? { ...field, value: "" } : field));
+      forgetStaleReveals();
     } else fields = beforeEdit;
     // The edit's copy of the old values is done with either way: a saved edit must not keep the values it replaced.
     beforeEdit = [];
     editors = new Map();
+    editValues = new Map();
     drawRead();
     options.onState();
     return result;
@@ -659,16 +787,18 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
       item = meta.item;
       if (meta.key !== itemKey) {
         // The edit ends here too, and forgets its copy of the old fields and its inputs: nothing of the last item is kept.
-        itemKey = meta.key; revealed.clear(); editing = false; beforeEdit = []; editors = new Map(); delete root.dataset.editing;
+        itemKey = meta.key; hide(); editing = false; beforeEdit = []; editors = new Map(); editValues = new Map(); delete root.dataset.editing;
         view?.close(true); menu?.close(); closeAdder();
       }
       else if (editing) return;
+      // The same item, written again (by this page or another device): a field may have changed type under its reveal.
       fields = next.map((field) => ({ ...field }));
+      forgetStaleReveals();
       drawRead();
     },
     setRevealed(on) {
       // Hide forgets every reveal, not only the hidden fields listed now: nothing stays revealed that the page cannot show.
-      if (on) for (const field of hiddenOnes()) revealed.add(field.id); else revealed.clear();
+      if (on) { for (const field of hiddenOnes()) if (!revealed.has(field.id) && !reveal(field)) break; } else hide();
       if (editing) drawEdit(); else drawRead();
     },
     startEdit,
@@ -677,6 +807,7 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
     stopEdit,
     addField,
     dispose() {
+      document.removeEventListener("visibilitychange", onHidden);
       view?.close(true);
       stopClock?.();
       copyGesture();
@@ -688,7 +819,8 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
       editors = new Map();
       fields = [];
       rings = [];
-      revealed.clear();
+      hide();
+      editValues = new Map();
       item = "";
       stopClock = undefined;
       root.remove();

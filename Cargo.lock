@@ -2772,6 +2772,7 @@ dependencies = [
  "base16ct",
  "base64 0.23.1",
  "bytes",
+ "ed25519-dalek",
  "getrandom 0.4.3",
  "hkdf",
  "hmac",

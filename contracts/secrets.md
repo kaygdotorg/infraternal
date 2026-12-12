@@ -1,11 +1,21 @@
-<!-- Public Secrets plugin, encrypted vault envelope, and explicit Secrets node storage contract (#609, D404, D405). -->
+<!-- Public Secrets plugin, encrypted vault envelope, and explicit Secrets node storage contract (#609, #830, D404, D405, D491). -->
 # Contract: Secrets plugin and explicit node storage
 
 Status: Slice 1 contract for #609. Follows [contracts/plugin.md](plugin.md) and [contracts/keywrap.md](keywrap.md).
 
+The host side of the owner calls (the agent wiring and host files in section 1, the owner actions of section 4a and their rows in section 8) is specified here ahead of its code: the web client is built against it, and the host code lands with the owner relay, after PQ/hybrid write proofs (#830, #903, D434). Until then a host answers none of these calls and the web app shows no Secrets section.
+
 ## 1. Security boundary and explicit storage placement
 
-Secrets is a compiled-in plugin (`id = "secrets"`, crate `infraternal-plugin-secrets`) wired into the static CLI action registry (`crates/infraternal/src/cli/actions.rs`). Wiring `DESCRIPTOR` into `crates/infraternal-agent/src/plugins.rs` happens when node runtime transport is connected in the next slice task.
+Secrets is a compiled-in plugin (`id = "secrets"`, crate `infraternal-plugin-secrets`) wired into the static CLI action registry (`crates/infraternal/src/cli/actions.rs`) and, with the infraternal agent's `secrets` feature (on through the CLI's `plugin-secrets`), into the agent's plugin registry (`crates/infraternal-agent/src/plugins.rs`, #830). The agent registers the plugin only when it has a state folder, and `DESCRIPTOR` is in the agent's descriptor list so the server authorises its node actions. The server's relay to a host's plugin (`host.node(id).call(...)`) is not built yet.
+
+### Files a Secrets host keeps (`<state>/secrets/`, `0700`)
+
+| Path | Content |
+| --- | --- |
+| `authority.key` | The host's own 32-byte `TransferAuthority` secret, `0600`. Drawn from the operating system on first start, staged with `O_EXCL`, and published under its final name with an exclusive link, so it is never overwritten; read back on every later start. A file that is not a private regular file of exactly 32 bytes is refused, not replaced; Secrets is then left out of that agent and the log names only the error kind. Never logged, never in argv; the server never holds it (D491). |
+| `role-enabled` | Empty marker: the owner switched the `secrets` role on. Written by temp file and rename, removed when switched off. The agent has no other per-host store for a component switch. |
+| `vaults/` | The vault store: `<vault_id>.env.json` envelopes and `<vault_id>.wkey` write keys (section 4a). Created on the first write. |
 
 - **Explicit Secrets role.** Vault files live only on nodes explicitly marked with the `secrets` role (`default_enabled: false`). A node without the `secrets` role enabled refuses every vault read, write, metadata, or restore call without creating storage directories or files.
 - **No default server placement.** The infraternal server has no default vault storage. It routes authorised transfers and stores access/wrap metadata only. It receives only ciphertext envelopes and cannot derive or grant itself a decryption key.
@@ -65,7 +75,7 @@ A client never replaces the stored copy with a file it cannot read back. Every w
 
 ## 4. Transfer authorisation (`TransferGrant`)
 
-Every read, head, or write request to a Secrets node carries a short-lived `TransferGrant` signed by the deployment/server authority using HMAC-SHA256 (`SHA256` tag over a canonical domain-separated payload):
+Every read, head, or write the node's store performs is checked against a short-lived `TransferGrant`, HMAC-SHA256 (`SHA256` tag over a canonical domain-separated payload). The key is the host's own `authority.key` (section 1); no other party holds it, so a grant is minted on the host itself, for an owner call (section 4a):
 
 | Field | Meaning |
 | --- | --- |
@@ -82,6 +92,47 @@ Before touching disk, the Secrets node MUST verify:
 1. Its own `secrets` node role is enabled (`RoleDisabled` otherwise).
 2. `grant.node_id == self.node_id`, `grant.vault_id == request.vault_id`, `grant.action` matches the operation, `now <= grant.expires_at`, and the HMAC signature is valid in constant time (`Unauthorized` otherwise).
 
+## 4a. Owner calls and vault write proofs (#830, Q6)
+
+Q6 on #830 asked what lets a host trust a vault call when the server is untrusted for authority (D491). The owner's answer (owner, 2026-12-09: "both awesome proposals"): **reads** are routed owner calls, **writes** carry a per-vault write proof.
+
+**Owner calls.** `secrets.vault.owner_list`, `owner_head`, `owner_get_chunk` and `owner_put_chunk` carry no grant. They reach the host through the infraternal agent's authenticated link after the server checked the caller's permission, as every node action does. The host mints a grant for actor `owner` (node ID `local`, valid 120 s) and runs the same grant-checked store paths, so the role, binding, generation and request ID checks stay in one place. The minting sits behind the `OwnerAuthority` trait (`crates/plugins/secrets/src/owner.rs`). A server that calls the read actions itself gets only ciphertext it cannot open.
+
+**Write key.** The client derives `seed = HKDF-SHA256(ikm = vault key, salt = empty, info = "infraternal/secrets/write-key/v1|" || vault_id)` and the Ed25519 key of that seed. The host only ever sees the 32-byte public key. Keys and signatures travel as unpadded base64url. The shared code is `crates/plugins/secrets/src/write_proof.rs`.
+
+**Signed write message** (UTF-8):
+
+`"infraternal/secrets/write/v1|" || vault_id || "|" || expected_generation || "|" || envelope.generation || "|" || envelope.account_key_binding || "|" || envelope.nonce || "|" || envelope.ciphertext_sha256 || "|" || envelope.request_id`
+
+with both generations in decimal. `expected_generation` is the generation the writer replaces, `0` for a create.
+
+**`owner_put_chunk`** carries `write_proof` on every chunk (the final chunk's is checked) and, on a create only, `write_public_key`. Under the store's write lock, before anything is written, the host checks in this order:
+
+1. the minted grant (node, vault, action, `expected_generation`, request ID);
+2. the envelope structure, which includes `SHA-256(decoded ciphertext) == ciphertext_sha256` (`validate_envelope_structure`), so the signed digest covers the bytes stored;
+3. `envelope.generation == expected_generation + 1`, `envelope.vault_id` and `envelope.request_id` equal the request's;
+4. the key rules and the proof:
+   - no vault yet: the request must carry `write_public_key`, and the proof must verify with it; the key is stored with the vault. The final chunk must also carry `wrap` (the vault's `VaultKeyWrap` JSON, ciphertext under the account key, at most 2,048 bytes), and the proof must sign `create_proof_message`: the write message above for generation `0`, then `"|"`, then the lowercase hex SHA-256 of the exact wrap bytes. The host hashes the wrap it received and will store, so a swapped wrap fails the proof; there is no separate digest field. The wrap is stored with the vault;
+   - an existing vault: `wrap` is refused and the proof signs the plain write message (re-wrapping, with a proof over `"infraternal/secrets/wrap/v1|" || vault_id || "|" || wrap_sha256`, is not built yet);
+   - an existing vault: the request must not carry a key (a key is never replaced), and the proof must verify against the stored key;
+   - the same create or write sent again after a lost reply (the stored envelope equals the one sent, the same key) verifies and returns the earlier receipt;
+   - a second create of an existing vault, a create without a key, and a write to a vault with no stored key are refused.
+5. Only then the generation (`StaleGeneration` otherwise, section 5).
+
+Every refusal is the same generic error. A proof binds both generations, the request ID and the ciphertext digest, so it cannot be replayed onto another write.
+
+**Key storage.** `<vault_id>.wkey`, 32 raw bytes, and `<vault_id>.wrap`, the wrap bytes, both `0600`, written by temp file and rename before the first envelope. The envelope's rename is what makes the vault exist, so a crash in between leaves unused files that the next create replaces.
+
+**Request size.** A request carrying a 2 KiB wrap cannot also carry a full 4 KiB chunk within 8 KiB, so only the final chunk carries the wrap and a client sends a create in chunks of at most 2 KiB.
+
+**Paths without a proof.** The grant-only paths (`put_chunk` with a grant, write streams, backup restore) refuse a vault that has a write key. Backups export envelopes only, without write keys; restoring a proven vault onto a fresh host is not designed yet.
+
+**`owner_head`** returns `{vault_id, generation, ciphertext_sha256, write_public_key, wrap}`, the key as unpadded base64url or `null` and the wrap as its JSON text or `null`, so a device can refuse a vault another party (a relay racing the first write) created.
+
+**`owner_list`** is the account's vault list for this host: `{after}` (optional cursor) returns `{vaults: [{vault_id, generation, size, write_public_key, wrap}], next}` in vault ID order. A page holds the entries that fit about 7.9 KiB; `next` is the cursor for the following page and `null` on the last.
+
+**Delete.** A delete must carry a proof over `"infraternal/secrets/delete/v1|" || vault_id || "|" || generation`. No delete path exists yet.
+
 ## 5. Conditional writes, atomicity, and retries
 
 1. **Serialized per-vault writes.** Concurrent writes to the same `vault_id` serialize under a storage lock.
@@ -92,6 +143,7 @@ Before touching disk, the Secrets node MUST verify:
    - Otherwise: refuse with `StaleGeneration { current: current_generation }` without modifying disk.
 4. **Durability.** An error means the stored file is unchanged. A receipt means the new file is in place; its `durable` field is `false` when flushing the vault directory (or, on the first write, its new parent directories) failed, so a power loss may bring back the previous generation. Sending the same envelope again flushes and confirms. A restore reports such vaults as `unconfirmed_vaults`.
 5. **Leftovers.** Enabling the role removes temp files a crash left behind (`.vault_*.tmp` and unowned `.stream.*.tmp`).
+6. **Deleted vaults stay deleted.** Deleting a vault writes a tombstone, `<vault_id>.deleted` (`0600`, flushed with its directory), and only then removes `<vault_id>.env.json`. A tombstoned `vault_id` is never stored again: every conditional write, stream commit and restore of it fails with `Deleted`, and `head` and `get` answer `Deleted` instead of "generation 0" or "not found". Without this, a relay that kept a vault's first file and its create proof could replay them after the delete and bring the vault back with its old key and contents. A tombstone is never removed; it holds no data, only the id. The delete action itself (authorised by the owner's delete proof, `infraternal/secrets/delete/v1|<vault_id>|<generation>`) is not built yet; it calls the store's tombstone hook once it is. A backup bundle carries no tombstones, so restoring a bundle onto a different node can bring back a vault deleted after the bundle was taken; restoring onto the node that deleted it cannot.
 
 ## 6. Client verification on download
 
@@ -109,7 +161,7 @@ Before decrypting or exposing any vault data, the client MUST verify all of the 
 - **Restore:** Importing a backup bundle onto a target node requires:
   1. Target node has the `secrets` role enabled (`RoleDisabled` otherwise).
   2. Every envelope in the bundle passes structural and `ciphertext_sha256` verification before any file is committed.
-  3. Restore refuses to overwrite an existing local vault whose generation is strictly higher than the backup's generation (`StaleGeneration`).
+  3. Restore refuses to overwrite an existing local vault whose generation is strictly higher than the backup's generation (`StaleGeneration`), and refuses any vault this node deleted (`Deleted`, §5.6).
   4. Each restored envelope is written atomically (`0600` temp file + `sync_all()` + `rename()`), preserving its exact `vault_id`, `generation`, and ciphertext so clients verify and resume cleanly.
 
 ## 8. Plugin descriptor, streams, and actions
@@ -121,7 +173,14 @@ Before decrypting or exposing any vault data, the client MUST verify all of the 
 - `secrets.vault.open_read_stream` (read, opens `secrets.vault.read_stream`): verifies a `read` grant and read caps (4 streams per actor, 32 total, 30 s idle and 120 s lifetime, both bounded by `grant.expires_at`, role checked on every frame; expiry and role disable close the file), pins one open file descriptor to the committed vault snapshot (snapshot-isolated against concurrent atomic renames), returns `{ vault_id, generation, total_bytes }`, and streams the envelope in 64 KiB raw binary frames.
 - `secrets.vault.open_write_stream` (write, opens `secrets.vault.write_stream`): verifies a `write` grant and staging caps (2 streams / 22 MiB per actor, 16 streams / 32 MiB total, the byte caps shared with `put_chunk`; 30 s idle and 120 s lifetime bounded by `grant.expires_at`), streams 64 KiB raw binary frames into a private `O_EXCL` (`0600`) staging file, and commits atomically on finish (deleting the temp file on drop, expiry or role disable).
 - `secrets.vault.get_chunk` (read, fallback): downloads one bounded chunk (`<= 4 KiB` raw envelope JSON bytes, base64url-encoded) for an authorised `read` grant, keeping every action request and reply strictly within `PluginRegistry`'s 8 KiB `MAX_ACTION_BYTES` limit.
-- `secrets.vault.put_chunk` (write, fallback): uploads one sequential bounded chunk (`<= 4 KiB` raw envelope JSON bytes) for an authorised `write` grant and commits the conditional write atomically on the final chunk, keeping every action request and reply strictly within `MAX_ACTION_BYTES` (8 KiB).
+- `secrets.vault.put_chunk` (write, fallback): uploads one sequential bounded chunk (`<= 4 KiB` raw envelope JSON bytes) for an authorised `write` grant and commits the conditional write atomically on the final chunk, keeping every action request and reply strictly within `MAX_ACTION_BYTES` (8 KiB). Refused for a vault that has a write key.
+- `secrets.role.set` (write, `secrets.manage`, no API scope, fresh passkey per run as D333 asks of role setup): `{enabled}` switches the role and records the choice in `role-enabled`; replies like `secrets.role.status`.
+- `secrets.vault.owner_list` (read): one page of the host's vaults (section 4a).
+- `secrets.vault.owner_head` (read): section 4a.
+- `secrets.vault.owner_get_chunk` (read): `{vault_id, offset, max_bytes}`; the reply is that of `get_chunk`.
+- `secrets.vault.owner_put_chunk` (write): the `put_chunk` fields without `grant`, plus `write_proof` and, on a create, `write_public_key` and `wrap` (section 4a); the reply is that of `put_chunk`.
+
+The stream lanes (`open_read_stream`, `open_write_stream`) are not bound to the node transport yet; vaults move through the chunked actions (about 40 KB at 500 items).
 
 ## 9. Personal vault unlock
 

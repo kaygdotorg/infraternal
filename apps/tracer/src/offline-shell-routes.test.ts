@@ -35,7 +35,7 @@ test("the server's interfaces, other origins, writes, queries and unlisted files
 });
 
 test("hashed names are the three shapes the server caches for good", () => {
-  for (const path of ["/chunk-ab12CD34.js", "/ghostty-vt-q6298p4v.wasm", "/main.0123456789.js", "/fonts/maple/roman.0123abcdef.woff2", "/ui.3fa9c01b7e.css"]) expect(hashedName(path)).toBe(true);
+  for (const path of ["/chunk-ab12CD34.js", "/ghostty-vt-q6298p4v.wasm", "/main.0123456789.js", "/fonts/maple/roman.0123abcdef.woff2", "/ui.3fa9c01b7e.css", "/secrets/infraternal_secrets_wasm_bg.0a1b2c3d4e.wasm"]) expect(hashedName(path)).toBe(true);
   for (const path of ["/account.css", "/offline.worker.js", "/chunk-short.js", "/main.0123456789.json", "/fonts/a.woff2", "/x/chunk-ab12CD34.js"]) expect(hashedName(path)).toBe(false);
 });
 

@@ -130,7 +130,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   const [
     { mountShellAppearance }, { mountShellBackdrop },
     { addHostTarget, registerAddHosts }, { consoleNavigation, registerConsole },
-    { meshNavigation, registerMesh }, { registerSecrets, secretsNavigation }, { registerPublish }, { registerContainers }, { mountQuickTerminal, paletteAnchor }, { registerSettings }, { mountShellPhone, mountSlideOver }, { mountShellStrip },
+    { meshNavigation, registerMesh }, { leaveHiddenSecrets, registerSecrets, secretsNavigation }, { registerPublish }, { registerContainers }, { mountQuickTerminal, paletteAnchor }, { registerSettings }, { mountShellPhone, mountSlideOver }, { mountShellStrip },
   ] = await loadSections();
   if (isCurrent?.() === false) throw new Error("The signed-in screen changed while the shell was loading.");
   const { core, connection, mesh } = services;
@@ -299,6 +299,17 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     setOverlayActive: mounted.setOverlayActive, refreshNavigation,
     insert: mounted.insert, focused: mounted.focused, tile: mounted.tile, dragCard: mounted.dragCard,
   }, services.console);
+  /**
+   * A person left in the Secrets section when its source is unavailable (a link, a restored layout, or the source changing)
+   * is taken to the default section (leaveHiddenSecrets). Checked on both sides: the source changing, and the shell moving
+   * to `#/secrets` later; and once now, for a source that was already unavailable when the shell mounted.
+   */
+  const leaveSecretsWhenHidden = (): (() => void)[] => {
+    if (!services.secrets) return [];
+    const check = leaveHiddenSecrets(mounted, services.secrets);
+    check();
+    return [services.secrets.onChange(check), mounted.onChange(check)];
+  };
   const offNavigation = [
     services.console.sessions.onChange(refreshNavigation),
     // An open palette shows the hosts as they change (a host that was removed, or came online).
@@ -306,6 +317,9 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     services.console.inventory.onChange(refreshNavigation),
     mesh.onChange(refreshNavigation),
     services.console.appWindows?.onChange(refreshNavigation),
+    // The Secrets entry shows or hides with its source (secretsVisibility), and its vault rows follow the source's list.
+    services.secrets?.onChange(refreshNavigation),
+    ...leaveSecretsWhenHidden(),
   ];
   /**
    * The palette's box is read while it is open, for the card that grows out of it once it has closed. A pick made with a

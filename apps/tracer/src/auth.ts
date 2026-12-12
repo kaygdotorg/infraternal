@@ -55,7 +55,8 @@ export interface Wrap {
   ciphertext: string;
 }
 
-interface StoredWrap {
+/** One stored key wrap of the signed-in account, as `/auth/wraps` returns it; the Secrets unlock reads the passkey ones too. */
+export interface StoredWrap {
   kind: string;
   key_id: string;
   wrap: Wrap;
@@ -1098,8 +1099,8 @@ function credentialOutputs(credential: PublicKeyCredential): CredentialOutputs {
   return credential.getClientExtensionResults() as CredentialOutputs;
 }
 
-/** The 32-byte PRF output of a passkey answer, or `undefined` when it gave none. A wrong-length output is zeroed and reported as a sign-in error; the bytes are never logged. */
-function prfFrom(credential: PublicKeyCredential): Uint8Array | undefined {
+/** The 32-byte PRF output of a passkey answer, or `undefined` when it gave none. A wrong-length output is zeroed and reported as a sign-in error; the bytes are never logged. Callers zero it. */
+export function prfFrom(credential: PublicKeyCredential): Uint8Array | undefined {
   const outputs = credentialOutputs(credential).prf?.results;
   const first = outputs?.first;
   let result: Uint8Array | undefined;
@@ -1237,7 +1238,7 @@ async function deriveWrappingKey(ikm: Uint8Array, salt: Uint8Array, info: Uint8A
 }
 
 /** Copy at the WebAuthn boundary so views preserve offsets and extension arrays cannot coerce bytes. */
-function copyBytes(input: unknown, field: string): Uint8Array {
+export function copyBytes(input: unknown, field: string): Uint8Array {
   try {
     if (ArrayBuffer.isView(input)) {
       return new Uint8Array(new Uint8Array(input.buffer, input.byteOffset, input.byteLength));
@@ -1281,20 +1282,22 @@ function binaryDiagnostic(input: unknown, field: string): void {
   console.warn("AUTH_BINARY_INVALID", { field, shape, length });
 }
 
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+/** A fresh ArrayBuffer holding a copy of `bytes`, for WebAuthn inputs. */
+export function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   const buffer = new ArrayBuffer(bytes.byteLength);
   new Uint8Array(buffer).set(bytes);
   return buffer;
 }
 
-function base64url(bytes: Uint8Array): string {
+/** Unpadded base64url of `bytes`. */
+export function base64url(bytes: Uint8Array): string {
   let binary = "";
   for (let index = 0; index < bytes.byteLength; index += 1) binary += String.fromCharCode(bytes[index] ?? 0);
   return btoa(binary).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
 }
 
 /** Decodes an unpadded base64url string into bytes, rejecting malformed or non-canonical encodings. */
-function decodeBase64url(value: string): Uint8Array {
+export function decodeBase64url(value: string): Uint8Array {
   if (!/^[A-Za-z0-9_-]*$/.test(value) || value.length % 4 === 1) throw new AuthError("Received an invalid response from the server. Reload the page or update the server.");
   const binary = atob(value.replace(/-/g, "+").replace(/_/g, "/"));
   const bytes = new Uint8Array(binary.length);

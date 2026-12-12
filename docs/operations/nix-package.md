@@ -61,6 +61,17 @@ Compare the complete relative file lists and every file's hash, including
 precompressed files. Keep preview and readable-build flags unset in both
 builds. Equal executable sizes alone do not establish reproducibility.
 
+The browser WebAssembly modules, meaning the Secrets vault module and the
+browser-peer module, rebuild byte for byte only on a host of the same
+architecture as the one that built them. Releases build on x86_64, so x86_64 is
+the reference. The toolchain and the embedded source paths are identical on
+every host, yet the build host's architecture changes the wasm32 code and data
+sections. For the vault module this was 207 bytes on 2026-12-10 (#830): x86_64
+built `2e3561f0…` and aarch64 built `94ef6141…` from the same commit. The
+JavaScript loader beside it was identical on both. So verify a published
+module's digest on an x86_64 builder. A mismatch on an aarch64 host alone is
+not evidence of tampering.
+
 This source-built package is an unsigned build, with the workspace version and
 normal `scripts/static-cargo` identity. It does not manufacture `GATE`,
 `SHA256SUMS.sig`, or a signed stable/edge identity. Those records belong

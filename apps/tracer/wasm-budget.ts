@@ -2,7 +2,10 @@
  * The transfer budget for the WebAssembly the tracer ships (#882), next to the JavaScript (D188) and font (D175)
  * budgets in `transfer-budget.ts`.
  *
- * Every `.wasm` file in the build output must match exactly one row below, and every row must match exactly one file.
+ * Every `.wasm` file in the build output must match exactly one row below, and every row must match exactly one file,
+ * except a row marked `optional`, which may match none: a module that only some builds carry (the Secrets vault module
+ * ships only when the build is handed one, `secrets-assets.ts`). An optional row still matches at most one file, and
+ * a file it matches is held to its limits like any other.
  * A WebAssembly file nobody budgeted fails the gate, the same rule as a font family without a budget: a new module
  * cannot ship unseen. Each row is limited on the wire, gzip and Brotli. The sizes come from the `.gz` and `.br` copies
  * `precompress.ts` writes (gzip 9, Brotli 11), or the file itself when an encoding would not save bytes. The size as
@@ -31,6 +34,8 @@ export interface WasmBudget {
   gzip: number;
   /** The largest Brotli size allowed, in bytes. */
   brotli: number;
+  /** True for a module only some builds carry: the row may match no file. It never matches more than one. */
+  optional?: boolean;
 }
 
 /**
@@ -56,6 +61,18 @@ export const WASM_BUDGETS: readonly WasmBudget[] = [
     loads: "on demand",
     gzip: 312 * KIB,
     brotli: 229 * KIB,
+  },
+  {
+    // The Secrets vault module (#830, secrets-assets.ts): fetched, checked against its SHA-256 and run only when Secrets
+    // opens. Only a build handed the prebuilt module (TRACER_SECRETS_WASM_DIR) has it, so the row is optional.
+    // Measured on build-std at e6e958117e (job-jsec-stack row 9, 2026-12-11): 380,831 B gzip / 293,373 B Brotli
+    // (992,488 B as written), from the vault build `scripts/build-secrets-wasm` makes.
+    label: "secrets vault",
+    path: /^secrets\/infraternal_secrets_wasm_bg\.[0-9a-f]{10}\.wasm$/,
+    loads: "on demand",
+    gzip: 376 * KIB,
+    brotli: 291 * KIB,
+    optional: true,
   },
   {
     // Search (search-wire.ts): loaded by the search worker on the first search. Measured 88,745 B gzip /
@@ -105,7 +122,7 @@ export async function checkWasm(dist: string, budgets: readonly WasmBudget[] = W
     }
   }
   for (const [budget, names] of seen) {
-    if (names.length !== 1) failures.push(`WebAssembly budget ${budget.label} matched ${names.length} files: ${names.join(", ") || "none"}`);
+    if (names.length > 1 || (names.length === 0 && !budget.optional)) failures.push(`WebAssembly budget ${budget.label} matched ${names.length} files: ${names.join(", ") || "none"}`);
   }
   return { lines, failures };
 }

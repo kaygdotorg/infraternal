@@ -267,7 +267,7 @@ fn collect_files(root: &Path, dir: &Path, files: &mut Vec<String>) -> io::Result
 ///
 /// Three shapes qualify: Bun's split chunks, `/chunk-<8 alphanumerics>.js`, the terminal engine,
 /// `/ghostty-vt-<8 alphanumerics>.wasm` (the bundler's asset name, `apps/tracer/src/engine-wasm.ts`), and the fingerprinted files the tracer build
-/// writes, `<stem>.<10 lowercase hex digits>.<js|css|woff2>` in any folder (`apps/tracer/fingerprint.ts`; keep the two
+/// writes, `<stem>.<10 lowercase hex digits>.<js|css|woff2|wasm>` in any folder (`apps/tracer/fingerprint.ts`; keep the two
 /// in step). A file that merely looks like one but is not in the bundle gets the single-page fallback, and [`headers`]
 /// never trusts the name when the response is that HTML.
 fn immutable_name(path: &str) -> bool {
@@ -284,10 +284,13 @@ fn immutable_name(path: &str) -> bool {
         || fingerprinted(path)
 }
 
-/// True for a file name ending `.<10 lowercase hex digits>.<js|css|woff2>` with a non-empty stem before the hash.
+/// True for a file name ending `.<10 lowercase hex digits>.<js|css|woff2|wasm>` with a non-empty stem before the hash.
+///
+/// `wasm` is the Secrets vault module (`apps/tracer/secrets-assets.ts`, #830): its loader and its wasm are placed under the
+/// same content-hashed names, so both are cached for good like any other fingerprinted file.
 fn fingerprinted(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
-    let Some(stem) = ["js", "css", "woff2"]
+    let Some(stem) = ["js", "css", "woff2", "wasm"]
         .iter()
         .find_map(|extension| name.strip_suffix(&format!(".{extension}")))
     else {
