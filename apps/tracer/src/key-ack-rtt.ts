@@ -8,7 +8,8 @@
  * input path, and the host's own echo needs about the same time to come back. No wire change: the timestamps are
  * the ones the terminal already has.
  *
- * Use: call {@link KeyAckRtt.sent} for each input frame sent on a confirmed attachment, {@link KeyAckRtt.acked}
+ * Use: call {@link KeyAckRtt.sent} for each input frame sent on a confirmed attachment that is not waiting behind
+ * a paste (terminal.ts times keys and a paste's first frame, #913), {@link KeyAckRtt.acked}
  * when an `Ack` arrives, and {@link KeyAckRtt.reset} when the attachment is lost (replayed input would be timed
  * from its first send and read as a huge round trip). Read {@link KeyAckRtt.p90}.
  */

@@ -71,7 +71,9 @@ for (const sentBeforeDrop of [false, true]) test(`review: refusal fallback prese
       closed: false, attached: false, attachmentConfirmed: false, sessionGone: false,
       hasAttached: false, sessionId: new Uint8Array(16), streamId: 1,
       inputModifiers: { ctrl: "off", alt: "off" }, inputQueue: queue,
-      inputScratch: new Uint8Array(16 * 1024), nextInSeq: 0n, ackedInSeq: 0n,
+      inputScratch: new Uint8Array(16 * 1024),
+      // The input pump's state (#913): `Object.create` skips the constructor that sets it.
+      inputSendScratch: new Uint8Array(16 * 1024), sentInSeq: 0n, sendInSeq: 0n, inputFramesInFlight: [], tracedInput: [], nextInSeq: 0n, ackedInSeq: 0n,
       lastOutSeq: 0n, receivedOutSeq: 0n, cursorEpoch: 0,
       outputQueue: { length: 0, clear() {} },
       config: { hooks: {}, status: { textContent: "" } }, conn,

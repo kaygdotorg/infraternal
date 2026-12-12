@@ -1,5 +1,6 @@
 /** Verifies that typing during a shim handshake is retained until real replay confirmation [D265, #199]. */
 import { expect, test } from "bun:test";
+import { KeyAckRtt } from "../src/key-ack-rtt";
 import { TerminalClient } from "../src/terminal";
 import type { WireFrame } from "../../../packages/protocol/src/codec";
 
@@ -22,7 +23,9 @@ test("an unconfirmed attachment buffers typing and flushes it once replay confir
   const client = Object.assign(Object.create(TerminalClient.prototype), {
     closed: false, attached: true, attachmentConfirmed: false, sessionGone: false,
     inputModifiers: { ctrl: "off", alt: "off" }, inputQueue: queue,
-    inputScratch: new Uint8Array(16 * 1024), nextInSeq: 0n, ackedInSeq: 0n,
+    inputScratch: new Uint8Array(16 * 1024),
+      // The input pump's state (#913): `Object.create` skips the constructor that sets it.
+      inputSendScratch: new Uint8Array(16 * 1024), sentInSeq: 0n, sendInSeq: 0n, inputFramesInFlight: [], tracedInput: [], keyAck: new KeyAckRtt(), nextInSeq: 0n, ackedInSeq: 0n,
     streamId: 1, lastOutSeq: 0n, replayResponseFence: 0n,
     receivedOutSeq: 0n, sessionId: new Uint8Array(16),
     config: { hooks: {}, status: { textContent: "Catching up…" } },

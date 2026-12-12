@@ -40,8 +40,11 @@ if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
   throw new Error("TRACER_BACKEND_PORT must be an integer TCP port");
 }
 const MAX_HTTP_BODY = 32 * 1024;
-/** The most output one mock session keeps (2 MiB: room for a copy just over the OSC 52 cap, 1,048,576 base64 characters). */
-const MAX_MOCK_OUTPUT = 2 * 1024 * 1024;
+/**
+ * The most output one mock session keeps: room for a copy just over the OSC 52 cap (1,048,576 base64 characters), and for
+ * the echo of the 2 MiB paste in paste-link-queue.spec.ts with typing after it (#913).
+ */
+const MAX_MOCK_OUTPUT = 4 * 1024 * 1024;
 const MOCK_OUTPUT_RING_CAPACITY = 8 * 1024 * 1024;
 const MAX_MESSAGE = 16 * 1024;
 /**
@@ -128,7 +131,48 @@ interface Connection {
   nextPing: bigint;
   lastPongAt: number;
   rtt: number;
+  /** The socket is a private tunnel's relay (`/__mock/private-relay`), the link the device's queue model applies to (#913). */
+  privateLink: boolean;
+  /** Input the modelled device has received on this link and not yet written: each frame, and when it arrived (#913). */
+  deviceQueue: Array<{ inSeq: bigint; bytes: Uint8Array; arrivedAt: number }>;
+  /** The pending write step of {@link drainDeviceQueue}, while the queue holds input. */
+  deviceTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Write budget left over from the last step, in bytes. */
+  deviceBudget: number;
+  /** When the last write step ran (`performance.now()`). */
+  deviceSteppedAt: number;
 }
+
+/**
+ * The device's queues for a browser terminal over the mesh (#913), as `POST /__mock/link-queue` sets them; off by
+ * default, so no other spec changes. The real device (`crates/infraternal-agent/src/browser_peers.rs`) keeps at most
+ * `LINK_QUEUE` (512) datagrams of at most 1 KiB per link and `TERMINAL_QUEUE` (64) frames per terminal, and a burst
+ * past either drops the link or ends the stream. The model counts each queued Input as the datagrams it takes, writes
+ * the queue to the "PTY" at `writeBytesPerMs` once each frame is `delayMs` old (the path's latency), and closes the
+ * relay with 1011 "browser mesh link dropped" on an overflow, counting it in `/__mock/state` `link_drops`.
+ */
+interface LinkQueueModel {
+  /** Datagrams the link may hold before it is dropped (the device's `LINK_QUEUE`). */
+  datagrams: number;
+  /** Input frames the terminal may hold before the link is dropped (the device's `TERMINAL_QUEUE`). */
+  frames: number;
+  /** How fast the device writes queued input to the PTY, in bytes per millisecond. */
+  writeBytesPerMs: number;
+  /** How long each Input waits before it can be written: the latency inside the device. */
+  delayMs: number;
+}
+/** The model a spec turned on, or `undefined` while it is off (the default, and after a reset). */
+let linkQueueModel: LinkQueueModel | undefined;
+/** Links the model dropped for an overflow since the last reset. */
+let linkDrops = 0;
+/** The largest number of datagrams the model held on one link at once since the last reset. */
+let linkQueuePeak = 0;
+/** Payload bytes per tunnel datagram (`MAX_SEGMENT_PAYLOAD` in `crates/infraternal-browser-peer/src/lib.rs`). */
+const LINK_SEGMENT_PAYLOAD = 1024;
+/** Mux and Input header bytes counted in front of each Input's payload; generous, so the model errs toward dropping. */
+const LINK_INPUT_HEADER = 32;
+/** How often the model's device writes queued input, in milliseconds. */
+const DEVICE_WRITE_STEP_MS = 2;
 
 interface TraceEvent {
   id: string;
@@ -270,6 +314,8 @@ webSockets.on("connection", (socket, request) => {
     hidden: false,
     welcomeTimer: undefined,
     livenessTimer: undefined, pendingPings: new Map(), nextPing: 0n, lastPongAt: performance.now(), rtt: 1000,
+    privateLink: new URL(request.url ?? "/", "http://localhost").pathname === "/__mock/private-relay",
+    deviceQueue: [], deviceTimer: undefined, deviceBudget: 0, deviceSteppedAt: 0,
   };
   connections.add(connection);
   socketOpenCount += 1;
@@ -292,6 +338,8 @@ webSockets.on("connection", (socket, request) => {
     if (appwinEnabled) process.stdout.write(`socket closed ${code} ${reason.toString().slice(0, 80)}\n`);
     if (connection.welcomeTimer) clearTimeout(connection.welcomeTimer);
     if (connection.livenessTimer) clearTimeout(connection.livenessTimer);
+    if (connection.deviceTimer) clearTimeout(connection.deviceTimer);
+    connection.deviceQueue.length = 0;
     connections.delete(connection);
   });
 });
@@ -688,6 +736,8 @@ async function routeHttp(request: IncomingMessage, response: ServerResponse): Pr
       socket_close_count: socketCloseCount,
       attach_count: attachCount,
       attach_history: attachHistory,
+      link_drops: linkDrops,
+      link_queue_peak: linkQueuePeak,
       attached_stream_ids: [...connections].filter((connection) => connection.attached).map((connection) => connection.stream),
       attached_sessions: [...connections].filter((connection) => connection.attached).map((connection) => ({ id: connection.session.sessionIdText, accepted_input_bytes: connection.acceptedInputBytes })),
       viewer_input_bytes: [...connections].map((connection) => ({
@@ -712,6 +762,21 @@ async function routeHttp(request: IncomingMessage, response: ServerResponse): Pr
   }
   if (request.method === "POST" && url.pathname === "/__mock/drop-next-ack") {
     dropNextAck = true;
+    return sendJson(response, 200, { ok: true });
+  }
+  // Turns on the device's per-link queue model for private links (#913, see LinkQueueModel); a reset turns it off.
+  if (request.method === "POST" && url.pathname === "/__mock/link-queue") {
+    const body = await readJson(request);
+    const fields = ["datagrams", "frames", "write_bytes_per_ms", "delay_ms"] as const;
+    if (!body || fields.some((field) => typeof body[field] !== "number" || !Number.isFinite(body[field]) || (body[field] as number) < 0)) {
+      return sendJson(response, 400, { error: "datagrams, frames, write_bytes_per_ms and delay_ms must be numbers of at least 0" });
+    }
+    linkQueueModel = {
+      datagrams: body.datagrams as number,
+      frames: body.frames as number,
+      writeBytesPerMs: body.write_bytes_per_ms as number,
+      delayMs: body.delay_ms as number,
+    };
     return sendJson(response, 200, { ok: true });
   }
   if (request.method === "POST" && url.pathname === "/__mock/echo-mode") {
@@ -1328,15 +1393,17 @@ function handleTerminalFrame(connection: Connection, streamId: number, frame: Wi
         }
         return;
       }
-      acceptInput(connection, frame.inSeq, frame.bytes);
+      if (linkQueueModel && connection.privateLink) queueDeviceInput(connection, linkQueueModel, frame.inSeq, frame.bytes);
+      else acceptInput(connection, frame.inSeq, frame.bytes);
       return;
     case "Resize":
       connection.session.cols = frame.cols;
       connection.session.rows = frame.rows;
       return;
     case "Close":
-      // The window detached; the session keeps running.
+      // The window detached; the session keeps running. Its input not yet written goes with the attachment.
       connection.attached = false;
+      connection.deviceQueue.length = 0;
       return;
     case "Ping":
       sendFrame(connection.socket, connection.stream, { type: "Pong", nonce: frame.nonce, sentUs: frame.sentUs });
@@ -1344,6 +1411,46 @@ function handleTerminalFrame(connection: Connection, streamId: number, frame: Wi
     default:
       connection.socket.close(1002, "unexpected test-double terminal frame");
   }
+}
+
+/**
+ * One Input reaches the modelled device's queues (see {@link LinkQueueModel}). An overflow drops the link as the device
+ * does; otherwise the frame waits for {@link drainDeviceQueue} to write it.
+ */
+function queueDeviceInput(connection: Connection, model: LinkQueueModel, inSeq: bigint, bytes: Uint8Array): void {
+  connection.deviceQueue.push({ inSeq, bytes: bytes.slice(), arrivedAt: performance.now() });
+  const datagrams = connection.deviceQueue.reduce((sum, entry) => sum + Math.ceil((entry.bytes.byteLength + LINK_INPUT_HEADER) / LINK_SEGMENT_PAYLOAD), 0);
+  linkQueuePeak = Math.max(linkQueuePeak, datagrams);
+  if (datagrams > model.datagrams || connection.deviceQueue.length > model.frames) {
+    linkDrops += 1;
+    process.stdout.write(`test-double browser mesh link dropped: ${datagrams} datagrams, ${connection.deviceQueue.length} frames queued\n`);
+    connection.deviceQueue.length = 0;
+    connection.socket.close(1011, "browser mesh link dropped");
+    return;
+  }
+  if (connection.deviceTimer === undefined) {
+    connection.deviceBudget = 0;
+    connection.deviceSteppedAt = performance.now();
+    connection.deviceTimer = setTimeout(() => drainDeviceQueue(connection, model), DEVICE_WRITE_STEP_MS);
+  }
+}
+
+/** The modelled device writes what its rate allows of the input that has finished its trip, then Acks it. */
+function drainDeviceQueue(connection: Connection, model: LinkQueueModel): void {
+  connection.deviceTimer = undefined;
+  if (!isSocketOpen(connection.socket)) return;
+  const now = performance.now();
+  connection.deviceBudget += (now - connection.deviceSteppedAt) * model.writeBytesPerMs;
+  connection.deviceSteppedAt = now;
+  while (connection.deviceQueue.length > 0) {
+    const next = connection.deviceQueue[0]!;
+    if (now - next.arrivedAt < model.delayMs || next.bytes.byteLength > connection.deviceBudget) break;
+    connection.deviceQueue.shift();
+    connection.deviceBudget -= next.bytes.byteLength;
+    acceptInput(connection, next.inSeq, next.bytes);
+  }
+  if (connection.deviceQueue.length === 0) return;
+  connection.deviceTimer = setTimeout(() => drainDeviceQueue(connection, model), DEVICE_WRITE_STEP_MS);
 }
 
 function acceptInput(connection: Connection, sequence: bigint, bytes: Uint8Array): void {
@@ -1655,6 +1762,9 @@ function resetMockState(): void {
   pendingRegistration = undefined;
   pendingLogin = undefined;
   dropNextAck = false;
+  linkQueueModel = undefined;
+  linkDrops = 0;
+  linkQueuePeak = 0;
   closeAfterAttachMs = undefined;
   redrawOnAttach = undefined;
   selectedFixture = undefined;

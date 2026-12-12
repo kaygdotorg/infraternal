@@ -39,9 +39,39 @@ let remoteCopyCount = 0;
 const INITIAL_CREDIT = 1024 * 1024 + 64 * 1024;
 /** A background task parses at most one raw slice before yielding to other work. */
 const HIDDEN_OUTPUT_SLICE = 64 * 1024;
-const INPUT_QUEUE_LIMIT = 1024 * 1024;
+/**
+ * Most input bytes a terminal keeps until its writer acknowledges them, sent or not (#913). A 2 MiB paste, with its
+ * bracketed-paste markers, fits with room for typing behind it. The ring starts at {@link INPUT_QUEUE_INITIAL} and grows
+ * only while a paste is waiting, so an idle terminal does not hold the whole bound.
+ */
+export const INPUT_QUEUE_LIMIT = 4 * 1024 * 1024;
+/** The input ring's size before any paste grows it, and the size it shrinks back to once everything is acknowledged. */
+export const INPUT_QUEUE_INITIAL = 64 * 1024;
 const INPUT_RESUME_GUARD = 16 * 1024;
 const INPUT_FRAME_LIMIT = 16 * 1024;
+/**
+ * Most input bytes sent and not yet acknowledged (#913). The device holds a browser link's datagrams in a queue of 512
+ * (`LINK_QUEUE`, `crates/infraternal-agent/src/browser_peers.rs`) of at most 1 KiB each, and drops the link when a burst
+ * overflows it. 128 KiB is about 160 datagrams with headers: under a third of that queue, so tunnel keepalives, Credit
+ * and Resize frames always have room. An `Ack` means the bytes reached the PTY, so it also proves they left that queue.
+ */
+export const INPUT_IN_FLIGHT_BYTES = 128 * 1024;
+/**
+ * Most Input frames sent and not yet acknowledged (#913). The device's relay takes a terminal's frames from a queue of
+ * 64 (`TERMINAL_QUEUE`) and ends the stream when it is full. A byte cap alone does not bound it: 64 one-key frames are
+ * only 64 bytes. Half of it is left for the Credit, Resize, Ping and reply frames that share that queue. Those are not
+ * counted here, so this is headroom, not a proof: a device whose PTY write blocks while the browser keeps returning
+ * Credit could still fill it (measure on a real device before relying on it).
+ */
+export const INPUT_IN_FLIGHT_FRAMES = 32;
+/**
+ * A frame is timed for the key round trip ({@link KeyAckRtt}) when nothing is in flight ahead of it (a key, or a
+ * paste's first frame), or when it and the bytes ahead of it in flight are both at most this many: keys typed faster
+ * than the round trip. A frame behind a paste waits for the device, not the path, and is not timed.
+ */
+const KEY_TIMING_MAX_BYTES = 1024;
+/** Shown when one paste is larger than {@link INPUT_QUEUE_LIMIT}; nothing of it is sent, and typing stays on. */
+export const PASTE_TOO_LARGE_STATUS = "That paste is too large to send. Paste at most 4 MiB at a time.";
 /** Browser Resize bounds (contracts/wire.md §4). The renderer and the PTY use the same grid. */
 const RESIZE_LIMITS = { cols: 500, rows: 300, pixels: 16_384 };
 const MAX_U64 = 0xffff_ffff_ffff_ffffn;
@@ -249,23 +279,38 @@ interface PendingSnapshot {
   bytes: Uint8Array;
 }
 
-/** A fixed-size byte ring; callers decide what a full queue means. */
-class ByteQueue {
-  private readonly bytes: Uint8Array;
+/**
+ * A bounded byte ring; callers decide what a full queue means.
+ *
+ * `capacity` is the bound. The backing buffer starts at `initial` bytes (the whole bound when not given) and doubles,
+ * up to the bound, only when a push needs the room. Once the ring is empty again it goes back to `initial`, so a large
+ * paste does not keep its memory after it is sent (#913). Every buffer it leaves behind is zeroed first: input may be
+ * a password typed into a hidden prompt.
+ */
+export class ByteQueue {
+  private bytes: Uint8Array;
   private head = 0;
   private used = 0;
 
-  constructor(readonly capacity: number) {
-    this.bytes = new Uint8Array(capacity);
+  /** A ring bounded to `capacity` bytes whose buffer starts at `initial` bytes (the whole bound when not given). */
+  constructor(readonly capacity: number, private readonly initial = capacity) {
+    this.bytes = new Uint8Array(Math.min(initial, capacity));
   }
 
+  /** Bytes queued now. */
   get length(): number { return this.used; }
+  /** Bytes that may still be pushed before the bound is reached (not the buffer's current spare room). */
   get free(): number { return this.capacity - this.used; }
+  /** Bytes the ring holds in memory right now, used or not (tests and memory checks). */
+  get allocated(): number { return this.bytes.byteLength; }
 
+  /** Appends a copy of `source`, growing the buffer if needed; false (and nothing kept) when the bound has no room. */
   push(source: Uint8Array): boolean {
     if (source.byteLength > this.free) return false;
-    const tail = (this.head + this.used) % this.capacity;
-    const first = Math.min(source.byteLength, this.capacity - tail);
+    this.reserve(this.used + source.byteLength);
+    const size = this.bytes.byteLength;
+    const tail = (this.head + this.used) % size;
+    const first = Math.min(source.byteLength, size - tail);
     this.bytes.set(source.subarray(0, first), tail);
     this.bytes.set(source.subarray(first), 0);
     this.used += source.byteLength;
@@ -274,48 +319,83 @@ class ByteQueue {
 
   /** Returns the next contiguous region for a renderer write. */
   peek(): Uint8Array {
-    return this.bytes.subarray(this.head, this.head + Math.min(this.used, this.capacity - this.head));
+    return this.bytes.subarray(this.head, this.head + Math.min(this.used, this.bytes.byteLength - this.head));
   }
 
   /** Returns one of the at most two contiguous views that make up the queued bytes. */
   peekAt(offset: number): Uint8Array {
     if (offset < 0 || offset >= this.used) return this.bytes.subarray(0, 0);
-    const start = (this.head + offset) % this.capacity;
-    return this.bytes.subarray(start, start + Math.min(this.used - offset, this.capacity - start));
+    const size = this.bytes.byteLength;
+    const start = (this.head + offset) % size;
+    return this.bytes.subarray(start, start + Math.min(this.used - offset, size - start));
   }
 
+  /** Drops (and zeroes) the oldest `length` bytes; the ring shrinks back to its first size once it is empty. */
   consume(length: number): void {
     if (length < 0 || length > this.used) throw new Error("queue consume exceeds queued bytes");
     this.fillRange(this.head, length);
-    this.head = (this.head + length) % this.capacity;
+    this.head = (this.head + length) % this.bytes.byteLength;
     this.used -= length;
+    if (this.used === 0) this.shrink();
   }
 
   /** Keeps only an active prefix and releases the queued tail. */
   discardAfter(keep: number): number {
     if (keep < 0 || keep > this.used) throw new Error("queue discard exceeds queued bytes");
     const dropped = this.used - keep;
-    this.fillRange((this.head + keep) % this.capacity, dropped);
+    this.fillRange((this.head + keep) % this.bytes.byteLength, dropped);
     this.used = keep;
+    if (this.used === 0) this.shrink();
     return dropped;
   }
 
+  /**
+   * Copies queued bytes from `offset` into `target` and returns how many: at most `target`'s length, and never past the
+   * end of the buffer, so a read across the ring's wrap takes two calls. 0 means nothing is queued at `offset`.
+   */
   copyOut(offset: number, target: Uint8Array): number {
     if (offset < 0 || offset >= this.used) return 0;
-    const start = (this.head + offset) % this.capacity;
-    const length = Math.min(target.byteLength, this.used - offset, this.capacity - start);
+    const size = this.bytes.byteLength;
+    const start = (this.head + offset) % size;
+    const length = Math.min(target.byteLength, this.used - offset, size - start);
     target.set(this.bytes.subarray(start, start + length), 0);
     return length;
   }
 
+  /** Zeroes and drops everything queued, and goes back to the first buffer size. */
   clear(): void {
     this.bytes.fill(0);
     this.head = 0;
     this.used = 0;
+    this.shrink();
   }
 
+  /** Grows the backing buffer (doubling, at most to the bound) until it holds `needed` bytes, keeping their order. */
+  private reserve(needed: number): void {
+    let size = this.bytes.byteLength;
+    if (needed <= size) return;
+    while (size < needed) size = Math.min(this.capacity, Math.max(1, size * 2));
+    const grown = new Uint8Array(size);
+    for (let offset = 0; offset < this.used;) {
+      const part = this.peekAt(offset);
+      grown.set(part, offset);
+      offset += part.byteLength;
+    }
+    this.bytes.fill(0);
+    this.bytes = grown;
+    this.head = 0;
+  }
+
+  /** An empty ring that grew goes back to its first size; the old buffer is already zero, since every byte was consumed. */
+  private shrink(): void {
+    this.head = 0;
+    if (this.bytes.byteLength > this.initial) this.bytes = new Uint8Array(this.initial);
+  }
+
+  /** Zeroes `length` bytes of the ring from buffer index `start`, across the wrap when needed. */
   private fillRange(start: number, length: number): void {
-    const first = Math.min(length, this.capacity - start);
+    const size = this.bytes.byteLength;
+    const first = Math.min(length, size - start);
     this.bytes.fill(0, start, start + first);
     if (length > first) this.bytes.fill(0, 0, length - first);
   }
@@ -331,7 +411,7 @@ export class TerminalClient {
   private readonly ghostty: GhosttyActivityControls;
   private readonly synchronizedOutput: SynchronizedOutput;
   private synchronizedOutputBatchPending = false;
-  private readonly inputQueue = new ByteQueue(INPUT_QUEUE_LIMIT);
+  private readonly inputQueue = new ByteQueue(INPUT_QUEUE_LIMIT, INPUT_QUEUE_INITIAL);
   /** Keys typed since the stream last lost its shim and not yet sent (the connection indicator's kept-keys mark). */
   private heldKeys = 0;
   /** Uncertain bytes from an old writer stay separate from input typed into the live fresh writer. */
@@ -342,6 +422,11 @@ export class TerminalClient {
   private inputResendNotice: ToastController | undefined;
   private readonly outputQueue = new ByteQueue(INITIAL_CREDIT);
   private readonly inputScratch = new Uint8Array(INPUT_FRAME_LIMIT);
+  /**
+   * The frame buffer {@link TerminalClient.pumpInput} copies queued input into. It is not `inputScratch`, which may
+   * still hold the encoded key that prediction reads after the send.
+   */
+  private readonly inputSendScratch = new Uint8Array(INPUT_FRAME_LIMIT);
   private readonly resizeObserver: ResizeObserver;
   private readonly screen: HTMLElement;
   private readonly conn: MuxConnection;
@@ -397,6 +482,17 @@ export class TerminalClient {
   private ackedInSeq = 0n;
   /** Exclusive end of input that may have reached this writer, even after the socket drops. */
   private sentInSeq = 0n;
+  /**
+   * The next input byte to send on the current attachment (#913). Bytes from here to `nextInSeq` wait in the input
+   * queue for acknowledgements to make room under {@link INPUT_IN_FLIGHT_BYTES} and {@link INPUT_IN_FLIGHT_FRAMES}.
+   */
+  private sendInSeq = 0n;
+  /** The exclusive end of each Input frame sent on this attachment and not yet fully acknowledged, oldest first. */
+  private inputFramesInFlight: bigint[] = [];
+  /** Input ranges the latency probe asked to trace and that have not been sent yet (`TerminalHooks.onInput`). */
+  private tracedInput: { start: bigint; end: bigint }[] = [];
+  /** The status shows {@link PASTE_TOO_LARGE_STATUS}; the next input that fits clears it. */
+  private pasteTooLargeShown = false;
   private creditAvailable = 0;
   private attached = false;
   /** A sent AttachTerm is only a request; the ordered, painted replay fence proves recovery. */
@@ -1735,6 +1831,9 @@ export class TerminalClient {
     this.nextInSeq = BigInt(this.inputQueue.length);
     this.ackedInSeq = 0n;
     this.sentInSeq = 0n;
+    this.sendInSeq = 0n;
+    this.inputFramesInFlight = [];
+    this.tracedInput = [];
     this.staleWatch?.reset();
     this.prediction?.resetForSnapshot();
   }
@@ -1752,24 +1851,76 @@ export class TerminalClient {
     this.inputAtCapacityMessageShown = false;
   }
 
-  /** Sends the queued input in sequence order after the writer confirms its attachment. */
+  /**
+   * Starts sending the queued input again from the last acknowledged byte, after the writer confirms its attachment.
+   * Nothing sent on an earlier attachment is still in flight on this one, so the in-flight count starts over. The bytes
+   * then go out through {@link TerminalClient.pumpInput}, under the same cap as fresh typing: a reattach with a full
+   * queue would otherwise send it all in one burst (#913).
+   */
   private resendUnacknowledgedInput(): void {
-    let offset = 0;
-    let sequence = this.ackedInSeq;
-    this.sentInSeq = this.nextInSeq;
-    while (offset < this.inputQueue.length) {
-      const length = this.inputQueue.copyOut(offset, this.inputScratch.subarray(0, INPUT_FRAME_LIMIT));
+    this.sendInSeq = this.ackedInSeq;
+    this.inputFramesInFlight = [];
+    this.pumpInput();
+  }
+
+  /**
+   * Sends queued input, in order, while the unacknowledged part stays within {@link INPUT_IN_FLIGHT_BYTES} and
+   * {@link INPUT_IN_FLIGHT_FRAMES} (#913). Called after input is queued, after each `Ack` and after a reattach.
+   *
+   * Why it waits for `Ack`s: a browser terminal's device keeps a bounded queue per link and per terminal, and drops the
+   * link or ends the stream when a burst overflows it. An `Ack` means the bytes were written to the PTY, so they have
+   * left both queues. Pacing on a timer instead could not know how fast the device reads.
+   *
+   * Typing is not slowed: with nothing in flight, a key leaves in the same task, as before. A key typed behind a paste
+   * waits for the paste's bytes in any case, because input is one ordered byte stream, and leaves with the next frame.
+   * Frames are whole: one is sent only if it fits under the byte cap, and with nothing in flight any frame fits.
+   *
+   * The cost: once 32 small frames are unacknowledged (key repeat on a link with a round trip near a second), further
+   * keys wait for the next Ack, up to one round trip, and then leave joined in one frame. Before, they left at once and
+   * could fill the device's per-terminal queue, which ends the stream.
+   */
+  private pumpInput(): void {
+    if (!this.attachmentConfirmed) return;
+    while (this.sendInSeq < this.nextInSeq && this.inputFramesInFlight.length < INPUT_IN_FLIGHT_FRAMES) {
+      const offset = Number(this.sendInSeq - this.ackedInSeq);
+      const waiting = Number(this.nextInSeq - this.sendInSeq);
+      if (offset > 0 && offset + Math.min(waiting, INPUT_FRAME_LIMIT) > INPUT_IN_FLIGHT_BYTES) return;
+      const length = this.inputQueue.copyOut(offset, this.inputSendScratch);
       if (length === 0) {
         this.protocolFailure("input resume queue is inconsistent");
         return;
       }
+      const start = this.sendInSeq;
+      const end = start + BigInt(length);
+      // Only the probe's own bytes are traced, even when the frame joins them with untraced paste bytes.
+      let traceFrom: bigint | undefined;
+      let traceTo = start;
+      for (const range of this.tracedInput) {
+        if (range.start >= end || range.end <= start) continue;
+        const from = range.start > start ? range.start : start;
+        const to = range.end < end ? range.end : end;
+        if (traceFrom === undefined || from < traceFrom) traceFrom = from;
+        if (to > traceTo) traceTo = to;
+      }
+      // Timed for the key round trip unless it waits behind a paste: a frame sent behind more than a few keys waits for
+      // the device to write them, and its sample would be that queue, not the path. Keys typed faster than the round
+      // trip (a few bytes in flight) are still each timed, and so is a paste's first frame, sent with nothing ahead of
+      // it. A resend is never timed (it was waiting, not travelling). So a paste does not fill the window prediction
+      // decides on, and a fast typist's keys still do (#913 review).
+      const timed = offset === 0 || (offset <= KEY_TIMING_MAX_BYTES && length <= KEY_TIMING_MAX_BYTES);
+      if (timed && start >= this.sentInSeq) this.keyAck.sent(start, length, performance.now());
       this.sendFrame(this.streamId, {
         type: "Input",
-        inSeq: sequence,
-        bytes: this.inputScratch.subarray(0, length),
-      });
-      offset += length;
-      sequence += BigInt(length);
+        inSeq: start,
+        bytes: this.inputSendScratch.subarray(0, length),
+      }, traceFrom, traceFrom === undefined ? 0 : Number(traceTo - traceFrom));
+      // The frame is encoded and handed to the connection by now, so typed bytes (a password, say) are not kept in this
+      // buffer. Other buffers on the way (the connection's encode buffer, inputScratch) hold their own copy for a while.
+      this.inputSendScratch.fill(0, 0, length);
+      this.sendInSeq = end;
+      if (end > this.sentInSeq) this.sentInSeq = end;
+      this.inputFramesInFlight.push(end);
+      if (traceFrom !== undefined) this.tracedInput = this.tracedInput.filter((range) => range.end > end);
     }
   }
 
@@ -1793,9 +1944,20 @@ export class TerminalClient {
       // Large paste events take the slow path; ordinary key events reuse inputScratch.
       encoded = encoder.encode(data);
     }
+    if (encoded.byteLength > INPUT_QUEUE_LIMIT) {
+      // It could never fit, so pausing would wait for room that never comes and leave typing off for good (#913).
+      this.setStatus(PASTE_TOO_LARGE_STATUS);
+      this.pasteTooLargeShown = true;
+      return;
+    }
     if (encoded.byteLength > this.availableInputSpace()) {
+      // Room comes back with the Acks for the queued input, or with the choice about input kept from an earlier writer.
       this.pauseInput("Typing is paused until the connection catches up.");
       return;
+    }
+    if (this.pasteTooLargeShown) {
+      this.pasteTooLargeShown = false;
+      if (this.config.status.textContent === PASTE_TOO_LARGE_STATUS) this.setStatus("");
     }
     if (this.nextInSeq > MAX_U64 - BigInt(encoded.byteLength) || !this.inputQueue.push(encoded)) {
       this.protocolFailure("input resume sequence or queue exceeded its bound");
@@ -1803,6 +1965,7 @@ export class TerminalClient {
     }
     const firstSequence = this.nextInSeq;
     this.nextInSeq += BigInt(encoded.byteLength);
+    if (traceInput) this.tracedInput.push({ start: firstSequence, end: this.nextInSeq });
     // Typed while the stream cannot carry it: kept in the queue and sent once the shim is confirmed. Only the count is told.
     if (!this.attachmentConfirmed && this.config.hooks?.onInputHeld) {
       this.heldKeys += keysIn(data);
@@ -1810,19 +1973,7 @@ export class TerminalClient {
     }
     // An Attach request is not a ready shim: per-key frames would fill its
     // bounded handshake queue. Retain them locally until replay confirms it.
-    if (this.attachmentConfirmed) {
-      this.sentInSeq = this.nextInSeq;
-      this.keyAck.sent(firstSequence, encoded.byteLength, performance.now());
-      for (let offset = 0; offset < encoded.byteLength;) {
-        const length = Math.min(INPUT_FRAME_LIMIT, encoded.byteLength - offset);
-        this.sendFrame(this.streamId, {
-          type: "Input",
-          inSeq: firstSequence + BigInt(offset),
-          bytes: encoded.subarray(offset, offset + length),
-        }, traceInput ? firstSequence + BigInt(offset) : undefined, traceInput ? length : 0);
-        offset += length;
-      }
-    }
+    this.pumpInput();
     // Predict after retaining input and sending when ready: prediction never delays delivery. The overlay is still
     // drawn in this same task, so no host echo can be processed (and painted) before the prediction is.
     // `encoded` may alias inputScratch, which the queue has already copied; prediction copies what it keeps.
@@ -1851,7 +2002,8 @@ export class TerminalClient {
     this.inputNeedsResend = false;
     this.inputResendNoticeVisible = false;
     this.inputResendNotice?.dismiss();
-    this.resendUnacknowledgedInput();
+    // Bytes already in flight on this attachment stay counted; the retained ones follow them under the cap (#913).
+    this.pumpInput();
   }
 
   /** Discard only the uncertain bytes from the earlier writer; live fresh-shell input stays queued normally. */
@@ -1959,6 +2111,10 @@ export class TerminalClient {
     return this.inputScratch.subarray(0, result.written);
   }
 
+  /**
+   * Takes the device's `Ack` (#913): input up to `sequence` reached the PTY, so it leaves the queue, the frames it
+   * finished leave the in-flight count, and the pump may send more. An Ack outside what was typed fails the connection.
+   */
   private acknowledgeInput(sequence: bigint): void {
     if (sequence < this.ackedInSeq || sequence > this.nextInSeq) {
       this.protocolFailure("server acknowledged an invalid input sequence");
@@ -1971,9 +2127,19 @@ export class TerminalClient {
     }
     this.inputQueue.consume(acknowledged);
     this.ackedInSeq = sequence;
+    // A frame leaves the device's queues only once its last byte is written; until then it still counts.
+    let done = 0;
+    while (done < this.inputFramesInFlight.length && this.inputFramesInFlight[done]! <= sequence) done += 1;
+    if (done > 0) this.inputFramesInFlight.splice(0, done);
+    // An Ack may cover bytes this attachment has not resent yet. When the host link is replaced, the server keeps the
+    // browser's unacknowledged input and replays it to the new host itself, so the host's Acks for it arrive after
+    // confirmation, while the capped resend may still be short of them. The pump then continues after the Ack; without
+    // this its offset would go negative and fail the connection (#913 review).
+    if (this.sendInSeq < sequence) this.sendInSeq = sequence;
     const keyRoundTrip = this.keyAck.acked(sequence, performance.now());
     if (keyRoundTrip !== undefined) this.prediction?.setRoundTrip(keyRoundTrip);
     this.resumeInputIfRoom();
+    this.pumpInput();
   }
 
   private acceptOutput(sequence: bigint, bytes: Uint8Array, message: Uint8Array): void {
