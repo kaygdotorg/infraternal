@@ -368,6 +368,8 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
   const unregisterExtensionConfirm = registerExtensionConfirm(() => confirmAndReconnect());
   /** The real Secrets source this page made, if any; disposed with the shell. */
   let liveSecrets: LiveVaultSource | undefined;
+  /** Where the Secrets windows report each press or key, the uses that keep the idle lock from locking (#830, D503). */
+  const secretsActivity = new EventTarget();
   // Screen Sharing has no switch while it has no private path (#893): its Settings window shows a note instead. The Secrets
   // Unlock window reads the vault source when it draws, because the live one is made below, once the shell module loads.
   const productRows = createProductRows(
@@ -444,6 +446,7 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
         accountId: options.accountId,
         call: (actionId, input) => connection.call(actionId, input),
         hosts: () => sessions.hosts().map((host) => host.id).filter((id) => id !== "embedded"),
+        activity: secretsActivity,
       })
       : undefined;
     const secrets = options.secrets ?? liveSecrets;
@@ -451,7 +454,7 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
       core, connection, mesh, peopleAdmin: options.peopleAdmin === true,
       ...(options.person ? { person: options.person } : {}),
       ...(options.workspace ? { workspace: options.workspace } : {}),
-      ...(secrets ? { secrets } : {}),
+      ...(secrets ? { secrets, secretsActivity } : {}),
       ...(options.publish ? { publish: options.publish } : {}),
       ...(options.containers ? { containers: options.containers } : {}),
       console: { sessions, inventory, authority, appWindows, setupHandoffs, canManageHosts: () => removal.label() !== undefined },

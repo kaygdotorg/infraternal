@@ -8,7 +8,7 @@ import { itemByRef, vaultById } from "./secrets-source";
 
 // The section's modules read `matchMedia` when they load (the shared pointer check); this test has no page, so it answers "no match".
 (globalThis as { matchMedia?: unknown }).matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
-const { chooseRow, itemListCopyActions, listRowOf, registerSecrets, secretsNavigation } = await import("./secrets.on-demand");
+const { chooseRow, itemListCopyActions, listRowOf, registerSecrets, reportUses, secretsNavigation } = await import("./secrets.on-demand");
 
 /** A registry with the section registered over the preview vaults. The toast is never reached by these tests. */
 function setup() {
@@ -144,4 +144,20 @@ test("an empty preview makes a vault, then a login in it", async () => {
     expect(found?.vault.name).toBe("Home");
     expect(found?.item).toMatchObject({ name: "example.com", changed: "Today" });
   } finally { delete (globalThis as { location?: unknown }).location; }
+});
+
+test("a press or key a script dispatches inside a Secrets window is not a use, so it cannot keep Secrets open (#830, D503)", () => {
+  const window = new EventTarget();
+  const body = Object.assign(new EventTarget(), { closest: () => window }) as unknown as HTMLElement;
+  const life = new AbortController();
+  const activity = new EventTarget();
+  let uses = 0;
+  activity.addEventListener("keydown", () => { uses += 1; });
+  activity.addEventListener("pointerdown", () => { uses += 1; });
+  reportUses({ body, signal: life.signal }, activity);
+  // Events made with the constructor are untrusted, as everything a page or content script dispatches is.
+  window.dispatchEvent(new Event("keydown"));
+  window.dispatchEvent(new Event("pointerdown"));
+  expect(uses).toBe(0);
+  life.abort();
 });
