@@ -4420,6 +4420,49 @@ async fn stored_pin(pool: &SqlitePool) -> Option<String> {
         .unwrap()
 }
 
+/// A setup that never finished leaves no passkey domain pin (JSETUP review P3-2): the pending
+/// account's passkey pins it, but a restart at another address starts anyway (its start-up
+/// purge then clears the pin), and a new token that removes a later pending account clears the
+/// pin it made. The next registration pins the address the server answers on.
+#[tokio::test]
+async fn an_unfinished_setup_leaves_no_passkey_domain_pin() {
+    const FIRST: &str = "https://ssh.example.test";
+    const SECOND: &str = "https://new.example.org";
+    let register = async |auth: &Auth, start: &Value, origin: &str, host: &'static str| {
+        let user = str_field(start, "user_id").to_owned();
+        let words = str_field(start, "recovery_words").to_owned();
+        let dek = rand::random::<[u8; 32]>();
+        let mut software = Software::new();
+        software.rp_id = host;
+        auth.registration_finish(
+            str_field(start, "ceremony"),
+            software.registration(start, origin, true),
+            browser_wrap(&software.prf(start), &dek, &user, "passkey"),
+            Some(browser_wrap(&recovery_ikm(&words), &dek, &user, "recovery")),
+            NOW,
+        )
+        .await
+        .unwrap();
+    };
+    let (auth, pool, start) = unsettled_setup(FIRST).await;
+    register(&auth, &start, FIRST, "ssh.example.test").await;
+    assert_eq!(stored_pin(&pool).await.as_deref(), Some("ssh.example.test"));
+    drop(auth);
+
+    let auth = Auth::for_server(pool.clone(), SECOND, None).await.unwrap();
+    *auth.key_prune.anchor.lock().unwrap() = (NOW, Instant::now());
+    assert_eq!(auth.passkey_domain(), "new.example.org");
+    auth.reset_setup_on_start().await.unwrap();
+    assert_eq!(stored_pin(&pool).await, None);
+
+    let token = auth.issue_setup_token(NOW).await.unwrap().to_string();
+    let start = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
+    register(&auth, &start, SECOND, "new.example.org").await;
+    assert_eq!(stored_pin(&pool).await.as_deref(), Some("new.example.org"));
+    auth.issue_setup_token(NOW + 1).await.unwrap();
+    assert_eq!(stored_pin(&pool).await, None);
+}
+
 /// A fresh server registers its first passkey for its own address and nothing else (kayg
 /// 2026-12-10), pins it, and signs in with it now and after a restart. Self-hosted and hosted
 /// addresses behave the same; neither start carries a second ceremony.

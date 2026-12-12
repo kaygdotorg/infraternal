@@ -128,9 +128,15 @@ pub(crate) async fn settle(pool: &SqlitePool, host: &str, named: Option<&str>) -
         sqlx::query_scalar("SELECT passkey_rp_id FROM server_settings WHERE id=1")
             .fetch_one(&mut *transaction)
             .await?;
-    let has_passkeys: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM passkeys)")
-        .fetch_one(&mut *transaction)
-        .await?;
+    // A pending setup account's passkey holds nothing: the start removes the account right
+    // after this (`Auth::reset_setup_on_start`), so a server that moved before its setup
+    // finished still starts at its new address (D26 as amended 2026-12-12; JSETUP review P3-2).
+    let has_passkeys: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM passkeys
+           WHERE user_id NOT IN (SELECT user_id FROM setup_pending))",
+    )
+    .fetch_one(&mut *transaction)
+    .await?;
     let rp_id =
         decide(host, named, pinned.as_deref(), has_passkeys).map_err(Error::PasskeyDomain)?;
     let stored = has_passkeys.then_some(rp_id.as_str());

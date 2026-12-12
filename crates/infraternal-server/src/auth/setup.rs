@@ -83,6 +83,17 @@ pub(super) async fn purge_setup_pending(
             sqlx::query(sql).bind(user).execute(&mut **tx).await?;
         }
     }
+    if !stale.is_empty() {
+        // The pending account's passkey pinned the passkey domain (`passkey_domain::pin_first`).
+        // With no passkey left nothing holds it, so the next registration pins afresh, for the
+        // address the server then answers on (JSETUP review P3-2).
+        sqlx::query(
+            "UPDATE server_settings SET passkey_rp_id=NULL WHERE id=1
+               AND NOT EXISTS(SELECT 1 FROM passkeys)",
+        )
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(())
 }
 
