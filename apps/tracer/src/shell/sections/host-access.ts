@@ -64,7 +64,7 @@ async function mountHostAccess(context: ViewContext, services: HostAccessService
     service,
     loginOf: (id) => services.sessions.hosts().find((entry) => entry.id === id)?.user ?? "your user",
     refresh: () => {},
-    docs: () => context.open(docsPageTarget("hosts/joining", "giving-a-host-full-access"), "beside"),
+    docs: () => context.open(docsPageTarget("hosts/joining", "giving-a-device-full-access"), "beside"),
     onClose: () => { if (!context.signal.aborted) context.close(); },
   });
   frame.append(card.el);

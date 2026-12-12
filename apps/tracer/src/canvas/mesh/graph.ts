@@ -34,6 +34,7 @@ import type { Grant, NodeModel } from "../model/types";
 import { Arrow } from "./arrows";
 import type { Cluster } from "./layout";
 import { grantSentence, type MeshLayout, type MeshSource } from "./source";
+import { clusterDevicesText } from "./summary-words";
 
 /** One mounted arrow: its grant, the drawn `Arrow`, and its name label if it has one. */
 export interface TopoArrow { grant: Grant; arrow: Arrow; label?: SVGTextElement }
@@ -205,7 +206,7 @@ export function createGraph(cx: Ctx, c: ViewRec, source: MeshSource, layoutOf: (
     const name = chip.querySelector<HTMLElement>(".cl-chip-name")!;
     const meta = chip.querySelector<HTMLElement>(".cl-chip-meta")!;
     if (name.textContent !== cl.label) name.textContent = cl.label;
-    const hostsText = total === 0 ? "no hosts" : `${total} host${total === 1 ? "" : "s"}`;
+    const hostsText = clusterDevicesText(total);
     const onlineText = total === 0 ? "" : `${online} online`;
     const text = onlineText ? `${hostsText}, ${onlineText}` : hostsText;
     // Two parts the label wraps between (never inside one, never an ellipsis): see `.cl-chip-meta` in mesh.css.

@@ -1,7 +1,7 @@
 /** Mounts the authenticated terminal shell, theme controls, host tree, and mobile key tray. */
 import { rankByTitle } from "./palette-rank";
 import { paletteSearchDocument, paletteSearchMatches, paletteSearchWords, type PaletteSearchDocument } from "./palette-search";
-import type { IndexedPalette, IndexedPaletteHost } from "./palette-index";
+import { PALETTE_NO_MATCH, type IndexedPalette, type IndexedPaletteHost } from "./palette-index";
 import type { WindowPlacement } from "./shell/registry";
 import { bindInputToolbar } from "../../../packages/ui/src/input-toolbar";
 import { createButton } from "../../../packages/ui/src/button-label";
@@ -848,7 +848,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       const empty = document.createElement("p");
       empty.className = "palette-empty";
       empty.setAttribute("role", "status");
-      empty.textContent = status ?? "No matching hosts, sessions or actions.";
+      empty.textContent = status ?? PALETTE_NO_MATCH;
       paletteResults.append(empty);
     }
     syncFontPreview();

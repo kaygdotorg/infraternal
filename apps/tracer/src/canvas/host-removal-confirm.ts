@@ -17,6 +17,12 @@ import { mountConfirmTip, type ConfirmTipController } from "../../../../packages
 export const REMOVAL_EFFECT = "Revokes its access, then uninstalls the infraternal agent from it.";
 
 /**
+ * The short name of the removal action on palette rows ("Remove device: <name>") and on the details card. User-facing text says
+ * "device", never "host" (D469 as amended, #955); the server's own `label` is a sentence and is not used here.
+ */
+export const REMOVE_DEVICE_LABEL = "Remove device";
+
+/**
  * Ask whether to remove the host called `name`. `anchor` is that host's own row or pill, or `null` to centre the question.
  * `onConfirm` runs only after the person confirms. A centred question hands focus to `returnFocus` when it is dismissed.
  */

@@ -5,7 +5,7 @@
  */
 import { expect, test } from "bun:test";
 import type { PaletteEntry } from "./core-screen";
-import { createPaletteIndex } from "./palette-index";
+import { createPaletteIndex, PALETTE_NO_MATCH } from "./palette-index";
 import type { SearchIndex, SearchRow } from "./search-contract";
 
 test("the Devices group carries the old words for search only", async () => {
@@ -22,4 +22,8 @@ test("the Devices group carries the old words for search only", async () => {
   expect(rows[0]!.text).toContain(" host hosts");
   expect(rows[0]!.text).toContain(" machine machines");
   expect(rows[1]!.text).not.toContain("host");
+});
+
+test("the palette's no-match line names devices, not hosts", () => {
+  expect(PALETTE_NO_MATCH).toBe("No matching devices, sessions or actions.");
 });

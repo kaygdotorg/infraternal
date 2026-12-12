@@ -75,7 +75,7 @@ async function open(page: Page, options: { held?: boolean; theme: string }): Pro
   return { calls, release };
 }
 
-/** Picks "Remove host: <name>" in the palette. */
+/** Picks "Remove device: <name>" in the palette. */
 async function pick(page: Page, name: string): Promise<void> {
   // The previous card and palette must be fully gone first: a shortcut pressed while they are still closing is lost, and the
   // next card then never opens (seen once in sixteen runs). Wait for that real state, then for the palette to be open.
@@ -83,8 +83,8 @@ async function pick(page: Page, name: string): Promise<void> {
   await expect(page.locator("#palette-input")).toBeHidden();
   await page.keyboard.press("Control+Shift+K");
   await expect(page.locator("#palette-input")).toBeVisible();
-  await page.locator("#palette-input").fill(`Remove host: ${name}`);
-  await page.getByRole("option").filter({ hasText: `Remove host: ${name}` }).click();
+  await page.locator("#palette-input").fill(`Remove device: ${name}`);
+  await page.getByRole("option").filter({ hasText: `Remove device: ${name}` }).click();
 }
 
 /** Picks the host and confirms the card that asks first. */
