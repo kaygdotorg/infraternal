@@ -335,11 +335,13 @@ export class Wizard {
       <span class="ah-check check"><input type="checkbox" value="${escapeHtml(entry.id)}" ${added ? "disabled" : ""} ${checked ? "checked" : ""}
         aria-label="${escapeHtml(entry.label)}${status.label ? `, ${escapeHtml(status.label)}` : ""}" /></span>
       ${hostIconMarkup(entry.os, "ah-os-mark")}
-      <span class="ah-main">
-        <span class="ah-name">${escapeHtml(entry.label)}</span>
-        <span class="ah-meta">${facts}${sources ? `<span class="ah-srcs">${sources}</span>` : ""}</span>
+      <span class="ah-row-body">
+        <span class="ah-main">
+          <span class="ah-name">${escapeHtml(entry.label)}</span>
+          <span class="ah-meta">${facts}${sources ? `<span class="ah-srcs">${sources}</span>` : ""}</span>
+        </span>
+        <span class="ah-status" data-tone="${status.tone}">${svg(status.icon, "ah-status-icon")}<span>${escapeHtml(status.label)}</span></span>
       </span>
-      <span class="ah-status" data-tone="${status.tone}">${svg(status.icon, "ah-status-icon")}<span>${escapeHtml(status.label)}</span></span>
     </label>`;
   }
 

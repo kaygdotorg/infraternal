@@ -70,7 +70,8 @@
   border-radius: var(--r-lg);
   --ui-overlay-shadow: var(--elevation);
   color: var(--fg);
-  font: var(--fw-body) var(--ui-size-body)/1.55 var(--font-ui, "Geist Mono", ui-monospace, monospace);
+  --ah-leading: 1.55;
+  font: var(--fw-body) var(--ui-size-body)/var(--ah-leading) var(--font-ui, "Geist Mono", ui-monospace, monospace);
   letter-spacing: var(--ui-tracking);
   --ui-tick-border-color: color-mix(in oklab, var(--fg) 34%, transparent);
   --ui-tick-border-width: 1.5px;
@@ -167,7 +168,7 @@
 .ah-list.ui-row-card { display: flex; flex-direction: column; gap: 0; margin-inline: 0; }
 .ah-row {
   display: grid;
-  grid-template-columns: var(--ah-check) var(--ah-icon) minmax(0, 1fr) auto;
+  grid-template-columns: var(--ah-check) var(--ah-icon) minmax(0, 1fr);
   align-items: center;
   column-gap: 0.75rem;
   padding: var(--ah-row-pad) 0.625rem;
@@ -185,20 +186,36 @@
 .ah-main { display: grid; min-width: 0; }
 .ah-name { color: var(--fg); font-weight: var(--fw-label); overflow-wrap: anywhere; }
 
-.ah-meta { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 0 0.625rem; color: var(--fg-2); font-size: var(--ui-size-label); line-height: 1.55; }
-/* Never an ellipsis (TASTE): the line wraps between items (OS, architecture, source icons). */
-.ah-meta > span { white-space: nowrap; }
+/* At 28rem the longest short status fits beside the OS and architecture
+   when the source marks wrap first. Between the compact icon layout and
+   28rem, every text status stacks below its details so rows stay aligned.
+   In wider lists only an unusually long value or status needs another line. */
+.ah-row-body { display: flex; flex-wrap: wrap; align-items: center; column-gap: 0.75rem; }
+.ah-row-body > .ah-main { display: flex; flex-direction: column; flex: 1 1 min-content; }
+@container (26.25rem < width < 28rem) {
+  .ah-row-body > .ah-main { flex-basis: 100%; }
+}
+.ah-meta, .ah-status { color: var(--fg-2); font-size: var(--ui-size-label); line-height: var(--ah-leading); overflow-wrap: anywhere; }
+/* Wrap whole facts and source marks first. Anywhere lets a single unbroken
+   release identifier break only when it cannot fit on its own line. */
+.ah-meta { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 0 0.625rem; }
 
+.ah-row-body .ah-meta > span:first-child { width: max-content; max-width: 100%; }
 .ah-srcs { display: inline-flex; flex: none; gap: 0.375rem; }
 .ah-src { display: inline-grid; color: var(--fg-3); }
 .ah-src .ui-source-icon { width: var(--ui-icon-sm); height: var(--ui-icon-sm); stroke-width: 1.5; }
-.ah-status { display: inline-flex; align-items: center; gap: 0.375rem; color: var(--fg-2); font-size: var(--ui-size-label); white-space: nowrap; }
+.ah-status { display: inline-flex; align-items: flex-start; gap: 0.375rem; }
 .ah-status-icon { width: var(--ui-icon-sm); height: var(--ui-icon-sm); color: var(--fg-3); }
 .ah-status[data-tone="ok"] .ah-status-icon { color: var(--ok); }
 .ah-status[data-tone="warn"] .ah-status-icon { color: color-mix(in oklab, var(--danger) 55%, var(--ok)); }
 .ah-status[data-tone="off"] .ah-status-icon { color: var(--danger); }
 .ah-status[data-tone="none"] { color: var(--fg-3); }
+/* Centre the mark on the first line even when the message spans several. */
+@container (width > 26.25rem) {
+  .ah-status .ah-status-icon { height: 1lh; }
+}
 @container (max-width: 26.25rem) {
+  .ah-row-body { flex-wrap: nowrap; }
   .ah-status > span { display: none; }
 }
 .ah-none { margin: 0.75rem 0.625rem 0; color: var(--fg-2); }
@@ -337,7 +354,7 @@
 .ah-stage-text { display: grid; min-width: 0; }
 .ah-stage-name { color: var(--fg); font-weight: var(--fw-body); }
 .ah-stage-row[data-state="pending"] .ah-stage-name { color: var(--fg-3); }
-.ah-stage-detail { color: var(--fg-2); font-size: var(--ui-size-label); line-height: 1.55; overflow-wrap: anywhere; }
+.ah-stage-detail { color: var(--fg-2); font-size: var(--ui-size-label); line-height: var(--ah-leading); overflow-wrap: anywhere; }
 .ah-stage-detail:empty { display: none; }
 .ah-stage-row[data-state="failed"] .ah-stage-detail { color: color-mix(in oklab, var(--danger) 75%, var(--fg-2)); }
 /* News that needs a decision, not an error (leftovers, set up elsewhere): the row matches its page's neutral tone (#394). */
