@@ -179,6 +179,30 @@
 .terminal-screen[data-shell][data-shader-bg] .sh-root:not([data-phone]) .sh-sidebar { z-index: 1; }
 /* Glass on a layer under the lists, so their edges are not inside a backdrop root. */
 .terminal-screen[data-shell][data-shader-bg] .sh-sidebar::before { content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none; -webkit-backdrop-filter: blur(var(--look-card-blur, 16px)); backdrop-filter: blur(var(--look-card-blur, 16px)); }
+/* Float only the desktop surface. The column still reserves its full width
+   beside the window strip, including the resize target in the gutter.
+   Split the sidebar padding equally around the rim to keep every control
+   in place. The phone drawer uses the full surface and its own motion.
+   Isolating the sidebar traps its resize handle inside it, so the sidebar
+   sits one layer above the later windows' area: on a touch screen the
+   handle reaches 6 px into the strip and must stay grabbable there. */
+.sh-root:not([data-phone]) > .sh-sidebar { isolation: isolate; z-index: 1; background: transparent; }
+.sh-root:not([data-phone]) > .sh-sidebar::after {
+  content: "";
+  position: absolute;
+  inset: calc(var(--sh-sidebar-pad) / 2);
+  z-index: -1;
+  pointer-events: none;
+  border-radius: var(--sh-radius-window);
+  border: 1px solid var(--overlay-line);
+  box-shadow: var(--shadow-column);
+  background: var(--sh-sidebar-bg);
+}
+/* Keep the existing rectangular blur on ::before. A second, rounded
+   backdrop filter would need another offscreen pass during strip scrolls. */
+.terminal-screen[data-shell][data-shader-bg] .sh-root:not([data-phone]) > .sh-sidebar::after {
+  background: color-mix(in oklab, var(--overlay-solid) 42%, transparent);
+}
 .terminal-screen[data-shell][data-shader-bg] .sh-column > .ui-window {
   background: color-mix(in oklab, var(--bg) calc(var(--gradient-window-tint, var(--look-tint, 0.5)) * 100%), transparent);
   color: var(--gradient-window-fg, var(--fg));
