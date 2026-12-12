@@ -4,12 +4,18 @@
  * wrap opens with the PRF output sign-in already has and the seed is held for the session; a
  * passkey without a wrap, while another passkey holds the seed, makes no second seed. Only the
  * page that has just made the owner's account asks for a roster genesis (review P2-3): an admin's
- * ordinary sign-in never asks or signs, and with no anchor anywhere it flags the D498 question.
+ * ordinary sign-in never asks or signs, and with no anchor anywhere it flags the D498 question (and
+ * shows the unfinished-setup line when the server has no roster at all). The owner's page asks again
+ * quietly while the genesis does not finish (review P2-B).
  */
-import { expect, test } from "bun:test";
+import { beforeEach, expect, test } from "bun:test";
 import { installFakeIndexedDb } from "../test/fake-indexeddb";
 import { loginWithPasskey, logout, ownerGenesisSettled, registerOwner, rosterSignInSettled } from "./auth";
 import { heldSignerSeed, rosterAnchorMissing, sealSignerSeed, signerOnOtherPasskey } from "./roster-signer";
+import { rosterSetupPhase, type SetupPhase, useSetupClock, watchRosterSetup } from "./roster-setup";
+
+// Every test starts on an empty browser database.
+beforeEach(() => { installFakeIndexedDb(); });
 
 /** The signed-in account. */
 const USER = "11111111-1111-4111-8111-111111111111";
@@ -37,7 +43,7 @@ async function accountEnvelope() {
   } };
 }
 
-/** Sign in against a fake server answering `wraps` and `extra`; returns the actions sent. */
+/** Sign in against a fake server answering `wraps` and `extra`; returns the actions sent after the unlock. */
 async function signIn(wraps: unknown[], extra: Record<string, unknown> = {}): Promise<string[]> {
   const names = ["PublicKeyCredential", "AuthenticatorAssertionResponse", "AuthenticatorAttestationResponse"] as const;
   const globals = globalThis as unknown as Record<string, unknown>;
@@ -65,6 +71,8 @@ async function signIn(wraps: unknown[], extra: Record<string, unknown> = {}): Pr
   try {
     await loginWithPasskey("Browser");
     await rosterSignInSettled();
+    // The setup check loads its module first; let it reach this fake server before it is put back.
+    await settle();
     return seen.slice(seen.indexOf("unlock-finish") + 1);
   } finally {
     globalThis.fetch = original;
@@ -118,15 +126,31 @@ test("an admin's sign-in never asks for or signs a genesis, and with no anchor f
   const seed = new Uint8Array(64).fill(4);
   const sealed = await sealSignerSeed(new Uint8Array(32), seed, USER, KEY_ID);
   const signerWrap = { kind: "roster_signer", key_id: KEY_ID, wrap: { sealed: Buffer.from(sealed).toString("base64url") } };
-  // The server would say a genesis is needed; a sign-in must not even ask.
-  const admin = { "unlock-session": { user_id: USER, session_incarnation: "next", people_admin: true }, "roster-genesis-start": { state: "needed", offer: "AQ" } };
+  // The server would say a genesis is needed; a sign-in must not even ask. It has no roster at all
+  // (the owner's page closed before its genesis finished), so the setup line shows, with no Retry.
+  const admin = {
+    "unlock-session": { user_id: USER, session_incarnation: "next", people_admin: true },
+    "roster-genesis-start": { state: "needed", offer: "AQ" },
+    roster: { available: false },
+  };
   const after = await signIn([await accountEnvelope(), signerWrap], admin);
   expect(after).not.toContain("roster-genesis-start");
   expect(after).not.toContain("roster-genesis-finish");
+  expect(after).toContain("roster");
   expect(heldSignerSeed(USER)).toEqual(seed);
   expect(rosterAnchorMissing(USER)).toBe(true);
+  await settle();
+  expect(rosterSetupPhase()).toBe("unfinished");
   await signOut();
   expect(rosterAnchorMissing(USER)).toBe(false);
+  expect(rosterSetupPhase()).toBe("none");
+
+  // A server that has a roster (another admin's device made it) shows no line: that is D498 alone.
+  await signIn([await accountEnvelope(), signerWrap], { ...admin, roster: { available: true, genesis: null, changes: [] } });
+  await settle();
+  expect(rosterAnchorMissing(USER)).toBe(true);
+  expect(rosterSetupPhase()).toBe("none");
+  await signOut();
 
   // An account with a sealed anchor is not the D498 case.
   const withSealed = await signIn([await accountEnvelope(), signerWrap, { kind: "roster_anchor", wrap: { sealed: "c2VhbGVk" } }], admin);
@@ -148,7 +172,17 @@ class NewCredential {
   getClientExtensionResults(): Record<string, unknown> { return { prf: { enabled: true, results: { first: new Uint8Array(32) } } }; }
 }
 
-test("the owner's new account page, and only it, asks for the roster genesis", async () => {
+/** Let answered fake requests, module loads and their promise chains run to the end. */
+async function settle(): Promise<void> {
+  for (let turn = 0; turn < 5; turn += 1) await new Promise((done) => setTimeout(done, 0));
+}
+
+/**
+ * Make the owner's account on a fake server answering `start` to every genesis start; `onWait`
+ * runs at each quiet retry's wait (the setup clock is fake). Returns the actions sent and the
+ * setup phases seen.
+ */
+async function registerAsOwner(start: unknown, onWait: (answers: Record<string, unknown>) => void = () => {}) {
   installFakeIndexedDb();
   const names = ["PublicKeyCredential", "AuthenticatorAssertionResponse", "AuthenticatorAttestationResponse"] as const;
   const globals = globalThis as unknown as Record<string, unknown>;
@@ -165,8 +199,12 @@ test("the owner's new account page, and only it, asks for the roster genesis", a
     } } },
     "registration-finish": { ok: true },
     "roster-signer-save": { saved: true },
-    "roster-genesis-start": { state: "exists" },
+    "roster-genesis-start": start,
   };
+  let now = 0;
+  useSetupClock({ now: () => now, wait: async (ms) => { now += ms; onWait(answers); } });
+  const phases: SetupPhase[] = [];
+  const stop = watchRosterSetup((phase) => { phases.push(phase); });
   globalThis.fetch = Object.assign(async (url: string | URL | Request) => {
     const action = String(url).replace("/auth/", "");
     seen.push(action);
@@ -176,12 +214,28 @@ test("the owner's new account page, and only it, asks for the roster genesis", a
     await registerOwner("token", "owner", "Owner", async (_words, finish) => { await finish(); });
     await rosterSignInSettled();
     await ownerGenesisSettled();
-    expect(seen).toEqual(["setup-start", "registration-finish", "roster-signer-save", "roster-genesis-start"]);
     expect(heldSignerSeed(USER)?.length).toBe(64);
+    return { seen, phases };
   } finally {
+    stop();
+    useSetupClock();
     globalThis.fetch = original;
     names.forEach((name, index) => { const was = saved[index]; if (was) Object.defineProperty(globalThis, name, was); else delete globals[name]; });
     if (savedCredentials) Object.defineProperty(navigator, "credentials", savedCredentials); else delete (navigator as unknown as Record<string, unknown>).credentials;
   }
+}
+
+test("the owner's new account page, and only it, asks for the roster genesis", async () => {
+  const { seen, phases } = await registerAsOwner({ state: "exists" });
+  expect(seen).toEqual(["setup-start", "registration-finish", "roster-signer-save", "roster-genesis-start"]);
+  expect(phases).toEqual(["none", "finishing", "none"]);
+  await signOut();
+});
+
+test("the owner's page asks again quietly while the server cannot make the roster yet, then the line goes", async () => {
+  // The first start finds no keeper yet; by the first quiet retry the roster exists.
+  const { seen, phases } = await registerAsOwner({ state: "unavailable" }, (answers) => { answers["roster-genesis-start"] = { state: "exists" }; });
+  expect(seen.filter((action) => action === "roster-genesis-start")).toHaveLength(2);
+  expect(phases).toEqual(["none", "finishing", "none"]);
   await signOut();
 });

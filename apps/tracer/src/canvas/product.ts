@@ -42,6 +42,8 @@ import type { EncryptedWorkspaceBinding } from "../shell/workspaces";
 import { watchPendingNotice } from "./pending-notice";
 import { mountStartupNotice, startupProblem, watchStartup } from "./startup-notice";
 import { TAKEOVER_COPY, watchTakeover } from "./takeover-notice";
+import { watchSetupNotice } from "./setup-notice";
+import { recheckRosterSetup } from "../roster-setup";
 import { registerExtensionConfirm } from "../browser-extension-confirm";
 
 /** Startup options for {@link mountProductShell}: host identity, account scope, hooks and deferred-style guard. */
@@ -139,6 +141,8 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
   let startupOver = false;
   const onTakeoverVisibility = (): void => takeover.visibility();
   document.addEventListener("visibilitychange", onTakeoverVisibility);
+  // While the server's setup is unfinished (no roster yet), one persistent line says so (#801 U5, D498, review P2-B).
+  const offSetupNotice = watchSetupNotice(core.toast, () => { void recheckRosterSetup(); });
   const connection: MuxConnection = new MuxConnection({
     onUnwelcomedClose: (reason) => {
       sessionKnownValid = startupProblem(reason) === "limit";
@@ -313,7 +317,7 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
   })).then((adapter) => { readyRemoval = adapter; core.refreshPalette(); });
   const offTakeoverWelcome = connection.onWelcome(() => takeover.welcomed());
   /** Ends the takeover toast and its listeners (both teardown paths). */
-  const disposeTakeover = (): void => { offTakeoverWelcome(); document.removeEventListener("visibilitychange", onTakeoverVisibility); takeover.dispose(); };
+  const disposeTakeover = (): void => { offTakeoverWelcome(); document.removeEventListener("visibilitychange", onTakeoverVisibility); takeover.dispose(); offSetupNotice(); };
   if (options.isCurrent?.() === false) {
     disposed = true; disposeTakeover(); offPending?.(); pendingWatch.dispose(); pendingNotice.dispose(); store.dispose?.(); offRoundTrip(); offSessionInventory(); offAuthorityWelcome(); authority.dispose(); disposeInbox(); inventory.dispose(); sessions.dispose(); connection.dispose();
     throw Error("The signed-in screen changed while layout was loading.");

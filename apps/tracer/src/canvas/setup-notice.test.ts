@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/**
+ * The unfinished-setup line (#801 U5, D498, review P2-B): one persistent toast that says the setup
+ * line while the setup is unfinished, gains Retry once the quiet attempts gave up, and leaves once
+ * a roster exists; showing the page again asks the server again. The toast surface is a recorder.
+ */
+import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
+import { ICON_ALERT, ICON_CLOCK } from "../../../../packages/ui/src/icons";
+import type { ToastController, ToastMessage } from "../../../../packages/ui/src/toast";
+import { endRosterSetup, finishRosterSetup, noteUnfinishedSetup, rosterSetupPhase, SETUP_LINE, useSetupClock } from "../roster-setup";
+import { SETUP_NOTICE_KEY, watchSetupNotice } from "./setup-notice";
+
+/** Every toast the recorder was asked to show, in order. */
+const shown: ToastMessage[] = [];
+/** The toast ids dismissed, in order. */
+const dismissed: string[] = [];
+/** The toast surface stand-in: each show answers the key as its id. */
+const toast = {
+  show(value: ToastMessage) { shown.push(value); return value.key ?? value.message; },
+  dismiss(id?: string) { if (id !== undefined) dismissed.push(id); },
+  focusAction: () => false, setEdge() {}, dispose() {},
+} satisfies ToastController;
+
+/** The page's visibility events, kept so a test can show the page again. */
+const visibility = new Set<() => void>();
+/** The global object, writable, for the document stand-in. */
+const globals = globalThis as unknown as Record<string, unknown>;
+/** The real `document` (absent under bun), put back after the file. */
+const hadDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+
+beforeAll(() => {
+  globals.document = {
+    visibilityState: "visible",
+    addEventListener: (_type: string, listener: () => void) => { visibility.add(listener); },
+    removeEventListener: (_type: string, listener: () => void) => { visibility.delete(listener); },
+  };
+});
+afterAll(() => {
+  if (hadDocument) Object.defineProperty(globalThis, "document", hadDocument); else delete globals.document;
+  useSetupClock();
+});
+beforeEach(() => { endRosterSetup(); shown.length = 0; dismissed.length = 0; });
+
+test("the line waits with the clock glyph, gains Retry once the attempts give up, and Retry runs them again", async () => {
+  let now = 0;
+  useSetupClock({ now: () => now, wait: async (ms) => { now += ms; } });
+  const stop = watchSetupNotice(toast, () => {});
+  let finishes = false;
+  await finishRosterSetup(async () => (finishes ? "done" : "retry"));
+  expect(shown[0]).toMatchObject({ key: SETUP_NOTICE_KEY, message: SETUP_LINE, duration: 0, icon: ICON_CLOCK });
+  expect(shown[0]?.action).toBeUndefined();
+  expect(shown[0]?.dismissible).toBeUndefined();
+  const last = shown.at(-1);
+  expect(last).toMatchObject({ key: SETUP_NOTICE_KEY, message: SETUP_LINE, duration: 0, icon: ICON_ALERT });
+  expect(last?.action?.label).toBe("Retry");
+
+  finishes = true;
+  last?.action?.onSelect();
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(rosterSetupPhase()).toBe("none");
+  expect(dismissed).toEqual([SETUP_NOTICE_KEY]);
+  stop();
+});
+
+test("a later sign-in's line has no action, and showing the page again clears it once a roster exists", async () => {
+  let exists = false;
+  const stop = watchSetupNotice(toast, () => { void noteUnfinishedSetup(async () => exists); });
+  await noteUnfinishedSetup(async () => exists);
+  expect(shown).toHaveLength(1);
+  expect(shown[0]?.action).toBeUndefined();
+  exists = true;
+  for (const listener of visibility) listener();
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(dismissed).toEqual([SETUP_NOTICE_KEY]);
+  stop();
+  expect(visibility.size).toBe(0);
+});
+
+test("tearing the page down takes the line down", async () => {
+  const stop = watchSetupNotice(toast, () => {});
+  await noteUnfinishedSetup(async () => false);
+  stop();
+  expect(dismissed).toEqual([SETUP_NOTICE_KEY]);
+});

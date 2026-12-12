@@ -33,7 +33,11 @@
  * holds one start at a time; while another is pending it answers `busy` with `retry_after` seconds,
  * and this module waits that long once, off the hand-over, and asks again. It never starts when it
  * already has an anchor, so it never leaves a start pending that blocks another admin.
-
+ *
+ * **When an attempt does not finish.** One attempt is one start (with its one busy retry), one
+ * signature and one finish. The owner's page runs it again on a capped backoff while it does not
+ * finish (`roster-setup.ts`, D498, orch GO 2026-12-12 on review P2-B); this module keeps no timers
+ * of its own beyond the one busy wait.
  *
  * A browser or account that already trusts a roster for this server never signs a second
  * genesis, whatever the server says. Starting over after a real reset is a deliberate step
@@ -49,10 +53,11 @@ import { post, recoveryAuth } from "./auth";
 
 /**
  * What came of one attempt: nothing needed, no keeper on this server, made (or a pending one
- * adopted), held back because an anchor is already trusted or still pending, or still busy after
- * the one retry.
+ * adopted), held back because an anchor is already trusted, a pending anchor that could not be
+ * checked now (kept for the next attempt), or still busy after the one retry. `unavailable`,
+ * `pending` and `busy` are worth another attempt later; the others are final.
  */
-export type GenesisResult = "exists" | "unavailable" | "made" | "held" | "busy";
+export type GenesisResult = "exists" | "unavailable" | "made" | "held" | "pending" | "busy";
 
 /** What came of resuming a pending anchor: none kept, adopted, kept for later, or dropped. */
 export type ResumeResult = "none" | "adopted" | "kept" | "dropped";
@@ -220,7 +225,7 @@ export async function makeRosterGenesis(options: GenesisOptions): Promise<Genesi
   if (options.sealed || (await store.localAnchor())) return "held";
   const resumed = await resumePendingGenesis({ ...options, store, ordered });
   if (resumed === "adopted") return "made";
-  if (resumed === "kept") return "held";
+  if (resumed === "kept") return "pending";
 
   const start = await startGenesis(options);
   if (start?.state === "exists" || start?.state === "unavailable" || start?.state === "busy") return start.state;

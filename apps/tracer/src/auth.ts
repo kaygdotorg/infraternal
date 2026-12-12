@@ -1,6 +1,7 @@
 /** Implements the same-origin passkey ceremonies and browser-only key wrapping contract. */
 import { onDemand } from "./on-demand";
-import { forgetSignerSeed, holdSignerSeed, markRosterAnchorMissing, markSignerOnOtherPasskey, newSignerSeed, openSignerSeed, sealSignerSeed, SIGNER_KIND } from "./roster-signer";
+import { forgetSignerSeed, heldSignerSeed, holdSignerSeed, markRosterAnchorMissing, markSignerOnOtherPasskey, newSignerSeed, openSignerSeed, sealSignerSeed, SIGNER_KIND } from "./roster-signer";
+import type { SetupOutcome } from "./roster-setup";
 import { announceSignedInAgain, retractSignedInAgain, type SignedInAgain } from "./session-lifetime";
 
 const KEY_CONTEXT = "infraternal/keywrap/v1";
@@ -561,8 +562,10 @@ export async function logout(): Promise<void> {
  * key. Never rejects; sign-out waits for it so a reload right after cannot cut the delete short.
  */
 function forgetRosterKey(): Promise<void> {
-  // The roster signer seed belongs to the session too (Q-U5KEY).
+  // The roster signer seed belongs to the session too (Q-U5KEY), and so does an unfinished setup
+  // (loaded only when a setup line could be up, so a plain sign-out fetches nothing).
   forgetSignerSeed();
+  setupLoaded?.then((setup) => { setup.endRosterSetup(); }).catch(() => undefined);
   rosterSignIn = rosterSignIn
     .then(() => onDemand(() => import("./roster-anchor.on-demand")))
     .then((roster) => roster.forgetRosterKey())
@@ -1057,7 +1060,7 @@ function keepRosterSigner(userId: string, signer: RosterSignerAtSignIn, base: Cr
           if (saved?.saved !== true) return;
         }
         holdSignerSeed(userId, signer.seed);
-        if (makesGenesis) startOwnerGenesis(userId, signer.seed.slice(), base);
+        if (makesGenesis) startOwnerGenesis(userId, base);
       } catch {
         console.warn("ROSTER_SIGNER_UNAVAILABLE");
       } finally {
@@ -1088,23 +1091,52 @@ export function ownerGenesisSettled(): Promise<void> {
 
 /**
  * Make the roster genesis for the owner's new account (`roster-genesis.on-demand.ts`), beside the
- * hand-over. Takes ownership of `seed` and wipes it. Never rejects.
+ * hand-over, and keep trying quietly while it does not finish (`roster-setup.ts`: capped backoff,
+ * the setup line on screen, Retry once it gives up; D498, orch GO 2026-12-12 on review P2-B). Each
+ * attempt signs with a fresh copy of the seed held for the session and wipes it; once the person
+ * signs out there is no seed and the attempts stop. Never rejects.
  */
-function startOwnerGenesis(userId: string, seed: Uint8Array, base: CryptoKey | undefined): void {
-  ownerGenesis = onDemand(() => import("./roster-genesis.on-demand"))
-    .then((genesis) => genesis.makeRosterGenesis({ userId, seed, base, ordered: orderedWithSignIn }))
-    .then((result) => { console.info("ROSTER_GENESIS", result); })
-    .catch((error: unknown) => {
+function startOwnerGenesis(userId: string, base: CryptoKey | undefined): void {
+  ownerGenesis = rosterSetup().then((setup) => setup.finishRosterSetup(async (): Promise<SetupOutcome> => {
+    const seed = heldSignerSeed(userId);
+    if (!seed) return "stop";
+    try {
+      const genesis = await onDemand(() => import("./roster-genesis.on-demand"));
+      const result = await genesis.makeRosterGenesis({ userId, seed, base, ordered: orderedWithSignIn });
+      console.info("ROSTER_GENESIS", result);
+      return setup.genesisOutcome(result);
+    } catch (error: unknown) {
       console.warn("ROSTER_GENESIS_FAILED", error instanceof AuthError && error.status !== undefined ? error.status : "");
-    })
-    .finally(() => { seed.fill(0); });
+      return "retry";
+    } finally {
+      seed.fill(0);
+    }
+  })).catch(() => undefined);
+}
+
+/**
+ * The unfinished-setup state (`roster-setup.ts`), loaded on first use: only the owner's new account
+ * page and a sign-in that finds no anchor need it, so it stays out of the sign-in path.
+ */
+let setupLoaded: Promise<typeof import("./roster-setup")> | undefined;
+
+/** Load {@link setupLoaded} once. */
+function rosterSetup(): Promise<typeof import("./roster-setup")> {
+  return setupLoaded ??= onDemand(() => import("./roster-setup"));
+}
+
+/** Whether the server has a roster at all: one roster page answers `available` (read only). */
+async function serverHasRoster(): Promise<boolean> {
+  const page = await post<{ available?: unknown }>("roster", {});
+  return page?.available === true;
 }
 
 /**
  * After an active sign-in, once the account's sealed anchor is handed over: settle a genesis this
  * browser signed but never heard back about (beside the hand-over; its adoption is ordered), or,
- * for an admin whose browser and account trust no roster at all, flag the D498 question
- * (`markRosterAnchorMissing`). Signs nothing and asks the server nothing. Never rejects.
+ * for an admin whose browser and account trust no roster at all, flag the D498 question. A resume
+ * that drops its pending anchor leaves the same admin with no anchor, so it flags too (review
+ * P3-F). Signs nothing and never starts a genesis. Never rejects.
  */
 function checkRosterAnchor(userId: string, admin: boolean, sealed: string | undefined): void {
   rosterSignIn = rosterSignIn
@@ -1114,13 +1146,26 @@ function checkRosterAnchor(userId: string, admin: boolean, sealed: string | unde
       if (await roster.pendingGenesis()) {
         void onDemand(() => import("./roster-genesis.on-demand"))
           .then((genesis) => genesis.resumePendingGenesis({ ordered: orderedWithSignIn }))
-          .then((result) => { console.info("ROSTER_GENESIS_RESUMED", result); })
+          .then((result) => {
+            console.info("ROSTER_GENESIS_RESUMED", result);
+            if (result === "dropped" && admin && !sealed) anchorMissing(userId);
+          })
           .catch(() => { console.warn("ROSTER_GENESIS_RESUME_FAILED"); });
         return;
       }
-      if (admin && !sealed) markRosterAnchorMissing(userId);
+      if (admin && !sealed) anchorMissing(userId);
     })
     .catch(() => undefined);
+}
+
+/**
+ * Flag the D498 question for `userId`'s session (`markRosterAnchorMissing`) and, when the server
+ * has no roster at all, show the unfinished-setup line (`roster-setup.ts`): the owner closed the
+ * page that was making it, or its signer never loaded. This sign-in signs nothing (review P2-3).
+ */
+function anchorMissing(userId: string): void {
+  markRosterAnchorMissing(userId);
+  void rosterSetup().then((setup) => setup.noteUnfinishedSetup(serverHasRoster)).catch(() => undefined);
 }
 
 /**
