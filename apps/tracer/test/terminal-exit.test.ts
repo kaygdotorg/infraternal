@@ -1,6 +1,6 @@
 /** Exercises unsolicited shell exits through the real browser notice handler (#87). */
 import { expect, test } from "bun:test";
-import { TerminalClient } from "../src/terminal";
+import { terminalClientProbe } from "./helpers/terminal-client-probe";
 import type { WireFrame } from "../../../packages/protocol/src/codec";
 
 interface ExitProbe {
@@ -20,11 +20,12 @@ interface ExitProbe {
 
 function probe(): { client: ExitProbe; statuses: number[] } {
   const statuses: number[] = [];
-  const client = Object.assign(Object.create(TerminalClient.prototype), {
+  // The shared factory supplies the constructor-built state (#959); this list is only the exit path's own fields.
+  const client = terminalClientProbe<ExitProbe>({
     attached: true, sessionId: new Uint8Array(16), lastOutSeq: 0n, receivedOutSeq: 0n,
     exitReported: false, outputWriteInFlight: false, snapshotWriteInFlight: false, outputQueue: { length: 0 }, config: { hooks: { onExited: (status: number) => statuses.push(status) } },
     cancelStreamRetry: () => {}, setStatus: () => {}, protocolFailure: (message: string) => { throw new Error(message); },
-  }) as ExitProbe;
+  });
   return { client, statuses };
 }
 
