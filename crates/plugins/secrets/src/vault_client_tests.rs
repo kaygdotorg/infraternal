@@ -216,33 +216,87 @@ fn an_entry_written_elsewhere_shows_its_strings() {
     );
 }
 
-/// The proof for a sealed file verifies against the vault's write key, and a second device derives the same key.
+/// The JSON bytes of `envelope` as `seal`'s caller sends them.
+fn bytes_of(envelope: &VaultEnvelope) -> Vec<u8> {
+    serde_json::to_vec(envelope).unwrap()
+}
+
+/// A sealed file's upload is signed with the composite write key and checks chunk by chunk as a host checks it, and a
+/// second device derives the same key. A create needs its wrap, a later write refuses one (#830, D434).
 #[test]
-fn a_sealed_file_carries_a_write_proof_any_device_with_the_key_can_make() {
-    use crate::write_proof::{verify_write_proof, write_proof_message};
+fn a_sealed_file_is_signed_for_upload_with_the_composite_write_key() {
+    use crate::write_proof::{ChainCheck, WriteProofError, digest_from_hex};
     let session = session();
     let (mut vault, wrap) = OpenVault::create(&session, "Personal").unwrap();
+    let wrap_json = serde_json::to_vec(&wrap).unwrap();
     let key = vault.write_public_key();
+    assert_eq!(key.as_bytes().len(), 1984);
     let first = vault.seal("req-1").unwrap();
-    let proof = vault.write_proof(&first).unwrap();
-    verify_write_proof(
-        &key,
-        &write_proof_message(vault.id(), 0, &first).unwrap(),
-        &proof,
-    )
-    .unwrap();
-    assert!(
-        verify_write_proof(
+    let file = bytes_of(&first);
+    assert!(matches!(
+        vault.sign_upload(&file, None, 256, 4096),
+        Err(VaultClientError::WriteProof(
+            WriteProofError::InvalidRequest
+        ))
+    ));
+    let up = vault
+        .sign_upload(&file, Some(&wrap_json), 256, 4096)
+        .unwrap();
+    assert_eq!(up.expected_generation, 0);
+    assert_eq!(up.total_bytes, file.len());
+    assert_eq!(up.write_public_key.as_ref(), Some(&key));
+    assert_eq!(up.write_key_sha256, key.sha256_hex());
+    assert!(up.chunks[0].len <= 256 && up.chunks.len() >= 2);
+
+    // The host's check, chunk by chunk.
+    let part = |i: usize| &file[up.chunks[i].offset..up.chunks[i].offset + up.chunks[i].len];
+    let digest = digest_from_hex(&first.ciphertext_sha256).unwrap();
+    let start = |expected: u64| {
+        ChainCheck::start(
             &key,
-            &write_proof_message(vault.id(), 1, &first).unwrap(),
-            &proof
+            vault.id(),
+            expected,
+            "req-1",
+            file.len() as u64,
+            &digest,
+            part(0),
+            &up.chunks[0].next_link,
+            &up.write_proof,
         )
-        .is_err(),
+    };
+    let mut check = start(0).unwrap();
+    assert_eq!(
+        check.write_digest(),
+        &up.write_digest,
+        "the host and the device name the same write"
+    );
+    for (i, chunk) in up.chunks.iter().enumerate().skip(1) {
+        check
+            .next(chunk.offset as u64, part(i), &chunk.next_link)
+            .unwrap();
+    }
+    check.finish(Some(&wrap_json)).unwrap();
+    assert!(
+        start(1).is_err(),
         "the proof names the generation it replaces"
     );
+
     vault.committed(&first).unwrap();
     let other = OpenVault::open(&session, vault.id(), &wrap, None, &first, 1).unwrap();
     assert_eq!(other.write_public_key(), key);
+    let second = vault.seal("req-2").unwrap();
+    let file2 = bytes_of(&second);
+    assert!(
+        vault
+            .sign_upload(&file2, Some(&wrap_json), 2048, 4096)
+            .is_err(),
+        "a later write carries no wrap"
+    );
+    let up2 = vault.sign_upload(&file2, None, 2048, 4096).unwrap();
+    assert_eq!(
+        (up2.expected_generation, up2.write_public_key.is_none()),
+        (1, true)
+    );
 }
 
 /// The vault's name travels inside the encrypted file: a second device reads it, and empty names are refused.
@@ -260,18 +314,25 @@ fn the_vault_name_is_stored_inside_the_file() {
     assert_eq!(other.name(), "House");
 }
 
-/// The vault signs only the file it sealed last: another vault's file, another generation, another key binding, a
-/// damaged file or one it never sealed get no proof, so the module is no signing oracle (Neon review of 8ca16b3a4b,
-/// P1-2).
+/// The vault signs only the exact file it sealed last: another vault's file, another generation, another key binding,
+/// a damaged file, one it never sealed, or the same envelope spelled differently get no proof, so the module is no
+/// signing oracle (Neon review of 8ca16b3a4b, P1-2).
 #[test]
 fn a_vault_proves_only_the_file_it_sealed() {
     let session = session();
     let (mut vault, wrap) = OpenVault::create(&session, "Personal").unwrap();
+    let wrap_json = serde_json::to_vec(&wrap).unwrap();
+    let sign = |vault: &OpenVault, file: &[u8], wrap: Option<&[u8]>| {
+        vault.sign_upload(file, wrap, 2048, 4096)
+    };
     let (mut other, _) = OpenVault::create(&session, "Other").unwrap();
     let foreign = other.seal("req-9").unwrap();
     let mut renamed = foreign.clone();
     renamed.vault_id = vault.id().clone();
-    assert!(vault.write_proof(&renamed).is_err(), "before any seal");
+    assert!(
+        sign(&vault, &bytes_of(&renamed), Some(&wrap_json)).is_err(),
+        "before any seal"
+    );
 
     let sealed = vault.seal("req-1").unwrap();
     let mut generation = sealed.clone();
@@ -282,40 +343,133 @@ fn a_vault_proves_only_the_file_it_sealed() {
     request.request_id = "req-2".into();
     let mut damaged = sealed.clone();
     damaged.nonce = "not|base64".into();
-    for (what, envelope) in [
-        ("another vault's file", foreign),
-        ("another vault's file under this id", renamed),
-        ("another generation", generation),
-        ("another key binding", binding),
-        ("a file this vault did not seal", request),
-        ("a damaged file", damaged),
+    let mut spaced = b" ".to_vec();
+    spaced.extend_from_slice(&bytes_of(&sealed));
+    for (what, file) in [
+        ("another vault's file", bytes_of(&foreign)),
+        ("another vault's file under this id", bytes_of(&renamed)),
+        ("another generation", bytes_of(&generation)),
+        ("another key binding", bytes_of(&binding)),
+        ("a file this vault did not seal", bytes_of(&request)),
+        ("a damaged file", bytes_of(&damaged)),
+        ("the sealed file spelled differently", spaced),
+        ("no file", Vec::new()),
     ] {
-        assert!(vault.write_proof(&envelope).is_err(), "write proof: {what}");
         assert!(
-            vault.create_proof(&envelope, b"{}").is_err(),
-            "create proof: {what}"
+            matches!(
+                sign(&vault, &file, Some(&wrap_json)),
+                Err(VaultClientError::NotSealedHere)
+            ),
+            "{what}"
         );
     }
-    assert!(vault.write_proof(&sealed).is_ok());
-    assert!(vault.create_proof(&sealed, b"{}").is_ok());
+    assert!(sign(&vault, &bytes_of(&sealed), Some(&wrap_json)).is_ok());
 
-    // A newer seal replaces the one before; after the commit the vault is at generation 1 and makes no create proof.
+    // A newer seal replaces the one before; after the commit the vault is at generation 1 and signs no create.
     let again = vault.seal("req-3").unwrap();
-    assert!(vault.write_proof(&sealed).is_err(), "an older seal");
+    assert!(
+        sign(&vault, &bytes_of(&sealed), Some(&wrap_json)).is_err(),
+        "an older seal"
+    );
     vault.committed(&again).unwrap();
     assert!(
-        vault.create_proof(&again, b"{}").is_err(),
-        "create after commit"
+        sign(&vault, &bytes_of(&again), None).is_err(),
+        "a file already stored"
     );
-    assert!(vault.write_proof(&again).is_err(), "a file already stored");
     let next = vault.seal("req-4").unwrap();
-    assert!(vault.write_proof(&next).is_ok());
+    assert!(sign(&vault, &bytes_of(&next), None).is_ok());
     assert!(
-        vault.create_proof(&next, b"{}").is_err(),
-        "a create proof at generation 1"
+        sign(&vault, &bytes_of(&next), Some(&wrap_json)).is_err(),
+        "a create at generation 1"
     );
     let reader = OpenVault::open(&session, vault.id(), &wrap, None, &again, 1).unwrap();
-    assert!(reader.write_proof(&next).is_err(), "another copy's seal");
+    assert!(
+        sign(&reader, &bytes_of(&next), None).is_err(),
+        "another copy's seal"
+    );
+}
+
+/// A create signs only the wrap `create` made (JU5 P3): a corrupt wrap, another vault's, one whose ciphertext the
+/// account key cannot open, or one with an extra field gets no proof; the same wrap spelled differently does.
+#[test]
+fn a_create_signs_only_the_wrap_it_made() {
+    let session = session();
+    let (mut vault, wrap) = OpenVault::create(&session, "Personal").unwrap();
+    let (_, foreign) = OpenVault::create(&session, "Other").unwrap();
+    let file = bytes_of(&vault.seal("req-1").unwrap());
+    let mut garbled = wrap.clone();
+    garbled.ciphertext = garbled.ciphertext.chars().rev().collect();
+    let mut extra = serde_json::to_value(&wrap).unwrap();
+    extra["note"] = serde_json::Value::from("x");
+    for (what, sent) in [
+        ("corrupt bytes", b"corrupt-wrap".to_vec()),
+        ("empty", Vec::new()),
+        (
+            "another vault's wrap",
+            serde_json::to_vec(&foreign).unwrap(),
+        ),
+        (
+            "a ciphertext the account key cannot open",
+            serde_json::to_vec(&garbled).unwrap(),
+        ),
+        ("an unknown field", serde_json::to_vec(&extra).unwrap()),
+    ] {
+        assert!(
+            matches!(
+                vault.sign_upload(&file, Some(&sent), 256, 2048),
+                Err(VaultClientError::NotCreatedHere)
+            ),
+            "{what}"
+        );
+    }
+    let spaced = serde_json::to_vec_pretty(&wrap).unwrap();
+    assert!(vault.sign_upload(&file, Some(&spaced), 256, 2048).is_ok());
+    assert!(
+        vault
+            .sign_upload(&file, Some(&serde_json::to_vec(&wrap).unwrap()), 256, 2048)
+            .is_ok()
+    );
+    // Opened from storage, a vault is past its create and signs no wrap at all.
+    vault
+        .committed(&serde_json::from_slice(&file).unwrap())
+        .unwrap();
+    let next = bytes_of(&vault.seal("req-2").unwrap());
+    assert!(
+        vault
+            .sign_upload(&next, Some(&serde_json::to_vec(&wrap).unwrap()), 2048, 4096)
+            .is_err()
+    );
+}
+
+/// A device refuses a vault whose stored write key is not the one its vault key makes, in either form a host reports
+/// it (JU5 P2): a relay that raced the first write with its own key cannot have that vault used here.
+#[test]
+fn a_foreign_write_key_is_refused() {
+    let session = session();
+    let (mut vault, wrap) = OpenVault::create(&session, "Personal").unwrap();
+    let first = vault.seal("req-1").unwrap();
+    vault.committed(&first).unwrap();
+    let opened = OpenVault::open(&session, vault.id(), &wrap, None, &first, 1).unwrap();
+    let own = opened.write_public_key();
+    opened.check_write_key(&own.sha256_hex()).unwrap();
+    opened.check_write_key(&own.to_b64()).unwrap();
+    let (other, _) = OpenVault::create(&session, "Other").unwrap();
+    let foreign = other.write_public_key();
+    for (what, reported) in [
+        ("another key's short form", foreign.sha256_hex()),
+        ("another key", foreign.to_b64()),
+        ("upper-case hex of its own", own.sha256_hex().to_uppercase()),
+        ("nothing", String::new()),
+        ("not a key", "x".repeat(2646)),
+    ] {
+        assert!(
+            matches!(
+                opened.check_write_key(&reported),
+                Err(VaultClientError::ForeignWriteKey)
+            ),
+            "{what}"
+        );
+    }
 }
 
 /// Stores `layout` as the first item's field layout, then seals and reopens the vault, so the layout is read back

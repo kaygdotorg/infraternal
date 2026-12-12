@@ -35,6 +35,19 @@ export const MAX_WRAP_BYTES = 2048;
  * chunk beside a 2 KiB wrap would not fit 8 KiB once base64url-encoded (contracts/secrets.md §4a, "Request size").
  */
 export const CREATE_CHUNK_BYTES = 2048;
+/**
+ * Most raw bytes in chunk 0 of a create, which also carries the composite proof (4,498 characters), the write key (2,646),
+ * the ciphertext digest and a link: about 7.3 KiB with its framing, so little room is left (D434, §4a "Request size").
+ */
+export const CREATE_FIRST_CHUNK_BYTES = 256;
+/** Most raw bytes in chunk 0 of a later write, which carries the proof, the digest and a link but no key. */
+export const WRITE_FIRST_CHUNK_BYTES = 2048;
+/** Length of a write key in unpadded base64url: the 1,984-byte composite ML-DSA-65 + Ed25519 key (D434). */
+export const WRITE_KEY_TEXT = 2646;
+/** Length of a write proof in unpadded base64url: a 3,373-byte composite signature. */
+export const WRITE_PROOF_TEXT = 4498;
+/** Length of a chain link in unpadded base64url: 32 bytes. */
+export const LINK_TEXT = 43;
 
 /** Input of `owner_list` (`OwnerListRequest`): the previous page's `next`, or nothing for the first page. */
 export interface OwnerListRequest {
@@ -49,8 +62,11 @@ export interface OwnerVaultEntry {
   generation: number;
   /** Stored file size in bytes. */
   size: number;
-  /** The vault's public write key (unpadded base64url), or null when it has none. */
-  write_public_key: string | null;
+  /**
+   * The short form of the vault's write key (lowercase hex SHA-256 of its raw bytes), or null when it has none. A list names
+   * the hash because a full composite key would leave room for two vaults per page.
+   */
+  write_key_sha256: string | null;
   /** The vault's key wrap as JSON text (ciphertext under the account key), or null when its create stored none. */
   wrap: string | null;
 }
@@ -114,9 +130,13 @@ export interface OwnerPutChunkRequest {
   offset: number;
   /** Canonical unpadded base64url of the raw chunk bytes. */
   data_b64: string;
-  /** The write proof (unpadded base64url Ed25519 signature), the same on every chunk. */
-  write_proof: string;
-  /** The public write key; on a create only. */
+  /** The link of the next chunk, or the chain's terminator on the last one (unpadded base64url, 32 bytes). */
+  next_link: string;
+  /** The composite write proof (unpadded base64url, 3,373 bytes); on chunk 0 only. */
+  write_proof?: string;
+  /** The ciphertext digest the proof signs (64 lowercase hex); on chunk 0 only. */
+  ciphertext_sha256?: string;
+  /** The public write key (unpadded base64url, 1,984 bytes); on chunk 0 of a create only. */
   write_public_key?: string;
   /** The vault key wrap (JSON text); on the final chunk of a create only. */
   wrap?: string;
@@ -157,13 +177,13 @@ const fieldsOf = <T>() => <const L extends readonly (keyof T)[]>(fields: L & ([k
 /** Every shape's fields in the contract's order, for the test that compares them with contracts/secrets.md. */
 export const OWNER_FIELDS = {
   OwnerListRequest: fieldsOf<OwnerListRequest>()(["after"]),
-  OwnerVaultEntry: fieldsOf<OwnerVaultEntry>()(["vault_id", "generation", "size", "write_public_key", "wrap"]),
+  OwnerVaultEntry: fieldsOf<OwnerVaultEntry>()(["vault_id", "generation", "size", "write_key_sha256", "wrap"]),
   OwnerVaultList: fieldsOf<OwnerVaultList>()(["vaults", "next"]),
   OwnerVaultRequest: fieldsOf<OwnerVaultRequest>()(["vault_id"]),
   OwnerVaultHead: fieldsOf<OwnerVaultHead>()(["vault_id", "generation", "ciphertext_sha256", "write_public_key", "wrap"]),
   OwnerGetChunkRequest: fieldsOf<OwnerGetChunkRequest>()(["vault_id", "offset", "max_bytes"]),
   GetChunkResponse: fieldsOf<GetChunkResponse>()(["vault_id", "generation", "total_bytes", "offset", "data_b64", "done"]),
-  OwnerPutChunkRequest: fieldsOf<OwnerPutChunkRequest>()(["vault_id", "expected_generation", "request_id", "total_bytes", "offset", "data_b64", "write_proof", "write_public_key", "wrap"]),
+  OwnerPutChunkRequest: fieldsOf<OwnerPutChunkRequest>()(["vault_id", "expected_generation", "request_id", "total_bytes", "offset", "data_b64", "next_link", "write_proof", "ciphertext_sha256", "write_public_key", "wrap"]),
   WriteReceipt: fieldsOf<WriteReceipt>()(["vault_id", "generation", "ciphertext_sha256", "idempotent_retry", "durable"]),
   PutChunkResponse: fieldsOf<PutChunkResponse>()(["vault_id", "received_bytes", "committed", "receipt"]),
   RoleStatusReply: fieldsOf<RoleStatusReply>()(["node_id", "role_enabled", "vault_count"]),

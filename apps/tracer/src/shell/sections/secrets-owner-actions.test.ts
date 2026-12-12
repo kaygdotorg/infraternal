@@ -8,7 +8,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  CREATE_CHUNK_BYTES, MAX_VAULT_CHUNK_BYTES, MAX_WRAP_BYTES, OWNER_FIELDS, ROLE_STATUS_ACTION, VAULT_OWNER_GET_CHUNK_ACTION,
+  CREATE_CHUNK_BYTES, CREATE_FIRST_CHUNK_BYTES, MAX_VAULT_CHUNK_BYTES, WRITE_FIRST_CHUNK_BYTES, MAX_WRAP_BYTES, OWNER_FIELDS, ROLE_STATUS_ACTION, VAULT_OWNER_GET_CHUNK_ACTION,
   VAULT_OWNER_HEAD_ACTION, VAULT_OWNER_LIST_ACTION, VAULT_OWNER_PUT_CHUNK_ACTION,
 } from "./secrets-owner-actions";
 
@@ -50,9 +50,9 @@ test("the owner calls' shapes are the contract's, field for field", () => {
   expect(names(OWNER_FIELDS.OwnerListRequest)).toEqual(braceFields("**`owner_list`** is"));
   expect(braceFields("**`owner_list`** is", 1)).toEqual(["vaults", ...names(OWNER_FIELDS.OwnerVaultEntry), "next"]);
   expect(names(OWNER_FIELDS.OwnerGetChunkRequest)).toEqual(braceFields("- `secrets.vault.owner_get_chunk` (read)"));
-  // owner_put_chunk is put_chunk without its grant, plus the proof, the write key and the wrap.
-  expect(contract).toContain("the `put_chunk` fields without `grant`, plus `write_proof` and, on a create, `write_public_key` and `wrap`");
-  expect(names(OWNER_FIELDS.OwnerPutChunkRequest)).toEqual([...rustFields("plugin.rs", "PutChunkRequest").filter((field) => field !== "grant"), "write_proof", "write_public_key", "wrap"]);
+  // owner_put_chunk is put_chunk without its grant, plus the chain link, the proof and its digest, the write key and the wrap.
+  expect(contract).toContain("the `put_chunk` fields without `grant`, plus `next_link` on every chunk, `write_proof` and `ciphertext_sha256` on chunk 0, and, on a create, `write_public_key` on chunk 0 and `wrap` on the final chunk");
+  expect(names(OWNER_FIELDS.OwnerPutChunkRequest)).toEqual([...rustFields("plugin.rs", "PutChunkRequest").filter((field) => field !== "grant"), "next_link", "write_proof", "ciphertext_sha256", "write_public_key", "wrap"]);
 });
 
 test("the replies the owner calls reuse are the Rust structs'", () => {
@@ -65,5 +65,6 @@ test("the replies the owner calls reuse are the Rust structs'", () => {
 test("the size limits are the host's", () => {
   expect(MAX_VAULT_CHUNK_BYTES).toBe(rustConst("plugin.rs", "MAX_VAULT_CHUNK_BYTES"));
   expect(contract).toContain(`at most ${MAX_WRAP_BYTES.toLocaleString("en-US")} bytes`);
-  expect(contract).toContain(`a client sends a create in chunks of at most ${CREATE_CHUNK_BYTES / 1024} KiB`);
+  expect(contract).toContain(`a client sends a create's later chunks in chunks of at most ${CREATE_CHUNK_BYTES / 1024} KiB`);
+  expect(contract).toContain(`so it holds at most ${CREATE_FIRST_CHUNK_BYTES} bytes of the file; chunk 0 of a later write holds at most ${WRITE_FIRST_CHUNK_BYTES / 1024} KiB`);
 });

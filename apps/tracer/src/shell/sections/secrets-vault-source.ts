@@ -31,9 +31,9 @@
  */
 import type { FieldType } from "../../../../../packages/ui/src/item-field-types";
 import { ago } from "../../canvas/updates/words";
-import type { VaultModule, VaultSession } from "./secrets-module";
+import type { UploadPlan, VaultModule, VaultSession } from "./secrets-module";
 import { SecretsMessage, type Vault, type VaultField, type VaultItem, type VaultSource, type VaultSourceStatus } from "./secrets-source";
-import { RolledBack, StaleGeneration, type SecretsTransport, type StoredVault } from "./secrets-transport";
+import { RolledBack, StaleGeneration, uploadChunkSizes, type SecretsTransport, type StoredVault } from "./secrets-transport";
 import type { VaultPins } from "./secrets-pins";
 import type { ListedVault, VaultListSource } from "./secrets-vault-list";
 
@@ -100,6 +100,17 @@ function requestId(): string {
 
 /** The fields as the module takes them: id, name, type and value only. */
 const fieldsJson = (fields: readonly VaultField[]): string => JSON.stringify(fields.map(({ id, key, type, value }) => ({ id, key, type, value })));
+
+/**
+ * The short form of a write key a head returned (lowercase hex SHA-256 of its raw bytes), to compare with the module's
+ * own as a list entry is compared. A key that is not base64url gives "", which matches no key.
+ */
+async function keyHash(writeKey: string): Promise<string> {
+  if (!/^[A-Za-z0-9_-]*$/.test(writeKey)) return "";
+  const raw = Uint8Array.from(atob(writeKey.replace(/-/g, "+").replace(/_/g, "/")), (char) => char.charCodeAt(0));
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", raw));
+  return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
 /** The key binding a wrap names (it is authenticated when the module opens the wrap), or "" when it names none. */
 export function bindingOf(wrapJson: string): string {
@@ -233,7 +244,7 @@ export function createVaultSource(options: VaultSourceOptions): LiveVaultSource 
       close(id, PROBLEMS.unreadable);
       return undefined;
     }
-    if (!ref.write_public_key || ref.write_public_key !== current.vaultWriteKey(id)) { close(id, PROBLEMS.changedElsewhere); return undefined; }
+    if (!ref.write_key_sha256 || ref.write_key_sha256 !== current.vaultWriteKeyHash(id)) { close(id, PROBLEMS.changedElsewhere); return undefined; }
     opened.add(id);
     closed.delete(id);
     const generation = current.vaultGeneration(id);
@@ -301,7 +312,7 @@ export function createVaultSource(options: VaultSourceOptions): LiveVaultSource 
     let fresh: ListedVault;
     try {
       const head = await transport.head(ref.host_id, ref.vault_id);
-      fresh = { ...ref, generation: head.generation, write_public_key: head.write_public_key, wrap: head.wrap ?? ref.wrap };
+      fresh = { ...ref, generation: head.generation, write_key_sha256: head.write_public_key === null ? null : await keyHash(head.write_public_key), wrap: head.wrap ?? ref.wrap };
     } catch { if (live(at)) close(ref.vault_id, PROBLEMS.unreachable); return; }
     if (!live(at)) return;
     const fetched = await fetchOne(fresh);
@@ -325,8 +336,8 @@ export function createVaultSource(options: VaultSourceOptions): LiveVaultSource 
     let envelope: string;
     try {
       envelope = current.sealVault(vaultId, requestId());
-      const writeProof = current.vaultWriteProof(vaultId, envelope);
-      await transport.put(ref.host_id, vaultId, expected, envelope, { writeProof });
+      const plan = JSON.parse(current.vaultSignUpload(vaultId, envelope, "", ...uploadChunkSizes(false))) as UploadPlan;
+      await transport.put(ref.host_id, vaultId, expected, envelope, plan);
     } catch (error) {
       // The change is in the module but not stored: read the stored file back, so the page shows what is kept.
       if (live(at)) {
@@ -420,19 +431,19 @@ export function createVaultSource(options: VaultSourceOptions): LiveVaultSource 
         const current = unlocked(at);
         const created = JSON.parse(current.createVault(name)) as { vault_id: string; wrap: unknown; binding: string };
         const id = created.vault_id;
-        // The exact text the create proof signs and the host stores: the host hashes these bytes (contracts/secrets.md §4a).
+        // The exact text the create's chain binds and the host stores: the host hashes these bytes (contracts/secrets.md §4a).
         const wrap = JSON.stringify(created.wrap);
         try {
           const envelope = current.sealVault(id, requestId());
-          const writePublicKey = current.vaultWriteKey(id);
-          await transport.put(host, id, 0, envelope, { writeProof: current.vaultCreateProof(id, envelope, wrap), writePublicKey, wrap });
+          const plan = JSON.parse(current.vaultSignUpload(id, envelope, wrap, ...uploadChunkSizes(true))) as UploadPlan;
+          await transport.put(host, id, 0, envelope, plan, wrap);
           // Stored: its pin (binding and generation 1) is recorded before a lock is noticed, so no later copy under
           // another key, and no file at generation 0, can stand in for it on this device.
           const recorded = await keep(id, 1, created.binding);
           unlocked(at).vaultCommitted(id, envelope);
           opened.add(id);
           if (!recorded) close(id, PROBLEMS.unreadable);
-          const listed: ListedVault = { vault_id: id, host_id: host, generation: 1, wrap, write_public_key: writePublicKey };
+          const listed: ListedVault = { vault_id: id, host_id: host, generation: 1, wrap, write_key_sha256: plan.write_key_sha256 };
           await list.added(listed);
           // Stored, but locked meanwhile: the next unlock lists it from the host; this page adds nothing to a locked list.
           unlocked(at);

@@ -48,7 +48,7 @@
 use crate::{
     envelope::{
         EnvelopeError, VaultEnvelope, VaultId, VaultKey, account_key_binding,
-        verify_and_open_vault_envelope,
+        validate_envelope_header, verify_and_open_vault_envelope,
     },
     kdbx::{
         KdbxError, MAX_EDITED_VALUE_BYTES, mark_unsaved_edit, new_kdbx_database, open_kdbx_bytes,
@@ -56,7 +56,8 @@ use crate::{
     },
     unlock::{UnlockError, VaultKeyWrap, VaultUnlockSession},
     write_proof::{
-        WriteProofError, WritePublicKey, WriteSigningKey, create_proof_message, write_proof_message,
+        ChainChunk, WriteChain, WriteProofError, WritePublicKey, WriteSigningKey, digest_from_hex,
+        write_digest, write_proof_message,
     },
 };
 use keepass::{
@@ -109,12 +110,43 @@ pub enum VaultClientError {
     /// A field or item failed the checks named here (type, id, size or count).
     #[error("invalid item: {0}")]
     InvalidItem(&'static str),
-    /// No write proof is made for this envelope.
+    /// A write could not be signed: a create came without its wrap (or a later write with one), a chunk size is zero,
+    /// or the platform gave no randomness.
     #[error("write proof: {0}")]
     WriteProof(#[from] WriteProofError),
-    /// The envelope is not the file this vault sealed last, so it gets no write proof.
+    /// The file is not the exact bytes this vault sealed last, so it gets no write proof.
     #[error("not the file this vault sealed")]
     NotSealedHere,
+    /// A create's key wrap is not the one [`OpenVault::create`] made, so the create gets no proof.
+    #[error("not the key wrap this vault was created with")]
+    NotCreatedHere,
+    /// The write key a host reports for the vault is not the one its vault key makes: another party created or
+    /// replaced the vault, and it would accept that party's writes and refuse this device's (JU5 P2).
+    #[error("the vault's stored write key is not its own")]
+    ForeignWriteKey,
+}
+
+/// A sealed file ready to upload: the proof for chunk 0, the key on a create, and every chunk's place and link
+/// ([`crate::write_proof`]). The sender sends chunk `i` as `file[offset..offset + len]` with its `next_link`; the
+/// proof (and, on a create, the key) goes on chunk 0 only, and a create's wrap on its last chunk only.
+#[derive(Debug)]
+pub struct SignedUpload {
+    /// The generation the write replaces (`0` for a create).
+    pub expected_generation: u64,
+    /// The envelope's request id.
+    pub request_id: String,
+    /// The file length in bytes.
+    pub total_bytes: usize,
+    /// The composite proof (unpadded base64url), sent on chunk 0.
+    pub write_proof: String,
+    /// The vault's write key, sent on chunk 0 of a create only.
+    pub write_public_key: Option<WritePublicKey>,
+    /// Lowercase hex SHA-256 of the write key (its short form), which a host's vault list names.
+    pub write_key_sha256: String,
+    /// SHA-256 of the signed message: the `write_digest` a host's save receipt for this write must carry (#887).
+    pub write_digest: [u8; 32],
+    /// The chunks in upload order.
+    pub chunks: Vec<ChainChunk>,
 }
 
 /// What kind of item this is. A login shows its first plain field in lists; a note shows "Note".
@@ -217,9 +249,12 @@ pub struct OpenVault {
     generation: u64,
     /// The decrypted vault.
     db: Database,
-    /// SHA-256 of the write-proof message of the file [`Self::seal`] made last for this generation, if any. Only that
-    /// file gets a proof.
+    /// SHA-256 of the exact bytes of the file [`Self::seal`] made last for this generation (its JSON as
+    /// `serde_json` writes it), if any. Only that file gets a proof.
     sealed: Option<[u8; 32]>,
+    /// The key wrap [`Self::create`] made, until the first write is stored. A create's proof binds only this wrap (JU5
+    /// P3): another one would lock every other device out of the vault. `None` for a vault opened from storage.
+    created_wrap: Option<VaultKeyWrap>,
 }
 
 impl OpenVault {
@@ -248,6 +283,7 @@ impl OpenVault {
                 generation: 0,
                 db,
                 sealed: None,
+                created_wrap: Some(wrap.clone()),
             },
             wrap,
         ))
@@ -295,6 +331,7 @@ impl OpenVault {
             generation: envelope.generation,
             db,
             sealed: None,
+            created_wrap: None,
         })
     }
 
@@ -400,9 +437,10 @@ impl OpenVault {
         Ok(())
     }
 
-    /// Seals the vault as it is now into the file for the next generation, without changing anything else here. Send it
-    /// to the Secrets node with a conditional write for [`Self::generation`] and its [`Self::write_proof`], then call
-    /// [`Self::committed`] with it. Sealing again replaces the file that can be proved.
+    /// Seals the vault as it is now into the file for the next generation, without changing anything else here.
+    /// Serialize it with `serde_json` (the browser module returns that text), sign those bytes with
+    /// [`Self::sign_upload`], send them to the Secrets host as a conditional write for [`Self::generation`], then call
+    /// [`Self::committed`] with it. Sealing again replaces the file that can be signed.
     ///
     /// # Errors
     /// [`VaultClientError::Kdbx`] when the file could not be written, or would not open again.
@@ -416,12 +454,31 @@ impl OpenVault {
         )?;
         // Dropping the update leaves the database unchanged; `committed` reads the stored file instead of adopting.
         let envelope = sealed.envelope.clone();
-        self.sealed = Some(sealed_digest(&write_proof_message(
-            &self.id,
-            self.generation,
-            &envelope,
-        )?));
+        let file = serde_json::to_vec(&envelope)
+            .map_err(|_| EnvelopeError::InvalidEncoding("envelope"))?;
+        self.sealed = Some(sealed_digest(&file));
         Ok(envelope)
+    }
+
+    /// Checks the write key a host reports for this vault against the one its vault key makes (JU5 P2): `reported` is
+    /// the key's short form (lowercase hex SHA-256, as a vault list names it) or the full key (unpadded base64url, as a
+    /// head returns it). A vault whose stored key is someone else's must not be used: that party can overwrite it and
+    /// this device cannot save to it. Callers check before they show or edit an opened vault.
+    ///
+    /// # Errors
+    /// [`VaultClientError::ForeignWriteKey`] for any other key, or text that is neither form.
+    pub fn check_write_key(&self, reported: &str) -> Result<(), VaultClientError> {
+        let own = self.write_public_key();
+        let matches = if reported.len() == 64 {
+            reported == own.sha256_hex()
+        } else {
+            WritePublicKey::from_b64(reported).is_ok_and(|key| key == own)
+        };
+        if matches {
+            Ok(())
+        } else {
+            Err(VaultClientError::ForeignWriteKey)
+        }
     }
 
     /// The vault's public write key, sent with its first write so the Secrets node can check every later one (#830).
@@ -430,58 +487,85 @@ impl OpenVault {
         WriteSigningKey::derive(&self.key, &self.id).public()
     }
 
-    /// The write proof for storing `envelope` over the vault's current generation: an Ed25519 signature that only a
-    /// holder of the vault key can make, so a relaying server cannot forge, replay or replace the write
-    /// ([`crate::write_proof`]).
+    /// Signs the upload of `file`, the exact bytes of the envelope [`Self::seal`] made last, as the write over the
+    /// vault's current generation: one composite ML-DSA-65 + Ed25519 proof over the chain head, so a relaying server
+    /// cannot forge, replay, splice or cut the write ([`crate::write_proof`], D434). A create (the vault is at
+    /// generation 0) passes `wrap`, the exact key-wrap bytes stored with the vault; any later write passes `None`.
+    /// Chunk 0 holds at most `first_chunk_bytes` and later chunks at most `chunk_bytes`.
     ///
-    /// Only the file [`Self::seal`] made last, for the next generation of this vault under this key, gets a proof; the
-    /// vault is not a signing service for files it did not make.
-    ///
-    /// # Errors
-    /// [`VaultClientError::Envelope`] for a file of another vault, generation or key; [`VaultClientError::WriteProof`]
-    /// for a file the format does not allow; [`VaultClientError::NotSealedHere`] for any other file.
-    pub fn write_proof(&self, envelope: &VaultEnvelope) -> Result<String, VaultClientError> {
-        let message = self.provable(envelope)?;
-        Ok(WriteSigningKey::derive(&self.key, &self.id).prove(&message))
-    }
-
-    /// The proof for the vault's first write: like [`Self::write_proof`] at generation 0, and also binding `wrap`, the
-    /// exact key-wrap bytes stored with the vault ([`crate::write_proof::create_proof_message`]).
+    /// Only the sealed file is signed, byte for byte; the vault is not a signing service for files it did not make.
     ///
     /// # Errors
-    /// As for [`Self::write_proof`], and [`VaultClientError::Envelope`] once the vault has been stored (generation 1 or
-    /// later), when its first write is long done.
-    pub fn create_proof(
+    /// [`VaultClientError::NotSealedHere`] for any other bytes; [`VaultClientError::NotCreatedHere`] for a create
+    /// whose wrap is not the one [`Self::create`] made; [`VaultClientError::Envelope`] when the file is not
+    /// this vault's next generation under its key; [`VaultClientError::WriteProof`] when the wrap does not match create
+    /// or update, a size is zero, or signing fails.
+    pub fn sign_upload(
         &self,
-        envelope: &VaultEnvelope,
-        wrap: &[u8],
-    ) -> Result<String, VaultClientError> {
-        if self.generation != 0 {
-            return Err(EnvelopeError::InvalidGeneration(envelope.generation).into());
+        file: &[u8],
+        wrap: Option<&[u8]>,
+        first_chunk_bytes: usize,
+        chunk_bytes: usize,
+    ) -> Result<SignedUpload, VaultClientError> {
+        if self.sealed != Some(sealed_digest(file)) {
+            return Err(VaultClientError::NotSealedHere);
         }
-        self.provable(envelope)?;
-        let message = create_proof_message(&self.id, envelope, wrap)?;
-        Ok(WriteSigningKey::derive(&self.key, &self.id).prove(&message))
-    }
-
-    /// The write-proof message of `envelope` when it is the file this vault sealed last (see [`Self::write_proof`]).
-    fn provable(&self, envelope: &VaultEnvelope) -> Result<Vec<u8>, VaultClientError> {
+        // The digest above already ties `file` to the envelope `seal` made; these checks name the reason a stale or
+        // foreign file would fail, and keep the signed fields tied to this vault if `seal` ever changes.
+        let envelope: VaultEnvelope =
+            serde_json::from_slice(file).map_err(|_| EnvelopeError::InvalidEncoding("envelope"))?;
+        validate_envelope_header(&envelope)?;
         if envelope.vault_id != self.id {
             return Err(EnvelopeError::VaultIdMismatch.into());
-        }
-        if Some(envelope.generation) != self.generation.checked_add(1) {
-            return Err(EnvelopeError::InvalidGeneration(envelope.generation).into());
         }
         if envelope.account_key_binding != self.binding {
             return Err(EnvelopeError::KeyBindingMismatch.into());
         }
-        let message = write_proof_message(&self.id, self.generation, envelope)?;
-        // Same message, same file: the message names every envelope field but the ciphertext, and the ciphertext's
-        // digest, which the node checks against the bytes it stores. Proving it again gives the same signature.
-        if self.sealed != Some(sealed_digest(&message)) {
-            return Err(VaultClientError::NotSealedHere);
+        if Some(envelope.generation) != self.generation.checked_add(1) {
+            return Err(EnvelopeError::InvalidGeneration(envelope.generation).into());
         }
-        Ok(message)
+        let create = self.generation == 0;
+        if create != wrap.is_some() {
+            return Err(WriteProofError::InvalidRequest.into());
+        }
+        if let Some(wrap) = wrap {
+            self.check_created_wrap(wrap)?;
+        }
+        let chain = WriteChain::build(file, first_chunk_bytes, chunk_bytes, wrap)?;
+        let message = write_proof_message(
+            &self.id,
+            self.generation,
+            envelope.generation,
+            &envelope.request_id,
+            file.len() as u64,
+            &digest_from_hex(&envelope.ciphertext_sha256)?,
+            &chain.head,
+        )?;
+        let key = WriteSigningKey::derive(&self.key, &self.id);
+        let public = key.public();
+        Ok(SignedUpload {
+            expected_generation: self.generation,
+            request_id: envelope.request_id,
+            total_bytes: file.len(),
+            write_digest: write_digest(&message),
+            write_proof: key.prove_write(&message)?,
+            write_key_sha256: public.sha256_hex(),
+            write_public_key: create.then_some(public),
+            chunks: chain.chunks,
+        })
+    }
+
+    /// Checks that `wrap`, the bytes a create will send and bind, is the wrap [`Self::create`] made: it parses as a
+    /// [`VaultKeyWrap`] (unknown fields refused) equal to that one. Another spelling of the same wrap passes, since
+    /// every device reads it as the same wrap; any other wrap (corrupt, another vault's, or one whose ciphertext the
+    /// account key cannot open) would lock every other device out of the vault, so the vault does not sign it.
+    fn check_created_wrap(&self, wrap: &[u8]) -> Result<(), VaultClientError> {
+        let sent: VaultKeyWrap =
+            serde_json::from_slice(wrap).map_err(|_| VaultClientError::NotCreatedHere)?;
+        if self.created_wrap.as_ref() != Some(&sent) {
+            return Err(VaultClientError::NotCreatedHere);
+        }
+        Ok(())
     }
 
     /// Takes the file the node has now stored (made by [`Self::seal`]) as this vault's state: it is opened, checked to be
@@ -503,8 +587,9 @@ impl OpenVault {
         // The copy being replaced goes the way a closed vault does (see the module docs on wiping).
         wipe_plain_values(&mut std::mem::replace(&mut self.db, stored));
         self.generation = next;
-        // A seal was for the generation before; the next one needs a new seal.
+        // A seal was for the generation before; the next one needs a new seal. The create is done.
         self.sealed = None;
+        self.created_wrap = None;
         Ok(())
     }
 
@@ -552,11 +637,12 @@ fn wipe_plain_values(db: &mut Database) {
     }
 }
 
-/// The SHA-256 of a write-proof message, kept to recognise the file a vault sealed (see [`OpenVault::write_proof`]).
-fn sealed_digest(message: &[u8]) -> [u8; 32] {
+/// The SHA-256 of a sealed file's exact bytes, kept to recognise the file a vault sealed (see
+/// [`OpenVault::sign_upload`]).
+fn sealed_digest(file: &[u8]) -> [u8; 32] {
     use sha2::Digest as _;
     let mut digest = [0u8; 32];
-    digest.copy_from_slice(&sha2::Sha256::digest(message));
+    digest.copy_from_slice(&sha2::Sha256::digest(file));
     digest
 }
 

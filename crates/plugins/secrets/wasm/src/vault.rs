@@ -27,10 +27,43 @@ use infraternal_plugin_secrets::{
     envelope::{VaultEnvelope, VaultId},
     unlock::VaultKeyWrap,
     vault_client::{Item, ItemField, ItemKind, OpenVault},
+    write_proof::{WritePublicKey, digest_to_hex, link_to_b64},
 };
 use serde::Serialize;
 use wasm_bindgen::prelude::{JsError, JsValue, wasm_bindgen};
 use zeroize::Zeroizing;
+
+/// A signed upload as the page sends it (see `vaultSignUpload`).
+#[derive(Serialize)]
+struct UploadPlan<'a> {
+    /// The generation the write replaces (0 for a create).
+    expected_generation: u64,
+    /// The envelope's request id.
+    request_id: &'a str,
+    /// The file length in UTF-8 bytes.
+    total_bytes: usize,
+    /// The composite proof, unpadded base64url, for chunk 0.
+    write_proof: &'a str,
+    /// The write key for chunk 0 of a create; null on any later write.
+    write_public_key: Option<String>,
+    /// Lowercase hex SHA-256 of the write key.
+    write_key_sha256: &'a str,
+    /// Lowercase hex SHA-256 of the signed message, which the host's save receipt names.
+    write_digest: String,
+    /// The chunks in upload order.
+    chunks: Vec<PlannedChunk>,
+}
+
+/// One chunk of an upload: send `envelope` bytes `offset..offset + len` with `next_link`.
+#[derive(Serialize)]
+struct PlannedChunk {
+    /// Byte offset in the file.
+    offset: usize,
+    /// Byte length (at least 1).
+    len: usize,
+    /// The link of the next chunk (or the terminator), unpadded base64url.
+    next_link: String,
+}
 
 /// A new vault: its id, the wrapped key to store with the account, and the binding to pin.
 #[derive(Serialize)]
@@ -261,42 +294,73 @@ impl Session {
         text(&envelope)
     }
 
-    /// The vault's public write key (unpadded base64url), sent with its first write.
+    /// The vault's public write key (unpadded base64url of the 1,984-byte composite key), sent with its first write.
     ///
     /// # Errors
     /// Fails for a vault that is not open.
     #[wasm_bindgen(js_name = vaultWriteKey)]
     pub fn vault_write_key(&self, vault_id: &str) -> Result<String, JsError> {
         let vault = self.open(vault_id)?;
-        // Deriving the key pair leaves its seed on the stack.
+        // Deriving the key pair leaves its seeds on the stack.
         Ok(scrubbed(|| vault.write_public_key().to_b64()))
     }
 
-    /// The write proof (unpadded base64url) for storing `envelope`, made by `sealVault`, over the current generation.
+    /// Lowercase hex SHA-256 of the vault's write key (its short form): what a host's vault list names, to compare
+    /// with.
     ///
     /// # Errors
-    /// Fails for a vault that is not open, or for any file but the one `sealVault` made last for the next generation.
-    #[wasm_bindgen(js_name = vaultWriteProof)]
-    pub fn vault_write_proof(&self, vault_id: &str, envelope: &str) -> Result<String, JsError> {
-        let envelope: VaultEnvelope = message(envelope)?;
+    /// Fails for a vault that is not open.
+    #[wasm_bindgen(js_name = vaultWriteKeyHash)]
+    pub fn vault_write_key_hash(&self, vault_id: &str) -> Result<String, JsError> {
         let vault = self.open(vault_id)?;
-        scrubbed(|| vault.write_proof(&envelope)).map_err(JsError::from)
+        Ok(scrubbed(|| vault.write_public_key().sha256_hex()))
     }
 
-    /// The proof (unpadded base64url) for a vault's first write: it also binds `wrap`, the exact key-wrap JSON sent with it.
+    /// Signs the upload of `envelope`, the exact JSON text `sealVault` made last (sent byte for byte), over the vault's
+    /// current generation, and returns the plan as JSON: `expected_generation`, `request_id`, `total_bytes`,
+    /// `write_proof` (send on chunk 0), `write_public_key` (chunk 0 of a create, else null), `write_key_sha256`,
+    /// `write_digest` (lowercase hex; a host's save receipt for this write carries it, #887), and `chunks`, each
+    /// `{offset, len, next_link}` with the link as unpadded base64url. A create passes `wrap`, the exact key-wrap JSON
+    /// sent on its last chunk; any later write passes an empty string. Offsets and lengths count UTF-8 bytes of
+    /// `envelope`.
     ///
     /// # Errors
-    /// Fails for a vault that is not open, or for any file but the one `sealVault` made last for the next generation.
-    #[wasm_bindgen(js_name = vaultCreateProof)]
-    pub fn vault_create_proof(
+    /// Fails for a vault that is not open, any file but the one `sealVault` made last, a wrap on a later write or none
+    /// on a create, a create's wrap that is not the one `createVault` made, a zero chunk size, or a platform without
+    /// randomness.
+    #[wasm_bindgen(js_name = vaultSignUpload)]
+    pub fn vault_sign_upload(
         &self,
         vault_id: &str,
         envelope: &str,
         wrap: &str,
+        first_chunk_bytes: usize,
+        chunk_bytes: usize,
     ) -> Result<String, JsError> {
-        let envelope: VaultEnvelope = message(envelope)?;
         let vault = self.open(vault_id)?;
-        scrubbed(|| vault.create_proof(&envelope, wrap.as_bytes())).map_err(JsError::from)
+        let wrap = (!wrap.is_empty()).then_some(wrap.as_bytes());
+        let signed = scrubbed(|| {
+            vault.sign_upload(envelope.as_bytes(), wrap, first_chunk_bytes, chunk_bytes)
+        })
+        .map_err(JsError::from)?;
+        text(&UploadPlan {
+            expected_generation: signed.expected_generation,
+            request_id: &signed.request_id,
+            total_bytes: signed.total_bytes,
+            write_proof: &signed.write_proof,
+            write_public_key: signed.write_public_key.as_ref().map(WritePublicKey::to_b64),
+            write_key_sha256: &signed.write_key_sha256,
+            write_digest: digest_to_hex(&signed.write_digest),
+            chunks: signed
+                .chunks
+                .iter()
+                .map(|chunk| PlannedChunk {
+                    offset: chunk.offset,
+                    len: chunk.len,
+                    next_link: link_to_b64(&chunk.next_link),
+                })
+                .collect(),
+        })
     }
 
     /// The open vault's name.

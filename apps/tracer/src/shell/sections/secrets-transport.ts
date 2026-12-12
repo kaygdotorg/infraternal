@@ -4,7 +4,8 @@
  * shaped as `secrets-owner-actions.ts` says (contracts/secrets.md §4a).
  *
  * Everything that crosses here is ciphertext or opaque. A vault's file is sealed by the vault module, and its name is inside
- * it. Its key wrap is sealed under the account key. The write proof and write key are a signature and a public key (D495 Q6).
+ * it. Its key wrap is sealed under the account key. The write proof and write key are a composite ML-DSA-65 + Ed25519
+ * signature and public key (D495 Q6, D434): one proof per write on chunk 0, and every chunk chained to it by a hash link.
  * The server that relays a call sees which host and which vault id, never a name or a value (D491).
  *
  * {@link createConnectionTransport} runs the owner actions over the signed-in connection, in chunks that keep every call
@@ -16,14 +17,18 @@
  * chunk names (above 0, at most what a host keeps); that `done` is true exactly at the end; that a file's generation is never
  * below what this device has seen and never goes back while it is read; that a listed or read vault is a stored one
  * (generation 1 up, a listed size 1 up to what a host keeps); that a wrap or key fits its limit in UTF-8 bytes; and on a
- * write, each chunk's vault id, byte count and commit flag, and the receipt's vault, generation, digest and flags.
+ * write, the upload plan's shape (contiguous chunks covering the file, each within its call's room, links, proof and key of
+ * the right length), each chunk's vault id, byte count and commit flag, and the receipt's vault, generation, digest and flags.
  *
  * What is not checked here, and why: a chunk of a stored file carries no write key in the contract
- * (`GetChunkResponse`), so there is nothing to compare across chunks. The write key comes from the list or the head, and the
- * source compares it with the key the vault key makes on every open (`secrets-vault-source.ts`).
+ * (`GetChunkResponse`), so there is nothing to compare across chunks. The write key comes from the list (its short form) or
+ * the head, and the source compares it with the key the vault key makes on every open (`secrets-vault-source.ts`). The
+ * receipt is not yet signed by the host, so "Saved" is not checked against a hostile server (#887).
  */
+import type { UploadPlan } from "./secrets-module";
 import {
-  CREATE_CHUNK_BYTES, MAX_SERIALIZED_ENVELOPE_BYTES, MAX_VAULT_CHUNK_BYTES, MAX_WRAP_BYTES, ROLE_STATUS_ACTION,
+  CREATE_CHUNK_BYTES, CREATE_FIRST_CHUNK_BYTES, LINK_TEXT, MAX_SERIALIZED_ENVELOPE_BYTES, MAX_VAULT_CHUNK_BYTES, MAX_WRAP_BYTES,
+  ROLE_STATUS_ACTION, WRITE_FIRST_CHUNK_BYTES, WRITE_KEY_TEXT, WRITE_PROOF_TEXT,
   VAULT_OWNER_GET_CHUNK_ACTION, VAULT_OWNER_HEAD_ACTION, VAULT_OWNER_LIST_ACTION, VAULT_OWNER_PUT_CHUNK_ACTION,
   type OwnerGetChunkRequest, type OwnerListRequest, type OwnerPutChunkRequest, type OwnerVaultEntry, type OwnerVaultHead,
   type OwnerVaultList, type OwnerVaultRequest,
@@ -37,14 +42,12 @@ export interface StoredVault {
   readonly generation: number;
 }
 
-/** What a write proves. The key and wrap go only with a create (expected generation 0). */
-export interface WriteProof {
-  /** Signature over the write (base64url), from `vaultWriteProof` or, on a create, `vaultCreateProof`. */
-  readonly writeProof: string;
-  /** The vault's public write key (base64url); a create only. */
-  readonly writePublicKey?: string;
-  /** The vault key wrap, as the exact JSON text the create proof signed; a create only. */
-  readonly wrap?: string;
+/**
+ * The chunk sizes to ask `vaultSignUpload` for: chunk 0, then every later chunk. Chunk 0 carries the proof (and on a create
+ * the key) and a create's last chunk the wrap, so each fits the 8 KiB action limit (contracts/secrets.md §4a).
+ */
+export function uploadChunkSizes(create: boolean): readonly [first: number, rest: number] {
+  return create ? [CREATE_FIRST_CHUNK_BYTES, CREATE_CHUNK_BYTES] : [WRITE_FIRST_CHUNK_BYTES, MAX_VAULT_CHUNK_BYTES];
 }
 
 /** The storing host refused a write because the vault moved on: another device wrote first. Nothing was stored. */
@@ -67,10 +70,12 @@ export interface SecretsTransport {
    */
   get(hostId: string, vaultId: string, minGeneration: number): Promise<StoredVault>;
   /**
-   * Stores `envelope` when the vault is still at `expectedGeneration`. A refusal rejects {@link StaleGeneration} when the
-   * host is ahead (another device wrote first) and {@link RolledBack} when it is behind (it lost or undid a generation).
+   * Stores `envelope` when the vault is still at `expectedGeneration`, sent as `plan` says (`vaultSignUpload` with
+   * {@link uploadChunkSizes}). A create (expected generation 0) also passes `wrap`, the exact text the plan was signed with.
+   * A refusal rejects {@link StaleGeneration} when the host is ahead (another device wrote first) and {@link RolledBack} when
+   * it is behind (it lost or undid a generation).
    */
-  put(hostId: string, vaultId: string, expectedGeneration: number, envelope: string, proof: WriteProof): Promise<void>;
+  put(hostId: string, vaultId: string, expectedGeneration: number, envelope: string, plan: UploadPlan, wrap?: string): Promise<void>;
 }
 
 /** A host answered with an older copy of a vault than this device has seen, or than it named a moment before. Refused at once. */
@@ -151,6 +156,45 @@ function storedSize(value: unknown): number {
   return size;
 }
 
+/** A write key's short form from a list: 64 lowercase hex, or null. */
+function keyHash(value: unknown): string | null {
+  if (value === null) return null;
+  if (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value)) throw new Error("the reply's write key hash is not a digest");
+  return value;
+}
+
+/** A full write key from a head: unpadded base64url of exactly the composite key's length, or null. */
+function writeKey(value: unknown): string | null {
+  if (value === null) return null;
+  if (typeof value !== "string" || value.length !== WRITE_KEY_TEXT || !/^[A-Za-z0-9_-]*$/.test(value)) throw new Error("the reply's write key is not a key");
+  return value;
+}
+
+/**
+ * Checks a signed upload plan against the file and the call's room before anything is sent: the plan is for this write
+ * (generation, request id, length), the chunks are contiguous from 0 to the end, each within what its call may carry, and
+ * the proof, key and links have their exact lengths. A create needs its key and wrap; a later write sends neither.
+ */
+function checkedPlan(plan: UploadPlan, bytes: Uint8Array, expectedGeneration: number, requestId: string, wrap: string | undefined): void {
+  const create = expectedGeneration === 0;
+  if (plan.expected_generation !== expectedGeneration || plan.request_id !== requestId || plan.total_bytes !== bytes.byteLength) throw new Error("the signed upload is for another write");
+  if (typeof plan.write_proof !== "string" || plan.write_proof.length !== WRITE_PROOF_TEXT) throw new Error("the signed upload has no proof");
+  if (create !== (plan.write_public_key !== null) || (create && writeKey(plan.write_public_key) === null)) throw new Error("the signed upload's key does not fit the write");
+  if (create !== (wrap !== undefined) || (wrap !== undefined && new TextEncoder().encode(wrap).byteLength > MAX_WRAP_BYTES)) throw new Error("a create needs its wrap, and only a create");
+  const [first, rest] = uploadChunkSizes(create);
+  if (!Array.isArray(plan.chunks) || !plan.chunks.length || plan.chunks.length > bytes.byteLength) throw new Error("the signed upload has no chunks");
+  let at = 0;
+  plan.chunks.forEach((chunk, index) => {
+    const most = index === 0 ? first : rest;
+    if (chunk.offset !== at || !Number.isSafeInteger(chunk.len) || chunk.len < 1 || chunk.len > most) throw new Error("the signed upload's chunks do not tile the file");
+    if (typeof chunk.next_link !== "string" || chunk.next_link.length !== LINK_TEXT || !/^[A-Za-z0-9_-]*$/.test(chunk.next_link)) throw new Error("the signed upload's link is not a link");
+    at += chunk.len;
+  });
+  if (at !== bytes.byteLength) throw new Error("the signed upload's chunks do not tile the file");
+  // A create's last chunk carries the wrap beside its data, so it may never be chunk 0, which already carries the key.
+  if (create && plan.chunks.length < 2) throw new Error("a create needs more than one chunk");
+}
+
 /** Checks one vault entry of a list page. */
 function entryOf(value: unknown): OwnerVaultEntry {
   const entry = value as Record<string, unknown> | null;
@@ -159,7 +203,7 @@ function entryOf(value: unknown): OwnerVaultEntry {
     vault_id: entry.vault_id,
     generation: storedGeneration(entry.generation),
     size: storedSize(entry.size),
-    write_public_key: optionalText(entry.write_public_key, "write key", 64),
+    write_key_sha256: keyHash(entry.write_key_sha256),
     wrap: optionalText(entry.wrap, "wrap", MAX_WRAP_BYTES),
   };
 }
@@ -218,7 +262,7 @@ export function createConnectionTransport(call: CallAction): SecretsTransport {
       vault_id: vaultId,
       generation: count(reply.generation, "generation"),
       ciphertext_sha256: optionalText(reply.ciphertext_sha256, "digest", 64),
-      write_public_key: optionalText(reply.write_public_key, "write key", 64),
+      write_public_key: writeKey(reply.write_public_key),
       wrap: optionalText(reply.wrap, "wrap", MAX_WRAP_BYTES),
     };
   }
@@ -242,23 +286,26 @@ export function createConnectionTransport(call: CallAction): SecretsTransport {
     },
     head,
     get: read,
-    async put(hostId, vaultId, expectedGeneration, envelope, proof) {
+    async put(hostId, vaultId, expectedGeneration, envelope, plan, wrap) {
       const bytes = new TextEncoder().encode(envelope);
       const sealed = JSON.parse(envelope) as { request_id?: unknown; ciphertext_sha256?: unknown };
       const requestId = sealed.request_id;
       if (typeof requestId !== "string" || !bytes.byteLength || bytes.byteLength > MAX_SERIALIZED_ENVELOPE_BYTES) throw new Error("the sealed file is not one the module made");
+      const digest = sealed.ciphertext_sha256;
+      if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)) throw new Error("the sealed file is not one the module made");
+      checkedPlan(plan, bytes, expectedGeneration, requestId, wrap);
       const create = expectedGeneration === 0;
-      if (create && (!proof.writePublicKey || !proof.wrap || new TextEncoder().encode(proof.wrap).byteLength > MAX_WRAP_BYTES)) throw new Error("a create needs its write key and wrap");
-      // A create's final chunk also carries the wrap, so a create goes in smaller chunks (contracts/secrets.md §4a).
-      const size = create ? CREATE_CHUNK_BYTES : MAX_VAULT_CHUNK_BYTES;
-      for (let offset = 0; offset < bytes.byteLength; offset += size) {
-        const slice = bytes.subarray(offset, offset + size);
-        const last = offset + slice.byteLength === bytes.byteLength;
+      for (const [index, chunk] of plan.chunks.entries()) {
+        const { offset } = chunk;
+        const slice = bytes.subarray(offset, offset + chunk.len);
+        const last = index === plan.chunks.length - 1;
+        // Chunk 0 carries the proof and the digest it signs (and a create's key); a create's last chunk carries the wrap.
         const input: OwnerPutChunkRequest = {
           vault_id: vaultId, expected_generation: expectedGeneration, request_id: requestId, total_bytes: bytes.byteLength,
-          offset, data_b64: toBase64url(slice), write_proof: proof.writeProof,
-          ...(create ? { write_public_key: proof.writePublicKey! } : {}),
-          ...(create && last ? { wrap: proof.wrap! } : {}),
+          offset, data_b64: toBase64url(slice), next_link: chunk.next_link,
+          ...(index === 0 ? { write_proof: plan.write_proof, ciphertext_sha256: digest } : {}),
+          ...(create && index === 0 ? { write_public_key: plan.write_public_key! } : {}),
+          ...(create && last ? { wrap: wrap! } : {}),
         };
         let reply: Record<string, unknown>;
         try {
@@ -280,7 +327,7 @@ export function createConnectionTransport(call: CallAction): SecretsTransport {
           if (!receipt || receipt.vault_id !== vaultId || receipt.generation !== expectedGeneration + 1) throw new Error("the host's receipt is not for this write");
           // The digest the host stored is the one this file carries (SHA-256 of its decoded ciphertext, contracts/secrets.md
           // §3), so the receipt is for these bytes and not for some other file at the same generation.
-          if (typeof sealed.ciphertext_sha256 !== "string" || receipt.ciphertext_sha256 !== sealed.ciphertext_sha256) throw new Error("the host's receipt names other bytes");
+          if (receipt.ciphertext_sha256 !== digest) throw new Error("the host's receipt names other bytes");
           if (typeof receipt.idempotent_retry !== "boolean" || typeof receipt.durable !== "boolean") throw new Error("the host's receipt is not a receipt");
         }
       }

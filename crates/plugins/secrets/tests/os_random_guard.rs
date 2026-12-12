@@ -161,8 +161,8 @@ fn ring_is_not_a_dependency() {
     }
 }
 
-/// The unlock-only build (no `codec`), which the QR unlock page loads, carries no Ed25519 code: write proofs belong
-/// to the vault client (Neon review of 8ca16b3a4b, P2-6).
+/// The unlock-only build (no `codec`), which the QR unlock page loads, carries no signature code (neither half of the
+/// composite write proof): write proofs belong to the vault client (Neon review of 8ca16b3a4b, P2-6; D434).
 #[test]
 fn the_unlock_only_build_has_no_signature_code() {
     for args in [
@@ -179,8 +179,13 @@ fn the_unlock_only_build_has_no_signature_code() {
         ][..],
     ] {
         let names = tree(args);
-        for dalek in ["ed25519-dalek", "curve25519-dalek"] {
-            assert!(!names.iter().any(|n| n == dalek), "{args:?} has {dalek}");
+        for signer in [
+            "ed25519-dalek",
+            "curve25519-dalek",
+            "infraternal-sig",
+            "libcrux-ml-dsa",
+        ] {
+            assert!(!names.iter().any(|n| n == signer), "{args:?} has {signer}");
         }
     }
 }

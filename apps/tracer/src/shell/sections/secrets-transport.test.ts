@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * The Secrets transport over the owner actions (#830, D495), run against the hosts double with the contract's exact shapes
- * (`apps/tracer/test/secrets-host-double.ts`): chunked reads and writes, a create's wrap and smaller chunks, a stale write,
- * paging the list, and replies that break a rule.
+ * (`apps/tracer/test/secrets-host-double.ts`): chunked reads and writes, the chained upload with its one proof on chunk 0
+ * (D434), a create's key and wrap and smaller chunks, a stale write, paging the list, and replies that break a rule.
  */
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { createHostsDouble, createMessage, fakeProof, writeMessage, type HostsDouble } from "../../../test/secrets-host-double";
-import { CREATE_CHUNK_BYTES, MAX_SERIALIZED_ENVELOPE_BYTES, MAX_VAULT_CHUNK_BYTES, MAX_WRAP_BYTES, VAULT_OWNER_GET_CHUNK_ACTION, VAULT_OWNER_PUT_CHUNK_ACTION } from "./secrets-owner-actions";
-import { RolledBack, StaleGeneration, createConnectionTransport, type CallAction } from "./secrets-transport";
+import { createHostsDouble, fakeSignUpload, fakeWriteKey, keyShortForm, type HostsDouble } from "../../../test/secrets-host-double";
+import type { UploadPlan } from "./secrets-module";
+import {
+  CREATE_CHUNK_BYTES, CREATE_FIRST_CHUNK_BYTES, MAX_SERIALIZED_ENVELOPE_BYTES, MAX_VAULT_CHUNK_BYTES, MAX_WRAP_BYTES, VAULT_OWNER_GET_CHUNK_ACTION,
+  VAULT_OWNER_PUT_CHUNK_ACTION, WRITE_FIRST_CHUNK_BYTES,
+} from "./secrets-owner-actions";
+import { RolledBack, StaleGeneration, createConnectionTransport, uploadChunkSizes, type CallAction } from "./secrets-transport";
 
 /** The vault every chunk test reads or writes. */
 const VAULT = "vault_" + "a".repeat(32);
-/** The stand-in write key. */
-const KEY = "K".repeat(43);
+/** The stand-in write key, as long as a real composite key. */
+const KEY = fakeWriteKey("transport");
 
 /**
  * A sealed-file-shaped JSON text of about `size` bytes at `generation`. Its ciphertext is canonical base64url and its
@@ -32,8 +36,11 @@ function hostWith(generation: number, size: number): HostsDouble {
   return double;
 }
 
-/** The write proof the double accepts for replacing `expected` with `envelope`. */
-const proofFor = (expected: number, envelope: string): string => fakeProof(KEY, writeMessage(VAULT, expected, JSON.parse(envelope)));
+/** The signed upload the double accepts for replacing `expected` with `envelope` (a create passes its `wrap`). */
+const planFor = (expected: number, envelope: string, wrap: string | null = null): UploadPlan =>
+  fakeSignUpload(KEY, VAULT, expected, envelope, wrap, ...uploadChunkSizes(expected === 0));
+/** A wrap-shaped JSON text padded to `size` bytes. */
+const wrapOf = (size: number): string => JSON.stringify({ version: 1, vault_id: VAULT, account_key_binding: "b".repeat(64), salt: "s".repeat(43), nonce: "n".repeat(16), ciphertext: "c".repeat(64) }).padEnd(size, " ");
 
 test("a file of several chunks reads back whole, every call shaped as the contract says", async () => {
   const double = hostWith(3, MAX_VAULT_CHUNK_BYTES * 2 + 100);
@@ -62,40 +69,90 @@ test("a reply for another vault, at another offset or past the end is refused", 
   for (const call of bad) await expect(createConnectionTransport(call).get("h", VAULT, 0)).rejects.toThrow();
 });
 
-test("a write goes in order in 4096-byte chunks, each with the proof, and no key or wrap after the create", async () => {
+test("a write goes in order, the proof and its digest on chunk 0 only, a link on every chunk, and no key or wrap", async () => {
   const double = hostWith(1, 10);
-  const next = sealed(2, MAX_VAULT_CHUNK_BYTES + 1);
-  await createConnectionTransport(double.call).put("host-a", VAULT, 1, next, { writeProof: proofFor(1, next) });
+  const next = sealed(2, MAX_VAULT_CHUNK_BYTES + WRITE_FIRST_CHUNK_BYTES + 1);
+  await createConnectionTransport(double.call).put("host-a", VAULT, 1, next, planFor(1, next));
   const puts = double.calls.filter(({ action }) => action === VAULT_OWNER_PUT_CHUNK_ACTION).map(({ input }) => input);
-  expect(puts.map((input) => [input.offset, input.total_bytes, input.expected_generation, input.request_id, "write_public_key" in input, "wrap" in input])).toEqual([
-    [0, Buffer.byteLength(next), 1, "req-2", false, false],
-    [MAX_VAULT_CHUNK_BYTES, Buffer.byteLength(next), 1, "req-2", false, false],
+  expect(puts.map((input) => [input.offset, input.total_bytes, input.expected_generation, input.request_id, "write_proof" in input, "ciphertext_sha256" in input, "next_link" in input, "write_public_key" in input, "wrap" in input])).toEqual([
+    [0, Buffer.byteLength(next), 1, "req-2", true, true, true, false, false],
+    [WRITE_FIRST_CHUNK_BYTES, Buffer.byteLength(next), 1, "req-2", false, false, true, false, false],
+    [WRITE_FIRST_CHUNK_BYTES + MAX_VAULT_CHUNK_BYTES, Buffer.byteLength(next), 1, "req-2", false, false, true, false, false],
   ]);
   expect(double.hosts.get("host-a")!.vaults.get(VAULT)!.envelope).toBe(next);
 });
 
-test("a create goes in 2 KiB chunks with the key on each and the wrap on the last, and fits the 8 KiB limit", async () => {
+test("a create sends its key on a small chunk 0 and its wrap on the last, every call within 8 KiB", async () => {
   const double = createHostsDouble(["host-a"]);
-  const first = sealed(1, CREATE_CHUNK_BYTES * 2 + 5);
-  const wrap = JSON.stringify({ version: 1, vault_id: VAULT, account_key_binding: "b".repeat(64), salt: "s".repeat(43), nonce: "n".repeat(16), ciphertext: "c".repeat(64) }).padEnd(2000, " ");
-  await createConnectionTransport(double.call).put("host-a", VAULT, 0, first, { writeProof: fakeProof(KEY, createMessage(VAULT, JSON.parse(first), wrap)), writePublicKey: KEY, wrap });
+  // The longest request id and the largest wrap: the fullest calls a create can make.
+  const first = sealed(1, CREATE_CHUNK_BYTES * 2 + 5, VAULT, "r".repeat(64));
+  const wrap = wrapOf(MAX_WRAP_BYTES);
+  await createConnectionTransport(double.call).put("host-a", VAULT, 0, first, planFor(0, first, wrap), wrap);
   const puts = double.calls.map(({ input }) => input);
-  expect(puts.map((input) => [input.offset, input.write_public_key === KEY, input.wrap === wrap])).toEqual([[0, true, false], [CREATE_CHUNK_BYTES, true, false], [CREATE_CHUNK_BYTES * 2, true, true]]);
+  expect(puts.map((input) => [input.offset, input.write_public_key === KEY, "write_proof" in input, input.wrap === wrap])).toEqual([
+    [0, true, true, false], [CREATE_FIRST_CHUNK_BYTES, false, false, false], [CREATE_FIRST_CHUNK_BYTES + CREATE_CHUNK_BYTES, false, false, true],
+  ]);
+  // The double refuses any call over 8 KiB, so the create above passing shows each fit; this shows how close chunk 0 runs.
+  for (const input of puts) expect(Buffer.byteLength(JSON.stringify(input))).toBeLessThanOrEqual(8192);
   expect(double.hosts.get("host-a")!.vaults.get(VAULT)).toEqual({ envelope: first, writePublicKey: KEY, wrap });
 });
 
-test("a create's wrap swapped on the way fails its proof", async () => {
+test("a create's wrap swapped on the way does not end the chain, and nothing is stored", async () => {
   const double = createHostsDouble(["host-a"]);
-  const first = sealed(1, 100);
-  await expect(createConnectionTransport(double.call).put("host-a", VAULT, 0, first, { writeProof: fakeProof(KEY, createMessage(VAULT, JSON.parse(first), "{\"a\":1}")), writePublicKey: KEY, wrap: "{\"a\":2}" })).rejects.toThrow();
+  const first = sealed(1, 600);
+  await expect(createConnectionTransport(double.call).put("host-a", VAULT, 0, first, planFor(0, first, "{\"a\":1}"), "{\"a\":2}")).rejects.toThrow();
   expect(double.hosts.get("host-a")!.vaults.size).toBe(0);
+});
+
+test("a chunk changed, cut short or replaced by another write's on the way is refused, and nothing is stored", async () => {
+  const next = sealed(2, MAX_VAULT_CHUNK_BYTES * 2 + 100);
+  // Another write of the same length, vault, generation and request, whose ciphertext differs in every chunk.
+  const parsed = JSON.parse(next) as { ciphertext: string; ciphertext_sha256: string };
+  const filler = Buffer.alloc(Buffer.from(parsed.ciphertext, "base64url").byteLength, 9);
+  const other = JSON.stringify({ ...parsed, ciphertext: filler.toString("base64url"), ciphertext_sha256: createHash("sha256").update(filler).digest("hex") });
+  const otherPlan = planFor(1, other);
+  const changes: ((input: Record<string, unknown>) => Record<string, unknown>)[] = [
+    // One byte of chunk 1 changed.
+    (input) => (input.offset === WRITE_FIRST_CHUNK_BYTES ? { ...input, data_b64: Buffer.from(Buffer.from(String(input.data_b64), "base64url").map((byte, i) => (i === 9 ? byte ^ 1 : byte))).toString("base64url") } : input),
+    // Chunk 1 with another link.
+    (input) => (input.offset === WRITE_FIRST_CHUNK_BYTES ? { ...input, next_link: "A".repeat(43) } : input),
+    // Chunk 1 of another write of the same vault, generation and request.
+    (input) => (input.offset === WRITE_FIRST_CHUNK_BYTES ? { ...input, data_b64: Buffer.from(other).subarray(WRITE_FIRST_CHUNK_BYTES, WRITE_FIRST_CHUNK_BYTES + MAX_VAULT_CHUNK_BYTES).toString("base64url"), next_link: otherPlan.chunks[1]!.next_link } : input),
+    // A proof sent again on a later chunk.
+    (input) => (input.offset === WRITE_FIRST_CHUNK_BYTES ? { ...input, write_proof: planFor(1, next).write_proof } : input),
+  ];
+  for (const change of changes) {
+    const double = hostWith(1, 10);
+    const call: CallAction = async (id, routed) => double.call(id, { ...routed, input: change(routed.input as Record<string, unknown>) });
+    await expect(createConnectionTransport(call).put("host-a", VAULT, 1, next, planFor(1, next))).rejects.toThrow();
+    expect(JSON.parse(double.hosts.get("host-a")!.vaults.get(VAULT)!.envelope).generation).toBe(1);
+  }
+});
+
+test("a signed upload for another write, or one whose chunks do not fit the calls, is refused before anything is sent", async () => {
+  const next = sealed(2, MAX_VAULT_CHUNK_BYTES + 100);
+  const good = planFor(1, next);
+  const bad: [string, UploadPlan, number, string | undefined][] = [
+    ["another generation", good, 2, undefined],
+    ["another request", { ...good, request_id: "req-x" }, 1, undefined],
+    ["a gap", { ...good, chunks: [good.chunks[0]!, { ...good.chunks[1]!, offset: good.chunks[1]!.offset + 1, len: good.chunks[1]!.len - 1 }] }, 1, undefined],
+    ["a chunk 0 too big for its call", fakeSignUpload(KEY, VAULT, 1, next, null, MAX_VAULT_CHUNK_BYTES, MAX_VAULT_CHUNK_BYTES), 1, undefined],
+    ["a short proof", { ...good, write_proof: "A".repeat(86) }, 1, undefined],
+    ["a key on a later write", { ...good, write_public_key: KEY }, 1, undefined],
+    ["a wrap on a later write", good, 1, "{}"],
+  ];
+  for (const [what, plan, expected, wrap] of bad) {
+    const double = hostWith(1, 10);
+    await expect(createConnectionTransport(double.call).put("host-a", VAULT, expected, next, plan, wrap), what).rejects.toThrow();
+    expect(double.calls.length, what).toBe(0);
+  }
 });
 
 test("a write the host refuses as stale says so and stores nothing", async () => {
   const double = hostWith(4, 10);
   // This device's own generation 4, not the one stored: the same file again would be a retry, not a stale write.
   const next = sealed(4, 20, VAULT, "req-this-device");
-  await expect(createConnectionTransport(double.call).put("host-a", VAULT, 3, next, { writeProof: proofFor(3, next) })).rejects.toBeInstanceOf(StaleGeneration);
+  await expect(createConnectionTransport(double.call).put("host-a", VAULT, 3, next, planFor(3, next))).rejects.toBeInstanceOf(StaleGeneration);
   expect(double.hosts.get("host-a")!.vaults.get(VAULT)!.envelope).toBe(sealed(4, 10));
 });
 
@@ -111,11 +168,12 @@ test("the list pages by the host's cursor and keeps the contract's fields", asyn
   }
   expect(pages.length).toBeGreaterThan(1);
   expect(pages.flatMap((page) => page.vaults.map((entry) => entry.vault_id))).toEqual(ids);
-  expect(Object.keys(pages[0]!.vaults[0]!)).toEqual(["vault_id", "generation", "size", "write_public_key", "wrap"]);
+  expect(Object.keys(pages[0]!.vaults[0]!)).toEqual(["vault_id", "generation", "size", "write_key_sha256", "wrap"]);
+  expect(pages[0]!.vaults[0]!.write_key_sha256).toBe(keyShortForm(KEY));
 });
 
 test("a list out of order, with a cursor that is not its last vault, or an id the host cannot make is refused", async () => {
-  const entry = (id: string) => ({ vault_id: id, generation: 1, size: 1, write_public_key: null, wrap: null });
+  const entry = (id: string) => ({ vault_id: id, generation: 1, size: 1, write_key_sha256: null, wrap: null });
   const a = `vault_${"1".repeat(32)}`, b = `vault_${"2".repeat(32)}`;
   for (const reply of [{ vaults: [entry(b), entry(a)], next: null }, { vaults: [entry(a)], next: b }, { vaults: [entry("vault_X")], next: null }]) {
     await expect(createConnectionTransport(async () => reply).list("h")).rejects.toThrow();
@@ -192,14 +250,14 @@ describe("every reply is checked before it is used (#830, P2-2)", () => {
     for (const change of changes) {
       const double = hostWith(1, 10);
       const next = sealed(2, MAX_VAULT_CHUNK_BYTES + 1);
-      await expect(createConnectionTransport(tampered(double, VAULT_OWNER_PUT_CHUNK_ACTION, change)).put("host-a", VAULT, 1, next, { writeProof: proofFor(1, next) })).rejects.toThrow();
+      await expect(createConnectionTransport(tampered(double, VAULT_OWNER_PUT_CHUNK_ACTION, change)).put("host-a", VAULT, 1, next, planFor(1, next))).rejects.toThrow();
     }
   });
 
   test("a sealed file larger than a host keeps is refused before anything is sent", async () => {
     const double = hostWith(1, 10);
     const next = sealed(2, MAX_SERIALIZED_ENVELOPE_BYTES + 1);
-    await expect(createConnectionTransport(double.call).put("host-a", VAULT, 1, next, { writeProof: proofFor(1, next) })).rejects.toThrow();
+    await expect(createConnectionTransport(double.call).put("host-a", VAULT, 1, next, planFor(1, next))).rejects.toThrow();
     expect(double.calls.length).toBe(0);
   });
 });
@@ -216,21 +274,21 @@ describe("a write's receipt and a refused write's head are checked (#830, re-rev
       const double = hostWith(1, 10);
       const next = sealed(2, 100);
       const call = tampered(double, VAULT_OWNER_PUT_CHUNK_ACTION, (reply) => (reply.committed ? { ...reply, receipt: change(reply.receipt as Record<string, unknown>) } : reply));
-      await expect(createConnectionTransport(call).put("host-a", VAULT, 1, next, { writeProof: proofFor(1, next) })).rejects.toThrow();
+      await expect(createConnectionTransport(call).put("host-a", VAULT, 1, next, planFor(1, next))).rejects.toThrow();
     }
   });
 
   test("a refused write whose head is below the generation it replaced is a rollback, not another device's change", async () => {
     const double = hostWith(2, 10);
     const next = sealed(5, 20);
-    await expect(createConnectionTransport(double.call).put("host-a", VAULT, 4, next, { writeProof: proofFor(4, next) })).rejects.toBeInstanceOf(RolledBack);
+    await expect(createConnectionTransport(double.call).put("host-a", VAULT, 4, next, planFor(4, next))).rejects.toBeInstanceOf(RolledBack);
   });
 });
 
 describe("a listed or read vault is a stored one, and a wrap is measured in bytes (#830, re-review P3-6)", () => {
   /** A list reply of one entry with `change` applied. */
   const listing = (change: Record<string, unknown>): CallAction => async () =>
-    ({ vaults: [{ vault_id: VAULT, generation: 1, size: 100, write_public_key: null, wrap: null, ...change }], next: null });
+    ({ vaults: [{ vault_id: VAULT, generation: 1, size: 100, write_key_sha256: null, wrap: null, ...change }], next: null });
 
   test("a list entry at generation 0, of size 0, or larger than a vault may be is refused", async () => {
     for (const change of [{ generation: 0 }, { size: 0 }, { size: MAX_SERIALIZED_ENVELOPE_BYTES + 1 }]) {
@@ -256,10 +314,14 @@ describe("a listed or read vault is a stored one, and a wrap is measured in byte
 
 describe("the hosts double keeps the host's own rules (owner.rs, store.rs) (#830, re-review P3-7)", () => {
   /** The final (and only) chunk of a write of `envelope` over generation `expected`, as the transport sends it. */
-  const putInput = (envelope: string, expected: number, change: Record<string, unknown> = {}) => ({
-    vault_id: VAULT, expected_generation: expected, request_id: JSON.parse(envelope).request_id, total_bytes: Buffer.byteLength(envelope),
-    offset: 0, data_b64: Buffer.from(envelope).toString("base64url"), write_proof: proofFor(expected, envelope), ...change,
-  });
+  const putInput = (envelope: string, expected: number, change: Record<string, unknown> = {}) => {
+    const plan = planFor(expected, envelope);
+    return {
+      vault_id: VAULT, expected_generation: expected, request_id: JSON.parse(envelope).request_id, total_bytes: Buffer.byteLength(envelope),
+      offset: 0, data_b64: Buffer.from(envelope).toString("base64url"), next_link: plan.chunks[0]!.next_link, write_proof: plan.write_proof,
+      ciphertext_sha256: JSON.parse(envelope).ciphertext_sha256, ...change,
+    };
+  };
 
   test("a file whose ciphertext_sha256 is not the digest of its decoded ciphertext is refused", async () => {
     const double = hostWith(1, 10);
@@ -291,10 +353,10 @@ describe("the hosts double keeps the host's own rules (owner.rs, store.rs) (#830
     const double = hostWith(1, 10);
     const next = sealed(2, 100);
     const transport = createConnectionTransport(double.call);
-    await transport.put("host-a", VAULT, 1, next, { writeProof: proofFor(1, next) });
+    await transport.put("host-a", VAULT, 1, next, planFor(1, next));
     const replies: Record<string, unknown>[] = [];
     const call: CallAction = async (id, routed) => { const reply = await double.call(id, routed); replies.push(reply); return reply; };
-    await createConnectionTransport(call).put("host-a", VAULT, 1, next, { writeProof: proofFor(1, next) });
+    await createConnectionTransport(call).put("host-a", VAULT, 1, next, planFor(1, next));
     expect(replies.at(-1)!.receipt).toMatchObject({ generation: 2, idempotent_retry: true });
   });
 
@@ -311,31 +373,31 @@ describe("the hosts double keeps the host's own rules (owner.rs, store.rs) (#830
 });
 
 describe("a create sent again after its reply was lost is a retry, as on the host (#830, round-3 P3-1)", () => {
-  /** A create of `first` with `wrap`, proved for that wrap. */
-  const create = (first: string, wrap: string) => ({ writeProof: fakeProof(KEY, createMessage(VAULT, JSON.parse(first), wrap)), writePublicKey: KEY, wrap });
+  /** A create of `first` with `wrap`, signed for that wrap. */
+  const create = (first: string, wrap: string): [UploadPlan, string] => [planFor(0, first, wrap), wrap];
 
   test("the same create again (key, wrap and file) succeeds with an idempotent receipt and changes nothing", async () => {
     const double = createHostsDouble(["host-a"]);
-    const first = sealed(1, 100);
+    const first = sealed(1, 600);
     const wrap = "{\"wrap\":1}";
     const transport = createConnectionTransport(double.call);
-    await transport.put("host-a", VAULT, 0, first, create(first, wrap));
+    await transport.put("host-a", VAULT, 0, first, ...create(first, wrap));
     // The reply was lost on the way: the device sends the very same create again.
     const replies: Record<string, unknown>[] = [];
     const call: CallAction = async (id, routed) => { const reply = await double.call(id, routed); replies.push(reply); return reply; };
-    await createConnectionTransport(call).put("host-a", VAULT, 0, first, create(first, wrap));
+    await createConnectionTransport(call).put("host-a", VAULT, 0, first, ...create(first, wrap));
     expect(replies.at(-1)!.receipt).toMatchObject({ generation: 1, idempotent_retry: true });
     expect(double.hosts.get("host-a")!.vaults.get(VAULT)).toEqual({ envelope: first, writePublicKey: KEY, wrap });
   });
 
   test("a create again with another wrap or another file is not the same create, and is refused", async () => {
     const double = createHostsDouble(["host-a"]);
-    const first = sealed(1, 100);
+    const first = sealed(1, 600);
     const transport = createConnectionTransport(double.call);
-    await transport.put("host-a", VAULT, 0, first, create(first, "{\"wrap\":1}"));
-    await expect(transport.put("host-a", VAULT, 0, first, create(first, "{\"wrap\":2}"))).rejects.toThrow();
-    const other = sealed(1, 100, VAULT, "req-other");
-    await expect(transport.put("host-a", VAULT, 0, other, create(other, "{\"wrap\":1}"))).rejects.toThrow();
+    await transport.put("host-a", VAULT, 0, first, ...create(first, "{\"wrap\":1}"));
+    await expect(transport.put("host-a", VAULT, 0, first, ...create(first, "{\"wrap\":2}"))).rejects.toThrow();
+    const other = sealed(1, 600, VAULT, "req-other");
+    await expect(transport.put("host-a", VAULT, 0, other, ...create(other, "{\"wrap\":1}"))).rejects.toThrow();
     expect(double.hosts.get("host-a")!.vaults.get(VAULT)!.wrap).toBe("{\"wrap\":1}");
   });
 });

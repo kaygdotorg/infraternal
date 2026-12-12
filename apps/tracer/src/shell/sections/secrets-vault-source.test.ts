@@ -14,7 +14,7 @@ import { createCipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { VaultModule, VaultSession } from "./secrets-module";
-import { createHostsDouble, createMessage, fakeProof, writeMessage, type HostsDouble } from "../../../test/secrets-host-double";
+import { createHostsDouble, fakeSignUpload, fakeWriteKey, keyShortForm, type HostsDouble } from "../../../test/secrets-host-double";
 import { SecretsMessage } from "./secrets-source";
 import { createConnectionTransport } from "./secrets-transport";
 import { createMemoryPins, type VaultPins } from "./secrets-pins";
@@ -99,9 +99,12 @@ function fakeModule(): VaultModule & { sessions: { freed: boolean }[]; misuse: s
         },
         vaultGeneration: (id) => open(id).generation,
         sealVault: (id, requestId) => { const vault = open(id); return file(id, vault.key, vault.name, vault.generation + 1, vault.items, requestId); },
-        vaultWriteKey: (id) => `wk-${open(id).key}`,
-        vaultWriteProof: (id, envelope) => fakeProof(`wk-${open(id).key}`, writeMessage(id, open(id).generation, JSON.parse(envelope))),
-        vaultCreateProof: (id, envelope, wrap) => fakeProof(`wk-${open(id).key}`, createMessage(id, JSON.parse(envelope), wrap)),
+        vaultWriteKeyHash: (id) => keyShortForm(fakeWriteKey(open(id).key)),
+        vaultSignUpload(id, envelope, wrap, first, rest) {
+          const vault = open(id);
+          if ((vault.generation === 0) !== (wrap !== "")) throw new Error("a create needs its wrap, and only a create");
+          return JSON.stringify(fakeSignUpload(fakeWriteKey(vault.key), id, vault.generation, envelope, wrap || null, first, rest));
+        },
         vaultName: (id) => open(id).name,
         vaultCommitted(id, envelopeJson) {
           const vault = open(id);
@@ -150,7 +153,7 @@ function settled(source: LiveVaultSource, status: string): Promise<void> {
 }
 
 /** Runs every scenario against one module: the stand-in, or the real one. */
-function scenarios(name: string, setup: () => Promise<{ module: VaultModule; prf: Uint8Array; wrap: string }>, plaintextCheck: boolean, proofs: "fake" | "ed25519") {
+function scenarios(name: string, setup: () => Promise<{ module: VaultModule; prf: Uint8Array; wrap: string }>, plaintextCheck: boolean, proofs: "fake" | "composite") {
   describe(name, () => {
     /** A source of the account over the hosts `double`, its tap always succeeding unless `cancel`. */
     async function source(double: HostsDouble, cancel = false) {
@@ -230,7 +233,7 @@ function scenarios(name: string, setup: () => Promise<{ module: VaultModule; prf
       await laptop.unlock!();
       const id = await laptop.createVault!("Personal");
       const file = storedFiles(double).get(id)!;
-      double.hosts.get("host-1")!.vaults.set(id, { ...file, writePublicKey: "someone-elses-key" });
+      double.hosts.get("host-1")!.vaults.set(id, { ...file, writePublicKey: fakeWriteKey("someone else") });
       const phone = await source(double);
       await phone.unlock!();
       const [vault] = phone.vaults();
@@ -280,7 +283,7 @@ const wasmDir = process.env.TRACER_SECRETS_WASM_DIR;
 if (wasmDir) {
   /** One real module per run: wasm-bindgen's loader initialises once. */
   let shared: Promise<{ module: VaultModule; prf: Uint8Array; wrap: string }> | undefined;
-  scenarios("real module", () => (shared ??= realModule(wasmDir)), true, "ed25519");
+  scenarios("real module", () => (shared ??= realModule(wasmDir)), true, "composite");
 } else {
   test.skip("real module (set TRACER_SECRETS_WASM_DIR to a vault build)", () => {});
 }

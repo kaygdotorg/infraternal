@@ -46,21 +46,44 @@ export interface VaultSession {
   vaultGeneration(vaultId: string): number;
   /** Seals the open vault into the file for its next generation (JSON). Changes nothing until {@link vaultCommitted}. */
   sealVault(vaultId: string, requestId: string): string;
-  /** The vault's public write key (base64url), sent with its first write and compared with the stored one on every read (D495). */
-  vaultWriteKey(vaultId: string): string;
-  /** The write proof (base64url) for storing `envelopeJson`; made after {@link sealVault} and before {@link vaultCommitted}. */
-  vaultWriteProof(vaultId: string, envelopeJson: string): string;
   /**
-   * The proof (base64url) for a vault's first write: the write proof at generation 0 that also binds `wrapJson`, the exact
-   * wrap text sent with it, so the host refuses a create whose wrap was swapped on the way (contracts/secrets.md §4a).
+   * The short form of the vault's write key (lowercase hex SHA-256 of its raw bytes), compared with the one a host lists on
+   * every open, so a vault another party created is refused (D495).
    */
-  vaultCreateProof(vaultId: string, envelopeJson: string, wrapJson: string): string;
+  vaultWriteKeyHash(vaultId: string): string;
+  /**
+   * Signs the upload of `envelopeJson`, the exact text {@link sealVault} made last, and returns the plan as JSON
+   * ({@link UploadPlan}): the composite proof for chunk 0, the key on a create, and every chunk's place and link
+   * (contracts/secrets.md §4a, D434). A create passes `wrapJson`, the exact wrap text sent on its last chunk; a later write
+   * passes "". Made after {@link sealVault} and before {@link vaultCommitted}.
+   */
+  vaultSignUpload(vaultId: string, envelopeJson: string, wrapJson: string, firstChunkBytes: number, chunkBytes: number): string;
   /** The open vault's name, read from inside its file: the server and the host never see it. */
   vaultName(vaultId: string): string;
   /** Takes the file the node stored as the vault's new state. */
   vaultCommitted(vaultId: string, envelopeJson: string): void;
   /** Forgets one open vault and its key. */
   closeVault(vaultId: string): void;
+}
+
+/** What {@link VaultSession.vaultSignUpload} returns, parsed: one signed upload. */
+export interface UploadPlan {
+  /** The generation the write replaces, 0 for a create. */
+  readonly expected_generation: number;
+  /** The request id inside the file. */
+  readonly request_id: string;
+  /** The file's length in UTF-8 bytes. */
+  readonly total_bytes: number;
+  /** The composite proof (unpadded base64url), sent on chunk 0. */
+  readonly write_proof: string;
+  /** The write key (unpadded base64url), sent on chunk 0 of a create; null on a later write. */
+  readonly write_public_key: string | null;
+  /** The short form of the write key, as a host lists it. */
+  readonly write_key_sha256: string;
+  /** Lowercase hex SHA-256 of the signed message, which a host's signed save receipt will name (#887). */
+  readonly write_digest: string;
+  /** The chunks in upload order: bytes `offset..offset + len` of the file, sent with `next_link`. */
+  readonly chunks: readonly { readonly offset: number; readonly len: number; readonly next_link: string }[];
 }
 
 /** The loaded module: a way to make sessions. */
