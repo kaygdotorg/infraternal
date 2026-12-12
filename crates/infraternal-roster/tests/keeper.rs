@@ -809,6 +809,29 @@ fn create_refuses_reuse_and_wrong_key() {
     ));
 }
 
+/// The keeper refuses a second genesis in its folder even for its own key and a genesis that
+/// verifies, and the first genesis is what the folder keeps (#801, D26 as amended on
+/// 2026-12-12: only the explicit `roster regenesis`, which moves the folder aside, starts over).
+#[test]
+fn create_refuses_a_second_genesis_for_its_own_key() {
+    let (fx, keeper, dir) = keeper();
+    let first = keeper.genesis().unwrap();
+    drop(keeper);
+    let same_key = infraternal_roster::RoleKey {
+        delegation_id: fx.keeper.delegation_id,
+        secret: infraternal_sig::SecretKey::from_seed_bytes(zeroize::Zeroizing::new(
+            *fx.keeper.secret.seed_bytes(),
+        )),
+    };
+    assert!(matches!(
+        Keeper::create(dir.path().join("k"), &fx.genesis, &fx.pin, same_key),
+        Err(KeeperError::Key(_))
+    ));
+    let reopened = Keeper::open(dir.path().join("k")).unwrap();
+    assert_eq!(reopened.genesis().unwrap(), first);
+    assert_eq!(reopened.genesis_pin().unwrap(), fx.pin);
+}
+
 /// A peer with only the genesis pin (a fresh browser, #580) catches up through the keeper's
 /// genesis and its changes, one page at a time; a short page means the head.
 #[test]

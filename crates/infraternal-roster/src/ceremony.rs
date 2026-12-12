@@ -1,9 +1,10 @@
 //! The production genesis ceremony (#801 U5, D449, D491): the server offers,
 //! the admin's device signs, the server's keeper countersigns.
 //!
-//! A deployment gets its roster once, the first time an admin signs in with
-//! no roster in place (a new account right after its passkey is made, or an
-//! existing account on its next admin sign-in; owner G6: no review screen).
+//! A deployment gets its roster once, in the owner's setup: the new account
+//! signs it right after its passkey is made, and the setup finishes only
+//! with it (D26 as amended by kayg on 2026-12-12; owner G6: no review
+//! screen). A deliberate re-genesis (owner R1 (a)) runs the same steps.
 //! The work is split so the server never signs for the admin:
 //!
 //! 1. **Offer, on the server.** [`GenesisOffer`] carries the new deployment
