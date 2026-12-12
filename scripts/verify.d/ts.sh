@@ -1,9 +1,82 @@
 # Bun checks for the protocol and production tracer, including its compressed transfer budget.
 
-# Run every tracer source test in one process so cross-file mock and global leaks fail the gate (#503).
+# Run every tracer source test in one process so cross-file mock and global leaks fail the gate (#503), then every
+# tracer test file outside src that no other verify row names (#959).
 ts_verify_units() {
     local repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
-    (cd -- "$repo_dir/apps/tracer" && bun install --frozen-lockfile && bun test src)
+    local leftovers
+    leftovers="$(ts_tracer_unrowed_tests "$repo_dir")" || return $?
+    (cd -- "$repo_dir/apps/tracer" && bun install --frozen-lockfile && bun test src) || return $?
+    [[ -z "$leftovers" ]] && return 0
+    printf '\n==> Tracer tests outside src that no other row names (#959)\n%s\n' "$leftovers"
+    # Word splitting is intended: git paths here never hold spaces (checked in ts_tracer_unrowed_tests).
+    # shellcheck disable=SC2086
+    ts_tracer_run_unrowed "$repo_dir/apps/tracer" $leftovers
+}
+
+# Runs the given tracer test files in one `bun test` from `<tracer dir>`: ts_tracer_run_unrowed <tracer dir> <file>...
+# Refuses, before running anything, any file that mentions cargo: the build host that runs bun checks has no Rust
+# toolchain, and a test that spawns cargo there must be named in a Rust-lane row on purpose, not picked up by this
+# catch-all. It fails loudly rather than skipping the file, so a file is never left ungated without anyone seeing it.
+ts_tracer_run_unrowed() {
+    local tracer_dir="$1" cargo_files
+    shift
+    cargo_files="$(cd -- "$tracer_dir" && grep -l -w cargo -- "$@")"
+    if [[ -n "$cargo_files" ]]; then
+        printf 'refusing tracer tests that mention cargo (name them in a Rust-lane row instead, #959):\n%s\n' "$cargo_files" >&2
+        return 1
+    fi
+    (cd -- "$tracer_dir" && bun test "$@")
+}
+
+# Proves the catch-all run above can fail (#959). It runs two files that must not pass, each from a temporary folder
+# outside the checkout: the terminal exit test as it stood on dev at ec4a4ad38f, whose probe predates the shared probe
+# factory and fails 3 of its 6 tests, must turn the run red; and a file that mentions cargo must be refused without
+# running. The exit test's path is put together from parts because a literal path in scripts/verify.d counts as a
+# row naming it (ts_tracer_unrowed_tests), and the current file would then drop out of the catch-all run.
+ts_verify_unrowed_selfcheck() {
+    local repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+    local tracer_dir="$repo_dir/apps/tracer" stale_name="terminal-exit" dir status
+    dir="$(mktemp -d)" || return 1
+    if ! git -C "$repo_dir" show "ec4a4ad38f:apps/tracer/test/${stale_name}.test.ts" >"$dir/stale-exit.test.ts"; then
+        printf 'self-check: cannot read the stale exit test at ec4a4ad38f\n' >&2
+        rm -r -- "$dir"; return 1
+    fi
+    sed -i -e "s|\"\.\./src/|\"$tracer_dir/src/|" -e "s|\"\.\./\.\./\.\./packages/|\"$repo_dir/packages/|" "$dir/stale-exit.test.ts"
+    ts_tracer_run_unrowed "$tracer_dir" "$dir/stale-exit.test.ts" >"$dir/stale.log" 2>&1
+    status=$?
+    if [[ $status -eq 0 ]] || ! grep -q '^ 3 fail$' "$dir/stale.log"; then
+        printf 'self-check: the stale exit test did not turn the run red (exit %s):\n' "$status" >&2
+        cat -- "$dir/stale.log" >&2
+        rm -r -- "$dir"; return 1
+    fi
+    printf 'import { test } from "bun:test";\nimport { writeFileSync } from "node:fs";\n// spawns cargo\ntest("ran", () => writeFileSync("%s/ran", ""));\n' "$dir" >"$dir/spawns-cargo.test.ts"
+    if ts_tracer_run_unrowed "$tracer_dir" "$dir/spawns-cargo.test.ts" >"$dir/cargo.log" 2>&1 || [[ -e "$dir/ran" ]] \
+        || ! grep -q '^refusing tracer tests that mention cargo' "$dir/cargo.log"; then
+        printf 'self-check: a file that mentions cargo was not refused before it ran:\n' >&2
+        cat -- "$dir/cargo.log" >&2
+        rm -r -- "$dir"; return 1
+    fi
+    rm -r -- "$dir"
+    printf 'stale exit test turns the run red (3 fail); a cargo file is refused unrun\n'
+}
+
+# Prints, one per line and relative to apps/tracer, each tracked tracer *.test.ts outside src/ whose path no file in
+# scripts/verify.d names. `bun test src` runs src/; a file anywhere else ran only if someone added it to a row by hand,
+# and the terminal exit test sat red for two months because nobody did (#959). Listing them here means a new test
+# file is gated the day it lands, with no list to update. Fails on a path with whitespace, which the split above
+# could not pass whole.
+ts_tracer_unrowed_tests() {
+    local repo_dir="$1" all named
+    all="$(git -C "$repo_dir" ls-files -- 'apps/tracer/*.test.ts' ':!apps/tracer/src/' | sed 's|^apps/tracer/||' | sort -u)" || return 1
+    [[ -z "$all" ]] && return 0
+    if grep -q '[[:space:]]' <<<"$all"; then
+        printf 'tracer test path holds whitespace:\n%s\n' "$(grep '[[:space:]]' <<<"$all")" >&2
+        return 1
+    fi
+    # One pass over the rows: which of these paths does any of them name? (grep exits 1 when none does.)
+    named="$(git -C "$repo_dir" grep -h -o -F -f <(printf '%s\n' "$all") -- scripts/verify.d | sort -u)"
+    comm -23 <(printf '%s\n' "$all") <(printf '%s\n' "$named") | sed 's|^|./|'
 }
 
 # Picks a loopback port whose neighbour (the test double's) is free too, so gates that share a host never collide.
