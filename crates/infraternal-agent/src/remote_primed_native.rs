@@ -98,9 +98,9 @@ pub(super) async fn serve(
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    //! The serving loop at the per-link terminal bound, over real QUIC (#562).
+    //! The serving loop over real QUIC: server terminal streams are refused at once (#562, #893).
     use super::*;
-    use crate::{channel::Channel, remote_native_tests::Pair, remote_quic, transport::Receive};
+    use crate::{remote_native_tests::Pair, remote_quic, transport::Receive};
     use std::{os::unix::fs::DirBuilderExt, sync::Arc};
 
     /// Open the server's side of one terminal stream bound to `writer`.
@@ -108,11 +108,12 @@ mod tests {
         NativeChannel::terminal(remote_quic::open_bound(server, writer).await.unwrap()).unwrap()
     }
 
-    /// A full link replaces one terminal and the new stream arrives before the old
-    /// stream's reset: the agent must serve it once the old relay ends, and refuse
-    /// only a stream that really is one too many.
+    /// A terminal stream the server opens is a coordinator viewer, which no path serves (D422 as
+    /// amended 2026-12-11, D491, #893). Each one, including one past the per-link bound, is
+    /// closed with 4409 at once instead of being held: a refused terminal never takes a slot,
+    /// so the server can never fill the link with streams that wait for output.
     #[tokio::test]
-    async fn a_replacement_that_overtakes_its_predecessors_reset_is_served() {
+    async fn every_server_terminal_stream_is_closed_4409_at_once() {
         let pair = Pair::new().await;
         let (host, server) = (pair.binding(false), pair.binding(true));
         let state = crate::test_state_root()
@@ -131,40 +132,32 @@ mod tests {
             0,
             infraternal_plugin_remote::wire_datagrams::NativeDatagrams::new(pair.client.clone()),
         );
-        let replacing = async {
-            // Relays wait for their first frame, so a silent stream stays served.
-            let mut open_streams = Vec::new();
+        let opening = async {
+            // One more than the bound: a held stream would make the last one wait or be refused
+            // as one too many, never closed with 4409.
             let bound = u32::try_from(MAX_TERMINAL_STREAMS).unwrap();
-            for index in 1..=bound {
-                open_streams.push(open(&server, 2 * index).await);
+            for index in 1..=bound + 1 {
+                let stream = open(&server, 2 * index).await;
+                let mut receive = Receive::default();
+                let close = tokio::time::timeout(RELEASE_WAIT, receive.next(&stream))
+                    .await
+                    .expect("a server terminal stream must be answered at once")
+                    .expect("the answer is a Close frame, not a retired stream");
+                assert!(
+                    matches!(
+                        close.frame,
+                        infraternal_protocol::Frame::Close { code, reason }
+                            if code == infraternal_protocol::CLOSE_NO_PRIVATE_PATH
+                                && reason == infraternal_protocol::NO_PRIVATE_PATH_REASON
+                    ),
+                    "stream {index}: {:?}",
+                    close.frame
+                );
             }
-            let replacement = open(&server, 2 * (bound + 1)).await;
-            let mut receive = Receive::default();
-            // sleep: let the agent accept the replacement before the reset is sent.
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            open_streams.pop().unwrap().retire();
-            assert!(
-                tokio::time::timeout(RELEASE_WAIT + Duration::from_millis(500), {
-                    receive.next(&replacement)
-                })
-                .await
-                .is_err(),
-                "the agent refused the replacement stream"
-            );
-            // With no relay ending, one more is still refused after the wait.
-            let extra = open(&server, 2 * (bound + 2)).await;
-            let mut receive = Receive::default();
-            let refused =
-                tokio::time::timeout(RELEASE_WAIT + Duration::from_secs(2), receive.next(&extra))
-                    .await;
-            assert!(
-                matches!(refused, Ok(Err(_))),
-                "a stream past the bound must be refused"
-            );
         };
         tokio::select! {
             result = serving => panic!("serving ended: {result:?}"),
-            () = replacing => {}
+            () = opening => {}
         }
         std::fs::remove_dir_all(state).unwrap();
     }

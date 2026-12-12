@@ -146,7 +146,6 @@ async fn only_the_persons_own_stale_row_is_dropped() {
             uid: 1002,
             link_round_trip: Duration::ZERO,
             destination: Some(("user@fixture".into(), None)),
-            canary: None,
             retirement: None,
             replacement: false,
         },

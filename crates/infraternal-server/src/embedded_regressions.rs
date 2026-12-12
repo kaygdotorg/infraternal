@@ -553,6 +553,7 @@ async fn stream_close_must_not_restart_all_sessions() {
     assert!(routes.is_empty());
 }
 
+/// An open sends the enrolled uid and the size in character cells to a real agent socket.
 #[tokio::test]
 async fn real_agent_open_uses_uid_and_character_dimensions() {
     let (mut link, mut peer) = connection();
@@ -567,7 +568,6 @@ async fn real_agent_open_uses_uid_and_character_dimensions() {
                     px_h: 600
                 },
                 login: None,
-                readiness: false,
                 reply
             },
             &mut link,
@@ -1526,6 +1526,7 @@ fn server_reload_mask_is_not_inherited_by_embedded_children() {
     );
 }
 
+/// A trusted person's account and the fallback open metadata both cross a real socket intact.
 #[tokio::test]
 async fn trusted_person_account_and_fallback_metadata_cross_real_socket() {
     let (mut link, mut peer) = connection();
@@ -1547,7 +1548,6 @@ async fn trusted_person_account_and_fallback_metadata_cross_real_socket() {
                     account: Some("alice".into()),
                     grant: LoginGrant::default(),
                 }),
-                readiness: false,
                 reply
             },
             &mut link,
@@ -1645,6 +1645,8 @@ async fn prepare_uses_connection_uid_and_authenticated_person_without_terminal()
     assert_eq!(input["account"], "alice");
 }
 
+/// Cancelled login preparations give their control slots back, and a late reply to one does not
+/// break an open made after it.
 #[tokio::test]
 async fn canceled_preparations_release_control_capacity_and_late_replies_preserve_open() {
     let (mut link, mut peer) = connection();
@@ -1692,7 +1694,6 @@ async fn canceled_preparations_release_control_capacity_and_late_replies_preserv
                     px_h: 0
                 },
                 login: None,
-                readiness: false,
                 reply
             },
             &mut link,

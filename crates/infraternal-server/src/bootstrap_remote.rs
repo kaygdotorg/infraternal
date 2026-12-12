@@ -1,11 +1,12 @@
 //! Joins SSH-installed machines through the live CA ledger and proves readiness over their admitted transport [138][168].
 use super::{PendingRemoteRuntime, unix_now};
 use crate::{
-    embedded::{EmbeddedAgent, TerminalOutput, TerminalSize},
+    embedded::EmbeddedAgent,
     enrollment::Mode,
     remote_http::{InvitationIssuer, InvitationRequest},
     remote_runtime::RemoteHosts,
 };
+use infraternal_plugin_api::channel::{DEVICE_READINESS_ACTION, DEVICE_READINESS_CAPABILITY};
 use infraternal_plugin_ssh::{
     bootstrap::{
         Authority, Backend, PreparedHostKey, Resolved, StuckInstall, StuckInstallCheck,
@@ -21,7 +22,10 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 const CONNECTED_FACTS_TIMEOUT: Duration = Duration::from_secs(10);
-const TERMINAL_CANARY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the server waits for a device's own readiness check (#893). The device bounds
+/// its check at 15 s (admission, start and the command's exit); the rest covers the call's
+/// round trip. A failure bound, never a delay: a ready device answers at once.
+const READINESS_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Preserve the original per-phase startup allowance and add eight authenticated
 /// exchanges for TLS fallback, greeting and actor admission. This is a failure
@@ -31,21 +35,21 @@ fn installed_actor_budget(round_trip: Duration) -> Duration {
 }
 
 /// Cover the entire SSH command: installed-actor and active-route waits,
-/// connected facts and terminal proof, plus admission and exit round trips.
+/// connected facts and the device's readiness check, plus admission and exit round trips.
 /// Proof terms reuse the operation timeouts below; RTT terms use the measured
 /// link. Bootstrap caps this derived duration at its 180-second setup deadline.
 fn setup_commit_budget(round_trip: Duration) -> Duration {
     let installed_actor_admission = installed_actor_budget(round_trip);
     let active_route_admission = installed_actor_budget(round_trip);
     let connected_facts = CONNECTED_FACTS_TIMEOUT;
-    let terminal_canary = TERMINAL_CANARY_TIMEOUT;
+    let device_readiness = READINESS_TIMEOUT;
     let ssh_command_admission = round_trip;
     let ssh_exit_receipt = round_trip;
 
     installed_actor_admission
         .saturating_add(active_route_admission)
         .saturating_add(connected_facts)
-        .saturating_add(terminal_canary)
+        .saturating_add(device_readiness)
         .saturating_add(ssh_command_admission)
         .saturating_add(ssh_exit_receipt)
 }
@@ -59,13 +63,14 @@ pub(super) struct RemoteBackend {
     pub(super) attempts: Mutex<HashMap<Uuid, Attempt>>,
     pub(super) sessions_changed: Mutex<Option<tokio::sync::watch::Sender<u64>>>,
 }
+/// One SSH setup in flight for a device: who started it, the account it enrolls and what it
+/// must undo if it does not finish.
 pub(super) struct Attempt {
     owner: String,
     batch: Uuid,
     uid: u32,
     link_round_trip: Duration,
     destination: Option<(String, Option<String>)>,
-    canary: Option<(EmbeddedAgent, [u8; 16], [u32; 2])>,
     retirement: Option<tokio::task::JoinHandle<Result<(), Failure>>>,
     /// A Replace of a host this server already enrolled (#305). It took on no
     /// restart-retirement obligation, since the host stays enrolled if the
@@ -546,7 +551,6 @@ impl RemoteBackend {
                 uid,
                 link_round_trip: Duration::ZERO,
                 destination: Some((address.to_owned(), lookup.map(str::to_owned))),
-                canary: None,
                 retirement: None,
                 replacement: false,
             },
@@ -1119,23 +1123,12 @@ impl Backend for RemoteBackend {
                 .actor(authority, host)
                 .await
                 .map_err(|error| error.at(InstallStep::Readiness))?;
-            let writers = canary_writers(&self.issuer.store().0).await?;
-            canary_registered(&actor, writers, |session| {
-                self.uid(authority, host)?;
-                let mut attempts = self.attempts.lock().map_err(|_| unavailable())?;
-                let attempt = attempts.get_mut(&host).ok_or_else(unavailable)?;
-                attempt.canary = Some((actor.clone(), session, writers));
-                Ok(())
-            })
-            .await?;
-            // The primary exit proves retirement; cancellation after this point
-            // must not try another writer against the already retired session.
-            self.attempts
-                .lock()
-                .map_err(|_| unavailable())?
-                .get_mut(&host)
-                .ok_or_else(unavailable)?
-                .canary = None;
+            // The device checks itself as the account this attempt enrolled (D422 as amended
+            // 2026-12-11, D491, #893); no terminal is opened or read from here.
+            let uid = self
+                .uid(authority, host)
+                .map_err(|error| error.at(InstallStep::Readiness))?;
+            device_readiness(&actor, uid).await?;
             self.authorize(authority)
                 .await
                 .map_err(|error| error.at(InstallStep::Readiness))
@@ -1162,17 +1155,9 @@ impl Backend for RemoteBackend {
     }
     fn cleanup_sessions<'a>(&'a self, authority: &'a Authority, host: Uuid) -> Operation<'a, ()> {
         Box::pin(async move {
-            // Exact batch ownership remains valid after logout, solely for cleanup.
+            // Exact batch ownership remains valid after logout, solely for cleanup. The
+            // readiness check opens no session here: the device ends its own check (#893).
             self.uid(authority, host)?;
-            let canary = self
-                .attempts
-                .lock()
-                .map_err(|_| unavailable())?
-                .get(&host)
-                .and_then(|attempt| attempt.canary.clone());
-            if let Some((actor, session, writers)) = canary {
-                finish_canary(&actor, session, writers[1]).await?;
-            }
             Ok(())
         })
     }
@@ -1371,25 +1356,6 @@ fn unavailable() -> Failure {
         "Remote host readiness is unavailable. Check the host's service and try again.",
     )
 }
-/// Reserve private writers from the same SQLite allocator as durable browsers.
-/// No private session is published. The write transaction prevents a browser
-/// allocation from interleaving, and exhaustion preserves the ordinary cap.
-async fn canary_writers(pool: &sqlx::SqlitePool) -> Result<[u32; 2], Failure> {
-    let mut tx = pool.begin().await.map_err(|_| unavailable())?;
-    sqlx::query("INSERT INTO sqlite_sequence(name,seq) SELECT 'terminal_writers',0 WHERE NOT EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='terminal_writers')")
-        .execute(&mut *tx).await.map_err(|_| unavailable())?;
-    let end: Option<i64> = sqlx::query_scalar("UPDATE sqlite_sequence SET seq=seq+2 WHERE name='terminal_writers' AND seq<=2147483645 RETURNING seq")
-        .fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
-    let end = u32::try_from(end.ok_or_else(unavailable)?).map_err(|_| unavailable())?;
-    tx.commit().await.map_err(|_| unavailable())?;
-    Ok([(end - 1) * 2, end * 2])
-}
-
-#[cfg(test)]
-async fn canary(actor: &EmbeddedAgent) -> Result<(), Failure> {
-    canary_registered(actor, [2, 4], |_| Ok(())).await
-}
-
 /// Opt-in test evidence owns only fixed stage names and bounded public clocks.
 /// Disabled diagnostics allocate no trace, sample no clocks and write no file.
 #[cfg(all(test, feature = "mesh-transport-proof", target_os = "linux"))]
@@ -1410,6 +1376,8 @@ impl CanaryStages {
         }
     }
 }
+/// The acceptance run's stage timer for the setup canary, when `ACCEPTANCE_DIAGNOSTICS` asks
+/// for it; `begin` starts a fresh one, otherwise the running one is returned.
 #[cfg(all(test, feature = "mesh-transport-proof", target_os = "linux"))]
 fn canary_stages(begin: bool) -> Option<std::sync::Arc<CanaryStages>> {
     if std::env::var("ACCEPTANCE_DIAGNOSTICS").ok().as_deref() != Some("canary-return") {
@@ -1421,7 +1389,7 @@ fn canary_stages(begin: bool) -> Option<std::sync::Arc<CanaryStages>> {
             start: std::time::Instant::now(),
             events: Mutex::new(Vec::new()),
         });
-        stages.record("canary_registered_start");
+        stages.record("readiness_start");
         *owner = Some(stages);
     }
     owner.clone()
@@ -1459,102 +1427,13 @@ impl Drop for CanaryWait {
         }
     }
 }
-/// Keep frame classification and observation flags outside the production
-/// canary flow. Helpers retain no payload and exist only in the opt-in fixture.
-#[cfg(all(test, feature = "mesh-transport-proof", target_os = "linux"))]
-struct CanaryOutputStages {
-    stages: Option<std::sync::Arc<CanaryStages>>,
-    first_data: bool,
-    marker_recorded: bool,
-}
-#[cfg(all(test, feature = "mesh-transport-proof", target_os = "linux"))]
-impl CanaryOutputStages {
-    fn new() -> Self {
-        Self {
-            stages: canary_stages(false),
-            first_data: false,
-            marker_recorded: false,
-        }
-    }
-    fn wait(&self, start: &'static str, error: &'static str) -> Option<CanaryWait> {
-        self.stages
-            .as_ref()
-            .map(|stages| CanaryWait::start(stages, start, error))
-    }
-    fn finish(wait: Option<CanaryWait>, stage: &'static str) {
-        if let Some(wait) = wait {
-            wait.finish(stage);
-        }
-    }
-    fn send_start(&self, frame: &infraternal_protocol::Frame<'_>) -> Option<CanaryWait> {
-        let input = matches!(frame, infraternal_protocol::Frame::Input { .. });
-        self.wait(
-            if input {
-                "send_input_start"
-            } else {
-                "send_credit_start"
-            },
-            if input {
-                "send_input_return_error"
-            } else {
-                "send_credit_return_error"
-            },
-        )
-    }
-    fn send_complete(wait: Option<CanaryWait>, frame: &infraternal_protocol::Frame<'_>) {
-        Self::finish(
-            wait,
-            if matches!(frame, infraternal_protocol::Frame::Input { .. }) {
-                "send_input_complete"
-            } else {
-                "send_credit_complete"
-            },
-        );
-    }
-    fn data_seen(&mut self, nonempty: bool) {
-        if !self.first_data
-            && nonempty
-            && let Some(stages) = &self.stages
-        {
-            stages.record("first_nonempty_data");
-            self.first_data = true;
-        }
-    }
-    fn marker_confirmed(&mut self, confirmed: bool) {
-        if confirmed
-            && !self.marker_recorded
-            && let Some(stages) = &self.stages
-        {
-            stages.record("marker_confirmed");
-            self.marker_recorded = true;
-        }
-    }
-    fn observe_closed(&self, event: &TerminalOutput) {
-        if matches!(event, TerminalOutput::Closed { .. })
-            && let Some(stages) = &self.stages
-        {
-            stages.record("terminal_closed");
-        }
-    }
-    fn exit_return(&self, success: bool) {
-        if let Some(stages) = &self.stages {
-            stages.record(if success {
-                "exit_return_ok"
-            } else {
-                "exit_return_error"
-            });
-        }
-    }
-}
-
-/// Called by the owned test adapter only after the production canary returns.
+/// Called by the owned test adapter only after the production readiness check returns.
 #[cfg(all(test, feature = "mesh-transport-proof", target_os = "linux"))]
 fn canary_stage_receipt() -> serde_json::Value {
     let stages = CANARY_STAGES.lock().unwrap().clone();
     serde_json::json!({"kind":"production_canary_stage_diagnostic","diagnostic_profile":"canary-return",
         "stage_limit":32,"contains_terminal_contents":false,"ordinary_latency_acceptance":false,
-        "first_data_boundary":"actor-delivered Output or Snapshot",
-        "send_completion_boundary":"attachment handle accepted leg-A frame; not network acknowledgement",
+        "boundary":"device readiness call sent to its reply; no terminal bytes reach the server",
         "stages":stages.map_or_else(Vec::new, |stages| stages.events.lock().unwrap().clone())})
 }
 
@@ -1601,264 +1480,170 @@ fn canary_stage_wait_retains_error_success_and_bound() {
     }
 }
 
-/// Frame names and first-data flags must stay identical after hook extraction.
-#[cfg(all(test, feature = "mesh-transport-proof", target_os = "linux"))]
-#[test]
-fn canary_output_stages_classify_frames_and_record_flags_once() {
-    let stages = std::sync::Arc::new(CanaryStages {
-        start: std::time::Instant::now(),
-        events: Mutex::new(Vec::new()),
-    });
-    let mut diagnostic = CanaryOutputStages {
-        stages: Some(stages.clone()),
-        first_data: false,
-        marker_recorded: false,
-    };
-    for frame in [
-        infraternal_protocol::Frame::Credit { bytes: 64 },
-        infraternal_protocol::Frame::Input {
-            in_seq: 0,
-            bytes: b"x",
-        },
-    ] {
-        CanaryOutputStages::send_complete(diagnostic.send_start(&frame), &frame);
-    }
-    diagnostic.data_seen(false);
-    diagnostic.data_seen(true);
-    diagnostic.data_seen(true);
-    diagnostic.marker_confirmed(false);
-    diagnostic.marker_confirmed(true);
-    diagnostic.marker_confirmed(true);
-    let names: Vec<_> = stages
-        .events
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|event| event["stage"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(
-        names,
-        [
-            "send_credit_start",
-            "send_credit_complete",
-            "send_input_start",
-            "send_input_complete",
-            "first_nonempty_data",
-            "marker_confirmed"
-        ]
-    );
+/// Why a device's own readiness check failed, as the infraternal agent words it (#893).
+///
+/// The device answers [`DEVICE_READINESS_ACTION`] with one of these fixed words and nothing
+/// else. An unknown word fails the reply as a whole, so a device can never put its own text
+/// in front of a person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ReadinessReason {
+    /// The device could not read the request.
+    Invalid,
+    /// The device refused to run its check as the enrolled account.
+    Permission,
+    /// The device has no account for the enrolled uid.
+    NoLogin,
+    /// A root device without systemd could not start the check (D354).
+    NoSystemd,
+    /// The device is short of memory.
+    HostMemoryLow,
+    /// The device is busy or could not check its resources.
+    Unavailable,
+    /// The device could not start its fixed check command.
+    SpawnFailed,
+    /// The device's check did not finish within its bound.
+    Timeout,
+    /// The check command exited without its marker or with another status.
+    MarkerMismatch,
 }
 
-async fn canary_registered(
-    actor: &EmbeddedAgent,
-    writers: [u32; 2],
-    opened: impl FnOnce([u8; 16]) -> Result<(), Failure>,
-) -> Result<(), Failure> {
-    #[cfg(all(test, feature = "mesh-transport-proof", target_os = "linux"))]
-    let stages = canary_stages(true);
-    #[cfg(all(test, feature = "mesh-transport-proof", target_os = "linux"))]
-    let canary_wait = stages.as_ref().map(|stages| {
+impl ReadinessReason {
+    /// Every reason, so tests can map each one.
+    #[cfg(test)]
+    const ALL: [Self; 9] = [
+        Self::Invalid,
+        Self::Permission,
+        Self::NoLogin,
+        Self::NoSystemd,
+        Self::HostMemoryLow,
+        Self::Unavailable,
+        Self::SpawnFailed,
+        Self::Timeout,
+        Self::MarkerMismatch,
+    ];
+
+    /// The sentence shown after the readiness step's message: what went wrong on the device
+    /// and what to do. Fixed server text only; nothing here comes from the device.
+    const fn detail(self) -> &'static str {
+        match self {
+            Self::Invalid | Self::Permission => {
+                "The device refused to run its check as the account this setup chose."
+            }
+            Self::NoLogin => "The device has no account for this setup. Check the account exists.",
+            Self::NoSystemd => {
+                "The device runs the infraternal agent as root without systemd, so it can't start terminals."
+            }
+            Self::HostMemoryLow => "The device is low on memory. Free some, then try again.",
+            Self::Unavailable => "The device is busy. Wait a moment, then try again.",
+            Self::SpawnFailed => "The device couldn't start its terminal check.",
+            Self::Timeout => "The device's terminal check didn't finish in time.",
+            Self::MarkerMismatch => "The device's terminal check didn't finish cleanly.",
+        }
+    }
+}
+
+/// The detail for a device whose infraternal agent does not offer the check.
+const READINESS_NOT_OFFERED: &str =
+    "This device's infraternal agent is too old to check itself. Update it, then try again.";
+
+/// The detail for a check the server stopped waiting for.
+const READINESS_UNANSWERED: &str = "The device didn't answer its terminal check in time.";
+
+/// A device's reply: `{"ok":true}` or `{"ok":false,"reason":<word>}`, and no other field.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadinessReply {
+    /// Whether the check passed.
+    ok: bool,
+    /// Why it failed; present exactly when `ok` is false.
+    #[serde(default)]
+    reason: Option<ReadinessReason>,
+}
+
+/// The readiness step's failure, with one fixed detail sentence when there is one.
+fn readiness_failure(detail: Option<&'static str>) -> Failure {
+    let mut failure = Failure::install("The device could not prove its terminals work.");
+    if let Some(detail) = detail {
+        failure.log_tail.push(detail);
+    }
+    failure.at(InstallStep::Readiness)
+}
+
+/// Read a device's readiness reply. Anything but the two exact shapes fails closed.
+///
+/// # Errors
+/// The readiness failure, with the reason's detail when the device named one.
+fn readiness_outcome(reply: &[u8]) -> Result<(), Failure> {
+    // Serde structs also accept positional arrays; the reply is declared as an object.
+    if reply.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(readiness_failure(None));
+    }
+    match serde_json::from_slice::<ReadinessReply>(reply) {
+        Ok(ReadinessReply {
+            ok: true,
+            reason: None,
+        }) => Ok(()),
+        Ok(ReadinessReply {
+            ok: false,
+            reason: Some(reason),
+        }) => Err(readiness_failure(Some(reason.detail()))),
+        _ => Err(readiness_failure(None)),
+    }
+}
+
+/// Ask the device to prove a fresh install can run terminals (D422 as amended 2026-12-11,
+/// D491, #893).
+///
+/// The device runs its own fixed check as `uid`, the account this setup enrolled, and answers
+/// one word; the server never sees a terminal byte. A device whose Hello does not offer
+/// [`DEVICE_READINESS_CAPABILITY`] is never asked: the step fails with an update hint, and
+/// there is no fallback to a terminal.
+///
+/// # Errors
+/// The readiness failure: not offered, refused with a reason, unanswered or malformed.
+#[cfg(not(all(test, feature = "mesh-transport-proof", target_os = "linux")))]
+async fn device_readiness(actor: &EmbeddedAgent, uid: u32) -> Result<(), Failure> {
+    ask_device_readiness(actor, uid).await
+}
+
+/// The same check, recording its start and return for the opt-in acceptance diagnostics.
+///
+/// # Errors
+/// As the production check.
+#[cfg(all(test, feature = "mesh-transport-proof", target_os = "linux"))]
+async fn device_readiness(actor: &EmbeddedAgent, uid: u32) -> Result<(), Failure> {
+    let wait = canary_stages(true).map(|stages| {
         CanaryWait::start(
-            stages,
-            "canary_registered_enter",
-            "canary_registered_return_error",
+            &stages,
+            "readiness_check_start",
+            "readiness_check_return_error",
         )
     });
-    #[cfg(all(test, feature = "mesh-transport-proof", target_os = "linux"))]
-    let open_wait = stages.as_ref().map(|stages| {
-        CanaryWait::start(
-            stages,
-            "open_readiness_start",
-            "open_readiness_return_error",
-        )
-    });
-    let session = actor
-        .open_readiness(TerminalSize {
-            cols: 80,
-            rows: 24,
-            px_w: 0,
-            px_h: 0,
-        })
-        .await
-        .map_err(|_| unavailable().at(InstallStep::Readiness))?;
-    #[cfg(all(test, feature = "mesh-transport-proof", target_os = "linux"))]
-    if let Some(wait) = open_wait {
-        wait.finish("open_readiness_return_ok");
+    let result = ask_device_readiness(actor, uid).await;
+    if result.is_ok()
+        && let Some(wait) = wait
+    {
+        wait.finish("readiness_check_return_ok");
     }
-    // Publish ownership before the next await: cancellation cannot lose this id.
-    if let Err(error) = opened(session) {
-        let _ = finish_canary(actor, session, writers[1]).await;
-        return Err(error.at(InstallStep::Readiness));
+    result
+}
+
+/// The check itself, without the opt-in stage diagnostics.
+async fn ask_device_readiness(actor: &EmbeddedAgent, uid: u32) -> Result<(), Failure> {
+    if actor.peer_capabilities() & DEVICE_READINESS_CAPABILITY == 0 {
+        return Err(readiness_failure(Some(READINESS_NOT_OFFERED)));
     }
-    let result = tokio::time::timeout(
-        TERMINAL_CANARY_TIMEOUT,
-        canary_output(actor, session, writers[0]),
+    let input = serde_json::to_vec(&serde_json::json!({ "uid": uid }))
+        .map_err(|_| readiness_failure(None))?;
+    let reply = tokio::time::timeout(
+        READINESS_TIMEOUT,
+        actor.call(DEVICE_READINESS_ACTION.to_owned(), input),
     )
     .await
-    .unwrap_or_else(|_| {
-        Err(Failure::install(
-            "The host connected, but its terminal did not answer. Check its service and try again.",
-        ))
-    });
-    // Success includes the primary stream's exit proof. Reattaching then races
-    // private-session retirement and can turn that proof into a handshake error.
-    if result.is_err() {
-        let _ = finish_canary(actor, session, writers[1]).await;
-    }
-    #[cfg(all(test, feature = "mesh-transport-proof", target_os = "linux"))]
-    if let Some(wait) = canary_wait {
-        wait.finish(if result.is_ok() {
-            "canary_registered_return_ok"
-        } else {
-            "canary_registered_return_error"
-        });
-    }
-    result.map_err(|error| error.at(InstallStep::Readiness))
-}
-
-async fn canary_output(
-    actor: &EmbeddedAgent,
-    session: [u8; 16],
-    writer: u32,
-) -> Result<(), Failure> {
-    use infraternal_protocol::{Frame, encode_muxed_frame_into};
-    #[cfg(all(test, feature = "mesh-transport-proof", target_os = "linux"))]
-    let mut diagnostic = CanaryOutputStages::new();
-    #[cfg(all(test, feature = "mesh-transport-proof", target_os = "linux"))]
-    let attach_wait = diagnostic.wait("attach_start", "attach_return_error");
-    let (handle, mut output) = actor
-        .attach(session, 0, 0, writer)
-        .await
-        .map_err(|_| unavailable())?
-        .split();
-    #[cfg(all(test, feature = "mesh-transport-proof", target_os = "linux"))]
-    CanaryOutputStages::finish(attach_wait, "attach_return_ok");
-    let marker = "infraternal-ready";
-    // The fixed non-login command waits for input so its output cannot precede
-    // attachment. No user shell startup or echoed marker supplies readiness.
-    let command = "\n";
-    let mut wire = Vec::new();
-    for frame in [
-        Frame::Credit { bytes: 65536 },
-        Frame::Input {
-            in_seq: 0,
-            bytes: command.as_bytes(),
-        },
-    ] {
-        #[cfg(all(test, feature = "mesh-transport-proof", target_os = "linux"))]
-        let send_wait = diagnostic.send_start(&frame);
-        // Input is leg A (odd); the attachment maps it onto its even leg-B stream.
-        encode_muxed_frame_into(1, &frame, &mut wire).map_err(|_| unavailable())?;
-        handle
-            .send_frame(bytes::Bytes::copy_from_slice(&wire))
-            .await
-            .map_err(|_| unavailable())?;
-        #[cfg(all(test, feature = "mesh-transport-proof", target_os = "linux"))]
-        CanaryOutputStages::send_complete(send_wait, &frame);
-    }
-    let mut received = Vec::new();
-    let mut confirmed = false;
-    while let Some(event) = output.recv().await {
-        #[cfg(all(test, feature = "mesh-transport-proof", target_os = "linux"))]
-        diagnostic.observe_closed(&event);
-        match event {
-            // A fast first command may be included in the initial faithful
-            // repaint; snapshots carry confirmed PTY output just as deltas do.
-            TerminalOutput::Output { bytes, .. } | TerminalOutput::Snapshot { bytes, .. } => {
-                if received.len() + bytes.len() > 65536 {
-                    return Err(unavailable());
-                }
-                #[cfg(all(test, feature = "mesh-transport-proof", target_os = "linux"))]
-                diagnostic.data_seen(!bytes.is_empty());
-                received.extend_from_slice(&bytes);
-                confirmed = received
-                    .windows(marker.len())
-                    .any(|window| window == marker.as_bytes());
-                #[cfg(all(test, feature = "mesh-transport-proof", target_os = "linux"))]
-                diagnostic.marker_confirmed(confirmed);
-            }
-            TerminalOutput::Event { event_json } => {
-                let notice: serde_json::Value =
-                    serde_json::from_slice(&event_json).map_err(|_| unavailable())?;
-                if notice["type"] == "terminal.exited" {
-                    // The routed, authenticated exit must name this private session.
-                    let exited = notice["session_id"]
-                        .as_str()
-                        .and_then(|id| Uuid::parse_str(id).ok())
-                        .is_some_and(|id| id.as_bytes() == &session);
-                    #[cfg(all(test, feature = "mesh-transport-proof", target_os = "linux"))]
-                    diagnostic.exit_return(confirmed && exited && notice["status"] == 0);
-                    return if confirmed && exited && notice["status"] == 0 {
-                        Ok(())
-                    } else {
-                        Err(unavailable())
-                    };
-                }
-            }
-            TerminalOutput::Closed { .. } => break,
-            TerminalOutput::Ack { .. }
-            | TerminalOutput::Reconnecting
-            | TerminalOutput::LinkDoubt
-            | TerminalOutput::Recovered => {}
-        }
-    }
-    Err(unavailable())
-}
-
-/// A second writer can finish the fixed read even if the first attachment failed.
-/// No shell command, signal or arbitrary user session is selected by this path.
-async fn finish_canary(
-    actor: &EmbeddedAgent,
-    session: [u8; 16],
-    writer: u32,
-) -> Result<(), Failure> {
-    use infraternal_protocol::{CLOSE_SESSION_GONE, Frame, encode_muxed_frame_into};
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let (handle, mut output) = actor
-            .attach(session, 0, 0, writer)
-            .await
-            .map_err(|_| unavailable())?
-            .split();
-        let mut wire = Vec::new();
-        for frame in [
-            Frame::Credit { bytes: 65536 },
-            Frame::Input {
-                in_seq: 0,
-                bytes: b"\n",
-            },
-        ] {
-            encode_muxed_frame_into(1, &frame, &mut wire).map_err(|_| unavailable())?;
-            // A retired session can close input before its queued session-gone
-            // notice is read. That notice, rather than a send race, proves cleanup.
-            if handle
-                .send_frame(bytes::Bytes::copy_from_slice(&wire))
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-        while let Some(event) = output.recv().await {
-            match event {
-                TerminalOutput::Event { event_json } => {
-                    let notice: serde_json::Value =
-                        serde_json::from_slice(&event_json).map_err(|_| unavailable())?;
-                    if notice["type"] == "terminal.exited" {
-                        return Ok(());
-                    }
-                }
-                TerminalOutput::Closed {
-                    code: CLOSE_SESSION_GONE,
-                    ..
-                } => return Ok(()),
-                TerminalOutput::Closed { .. } => return Err(unavailable()),
-                _ => {}
-            }
-        }
-        Err(unavailable())
-    })
-    .await
-    .map_err(|_| unavailable())?
+    .map_err(|_| readiness_failure(Some(READINESS_UNANSWERED)))?
+    .map_err(|_| readiness_failure(None))?;
+    readiness_outcome(&reply)
 }
 
 #[cfg(test)]
@@ -2575,7 +2360,6 @@ mod tests {
                 uid: 1002,
                 link_round_trip: Duration::ZERO,
                 destination: Some(("user@fixture".into(), None)),
-                canary: None,
                 retirement: None,
                 replacement: true,
             },
@@ -2732,7 +2516,6 @@ mod tests {
                 uid: 1002,
                 link_round_trip: Duration::ZERO,
                 destination: Some(("user@fixture".into(), None)),
-                canary: None,
                 retirement: None,
                 replacement: false,
             },
@@ -3154,6 +2937,7 @@ mod tests {
         assert!(rows[0].2.is_none());
         assert!(f.backend.attempts.lock().unwrap().is_empty());
     }
+    /// Dropping an attempt that never published frees its own device's slot and no other.
     #[tokio::test]
     async fn unpublished_attempt_drop_releases_only_its_ownership() {
         let f = fixture(true).await;
@@ -3167,7 +2951,6 @@ mod tests {
                 uid: 1002,
                 link_round_trip: Duration::ZERO,
                 destination: None,
-                canary: None,
                 retirement: None,
                 replacement: false,
             },
@@ -3180,7 +2963,6 @@ mod tests {
                 uid: 1003,
                 link_round_trip: Duration::ZERO,
                 destination: None,
-                canary: None,
                 retirement: None,
                 replacement: false,
             },
@@ -3375,7 +3157,6 @@ mod tests {
                         uid: 1002,
                         link_round_trip: Duration::ZERO,
                         destination: Some((format!("user@host-{index}.example.invalid"), None)),
-                        canary: None,
                         retirement: None,
                         replacement: false,
                     },

@@ -45,9 +45,9 @@ use futures_util::{FutureExt, SinkExt, Stream, StreamExt};
 use infraternal_plugin_api::authority::{ActionCall, ActionError, Surface};
 use infraternal_plugin_api::{ActionDef, Operation, Permission, PluginDescriptor, SocketHost};
 use infraternal_protocol::{
-    ACCESS_ENDED_REASON, ACCESS_UNCONFIRMED_REASON, CLOSE_ACCESS_ENDED, CLOSE_SESSION_GONE,
-    DecodeError, Frame, MAX_FRAME_LEN, SESSION_GONE_REASON, decode_muxed_frame,
-    encode_muxed_frame_into,
+    ACCESS_ENDED_REASON, ACCESS_UNCONFIRMED_REASON, CLOSE_ACCESS_ENDED, CLOSE_NO_PRIVATE_PATH,
+    CLOSE_SESSION_GONE, DecodeError, Frame, MAX_FRAME_LEN, NO_PRIVATE_PATH_REASON,
+    SESSION_GONE_REASON, decode_muxed_frame, encode_muxed_frame_into,
 };
 use rand::random;
 use serde::Deserialize;
@@ -1419,7 +1419,9 @@ mod session_permit;
 #[cfg(feature = "remote")]
 use remote_host_access::owns_remote_host;
 #[cfg(all(feature = "remote", feature = "mesh"))]
-pub(crate) use session_permit::browser_terminal;
+pub(crate) use session_permit::{
+    BrowserTerminal, GrantRefusal, browser_terminal, record_browser_open,
+};
 
 #[cfg(feature = "ssh")]
 mod login_preparation;
@@ -2479,6 +2481,42 @@ where
             )
             .await
         }
+        // D422 as amended on 2026-12-11 (#893, D491): the server opens, starts and relays no
+        // terminal. A shell opens and attaches only on the private mesh path, so these calls are
+        // refused here, before any session row is written or any infraternal agent is asked.
+        // The arms further down that used to serve them can no longer be reached; they are
+        // deleted with the rest of the relay and its tests in a later #893 slice.
+        Frame::Call {
+            call_id,
+            action_id: "terminal.open" | "ssh.session.open" | "terminal.startup",
+            ..
+        } if stream_id == CONTROL_STREAM => {
+            send_frame(
+                sink,
+                CONTROL_STREAM,
+                &Frame::Result {
+                    call_id,
+                    ok: false,
+                    json: NO_PRIVATE_PATH_REFUSAL,
+                },
+                encode,
+            )
+            .await
+        }
+        // The same cut for terminal and screen streams: an attach, the input that would follow
+        // it, and a screen-sharing opening each end their stream with 4409 "no private path".
+        // No terminal or screen content is ever relayed by this socket. Frames the browser
+        // already queued behind the opening are absorbed by `ended` (`EndedStreams::absorbs`).
+        Frame::AttachTerm { .. }
+        | Frame::Input { .. }
+        | Frame::InputReply { .. }
+        | Frame::Resize { .. }
+        | Frame::Credit { .. }
+        | Frame::Desktop(_)
+            if stream_id % 2 == 1 && !attachments.contains_key(&stream_id) =>
+        {
+            refuse_private_stream(stream_id, ended, sink, encode).await
+        }
         Frame::Call {
             call_id,
             action_id: action_id @ ("terminal.open" | "ssh.session.open"),
@@ -2907,7 +2945,7 @@ where
             addhost_timeline("attach_agent_resolved");
             let attached = tokio::time::timeout(
                 BACKEND_TIMEOUT,
-                agent.attach_browser(session, last_out_seq, input_acked, writer_stream),
+                agent.attach(session, last_out_seq, input_acked, writer_stream),
             )
             .await;
             let Ok(Ok(attachment)) = attached else {
@@ -3142,6 +3180,42 @@ where
         }
         _ => Err(()),
     }
+}
+
+/// The answer to `terminal.open`, `ssh.session.open` and `terminal.startup` on `/v1/ws`
+/// since D422 was amended (#893). It keeps the shape of every other refused terminal open
+/// (`OpenRefusal::json`): the legacy `error` text next to a typed `reason` the browser
+/// reads. `no_private_path` means "this server never opens or starts terminals; use the
+/// private path". It is not a retryable server fault.
+const NO_PRIVATE_PATH_REFUSAL: &[u8] =
+    br#"{"error":"terminal unavailable","reason":"no_private_path"}"#;
+
+/// End one browser stream that asked this server for terminal or screen content, with
+/// Close 4409 "no private path" (D422 as amended, #893).
+///
+/// The stream is remembered in `ended` first, so the Credit, Resize or Input frames the
+/// browser pipelined behind its opening are absorbed instead of costing the whole socket.
+/// Like any ended stream, it is forgotten when the browser closes it or attaches it again.
+async fn refuse_private_stream<K>(
+    stream_id: u32,
+    ended: &mut EndedStreams,
+    sink: &mut K,
+    encode: &mut Vec<u8>,
+) -> Result<(), ()>
+where
+    K: futures_util::Sink<Message, Error = axum::Error> + Unpin,
+{
+    ended.insert(stream_id)?;
+    send_frame(
+        sink,
+        stream_id,
+        &Frame::Close {
+            code: CLOSE_NO_PRIVATE_PATH,
+            reason: NO_PRIVATE_PATH_REASON,
+        },
+        encode,
+    )
+    .await
 }
 
 struct TerminalClose {
@@ -4169,6 +4243,7 @@ impl EndedStreams {
             | Frame::InputReply { .. }
             | Frame::Credit { .. }
             | Frame::Resize { .. }
+            | Frame::Desktop(_)
             | Frame::Event { .. } => Ok(true),
             Frame::AttachTerm { .. } => {
                 self.0.remove(&stream_id);

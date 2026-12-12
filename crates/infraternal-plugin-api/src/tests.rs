@@ -623,6 +623,36 @@ const _: () = {
     assert!(BROWSER_PEER_CAPABILITY >= MAX_NATIVE_STREAM_CAPABILITY);
 };
 
+/// The high core capability bits, handed out from the top of the Hello word (#893). Each is
+/// one bit, at or above [`crate::channel::MAX_NATIVE_STREAM_CAPABILITY`] so it can never alias
+/// a native plugin lane, and no two share a bit. Bits claimed by lanes whose constants are not
+/// in this tree yet are listed by value, so a new bit here cannot take theirs: 63 identity
+/// rotation (#898), 61 signed opens (U12, contracts/signed-open.md), 60 screens (U9, #902).
+/// A new high core bit is added to this list.
+const HIGH_CORE_BITS: [u64; 5] = [
+    1 << 63,
+    crate::channel::BROWSER_PEER_CAPABILITY,
+    1 << 61,
+    1 << 60,
+    crate::channel::DEVICE_READINESS_CAPABILITY,
+];
+
+/// The compiler checks [`HIGH_CORE_BITS`]: every entry is a single bit in the high core
+/// range, and every pair differs.
+const _: () = {
+    let mut i = 0;
+    while i < HIGH_CORE_BITS.len() {
+        assert!(HIGH_CORE_BITS[i].is_power_of_two());
+        assert!(HIGH_CORE_BITS[i] >= crate::channel::MAX_NATIVE_STREAM_CAPABILITY);
+        let mut j = i + 1;
+        while j < HIGH_CORE_BITS.len() {
+            assert!(HIGH_CORE_BITS[i] != HIGH_CORE_BITS[j]);
+            j += 1;
+        }
+        i += 1;
+    }
+};
+
 /// D333 reframes J137 P2-2: a key never starts a per-action-tap action, and a destructive
 /// action reaches a key only with a required dry run.
 #[test]

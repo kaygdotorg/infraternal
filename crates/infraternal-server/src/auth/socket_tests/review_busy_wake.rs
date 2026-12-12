@@ -33,7 +33,7 @@ async fn idle_busy_revocation_wake_sends_server_busy_close_code() {
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
     let mut browser = idle_browser(address, &f).await;
-    super::close_logging::authorized_result(&mut browser, 239).await;
+    authorized_result(&mut browser, 239).await;
     let held = f.auth.pool.acquire().await.unwrap();
     f.auth.revocations.publish(&f.user, None);
     let mut codes = Vec::new();
@@ -104,7 +104,7 @@ async fn sixteen_woken_sockets_recover_application_authority_after_a_short_stall
     let mut browsers = Vec::new();
     for _ in 0..16 {
         let mut browser = idle_browser(address, &f).await;
-        super::close_logging::authorized_result(&mut browser, 239).await;
+        authorized_result(&mut browser, 239).await;
         browsers.push(browser);
     }
     let held = f.auth.pool.acquire().await.unwrap();
@@ -160,4 +160,39 @@ async fn sixteen_woken_sockets_recover_application_authority_after_a_short_stall
     }
     drop(f.auth.pool.acquire().await.unwrap());
     server.abort();
+}
+
+/// Wait until a call on `browser` is answered: application progress is a stronger barrier
+/// than a content-free proof, because the answer requires authority. Panics if the wake
+/// closed the socket instead.
+async fn authorized_result(
+    browser: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    call_id: u32,
+) {
+    client_ws_send(
+        browser,
+        0,
+        &Frame::Call {
+            call_id,
+            action_id: "test.not.an.action",
+            input_json: b"{}",
+        },
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let wire = read_client_frame(browser).await;
+            match decode_muxed_frame(&wire).unwrap().frame {
+                Frame::Result {
+                    call_id: actual, ..
+                } if actual == call_id => break,
+                Frame::Close { .. } => panic!("authority wake closed the terminal socket"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
 }

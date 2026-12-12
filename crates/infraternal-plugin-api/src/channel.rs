@@ -77,6 +77,28 @@ pub const MIN_NATIVE_STREAM_CAPABILITY: u64 = 1 << 8;
 /// bit cannot alias a lane. [`MAX_NATIVE_STREAM_CAPABILITY`] keeps lanes below it.
 pub const BROWSER_PEER_CAPABILITY: u64 = 1 << 62;
 
+/// The infraternal agent checks a fresh install itself: it answers
+/// [`DEVICE_READINESS_ACTION`] (D422 as amended 2026-12-11, D491, #893).
+///
+/// The server's SSH setup used to prove a new install by opening a private terminal and
+/// reading its output. No server link reads a terminal any more, so the device runs that
+/// fixed check on its own and answers with one bounded word. A server that does not see this
+/// bit in the Hello fails the readiness step and never falls back to a terminal.
+///
+/// A high core bit, like [`BROWSER_PEER_CAPABILITY`], so it can never alias a native plugin
+/// lane. The high core bits are handed out from the top: 63 identity rotation (#898), 62
+/// browser peer (#893), 61 signed opens (U12), 60 screens (U9), 59 this one. `tests.rs`
+/// checks that they stay distinct and above every lane.
+pub const DEVICE_READINESS_CAPABILITY: u64 = 1 << 59;
+
+/// The control action behind [`DEVICE_READINESS_CAPABILITY`].
+///
+/// Input: `{"uid": <u32>}`, the account the setup enrolled; nothing else is accepted, so the
+/// server cannot pick the command, its size or any text. Output, always on an `ok` result
+/// frame: `{"ok":true}` or `{"ok":false,"reason":"<word>"}`, where the word is one of a fixed
+/// list (see the agent's `device_readiness` module). No terminal bytes are ever in it.
+pub const DEVICE_READINESS_ACTION: &str = "terminal.readiness";
+
 /// Native plugin lanes must stay below this bit, which starts the high core range
 /// ([`BROWSER_PEER_CAPABILITY`] and any later high core bit).
 pub const MAX_NATIVE_STREAM_CAPABILITY: u64 = 1 << 56;

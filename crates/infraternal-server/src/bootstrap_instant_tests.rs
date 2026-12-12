@@ -1,7 +1,7 @@
 //! Exercises a real interactive early shell through the original terminal actor before/after admitted handover (D255).
 
 use super::*;
-use crate::embedded::AttachmentHandle;
+use crate::embedded::{AttachmentHandle, TerminalOutput};
 use infraternal_protocol::{Frame, encode_muxed_frame_into};
 
 pub(super) struct EarlyTerminal {

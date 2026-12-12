@@ -3028,6 +3028,15 @@ dependencies = [
 [[package]]
 name = "infraternal-test-support"
 version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "infraternal-browser-peer",
+ "infraternal-protocol",
+ "nix 0.32.0",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "infraternal-tunnel-ffi"

@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Real-shim bound, persisted reconnect status and stream-local ended answers [D13,D218], #151."""
+"""Real-shim bound, live exit status and stream-local ended answers [D13,D218], #151.
+
+Over the private path (#893) a reattach to an ended shell is answered 4404 without the saved
+status; see `gone`.
+"""
 import argparse
 import os
 from pathlib import Path
@@ -24,6 +28,7 @@ def send_shim(peer, body):
 
 
 def ended(client, identity):
+    """A live exit: the attached stream gets the exit status, then the final Close 4404."""
     event = client.wait_event('terminal.exited')
     assert event['session_id'] == str(identity) and event['status'] == 7
     assert event['final_seq'] > 0
@@ -31,6 +36,19 @@ def ended(client, identity):
     assert (stream, kind) == (1, 0x0f)
     assert struct.unpack('<H', body[:2])[0] == 4404 and body[2:] == b'session ended'
     return event
+
+
+def gone(client, stream):
+    """An attach to a shell that already ended: the final Close 4404 and nothing before it.
+
+    A server link answered a reattach after the agent restarted with the shell's saved exit
+    status (`terminal.exited`) and then 4404. A browser link checks the shell is live before
+    it attaches (`node_terminals::require_live`), so an ended shell gets the bare 4404; its
+    status reaches only a stream attached when it exits (#893, D422/D491).
+    """
+    stream_id, kind, body = client.read_without_inventory()
+    assert (stream_id, kind) == (stream, 0x0f), (stream_id, kind, body)
+    assert struct.unpack('<H', body[:2])[0] == 4404 and body[2:] == b'session ended'
 
 
 def run(binary):
@@ -68,14 +86,14 @@ def run(binary):
                 assert time.monotonic() < deadline
                 time.sleep(.005)
         assert path.exists(), 'owned shim retired before its bound'
-        first = ended(client, identity)  # No credit: owner EOF must wake the relay.
+        ended(client, identity)  # No credit: owner EOF must wake the relay.
         assert shim.wait(timeout=2) == 0, shim.stderr.read()
         assert not path.exists()
         client.kill()
         # Recreate the daemon: the record must not depend on its old registry.
         client = Binary(binary, state)
         client.send(1, 0x16, identity.bytes + bytes(16))
-        assert ended(client, identity) == first
+        gone(client, 1)
         client.ping(151, 0)
         client.send(3, 0x16, uuid.uuid4().bytes + bytes(16))
         stream, kind, body = client.read_without_inventory()
@@ -105,14 +123,14 @@ def run(binary):
         try:
             client = Binary(binary, state)
             client.send(1, 0x16, identity.bytes + bytes(16))
-            assert ended(client, identity) == first
+            gone(client, 1)
         finally:
             stop.set()
             listener.close()
             worker.join(timeout=1)
             assert not worker.is_alive()
             path.unlink(missing_ok=True)
-        print('Bounded owned exit, unfunded notification, restarted reconnect status, retirement handshake race, unknown session: PASS')
+        print('Bounded owned exit, unfunded notification, restarted reconnect gone, retirement handshake race, unknown session: PASS')
     finally:
         if client is not None:
             client.kill()

@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Reject per-run staging authority in every production static image (#188 D1)."""
+"""Reject per-run staging authority and test-only switches in every production static image.
+
+Staging trust and the test trust anchor come from #188 D1. The stand-in browser
+switch (`test-only-fd-browser-peers`, #893) lets a debug build serve browser peers
+on an embedded link; its build refuses to compile when optimized, and this check
+refuses its marker in shipped bytes as well.
+"""
 import mmap
 from pathlib import Path
 import sys
@@ -12,12 +18,14 @@ def check(binary):
                 raise ValueError("production binary contains staging-trust authority")
             if image.find(b"INFRATERNAL_TEST_TRUST_ANCHOR") >= 0:
                 raise ValueError("production binary contains the test trust anchor switch")
+            if image.find(b"infraternal-test-only-fd-browser-peers-v1") >= 0:
+                raise ValueError("production binary contains the test-only browser peer switch")
 
 
 if __name__ == "__main__":
     try:
         check(sys.argv[1])
     except (OSError, ValueError, IndexError):
-        print("production trust: FAIL (missing image or staging authority)", file=sys.stderr)
+        print("production trust: FAIL (missing image, staging authority or a test-only switch)", file=sys.stderr)
         raise SystemExit(1) from None
-    print("production trust: PASS (staging-trust authority and test trust anchor absent)")
+    print("production trust: PASS (staging-trust authority, test trust anchor and test-only browser peer switch absent)")

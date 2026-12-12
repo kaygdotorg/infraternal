@@ -277,7 +277,7 @@ async fn order_behind_a_full_writer(head: u64, after: AfterOutput) -> Vec<Wire> 
                 wire.push(Wire::Exited);
                 let _ = delivered.send(());
             }
-            Some(Message::Close(2, _)) => wire.push(Wire::Close),
+            Some(Message::Close(2, _, _)) => wire.push(Wire::Close),
             None => break,
             _ => panic!("relay emitted an unexpected message"),
         }

@@ -14,7 +14,10 @@ use crate::{
     reply_arbiter::DirectViewer,
     sessions,
 };
-use infraternal_plugin_api::{admission::NodeContext, login_access::LoginGrant};
+use infraternal_plugin_api::{
+    admission::{NodeContext, OpenRefusal},
+    login_access::LoginGrant,
+};
 use infraternal_plugin_remote::node_permission::{Grant, Scope, Subject};
 use infraternal_protocol::Frame;
 use openssl::sha::Sha256;
@@ -54,6 +57,10 @@ pub struct Terminals {
     plugins: Option<crate::plugin_control::Registry>,
     /// Opens in progress or done, so a repeated admission gives the same shell.
     opening: Mutex<HashMap<Uuid, Opening>>,
+    /// The login backend detection every open here shares. A browser link's opens share the
+    /// cell its channel loop already warmed ([`Terminals::with_manager`]), so the first
+    /// private-path shell does not probe the manager again (#893).
+    manager: Arc<OnceCell<crate::sessions::Manager>>,
     /// Tests count the opens that reached shell creation.
     #[cfg(test)]
     attempted_opens: std::sync::atomic::AtomicUsize,
@@ -81,6 +88,36 @@ fn refused(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, reason)
 }
 
+/// A shell that is not here: the session has no socket, or it has ended. Its kind is
+/// `NotFound`, so a browser mesh link can tell "this session is gone" apart from a passing
+/// failure (#893). Logged like [`refused`]; it carries nothing the client sent.
+fn gone(reason: &'static str) -> io::Error {
+    infraternal_plugin_api::log_line!("Direct terminal refused: {reason}");
+    io::Error::new(io::ErrorKind::NotFound, reason)
+}
+
+/// This device's component admission refused a new shell, with its reason kept inside the
+/// `io::Error`, so a browser mesh open can report it (for example "host memory low") instead
+/// of a bare permission error. Read it back with [`admission_refusal`].
+#[derive(Debug)]
+struct AdmissionRefused(OpenRefusal);
+
+impl std::fmt::Display for AdmissionRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("this device refused a new terminal")
+    }
+}
+
+impl std::error::Error for AdmissionRefused {}
+
+/// The component admission refusal inside `error`, when that is why a shell did not open.
+pub(crate) fn admission_refusal(error: &io::Error) -> Option<OpenRefusal> {
+    error
+        .get_ref()?
+        .downcast_ref::<AdmissionRefused>()
+        .map(|inner| inner.0)
+}
+
 /// Whether the shell at `socket` has already ended on this host.
 fn ended(socket: &Path) -> io::Result<bool> {
     Ok(infraternal_shim::ended::read(socket)?.is_some())
@@ -96,6 +133,7 @@ impl Terminals {
             executable,
             plugins: None,
             opening: Mutex::default(),
+            manager: Arc::default(),
             #[cfg(test)]
             attempted_opens: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -105,6 +143,14 @@ impl Terminals {
     #[must_use]
     pub(crate) fn with_plugins(mut self, plugins: crate::plugin_control::Registry) -> Self {
         self.plugins = Some(plugins);
+        self
+    }
+
+    /// Share `manager`, a login backend detection cell already in use (normally warmed by the
+    /// channel loop), instead of detecting the backend again on the first open.
+    #[must_use]
+    pub(crate) fn with_manager(mut self, manager: Arc<OnceCell<crate::sessions::Manager>>) -> Self {
+        self.manager = manager;
         self
     }
 
@@ -168,7 +214,12 @@ impl Terminals {
                         },
                     )
                     .await
-                    .map_err(|_| refused("this host refused a new terminal"))?;
+                    .map_err(|refusal| {
+                        infraternal_plugin_api::log_line!(
+                            "Direct terminal refused: this device refused a new terminal"
+                        );
+                        io::Error::new(io::ErrorKind::PermissionDenied, AdmissionRefused(refusal))
+                    })?;
             }
             // The coordinator recorded this account as the one the shell runs as, and
             // authorizes later attaches against it. A host that does not have the
@@ -182,6 +233,7 @@ impl Terminals {
             daemon::open_direct_shell(
                 &self.executable,
                 &self.state,
+                &self.manager,
                 person,
                 account,
                 login,
@@ -249,13 +301,17 @@ impl Terminals {
     }
 
     /// Refuse unless the shell of `session` is running on this host and has not ended.
+    ///
+    /// # Errors
+    /// `NotFound` when the session has no socket or has ended (it is gone for good); any other
+    /// kind is a failure to look, which may pass (#893).
     fn require_live(&self, session: Uuid) -> io::Result<()> {
         let socket = sessions::rendezvous(&self.state, session.into_bytes());
         if !socket.try_exists()? {
-            return Err(refused("there is no such terminal on this host"));
+            return Err(gone("there is no such terminal on this host"));
         }
         if ended(&socket)? {
-            return Err(refused("the session has ended"));
+            return Err(gone("the session has ended"));
         }
         Ok(())
     }

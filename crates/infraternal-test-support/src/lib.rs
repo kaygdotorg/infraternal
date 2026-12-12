@@ -1,5 +1,9 @@
 //! Holds small test-only helpers shared across packages without entering product builds.
 
+/// A test stand-in browser and coordinator for the real-binary terminal oracles (#893).
+#[cfg(feature = "fd-browser-peer")]
+pub mod fd_browser_peer;
+
 use std::{
     fs::{self, DirBuilder},
     io,

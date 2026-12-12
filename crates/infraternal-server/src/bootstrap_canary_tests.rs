@@ -1,65 +1,90 @@
-//! Exercises actual terminal actor routing and confirmed output forms used by SSH readiness.
+//! Setup's readiness step and the login checks around it, against a scripted infraternal agent.
+//!
+//! Readiness (#893, D422 as amended 2026-12-11, D491): the server asks the device's own
+//! `terminal.readiness` check with the enrolled uid only, never opens or attaches a terminal,
+//! refuses a device that does not offer the check without asking it anything, and turns
+//! every answer into the readiness failure with fixed server text.
 use super::*;
 use bytes::{Buf, BytesMut};
 use infraternal_protocol::{DecodeError, Frame, decode_muxed_frame, encode_muxed_frame_into};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
+    sync::mpsc,
 };
 
-// Controlled replies keep fixed PTY readiness separate from login admission,
-// while asserting the exact trusted person/preferred-account payload.
+/// The scripted answers of one fake device.
+#[derive(Clone, Copy)]
+struct Replies {
+    /// The `terminal.login.restore` reply; a restore without one fails the test.
+    restoration: Option<&'static [u8]>,
+    /// Whether `terminal.login.prepare` succeeds; a preparation without one fails the test.
+    preparation: Option<bool>,
+    /// The `terminal.readiness` reply; a readiness call without one fails the test.
+    readiness: Option<&'static [u8]>,
+}
+
+/// What the fake device received: an action and its input, or a terminal attachment.
+#[derive(Debug, PartialEq, Eq)]
+enum Received {
+    /// A control call: the action and its input JSON.
+    Call(String, Vec<u8>),
+    /// An `AttachTerm` on some stream.
+    Attach,
+}
+
+/// The fake device's answer to one call, checking the trusted payloads it carries.
 fn call_response(
     call_id: u32,
     action_id: &str,
     input_json: &[u8],
-    restoration: Option<&'static [u8]>,
-    preparation: Option<bool>,
+    replies: Replies,
 ) -> Frame<'static> {
-    if action_id == "terminal.open" {
-        let input: serde_json::Value = serde_json::from_slice(input_json).unwrap();
-        assert_eq!(input["readiness"], true, "canary must bypass login startup");
-    }
-    let json = if action_id == "terminal.login.restore" {
-        let input: serde_json::Value = serde_json::from_slice(input_json).unwrap();
-        assert_eq!(input["person"], Uuid::from_u128(0x88).to_string());
-        restoration.expect("unexpected restoration request")
-    } else {
-        br#"{"session_id":"11111111111111111111111111111111"}"#
-    };
-    if action_id == "terminal.login.prepare" {
-        let input: serde_json::Value = serde_json::from_slice(input_json).unwrap();
-        assert_eq!(input["person"], Uuid::from_u128(0x88).to_string());
-        assert_eq!(input["account"], "deploy");
-        Frame::Result {
-            call_id,
-            ok: preparation.expect("unexpected login preparation"),
-            json: br#"{"prepared":true}"#,
+    assert_ne!(
+        action_id, "terminal.open",
+        "the server opens no terminal on a device"
+    );
+    match action_id {
+        "terminal.login.restore" => {
+            let input: serde_json::Value = serde_json::from_slice(input_json).unwrap();
+            assert_eq!(input["person"], Uuid::from_u128(0x88).to_string());
+            Frame::Result {
+                call_id,
+                ok: true,
+                json: replies.restoration.expect("unexpected restoration request"),
+            }
         }
-    } else {
-        Frame::Result {
+        "terminal.login.prepare" => {
+            let input: serde_json::Value = serde_json::from_slice(input_json).unwrap();
+            assert_eq!(input["person"], Uuid::from_u128(0x88).to_string());
+            assert_eq!(input["account"], "deploy");
+            Frame::Result {
+                call_id,
+                ok: replies.preparation.expect("unexpected login preparation"),
+                json: br#"{"prepared":true}"#,
+            }
+        }
+        "terminal.readiness" => Frame::Result {
             call_id,
             ok: true,
-            json,
-        }
+            json: replies.readiness.expect("unexpected readiness check"),
+        },
+        _ => Frame::Result {
+            call_id,
+            ok: true,
+            json: b"{}",
+        },
     }
 }
 
-#[derive(Clone, Copy)]
-enum Retirement {
-    Available,
-    Retired,
-}
-
-async fn terminal_peer(
+/// Play one device on `socket` until the server hangs up, reporting what it received.
+async fn device_peer(
     mut socket: UnixStream,
-    snapshot: bool,
-    retirement: Retirement,
-    fail_attach: bool,
-    restoration: Option<&'static [u8]>,
-    preparation: Option<bool>,
-    mut cleaned: Option<tokio::sync::oneshot::Sender<()>>,
+    replies: Replies,
+    received: Option<mpsc::UnboundedSender<Received>>,
 ) {
+    // Owned for the task's life: the spawned peer outlives its caller's borrows.
+    let reporter = received;
     let mut pending = BytesMut::new();
     let mut reply = Vec::new();
     loop {
@@ -85,192 +110,223 @@ async fn terminal_peer(
                 call_id,
                 action_id,
                 input_json,
-            } => Some(call_response(
-                call_id,
-                action_id,
-                input_json,
-                restoration,
-                preparation,
-            )),
-            Frame::AttachTerm { .. }
-                if matches!(retirement, Retirement::Retired) && frame.stream_id == 4 =>
-            {
+            } => {
+                if let Some(reporter) = &reporter {
+                    let _ =
+                        reporter.send(Received::Call(action_id.to_owned(), input_json.to_vec()));
+                }
+                Some(call_response(call_id, action_id, input_json, replies))
+            }
+            Frame::AttachTerm { .. } => {
+                if let Some(reporter) = &reporter {
+                    let _ = reporter.send(Received::Attach);
+                }
                 Some(Frame::Close {
-                    code: 1,
-                    reason: "fixture private session retired during attachment",
+                    code: infraternal_protocol::CLOSE_NO_PRIVATE_PATH,
+                    reason: infraternal_protocol::NO_PRIVATE_PATH_REASON,
                 })
             }
-            Frame::AttachTerm { .. } if fail_attach && frame.stream_id == 2 => Some(Frame::Close {
-                code: 1,
-                reason: "fixture attachment failure",
-            }),
-            Frame::AttachTerm { .. } => Some(Frame::Ack { in_seq_acked: 0 }),
             _ => None,
         };
         if let Some(response) = response {
             encode_muxed_frame_into(frame.stream_id, &response, &mut reply).unwrap();
             socket.write_all(&reply).await.unwrap();
         }
-        if let Frame::Input { bytes, .. } = frame.frame {
-            // The controlled peer emits a marker only after the actual actor forwards the input.
-            assert_eq!(bytes, b"\n");
-            if frame.stream_id == 2 && cleaned.is_some() && !fail_attach {
-                // A held private command lets cancellation land after ownership.
-                pending.advance(length);
-                continue;
-            }
-            if frame.stream_id == 4 {
-                if let Some(cleaned) = cleaned.take() {
-                    let _ = cleaned.send(());
-                }
-                exited_notice(&mut socket, 4).await;
-            }
-            let marker = "infraternal-ready";
-            let response = if snapshot {
-                Frame::Snapshot {
-                    out_seq: marker.len() as u64,
-                    bytes: marker.as_bytes(),
-                }
-            } else {
-                Frame::Output {
-                    out_seq: 0,
-                    bytes: marker.as_bytes(),
-                }
-            };
-            encode_muxed_frame_into(frame.stream_id, &response, &mut reply).unwrap();
-            socket.write_all(&reply).await.unwrap();
-            if frame.stream_id == 2 {
-                exited_notice(&mut socket, 2).await;
-            }
-        }
         pending.advance(length);
     }
 }
 
-async fn exited_notice(socket: &mut UnixStream, stream: u32) {
-    let mut reply = Vec::new();
-    encode_muxed_frame_into(
-        stream,
-        &Frame::Event {
-            sub_id: 0,
-            event_json: br#"{"type":"terminal.exited","session_id":"11111111111111111111111111111111","status":0,"final_seq":16}"#,
+/// A fake device that offers the readiness check (or not) and answers it with `readiness`,
+/// with the channel its received calls arrive on.
+fn readiness_device(
+    offers: bool,
+    readiness: Option<&'static [u8]>,
+) -> (
+    EmbeddedAgent,
+    tokio::task::JoinHandle<()>,
+    mpsc::UnboundedReceiver<Received>,
+) {
+    let (socket, peer) = UnixStream::pair().unwrap();
+    let (sender, received) = mpsc::unbounded_channel();
+    let task = tokio::spawn(device_peer(
+        peer,
+        Replies {
+            restoration: None,
+            preparation: None,
+            readiness,
         },
-        &mut reply,
-    )
-    .unwrap();
-    socket.write_all(&reply).await.unwrap();
+        Some(sender),
+    ));
+    let caps = if offers {
+        DEVICE_READINESS_CAPABILITY
+    } else {
+        0
+    };
+    let actor = EmbeddedAgent::from_test_socket(socket).with_peer_capabilities(caps);
+    (actor, task, received)
 }
 
-#[tokio::test]
-async fn readiness_input_preserves_the_terminal_actor_and_host_connection() {
-    let (socket, peer) = UnixStream::pair().unwrap();
-    let task = tokio::spawn(terminal_peer(
-        peer,
-        false,
-        Retirement::Available,
-        false,
-        None,
-        None,
-        None,
-    ));
-    let actor = EmbeddedAgent::from_test_socket(socket);
-    tokio::time::timeout(Duration::from_secs(5), canary(&actor))
+/// The words the infraternal agent sends, in `ReadinessReason::ALL` order. A word added on
+/// one side only fails here or in the agent's own word test.
+const AGENT_WORDS: [&str; 9] = [
+    "invalid",
+    "permission",
+    "no_login",
+    "no_systemd",
+    "host_memory_low",
+    "unavailable",
+    "spawn_failed",
+    "timeout",
+    "marker_mismatch",
+];
+
+/// Everything the device received so far. The fence call is answered only after every
+/// earlier frame on the same ordered socket, so nothing sent before it can still be missing.
+async fn received_after_fence(
+    actor: &EmbeddedAgent,
+    received: &mut mpsc::UnboundedReceiver<Received>,
+) -> Vec<Received> {
+    actor
+        .call("host.facts.read".into(), b"{}".to_vec())
         .await
-        .unwrap()
         .unwrap();
-    assert!(
-        actor
-            .call("host.facts.read".into(), b"{}".to_vec())
-            .await
-            .is_ok()
-    );
-    drop(actor);
-    task.abort();
-    let _ = task.await;
+    let mut all = Vec::new();
+    while let Ok(item) = received.try_recv() {
+        all.push(item);
+    }
+    all
 }
 
-#[tokio::test]
-async fn readiness_accepts_authoritative_snapshot_output() {
-    let (socket, peer) = UnixStream::pair().unwrap();
-    let task = tokio::spawn(terminal_peer(
-        peer,
-        true,
-        Retirement::Available,
-        false,
-        None,
-        None,
-        None,
-    ));
-    let actor = EmbeddedAgent::from_test_socket(socket);
-    tokio::time::timeout(Duration::from_secs(5), canary(&actor))
-        .await
-        .unwrap()
-        .unwrap();
-    drop(actor);
-    task.abort();
-    let _ = task.await;
-}
-
-#[tokio::test]
-async fn failed_attachment_finishes_the_private_command() {
-    let (socket, peer) = UnixStream::pair().unwrap();
-    let (cleaned, done) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(terminal_peer(
-        peer,
-        false,
-        Retirement::Available,
-        true,
-        None,
-        None,
-        Some(cleaned),
-    ));
-    let actor = EmbeddedAgent::from_test_socket(socket);
-    let failure = canary(&actor).await.unwrap_err();
-    assert_eq!(
-        serde_json::to_value(&failure).unwrap()["failed_step"],
-        "readiness"
-    );
-    tokio::time::timeout(Duration::from_secs(1), done)
-        .await
-        .expect("failed canary left its private session open")
-        .unwrap();
-    task.abort();
-}
-
-#[tokio::test]
-async fn cancellation_keeps_the_owned_session_available_for_cleanup() {
-    let (socket, peer) = UnixStream::pair().unwrap();
-    let (cleaned, done) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(terminal_peer(
-        peer,
-        false,
-        Retirement::Available,
-        false,
-        None,
-        None,
-        Some(cleaned),
-    ));
-    let actor = EmbeddedAgent::from_test_socket(socket);
-    let (opened, session) = tokio::sync::oneshot::channel();
-    let proof_actor = actor.clone();
-    let proof = tokio::spawn(async move {
-        canary_registered(&proof_actor, [2, 4], |id| {
-            opened.send(id).unwrap();
-            Ok(())
-        })
-        .await
+/// How many readiness checks the device was asked for, and whether any terminal was
+/// opened or attached.
+fn readiness_calls_and_terminals(received: &[Received]) -> (usize, bool) {
+    let checks = received
+        .iter()
+        .filter(
+            |item| matches!(item, Received::Call(action, _) if action == DEVICE_READINESS_ACTION),
+        )
+        .count();
+    let terminals = received.iter().any(|item| {
+        matches!(item, Received::Attach)
+            || matches!(item, Received::Call(action, _) if action == "terminal.open")
     });
-    let id = session.await.unwrap();
-    proof.abort();
-    let _ = proof.await;
-    finish_canary(&actor, id, 4).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(1), done)
+    (checks, terminals)
+}
+
+/// The public failure as the API serializes it.
+fn public(failure: &Failure) -> serde_json::Value {
+    serde_json::to_value(failure).unwrap()
+}
+
+/// A device that offers the check is asked once, with the enrolled uid and nothing else, and
+/// `{"ok":true}` passes. No terminal is opened or attached.
+#[tokio::test]
+async fn readiness_asks_the_device_once_with_the_enrolled_uid() {
+    let (actor, task, mut received) = readiness_device(true, Some(br#"{"ok":true}"#));
+    tokio::time::timeout(Duration::from_secs(5), device_readiness(&actor, 1000))
         .await
         .unwrap()
         .unwrap();
+    let all = received_after_fence(&actor, &mut received).await;
+    assert_eq!(readiness_calls_and_terminals(&all), (1, false));
+    let input = all
+        .iter()
+        .find_map(|item| match item {
+            Received::Call(action, input) if action == DEVICE_READINESS_ACTION => Some(input),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(input).unwrap(),
+        serde_json::json!({ "uid": 1000 })
+    );
     task.abort();
 }
 
+/// A device whose Hello does not offer the check is never asked anything: the step fails at
+/// readiness with the update hint, and there is no fallback to a terminal.
+#[tokio::test]
+async fn readiness_refuses_a_device_without_the_capability_and_asks_nothing() {
+    let (actor, task, mut received) = readiness_device(false, None);
+    let failure = device_readiness(&actor, 1000).await.unwrap_err();
+    let wire = public(&failure);
+    assert_eq!(wire["failed_step"], "readiness");
+    assert_eq!(wire["log_tail"], serde_json::json!([READINESS_NOT_OFFERED]));
+    let all = received_after_fence(&actor, &mut received).await;
+    assert_eq!(readiness_calls_and_terminals(&all), (0, false));
+    task.abort();
+}
+
+/// Each word the device can send becomes the readiness failure with its own fixed sentence,
+/// in plain device words.
+#[tokio::test]
+async fn every_device_reason_maps_to_the_readiness_failure() {
+    let mut details = std::collections::BTreeSet::new();
+    for (reason, word) in ReadinessReason::ALL.into_iter().zip(AGENT_WORDS) {
+        assert_eq!(serde_json::to_value(reason).unwrap(), word);
+        let json: &'static [u8] = format!(r#"{{"ok":false,"reason":"{word}"}}"#)
+            .into_bytes()
+            .leak();
+        let (actor, task, _received) = readiness_device(true, Some(json));
+        let failure = device_readiness(&actor, 1000).await.unwrap_err();
+        let wire = public(&failure);
+        assert_eq!(wire["failed_step"], "readiness", "{word}");
+        assert_eq!(
+            wire["log_tail"],
+            serde_json::json!([reason.detail()]),
+            "{word}"
+        );
+        let detail = reason.detail();
+        assert!(detail.contains("device"), "{word}: {detail}");
+        assert!(
+            !detail.contains("host") && !detail.contains("machine"),
+            "{word}: {detail}"
+        );
+        details.insert(detail);
+        task.abort();
+    }
+    // `invalid` and `permission` share one sentence; every other word has its own.
+    assert_eq!(details.len(), AGENT_WORDS.len() - 1);
+}
+
+/// Anything but the two exact reply shapes fails closed with no detail, and nothing the device
+/// added reaches the failure.
+#[tokio::test]
+async fn malformed_readiness_replies_fail_closed() {
+    for json in [
+        br#"{"ok":true,"reason":"timeout"}"#.as_slice(),
+        br#"{"ok":false}"#.as_slice(),
+        br#"{"ok":false,"reason":"device-text"}"#.as_slice(),
+        br#"{"ok":false,"reason":"timeout","output":"uid=0(root)"}"#.as_slice(),
+        br#"{"ok":true,"output":"uid=0(root)"}"#.as_slice(),
+        br"[true]".as_slice(),
+        b"".as_slice(),
+    ] {
+        let (actor, task, _received) = readiness_device(true, Some(json));
+        let failure = device_readiness(&actor, 1000).await.unwrap_err();
+        let wire = public(&failure);
+        assert_eq!(wire["failed_step"], "readiness");
+        assert_eq!(wire["log_tail"], serde_json::json!([]));
+        let text = wire.to_string();
+        assert!(
+            !text.contains("uid=0") && !text.contains("device-text"),
+            "{text}"
+        );
+        task.abort();
+    }
+}
+
+/// The reply reader alone accepts exactly the two shapes.
+#[test]
+fn readiness_outcome_accepts_only_the_two_shapes() {
+    assert!(readiness_outcome(br#"{"ok":true}"#).is_ok());
+    assert!(readiness_outcome(br#" {"ok":true} "#).is_ok());
+    assert!(readiness_outcome(br#"{"ok":false,"reason":"timeout"}"#).is_err());
+    assert!(readiness_outcome(br#"{"ok":true,"reason":null}"#).is_ok());
+    assert!(readiness_outcome(br"[true,null]").is_err());
+}
+
+/// Re-enrollment passes only on the exact `{"restored":true}` reply; any other shape fails closed.
 #[tokio::test]
 async fn reenrollment_requires_exact_restoration_acknowledgement() {
     for (json, success) in [
@@ -281,13 +337,13 @@ async fn reenrollment_requires_exact_restoration_acknowledgement() {
         (br#"{"revoked":true}"#.as_slice(), false),
     ] {
         let (socket, peer) = UnixStream::pair().unwrap();
-        let task = tokio::spawn(terminal_peer(
+        let task = tokio::spawn(device_peer(
             peer,
-            false,
-            Retirement::Available,
-            false,
-            Some(json),
-            None,
+            Replies {
+                restoration: Some(json),
+                preparation: None,
+                readiness: None,
+            },
             None,
         ));
         let actor = EmbeddedAgent::from_test_socket(socket);
@@ -321,13 +377,13 @@ async fn system_enrollment_restores_its_owner_once() {
     let hosts = RemoteHosts::default();
     let open = hosts.admit_terminal_open(host).unwrap();
     let (socket, peer) = UnixStream::pair().unwrap();
-    let task = tokio::spawn(terminal_peer(
+    let task = tokio::spawn(device_peer(
         peer,
-        false,
-        Retirement::Available,
-        false,
-        Some(br#"{"restored":true}"#),
-        None,
+        Replies {
+            restoration: Some(br#"{"restored":true}"#),
+            preparation: None,
+            readiness: None,
+        },
         None,
     ));
     let actor = EmbeddedAgent::from_test_socket(socket);
@@ -450,13 +506,13 @@ async fn system_enrollment_restore_refuses_removing_or_unconfirmed_cleanup_host(
 #[tokio::test]
 async fn readiness_refuses_a_host_whose_preferred_login_path_fails() {
     let (socket, peer) = UnixStream::pair().unwrap();
-    let task = tokio::spawn(terminal_peer(
+    let task = tokio::spawn(device_peer(
         peer,
-        false,
-        Retirement::Available,
-        false,
-        None,
-        Some(false),
+        Replies {
+            restoration: None,
+            preparation: Some(false),
+            readiness: None,
+        },
         None,
     ));
     let actor = EmbeddedAgent::from_test_socket(socket);
@@ -479,13 +535,13 @@ async fn readiness_refuses_a_host_whose_preferred_login_path_fails() {
 #[tokio::test]
 async fn readiness_prepares_the_same_person_and_preferred_account_as_terminals() {
     let (socket, peer) = UnixStream::pair().unwrap();
-    let task = tokio::spawn(terminal_peer(
+    let task = tokio::spawn(device_peer(
         peer,
-        false,
-        Retirement::Available,
-        false,
-        None,
-        Some(true),
+        Replies {
+            restoration: None,
+            preparation: Some(true),
+            readiness: None,
+        },
         None,
     ));
     let actor = EmbeddedAgent::from_test_socket(socket);
@@ -503,50 +559,4 @@ async fn readiness_prepares_the_same_person_and_preferred_account_as_terminals()
     drop(actor);
     task.abort();
     let _ = task.await;
-}
-
-#[tokio::test]
-async fn readiness_accepts_primary_exit_without_reattaching_to_a_retired_session() {
-    let (socket, peer) = UnixStream::pair().unwrap();
-    let task = tokio::spawn(terminal_peer(
-        peer,
-        false,
-        Retirement::Retired,
-        false,
-        None,
-        None,
-        None,
-    ));
-    let actor = EmbeddedAgent::from_test_socket(socket);
-    tokio::time::timeout(Duration::from_secs(5), canary(&actor))
-        .await
-        .unwrap()
-        .unwrap();
-    task.abort();
-}
-
-#[tokio::test]
-async fn private_writers_reserve_the_browser_allocator_without_publishing_sessions() {
-    let (_, pool, _) = crate::enrollment::authority::tests::enrolled().await;
-    assert_eq!(canary_writers(&pool).await.unwrap(), [2, 4]);
-    assert_eq!(canary_writers(&pool).await.unwrap(), [6, 8]);
-    let sequence: i64 =
-        sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name='terminal_writers'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        sequence, 4,
-        "the next browser must receive a fresh writer id"
-    );
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM terminal_sessions")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(rows, 0, "private readiness is never a public session");
-    sqlx::query("UPDATE sqlite_sequence SET seq=2147483646 WHERE name='terminal_writers'")
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert!(canary_writers(&pool).await.is_err());
 }

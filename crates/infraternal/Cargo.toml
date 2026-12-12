@@ -72,6 +72,13 @@ staging-trust = ["plugin-server", "infraternal-server/staging-trust"]
 # test can verify its own throwaway server (#355, #483, #795). Never in a shipped build: the static
 # gate refuses an image holding the variable name.
 test-trust-anchor = ["remote", "infraternal-plugin-api/test-trust-anchor"]
+# TEST ONLY, never in a shipped build (#893): the embedded `--fd` agent link also serves browser
+# mesh peers, so the real-binary terminal oracles reach a shell over the private path. See the
+# feature of the same name in infraternal-agent; a build without debug assertions does not compile,
+# verify checks no shipped feature graph enables it, and the static gate refuses a server image
+# holding its marker. The oracle tests in tests/ that need it
+# are compiled only with it (`#![cfg(feature = "test-only-fd-browser-peers")]`).
+test-only-fd-browser-peers = ["remote", "infraternal-agent/test-only-fd-browser-peers"]
 release = ["plugin-server", "infraternal-server/release", "dep:infraternal-plugin-release"]
 remote = [
     "infraternal-shim/ca-handoff",
@@ -126,7 +133,8 @@ placeholders = ["infraternal-plugin-api/placeholders"]
 workspace = true
 
 [dev-dependencies]
-infraternal-test-support.workspace = true
+# `fd-browser-peer`: the test stand-in browser the real-binary terminal oracles drive (#893).
+infraternal-test-support = { workspace = true, features = ["fd-browser-peer"] }
 # Throwaway composite release keys for restart and adopt fixtures (#823).
 infraternal-sig = { workspace = true, features = ["test-support"] }
 # Names the join test makes up, so it can say which address family answers late.

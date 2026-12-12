@@ -81,13 +81,16 @@ def run(binary):
     try:
         counts(0, 0)
         uid = os.getuid()
-        ok, reason = call('terminal.open', dict(uid=uid, cols=0, rows=24))
-        assert not ok and reason['reason'] == 'invalid'
+        # A server link's open was refused `invalid` for zero columns. A private-path open
+        # (#893, D422/D491) carries no size: the shell starts at the device's default size
+        # and the browser's Resize sizes it, so that refusal no longer exists at open.
         ok, _ = call('host.memory.configure', dict(terminalMemoryFloorMiB=17592186044415, terminalMemoryFloorPercent=5))
         assert ok
         ok, reason = call('terminal.open', dict(uid=uid, cols=80, rows=24))
         assert not ok and reason['reason'] == 'host_memory_low'
-        assert reason['session_count'] == 0 and isinstance(reason['available_mib'], int)
+        # A server link's refusal also said how many sessions ran and how much memory was
+        # free. A device refuses a browser link with one reason from the coordinator's fixed
+        # list and nothing else, so only the reason is checked; the count is checked below.
         counts(0, 0)
         ok, _ = call('host.memory.configure', dict(terminalMemoryFloorMiB=256, terminalMemoryFloorPercent=5))
         assert ok

@@ -4,6 +4,15 @@
 //! release builds. The release exclusion check compiles a consumer against it.
 
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+
+// `test-only-fd-browser-peers` lets the embedded `--fd` link serve browser mesh peers, which
+// D436 keeps off the server's own device. It exists only so debug test builds can drive the
+// real binary over the private path (#893). A build without debug assertions is refused here, so no
+// release or static image can carry it.
+#[cfg(all(feature = "test-only-fd-browser-peers", not(debug_assertions)))]
+compile_error!(
+    "the test-only-fd-browser-peers feature is for debug test builds only and must never ship"
+);
 /// Node-side browser mesh tunnel UDP segment framing and `BrowserSessionAuthority` contract (#580).
 pub mod browser_session;
 pub mod channel;

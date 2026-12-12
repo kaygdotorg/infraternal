@@ -9,16 +9,20 @@ use crate::{
 use infraternal_protocol::{Frame, decode_frame, encode_frame_into};
 use std::{io, time::Duration};
 
-#[path = "remote_primed_tests.rs"]
-mod primed;
-
+/// A connected QUIC client and server over loopback, for the native framing tests.
 pub(super) struct Pair {
-    server_endpoint: quinn::Endpoint,
-    client_endpoint: quinn::Endpoint,
+    /// Held only so both endpoints live exactly as long as the pair: since #893 removed the
+    /// primed and native-terminal tests, nothing reads them.
+    _server_endpoint: quinn::Endpoint,
+    /// See `_server_endpoint`.
+    _client_endpoint: quinn::Endpoint,
+    /// The server side of the connection.
     server: quinn::Connection,
+    /// The client side of the connection.
     pub(super) client: quinn::Connection,
 }
 impl Pair {
+    /// Connect a client to a server over loopback with test certificates from one root.
     pub(super) async fn new() -> Self {
         let ca = root();
         let server = quinn::Endpoint::server(
@@ -38,12 +42,13 @@ impl Pair {
             async { server.accept().await.unwrap().await }
         );
         Self {
-            server_endpoint: server,
-            client_endpoint: client,
+            _server_endpoint: server,
+            _client_endpoint: client,
             server: remote.unwrap(),
             client: local.unwrap(),
         }
     }
+    /// Negotiate the writer binding on the server (`server == true`) or the client side.
     pub(super) fn binding(&self, server: bool) -> remote_quic::BindingConnection {
         remote_quic::negotiate_binding(
             if server { &self.server } else { &self.client },
@@ -162,9 +167,6 @@ async fn control_must_be_host_initiated_stream_zero_and_terminal_halves_cannot_i
     assert!(NativeChannel::control(server.send, server.receive).is_err());
     drop(host.unwrap());
 }
-
-#[path = "native_terminal_tests.rs"]
-mod terminal;
 
 // Metadata is immutable provider code; packet bytes cannot select the lane role.
 pub(crate) static PLUGIN_WIRE: infraternal_plugin_api::streams::WireStreamDef =

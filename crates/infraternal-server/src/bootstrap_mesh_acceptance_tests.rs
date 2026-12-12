@@ -7,6 +7,7 @@
 //! Optional release cycles retain the same writer across repeated path moves.
 
 use super::*;
+use crate::embedded::TerminalSize;
 use crate::remote_runtime::tests::mesh_namespace::{
     Echo, local_daemon, namespace_pool, proof_routes, root_fixture_home, wait_link,
 };

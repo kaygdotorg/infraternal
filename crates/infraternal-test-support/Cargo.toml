@@ -6,5 +6,27 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# The test stand-in browser for the real-binary terminal oracles (`fd_browser_peer`, #893).
+# Only dev-dependencies turn it on; it is never part of a shipped build.
+fd-browser-peer = [
+    "dep:base64",
+    "dep:infraternal-browser-peer",
+    "dep:infraternal-protocol",
+    "dep:nix",
+    "dep:serde_json",
+    "dep:tokio",
+    "dep:uuid",
+]
+
+[dependencies]
+base64 = { workspace = true, optional = true }
+infraternal-browser-peer = { workspace = true, optional = true }
+infraternal-protocol = { workspace = true, optional = true }
+nix = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+
 [lints]
 workspace = true

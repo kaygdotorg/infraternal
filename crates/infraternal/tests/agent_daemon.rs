@@ -1,12 +1,23 @@
 //! Exercise inherited leg B and randomized and barrier-controlled abrupt daemon stops/restarts through the real binary [9][13][41].
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// Every test here drives a real-binary terminal oracle, which reaches its shell only through the
+// test stand-in browser; that needs the debug-only `test-only-fd-browser-peers` build (#893).
+#![cfg(feature = "test-only-fd-browser-peers")]
 use std::{path::PathBuf, process::Command};
 
+/// Runs the lazy-manager oracle against the real binary: the background backend probe never
+/// blocks control actions, and the agent oracle still passes afterwards.
 #[cfg(feature = "plugin-agent")]
 #[test]
 fn real_binary_keeps_background_backend_probe_off_the_control_path() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The test stand-in browser: the oracle reaches its terminals over the private path (#893).
+    let browser = infraternal_test_support::fd_browser_peer::FdBrowserPeer::start().unwrap();
     let output = Command::new("python3")
+        .env(
+            infraternal_test_support::fd_browser_peer::SOCKET_ENV,
+            browser.socket(),
+        )
         .current_dir(root)
         .arg("scripts/verify-agent-lazy-manager.py")
         .args(["--binary", env!("CARGO_BIN_EXE_infraternal")])
@@ -21,10 +32,18 @@ fn real_binary_keeps_background_backend_probe_off_the_control_path() {
     print!("{}", String::from_utf8_lossy(&output.stdout));
 }
 
+/// Runs the agent oracle against the real binary: terminal input and output survive 24 abrupt
+/// agent stops and restarts.
 #[test]
 fn real_binary_preserves_input_and_output_across_24_abrupt_stops() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The test stand-in browser: the oracle reaches its terminals over the private path (#893).
+    let browser = infraternal_test_support::fd_browser_peer::FdBrowserPeer::start().unwrap();
     let output = Command::new("python3")
+        .env(
+            infraternal_test_support::fd_browser_peer::SOCKET_ENV,
+            browser.socket(),
+        )
         .current_dir(root)
         .arg("scripts/verify-agent.py")
         .args([
@@ -43,6 +62,8 @@ fn real_binary_preserves_input_and_output_across_24_abrupt_stops() {
     print!("{}", String::from_utf8_lossy(&output.stdout));
 }
 
+/// Runs the rootless logins oracle: a person's terminal and the device readiness check run as
+/// the agent's own account, never through su, and revocation ends the shell.
 #[cfg(feature = "plugin-agent")]
 #[test]
 fn real_binary_rootless_readiness_and_person_terminal_use_own_account() {
@@ -50,7 +71,13 @@ fn real_binary_rootless_readiness_and_person_terminal_use_own_account() {
         return; // This contract concerns a daemon without root privileges.
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The test stand-in browser: the oracle reaches its terminals over the private path (#893).
+    let browser = infraternal_test_support::fd_browser_peer::FdBrowserPeer::start().unwrap();
     let output = Command::new("python3")
+        .env(
+            infraternal_test_support::fd_browser_peer::SOCKET_ENV,
+            browser.socket(),
+        )
         .current_dir(root)
         .arg("-B")
         .arg("scripts/test-rootless-logins.py")
@@ -65,6 +92,8 @@ fn real_binary_rootless_readiness_and_person_terminal_use_own_account() {
     );
     print!("{}", String::from_utf8_lossy(&output.stdout));
 }
+/// Runs the explicit-state oracle: with no `XDG_RUNTIME_DIR`, the readiness check passes and a
+/// person's own-account preparation is accepted.
 #[cfg(feature = "plugin-agent")]
 #[test]
 fn real_binary_rootless_person_preparation_honors_explicit_state_without_runtime_environment() {
@@ -72,7 +101,13 @@ fn real_binary_rootless_person_preparation_honors_explicit_state_without_runtime
         return;
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The test stand-in browser: the oracle reaches its terminals over the private path (#893).
+    let browser = infraternal_test_support::fd_browser_peer::FdBrowserPeer::start().unwrap();
     let output = Command::new("python3")
+        .env(
+            infraternal_test_support::fd_browser_peer::SOCKET_ENV,
+            browser.socket(),
+        )
         .current_dir(root)
         .arg("-B")
         .arg("scripts/test-rootless-explicit-state.py")
@@ -97,7 +132,13 @@ fn real_binary_rootless_person_revocation_stops_existing_shells() {
         return;
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The test stand-in browser: the oracle reaches its terminals over the private path (#893).
+    let browser = infraternal_test_support::fd_browser_peer::FdBrowserPeer::start().unwrap();
     let output = Command::new("python3")
+        .env(
+            infraternal_test_support::fd_browser_peer::SOCKET_ENV,
+            browser.socket(),
+        )
         .current_dir(root)
         .arg("-B")
         .arg("scripts/test-rootless-revoke-live.py")
@@ -120,7 +161,13 @@ fn real_binary_rootless_revocation_after_restart_stops_every_owned_terminal() {
         return;
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The test stand-in browser: the oracle reaches its terminals over the private path (#893).
+    let browser = infraternal_test_support::fd_browser_peer::FdBrowserPeer::start().unwrap();
     let output = Command::new("python3")
+        .env(
+            infraternal_test_support::fd_browser_peer::SOCKET_ENV,
+            browser.socket(),
+        )
         .current_dir(root)
         .arg("-B")
         .arg("scripts/test-rootless-revoke-live.py")
@@ -144,7 +191,13 @@ fn real_binary_rootless_revocation_is_admitted_at_full_shim_peer_capacity() {
         return;
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The test stand-in browser: the oracle reaches its terminals over the private path (#893).
+    let browser = infraternal_test_support::fd_browser_peer::FdBrowserPeer::start().unwrap();
     let output = Command::new("python3")
+        .env(
+            infraternal_test_support::fd_browser_peer::SOCKET_ENV,
+            browser.socket(),
+        )
         .current_dir(root)
         .arg("-B")
         .arg("scripts/test-rootless-revoke-capacity.py")
@@ -167,7 +220,13 @@ fn real_binary_rootless_terminal_reaps_completed_adopted_children() {
         return;
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The test stand-in browser: the oracle reaches its terminals over the private path (#893).
+    let browser = infraternal_test_support::fd_browser_peer::FdBrowserPeer::start().unwrap();
     let output = Command::new("python3")
+        .env(
+            infraternal_test_support::fd_browser_peer::SOCKET_ENV,
+            browser.socket(),
+        )
         .current_dir(root)
         .arg("-B")
         .arg("scripts/test-rootless-adopted-children.py")
@@ -189,7 +248,13 @@ fn real_binary_rootless_cleanup_survives_sender_disconnect_before_readiness() {
         return;
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The test stand-in browser: the oracle reaches its terminals over the private path (#893).
+    let browser = infraternal_test_support::fd_browser_peer::FdBrowserPeer::start().unwrap();
     let output = Command::new("python3")
+        .env(
+            infraternal_test_support::fd_browser_peer::SOCKET_ENV,
+            browser.socket(),
+        )
         .current_dir(root)
         .arg("-B")
         .arg("scripts/test-rootless-stop-disconnect.py")
@@ -212,7 +277,13 @@ fn real_binary_rootless_retirement_releases_person_terminal_records() {
         return;
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The test stand-in browser: the oracle reaches its terminals over the private path (#893).
+    let browser = infraternal_test_support::fd_browser_peer::FdBrowserPeer::start().unwrap();
     let output = Command::new("python3")
+        .env(
+            infraternal_test_support::fd_browser_peer::SOCKET_ENV,
+            browser.socket(),
+        )
         .current_dir(root)
         .arg("-B")
         .arg("scripts/test-rootless-retired-records.py")
@@ -235,7 +306,13 @@ fn real_binary_rootless_private_readiness_does_not_refuse_person_revocation() {
         return;
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The test stand-in browser: the oracle reaches its terminals over the private path (#893).
+    let browser = infraternal_test_support::fd_browser_peer::FdBrowserPeer::start().unwrap();
     let output = Command::new("python3")
+        .env(
+            infraternal_test_support::fd_browser_peer::SOCKET_ENV,
+            browser.socket(),
+        )
         .current_dir(root)
         .arg("-B")
         .arg("scripts/test-rootless-revoke-readiness.py")

@@ -1,10 +1,21 @@
 //! Deterministic real-shim regressions for multiplexing, Snapshot credit and restart [13][41][81].
 #![allow(clippy::unwrap_used)]
+// Every test here drives a real-binary terminal oracle, which reaches its shell only through the
+// test stand-in browser; that needs the debug-only `test-only-fd-browser-peers` build (#893).
+#![cfg(feature = "test-only-fd-browser-peers")]
 use std::{path::PathBuf, process::Command};
 
+/// Runs one real-binary oracle script against the built agent, through the test stand-in
+/// browser, and fails with its output when the oracle does.
 fn probe(script: &str) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The test stand-in browser: the oracle reaches its terminals over the private path (#893).
+    let browser = infraternal_test_support::fd_browser_peer::FdBrowserPeer::start().unwrap();
     let output = Command::new("python3")
+        .env(
+            infraternal_test_support::fd_browser_peer::SOCKET_ENV,
+            browser.socket(),
+        )
         .current_dir(root)
         .arg(script)
         .args(["--binary", env!("CARGO_BIN_EXE_infraternal")])

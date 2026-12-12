@@ -101,6 +101,11 @@ pub(crate) async fn reserve(
 
 /// Reserve ownership under the person fence before launching an inherited shell.
 /// On macOS the shim starts inside the existing GUI login (D335).
+///
+/// `id` names the session when the caller was given one: a browser mesh open, whose id the
+/// coordinator chose (#893). The launch refuses an id whose socket already exists, and the
+/// durable reservation refuses a second launch of the same id, so a named id never reaches
+/// a shell twice. `None` makes a fresh id.
 #[cold]
 pub(crate) async fn launch(
     exe: &Path,
@@ -110,10 +115,21 @@ pub(crate) async fn launch(
     uid: u32,
     cols: u16,
     rows: u16,
+    id: Option<uuid::Uuid>,
 ) -> io::Result<Session> {
     let person_guard = crate::logins::rootless_launch_guard(state, person).await?;
-    sessions::launch_rootless_person(exe, state, manager, uid, cols, rows, person, person_guard)
-        .await
+    sessions::launch_rootless_person(
+        exe,
+        state,
+        manager,
+        uid,
+        cols,
+        rows,
+        person,
+        person_guard,
+        id,
+    )
+    .await
 }
 
 /// Clean up the person's shells (each stop step hang-bounded), then await
@@ -497,10 +513,19 @@ if [ -f "$state/start-pty" ]; then exit 23; fi
         let (_directory, root, launcher, person) = fixture(PROOF_FIXTURE);
         fs::write(root.join("start-pty"), []).unwrap();
         let uid = nix::unistd::Uid::effective().as_raw();
-        let error = launch(&launcher, &root, Manager::Detached, person, uid, 80, 24)
-            .await
-            .err()
-            .expect("the fixture launcher exits after starting its child");
+        let error = launch(
+            &launcher,
+            &root,
+            Manager::Detached,
+            person,
+            uid,
+            80,
+            24,
+            None,
+        )
+        .await
+        .err()
+        .expect("the fixture launcher exits after starting its child");
         assert!(error.to_string().contains("exit status: 23"), "{error}");
         let (pid, id) = fixture_holder(&root).await;
         let admission = crate::durable_io::admit().unwrap();
@@ -527,7 +552,7 @@ if [ -f "$state/start-pty" ]; then exit 23; fi
             .unwrap();
         let (pid, id) = runtime.block_on(async {
             tokio::select! {
-                result = launch(&launcher, &root, Manager::Detached, person, uid, 80, 24) => {
+                result = launch(&launcher, &root, Manager::Detached, person, uid, 80, 24, None) => {
                     panic!("launch finished before cancellation: {:?}", result.err())
                 }
                 holder = fixture_holder(&root) => holder,
@@ -553,10 +578,19 @@ if [ -f "$state/start-pty" ]; then exit 23; fi
     async fn failed_mac_shim_launch_leaves_login_revocable() {
         let (_directory, root, launcher, person) = fixture(b"#!/bin/sh\nexit 23\n");
         let uid = nix::unistd::Uid::effective().as_raw();
-        let error = launch(&launcher, &root, Manager::Detached, person, uid, 80, 24)
-            .await
-            .err()
-            .expect("fixture exited after spawn");
+        let error = launch(
+            &launcher,
+            &root,
+            Manager::Detached,
+            person,
+            uid,
+            80,
+            24,
+            None,
+        )
+        .await
+        .err()
+        .expect("fixture exited after spawn");
         assert!(error.to_string().contains("exit status: 23"), "{error}");
 
         let records = root.join("infraternal-login-locks");
@@ -607,6 +641,7 @@ printf '%s %s\n' "$!" "$session" > "$state/holder.new"
             uid,
             80,
             24,
+            None,
         ));
         let marker = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::select! {
@@ -1095,5 +1130,97 @@ mod durable_tests {
         .await
         .unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod named_id_tests {
+    //! A rootless device opens a browser mesh shell under the id the coordinator chose (#893):
+    //! that id is reserved once and never launched over a shell that already has it.
+    use super::*;
+    use infraternal_test_support::SocketTempDir;
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    /// A private state root with the session and lock folders a rootless launch uses.
+    fn state_root() -> (SocketTempDir, PathBuf) {
+        let requested = PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join(".cache/codex-scratch/real-logins");
+        let directory =
+            SocketTempDir::in_root(requested, "sessions/00000000000000000000000000000000.sock")
+                .unwrap();
+        let root = directory.path().to_path_buf();
+        for folder in ["sessions", "infraternal-login-locks"] {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(root.join(folder))
+                .unwrap();
+        }
+        (directory, root)
+    }
+
+    /// The record a reservation of `id` for `person` writes.
+    fn record(root: &Path, person: uuid::Uuid, id: uuid::Uuid) -> PathBuf {
+        root.join("infraternal-login-locks").join(format!(
+            "{}-{}.terminal",
+            person.simple(),
+            id.simple()
+        ))
+    }
+
+    /// A named id is reserved under exactly that id, and only once: after the first launch has
+    /// taken its record, a second reservation of the same id is refused.
+    #[tokio::test]
+    async fn a_named_id_is_reserved_once() {
+        let (_directory, root) = state_root();
+        let person = uuid::Uuid::new_v4();
+        let id = uuid::Uuid::new_v4();
+        // A launch needs the server's grant for this person, as the daemon's sync gives one.
+        crate::logins::synchronize_at(&root, person).unwrap();
+        let guard = crate::logins::rootless_launch_guard(&root, person)
+            .await
+            .unwrap();
+        let mut first = reserve(&root, person, id, guard).await.unwrap();
+        // The shim started: the record now outlives the reservation, as a real launch's does.
+        assert_eq!(first.spawned(), Some(record(&root, person, id)));
+        drop(first);
+        assert!(record(&root, person, id).exists());
+        let guard = crate::logins::rootless_launch_guard(&root, person)
+            .await
+            .unwrap();
+        let Err(error) = reserve(&root, person, id, guard).await else {
+            panic!("a second reservation of one named id must be refused");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    /// A launch whose named session already has a socket is refused before anything is
+    /// reserved or spawned. Before #893 a rootless device refused every named id instead.
+    #[tokio::test]
+    async fn a_named_id_with_a_live_socket_is_refused_before_spawning() {
+        let (_directory, root) = state_root();
+        let person = uuid::Uuid::new_v4();
+        let id = uuid::Uuid::new_v4();
+        // Granted, so the only reason left to refuse is the live socket.
+        crate::logins::synchronize_at(&root, person).unwrap();
+        let _shim =
+            std::os::unix::net::UnixListener::bind(sessions::rendezvous(&root, id.into_bytes()))
+                .unwrap();
+        let Err(error) = launch(
+            Path::new("/nonexistent"),
+            &root,
+            Manager::Detached,
+            person,
+            nix::unistd::Uid::effective().as_raw(),
+            80,
+            24,
+            Some(id),
+        )
+        .await
+        else {
+            panic!("a named id that already has a socket must be refused");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!record(&root, person, id).exists());
     }
 }

@@ -157,10 +157,19 @@ fn literal_program_pipe_rejects_invalid_input_before_startup() {
     }
 }
 
+/// Runs the CLI sessions oracle: saved-shell automation keeps its sockets in a directory only
+/// the owner can enter.
+#[cfg(feature = "test-only-fd-browser-peers")] // Reaches its shell through the test stand-in browser (#893).
 #[test]
 fn saved_shell_automation_uses_an_owner_only_socket_directory() {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The test stand-in browser: the oracle reaches its terminals over the private path (#893).
+    let browser = infraternal_test_support::fd_browser_peer::FdBrowserPeer::start().unwrap();
     let output = Command::new("python3")
+        .env(
+            infraternal_test_support::fd_browser_peer::SOCKET_ENV,
+            browser.socket(),
+        )
         .current_dir(root)
         .args([
             "scripts/test-cli-sessions.py",

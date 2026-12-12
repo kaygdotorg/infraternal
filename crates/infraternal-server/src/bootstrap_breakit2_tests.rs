@@ -1,5 +1,6 @@
 //! Opt-in real-SSH enrollment and retry timing through a disposable target (#169, #230).
 use super::*;
+use crate::embedded::{TerminalOutput, TerminalSize};
 use infraternal_plugin_ssh::auth_order::{AuthProvider, AutoAuth, NetworkProvider};
 use infraternal_plugin_ssh::openssh::OpenSsh;
 use infraternal_plugin_ssh::transport::TransferChoice;
@@ -1208,47 +1209,14 @@ impl Backend for ObservedBackend {
             if let Some(before_canary) = &self.1 {
                 before_canary()?;
             }
-            if self.1.is_some() || self.2.is_some() || std::env::var_os("BREAKIT2_DIAG").is_none() {
-                // Optional observations run only after the unmodified production
-                // canary returns, before Bootstrap can roll back its authority.
-                let result = measured("readiness", self.0.terminal_canary(a, h)).await;
-                if let Some(after_canary) = &self.2 {
-                    after_canary(h, result.as_ref().err().cloned()).await;
-                }
-                return result;
+            // Optional observations run only after the unmodified production readiness
+            // check returns, before Bootstrap can roll back its authority. The device runs
+            // that check itself (#893), so there is no terminal stream left to trace here.
+            let result = measured("readiness", self.0.terminal_canary(a, h)).await;
+            if let Some(after_canary) = &self.2 {
+                after_canary(h, result.as_ref().err().cloned()).await;
             }
-            let actor = self.0.actor(a, h).await?;
-            let result = actor
-                .open_readiness(TerminalSize {
-                    cols: 80,
-                    rows: 24,
-                    px_w: 0,
-                    px_h: 0,
-                })
-                .await;
-            println!(
-                "DIAG breakit2 canary_open_ok={} error={:?}",
-                result.is_ok(),
-                result.as_ref().err()
-            );
-            let session = result.map_err(|_| unavailable())?;
-            self.0.attempts.lock().unwrap().get_mut(&h).unwrap().canary =
-                Some((actor.clone(), session, [2, 4]));
-            let output = tokio::time::timeout(
-                Duration::from_secs(10),
-                diagnostic_canary_output(&actor, session),
-            )
-            .await
-            .unwrap_or_else(|_| Err(unavailable()));
-            println!("DIAG breakit2 canary_output_ok={}", output.is_ok());
-            if output.is_ok() {
-                self.0.attempts.lock().unwrap().get_mut(&h).unwrap().canary = None;
-                println!("DIAG breakit2 canary_cleanup_ok=true primary_exit=true");
-            } else {
-                let cleanup = finish_canary(&actor, session, 4).await;
-                println!("DIAG breakit2 canary_cleanup_ok={}", cleanup.is_ok());
-            }
-            output
+            result
         })
     }
     fn cleanup_sessions<'a>(&'a self, a: &'a Authority, h: Uuid) -> Operation<'a, ()> {
@@ -1269,6 +1237,7 @@ impl Backend for ObservedBackend {
     }
 }
 
+/// Wrapping a backend to observe it keeps the public origin devices enroll against.
 #[tokio::test]
 async fn observed_backend_preserves_the_public_enrollment_origin() {
     let fixture = fixture(false).await;
@@ -1278,93 +1247,6 @@ async fn observed_backend_preserves_the_public_enrollment_origin() {
         backend.enrollment_origin().as_deref(),
         Some("https://remote.example.test")
     );
-}
-
-// Mirror the fixed production canary only for opt-in boundary diagnostics.
-// No remote text or capability is logged; normal measurements delegate unchanged.
-async fn diagnostic_canary_output(actor: &EmbeddedAgent, session: [u8; 16]) -> Result<(), Failure> {
-    use infraternal_protocol::{Frame, encode_muxed_frame_into};
-    let (handle, mut output) = actor
-        .attach(session, 0, 0, 2)
-        .await
-        .map_err(|_| unavailable())?
-        .split();
-    println!("DIAG breakit2 canary_attach_ok=true");
-    let marker = "infraternal-ready";
-    // The fixed non-login command waits for input so its output cannot precede
-    // attachment. No user shell startup or echoed marker supplies readiness.
-    let command = "\n";
-    let mut wire = Vec::new();
-    let delayed_credit = std::env::var_os("BREAKIT2_DELAY_CREDIT").is_some();
-    let input = Frame::Input {
-        in_seq: 0,
-        bytes: command.as_bytes(),
-    };
-    let credit = Frame::Credit { bytes: 65536 };
-    let frames = if delayed_credit {
-        [input, credit]
-    } else {
-        [credit, input]
-    };
-    for frame in frames {
-        // A valid unfunded attachment makes owner EOF win while final PTY bytes
-        // remain queued. Normal timing runs preserve the production input order.
-        if delayed_credit && matches!(frame, Frame::Credit { .. }) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        // Input is leg A (odd); the attachment maps it onto its even leg-B stream.
-        encode_muxed_frame_into(1, &frame, &mut wire).map_err(|_| unavailable())?;
-        handle
-            .send_frame(bytes::Bytes::copy_from_slice(&wire))
-            .await
-            .map_err(|_| unavailable())?;
-    }
-    let mut received = Vec::new();
-    let mut confirmed = false;
-    while let Some(event) = output.recv().await {
-        match event {
-            // A fast first command may be included in the initial faithful
-            // repaint; snapshots carry confirmed PTY output just as deltas do.
-            TerminalOutput::Output { bytes, .. } | TerminalOutput::Snapshot { bytes, .. } => {
-                if received.len() + bytes.len() > 65536 {
-                    return Err(unavailable());
-                }
-                println!("DIAG breakit2 confirmed_output_bytes={}", bytes.len());
-                received.extend_from_slice(&bytes);
-                confirmed = received
-                    .windows(marker.len())
-                    .any(|window| window == marker.as_bytes());
-            }
-            TerminalOutput::Event { event_json } => {
-                let notice: serde_json::Value =
-                    serde_json::from_slice(&event_json).map_err(|_| unavailable())?;
-                if notice["type"] == "terminal.exited" {
-                    let exited = notice["session_id"]
-                        .as_str()
-                        .and_then(|id| Uuid::parse_str(id).ok())
-                        .is_some_and(|id| id.as_bytes() == &session);
-                    println!(
-                        "DIAG breakit2 primary_exit_matches={exited} marker_found={confirmed}"
-                    );
-                    return if confirmed && exited && notice["status"] == 0 {
-                        Ok(())
-                    } else {
-                        Err(unavailable())
-                    };
-                }
-            }
-            TerminalOutput::Closed { code, .. } => {
-                println!("DIAG breakit2 output_closed_code={code}");
-                break;
-            }
-            TerminalOutput::Ack { .. }
-            | TerminalOutput::Reconnecting
-            | TerminalOutput::LinkDoubt
-            | TerminalOutput::Recovered => {}
-        }
-    }
-    println!("DIAG breakit2 canary_stream_ended=true marker_found=false");
-    Err(unavailable())
 }
 
 #[tokio::test]
