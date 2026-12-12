@@ -13,13 +13,15 @@
  * with no action. The action runs the owner's setup ceremony, which asks the person to
  * authenticate: meanwhile the line says "Waiting for you to authenticate…" (orch Q2, 2026-12-12).
  * When a passkey prompt right after making the passkey needs a fresh press, the line says "One more
- * step to finish setting up." with "Continue" (r4 review P3-2), whose press runs that prompt.
+ * step to finish setting up." with "Continue" (r4 review P3-2), whose press runs that prompt. A
+ * "Finish setup" press that made nothing says why: the server could not be reached, or setup is
+ * ready and the next press finishes it (r6 P3-F).
  */
 import { ICON_ALERT, ICON_CLOCK } from "../../../../packages/ui/src/icons";
 import type { ToastController } from "../../../../packages/ui/src/toast";
 import {
   runSetupCeremony, SETUP_ASK_OWNER, SETUP_AUTHENTICATE, SETUP_FINISHING, SETUP_ONE_MORE, SETUP_UNFINISHED, setupAction, type SetupPhase,
-  watchRosterSetup,
+  setupPressNote, watchRosterSetup,
 } from "../roster-setup";
 
 /** The toast key: every phase updates one toast in place instead of stacking a second. */
@@ -29,14 +31,17 @@ export const SETUP_NOTICE_KEY = "roster-setup";
  * What the line shows in `phase`: its words, its glyph and the label of its action (`action`, from
  * `setupAction`, absent for no action); `undefined` is no line.
  */
-export function setupNotice(phase: SetupPhase, action = setupAction()): { message: string; icon: string; action?: string } | undefined {
+export function setupNotice(
+  phase: SetupPhase, action = setupAction(), note = setupPressNote(),
+): { message: string; icon: string; action?: string } | undefined {
   if (phase === "none") return undefined;
   if (phase === "finishing") return { message: SETUP_FINISHING, icon: ICON_CLOCK };
   if (phase === "authenticating") return { message: SETUP_AUTHENTICATE, icon: ICON_CLOCK };
   // A step that needs one more press: the press is the person's next move, so the alert glyph.
   if (phase === "continue") return action ? { message: SETUP_ONE_MORE, icon: ICON_ALERT, action } : undefined;
   // Given up, or a later sign-in: the owner can finish it; anyone else can only ask the owner.
-  return action ? { message: SETUP_UNFINISHED, icon: ICON_ALERT, action } : { message: SETUP_ASK_OWNER, icon: ICON_ALERT };
+  // After a press that made nothing, the owner's line says why (r6 P3-F).
+  return action ? { message: note ?? SETUP_UNFINISHED, icon: ICON_ALERT, action } : { message: SETUP_ASK_OWNER, icon: ICON_ALERT };
 }
 
 /**

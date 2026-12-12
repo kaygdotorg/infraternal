@@ -11,8 +11,9 @@ import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { ICON_ALERT, ICON_CLOCK } from "../../../../packages/ui/src/icons";
 import type { ToastController, ToastMessage } from "../../../../packages/ui/src/toast";
 import {
-  endRosterSetup, finishRosterSetup, noteUnfinishedSetup, offerSetupContinue, rosterSetupPhase, SETUP_ASK_OWNER, SETUP_AUTHENTICATE,
-  SETUP_CONTINUE, SETUP_FINISHING, SETUP_ONE_MORE, SETUP_UNFINISHED, type SetupRun, useSetupClock,
+  endRosterSetup, finishRosterSetup, noteSetupPress, noteUnfinishedSetup, offerSetupContinue, rosterSetupPhase, runSetupCeremony,
+  SETUP_ASK_OWNER, SETUP_AUTHENTICATE, SETUP_CONTINUE, SETUP_FINISH, SETUP_FINISHING, SETUP_ONE_MORE, SETUP_PRESS_AGAIN, SETUP_UNFINISHED,
+  SETUP_UNREACHABLE, type SetupRun, useSetupClock,
 } from "../roster-setup";
 import { SETUP_NOTICE_KEY, watchSetupNotice } from "./setup-notice";
 
@@ -101,4 +102,20 @@ test("a prompt that needs one more press says so, with Continue and the alert gl
   offerSetupContinue(async () => undefined);
   expect(shown.at(-1)).toMatchObject({ key: SETUP_NOTICE_KEY, message: SETUP_ONE_MORE, icon: ICON_ALERT, duration: 0, action: { label: SETUP_CONTINUE } });
   stop();
+});
+
+test("a Finish setup press that made nothing says why, and the next press clears it (r6 P3-F)", async () => {
+  for (const note of [SETUP_UNREACHABLE, SETUP_PRESS_AGAIN]) {
+    endRosterSetup();
+    shown.length = 0;
+    const stop = watchSetupNotice(toast, () => {});
+    let presses = 0;
+    await noteUnfinishedSetup(async () => false, async () => { presses += 1; if (presses === 1) noteSetupPress(note); return undefined; });
+    await runSetupCeremony();
+    expect(rosterSetupPhase()).toBe("unfinished");
+    expect(shown.at(-1)).toMatchObject({ key: SETUP_NOTICE_KEY, message: note, icon: ICON_ALERT, action: { label: SETUP_FINISH } });
+    await runSetupCeremony();
+    expect(shown.at(-1)).toMatchObject({ message: SETUP_UNFINISHED, action: { label: SETUP_FINISH } });
+    stop();
+  }
 });

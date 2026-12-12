@@ -1407,8 +1407,15 @@ async function setupCeremony(userId: string, owner: OwnerSetup): Promise<SetupCe
       if (entry && !entry.sealed) {
         // About to make the account's seed: only when the server confirms it holds none yet.
         const fresh = await replan();
-        if (!fresh || hasSignerWrap(fresh)) {
-          console.info("ROSTER_SIGNER_PLAN_REFRESHED");
+        // Each cause is said on the line and logged on its own line, with the reason only (r6 P3-F).
+        if (!fresh) {
+          console.info("ROSTER_SETUP_WRAPS_UNREACHABLE");
+          setup.noteSetupPress(setup.SETUP_UNREACHABLE);
+          return undefined;
+        }
+        if (hasSignerWrap(fresh)) {
+          console.info("ROSTER_SETUP_SEED_ALREADY_SAVED");
+          setup.noteSetupPress(setup.SETUP_PRESS_AGAIN);
           return undefined;
         }
       }

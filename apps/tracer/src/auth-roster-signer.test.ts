@@ -22,8 +22,8 @@ import {
 } from "./auth";
 import { openSignerSeed, rosterAnchorMissing, sealSignerSeed, signerOnOtherPasskey, signerPrfInput } from "./roster-signer";
 import {
-  endRosterSetup, rosterSetupPhase, rosterSetupSettled, runSetupCeremony, SETUP_CONTINUE, SETUP_CONTINUE_HOLD_MS, setupAction, type SetupPhase,
-  useSetupClock,
+  endRosterSetup, rosterSetupPhase, rosterSetupSettled, runSetupCeremony, SETUP_CONTINUE, SETUP_CONTINUE_HOLD_MS, SETUP_CONTINUE_PROMPT_MS,
+  SETUP_PRESS_AGAIN, SETUP_UNREACHABLE, setupAction, setupPressNote, type SetupPhase, useSetupClock,
   watchRosterSetup,
 } from "./roster-setup";
 
@@ -796,6 +796,8 @@ test("a press that finds the server now holds a signer wrap makes no seed, and t
   expect(seen).toEqual(["wraps"]);
   expect(seeds).toHaveLength(0);
   expect(setupAction()).toBe("Finish setup");
+  // The press says why it made nothing (r6 P3-F).
+  expect(setupPressNote()).toBe(SETUP_PRESS_AGAIN);
   seen = []; prompts = [];
   await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
   const allowed = (prompts[0]!.options.allowCredentials as { id: BufferSource }[]).map((credential) => b64url(bytesOf(credential.id)));
@@ -828,10 +830,13 @@ test("signing out while the pressed Continue prompt is open wipes the held copy,
   let answerLate: () => void = () => {};
   let askedSignal: AbortSignal | undefined;
   getPlan = [(answer, signal) => { askedSignal = signal; return new Promise((done) => { answerLate = () => { void answer().then(done); }; }); }];
+  prompts = [];
   savedWrap = undefined;
   await withFakes(async () => {
     const pressed = runSetupCeremony();
     expect(askedSignal).toBeDefined();
+    // The prompt's own time limit is the step's (r6 P3-F): one value.
+    expect(prompts.at(-1)!.options.timeout).toBe(SETUP_CONTINUE_PROMPT_MS);
     endRosterSetup();
     expect(askedSignal!.aborted).toBe(true);
     expect(held.every((copy) => copy.every((byte) => byte === 0))).toBe(true);
@@ -841,5 +846,29 @@ test("signing out while the pressed Continue prompt is open wipes the held copy,
   }, new Uint8Array(16), new Uint8Array(16).fill(0x10));
   expect(savedWrap).toBeUndefined();
   expect(seen).not.toContain("roster-signer-save");
+  await signOut();
+});
+
+test("a press that cannot reach the server makes nothing and says so; the next press goes on (r6 P3-F)", async () => {
+  getPlan = [refused];
+  await registerAsOwner({ state: "exists" });
+  expect(setupAction()).toBe(SETUP_CONTINUE);
+  answers["wraps"] = 503;
+  seen = [];
+  await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
+  expect(seen).toEqual(["wraps"]);
+  expect(seeds).toHaveLength(0);
+  // The note names Finish setup, so the line now offers it, with the note in place of the usual words.
+  expect(rosterSetupPhase()).toBe("stopped");
+  expect(setupAction()).toBe("Finish setup");
+  expect(setupPressNote()).toBe(SETUP_UNREACHABLE);
+
+  answers["wraps"] = [{ kind: "passkey", key_id: KEY_ID, prf_input: VAULT_INPUT, wrap: {} }];
+  seen = [];
+  await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
+  expect(seen).toEqual(["wraps", "roster-signer-save", "roster-genesis-start"]);
+  expect(rosterSetupPhase()).toBe("none");
+  expect(setupPressNote()).toBeUndefined();
+  expect(allSeedsWiped()).toBe(true);
   await signOut();
 });

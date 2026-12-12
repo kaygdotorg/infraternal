@@ -71,11 +71,19 @@ export const SETUP_CONTINUE = "Continue";
 export const SETUP_CONTINUE_HOLD_MS = 5 * 60_000;
 
 /**
- * How long the passkey prompt a {@link SETUP_CONTINUE} press opens may stay open, in milliseconds: 2 minutes. The
- * person just asked for it, so this is ample for a passkey on another device or a security key's PIN; past it the step
- * is aborted and what it holds is wiped, so a prompt left open does not keep a seed in the page (r5 re-check P3-C).
+ * How long the passkey prompt a {@link SETUP_CONTINUE} press opens may stay open, in milliseconds: 5 minutes. It is
+ * both the `timeout` the prompt itself is given and the time after which this module aborts the step and wipes what it
+ * holds, one value so the two cannot drift (r5 re-check P3-C; orch 2026-12-12 on r6 P3-F). The seed is held only until
+ * the prompt settles anyway, and a prompt we cut off ourselves while the person is still authenticating (a passkey on
+ * another device, a security key's PIN) costs more than a slightly longer hold.
  */
-export const SETUP_CONTINUE_PROMPT_MS = 2 * 60_000;
+export const SETUP_CONTINUE_PROMPT_MS = 5 * 60_000;
+
+/** The line when a press could not ask the server which wraps it holds (orch wording, r6 P3-F). */
+export const SETUP_UNREACHABLE = "Couldn't reach the server. Try again.";
+
+/** The line when a press found the account's seed already saved, so it made none: the next press opens it (r6 P3-F). */
+export const SETUP_PRESS_AGAIN = "Setup is ready to finish. Press Finish setup again.";
 
 /**
  * A step offered with {@link offerContinueStep}: asks the passkey when pressed. `signal` aborts when the step's time
@@ -212,8 +220,29 @@ let generation = 0;
 /** The run in progress, settled when there is none (tests wait on it). */
 let running: Promise<void> = Promise.resolve();
 
+/**
+ * Why the last press made nothing, said on the line in place of {@link SETUP_UNFINISHED} ({@link noteSetupPress});
+ * kept only while the line offers "Finish setup", and cleared by the next press.
+ */
+let pressNote: string | undefined;
+
+/**
+ * The owner's ceremony calls this before it ends a press without a window, so the press is not silent (r6 P3-F):
+ * `note` is {@link SETUP_UNREACHABLE} or {@link SETUP_PRESS_AGAIN}. The line shows it once the press is over.
+ */
+export function noteSetupPress(note: string): void {
+  pressNote = note;
+}
+
+/** What the line says in place of {@link SETUP_UNFINISHED} after a press that made nothing, if anything. */
+export function setupPressNote(): string | undefined {
+  return phase === "stopped" || phase === "unfinished" ? pressNote : undefined;
+}
+
 /** Move to `next` and tell every listener, once per change. */
 function setPhase(next: SetupPhase): void {
+  // A note belongs to the line after one press; any other phase (a new press, a window, no line) ends it.
+  if (next !== "stopped" && next !== "unfinished" && next !== "authenticating") pressNote = undefined;
   if (next === phase) return;
   phase = next;
   for (const listener of [...listeners]) listener(next);
@@ -341,12 +370,14 @@ export function runSetupCeremony(): Promise<void> {
   if (!ceremony || setupAction() === undefined) return running;
   const back = phase;
   const mine = ++generation;
+  pressNote = undefined;
   setPhase("authenticating");
   let opened: Promise<SetupRun | undefined>;
   try { opened = ceremony(); } catch { opened = Promise.resolve(undefined); }
   running = opened.catch(() => undefined).then((run) => {
     if (mine !== generation) { run?.release(); return; }
-    if (!run) { setPhase(back); return; }
+    // A note names "Finish setup", so after the owner's Continue the line offers that action with it.
+    if (!run) { setPhase(pressNote && back === "continue" ? "stopped" : back); return; }
     return finishRosterSetup(run, ceremony);
   });
   return running;
