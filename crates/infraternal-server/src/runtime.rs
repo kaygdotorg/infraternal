@@ -2031,6 +2031,11 @@ mod governed_actions_tests;
 #[path = "runtime_rusqlite_compat_tests.rs"]
 mod rusqlite_compat_tests;
 
+/// #932: percent-encoded `/auth/` paths stop at source admission on the production router.
+#[cfg(test)]
+#[path = "runtime_auth_path_tests.rs"]
+mod auth_path_tests;
+
 #[cfg(test)]
 mod tests {
     //! Verifies startup storage, setup-token socket lifecycle, and proxy validation with local fixtures.
