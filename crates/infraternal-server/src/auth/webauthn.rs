@@ -625,16 +625,6 @@ impl Auth {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::Denied)?;
-        // A setup that never finished leaves an account that may not sign in or prove anything
-        // (D26 as amended by kayg on 2026-12-12); the page says to run the setup command again.
-        let unfinished: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM setup_pending WHERE user_id=?)")
-                .bind(&user)
-                .fetch_one(&mut *tx)
-                .await?;
-        if unfinished {
-            return Err(Error::SetupUnfinished);
-        }
         let mut key: Passkey = serde_json::from_str(row.get("credential"))?;
         let verifier = login.verifier;
         let result = match login.state {
@@ -653,6 +643,19 @@ impl Auth {
         let counter = previous["cred"]["counter"].as_u64().ok_or(Error::Invalid)?;
         if (counter != 0 || result.counter() != 0) && u64::from(result.counter()) <= counter {
             return Err(Error::Denied);
+        }
+        // A setup that never finished leaves an account that may not sign in or prove anything
+        // (D26 as amended by kayg on 2026-12-12); the page says to run the setup command again.
+        // Only a proof that verified learns this: a junk assertion for a pending account's
+        // credential is refused as any other (JSETUP review P3-1). The transaction drops with
+        // the refusal, so the counter is not stored.
+        let unfinished: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM setup_pending WHERE user_id=?)")
+                .bind(&user)
+                .fetch_one(&mut *tx)
+                .await?;
+        if unfinished {
+            return Err(Error::SetupUnfinished);
         }
         key.update_credential(&result).ok_or(Error::Denied)?;
         sqlx::query("UPDATE passkeys SET credential=? WHERE id=?")

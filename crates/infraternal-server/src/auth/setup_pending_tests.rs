@@ -239,11 +239,20 @@ async fn the_setup_registration_leaves_the_token_live_and_no_owner() {
 
 /// The pending account cannot sign in, by name or by a discoverable passkey: the refusal is
 /// `SetupUnfinished`, which the page turns into "Setup didn't finish. Run the setup command
-/// again at the server's console."
+/// again at the server's console." Only a proof that verifies learns that: a junk assertion
+/// for the pending account's credential is refused as any other (JSETUP review P3-1).
 #[tokio::test]
 async fn a_pending_account_cannot_sign_in() {
     let (auth, token) = empty().await;
     let (user, _, mut software) = register_pending(&auth, &token, "owner", NOW).await;
+    let start = auth.login_start(&user, NOW).await.unwrap();
+    let mut junk = software.login(&start, ORIGIN, true);
+    junk["response"]["signature"] = json!(B64.encode([7u8; 64]));
+    assert!(matches!(
+        auth.login_finish(str_field(&start, "ceremony"), junk, "phone", NOW)
+            .await,
+        Err(Error::Denied)
+    ));
     let start = auth.login_start(&user, NOW).await.unwrap();
     let proof = software.login(&start, ORIGIN, true);
     assert!(matches!(
