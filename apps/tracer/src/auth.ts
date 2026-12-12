@@ -675,9 +675,10 @@ async function registerNewAccount(
       // The account and its session exist once the finish went through; the new owner's setup
       // ceremony then makes the server's roster genesis (G6: no screen) with the seed made above,
       // held only while its window runs. Not awaited.
+      // The new signer wrap is not listed here: only the server's confirmation of its save puts it in
+      // the ceremony's plan (startOwnerSetup; r4 review P2-1).
       if (owner && finishPromise) {
         const stored: StoredWrap[] = [{ kind: "passkey", key_id: keyId, wrap: {} as Wrap, prf_input: vaultInput }];
-        if (signer?.wrap) stored.push({ kind: SIGNER_KIND, key_id: keyId, wrap: { sealed: signer.wrap.sealed } as unknown as Wrap });
         startOwnerSetup(userId, signer, { base: rosterBase, rpId: publicKey.rp.id, stored });
         signer = undefined;
       }
@@ -1020,9 +1021,12 @@ async function unlockWithPasskey(
     // The session is active now, so the roster pin may save to it; a sign-in that failed above kept nothing.
     if (roster?.base) keepRosterKey(roster.base, userId, roster.sealed);
     // A new seed's wrap can be saved only now; the ceremony's seed goes to `useKey` and is wiped right after.
+    const made = signer?.wrap;
     const ceremonySeed = signer ? await savedSigner(signer) : undefined;
     signer = undefined;
-    checkRosterAnchor(userId, admin, accountSealed, { base: roster?.base, rpId: publicKey.rpId, stored });
+    // The setup line's ceremony plans from the server's wraps, plus a new one only once its save was confirmed (r4 P2-1).
+    const held = ceremonySeed && made ? [...stored, confirmedSignerWrap(made)] : stored;
+    checkRosterAnchor(userId, admin, accountSealed, { base: roster?.base, rpId: publicKey.rpId, stored: held });
     try {
       if (useKey && unlockedKey) await useKey(unlockedKey, ceremonySeed);
     } finally { ceremonySeed?.fill(0); }
@@ -1266,25 +1270,43 @@ interface OwnerSetup {
   base: CryptoKey | undefined;
   /** The RP ID the passkeys belong to; absent for the page's own. */
   rpId: string | undefined;
-  /** The account's wraps, for the plan of passkeys and signer inputs. */
+  /**
+   * The account's wraps, for the plan of passkeys and signer inputs. Only wraps the server holds: fetched from it
+   * (`wraps`) or confirmed by its answer to `roster-signer-save`. A wrap made on this page whose save failed is never
+   * listed, so no ceremony opens a seed the server does not store and signs a genesis with it (r4 review P2-1).
+   */
   stored: readonly StoredWrap[];
+}
+
+/** `wrap` as the account's stored signer wrap, once the server confirmed saving it. */
+function confirmedSignerWrap(wrap: { key_id: string; sealed: string }): StoredWrap {
+  return { kind: SIGNER_KIND, key_id: wrap.key_id, wrap: { sealed: wrap.sealed } as unknown as Wrap };
 }
 
 /**
  * Build the owner's setup ceremony (orch Q1, Q2; `roster-setup.ts`): its passkeys and signer inputs are planned now,
- * so the ceremony asks the passkey straight from the click. The ceremony opens the seed (or makes the first one),
- * and returns the signing window, which holds the seed until the window ends.
+ * so the ceremony asks the passkey straight from the click. The ceremony opens the seed (or makes the first one and
+ * saves its wrap), and returns the signing window, which holds the seed until the window ends. A new seed signs only
+ * once the server confirmed its wrap (`savedSigner`); the confirmed wrap then replaces the plan, so a later "Finish
+ * setup" opens that seed instead of making another (r4 review P2-1).
  */
 async function setupCeremony(userId: string, owner: OwnerSetup): Promise<SetupCeremony> {
   const setup = await rosterSetup();
-  const plan = await signerPlan(userId, owner.stored);
+  let stored = owner.stored;
+  let plan = await signerPlan(userId, stored);
   return () => askPlannedPrf(plan, owner.rpId).then(async (answer) => {
     if (!answer) return undefined;
     try {
       const entry = plan.find((planned) => planned.keyId === answer.keyId);
       const signer = entry ? await openOrMakeSigner(userId, entry, answer.prf) : undefined;
+      const made = signer?.wrap;
       const seed = signer ? await savedSigner(signer) : undefined;
-      return seed ? genesisRun(userId, seed, owner.base, setup.genesisOutcome) : undefined;
+      if (!seed) return undefined;
+      if (made) {
+        stored = [...stored, confirmedSignerWrap(made)];
+        plan = await signerPlan(userId, stored);
+      }
+      return genesisRun(userId, seed, owner.base, setup.genesisOutcome);
     } finally {
       answer.prf.fill(0);
     }
@@ -1371,11 +1393,15 @@ export function ownerGenesisSettled(): Promise<void> {
 function startOwnerSetup(userId: string, signer: CeremonySigner | undefined, owner: OwnerSetup): void {
   rosterSignIn = rosterSignIn
     .then(async () => {
+      const made = signer?.wrap;
       let seed = signer ? await savedSigner(signer) : undefined;
+      // The ceremony's plan lists the new wrap only once the server confirmed it (r4 review P2-1): after a failed save,
+      // "Finish setup" makes and saves a fresh seed before it signs anything.
+      const confirmed: OwnerSetup = seed && made ? { ...owner, stored: [...owner.stored, confirmedSignerWrap(made)] } : owner;
       ownerGenesis = (async () => {
         try {
           const setup = await rosterSetup();
-          const ceremony = await setupCeremony(userId, owner);
+          const ceremony = await setupCeremony(userId, confirmed);
           if (!seed) { await setup.noteUnfinishedSetup(serverHasRoster, ceremony); return; }
           const run = genesisRun(userId, seed, owner.base, setup.genesisOutcome);
           seed = undefined;

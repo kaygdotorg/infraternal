@@ -484,3 +484,60 @@ test("only what a later attempt can get past is retried; another roster flags th
   expect(failedAttempt(USER, new AuthError("starting", 503))).toBe("retry");
   expect(failedAttempt(USER, new AuthError("slow down", 429))).toBe("retry");
 });
+
+/** Make `roster-signer-save` answer `status` even where a helper assigns the fake server's answers afresh (a getter). */
+function pinSaveAnswer(status: number): void {
+  Object.defineProperty(answers, "roster-signer-save", { get: () => status, set: () => {}, enumerable: true, configurable: true });
+}
+
+test("a wrap whose save failed never signs: Finish setup makes and saves a fresh seed first (r4 review P2-1)", async () => {
+  pinSaveAnswer(500);
+  answers["roster"] = { available: false };
+  // The server would offer a genesis to sign; with the save failing, nothing may reach it.
+  const phases = await registerAsOwner({ state: "needed", offer: "AQ" });
+  await withFakes(async () => { await settle(); await rosterSetupSettled(); await settle(); });
+  expect(seen).toEqual(["setup-start", "registration-finish", "roster-signer-save", "roster"]);
+  expect(phases).toEqual(["none", "unfinished"]);
+  expect(setupAction()).toBe("Finish setup");
+  const unsaved = savedWrap!.sealed!;
+  expect(allSeedsWiped()).toBe(true);
+
+  // Finish setup while the save still fails: a fresh seed under a fresh salt, its save refused, no genesis asked.
+  seen = []; prompts = [];
+  await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
+  expect(seen).toEqual(["roster-signer-save"]);
+  expect(savedWrap!.sealed).not.toBe(unsaved);
+  const askedFirst = bytesOf(inputsFor(prompts[0]!.options, KEY_ID)!.first!);
+  expect(askedFirst).not.toEqual(await signerPrfInput(new Uint8Array(Buffer.from(unsaved, "base64url")).slice(0, 32), USER, KEY_ID));
+  expect(seeds).toHaveLength(2);
+  expect(allSeedsWiped()).toBe(true);
+
+  // Once the save goes through, the seed that signs is the one the server now stores, and it is saved first.
+  Object.defineProperty(answers, "roster-signer-save", { value: { saved: true }, writable: true, enumerable: true, configurable: true });
+  // The server cannot make the roster yet, so this window gives up and leaves Finish setup on the line.
+  answers["roster-genesis-start"] = { state: "unavailable" };
+  seen = [];
+  await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
+  expect(seen[0]).toBe("roster-signer-save");
+  expect(seen.slice(1).length).toBeGreaterThan(0);
+  expect(seen.slice(1).every((action) => action === "roster-genesis-start")).toBe(true);
+  expect(setupAction()).toBe("Finish setup");
+  // Three seeds drawn in all (registration, two Finish setups), every one wiped; the saved wrap opens a real seed.
+  expect(seeds).toHaveLength(3);
+  expect(allSeedsWiped()).toBe(true);
+  const stored = new Uint8Array(Buffer.from(savedWrap!.sealed!, "base64url"));
+  const salt = stored.slice(0, 32);
+  const opened = await openSignerSeed((await fakePrf(await signerPrfInput(salt, USER, KEY_ID)))!, stored, USER, KEY_ID);
+  expect(opened.some((byte) => byte !== 0)).toBe(true);
+  opened.fill(0);
+
+  // A later Finish setup opens that saved seed instead of making another: no new save.
+  answers["roster-genesis-start"] = { state: "exists" };
+  seen = []; prompts = [];
+  await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
+  expect(seen).toEqual(["roster-genesis-start"]);
+  expect(bytesOf(inputsFor(prompts[0]!.options, KEY_ID)!.first!)).toEqual(await signerPrfInput(salt, USER, KEY_ID));
+  expect(rosterSetupPhase()).toBe("none");
+  expect(allSeedsWiped()).toBe(true);
+  await signOut();
+});
