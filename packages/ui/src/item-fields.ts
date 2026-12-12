@@ -73,6 +73,14 @@ export interface ItemFieldsOptions {
   resolve?(field: ItemField): string;
   /** A secret value could not be read for an action the person asked for; the page says so (a toast). */
   onRevealFailed?(field: ItemField): void;
+  /**
+   * Page actions that end this group, such as Cancel and Save on a phone. They stand under the card, inside the list's root,
+   * so they belong to the group: the next group on the page keeps its one group gap below them whether they are drawn,
+   * hidden with the attribute, or hidden by a style rule. Placed between two groups instead, a bar hidden by a style rule
+   * broke the shared neighbour rule and the next heading stood flush under the card (owner, 2026-12-12, #928). The page
+   * owns the element and when it shows; the list only places it.
+   */
+  actions?: HTMLElement;
 }
 
 /** A built list of fields. */
@@ -158,6 +166,7 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
   section.setAttribute("aria-labelledby", heading.id);
   section.append(heading, card);
   root.append(section);
+  if (options.actions) root.append(options.actions);
 
   const byId = (id: string): ItemField | undefined => fields.find((field) => field.id === id);
   const hiddenOnes = (): ItemField[] => fields.filter((field) => field.type === "hidden");

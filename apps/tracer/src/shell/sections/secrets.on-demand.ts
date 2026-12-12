@@ -434,6 +434,16 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
       return false;
     } finally { saving = false; }
   };
+  /**
+   * Cancel and Save on the page while editing: a phone's window keeps few actions in view, so they would be a menu away (J1911).
+   * The field list places the bar under its card, so Record keeps its group gap below it while an edit is open (#928).
+   */
+  const editBar = el("div", "sh-edit-bar");
+  editBar.hidden = true;
+  const cancel = el("button", "ui-btn ui-btn-secondary", "Cancel");
+  const save = el("button", "ui-btn ui-btn-primary", "Save");
+  for (const button of [cancel, save]) button.type = "button";
+  editBar.append(cancel, save);
   const fields = createItemFields({
     stage: context.stage,
     // A field deleted from its menu is a save of its own: the row goes, and the toast says so, only once it is stored.
@@ -453,16 +463,10 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
       },
     } : {}),
     onRevealFailed: () => toast.show({ message: "Couldn’t read this secret. Try again.", tone: "error" }),
+    actions: editBar,
   });
-  /** Cancel and Save on the page while editing: a phone's window keeps few actions in view, so they would be a menu away (J1911). */
-  const editBar = el("div", "sh-edit-bar");
-  editBar.hidden = true;
-  const cancel = el("button", "ui-btn ui-btn-secondary", "Cancel");
-  const save = el("button", "ui-btn ui-btn-primary", "Save");
-  for (const button of [cancel, save]) button.type = "button";
-  editBar.append(cancel, save);
   const facts = createKeyValueList("Record");
-  body.append(status, fields.root, editBar, facts.root);
+  body.append(status, fields.root, facts.root);
 
   /** Leaves the edit without keeping anything, and gives the focus back to the page. */
   const cancelEdit = (): void => {

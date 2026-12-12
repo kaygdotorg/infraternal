@@ -245,6 +245,50 @@ test("on a phone, editing shows Cancel and Save on the page and field buttons ar
   await context.close();
 });
 
+/**
+ * The space from the last drawn box above the Record heading (the fields card, or Cancel and Save on a phone) to the heading,
+ * and the group gap token it must equal, both in CSS pixels.
+ */
+const recordGap = (page: Page): Promise<{ gap: number; token: number }> => page.locator(".ui-kv-group", { hasText: "Record" }).last().evaluate((heading) => {
+  const content = heading.closest(".sh-content")!;
+  const top = heading.getBoundingClientRect().top;
+  let above = -Infinity;
+  for (const box of content.querySelectorAll<HTMLElement>(".ui-row-card, .sh-edit-bar")) {
+    const rect = box.getBoundingClientRect();
+    if (rect.height && rect.bottom <= top + 0.5) above = Math.max(above, rect.bottom);
+  }
+  const probe = document.createElement("div");
+  probe.style.height = "var(--sh-group-gap)";
+  content.append(probe);
+  const token = probe.getBoundingClientRect().height;
+  probe.remove();
+  return { gap: top - above, token };
+});
+
+test("Record stays one group gap below the fields while an edit is open, on a desktop and a phone (#928)", async ({ page, browser }) => {
+  // Owner, 2026-12-12: "spacing changed between last field of a section and the next heading". Cancel and Save stood between
+  // the fields and Record, hidden by a style rule on a desktop, and Record lost its gap as soon as Edit was pressed.
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await expect(page.locator(".ui-kv-group", { hasText: "Record" })).toBeVisible();
+  const read = await recordGap(page);
+  expect(Math.abs(read.gap - read.token)).toBeLessThanOrEqual(0.5);
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await expect(page.locator(".ui-field-add")).toBeVisible();
+  const edit = await recordGap(page);
+  expect(Math.abs(edit.gap - edit.token)).toBeLessThanOrEqual(0.5);
+
+  const context = await browser.newContext({ hasTouch: true, isMobile: true, viewport: { width: 393, height: 852 } });
+  const phone = await context.newPage();
+  await open(phone, "#/secrets/vault/personal/mail");
+  await phone.getByRole("button", { name: "Actions for Username" }).tap();
+  await phone.getByRole("menuitem", { name: "Edit", exact: true }).tap();
+  await expect(phone.locator(".sh-edit-bar")).toBeVisible();
+  const phoneEdit = await recordGap(phone);
+  expect(Math.abs(phoneEdit.gap - phoneEdit.token)).toBeLessThanOrEqual(0.5);
+  await context.close();
+});
+
 /** The whole page as markup: every attribute and text node a script or an extension reading the page could see. */
 const pageMarkup = (page: Page): Promise<string> => page.evaluate(() => document.documentElement.outerHTML);
 
