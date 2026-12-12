@@ -13,6 +13,9 @@ pub mod auth;
 /// HMAC-SHA256 and P-256 agreement for the browser build, where AWS-LC does not build.
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 pub(crate) mod browser_crypto;
+/// Signed vault creates: the account create key and the ISC1 statement it signs (#830, D434).
+#[cfg(feature = "codec")]
+pub mod create_statement;
 /// Opaque vault IDs, AES-256-GCM encrypted file envelopes, and client download verification.
 pub mod envelope;
 /// KDBX 4.1 vault encoding, item version history, external-change markers, and one-click restore.
