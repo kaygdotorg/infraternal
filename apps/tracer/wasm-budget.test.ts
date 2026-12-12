@@ -145,9 +145,9 @@ test("an optional budget that matches two files turns the gate red", async () =>
   });
 });
 
-test("the Secrets vault row holds its measured size plus 4 KiB, and a module one byte over fails (#830)", async () => {
+test("the Secrets vault row holds the size kayg set over its measured size, and a module one byte over fails (#830)", async () => {
   const row = WASM_BUDGETS.find((budget) => budget.label === "secrets vault")!;
-  expect([row.gzip, row.brotli]).toEqual([376 * 1024, 291 * 1024]);
+  expect([row.gzip, row.brotli]).toEqual([424 * 1024, 318 * 1024]);
   const name = "secrets/infraternal_secrets_wasm_bg.0123456789.wasm";
   await withDist({ [name]: bytes(10), [`${name}.gz`]: bytes(row.gzip), [`${name}.br`]: bytes(row.brotli) }, async (dist) => {
     expect((await checkWasm(dist, [row])).failures).toEqual([]);
