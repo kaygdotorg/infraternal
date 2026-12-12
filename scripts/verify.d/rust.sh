@@ -102,7 +102,8 @@ verify_mesh_carriers() (
     cargo build --locked -p infraternal-plugin-mesh --features relay,test-support \
         --example coordinator_fixture --example relay_fixture || return
     # The relay node serves only with a signed relay tag in its own roster (D491, #801).
-    cargo build --locked -p infraternal-roster --example roster_genesis_fixture || return
+    cargo build --locked -p infraternal-roster --features test-only-roster-genesis \
+        --example roster_genesis_fixture || return
     # GotaTun is the only mesh engine (#260).
     for case in restart-linked-handoff restart-dead-saved-relay candidate-idle \
         successful-handoff unproved-handoff stalled-relay one-way-dead-address; do
@@ -310,8 +311,10 @@ rust_check_release_feature_sets() {
 
 # The "test-only features absent" row (#893, D422 as amended, D491). The real-binary
 # oracles reach terminals through a stand-in browser that only a debug build with the
-# `test-only-fd-browser-peers` feature serves. That build refuses to compile when
-# built without debug assertions; this row proves no shipped feature graph turns the feature on and that the
+# `test-only-fd-browser-peers` feature serves, and proofs anchor their hosts with the
+# test genesis helpers that only `test-only-roster-genesis` builds (#801 U5). Both
+# refuse to compile when built without debug assertions; this row proves no shipped
+# feature graph turns either on and that the
 # stand-in (infraternal-test-support) stays out of every shipped dependency graph. Every
 # set is checked even after a failure, so one log shows them all.
 rust_check_test_only_features_absent() {
@@ -338,6 +341,11 @@ rust_check_test_only_features_absent() {
             printf '%s: a shipped feature graph enables test-only-fd-browser-peers\n' "$name" >&2
             failed=1
         fi
+        # The test genesis helpers (#801 U5): throwaway roster signers for proofs only.
+        if grep -Fq 'test-only-roster-genesis' <<<"$tree"; then
+            printf '%s: a shipped feature graph enables test-only-roster-genesis\n' "$name" >&2
+            failed=1
+        fi
         if grep -Fq 'infraternal-test-support v' <<<"$tree"; then
             printf '%s: infraternal-test-support is in a shipped dependency graph\n' "$name" >&2
             failed=1
@@ -346,7 +354,7 @@ rust_check_test_only_features_absent() {
     if ((failed)); then
         return 1
     fi
-    printf 'test-only features: absent from every shipped feature and dependency graph\n'
+    printf 'test-only features (browser peer switch, roster genesis helpers): absent from every shipped feature and dependency graph\n'
 }
 
 # The real-binary oracles over the stand-in browser (#893). They need the debug-only

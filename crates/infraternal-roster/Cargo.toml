@@ -13,6 +13,12 @@ license.workspace = true
 default = ["keeper"]
 # The roster keeper with its own SQLite database, run by the server.
 keeper = ["dep:rusqlite"]
+# TEST ONLY, never in a shipped build (#801 U5). Builds the `roster_genesis_fixture` example,
+# which signs a genesis with throwaway admin and keeper keys so proofs and harnesses can give
+# their real hosts one roster. A build without debug assertions refuses to compile with it
+# (`lib.rs`), verify checks no shipped feature graph enables it, and the static gate refuses
+# its marker (scripts/release/check-production-trust.py).
+test-only-roster-genesis = []
 
 [dependencies]
 # D434 composite ML-DSA-65 + Ed25519 signatures, the one implementation for signers and verifiers.
@@ -36,6 +42,10 @@ zeroize.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+
+[[example]]
+name = "roster_genesis_fixture"
+required-features = ["test-only-roster-genesis"]
 
 [lints]
 workspace = true

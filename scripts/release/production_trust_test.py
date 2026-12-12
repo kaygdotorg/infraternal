@@ -29,6 +29,9 @@ class ProductionTrustTests(unittest.TestCase):
             binary.write_bytes(b"\x7fELF\0infraternal-test-only-fd-browser-peers-v1\xff")
             with self.assertRaises(ValueError):
                 gate.check(binary)
+            binary.write_bytes(b"\x7fELF\0infraternal-test-only-roster-genesis-v1\xff")
+            with self.assertRaises(ValueError):
+                gate.check(binary)
 
 
 if __name__ == "__main__":

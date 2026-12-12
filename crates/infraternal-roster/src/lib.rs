@@ -46,6 +46,14 @@
 //! # Ok(()) }
 //! ```
 
+// `test-only-roster-genesis` builds a genesis signer with throwaway keys for proofs and
+// harnesses (#801 U5). It exists only for debug test builds; a build without debug assertions is
+// refused here, so no release or static image can carry it.
+#[cfg(all(feature = "test-only-roster-genesis", not(debug_assertions)))]
+compile_error!(
+    "the test-only-roster-genesis feature is for debug test builds only and must never ship"
+);
+
 /// Admin signing keys and the provisioning trait (owner Q2 plugs in here).
 pub mod admin;
 /// Who may sign a change and what it may do; check, then commit.
