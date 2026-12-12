@@ -3,7 +3,7 @@ import { test, expect } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkWasm, WASM_BUDGETS, type WasmBudget } from "./wasm-budget";
+import { checkWasm, checkWasmFloors, WASM_BUDGETS, WASM_FLOORS, type WasmBudget } from "./wasm-budget";
 
 /** Two small budgets, so the fixtures stay tiny: one at the top level, one in a folder. */
 const budgets: WasmBudget[] = [
@@ -157,4 +157,26 @@ test("the Secrets vault row holds its measured size plus 4 KiB, and a module one
       `${name} exceeds its WebAssembly transfer budget (on demand): gzip=${row.gzip + 1}/${row.gzip} brotli=${row.brotli}/${row.brotli} bytes`,
     ]);
   });
+});
+
+test("the roster signer floor refuses a placeholder or empty module and passes a real-sized one (#801 U5)", async () => {
+  const signer = "infraternal_browser_signer_bg-4swqeqke.wasm";
+  // The placeholder a checkout carries: the 8-byte wasm header.
+  await withDist({ [signer]: new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]) }, async (dist) => {
+    const report = await checkWasmFloors(dist);
+    expect(report.failures).toEqual([`${signer} is 8 bytes, below the roster signer floor of 65536: a placeholder or empty module`]);
+  });
+  await withDist({ [signer]: bytes(0) }, async (dist) => {
+    expect((await checkWasmFloors(dist)).failures).toHaveLength(1);
+  });
+  await withDist({ [signer]: bytes(64 * 1024) }, async (dist) => {
+    const report = await checkWasmFloors(dist);
+    expect(report.failures).toEqual([]);
+    expect(report.lines).toEqual([`WebAssembly floor roster signer ${signer}: identity=65536/65536 bytes at least`]);
+  });
+  // A build that dropped the module altogether fails too.
+  await withDist({ "engine-abcd1234.wasm": bytes(10) }, async (dist) => {
+    expect((await checkWasmFloors(dist)).failures).toEqual(["WebAssembly floor roster signer matched 0 files: none"]);
+  });
+  expect(WASM_FLOORS.map((floor) => floor.label)).toEqual(["roster signer"]);
 });

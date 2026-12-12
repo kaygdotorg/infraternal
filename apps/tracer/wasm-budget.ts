@@ -126,3 +126,54 @@ export async function checkWasm(dist: string, budgets: readonly WasmBudget[] = W
   }
   return { lines, failures };
 }
+
+/**
+ * A WebAssembly module that must be at least `bytes` long as written (#801 U5, review P2-1). A checkout holds
+ * placeholder modules until a build-std run makes the real ones (the roster signer's placeholder is the 8-byte wasm
+ * header); a floor keeps a placeholder, or an empty module from a broken build, from ever shipping in its place.
+ */
+export interface WasmFloor {
+  /** A short name for the log and for errors. */
+  label: string;
+  /** Matches the file's path below the build output (`/` separators), content hash included. */
+  path: RegExp;
+  /** The smallest size allowed as written, in bytes. */
+  bytes: number;
+}
+
+/**
+ * The floors. The roster signer carries a post-quantum signing key and the genesis builder, hundreds of KiB as
+ * written; 64 KiB is far below any real build and far above a placeholder or an empty module. The row expects the
+ * signer as its own module (D-M4 split); if the signer folds into the browser peer, remove the row with it.
+ */
+export const WASM_FLOORS: readonly WasmFloor[] = [
+  { label: "roster signer", path: /^infraternal_browser_signer_bg-[0-9a-z]{8}\.wasm$/, bytes: 64 * KIB },
+];
+
+/**
+ * Checks every floor against the `.wasm` files under `dist`: each floor must match exactly one file, at least its size
+ * as written. Never throws for a size; the caller decides (transfer-budget.ts fails the build when `failures` is not
+ * empty).
+ */
+export async function checkWasmFloors(dist: string, floors: readonly WasmFloor[] = WASM_FLOORS): Promise<WasmReport> {
+  const lines: string[] = [];
+  const failures: string[] = [];
+  const files = (await readdir(dist, { recursive: true }))
+    .map((name) => name.split("\\").join("/"))
+    .filter((name) => name.endsWith(".wasm"))
+    .sort();
+  for (const floor of floors) {
+    const names = files.filter((name) => floor.path.test(name));
+    if (names.length !== 1) {
+      failures.push(`WebAssembly floor ${floor.label} matched ${names.length} files: ${names.join(", ") || "none"}`);
+      continue;
+    }
+    const name = names[0]!;
+    const size = (await stat(`${dist}/${name}`)).size;
+    lines.push(`WebAssembly floor ${floor.label} ${name}: identity=${size}/${floor.bytes} bytes at least`);
+    if (size < floor.bytes) {
+      failures.push(`${name} is ${size} bytes, below the ${floor.label} floor of ${floor.bytes}: a placeholder or empty module`);
+    }
+  }
+  return { lines, failures };
+}

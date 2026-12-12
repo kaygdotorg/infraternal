@@ -19,7 +19,7 @@ import { brotliCompressSync, gzipSync } from "node:zlib";
 import { SEARCH_LOADER_PATH, SEARCH_WASM_PATH } from "./src/search-wire";
 import { FINGERPRINTED_NAME } from "./fingerprint";
 import { SECRETS_LOADER_PATH } from "./secrets-assets";
-import { checkWasm } from "./wasm-budget";
+import { checkWasm, checkWasmFloors } from "./wasm-budget";
 
 /** The build output folder to measure; `TRACER_DIST`, default `dist`. */
 const dist = process.env.TRACER_DIST ?? "dist";
@@ -50,6 +50,10 @@ const limits = {
 const wasm = await checkWasm(dist);
 for (const line of wasm.lines) console.log(line);
 if (wasm.failures.length > 0) throw new Error(wasm.failures.join("; "));
+/** Modules that must not ship as placeholders (wasm-budget.ts `WASM_FLOORS`, #801 U5): the roster signer. */
+const floors = await checkWasmFloors(dist);
+for (const line of floors.lines) console.log(line);
+if (floors.failures.length > 0) throw new Error(floors.failures.join("; "));
 /** Search WASM encodings are all required in the production distribution (the budget alone would accept identity). */
 const searchWasm = `${dist}/${SEARCH_WASM_PATH}`;
 await Promise.all([`${searchWasm}.gz`, `${searchWasm}.br`].map((path) => stat(path)));
