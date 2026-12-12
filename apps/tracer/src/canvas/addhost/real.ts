@@ -140,7 +140,7 @@ export function createRealProvisioning(): ProvisioningService {
         prune();
         const secret = secrets.get(reference);
         secrets.delete(reference);
-        if (!secret || secret.target !== target.id || secret.address !== target.address.value) throw new ServiceError("That sign-in expired or belongs to another host. Enter it again.");
+        if (!secret || secret.target !== target.id || secret.address !== target.address.value) throw new ServiceError("That sign-in expired or belongs to another device. Enter it again.");
         return secret.auth;
       } });
       return run;

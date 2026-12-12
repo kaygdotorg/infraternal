@@ -31,7 +31,7 @@ afterEach(() => { Object.assign(globalThis, saved); });
 const feed = () => createSetupFeed({ windowId: "w1", open: (url) => new FakeSocket(url) as unknown as WebSocket, backoff: [1, 1] });
 
 describe("createSetupFeed", () => {
-  test("subscribes with the host and window, then hands over events in order", () => {
+  test("subscribes with the device and window, then hands over events in order", () => {
     const got: SetupEvent[] = [];
     feed().subscribe(HOST, (e) => got.push(e));
     const socket = FakeSocket.all[0]!;
@@ -101,7 +101,7 @@ describe("createSetupFeed", () => {
     const quiet: string[] = [];
     feed().subscribe(HOST, () => undefined, { lost: () => quiet.push("lost") });
     FakeSocket.all[1]!.open();
-    FakeSocket.all[1]!.say({ error: "The host setup status is unavailable." });
+    FakeSocket.all[1]!.say({ error: "The device setup status is unavailable." });
     expect(quiet).toEqual(["lost"]);
   });
 

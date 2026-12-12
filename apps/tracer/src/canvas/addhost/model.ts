@@ -18,19 +18,19 @@ export type StageState = "pending" | "running" | "done" | "failed";
 
 export const STAGES: ReadonlyArray<{ id: StageId; label: string }> = [
   { id: "detect", label: "Find a way to sign in" },
-  { id: "connect", label: "Connect and check the host" },
+  { id: "connect", label: "Connect and check the device" },
   { id: "install", label: "Install the infraternal agent" },
-  { id: "enrol", label: "Connect the host to this server" },
-  { id: "session", label: "Open a terminal on the host" },
+  { id: "enrol", label: "Connect the device to this server" },
+  { id: "session", label: "Open a terminal on the device" },
 ];
 
 /** What is happening in each stage, in the words the person sees. The server's own text is never the headline. */
 export const RUNNING_TEXT: Record<StageId, string> = {
   detect: "Finding a way to sign in",
-  connect: "Checking the host",
-  install: "Installing on the host",
-  enrol: "Waiting for the host to join",
-  session: "Opening a terminal on the host",
+  connect: "Checking the device",
+  install: "Installing on the device",
+  enrol: "Waiting for the device to join",
+  session: "Opening a terminal on the device",
 };
 
 /** These host statuses report a failed Take over, including terminal or service-manager operations (#433). */
@@ -42,19 +42,19 @@ function takeoverStopped(failure: FailureDetail): boolean {
 /** One plain sentence for a failure. An unknown or missing failure gets the generic one; the raw text stays in the details. */
 export function failureLine(failure: FailureDetail | undefined): string {
   if (failure?.ssh_server === "netbird") return "This address uses NetBird SSH";
-  if (failure?.join_locally === "macos") return "Add this Mac from the host itself";
+  if (failure?.join_locally === "macos") return "Add this Mac from the Mac itself";
   switch (failure?.kind) {
-    case "unreachable": return "Couldn't reach this host";
-    case "mesh-policy": return "This server can't connect to this host";
-    case "host-key": return "Verify this host's key";
-    case "auth": return "Couldn't sign in to this host";
-    case "unsupported": return "This host can't run the infraternal agent yet";
+    case "unreachable": return "Couldn't reach this device";
+    case "mesh-policy": return "This server can't connect to this device";
+    case "host-key": return "Verify this device's key";
+    case "auth": return "Couldn't sign in to this device";
+    case "unsupported": return "This device can't run the infraternal agent yet";
     case "stale_previous_attempt": return "Leftovers from an earlier setup";
-    case "setup_running": return "Setup is already running on this host";
+    case "setup_running": return "Setup is already running on this device";
     case "retire_previous_install": return "Earlier infraternal installation";
     case "unrecognized_install": return takeoverStopped(failure) ? "Take over didn't finish" : "Already set up elsewhere";
     case "unproven_files": return "Setup found files it didn't create";
-    case "no_account": return "Couldn't find that account on this host";
+    case "no_account": return "Couldn't find that account on this device";
     case "authority_locked": return "Host connections are locked";
     case "install":
       // Manager failures use the old generic kind so cached clients remain truthful (#433).
@@ -66,7 +66,7 @@ export function failureLine(failure: FailureDetail | undefined): string {
       if (failure.missing_binary) return `The ${failure.missing_binary.architecture} static infraternal binary is unavailable. Put it at ${failure.missing_binary.path} on the server, then try again.`;
       // One short line: it heads the progress row and its failed stage, so a paragraph wrapped there in red
       // (#394). The server's full sentence is on the failure page and its Details.
-      return failure.failed_step ? SHORT_STEP_LINE[failure.failed_step] : "Setting up this host didn't finish";
+      return failure.failed_step ? SHORT_STEP_LINE[failure.failed_step] : "Setting up this device didn't finish";
     default: return "Setup didn't finish. Open Details or try again.";
   }
 }
@@ -77,7 +77,7 @@ export function failureLine(failure: FailureDetail | undefined): string {
  */
 function installSentence(failure: FailureDetail): string {
   if (failure.missing_binary || failure.failed_step === "get-arm64-binary" || failure.failed_step === "get-x86-64-binary") return failureLine(failure);
-  if (failure.failed_step === "connect") return "Connecting to the host failed.";
+  if (failure.failed_step === "connect") return "Connecting to the device failed.";
   return [failure.message, ...failure.log_tail.filter((line) => !BOUNDARY_NOTES.some((note) => line.startsWith(note)))].join(" ");
 }
 /** Details lines that only mark where a command stopped; the page never repeats them. */
@@ -87,9 +87,9 @@ const BOUNDARY_NOTES = ["Remote command returned", "The remote setup command ret
 const SHORT_STEP_LINE: Record<NonNullable<FailureDetail["failed_step"]>, string> = {
   "get-arm64-binary": "Getting the arm64 binary didn't finish",
   "get-x86-64-binary": "Getting the x86_64 binary didn't finish",
-  connect: "Connecting to the host failed.",
-  upload: "Copying to the host didn't finish",
-  install: "Installing on the host didn't finish",
+  connect: "Connecting to the device failed.",
+  upload: "Copying to the device didn't finish",
+  install: "Installing on the device didn't finish",
   join: "Joining this server didn't finish",
   start: "The infraternal agent didn't start",
   readiness: "The terminal wasn't ready yet",
@@ -198,12 +198,12 @@ export interface Guide { title: string; happened: string; next: string; fix: Fix
 export const STEP_ADVICE: Record<NonNullable<FailureDetail["failed_step"]>, string> = {
   "get-arm64-binary": "Check this server's release channel and signed arm64 binary, then try again.",
   "get-x86-64-binary": "Check this server's release channel and signed x86_64 binary, then try again.",
-  connect: "Check SSH access and the host service, then try again.",
-  upload: "Copying the infraternal agent to the host didn't finish. Try again.",
+  connect: "Check SSH access and the device service, then try again.",
+  upload: "Copying the infraternal agent to the device didn't finish. Try again.",
   install: "Installing the infraternal agent stopped partway. Try again, or open the details to see where.",
-  join: "The host couldn't join this server. Try again in a moment.",
+  join: "The device couldn't join this server. Try again in a moment.",
   start: "The infraternal agent was installed but didn't start. Try again, or open the details to see why.",
-  readiness: "The host joined, but its terminal wasn't ready yet. Try again in a moment.",
+  readiness: "The device joined, but its terminal wasn't ready yet. Try again in a moment.",
 };
 const GENERIC_ADVICE = "Try again, or open the details to see where it stopped.";
 
@@ -215,7 +215,7 @@ export function guideFor(name: string, failure: FailureDetail | undefined, canOp
   if (failure?.ssh_server === "netbird") return {
     title: `Couldn't add ${name} over SSH`,
     happened: "This address answers with NetBird's SSH server, which only accepts NetBird sign-ins.",
-    next: "Use the host's own SSH (on macOS: Remote Login) at its LAN address, or run the app or CLI on that host.",
+    next: "Use the device's own SSH (on macOS: Remote Login) at its LAN address, or run the app or CLI on that device.",
     fix: "none", tone: "danger",
   };
   if (failure?.join_locally === "macos") return {
@@ -240,13 +240,13 @@ export function guideFor(name: string, failure: FailureDetail | undefined, canOp
     case "host-key": return {
       title: `Verify ${name}'s host key`,
       happened: `${name} showed a security key this server hasn't seen before.`,
-      next: "Compare the fingerprint with the one on the host before you trust it.",
+      next: "Compare the fingerprint with the one on the device before you trust it.",
       fix: failure.fingerprints?.length ? "host-key" : "retry", tone: failure.host_key_changed || !failure.fingerprints?.length ? "danger" : "info",
     };
     case "auth": return failure.choose_method ? {
       title: `Couldn't sign in to ${name}`,
       happened: "The sign-in methods tried so far didn't get in.",
-      next: "Choose another way to sign in, or give this server's key to the host.",
+      next: "Choose another way to sign in, or give this server's key to the device.",
       fix: "choose-method", tone: "danger",
     } : {
       title: `${name} turned the sign-in down`,
@@ -256,8 +256,8 @@ export function guideFor(name: string, failure: FailureDetail | undefined, canOp
     };
     case "unsupported": return {
       title: `${name} can't run the infraternal agent yet`,
-      happened: "This host is missing something the infraternal agent needs.",
-      next: "Use a Linux host that can run the infraternal agent as a background service, then try again.",
+      happened: "This device is missing something the infraternal agent needs.",
+      next: "Use a Linux device that can run the infraternal agent as a background service, then try again.",
       fix: "none",
       tone: "danger",
     };
@@ -268,7 +268,7 @@ export function guideFor(name: string, failure: FailureDetail | undefined, canOp
         if (lock.set_aside) return {
           title: `${name}'s infraternal agent was set aside`,
           happened: "An earlier add-host set it aside and could not put it back. Nothing was deleted.",
-          next: "Put it back as it was found, then add the host again to continue.",
+          next: "Put it back as it was found, then add the device again to continue.",
           fix: "replace-stuck-install",
           tone: "info",
         };
@@ -291,8 +291,8 @@ export function guideFor(name: string, failure: FailureDetail | undefined, canOp
         if (lock.enrolled_with !== undefined) return {
           title: lock.enrolled_with ? `${name} is enrolled with another server` : `${name} has an install this server did not enroll`,
           happened: lock.live
-            ? `Its infraternal agent is running and may be connected to ${lock.enrolled_with || "the server that enrolled it"} now. Joining it here disconnects it from that server; remove it there afterwards. It joins this server as a new host with a new key, and its old infraternal agent and key are deleted once it has joined.`
-            : `${lock.enrolled_with ? `It belongs to ${lock.enrolled_with}. ` : ""}Join it to this server as a new host with a new key. Its old infraternal agent is stopped, and deleted with its key once the host has joined.`,
+            ? `Its infraternal agent is running and may be connected to ${lock.enrolled_with || "the server that enrolled it"} now. Joining it here disconnects it from that server; remove it there afterwards. It joins this server as a new device with a new key, and its old infraternal agent and key are deleted once it has joined.`
+            : `${lock.enrolled_with ? `It belongs to ${lock.enrolled_with}. ` : ""}Join it to this server as a new device with a new key. Its old infraternal agent is stopped, and deleted with its key once the device has joined.`,
           next: sessionsLine(lock),
           fix: "replace-stuck-install",
           tone: "info",
@@ -306,16 +306,16 @@ export function guideFor(name: string, failure: FailureDetail | undefined, canOp
         };
       }
       return {
-        title: "This host has leftovers from an earlier setup",
+        title: "This device has leftovers from an earlier setup",
         happened: "infraternal didn't finish setting up here before. Start fresh to remove what it left behind and continue.",
         next: "",
         fix: "start-fresh",
         tone: "info",
       };
     case "setup_running": return {
-      title: failure.setup_lock ? "Setup is running on " + failure.setup_lock.machine : "Setup is already running on this host",
+      title: failure.setup_lock ? "Setup is running on " + failure.setup_lock.machine : "Setup is already running on this device",
       happened: failure.setup_lock ? setupLockLine(failure.setup_lock, true) : failure.message,
-      next: failure.setup_lock ? "Wait for it to finish, then try again. A setup that stopped releases the lock within 4 minutes." : "Another setup for this host hasn't finished. Wait for it, or try again in a moment.",
+      next: failure.setup_lock ? "Wait for it to finish, then try again. A setup that stopped releases the lock within 4 minutes." : "Another setup for this device hasn't finished. Wait for it, or try again in a moment.",
       fix: "retry",
       tone: "info",
     };
@@ -366,7 +366,7 @@ export function guideFor(name: string, failure: FailureDetail | undefined, canOp
     // host. The card offers the same passkey unlock as the host-connections toast, then tries again.
     case "authority_locked": return {
       title: "Host connections are locked",
-      happened: "This server needs an administrator passkey to connect new hosts again.",
+      happened: "This server needs an administrator passkey to connect new devices again.",
       next: `Unlock them to carry on with ${name}.`,
       fix: "unlock", tone: "info",
     };
@@ -380,7 +380,7 @@ export function guideFor(name: string, failure: FailureDetail | undefined, canOp
       };
       return {
         title: `Setting up ${name} didn't finish`,
-        happened: failure.failed_step ? installSentence(failure) : "Setup stopped before this host was ready.",
+        happened: failure.failed_step ? installSentence(failure) : "Setup stopped before this device was ready.",
         next: failure.missing_binary ? "Add the file on the server, then try again." : failure.failed_step ? STEP_ADVICE[failure.failed_step] : GENERIC_ADVICE,
         fix: "retry", tone: "danger",
       };
@@ -494,13 +494,22 @@ export function parseSshConfig(text: string): string[] {
 /** True when the text looks like ssh_config rather than a host name. */
 export const looksLikeSshConfig = (text: string): boolean => /^\s*Host\s+\S/im.test(text);
 
+/**
+ * Text for comparing the page's own sentences with the server's. The page says "device" (D469 as amended, #955) while the
+ * server's setup messages still say "host", so a server sentence that repeats the page differs only in that word; both
+ * words compare alike here so the repeat is still dropped. Never shown.
+ */
+function sameWords(text: string): string {
+  return text.replace(/\bhost(s?)\b/g, "device$1");
+}
+
 /** Details retain diagnostic evidence once, excluding sentences already displayed in the failure card. */
 export function failureDiagnostics(failure: FailureDetail | undefined, guide: Guide): string[] {
   // The server's sentence for a duplicate says what the page already says; there is nothing more to show.
   if (!failure || failure.already_added) return [];
-  const visible = `${guide.happened} ${guide.next}`;
+  const visible = sameWords(`${guide.happened} ${guide.next}`);
   const evidence = [failure.kind !== "stale_previous_attempt" ? failure.message : "", ...failure.log_tail];
-  return [...new Set(evidence.filter((line) => line && !visible.includes(line) && !BOUNDARY_NOTES.some((note) => line.startsWith(note))))];
+  return [...new Set(evidence.filter((line) => line && !visible.includes(sameWords(line)) && !BOUNDARY_NOTES.some((note) => line.startsWith(note))))];
 }
 
 /** Reuse the opening-time formatter across the terminal list without charging every row its own setup. */

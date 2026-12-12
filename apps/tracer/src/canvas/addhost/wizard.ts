@@ -44,11 +44,11 @@ import { EASE_OUT } from "../../../../../packages/ui/src/motion";
 
 /** Trusted bootstrap boundaries use plain labels in the existing details disclosure. */
 const FAILED_STEP_LABELS: Record<NonNullable<FailureDetail["failed_step"]>, string> = {
-  connect: "connecting to the host",
+  connect: "connecting to the device",
   // Plain names first; the processor architecture stays as quiet secondary text, where it helps to pick the right file.
   "get-arm64-binary": "downloading infraternal (arm64)", "get-x86-64-binary": "downloading infraternal (x86_64)",
-  upload: "copying infraternal to the host", install: "installing infraternal on the host",
-  join: "connecting the host to this server", start: "starting infraternal on the host", readiness: "checking that the terminal opens",
+  upload: "copying infraternal to the device", install: "installing infraternal on the device",
+  join: "connecting the device to this server", start: "starting infraternal on the device", readiness: "checking that the terminal opens",
 };
 const SOURCE_LABELS: Record<HostSource, string> = { netbird: "NetBird", tailscale: "Tailscale", "known-hosts": "Known hosts", "ssh-config": "SSH config", "already-added": "Added" };
 const reducedMotion = (): boolean => matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -230,6 +230,7 @@ export class Wizard {
   }
 
   // ── Discovery data ─────────────────────────────────────────────────────────
+  /** Asks the service for the devices it can find from each source it reads (see SOURCE_LABELS) and redraws the list as it loads or fails. */
   private async loadDiscovery(): Promise<void> {
     this.discovery = { state: "loading", message: "" };
     this.refreshDiscoveryList();
@@ -239,7 +240,7 @@ export class Wizard {
       // A token typed while the list was loading names a host only now: it chips at once, as it would have.
       this.chips?.recheck();
     } catch (error: unknown) {
-      this.discovery = { state: "failed", message: error instanceof ServiceError ? error.message : "Hosts couldn't be listed." };
+      this.discovery = { state: "failed", message: error instanceof ServiceError ? error.message : "Devices couldn't be listed." };
     }
     if (!this.alive) return;
     this.refreshDiscoveryList();
@@ -353,7 +354,7 @@ export class Wizard {
    */
   private otherWaysLine(platform?: "macos"): string {
     const href = escapeHtml(webInstallWizardUrl(location.origin, { channel: releaseChannel(), platform }));
-    return `<p class="ah-other-ways" data-ah-other-ways>Other ways: run the app or CLI on that host, or use the <a class="ah-link" href="${href}" target="_blank" rel="noopener noreferrer" data-ah-web-wizard>web install wizard</a>.</p>`;
+    return `<p class="ah-other-ways" data-ah-other-ways>Other ways: run the app or CLI on that device, or use the <a class="ah-link" href="${href}" target="_blank" rel="noopener noreferrer" data-ah-web-wizard>web install wizard</a>.</p>`;
   }
 
   /** Offer SSH discovery and a quiet pointer to other ways from the first card. */
@@ -449,12 +450,12 @@ export class Wizard {
     const list = page.querySelector<HTMLElement>(".ah-list")!;
     const rows = this.listed();
     let note = "";
-    if (this.discovery.state === "loading") note = `<p class="ah-note ah-loading" role="status"><span class="ah-spin"></span><span>Looking for hosts…</span></p>`;
+    if (this.discovery.state === "loading") note = `<p class="ah-note ah-loading" role="status"><span class="ah-spin"></span><span>Looking for devices…</span></p>`;
     else if (this.discovery.state === "failed") note = `<p class="ah-note ah-load-error" role="alert">${svg(ICON.warning)}<span>${escapeHtml(this.discovery.message)}</span><button class="ah-link" type="button" data-ah="reload">Try again</button></p>`;
     else if (!rows.length) note = `<p class="ah-note ah-empty">${svg(ICON.servers)}<span>No hosts found yet. Type one above, or paste your SSH config.</span></p>`;
     list.innerHTML = `${rows.map(({ entry, added }) => this.rowOf(entry, added)).join("")}
       ${note}
-      <p class="ah-none" hidden>No host matches.</p>`;
+      <p class="ah-none" hidden>No device matches.</p>`;
     const spin = list.querySelector<HTMLElement>(".ah-spin");
     if (spin) spin.replaceWith(createSpinner());
     this.ticks = new Map();
@@ -545,11 +546,11 @@ export class Wizard {
   private renderRoot(page: HTMLElement): void {
     const roots = this.rootCandidates();
     const directRoot = roots.some((entry) => entry.user === "root");
-    const subject = roots.length === 1 ? roots[0]!.label : `${roots.length} hosts`;
+    const subject = roots.length === 1 ? roots[0]!.label : `${roots.length} devices`;
     const names = roots.length <= 3 ? roots.map((entry) => entry.label).join(", ") : `${roots.slice(0, 2).map((entry) => entry.label).join(", ")} and ${roots.length - 2} more`;
     page.innerHTML = `${this.hero(ICON.shield)}<h1 class="ah-title">Install as root on ${escapeHtml(subject)}?</h1>
-      <p class="ah-lede">${directRoot ? `${roots.length === 1 ? "This host uses" : "These hosts use"} a root SSH login. Installing as root needs your explicit consent.` : `${escapeHtml(names)} ${roots.length > 1 ? "allow" : "allows"} admin commands without a password. That alone doesn't mean you want root.`}</p>
-      <p class="ah-text">A root infraternal agent can manage packages, services and containers, and can read every file on the host. ${directRoot ? "To install as a user, go Back and change the SSH sign-in user." : "You can also install as a user now and switch to root later."}</p>
+      <p class="ah-lede">${directRoot ? `${roots.length === 1 ? "This device uses" : "These devices use"} a root SSH login. Installing as root needs your explicit consent.` : `${escapeHtml(names)} ${roots.length > 1 ? "allow" : "allows"} admin commands without a password. That alone doesn't mean you want root.`}</p>
+      <p class="ah-text">A root infraternal agent can manage packages, services and containers, and can read every file on the device. ${directRoot ? "To install as a user, go Back and change the SSH sign-in user." : "You can also install as a user now and switch to root later."}</p>
       <label class="ah-consent check"><input type="checkbox" data-consent /><span>I trust infraternal with root on ${escapeHtml(subject)}</span></label>`;
     for (const input of page.querySelectorAll<HTMLInputElement>(".ah-consent input")) springCheckbox(input);
     this.setFoot(`<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back"><span>Back</span></button>${directRoot ? "" : '<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="as-user"><span>Install as user</span></button>'}<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="as-root" disabled>${svg(ICON.shieldCheck)}<span>Install as root</span></button>`);
@@ -601,8 +602,8 @@ export class Wizard {
    */
   private renderAuthority(page: HTMLElement): void {
     page.innerHTML = `${this.hero(ICON.shield)}<h1 class="ah-title">${this.authorityInitialized ? "Unlock" : "Set up"} host connections</h1>
-      <p class="ah-lede">Confirm with your administrator passkey to let this server connect to your hosts.</p>
-      <p class="ah-text">Your account key never leaves this browser. Each host's access lasts seven days and renews on its own.</p>`;
+      <p class="ah-lede">Confirm with your administrator passkey to let this server connect to your devices.</p>
+      <p class="ah-text">Your account key never leaves this browser. Each device's access lasts seven days and renews on its own.</p>`;
     this.setFoot(`<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back"><span>Back</span></button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="unlock-authority">${svg(ICON.shieldCheck)}<span>Confirm with passkey</span></button>`);
   }
 
@@ -798,9 +799,10 @@ export class Wizard {
   }
 
   // ── Progress: every host, every stage ──────────────────────────────────────
+  /** Draws the progress page: one row per device being added, each with its stages, opened when only one is added. */
   private renderProgress(page: HTMLElement): void {
     const one = this.jobs.length === 1;
-    page.innerHTML = `${this.hero(ICON.rocket)}<h1 class="ah-title">${one ? `Adding ${escapeHtml(this.jobs[0]!.entry.label)}` : `Adding ${this.jobs.length} hosts`}</h1>
+    page.innerHTML = `${this.hero(ICON.rocket)}<h1 class="ah-title">${one ? `Adding ${escapeHtml(this.jobs[0]!.entry.label)}` : `Adding ${this.jobs.length} devices`}</h1>
       <p class="ah-lede ah-summary" aria-live="polite"></p>
       <ol class="ah-jobs">${this.jobs.map((job) => `<li class="ah-run" data-job="${escapeHtml(job.target)}" data-open="${one}">
         <div class="ah-run-head">
@@ -879,6 +881,7 @@ export class Wizard {
     if (state === "failed" && !row.dataset.touched) { row.dataset.open = "true"; row.querySelector(".ah-run-toggle")?.setAttribute("aria-expanded", "true"); }
   }
 
+  /** Writes the one-line summary over the progress rows: how many devices are done, failed, waiting on a key check or still running. */
   private summarise(page: HTMLElement | undefined = this.current): void {
     const summary = page?.querySelector<HTMLElement>(".ah-summary");
     if (!summary) return;
@@ -887,7 +890,7 @@ export class Wizard {
     const asking = this.jobs.filter((job) => awaitingKey(job.view)).length;
     const running = this.jobs.length - done - failed - asking;
     summary.textContent = this.jobs.length === 1
-      ? (running ? "Working out how to sign in, then installing." : asking ? "Check this host's key to continue." : done ? "Ready. The host is in your sidebar." : "This host needs attention.")
+      ? (running ? "Working out how to sign in, then installing." : asking ? "Check this device's key to continue." : done ? "Ready. The device is in your sidebar." : "This device needs attention.")
       : `${done} of ${this.jobs.length} ready${failed ? `, ${failed} ${failed === 1 ? "needs" : "need"} attention` : ""}${asking ? `, ${asking} ${asking === 1 ? "needs" : "need"} a key check` : ""}${running ? "" : "."}`;
   }
 
@@ -981,7 +984,7 @@ export class Wizard {
     if (replaceStuck) {
       const label = this.foot.querySelector<HTMLElement>('[data-ah="start-fresh"] span');
       const lock = job.view.failure?.setup_lock;
-      if (label) label.textContent = lock?.set_aside ? "Put it back" : lock?.enrolled_with !== undefined ? lock.live ? "Disconnect and join here" : "Join as a new host" : "Replace the stuck install";
+      if (label) label.textContent = lock?.set_aside ? "Put it back" : lock?.enrolled_with !== undefined ? lock.live ? "Disconnect and join here" : "Join as a new device" : "Replace the stuck install";
     }
   }
 
@@ -1026,9 +1029,9 @@ export class Wizard {
     const moved = !changed && !!print && !!job.seenKey && job.seenKey !== print;
     // A new key is an ordinary question (neutral icon). A changed pin, or a key that differs from the one already shown, is a warning (TASTE: the icon matches the news).
     page.innerHTML = `${changed || moved ? this.hero(ICON.warning, "danger") : this.hero(ICON.fingerprint)}<h1 class="ah-title">Check ${escapeHtml(this.nameWithPort(job.entry))}'s key</h1>
-      <p class="ah-lede">${changed ? "Warning: this host's trusted key changed. Replace it only after you verify the new fingerprint on the host." : moved ? "Warning: this host's key changed since you last saw it. Compare this new fingerprint with the host before trusting it." : "Compare this fingerprint with the one on the host before trusting it."}</p>
+      <p class="ah-lede">${changed ? "Warning: this device's trusted key changed. Replace it only after you verify the new fingerprint on the device." : moved ? "Warning: this device's key changed since you last saw it. Compare this new fingerprint with the device before trusting it." : "Compare this fingerprint with the one on the device before trusting it."}</p>
       <div class="ah-keyblock" data-kv></div>
-      <p class="ah-text">${key.command ? `On the host, run <span class="ah-code">${escapeHtml(key.command)}</span> and compare.` : "Ask the host's owner to verify this fingerprint through a trusted connection."}</p>${this.detailsBlock(job)}`;
+      <p class="ah-text">${key.command ? `On the device, run <span class="ah-code">${escapeHtml(key.command)}</span> and compare.` : "Ask the device's owner to verify this fingerprint through a trusted connection."}</p>${this.detailsBlock(job)}`;
     const list = createKeyValueList("Host key fingerprint");
     // The fingerprint and the key's type are two rows; the type row shows only when the type is known (no middle dots: TASTE).
     list.set(print ? [{ key: "Host key", value: print }, ...(key.command ? [{ key: "Key type", value: key.label }] : [])] : []);
@@ -1052,7 +1055,7 @@ export class Wizard {
       <p class="ah-lede">${this.chooseLede ? escapeHtml(this.chooseLede) : `${escapeHtml(guideFor(job.entry.label, job.view.failure).happened)} Choose how to sign in.`}</p>
       <form class="ah-method-form" data-ah-method-form novalidate><button type="submit" hidden tabindex="-1" aria-hidden="true"></button>
       <div class="ah-options" role="radiogroup" aria-label="How to sign in">
-        ${this.serverKey ? option("server", "Use this server's key", "SSH public key in ~/.ssh/authorized_keys. Add it to the host, then try again.") + reveal("server", `<div class="ah-keyblock" data-kv="server"></div><p class="ah-text">Add this line to <span class="ah-code">~/.ssh/authorized_keys</span> on ${name}, then choose Try again.${this.serverKey.locked ? " The server's key is locked until an administrator unlocks it with a passkey." : ""}</p>`) : ""}
+        ${this.serverKey ? option("server", "Use this server's key", "SSH public key in ~/.ssh/authorized_keys. Add it to the device, then try again.") + reveal("server", `<div class="ah-keyblock" data-kv="server"></div><p class="ah-text">Add this line to <span class="ah-code">~/.ssh/authorized_keys</span> on ${name}, then choose Try again.${this.serverKey.locked ? " The server's key is locked until an administrator unlocks it with a passkey." : ""}</p>`) : ""}
         ${this.savedKey ? option("saved", `Use ${escapeHtml(this.savedKey.label)}`, "Your saved key, used for this connection only.") : ""}
         ${option("key", "Use a key from your computer", "SSH private key. Sent once for this connection, not stored.")}
         ${reveal("key", `<textarea class="ah-secret" data-secret="key" rows="4" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" aria-label="Private key" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" tabindex="-1"></textarea>
@@ -1185,7 +1188,7 @@ export class Wizard {
       const failed = this.jobs.length - done.length;
       this.deps.toast.show({
         ...(failed ? { tone: "error" as const } : {}),
-        message: failed ? `${done.length} ${done.length === 1 ? "host is" : "hosts are"} ready. ${failed} didn't finish.` : done.length > 1 ? `${done.length} hosts are ready` : `${done[0]!.entry.label} is ready`,
+        message: failed ? `${done.length} ${done.length === 1 ? "device is" : "devices are"} ready. ${failed} didn't finish.` : done.length > 1 ? `${done.length} devices are ready` : `${done[0]!.entry.label} is ready`,
       });
     });
   }
@@ -1195,7 +1198,7 @@ export class Wizard {
     const running = this.jobs.some((job) => job.view.state === "pending" || job.view.state === "running");
     if (!running) { this.dismiss(); return; }
     // Cancellation asks for rollback; losing SSH can leave cleanup pending.
-    this.setFoot(`<span class="ah-count">Closing stops installation and asks the server to undo this attempt. Cleanup can remain pending if the host is unavailable.</span><button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="keep"><span>Keep installing</span></button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="cancel-install"><span>Stop installing</span></button>`);
+    this.setFoot(`<span class="ah-count">Closing stops installation and asks the server to undo this attempt. Cleanup can remain pending if the device is unavailable.</span><button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="keep"><span>Keep installing</span></button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="cancel-install"><span>Stop installing</span></button>`);
   }
 
   /** Closes the card and runs `after` once it is gone: at once after a key, with a short fade after a pointer (#427). */
