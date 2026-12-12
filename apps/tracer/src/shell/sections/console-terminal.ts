@@ -95,6 +95,8 @@ export function mountTerminal(services: TerminalServices, view: TerminalMount): 
   button.className = "ui-button";
   let next: (() => void) | undefined;
   let shownReason: string | undefined;
+  /** The "Can't reach" words the watchdog last showed, so that its clear never removes another notice. */
+  let unreachableText: string | undefined;
   let adopted = view.sessionId;
   let releaseMembership: (() => void) | undefined;
   let disposed = false;
@@ -174,7 +176,13 @@ export function mountTerminal(services: TerminalServices, view: TerminalMount): 
       else if (status < 0) message("This session stopped unexpectedly.", "new-shell");
     },
     refused(text, action) { message(text, action); return true; },
-    unreachable(text) { message(text, text ? "retry" : undefined); },
+    // The watchdog's clear takes down only its own words: by then the notice may say something newer, such as the ended
+    // state the inventory painted, which must stay (#909).
+    unreachable(text) {
+      if (text !== undefined) { unreachableText = text; message(text, "retry"); return; }
+      if (unreachableText !== undefined && shownReason === unreachableText) message(undefined);
+      unreachableText = undefined;
+    },
   });
   /**
    * Enter on an ended window starts the new shell, as its button does (#907): typing has nowhere else to go, and a
