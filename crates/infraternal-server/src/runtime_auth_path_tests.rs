@@ -154,8 +154,10 @@ async fn encoded_strict_auth_paths_are_refused_before_any_handler() {
             refused += 1;
         }
     }
-    // Top the burst up past the Browser lane's budget, whatever the spelling loop sent.
-    for _ in refused..=BROWSER_LANE_PER_MINUTE {
+    // Top the burst up past the Browser lane's budget, whatever the spelling loop sent: one more
+    // than the lane holds. A `while` on the counter itself, because a range built from it would
+    // be fixed at the loop's start while the body still counts.
+    while refused <= BROWSER_LANE_PER_MINUTE {
         let (status, body) = post(&app, "/auth/device%2Dstart", source, &sign_in_start()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["code"], AUTH_PATH_ENCODED);
