@@ -113,11 +113,12 @@ export function platformOf(name: string | undefined): HostPlatform {
   return "unknown";
 }
 
-function statusOf(host: DiscoveredHost): { label: string; tone: "ok" | "warn" | "off" | "none"; icon: string } {
+/** The status line of one discovered device in the list: its words, tone and mark. */
+export function statusOf(host: DiscoveredHost): { label: string; tone: "ok" | "warn" | "off" | "none"; icon: string } {
   if (host.alreadyAdded) return { label: "Added", tone: "none", icon: ICON.added };
-  if (host.reach === "ready") return { label: "Reached the host", tone: "ok", icon: ICON.ready };
-  if (host.reach === "mesh-policy") return { label: "Your network rules block this host", tone: "warn", icon: ICON.blocked };
-  if (host.reach === "unreachable") return { label: "This host isn't answering", tone: "off", icon: ICON.silent };
+  if (host.reach === "ready") return { label: "Reached the device", tone: "ok", icon: ICON.ready };
+  if (host.reach === "mesh-policy") return { label: "Your network rules block this device", tone: "warn", icon: ICON.blocked };
+  if (host.reach === "unreachable") return { label: "This device isn't answering", tone: "off", icon: ICON.silent };
   return { label: "", tone: "none", icon: ICON.pending };
 }
 
@@ -358,15 +359,15 @@ export class Wizard {
   /** Offer SSH discovery and a quiet pointer to other ways from the first card. */
   private renderDiscovery(page: HTMLElement): void {
     page.innerHTML = `<h1 class="ah-title">Add devices</h1>
-      <p class="ah-lede">Pick a host, type <span class="ah-code">user@host</span>, or paste your SSH config. We won't sign in to anything until you continue.</p>
+      <p class="ah-lede">Pick a device, type <span class="ah-code">user@host</span>, or paste your SSH config. We won't sign in to anything until you continue.</p>
       <div class="ah-field">${svg(ICON.servers, "ah-field-icon")}</div>
       <p class="ah-hint" id="ah-host-hint">Type user@host, or user@host:2222 for another port</p>
-      <h2 class="ui-kv-group">Hosts</h2>
-      <div class="ah-list ui-row-card" role="group" aria-label="Hosts"></div>
+      <h2 class="ui-kv-group">Devices</h2>
+      <div class="ah-list ui-row-card" role="group" aria-label="Devices"></div>
       ${this.otherWaysLine()}`;
     this.token = "";
     this.chips = mountChipInput(page.querySelector<HTMLElement>(".ah-field")!, {
-      label: "Hosts to add",
+      label: "Devices to add",
       placeholder: "Find or type user@host",
       resolve: (token, delimited) => this.resolve(token, delimited),
       onChange: (chips) => this.syncSelection(chips),
@@ -500,7 +501,7 @@ export class Wizard {
     const count = this.foot.querySelector<HTMLElement>(".ah-count");
     const primary = this.foot.querySelector<HTMLButtonElement>("[data-ah='continue']");
     const total = this.selected.length + (this.pendingReady() ? 1 : 0);
-    if (count) count.textContent = total === 0 ? "" : `${total} ${total === 1 ? "host" : "hosts"}`;
+    if (count) count.textContent = total === 0 ? "" : `${total} ${total === 1 ? "device" : "devices"}`;
     if (primary) primary.disabled = total === 0;
   }
 

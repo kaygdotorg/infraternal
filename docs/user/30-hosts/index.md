@@ -1,8 +1,8 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<!-- Role: the overview of the "Hosts" section, published at /docs/hosts/ (D317). One screen: what the section is, where its pages are, and a Planned callout for what is not built. The build adds the list of the section's pages under this text. -->
-# Hosts
+<!-- Role: the overview of the "Devices" section, published at /docs/hosts/ (D317; named Devices by D469 as amended 2026-12-11, #955; the address stays). One screen: what the section is, where its pages are, and a Planned callout for what is not built. The build adds the list of the section's pages under this text. -->
+# Devices
 
-A host is a computer that runs the infraternal agent, the program that lets Infraternal open terminals on it.
+A device is a computer that runs the infraternal agent, the program that lets Infraternal open terminals on it.
 
 ## What is here
 
