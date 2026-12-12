@@ -28,8 +28,9 @@ export interface LiveSecretsDeps {
   readonly call: CallAction;
   hosts(): readonly string[];
   /**
-   * Where the Secrets windows report each real press or key inside them (`reportUses` in `secrets.on-demand.ts`): the uses
-   * that keep the idle lock from locking. The product page makes one EventTarget and hands it to both the shell and here.
+   * Where the Secrets windows report each real press, key or entered text inside them (`reportUses` in
+   * `secrets.on-demand.ts`): the uses that keep the idle lock from locking. The product page makes one EventTarget and
+   * hands it to both the shell and here.
    */
   readonly activity: IdleLockPage["activity"];
   /**

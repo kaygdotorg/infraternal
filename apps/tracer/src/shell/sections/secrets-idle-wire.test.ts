@@ -310,3 +310,253 @@ test("stopping cancels the bound on a pending reading", async () => {
   expect(source.state.locks).toBe(0);
   expect(tab.timers.filter((timer) => timer.live)).toEqual([]);
 });
+
+/**
+ * Wraps `target` so the test can count the listeners added to it and not yet removed, per event type; a listener left
+ * behind after stopping would keep reading the store for a page that has let go of Secrets.
+ */
+function countListeners<T extends EventTarget>(target: T): T & { live(): number } {
+  const live = new Map<string, Set<EventListenerOrEventListenerObject>>();
+  const add = target.addEventListener.bind(target);
+  const remove = target.removeEventListener.bind(target);
+  return Object.assign(target, {
+    addEventListener(type: string, listener: EventListenerOrEventListenerObject | null, options?: AddEventListenerOptions | boolean) {
+      if (listener) live.set(type, (live.get(type) ?? new Set()).add(listener));
+      add(type, listener, options);
+    },
+    removeEventListener(type: string, listener: EventListenerOrEventListenerObject | null, options?: EventListenerOptions | boolean) {
+      if (listener) live.get(type)?.delete(listener);
+      remove(type, listener, options);
+    },
+    live: () => [...live.values()].reduce((sum, set) => sum + set.size, 0),
+  });
+}
+
+/** The three ways a person comes back to a tab, each as the page would fire it. */
+const RETURNS: readonly (readonly [string, (tab: ReturnType<typeof fakeTab>) => void])[] = [
+  ["focus", (tab) => { tab.page.window.dispatchEvent(new Event("focus")); }],
+  ["pageshow", (tab) => { tab.page.window.dispatchEvent(new Event("pageshow")); }],
+  ["visible", (tab) => {
+    tab.page.document.visibilityState = "hidden";
+    tab.page.document.dispatchEvent(new Event("visibilitychange"));
+    tab.page.document.visibilityState = "visible";
+    tab.page.document.dispatchEvent(new Event("visibilitychange"));
+  }],
+];
+
+test("a tightening no announcement reached is read on coming back to the tab, and locks an open hold at once", async () => {
+  for (const [name, comeBack] of RETURNS) {
+    const { tab, source, store, stop } = await wired("relaxed");
+    source.unlock();
+    tab.pass(5 * MINUTE);
+    // Another tab moved to Careful and its message never reached this one.
+    store.store.preset = "careful";
+    const before = store.store.reads;
+    comeBack(tab);
+    await flush();
+    // Two readings: the return's, which locked, then the one every lock asks for.
+    expect({ name, status: source.status(), locks: source.state.locks, reads: store.store.reads - before })
+      .toEqual({ name, status: "locked", locks: 1, reads: 2 });
+    stop();
+  }
+});
+
+test("a hidden page's visibilitychange and focus do not read the preset; only a visible return does", async () => {
+  const { tab, store, stop } = await wired("relaxed");
+  const before = store.store.reads;
+  tab.page.document.visibilityState = "hidden";
+  tab.page.document.dispatchEvent(new Event("visibilitychange"));
+  tab.page.window.dispatchEvent(new Event("focus"));
+  await flush();
+  expect(store.store.reads).toBe(before);
+  stop();
+});
+
+test("a looser answer on coming back keeps the open hold to the window it was opened with", async () => {
+  for (const [name, comeBack] of RETURNS) {
+    const { tab, source, store, stop } = await wired("careful");
+    source.unlock();
+    store.store.preset = "relaxed";
+    comeBack(tab);
+    await flush();
+    expect({ name, status: source.status() }).toEqual({ name, status: "ready" });
+    tab.pass(2 * MINUTE);
+    expect({ name, status: source.status() }).toEqual({ name, status: "locked" });
+    stop();
+  }
+});
+
+test("a burst of returns merges into one more reading, and the answer in flight before it is dropped", async () => {
+  const tab = fakeTab();
+  const source = fakeSource();
+  /** Each read waits here until the test answers it, so the test decides when each answer comes. */
+  const answers: ((preset: UnlockPreset) => void)[] = [];
+  const read = (): Promise<PresetReading> => new Promise((resolve) => { answers.push((preset) => resolve({ preset })); });
+  const stop = wireIdleLock(source, { page: tab.page, read, onChange: () => () => undefined, clocks: tab.clocks, schedule: tab.schedule });
+  answers[0]!("relaxed");
+  await flush();
+  source.unlock();
+  for (const [, comeBack] of RETURNS) comeBack(tab);
+  // focus started a reading; pageshow and the visible return found it in flight and only asked for one more after it.
+  expect(answers.length).toBe(2);
+  // The reading in flight answers Relaxed. It was asked before the later returns, so it is dropped and one more starts.
+  answers[1]!("relaxed");
+  await flush();
+  expect(answers.length).toBe(3);
+  expect(source.status()).toBe("ready");
+  // That last one answers Careful, the store as it stands after the newest ask, and it locks.
+  answers[2]!("careful");
+  await flush();
+  expect(source.status()).toBe("locked");
+  stop();
+});
+
+test("a dropped answer is never applied, so it cannot make the next one look like a tightening", async () => {
+  const tab = fakeTab();
+  const source = fakeSource();
+  const answers: ((preset: UnlockPreset) => void)[] = [];
+  const read = (): Promise<PresetReading> => new Promise((resolve) => { answers.push((preset) => resolve({ preset })); });
+  const stop = wireIdleLock(source, { page: tab.page, read, onChange: () => () => undefined, clocks: tab.clocks, schedule: tab.schedule });
+  answers[0]!("careful");
+  await flush();
+  source.unlock();
+  tab.page.window.dispatchEvent(new Event("focus"));
+  tab.page.window.dispatchEvent(new Event("pageshow"));
+  // A stale Relaxed in flight, then Careful again: Careful never left, so nothing tightened and Secrets stay open.
+  answers[1]!("relaxed");
+  await flush();
+  answers[2]!("careful");
+  await flush();
+  expect(source.status()).toBe("ready");
+  expect(source.state.locks).toBe(0);
+  stop();
+});
+
+/** A wire whose every read waits until the test answers it by index, so a read can be left hanging for ever. */
+function heldReads() {
+  const tab = fakeTab();
+  const source = fakeSource();
+  const answers: ((preset: UnlockPreset) => void)[] = [];
+  const read = (): Promise<PresetReading> => new Promise((resolve) => { answers.push((preset) => resolve({ preset })); });
+  const stop = wireIdleLock(source, { page: tab.page, read, onChange: () => () => undefined, clocks: tab.clocks, schedule: tab.schedule });
+  return { tab, source, answers, stop };
+}
+
+test("a read that never answers is given up on at the bound, so a store that recovers is read again", async () => {
+  const { tab, source, answers, stop } = heldReads();
+  answers[0]!("relaxed");
+  await flush();
+  tab.page.window.dispatchEvent(new Event("focus"));
+  expect(answers.length).toBe(2);
+  // That read never answers. Careful's window later the bound applies Careful and lets go of it.
+  tab.pass(2 * MINUTE);
+  // The store has recovered: the next return starts a fresh read instead of waiting behind the hung one.
+  tab.page.window.dispatchEvent(new Event("focus"));
+  expect(answers.length).toBe(3);
+  answers[2]!("relaxed");
+  await flush();
+  // The hung read finally answers, stale; it must not be applied.
+  answers[1]!("careful");
+  await flush();
+  source.unlock();
+  tab.pass(59 * MINUTE);
+  expect(source.status()).toBe("ready");
+  stop();
+});
+
+test("a read given up on at the bound is ignored when it answers late, even with no read after it", async () => {
+  const { tab, source, answers, stop } = heldReads();
+  answers[0]!("relaxed");
+  await flush();
+  tab.page.window.dispatchEvent(new Event("focus"));
+  tab.pass(2 * MINUTE);
+  // No ask since the bound; the old read now says Relaxed, from a store read more than Careful's window ago.
+  answers[1]!("relaxed");
+  await flush();
+  source.unlock();
+  tab.pass(2 * MINUTE);
+  expect(source.status()).toBe("locked");
+  stop();
+});
+
+test("an ask waiting behind a hung read starts a fresh read as soon as the bound gives up on it", async () => {
+  const { tab, answers, stop } = heldReads();
+  answers[0]!("relaxed");
+  await flush();
+  tab.page.window.dispatchEvent(new Event("focus"));
+  tab.page.window.dispatchEvent(new Event("pageshow"));
+  expect(answers.length).toBe(2);
+  tab.pass(2 * MINUTE);
+  expect(answers.length).toBe(3);
+  stop();
+});
+
+test("a hold open when the bound gives up locks, and the lock's own read applies the recovered store", async () => {
+  const { tab, source, answers, stop } = heldReads();
+  answers[0]!("relaxed");
+  await flush();
+  source.unlock();
+  tab.page.window.dispatchEvent(new Event("focus"));
+  tab.pass(2 * MINUTE);
+  expect(source.status()).toBe("locked");
+  // The lock asked for a fresh read; the store answers Relaxed, and the late Careful of the hung read is ignored.
+  expect(answers.length).toBe(3);
+  answers[2]!("relaxed");
+  await flush();
+  answers[1]!("careful");
+  await flush();
+  source.unlock();
+  tab.pass(59 * MINUTE);
+  expect(source.status()).toBe("ready");
+  stop();
+});
+
+test("a hung store holds one reading, however often the person comes back, and the bound still applies", async () => {
+  const { tab, source, store, stop } = await wired("relaxed");
+  source.unlock();
+  store.store.hang = true;
+  const before = store.store.reads;
+  for (let visit = 0; visit < 10; visit += 1) {
+    tab.page.window.dispatchEvent(new Event("focus"));
+    await flush();
+    tab.pass(10_000);
+  }
+  expect(store.store.reads - before).toBe(1);
+  // Ten returns took 100 s; Careful's window runs from the first, so the hold is gone 120 s after it.
+  expect(source.status()).toBe("ready");
+  tab.pass(20_000);
+  expect(source.status()).toBe("locked");
+  stop();
+});
+
+test("returns to the tab every minute do not restart the bound on a hung preset reading", async () => {
+  const { tab, source, store, stop } = await wired("relaxed");
+  source.unlock();
+  store.store.hang = true;
+  for (let minute = 0; minute < 3 && source.status() === "ready"; minute += 1) {
+    tab.page.window.dispatchEvent(new Event("focus"));
+    await flush();
+    tab.pass(MINUTE);
+  }
+  // Careful's window counts from the first unanswered reading, so the hold is gone by two minutes, not three.
+  expect(source.status()).toBe("locked");
+  expect(tab.now.mono - 4_321.25).toBe(2 * MINUTE);
+  stop();
+});
+
+test("stopping removes every listener on the page and reads nothing on a later return", async () => {
+  const tab = fakeTab();
+  const page = { activity: countListeners(tab.page.activity), document: countListeners(tab.page.document), window: countListeners(tab.page.window) };
+  const source = fakeSource();
+  const store = fakeStore("relaxed");
+  const stop = wireIdleLock(source, { page, read: store.read, onChange: store.onChange, clocks: tab.clocks, schedule: tab.schedule });
+  await flush();
+  expect(page.window.live()).toBeGreaterThan(0);
+  stop();
+  expect({ activity: page.activity.live(), document: page.document.live(), window: page.window.live() })
+    .toEqual({ activity: 0, document: 0, window: 0 });
+  const before = store.store.reads;
+  for (const [, comeBack] of RETURNS) comeBack(tab);
+  await flush();
+  expect(store.store.reads).toBe(before);
+});
