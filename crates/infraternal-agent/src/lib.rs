@@ -56,6 +56,15 @@ mod durable_tests;
 pub mod exec_label;
 /// The host OS named in the infraternal agent's link Hello, and the server's reader for it.
 pub mod host_os;
+/// Host roles from the signed roster: checks, signed reports and statuses, the apply loop (#801).
+#[cfg(all(feature = "remote", target_os = "linux"))]
+pub mod host_roles;
+/// This host's own verified roster: anchor, pin store, reconnect sync (U5 S3, #801).
+#[cfg(all(feature = "remote", target_os = "linux"))]
+pub mod host_roster;
+/// Linux mesh and roster identity rotation, queued until the keeper can order it.
+#[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
+mod host_rotation;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod lifecycle;
 mod login_auth;

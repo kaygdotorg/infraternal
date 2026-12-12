@@ -8,6 +8,11 @@
 //! 2. the proposal goes to the roster keeper, which checks it against the
 //!    head and countersigns it ([`crate::keeper`]);
 //! 3. peers verify the ordered change with [`crate::Verifier::offer`].
+//!
+//! A person signs the same way through [`propose_as_person`]. A host
+//! rotating its own keys signs with its current identity key through
+//! [`propose_rotation`]; tags are set with [`propose_host_tags`] (admin) or
+//! [`propose_host_tags_as_person`] (owner, plain tags only).
 
 use crate::admin::{AdminSigner, SignError};
 use crate::error::RosterError;
@@ -18,6 +23,7 @@ use crate::object::{
 };
 use crate::person::PersonSigner;
 use crate::record::{AdminRecord, CompositeKey, Delegation, MachineRecord, Role};
+use crate::roles::{HostKeyRotation, SetHostTags};
 use crate::state::RosterState;
 
 /// A service key held by the process that runs a role (keeper, permit
@@ -160,19 +166,13 @@ impl GenesisBuilder {
         self.state.check_invariants()
     }
 
-    /// Sign genesis with every admin (in admin ID order) and the keeper.
-    ///
-    /// # Errors
-    ///
-    /// [`RosterError::Signature`] when a signer is missing, does not match
-    /// the admin set, or fails; or an invariant error.
-    pub fn sign(
-        self,
+    /// One genesis signature per admin record, in admin ID order, each by
+    /// the matching signer in `admins`.
+    fn admin_signatures(
+        &self,
         admins: &[&dyn AdminSigner],
-        keeper: &RoleKey,
-    ) -> Result<Genesis, RosterError> {
-        self.check()?;
-        let (digest, _) = Genesis::signed_part(&self.state);
+        digest: &crate::ids::Digest,
+    ) -> Result<Vec<RawSignature>, RosterError> {
         let mut admin_sigs = Vec::with_capacity(self.state.admins.len());
         for record in self.state.admins.values() {
             let signer = admins
@@ -187,6 +187,54 @@ impl GenesisBuilder {
                     .map_err(|_| RosterError::Signature("admin could not sign genesis"))?,
             );
         }
+        Ok(admin_sigs)
+    }
+
+    /// Sign genesis with every admin, but not the keeper: what an admin's
+    /// device sends the server's keeper in the production ceremony
+    /// ([`crate::ceremony`]). Returns the signed part followed by the admin
+    /// signatures, and the pin the keeper's countersignature will match.
+    ///
+    /// # Errors
+    ///
+    /// As [`GenesisBuilder::sign`], without the keeper checks.
+    pub fn sign_admins(
+        self,
+        admins: &[&dyn AdminSigner],
+    ) -> Result<(Vec<u8>, GenesisPin), RosterError> {
+        self.check()?;
+        let (digest, signed) = Genesis::signed_part(&self.state);
+        let admin_sigs = self.admin_signatures(admins, &digest)?;
+        let mut w = crate::codec::Writer::with_capacity(
+            signed.len() + admin_sigs.len() * infraternal_sig::SIGNATURE_BYTES,
+        );
+        w.raw(&signed);
+        for sig in &admin_sigs {
+            sig.write(&mut w);
+        }
+        Ok((
+            w.into_bytes(),
+            GenesisPin {
+                deployment: self.state.deployment,
+                digest,
+            },
+        ))
+    }
+
+    /// Sign genesis with every admin (in admin ID order) and the keeper.
+    ///
+    /// # Errors
+    ///
+    /// [`RosterError::Signature`] when a signer is missing, does not match
+    /// the admin set, or fails; or an invariant error.
+    pub fn sign(
+        self,
+        admins: &[&dyn AdminSigner],
+        keeper: &RoleKey,
+    ) -> Result<Genesis, RosterError> {
+        self.check()?;
+        let (digest, _) = Genesis::signed_part(&self.state);
+        let admin_sigs = self.admin_signatures(admins, &digest)?;
         let current = self.state.keeper();
         if current.delegation_id != keeper.delegation_id
             || current.key != CompositeKey::from_public(keeper.secret.public_key())
@@ -280,6 +328,70 @@ pub fn propose_as_person(
     let approver = Approver::Person(person.account_id());
     signed_proposal(state, op, approver, subject_sig, |context, digest| {
         person.sign(context, digest)
+    })
+}
+
+/// Build an admin-signed proposal that replaces every tag on one host
+/// (operation 15). An admin may set any tags; when the set gives the host a
+/// role it did not hold, `set.capability_report` must name the report the
+/// admin looked at.
+///
+/// # Errors
+///
+/// As [`propose`].
+pub fn propose_host_tags(
+    state: &RosterState,
+    set: SetHostTags,
+    admin: &dyn AdminSigner,
+) -> Result<Delta, RosterError> {
+    propose(state, Operation::SetHostTags(set), admin, None)
+}
+
+/// Build a proposal, approved by the owner's person key, that replaces the
+/// plain tags on one of their hosts (operation 15). The role tags must stay
+/// exactly as they are: only admins assign roles (owner Q2, 2026-12-10).
+///
+/// # Errors
+///
+/// As [`propose_as_person`]; [`RosterError::Refused`] when the role tags
+/// would change.
+pub fn propose_host_tags_as_person(
+    state: &RosterState,
+    set: SetHostTags,
+    person: &dyn PersonSigner,
+) -> Result<Delta, RosterError> {
+    propose_as_person(state, Operation::SetHostTags(set), person, None)
+}
+
+/// Build a host's proposal to rotate its own keys (operation 16).
+///
+/// `current` is the identity secret the roster holds for the host now: it
+/// approves the change under [`crate::roles::HOST_CHANGE_CONTEXT`]. `new`
+/// is the secret of `rotation.identity_key`: it proves possession over
+/// [`HostKeyRotation::possession_statement`]. Set `rotation.accepted_at` to
+/// the host's current time; the keeper refuses it outside
+/// [`crate::roles::ROTATION_CLOCK_SKEW_SECS`] of its clock and refuses a
+/// second rotation of the host within
+/// [`crate::roles::ROTATION_MIN_INTERVAL_SECS`].
+///
+/// # Errors
+///
+/// The rule that refuses the change (the host is not live, a key is in use
+/// or retired), or [`RosterError::Signature`] when either signature fails.
+pub fn propose_rotation(
+    state: &RosterState,
+    rotation: HostKeyRotation,
+    current: &infraternal_sig::SecretKey,
+    new: &infraternal_sig::SecretKey,
+) -> Result<Delta, RosterError> {
+    let approver = Approver::Host(rotation.installation_id);
+    let op = Operation::RotateHostKey(rotation);
+    let proof = prove_possession(&state.deployment(), &op, new)?;
+    signed_proposal(state, op, approver, Some(proof), |context, digest| {
+        current
+            .sign(context, digest)
+            .map(|s| RawSignature::from_sig(&s))
+            .map_err(|_| SignError::Failed)
     })
 }
 

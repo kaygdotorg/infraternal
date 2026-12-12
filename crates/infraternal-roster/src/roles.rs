@@ -20,8 +20,11 @@
 //! | [`SET_HOST_TAGS_OP`] (15) | [`SetHostTags`] | an admin (passkey-gated); the host's owner through their person key only when the role tags stay exactly as they were (owner Q2, 2026-12-10) |
 //! | [`ROTATE_HOST_KEY_OP`] (16) | [`HostKeyRotation`] | the host itself, signing with its old identity key under [`HOST_CHANGE_CONTEXT`] |
 //!
-//! Wiring them into [`crate::Operation`] and the apply rules is lane (a) of
-//! the U5 plan. The bytes below do not change when that lands.
+//! They are [`crate::Operation::SetHostTags`] and
+//! [`crate::Operation::RotateHostKey`]; the approval rules live with the
+//! other operations' (`apply.rs`) and the rotation's clock and rate limits
+//! in [`crate::keeper`]. The bytes below are the contract's and never
+//! change in place.
 
 use crate::codec::{Reader, Writer};
 use crate::error::DecodeError;
@@ -267,7 +270,7 @@ mod tests {
             crate::host_statement::contexts::ROLE_STATUS,
             crate::host_statement::contexts::SAVE_RECEIPT,
         ];
-        let domains: [&[u8]; 14] = [
+        let domains: [&[u8]; 15] = [
             domains::GENESIS,
             domains::DELTA,
             domains::CHECKPOINT,
@@ -282,6 +285,7 @@ mod tests {
             domains::KEEPER_RECOVERY,
             HOST_ROTATION_DOMAIN,
             ROLE_TAG_DOMAIN,
+            crate::ceremony::SIGNER_WRAP_LABEL.as_bytes(),
         ];
         let mut all: Vec<&[u8]> = contexts.iter().map(|label| label.as_bytes()).collect();
         all.extend(domains);

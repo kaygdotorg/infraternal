@@ -1,6 +1,6 @@
 # Join link contract: a host joins with no words to compare
 
-Status: **r7, 2026-12-10** (#801, Q-U5MW, Q-U5S9, D498).
+Status: **r7, 2026-12-10** (#801, Q-U5MW, Q-U5S9, Q-U5DEV, D498).
 - **§2–§8 and §10–§12 are frozen for implementation** (r5 and r6 strict
   reviews green).
 - **§9 is frozen** as kayg's answer (b): every pre-roster host re-joins by
@@ -23,6 +23,7 @@ Status: **r7, 2026-12-10** (#801, Q-U5MW, Q-U5S9, D498).
 - All reviews are in `~/.cache/codex-scratch/JU5-ROLES/evidence/`.
 
 Owner answers (kayg, 2026-12-10):
+- Q-U5DEV = (b): device words go now (§10).
 - (L): "agreed".
 - (4a): "agreed, simple, automatic security". That answer rested on a
   detection claim the r1 review showed was false, so the honest choice went
@@ -600,11 +601,24 @@ reset by `roster.genesis_reset` alone.
   server. No contract covers them yet; they get their own before the second
   admin flow (Q-U5ADM2) ships.
 - **Devices get no roster record of kind `Device`** until the device slice.
-- **Device words stay** on the device join path until then. That path admits
-  no roster record, so it can't give a device-labelled host roster trust or
-  mesh peers. The roster peer gate admits only roster members. This is the
-  stated exception to "words removed for good", and it goes to kayg as a D498
-  amendment.
+- **Device words are removed too** (kayg, Q-U5DEV (b), 2026-12-10: "yeah,
+  just do this now because this is only one server"). A device reaches the
+  waiting list with nothing to check who it is, and an admin approves it
+  there; kayg accepts that loss. That path admits no roster record, so a
+  device gets no roster trust and no host link (no terminal, session or
+  host actions). An approved device still joins the server's mesh
+  coordinator: it gets a mesh IP, the peer list (keys, mesh IPs, DNS
+  names, public and LAN endpoints) and the relay list, it can send
+  rate-limited relay wakes, and it peers with hosts that hold no roster
+  anchor and with other devices. A host that holds a roster anchor admits
+  only roster members at its peer gate, so it refuses a device. Pre-roster
+  hosts and devices don't gate peers by roster. It can renew its own client
+  certificate until an admin revokes it. A wrongly approved device reaches
+  exactly that much. Devices move to the
+  link scheme when they have composite roster keys. Device joins were the
+  only callers of `crates/infraternal-sign-in/src/match_words.rs`, so it is
+  deleted. CLI sign-in and the route challenge keep their `user_code` check,
+  and account recovery keeps its BIP-39 phrases.
 - **Host words are removed,** together with the downgrade closure in §7. The
   host-side words were derived locally, but the approval page's words came
   from the server. Removing them is safe only together with §7's refusal of

@@ -188,7 +188,8 @@ fn issue_policy(fx: &Fixture, keeper: &mut Keeper, max_uses: u32) -> (PolicyId, 
 
 /// A claim with a valid possession proof for a fresh machine.
 fn claim(fx: &Fixture, policy_id: PolicyId) -> SetupClaim {
-    let (record, secret) = machine(vec![]);
+    let (mut record, secret) = machine(vec![]);
+    record.mesh_v4 = None;
     let request_id = RequestId::random().unwrap();
     let statement = claim_statement(&fx.deployment, &policy_id, &request_id, &record);
     let proof = RawSignature::from_sig(&secret.sign(contexts::CLAIM, &statement.0).unwrap());

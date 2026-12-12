@@ -73,6 +73,9 @@ pub struct Store {
     /// The journal position last checked under the Store writer lock.
     #[cfg(target_os = "linux")]
     delta_cursor: Mutex<Option<delta::Cursor>>,
+    /// Local roster authority can narrow an already accepted peer revision.
+    #[cfg(target_os = "linux")]
+    peer_gate: Option<crate::peer_gate::PeerGate>,
     // Canonical public bytes avoid repeated journal fsyncs on endpoint updates
     // without retaining a second per-peer tree. No private material is cached.
     route_body: Mutex<Vec<u8>>,
@@ -482,6 +485,8 @@ impl Store {
                 delta_path,
                 #[cfg(target_os = "linux")]
                 delta_cursor: Mutex::new(cursor),
+                #[cfg(target_os = "linux")]
+                peer_gate: None,
                 route_body: Mutex::new(route_body),
             },
             state,
@@ -1046,6 +1051,15 @@ impl Store {
             Err(error) => Err(error),
         }
     }
+    /// The `WireGuard` public key of the stored private key, or `None` before one exists. The
+    /// host's roster record names this key (U5, #801).
+    /// # Errors
+    /// The same refusals as [`Self::read_private_key`].
+    pub fn public_key(&self) -> io::Result<Option<crate::policy::model::PublicKey>> {
+        self.read_private_key()?
+            .map(|key| rotation_public_key(&key))
+            .transpose()
+    }
     /// Remove the private key only after the owned userspace engine has stopped.
     /// # Errors
     /// Refuses unsafe key files and reports durable directory failures.
@@ -1128,6 +1142,25 @@ impl Store {
     /// `GotaTun` binding advances retain their established semantics.
     pub fn save(&self, state: &State) -> io::Result<()> {
         self.save_checked(state, None, false)
+    }
+
+    /// Allow this host to persist the peer subset admitted by its verified roster.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_peer_gate(&mut self, gate: Option<crate::peer_gate::PeerGate>) {
+        self.peer_gate = gate;
+    }
+
+    /// Whether the local gate's projection and any stopped subnet serving explain
+    /// every difference at this revision.
+    #[cfg(target_os = "linux")]
+    fn only_narrows_local_policy(&self, old: &Config, next: &Config) -> bool {
+        if let Some(gate) = &self.peer_gate {
+            let mut admitted = old.clone();
+            if gate.filter_config(&mut admitted) {
+                return crate::subnet_routes::only_stops_serving(&admitted, next);
+            }
+        }
+        crate::subnet_routes::only_stops_serving(old, next)
     }
     /// Clear the separate Publish marker from this installation's validated mesh directory.
     /// # Errors
@@ -1339,10 +1372,13 @@ impl Store {
             if next.version < old.version && same_authority && full_snapshot_base != Some(old) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            // A restart drops served networks this machine no longer advertises from the
-            // saved revision (#724). That grants nothing, so the revision may be saved again.
+            // The local roster can withdraw peer keys and restart drops subnet
+            // serving this host no longer advertises (#724). Both only remove access
+            // from the already accepted revision.
             #[cfg(target_os = "linux")]
-            let narrowed = crate::subnet_routes::only_stops_serving(old, next);
+            let narrowed = next.version == old.version
+                && same_authority
+                && self.only_narrows_local_policy(old, next);
             #[cfg(not(target_os = "linux"))]
             let narrowed = false;
             if next.version == old.version
@@ -1366,7 +1402,12 @@ impl Store {
                 }
                 let mut bound = old.clone();
                 bound.local_key = next.local_key;
-                if &bound != next {
+                #[cfg(target_os = "linux")]
+                let narrowed =
+                    self.peer_gate.is_some() && self.only_narrows_local_policy(&bound, next);
+                #[cfg(not(target_os = "linux"))]
+                let narrowed = false;
+                if &bound != next && !narrowed {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
             }

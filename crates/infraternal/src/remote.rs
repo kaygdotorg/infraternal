@@ -1712,11 +1712,13 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
     {
         return Err(Failure::IdentityMismatch.error(io::ErrorKind::PermissionDenied));
     }
+    // Process-wide state is set only after every local refusal above, so a host that cannot
+    // start leaves none behind, a refusal that needs no key reports its own reason (never a
+    // clash with a home set earlier), and a test process can check several stored identities.
     // The node identity key lives in this data folder, bound to this host ID, so it survives
     // reboots and upgrades instead of changing with the runtime folder (#801 U5). Browser peers
     // end only on Linux hosts, where the infraternal agent builds them. The home is set once per
-    // process, so it comes after the local checks above: a refusal that needs no key reports
-    // its own reason, never a clash with a home set earlier. It still precedes the first link.
+    // process and still precedes the first link.
     #[cfg(target_os = "linux")]
     if !infraternal_agent::browser_peers::set_identity_home(
         infraternal_agent::browser_peers::IdentityHome {
@@ -1726,6 +1728,9 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
     ) {
         return Err(refused());
     }
+    // Host roles come only from the roster this host verified (#801 U5, D491).
+    #[cfg(target_os = "linux")]
+    infraternal_agent::host_roles::install_roster_roles();
     #[cfg(target_os = "linux")]
     if let (None, Some(state)) = (&installation, &state) {
         infraternal_plugin_remote::runtime_lock::prepare_explicit(state)

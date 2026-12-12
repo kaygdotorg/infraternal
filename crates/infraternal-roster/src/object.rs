@@ -6,7 +6,7 @@
 //! | Object | Authenticated by |
 //! | --- | --- |
 //! | [`Genesis`] | its digest, pinned out of band, plus a signature from every admin and the keeper in it (proof that each holds its key) |
-//! | [`Delta`] | one approver signature, from an admin or, for their own hosts only, a person (none for a setup claim); the keeper countersignature; and a possession proof from any new key |
+//! | [`Delta`] | one approver signature, from an admin, from a person for their own hosts only, or from a host for its own key rotation only (none for a setup claim); the keeper countersignature; and a possession proof from any new key |
 //! | [`Checkpoint`] | only its state digest, which must match a pin the reader already trusts |
 //!
 //! A change's generation ID is the SHA-512 of its header, operation and
@@ -24,6 +24,7 @@ use crate::limits;
 use crate::record::{
     AdminRecord, Delegation, MachineRecord, PersonRecord, SIGNATURE_BYTES, SetupPolicy,
 };
+use crate::roles::{HostKeyRotation, SetHostTags};
 use crate::state::RosterState;
 
 /// Four-byte marker at the start of every roster object, version 2.
@@ -196,12 +197,12 @@ impl RawSignature {
     }
 
     /// Append the raw bytes.
-    fn write(&self, w: &mut Writer) {
+    pub(crate) fn write(&self, w: &mut Writer) {
         w.raw(&self.0[..]);
     }
 
     /// Read raw bytes.
-    fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+    pub(crate) fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let bytes = r.take(SIGNATURE_BYTES)?;
         let mut boxed = Box::new([0; SIGNATURE_BYTES]);
         boxed.copy_from_slice(bytes);
@@ -268,6 +269,13 @@ pub enum Operation {
     /// reinstall or a lost disk (kayg F2, 2026-12-09). The new identity key
     /// proves itself; the old identity and `WireGuard` keys retire for good.
     ReplaceMachineKey(MachineKeyReplacement),
+    /// Replace every tag on one live host (U5, #801). An admin may set any
+    /// tags; the host's owner, through their person key, only when the role
+    /// tags stay as they were (owner Q2, 2026-12-10).
+    SetHostTags(SetHostTags),
+    /// A host replacing its own keys with its old identity key still in
+    /// hand (U5, #801). Only that host approves it ([`Approver::Host`]).
+    RotateHostKey(HostKeyRotation),
 }
 
 /// New keys for a host that keeps its installation ID. Everything else in
@@ -333,16 +341,21 @@ pub struct SetupClaimOp {
     pub record: MachineRecord,
 }
 
-/// Who approved a change: an admin key, or a person's key for a change to a
-/// host their account owns.
+/// Who approved a change: an admin key, a person's key for a change to a
+/// host their account owns, or a host's own identity key for its key
+/// rotation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Approver {
     /// An administrator device key; may approve every operation that needs
-    /// an approver.
+    /// an approver, except a host's own key rotation.
     Admin(AdminId),
     /// A person's roster key; may approve only [`Operation::person_may_sign`]
     /// operations on hosts its account owns.
     Person(AccountId),
+    /// A live host, signing with the identity key its record holds in the
+    /// parent state (role byte [`crate::roles::HOST_APPROVER`]). It approves
+    /// exactly one thing: [`Operation::RotateHostKey`] for its own ID.
+    Host(InstallationId),
 }
 
 impl Approver {
@@ -357,6 +370,10 @@ impl Approver {
                 w.u8(2);
                 w.raw(&id.0);
             }
+            Self::Host(id) => {
+                w.u8(crate::roles::HOST_APPROVER);
+                w.raw(&id.0);
+            }
         }
     }
 
@@ -365,6 +382,7 @@ impl Approver {
         Ok(match r.u8()? {
             1 => Self::Admin(AdminId(r.array()?)),
             2 => Self::Person(AccountId(r.array()?)),
+            crate::roles::HOST_APPROVER => Self::Host(InstallationId(r.array()?)),
             _ => return Err(DecodeError::InvalidValue("approver")),
         })
     }
@@ -375,6 +393,7 @@ impl Approver {
         match self {
             Self::Admin(_) => contexts::CHANGE,
             Self::Person(_) => contexts::PERSON_CHANGE,
+            Self::Host(_) => crate::roles::HOST_CHANGE_CONTEXT,
         }
     }
 }
@@ -397,6 +416,8 @@ impl Operation {
             Self::AddPerson(_) => 12,
             Self::RemovePerson(_) => 13,
             Self::ReplaceMachineKey(_) => 14,
+            Self::SetHostTags(_) => crate::roles::SET_HOST_TAGS_OP,
+            Self::RotateHostKey(_) => crate::roles::ROTATE_HOST_KEY_OP,
         }
     }
 
@@ -414,13 +435,25 @@ impl Operation {
 
     /// True when a person's own key may approve this operation, for a host
     /// their account owns (R1-N (b); removal: kayg F1, key replacement:
-    /// kayg F2, both 2026-12-09). Every other operation needs an admin.
+    /// kayg F2, both 2026-12-09; plain tags: owner Q2, 2026-12-10, with the
+    /// role tags unchanged). Every other operation needs an admin, except a
+    /// key rotation, which only the host itself approves.
     #[must_use]
     pub fn person_may_sign(&self) -> bool {
         matches!(
             self,
-            Self::AddMachine(_) | Self::RemoveMachine(_) | Self::ReplaceMachineKey(_)
+            Self::AddMachine(_)
+                | Self::RemoveMachine(_)
+                | Self::ReplaceMachineKey(_)
+                | Self::SetHostTags(_)
         )
+    }
+
+    /// True when only the host itself may approve this operation
+    /// ([`Approver::Host`]); no admin or person can.
+    #[must_use]
+    pub fn host_signs(&self) -> bool {
+        matches!(self, Self::RotateHostKey(_))
     }
 
     /// True when the change carries a possession proof from a new key.
@@ -432,6 +465,7 @@ impl Operation {
                 | Self::AddAdmin(_)
                 | Self::AddPerson(_)
                 | Self::ReplaceMachineKey(_)
+                | Self::RotateHostKey(_)
                 | Self::SetDelegation(_)
                 | Self::ClaimSetupUse(_)
         )
@@ -465,6 +499,8 @@ impl Operation {
             }
             Self::AddPerson(record) => record.write(w),
             Self::ReplaceMachineKey(replacement) => replacement.write(w),
+            Self::SetHostTags(set) => set.write(w),
+            Self::RotateHostKey(rotation) => rotation.write(w),
         }
     }
 
@@ -500,6 +536,8 @@ impl Operation {
             12 => Self::AddPerson(PersonRecord::read(r)?),
             13 => Self::RemovePerson(AccountId(r.array()?)),
             14 => Self::ReplaceMachineKey(MachineKeyReplacement::read(r)?),
+            crate::roles::SET_HOST_TAGS_OP => Self::SetHostTags(SetHostTags::read(r)?),
+            crate::roles::ROTATE_HOST_KEY_OP => Self::RotateHostKey(HostKeyRotation::read(r)?),
             _ => return Err(DecodeError::InvalidValue("operation")),
         })
     }
@@ -529,6 +567,10 @@ pub fn possession_statement(deployment: &DeploymentId, op: &Operation) -> Option
                 &[&deployment.0, w.as_slice()],
             ))
         }
+        // The rotation statement lives with its payload (frozen contract
+        // §3): deployment plus the whole payload, so a proof never moves to
+        // another host, key or time.
+        Operation::RotateHostKey(rotation) => Some(rotation.possession_statement(deployment)),
         Operation::SetDelegation(delegation) => {
             let mut w = Writer::with_capacity(limits::DELEGATION_BYTES);
             delegation.write(&mut w);
@@ -557,6 +599,7 @@ pub fn possession_context(op: &Operation) -> Option<&'static str> {
         Operation::AddAdmin(_) => contexts::ADMIN_POSSESSION,
         Operation::AddPerson(_) => contexts::PERSON_POSSESSION,
         Operation::ReplaceMachineKey(_) => contexts::MACHINE_REPLACEMENT_POSSESSION,
+        Operation::RotateHostKey(_) => crate::roles::HOST_ROTATION_POSSESSION_CONTEXT,
         Operation::SetDelegation(_) => contexts::DELEGATION_POSSESSION,
         Operation::ClaimSetupUse(_) => contexts::CLAIM,
         _ => return None,

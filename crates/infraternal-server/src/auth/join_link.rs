@@ -483,7 +483,7 @@ impl Auth {
                 return Err(Error::Invalid);
             }
         }
-        let keeper = self.join_keeper.as_ref().ok_or(Error::RemoteUnavailable)?;
+        let keeper = self.join_keeper.get().ok_or(Error::RemoteUnavailable)?;
         // Who may answer, and when, is settled before any keeper work: a caller who did not
         // tap, or an answer for a request already decided, costs one map lookup, never the
         // keeper's lock or a checkpoint encoding. An anchor alone is checked against the
@@ -739,7 +739,7 @@ impl Auth {
             }
         }
         let pin = Pin::from_bytes(&pin_bytes).map_err(|_| Error::Invalid)?;
-        let keeper = self.join_keeper.as_ref().ok_or(Error::RemoteUnavailable)?;
+        let keeper = self.join_keeper.get().ok_or(Error::RemoteUnavailable)?;
         if let Some(bytes) = keeper.cached_checkpoint(&pin) {
             return Ok(bytes.as_ref().clone());
         }
@@ -780,7 +780,7 @@ impl Auth {
         boxed.copy_from_slice(&signature);
         let signature = RawSignature(boxed);
         let code_hash = self.link_request(&hash(token), now).await?;
-        let keeper = self.join_keeper.as_ref().ok_or(Error::RemoteUnavailable)?;
+        let keeper = self.join_keeper.get().ok_or(Error::RemoteUnavailable)?;
         // Take the proposal out under the lock, order it without holding the lock, and record
         // the outcome only if the relay still holds that same answer.
         let proposal = {

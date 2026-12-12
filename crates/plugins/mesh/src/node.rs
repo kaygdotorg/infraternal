@@ -588,6 +588,8 @@ pub struct Node {
     enabled: bool,
     store: Option<crate::node_state::Store>,
     config: Option<Config>,
+    /// The verified roster gate, consulted before restoring or applying any peer policy.
+    peer_gate: Option<crate::peer_gate::PeerGate>,
     /// Records the irreversible authority fence until its full replacement snapshot arrives.
     authority_reset: AuthorityResetState,
     pending: Option<Pending>,
@@ -638,6 +640,7 @@ impl Default for Node {
             enabled: true,
             store: None,
             config: None,
+            peer_gate: None,
             authority_reset: AuthorityResetState::Stable,
             pending: None,
             routes: BTreeSet::new(),
@@ -725,7 +728,17 @@ impl Node {
     /// # Errors
     /// Refuses unsafe state, unrelated interface ownership or failed policy recovery.
     pub fn restore(path: &std::path::Path) -> io::Result<Self> {
-        Self::restore_inner(path, false)
+        Self::restore_inner(path, false, None)
+    }
+
+    /// Restore only peers still admitted by the verified roster.
+    /// # Errors
+    /// The same errors as [`Self::restore`].
+    pub(crate) fn restore_with_peer_gate(
+        path: &std::path::Path,
+        gate: Option<crate::peer_gate::PeerGate>,
+    ) -> io::Result<Self> {
+        Self::restore_inner(path, false, gate)
     }
 
     /// [`Node::restore`], and before returning, wait for a pending mesh DNS handoff to finish.
@@ -733,16 +746,21 @@ impl Node {
     /// # Errors
     /// The same as [`Node::restore`].
     pub fn restore_awaiting_dns(path: &std::path::Path) -> io::Result<Self> {
-        Self::restore_inner(path, true)
+        Self::restore_inner(path, true, None)
     }
 
     /// The body of [`Node::restore`]; `wait_for_dns` blocks on a pending DNS handoff.
     fn restore_inner(
         path: &std::path::Path,
         #[cfg_attr(not(feature = "mesh-dns"), allow(unused_variables))] wait_for_dns: bool,
+        peer_gate: Option<crate::peer_gate::PeerGate>,
     ) -> io::Result<Self> {
-        let (store, mut state) = crate::node_state::Store::open(path)?;
+        let (mut store, mut state) = crate::node_state::Store::open(path)?;
+        store.set_peer_gate(peer_gate.clone());
         if let Some(config) = state.config.as_mut() {
+            if let Some(gate) = &peer_gate {
+                let _ = gate.filter_config(config);
+            }
             crate::subnet_routes::keep_advertised_served(config, Some(&store));
         }
         // A rootless installation without mesh ownership has nothing to restore.
@@ -762,6 +780,7 @@ impl Node {
             return Ok(Self {
                 enabled: false,
                 store: Some(store),
+                peer_gate,
                 ..Self::default()
             });
         }
@@ -785,6 +804,7 @@ impl Node {
                 AuthorityResetState::Stable
             },
             store: Some(store),
+            peer_gate,
             firewall: Firewall::for_node(state.backend),
             ..Self::default()
         };
@@ -1767,6 +1787,20 @@ impl Node {
         Ok(())
     }
 
+    /// Read the named durable candidate before its first authorized commit.
+    pub(crate) fn prepared_rotation_key(
+        &self,
+        operation_id: &str,
+        sequence: u64,
+    ) -> io::Result<crate::policy::model::PublicKey> {
+        let store = self.store.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+        let rotation = store.rotation_secret()?.ok_or(io::ErrorKind::NotFound)?;
+        if rotation.operation_id != operation_id || rotation.sequence != sequence {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Key::from_private(&rotation.candidate)?.1)
+    }
+
     /// Switch our proven Linux link to the prepared candidate; retry is safe after an abrupt stop.
     ///
     /// Order (#285): durable commit intent, then the engine's live key, then the marker moved to
@@ -1780,6 +1814,9 @@ impl Node {
         operation_id: &str,
         sequence: u64,
     ) -> io::Result<Identity> {
+        if self.identity.is_none() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
         let link = self.rotation_link()?;
         let store = self.store.as_ref().ok_or(io::ErrorKind::NotConnected)?;
         let mut state = store.rotation_secret()?.ok_or(io::ErrorKind::NotFound)?;
@@ -2058,6 +2095,33 @@ impl Node {
     #[must_use]
     pub fn config(&self) -> Option<&Config> {
         self.config.as_ref()
+    }
+
+    /// Install the gate before accepting any peer snapshot.
+    pub(crate) fn set_peer_gate(&mut self, gate: crate::peer_gate::PeerGate) {
+        if let Some(store) = self.store.as_mut() {
+            store.set_peer_gate(Some(gate.clone()));
+        }
+        self.peer_gate = Some(gate);
+    }
+
+    /// Remove installed peers and overlap keys revoked by the newest roster publication.
+    pub(crate) fn reconcile_roster_peers(&mut self) -> io::Result<()> {
+        let (Some(gate), Some(mut config)) = (&self.peer_gate, self.config.clone()) else {
+            return Ok(());
+        };
+        if !gate.filter_config(&mut config) {
+            return Ok(());
+        }
+        if !self.active() {
+            self.config = Some(config);
+            return Ok(());
+        }
+        if let Err(error) = self.apply(config.clone()) {
+            return Err(self.fail_closed_authority_replacement(error, &config));
+        }
+        self.reconcile_subnet_routes();
+        Ok(())
     }
     /// Stage a contiguous snapshot or delta. Apply only the final complete version.
     /// # Errors
@@ -2802,6 +2866,9 @@ impl Node {
         let pending = self.pending.take().ok_or(io::ErrorKind::InvalidData)?;
         let full_snapshot = pending.from_version.is_none();
         let mut config = pending.config;
+        if let Some(gate) = &self.peer_gate {
+            let _ = gate.filter_config(&mut config);
+        }
         // Only advertised networks are served (#724).
         crate::subnet_routes::keep_advertised_served(&mut config, self.store.as_ref());
         let authority_changed = self
@@ -3023,10 +3090,14 @@ impl Node {
     /// Keep the apply/fence/rollback transaction and its failure ordering visible together.
     fn apply_transaction(
         &mut self,
-        config: Config,
+        mut config: Config,
         snapshot_base: Option<&Config>,
         force_reconcile: bool,
     ) -> io::Result<()> {
+        // A deferred DNS promotion may outlive the roster position that staged it.
+        if let Some(gate) = &self.peer_gate {
+            let _ = gate.filter_config(&mut config);
+        }
         #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
         let dns_records = crate::dns::Records::from_config(&config)?;
         #[cfg(feature = "cutoff-measure")]

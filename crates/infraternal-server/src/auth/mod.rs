@@ -27,6 +27,10 @@ mod devices;
 pub(crate) use devices::ApprovedMachineJoin;
 #[cfg(all(feature = "remote", any(test, feature = "parser-checks")))]
 pub(crate) use devices::check_join_machine_sample;
+#[cfg(feature = "remote")]
+pub(crate) use join_keys::RosterFeed;
+#[cfg(feature = "remote")]
+pub(crate) use roster_genesis::{CollectFuture, Collected, GenesisInventory};
 /// Browser extension enrollment and session-scoped profile revocation.
 mod extension_profiles;
 mod http;
@@ -81,6 +85,12 @@ mod recovery_rotation;
 pub(crate) mod reviews;
 /// The signed roster and the sealed roster anchor a browser reads (#580, D449).
 mod roster;
+/// The production genesis ceremony and the roster signer seed wraps (#801 U5).
+#[cfg(feature = "remote")]
+mod roster_genesis;
+/// "<host> joined" Inbox notes for every admin (#801 U5).
+#[cfg(feature = "remote")]
+mod roster_joined;
 /// QR unlock of a signed-in device (#609, D419).
 #[cfg(feature = "secrets")]
 mod secrets_unlock;
@@ -442,9 +452,13 @@ pub struct Auth {
     /// Budget for unattended joins, independent of sign-in and approvals.
     #[cfg(feature = "remote")]
     join_key_rate: Arc<Mutex<join_key_rate::JoinKeyRate>>,
-    /// The configured roster keeper, if this deployment has one.
+    /// The roster keeper, once this deployment has one. It is filled at start from the keeper
+    /// folder, or later by the genesis ceremony (#801 U5); every clone of `Auth` shares it.
     #[cfg(feature = "remote")]
-    join_keeper: Option<join_keys::JoinKeys>,
+    join_keeper: Arc<join_keys::KeeperSlot>,
+    /// The genesis ceremony's pending offer and inventory source (#801 U5).
+    #[cfg(feature = "remote")]
+    genesis: Arc<roster_genesis::GenesisCeremony>,
     recovery_changes: Arc<account_events::AccountEvents>,
     recovery_clock: Arc<recovery::Clock>,
     revocations: Arc<account_events::AccountEvents>,
@@ -733,7 +747,9 @@ impl Auth {
             #[cfg(feature = "remote")]
             join_key_rate: Arc::default(),
             #[cfg(feature = "remote")]
-            join_keeper: None,
+            join_keeper: Arc::default(),
+            #[cfg(feature = "remote")]
+            genesis: Arc::default(),
             recovery_changes: Arc::default(),
             recovery_clock,
             revocations: Arc::default(),

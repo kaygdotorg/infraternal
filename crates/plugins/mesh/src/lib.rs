@@ -174,6 +174,9 @@ use infraternal_mesh_node::tunnel_dns;
 pub mod node_actions;
 #[cfg(all(feature = "agent", any(target_os = "linux", target_os = "macos")))]
 mod node_presentation;
+/// Which coordinator peers a node accepts, from the host's verified roster (U5 S3, #801).
+#[cfg(all(feature = "agent", any(target_os = "linux", target_os = "macos")))]
+pub mod peer_gate;
 
 #[cfg(all(feature = "agent", target_os = "macos"))]
 pub mod macos_service;

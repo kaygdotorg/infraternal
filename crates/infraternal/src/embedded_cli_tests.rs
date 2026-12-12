@@ -27,6 +27,8 @@ fn inherited_flags_keep_public_parser_validation_and_values() {
             state: parsed.matches.get_one::<String>("state").map(PathBuf::from),
             mesh_state: None,
             mesh_server_host: None,
+            identity_data: None,
+            installation: None,
         };
         let inherited = Inherited::try_parse_from(
             std::iter::once("infraternal agent").chain(flags.iter().copied()),
@@ -76,6 +78,49 @@ fn inherited_agent_accepts_a_mesh_only_state_override() {
         ])
         .is_err()
     );
+}
+
+/// The server host's identity folder and installation ID come together, only on the
+/// inherited-fd start (U5, #801, D436).
+#[test]
+fn inherited_agent_takes_the_server_hosts_identity_folder_and_id() {
+    let parsed = Inherited::try_parse_from([
+        "infraternal agent",
+        "--fd=3",
+        "--identity-data=/var/lib/infraternal/server/host",
+        "--installation=01234567-89ab-4def-8123-456789abcdef",
+    ])
+    .expect("parse the server host identity");
+    assert_eq!(
+        parsed.options.identity_data,
+        Some(PathBuf::from("/var/lib/infraternal/server/host"))
+    );
+    assert_eq!(
+        parsed.options.installation,
+        Some(uuid::Uuid::from_u128(
+            0x0123_4567_89ab_4def_8123_4567_89ab_cdef
+        ))
+    );
+    for invalid in [
+        vec!["--fd=3", "--identity-data=/host"],
+        vec![
+            "--fd=3",
+            "--installation=01234567-89ab-4def-8123-456789abcdef",
+        ],
+        vec![
+            "--identity-data=/host",
+            "--installation=01234567-89ab-4def-8123-456789abcdef",
+        ],
+        vec![
+            "--fd=3",
+            "--identity-data=/host",
+            "--installation=not-an-id",
+        ],
+    ] {
+        assert!(
+            Inherited::try_parse_from(std::iter::once("infraternal agent").chain(invalid)).is_err()
+        );
+    }
 }
 
 #[test]

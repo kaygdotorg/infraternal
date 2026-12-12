@@ -48,7 +48,8 @@ fn new_keeper(fx: &Fixture, dir: &std::path::Path) -> Keeper {
 
 /// A signed setup claim for a fresh machine under `policy_id`.
 fn claim(fx: &Fixture, policy_id: PolicyId) -> SetupClaim {
-    let (record, secret) = machine(vec![]);
+    let (mut record, secret) = machine(vec![]);
+    record.mesh_v4 = None;
     let request_id = RequestId::random().unwrap();
     let st = claim_statement(&fx.deployment, &policy_id, &request_id, &record);
     SetupClaim {

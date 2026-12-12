@@ -360,12 +360,19 @@ impl Registry {
             let shared = self.shared.clone();
             #[cfg(feature = "remote")]
             let lifetime = self.lifetime.clone();
+            let runtime = tokio::runtime::Handle::try_current().ok();
             std::thread::Builder::new()
                 .name("node-plugins".into())
                 .spawn(move || {
                     #[cfg(feature = "remote")]
                     let _lifetime = lifetime;
-                    let Ok(owner) = factory() else {
+                    // The registry attaches passive watchers during construction. Let
+                    // them find the agent runtime without keeping the whole worker in it.
+                    let owner = {
+                        let _runtime = runtime.as_ref().map(tokio::runtime::Handle::enter);
+                        factory()
+                    };
+                    let Ok(owner) = owner else {
                         return;
                     };
                     // Drop the registry before the captured receiver. Never
@@ -731,11 +738,16 @@ impl Service {
         .await
     }
     /// Start a remote plugin service while retaining its validated runtime lifetime lock.
+    ///
+    /// `mesh_state` is the folder of the mesh node's files, from
+    /// [`crate::browser_peers::mesh_home`]: the durable data folder on an installed host, so its
+    /// `WireGuard` key survives a reboot (#801 U5 S3).
     /// # Errors
     /// Returns an error if the state lock, plugin service, or control socket cannot start.
     #[cfg(all(feature = "remote", target_os = "linux"))]
     pub(crate) async fn start_retained(
         state: &Path,
+        #[cfg(feature = "mesh")] mesh_state: PathBuf,
         installation: Option<&crate::plugins::Installation>,
         lifetime: &mut Option<std::sync::Arc<std::fs::File>>,
         #[cfg(feature = "mesh")] enrolment: infraternal_plugin_mesh::node::Enrolment,
@@ -745,6 +757,9 @@ impl Service {
             state,
             crate::plugins::ExecutionMode::Remote,
             installation,
+            #[cfg(feature = "mesh")]
+            Some(mesh_state),
+            #[cfg(not(feature = "mesh"))]
             None,
             lifetime.clone(),
             #[cfg(feature = "mesh")]
@@ -814,7 +829,8 @@ impl Service {
                 crate::sessions::state(Some(state.to_owned()))?;
                 #[cfg(feature = "mesh")]
                 if let Some(enrolment) = enrolment {
-                    let path = state.to_owned();
+                    // The enrolment binds the folder the mesh node really uses.
+                    let path = mesh_state.clone().unwrap_or_else(|| state.to_owned());
                     let mesh_guard = guard.clone();
                     tokio::task::spawn_blocking(move || {
                         let _guard = mesh_guard;
@@ -1278,6 +1294,33 @@ async fn serve_inner(
         }
         let reply = crate::automation::execute(state, peer.uid(), pid, verb, input_json).await;
         return write_reply(socket, call_id, &reply).await.map(|()| None);
+    }
+    // `up --rejoin` on this host tells the agent it entered or left the re-joining state
+    // (#801 L1). Only this socket, which admits callers of the agent's own user, reaches it.
+    #[cfg(all(feature = "remote", target_os = "linux"))]
+    if let Some(step) = action_id.strip_prefix("roster.rejoin.") {
+        let (ok, reply) = match crate::host_roster::local_rejoin(step, input_json) {
+            Ok(reply) => (true, reply),
+            Err(_) => (false, b"{\"error\":\"Re-join step refused.\"}".to_vec()),
+        };
+        let mut reply_wire = Vec::new();
+        encode_muxed_frame_into(
+            0,
+            &Frame::Result {
+                call_id,
+                ok,
+                json: &reply,
+            },
+            &mut reply_wire,
+        )
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            socket.write_all(&reply_wire),
+        )
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)??;
+        return Ok(None);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = state;

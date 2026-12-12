@@ -18,6 +18,12 @@ pub(crate) struct Options {
     /// The coordinator hostname from the parent server configuration.
     #[arg(long, hide = true, requires = "fd")]
     pub(crate) mesh_server_host: Option<String>,
+    /// The server host's identity folder: where its node identity key lives (U5, #801, D436).
+    #[arg(long, hide = true, requires_all = ["fd", "installation"])]
+    pub(crate) identity_data: Option<PathBuf>,
+    /// The server host's installation ID, kept by the server beside that folder.
+    #[arg(long, hide = true, requires = "identity_data")]
+    pub(crate) installation: Option<uuid::Uuid>,
 }
 
 /// The reduced command line of the trusted inherited-fd child, including its private Mesh path.
@@ -76,6 +82,25 @@ pub(crate) fn run_if_requested() -> Option<ExitCode> {
         #[cfg(all(feature = "plugin-mesh", any(target_os = "linux", target_os = "macos")))]
         infraternal_plugin_mesh::node_actions::set_protected_dns_server_hosts([host]);
         let _ = host;
+    }
+    // The server host is a roster host like any other (U5, #801, D436): its identity key lives
+    // in the folder the server named, bound to the server host's installation ID, and its
+    // genesis record names the WireGuard key of the mesh folder this child runs.
+    #[cfg(all(feature = "remote", target_os = "linux"))]
+    if let (Some(data), Some(installation)) = (options.identity_data.clone(), options.installation)
+    {
+        let home = infraternal_agent::browser_peers::IdentityHome { data, installation };
+        if !infraternal_agent::browser_peers::set_identity_home(home) {
+            eprintln!("infraternal agent identity folder conflicts with an earlier one");
+            return Some(ExitCode::FAILURE);
+        }
+        infraternal_agent::host_roles::install_roster_roles();
+        if let Some(mesh) = options.mesh_state.clone()
+            && !infraternal_agent::host_roster::set_mesh_folder(mesh)
+        {
+            eprintln!("infraternal agent mesh folder conflicts with an earlier one");
+            return Some(ExitCode::FAILURE);
+        }
     }
     // The namespace matrix takes this inherited-fd path instead of the public parser.
     #[cfg(all(feature = "mesh-transport-proof", target_os = "linux"))]

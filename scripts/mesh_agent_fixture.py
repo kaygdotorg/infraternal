@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Full infraternal agent adapter for the isolated Mesh proof's inherited authenticated channel [9,169]."""
+import base64
 import io
 import json
 import os
@@ -8,6 +9,8 @@ import socket
 import struct
 import subprocess
 import tempfile
+import time
+import uuid
 from pathlib import Path
 from agent_fixture import exact, integer, varint
 
@@ -31,8 +34,16 @@ def switch_growth(before: dict[int, int], after: dict[int, int]) -> int:
 
 class BinaryNode:
     """Own one daemon, its private runtime directory and a trusted inherited leg-B socket."""
-    def __init__(self, binary, scratch, namespace_pid=None, state_path=None):
-        """Start the daemon with isolated state and one trusted inherited leg-B socket."""
+    def __init__(self, binary, scratch, namespace_pid=None, state_path=None, identity=False):
+        """Start the daemon with isolated state and one trusted inherited leg-B socket.
+
+        With `identity=True`, the daemon also gets a new durable identity folder and installation
+        ID, the way the server starts its own host (U5, #801, D436), so it can sign its genesis
+        record and keep a verified roster; see `admit_genesis`. Pass an earlier node's
+        `(identity, installation)` instead to restart that host with its identity key and roster.
+        Its mesh folder is its state folder, so the record names the `WireGuard` key the node
+        really uses.
+        """
         self.state = Path(state_path) if state_path else Path(tempfile.mkdtemp(prefix="node-", dir=scratch))
         self.sock, peer = socket.socketpair()
         self.sock.settimeout(60)
@@ -40,6 +51,14 @@ class BinaryNode:
         prefix = [] if namespace_pid is None else [shutil.which("nsenter"), "-t", str(namespace_pid), "-n"]
         command = prefix + [shutil.which("bash"), "-c", 'leg_b_fd=$1; if [ "$leg_b_fd" != 3 ]; then exec 3<&"$leg_b_fd"; exec {leg_b_fd}<&-; fi; shift; exec "$@"',
                             "leg-b", str(peer.fileno()), str(binary), "agent", "--fd", "3", "--state", str(self.state)]
+        self.identity, self.installation = None, None
+        if identity is True:
+            self.identity, self.installation = Path(tempfile.mkdtemp(prefix="id-", dir=scratch)), uuid.uuid4()
+        elif identity:
+            self.identity, self.installation = identity
+        if self.identity is not None:
+            command += ["--identity-data", str(self.identity), "--installation", str(self.installation),
+                        "--mesh-state", str(self.state)]
         self.log = (Path(scratch) / (self.state.name + ".stderr")).open("ab")
         self.child = subprocess.Popen(command, pass_fds=(peer.fileno(),), env=env,
                                       stdout=subprocess.DEVNULL, stderr=self.log)
@@ -59,6 +78,43 @@ class BinaryNode:
         identity = self.call("mesh.identity", {})
         assert identity is not None
         self.stdout = io.StringIO(json.dumps(identity) + "\n")
+
+    def admit_genesis(self, genesis_fixture, roles):
+        """Give this node a verified roster whose genesis tags it with `roles` (U5, #801, D491).
+
+        The same three steps the server takes for its own host: the node signs its own record
+        for a fresh deployment (`roster.genesis_proof`), the `roster_genesis_fixture` example
+        adds the role tags and signs the genesis with throwaway admin and keeper keys, and the
+        node verifies and pins it (`roster.genesis_admit`). The node then signs `applied` for
+        each role it can hold, on its own, a moment later; callers wait for the role they need.
+        Needs `identity=True` at start.
+        """
+        assert self.identity is not None, "admit_genesis needs a node started with identity=True"
+        deployment = base64.b64encode(os.urandom(32)).decode()
+        owner = base64.b64encode(os.urandom(16)).decode()
+        proof = self.call("roster.genesis_proof", {"deployment": deployment, "owner": owner})
+        lines = "\n".join([deployment, owner, proof["record"], proof["proof"], ",".join(roles)]) + "\n"
+        signed = subprocess.run([str(genesis_fixture)], input=lines, capture_output=True, text=True,
+                                timeout=60, check=False)
+        if signed.returncode:
+            raise RuntimeError(f"roster_genesis_fixture failed: {signed.stderr.strip()[:256]}")
+        head, genesis = signed.stdout.split()
+        self.call("roster.genesis_admit", {"head": head, "genesis": genesis})
+
+    def until_accepted(self, action, value, timeout):
+        """Repeat `action` until its reply says `accepted`, for at most `timeout` seconds.
+
+        A role turns on only after the node's own apply pass signs its status, which runs beside
+        the admission rather than inside it, so the first ask can still be refused. Returns the
+        last reply, accepted or not.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            reply = self.call(action, value)
+            if reply.get("accepted") or time.monotonic() >= deadline:
+                return reply
+            # sleep: the role's apply pass runs on the node's blocking pool; poll its outcome.
+            time.sleep(0.05)
 
     def send(self, kind, body):
         self.sock.sendall(varint(0) + varint(1 + len(body)) + bytes([kind]) + body)

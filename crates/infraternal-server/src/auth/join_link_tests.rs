@@ -9,7 +9,7 @@
 use super::*;
 use crate::auth::{
     devices::JoinMachineRequest,
-    join_keys::{JoinKeys, LinkOrder},
+    join_keys::{KeeperSlot, LinkOrder},
     join_link::LinkPropose,
 };
 use infraternal_roster::{
@@ -127,8 +127,8 @@ async fn keeper_fixture() -> (Fixture, Approver) {
     let storage = infraternal_test_support::SocketTempDir::new("join-link").unwrap();
     let dir = storage.path().join("keeper");
     drop(Keeper::create(&dir, &genesis, &genesis_pin, role).unwrap());
-    f.auth.join_keeper = JoinKeys::open(dir).await;
-    assert!(f.auth.join_keeper.is_some());
+    f.auth.join_keeper = KeeperSlot::opened(dir).await;
+    assert!(f.auth.join_keeper.get().is_some());
     (
         f,
         Approver {
@@ -577,7 +577,7 @@ async fn commit(
         subject.map(|key| prove_possession(&approver.genesis_pin.deployment, &op, key).unwrap());
     let delta =
         infraternal_roster::propose(&approver.view(), op, &approver.admin, subject_sig).unwrap();
-    let keeper = f.auth.join_keeper.as_ref().unwrap();
+    let keeper = f.auth.join_keeper.get().unwrap();
     let LinkOrder::Committed(change) = keeper.order_link_change(delta).await else {
         panic!("the keeper did not commit the fixture change");
     };
@@ -932,7 +932,7 @@ async fn an_answer_nobody_may_send_costs_no_keeper_work() {
     assert!(
         f.auth
             .join_keeper
-            .as_ref()
+            .get()
             .unwrap()
             .cached_checkpoint(&pin)
             .is_none()
@@ -956,7 +956,7 @@ async fn an_evicted_checkpoint_makes_the_answer_stale_not_the_request_over() {
         let other = Host::new(&format!("other-{n}"));
         let add = Operation::AddMachine(record(&approver, &other));
         commit(&f, &mut approver, add, Some(&other.key)).await;
-        let keeper = f.auth.join_keeper.as_ref().unwrap();
+        let keeper = f.auth.join_keeper.get().unwrap();
         assert_eq!(
             keeper.checkpoint_at(&approver.pin(), None).await.unwrap(),
             crate::auth::join_keys::PinCheck::Head

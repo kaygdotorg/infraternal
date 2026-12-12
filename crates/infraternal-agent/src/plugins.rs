@@ -103,6 +103,54 @@ pub(crate) fn registry_at(
     )
 }
 
+/// The mesh peer gate of an installed host: no `WireGuard` key is accepted while the host
+/// re-joins a roster (#801 L1); otherwise a key is accepted when this host holds no verified
+/// roster yet (an exception dated 2026-12-12, kept only until a fresh install can get a genesis,
+/// D-M4), or when its verified roster lists the key for a live host. Each check
+/// is one map lookup on the view published last (no signature check, no lock held across the
+/// node's apply), and roster publications also remove any installed peers that have lost admission.
+#[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
+fn roster_peer_gate() -> infraternal_plugin_mesh::peer_gate::PeerGate {
+    infraternal_plugin_mesh::peer_gate::PeerGate::new(crate::host_roster::admits_peer)
+}
+
+/// Gate Mesh serving roles on the same signed status used by the host role control actions.
+#[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
+fn protect_mesh_roles(
+    mut mesh: infraternal_plugin_mesh::node_actions::MeshNodePlugin,
+) -> infraternal_plugin_mesh::node_actions::MeshNodePlugin {
+    use infraternal_roster::HostRole;
+    use std::sync::{Arc, Weak};
+
+    let roles = crate::host_roles::installed();
+    let check = |role: HostRole| {
+        let active = roles.as_ref().map(Arc::downgrade);
+        Arc::new(move || {
+            active
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_some_and(|roles| roles.in_force(role))
+        })
+    };
+    let relay = mesh.protect_relay_role(check(HostRole::Relay));
+    #[cfg(feature = "credential-proxy")]
+    let proxy = mesh.protect_credential_proxy_role(check(HostRole::CredentialProxy));
+    if let Some(roles) = roles {
+        roles.attach(HostRole::Relay, Arc::new(relay));
+        #[cfg(feature = "credential-proxy")]
+        roles.attach(HostRole::CredentialProxy, Arc::new(proxy));
+    }
+    mesh
+}
+
+/// Whether a mesh node in `mode` checks peers against this host's verified roster. Every host
+/// does: other hosts, and the server's own host, which keeps a roster of its own (U5, #801,
+/// D436).
+#[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
+const fn gates_peers(mode: ExecutionMode) -> bool {
+    matches!(mode, ExecutionMode::Remote | ExecutionMode::Embedded)
+}
+
 /// Create a registry whose embedded Mesh node may keep state apart from sessions.
 ///
 /// `mesh_state` is an internal server override. Remote hosts continue to use `state` for Mesh,
@@ -178,6 +226,22 @@ pub(crate) fn registry_at_with_mesh_state(
             Some(changes) => plugin.with_network_changes(changes),
             None => plugin,
         };
+        // A host accepts only the peers its own verified roster lists (U5 S3, #801, D491). That
+        // holds for the server's own host too (D436): it keeps a roster like any other host.
+        // Before it holds an anchor the gate admits everything: an exception dated 2026-12-12
+        // that stays only until a fresh install can get a genesis (D-M4); the genesis land
+        // removes it.
+        #[cfg(feature = "remote")]
+        let plugin = if gates_peers(mode) {
+            protect_mesh_roles(
+                plugin
+                    .with_peer_gate(roster_peer_gate())
+                    .watch_peer_admission(crate::host_roster::watch())
+                    .with_rotation_gate(crate::host_rotation::Gate),
+            )
+        } else {
+            plugin
+        };
         plugin
     };
     #[cfg(feature = "proxy")]
@@ -209,7 +273,7 @@ pub(crate) fn registry_at_with_mesh_state(
     #[cfg(feature = "proxy")]
     registry.register(Box::new(proxy_plugin))?;
     #[cfg(feature = "secrets")]
-    if let Some(plugin) = state.and_then(secrets_plugin_at) {
+    if let Some(plugin) = state.and_then(hosted_secrets_plugin) {
         registry.register(Box::new(plugin))?;
     }
     #[cfg(all(feature = "remote", target_os = "linux"))]
@@ -317,6 +381,8 @@ pub(crate) fn registry_at_with_mesh_state(
         not(all(feature = "mesh", any(target_os = "linux", target_os = "macos")))
     ))]
     let _ = network_changes;
+    #[cfg(all(feature = "remote", target_os = "linux"))]
+    crate::host_roles::start_following();
     Ok(registry)
 }
 
@@ -375,12 +441,37 @@ fn darwin_mesh_plugin(
     })
 }
 
+/// The Secrets plugin this registry hosts, for a registry built on node state `state`.
+///
+/// With host roles installed (#801 U5) the role follows the signed roster, and the plugin
+/// keeps its files on persistent storage, in `<data>/secrets` of the identity home
+/// ([`crate::host_roles::persistent_secrets`]), never in `state`: the server's embedded agent
+/// and an unbootstrapped remote run keep `state` on a runtime folder the OS empties at boot,
+/// and the role check probes the data folder. Without host roles the plugin stays on `state`
+/// with its role off (its default source never grants it), as node-host core builds it.
+///
+/// Only a registry with node state gets one, so a stateless registry built for a one-off call
+/// never takes over the Secrets role handle from the agent's own.
+#[cfg(feature = "secrets")]
+fn hosted_secrets_plugin(
+    state: &std::path::Path,
+) -> Option<infraternal_plugin_secrets::SecretsAgentPlugin> {
+    #[cfg(all(feature = "remote", target_os = "linux"))]
+    if let Some(roles) = crate::host_roles::installed() {
+        return crate::host_roles::persistent_secrets(&roles);
+    }
+    secrets_plugin_at(state)
+}
+
 /// The Secrets storage plugin for the agent state folder `state` (#830, D404).
 ///
-/// Built only where node state exists, because its authority key lives there
-/// (`<state>/secrets`). The role is off: it comes only from the host's role
-/// source, the U5 signed role tag, which no host has until U5 lands (#830,
-/// D491), so nothing is stored yet. A key file that cannot be read or
+/// This is the fallback for a host without installed signed roles: built only
+/// where node state exists, with its authority key in `<state>/secrets`, and
+/// the role off, because its default role source never grants it (#830,
+/// D491). So no vault is ever stored here, even when the state folder is a
+/// runtime folder that does not survive a reboot. A host with signed roles uses
+/// the persistent `<identity data>/secrets` folder instead
+/// (`host_roles::persistent_secrets`, #801 U5). A key file that cannot be read or
 /// created leaves Secrets out of this agent instead of stopping it; the log
 /// names the error kind, never the path or the key.
 #[cfg(feature = "secrets")]
@@ -747,6 +838,19 @@ mod install_removal_registry_tests {
     }
 }
 
+#[cfg(all(test, feature = "remote", feature = "mesh", target_os = "linux"))]
+mod peer_gate_mode_tests {
+    //! Which hosts check their mesh peers against their roster (U5, #801, D436).
+    use super::{ExecutionMode, gates_peers};
+
+    /// The server's own host gates its mesh peers the same as every other host.
+    #[test]
+    fn the_server_host_gates_its_mesh_peers_like_every_host() {
+        assert!(gates_peers(ExecutionMode::Remote));
+        assert!(gates_peers(ExecutionMode::Embedded));
+    }
+}
+
 #[cfg(all(test, feature = "proxy", feature = "mesh", target_os = "linux"))]
 mod proxy_mesh_context_tests {
     //! The proxy reads only the applied Mesh direction and TCP grants [#266, #281].
@@ -917,9 +1021,10 @@ pub use infraternal_plugin_remote::uninstall::decode_request as decode_uninstall
 #[cfg(all(test, feature = "secrets"))]
 mod secrets_registry_tests {
     //! The agent hosts the Secrets plugin only with node state, with the role
-    //! off: the role comes from the host's role source, the U5 signed role tag,
-    //! and no host has one until U5 lands (#830, U5, D491). Tests that need the
-    //! role on give the plugin a source that grants it.
+    //! off: the role comes from the host's role source, the U5 signed role tag
+    //! (#830, U5, D491). These tests build the plugin without signed roles, so
+    //! it stays off; tests that need the role on give the plugin a source that
+    //! grants it.
     use super::{ExecutionMode, registry_at};
     use infraternal_plugin_api::PluginError;
 

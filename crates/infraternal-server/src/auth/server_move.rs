@@ -262,7 +262,7 @@ async fn finish_tx(
             // Old passkeys would keep working wherever the old host serves its own
             // `/.well-known/webauthn`; whoever holds that name later must not inherit them.
             sqlx::query(
-                "DELETE FROM wraps WHERE kind='passkey' AND key_id IN (SELECT id FROM passkeys WHERE rp_id=?)",
+                "DELETE FROM wraps WHERE kind IN ('passkey','roster_signer') AND key_id IN (SELECT id FROM passkeys WHERE rp_id=?)",
             )
             .bind(previous_rp)
             .execute(&mut **tx)
@@ -278,7 +278,7 @@ async fn finish_tx(
         }
         Keep::Old => {
             sqlx::query(
-                "DELETE FROM wraps WHERE kind='passkey' AND key_id IN (SELECT id FROM passkeys WHERE rp_id IS NULL)",
+                "DELETE FROM wraps WHERE kind IN ('passkey','roster_signer') AND key_id IN (SELECT id FROM passkeys WHERE rp_id IS NULL)",
             )
             .execute(&mut **tx)
             .await?;
