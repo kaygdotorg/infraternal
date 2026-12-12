@@ -32,6 +32,7 @@ GATE_ROWS = [
     "latency fixture (D375)", "nightly latency run", "head-to-head kit tests",
     "Traefik component manifest", "release component publication", "release signer",
     "staged Mac signing", "test", "VNC Apple account probe", "tracer unit suite",
+    "tracer unrowed-test self-check",
     "browser extension tests", "SSH inode reuse fixture", "shim process-per-user",
     "shim process-per-user clippy",
     "shim feature sets", "cargo-deny", "server feature-gated tests compile", "gate architecture", "doc coverage ratchet",
