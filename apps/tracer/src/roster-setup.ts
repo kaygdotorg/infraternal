@@ -18,6 +18,14 @@
  * says the server isn't fully set up and offers {@link SETUP_FINISH}, which asks the person to
  * authenticate again and starts a fresh window.
  *
+ * The setup window is bound to the setup token (D26 as amended 2026-12-12). The server spends the
+ * token only when the owner and the genesis finish together, and the token lives 30 minutes; until
+ * then the new account is a pending setup account that can reach the setup routes and nothing else.
+ * So the owner page learns how long the token has left ({@link bindSetupToken}) and stops when it
+ * runs out: the quiet attempts give up after min(10 minutes, the token's time left), "Finish setup"
+ * is offered only while the token is live, and once it is gone the line says {@link SETUP_EXPIRED}
+ * (`expired`): the setup command must be run again, and no account was kept.
+ *
  * A later sign-in on a browser and account that trust no roster (a server whose roster was reset)
  * signs nothing by itself: only the setup ceremony signs a genesis (orch ruling 2026-12-12). When the
  * server confirms it has no roster at all, a line says so ("unfinished"), the same for everyone:
@@ -42,7 +50,7 @@
 /** The line while quiet attempts run (`finishing`; orch wording for review P3-2, 2026-12-12). */
 export const SETUP_FINISHING = "Finishing server setup…";
 
-/** The owner's line once the attempts gave up; it offers {@link SETUP_FINISH}. */
+/** The owner's line once the attempts gave up while the setup token is still live; it offers {@link SETUP_FINISH}. */
 export const SETUP_UNFINISHED = "This server isn't fully set up.";
 
 /** The line on a later sign-in while the server has no roster: no action, since only the setup ceremony signs one. */
@@ -53,6 +61,13 @@ export const SETUP_AUTHENTICATE = "Waiting for you to authenticate…";
 
 /** The label of the owner's action: run the setup ceremony (orch Q2, P3-2). */
 export const SETUP_FINISH = "Finish setup";
+
+/**
+ * The line once the setup token ran out before the setup finished (`expired`; D26 amended 2026-12-12). The server
+ * removed the pending account with the token, so the only way on is a new token. The server's sign-in refusal for
+ * that account says the same words.
+ */
+export const SETUP_EXPIRED = "Setup didn't finish. Run the setup command again at the server's console.";
 
 /** The line when a passkey prompt needs one more press (`continue`; orch wording, 2026-12-12). */
 export const SETUP_ONE_MORE = "One more step to finish setting up.";
@@ -98,7 +113,8 @@ export type ContinueRun = (signal: AbortSignal) => Promise<void>;
 export const SETUP_BACKOFF_MS: readonly number[] = [2_000, 4_000, 8_000, 16_000, 30_000];
 
 /**
- * How long the quiet attempts go on before the line offers "Finish setup", in milliseconds: 10 minutes. Long
+ * How long the quiet attempts go on before the line offers "Finish setup", in milliseconds: 10 minutes, or less when
+ * the setup token has less left ({@link bindSetupToken}). Long
  * enough to outlast a server restart, the server's own start lock (120 s) and a slow host start;
  * short enough that a server that really cannot finish says so while the owner is still there.
  */
@@ -107,10 +123,13 @@ export const SETUP_GIVE_UP_MS = 10 * 60_000;
 /**
  * Where the setup stands: nothing to show; quiet attempts running (`finishing`); the attempts gave
  * up and "Finish setup" is offered (`stopped`); a later sign-in found no roster (`unfinished`, no
- * action); a ceremony waits for the person to authenticate (`authenticating`); or a
- * passkey prompt needs one more press (`continue`, with "Continue").
+ * action); a ceremony waits for the person to authenticate (`authenticating`); a passkey prompt
+ * needs one more press (`continue`, with "Continue"); or the setup token ran out first (`expired`).
  */
-export type SetupPhase = "none" | "finishing" | "stopped" | "unfinished" | "authenticating" | "continue";
+export type SetupPhase = "none" | "finishing" | "stopped" | "unfinished" | "authenticating" | "continue" | "expired";
+
+/** How a setup bound to its token ended ({@link bindSetupToken}): the roster exists, or the token ran out first. */
+export type SetupResult = "done" | "expired";
 
 /**
  * What one attempt came to: the roster exists now (`done`), try again after the next wait
@@ -252,13 +271,94 @@ export function rosterSetupPhase(): SetupPhase {
 }
 
 /**
- * The action the line offers now: "Finish setup" for the owner once the owner page's window gave up;
- * none otherwise, and never on a later sign-in (no ceremony, so no seed can be opened here).
+ * The action the line offers now: "Finish setup" for the owner once the owner page's window gave up
+ * (and only while its setup token is live: the token's end moves the line to `expired`); none
+ * otherwise, and never on a later sign-in (no ceremony, so no seed can be opened here).
  */
 export function setupAction(): string | undefined {
   if (phase === "continue") return pendingStep || ownerCeremony ? SETUP_CONTINUE : undefined;
   if (!ownerCeremony) return undefined;
   return phase === "stopped" ? SETUP_FINISH : undefined;
+}
+
+/**
+ * The words of the line in `phase` and the label of its action (`action`, absent for none); `undefined` is no line.
+ * After a press that made nothing, `note` (from {@link setupPressNote}) says why in place of {@link SETUP_UNFINISHED}.
+ * The signed-in page's toast (`canvas/setup-notice.ts`) and the owner's setup card both draw it.
+ */
+export function setupLine(
+  phase: SetupPhase, action = setupAction(), note = setupPressNote(),
+): { message: string; action?: string } | undefined {
+  if (phase === "none") return undefined;
+  if (phase === "finishing") return { message: SETUP_FINISHING };
+  if (phase === "authenticating") return { message: SETUP_AUTHENTICATE };
+  if (phase === "continue") return action ? { message: SETUP_ONE_MORE, action } : undefined;
+  if (phase === "expired") return { message: SETUP_EXPIRED };
+  if (phase === "stopped" && action) return { message: note ?? SETUP_UNFINISHED, action };
+  return { message: SETUP_ASK_OWNER };
+}
+
+/** The setup token's end on the {@link SetupClock}, while an owner setup is bound to it; `undefined` otherwise. */
+let deadline: number | undefined;
+/** Stops the timer that expires the setup at {@link deadline}. */
+let deadlineTimer: AbortController | undefined;
+/** Resolves the promise {@link bindSetupToken} returned, once. */
+let settleResult: ((result: SetupResult) => void) | undefined;
+
+/** Milliseconds the setup token has left: unbounded when no setup is bound to one. */
+function tokenLeft(): number {
+  return deadline === undefined ? Number.POSITIVE_INFINITY : deadline - clock.now();
+}
+
+/** End the token binding and resolve its promise with `result`; nothing when no setup is bound. */
+function settleSetup(result: SetupResult): void {
+  deadlineTimer?.abort();
+  deadlineTimer = undefined;
+  deadline = undefined;
+  const settle = settleResult;
+  settleResult = undefined;
+  settle?.(result);
+}
+
+/**
+ * The setup token ran out (or the server refused the setup for good): stop everything, wipe the seed and any held
+ * step, and show {@link SETUP_EXPIRED}. The server removes the pending account with the token, so nothing here can
+ * finish it any more.
+ */
+function expireSetup(): void {
+  generation += 1;
+  dropPendingStep();
+  releaseSeed();
+  ownerCeremony = undefined;
+  unfinishedCheck = undefined;
+  setPhase("expired");
+  settleSetup("expired");
+}
+
+/**
+ * Bind the owner's setup to its token, which has `lifeMs` milliseconds left (the registration's `setup_expires_in`;
+ * D26 amended 2026-12-12). Call it before the setup window starts. From then on the quiet attempts give up after
+ * min({@link SETUP_GIVE_UP_MS}, the time left), "Finish setup" is offered only while the token is live, and at its
+ * end the line says {@link SETUP_EXPIRED}. Resolves `done` once the roster exists and `expired` once the token ran
+ * out, the server refused the setup, or the page signed out; the owner's setup card waits on it, since the account
+ * can reach nothing else until the setup finishes.
+ */
+export function bindSetupToken(lifeMs: number): Promise<SetupResult> {
+  settleSetup("expired");
+  // A new registration on the same page (after an expiry sent the card back to the token step) starts afresh.
+  if (phase === "expired") setPhase("none");
+  const life = Math.max(0, lifeMs);
+  deadline = clock.now() + life;
+  const timer = new AbortController();
+  deadlineTimer = timer;
+  const result = new Promise<SetupResult>((settle) => { settleResult = settle; });
+  if (life === 0) expireSetup();
+  else {
+    void (clock.expire ?? realExpire)(life, timer.signal).then(() => {
+      if (deadlineTimer === timer && !timer.signal.aborted) expireSetup();
+    });
+  }
+  return result;
 }
 
 /**
@@ -317,18 +417,28 @@ async function limitedAttempt(attempt: (signal: AbortSignal) => Promise<SetupOut
 /** Run attempts until one finishes, the give-up time passes, or a newer run replaces this one. */
 async function attemptUntilDone(attempt: (signal: AbortSignal) => Promise<SetupOutcome>, mine: number): Promise<void> {
   const started = clock.now();
+  // A window bound to its setup token gives up no later than the token's end (D26 amended 2026-12-12).
+  const giveUp = Math.min(SETUP_GIVE_UP_MS, tokenLeft());
   for (let failures = 1; ; failures += 1) {
-    const left = SETUP_GIVE_UP_MS - (clock.now() - started);
+    const left = giveUp - (clock.now() - started);
     const outcome = await limitedAttempt(attempt, Math.min(SETUP_ATTEMPT_LIMIT_MS, Math.max(SETUP_ATTEMPT_FLOOR_MS, left)));
     if (mine !== generation) return;
+    // A setup bound to its token cannot get past a final refusal (signed out, refused: the token went): it expired.
+    if (outcome === "stop" && deadline !== undefined) { expireSetup(); return; }
     if (outcome === "done" || outcome === "stop") {
       ownerCeremony = undefined;
       unfinishedCheck = undefined;
       setPhase("none");
+      settleSetup("done");
       return;
     }
     const delay = setupBackoff(failures);
-    if (clock.now() - started + delay > SETUP_GIVE_UP_MS) { setPhase("stopped"); return; }
+    if (clock.now() - started + delay > giveUp) {
+      // No attempt fits before the token's end, so offering "Finish setup" would only ask for a refused authenticate.
+      if (tokenLeft() <= delay) expireSetup();
+      else setPhase("stopped");
+      return;
+    }
     await clock.wait(delay);
     if (mine !== generation) return;
   }
@@ -341,6 +451,8 @@ async function attemptUntilDone(attempt: (signal: AbortSignal) => Promise<SetupO
  * owner setup ceremony calls it (review P2-3, narrowed). Never rejects.
  */
 export function finishRosterSetup(run: SetupRun, ceremony: SetupCeremony): Promise<void> {
+  // The token ran out while the page was still opening the ceremony: nothing can finish this setup any more.
+  if (phase === "expired") { run.release(); return running; }
   releaseSeed();
   ownerCeremony = ceremony;
   release = run.release;
@@ -362,6 +474,7 @@ export function finishRosterSetup(run: SetupRun, ceremony: SetupCeremony): Promi
  * Does nothing unless an action is offered. Never rejects.
  */
 export function runSetupCeremony(): Promise<void> {
+  if (tokenLeft() <= 0) { expireSetup(); return running; }
   const step = phase === "continue" ? takePendingStep() : undefined;
   if (step) return runContinueStep(step);
   const ceremony = ownerCeremony;
@@ -437,6 +550,7 @@ function abortPressedStep(): void {
  * the press) exactly as "Finish setup" does. Nothing is held meanwhile: the ceremony makes the seed.
  */
 export function offerSetupContinue(ceremony: SetupCeremony): void {
+  if (phase === "expired") return;
   dropPendingStep();
   generation += 1;
   ownerCeremony = ceremony;
@@ -449,6 +563,7 @@ export function offerSetupContinue(ceremony: SetupCeremony): void {
  * offer {@link SETUP_FINISH} at once, which runs `ceremony` and makes and saves a fresh seed before it signs.
  */
 export function offerSetupFinish(ceremony: SetupCeremony): void {
+  if (phase === "expired") return;
   dropPendingStep();
   releaseSeed();
   generation += 1;
@@ -506,7 +621,7 @@ let unfinishedCheck: (() => Promise<boolean>) | undefined;
 /** Ask the kept server check again; for the page coming back into view. Never rejects. */
 export async function recheckRosterSetup(): Promise<void> {
   const check = unfinishedCheck;
-  if (!check || phase === "finishing" || phase === "stopped" || phase === "authenticating" || phase === "continue") return;
+  if (!check || (phase !== "none" && phase !== "unfinished")) return;
   const mine = generation;
   let exists: boolean;
   try { exists = await check(); } catch { return; }
@@ -548,7 +663,7 @@ export function stopForPageHide(): void {
  * Preview builds only (`&setup=` on the test double's product page, `main.ts`): put the line up
  * in `phase` with attempts that never answer, so a browser spec and a screenshot can show each
  * phase without a server that fails. `stopped` and `continue` offer an action whose ceremony never
- * answers, so it shows {@link SETUP_AUTHENTICATE}.
+ * answers, so it shows {@link SETUP_AUTHENTICATE}; `expired` shows {@link SETUP_EXPIRED}.
  */
 export function previewRosterSetup(phase: string | null): void {
   const never = (): Promise<never> => new Promise<never>(() => {});
@@ -556,11 +671,13 @@ export function previewRosterSetup(phase: string | null): void {
   if (phase === "finishing") void finishRosterSetup({ attempt: never, release: () => {} }, ceremony);
   if (phase === "stopped") { ownerCeremony = ceremony; generation += 1; setPhase("stopped"); }
   if (phase === "unfinished") { unfinishedCheck = async () => false; setPhase("unfinished"); }
+  if (phase === "expired") { generation += 1; setPhase("expired"); }
   if (phase === "continue") offerSetupContinue(ceremony);
 }
 
 /** Forget everything at sign-out: wipe the window's seed; no line, no attempts, no check. */
 export function endRosterSetup(): void {
+  settleSetup("expired");
   generation += 1;
   dropPendingStep();
   abortPressedStep();

@@ -9,7 +9,9 @@
  * input (bound to its credential ID), the seed is made, saved and held only while the setup window
  * runs, and wiped when it ends, however it ends; a final error stops the window. Adding a passkey
  * is a ceremony too. An admin's ordinary sign-in never asks for or signs a genesis, the owner's
- * included, and its line offers nothing (orch ruling 2026-12-12).
+ * included, and its line offers nothing (orch ruling 2026-12-12). A setup the server keeps pending
+ * (D26 amended 2026-12-12) holds the setup card until the genesis finishes, gives up no later than
+ * its token's end, and ends with the expired message when it cannot finish.
  *
  * The fake passkey answers PRF like a real one: its output depends on the input asked (the
  * all-zero input, the vault input here, gives all-zero output; any other input its SHA-256), so a
@@ -19,12 +21,12 @@ import { afterEach, beforeEach, expect, jest, test } from "bun:test";
 import { installFakeIndexedDb } from "../test/fake-indexeddb";
 import {
   addSecondPasskey, AuthError, failedAttempt, loginWithPasskey, logout, ownerGenesisSettled, registerOwner, RIGHT_AFTER_CREATE_LIMIT_MS,
-  rosterSignInSettled, UnreachableError,
+  rosterSignInSettled, setupTokenLife, UnreachableError,
 } from "./auth";
 import { openSignerSeed, rosterAnchorMissing, sealSignerSeed, signerOnOtherPasskey, signerPrfInput } from "./roster-signer";
 import {
   endRosterSetup, rosterSetupPhase, rosterSetupSettled, runSetupCeremony, SETUP_CONTINUE, SETUP_CONTINUE_HOLD_MS, SETUP_CONTINUE_PROMPT_MS,
-  SETUP_PRESS_AGAIN, SETUP_UNREACHABLE, setupAction, setupPressNote, type SetupPhase, useSetupClock,
+  SETUP_EXPIRED, SETUP_GIVE_UP_MS, SETUP_PRESS_AGAIN, SETUP_UNREACHABLE, setupAction, setupPressNote, type SetupPhase, useSetupClock,
   watchRosterSetup,
 } from "./roster-setup";
 
@@ -341,7 +343,7 @@ test("an admin's sign-in never asks for or signs a genesis, and with no anchor f
   await signOut();
 });
 
-test("the owner's later sign-in signs nothing either: the line asks for the owner, with no action", async () => {
+test("the owner's later sign-in signs nothing either: the line asks for the owner, with no action (D26 amended 2026-12-12)", async () => {
   const { entry } = await signerWrap(new Uint8Array(64).fill(4));
   const after = await signIn([await accountEnvelope(), entry], {
     "unlock-session": { user_id: USER, session_incarnation: "next", people_admin: true },
@@ -404,7 +406,9 @@ test("adding a passkey is a ceremony: the old passkey's tap answers its signer i
 
 /**
  * Make the owner's account on the fake server answering `start` to every genesis start; `onWait`
- * runs at each quiet retry's wait (the setup clock is fake). Returns the setup phases seen.
+ * runs at each quiet retry's wait (the setup clock is fake). Returns the setup phases seen. The
+ * registration's answer leaves no setup pending, so the window is not bound to a token and the
+ * card does not wait on it; {@link registerPendingOwner} is the server's D26 answer.
  */
 async function registerAsOwner(start: unknown, onWait: (answers: Record<string, unknown>) => void = () => {}): Promise<SetupPhase[]> {
   Object.assign(answers, {
@@ -433,6 +437,126 @@ async function registerAsOwner(start: unknown, onWait: (answers: Record<string, 
     stop();
   }
 }
+
+/**
+ * Make the owner's account on a fake server that keeps the setup pending with `life` seconds left on its token (D26
+ * amended 2026-12-12), answering `start` to every genesis start. The fake clock's waits advance it, and so do the token
+ * timer and each attempt's limit, which fire only once the clock reaches them. Returns the phases seen and how
+ * `registerOwner` ended: the account ID, or its error.
+ */
+/** Moves the fake setup clock of the running {@link registerPendingOwner} on by `ms`, firing the timers it passes. */
+let advanceSetupClock: (ms: number) => void = () => {};
+
+async function registerPendingOwner(
+  start: unknown,
+  life: number,
+  onWait: (answers: Record<string, unknown>) => void = () => {},
+): Promise<{ phases: SetupPhase[]; ended: string | AuthError; resolvedAfter: string[] }> {
+  Object.assign(answers, {
+    "setup-start": { ceremony: "ceremony", user_id: USER, options: { publicKey: {
+      challenge: "AAAA", rp: { id: "localhost", name: "infraternal" }, user: { id: "AAAA", name: "owner", displayName: "Owner" },
+      extensions: { prf: { eval: { first: VAULT_INPUT } } },
+    } } },
+    "registration-finish": { ok: true, setup_pending: true, setup_expires_in: life },
+    "roster-signer-save": { saved: true },
+    "roster-genesis-start": start,
+  });
+  let now = 0;
+  // Timers due on the fake clock: each fires once a wait moves the clock past it.
+  const timers: { at: number; fire: () => void; stop: AbortSignal }[] = [];
+  const advance = (ms: number): void => {
+    now += ms;
+    for (const timer of timers.splice(0).sort((a, b) => a.at - b.at)) {
+      if (timer.stop.aborted) continue;
+      if (timer.at <= now) timer.fire(); else timers.push(timer);
+    }
+  };
+  advanceSetupClock = advance;
+  useSetupClock({
+    now: () => now,
+    wait: async (ms) => { advance(ms); onWait(answers); },
+    expire: (ms, stop) => new Promise<void>((fire) => { timers.push({ at: now + ms, fire, stop }); }),
+  });
+  const phases: SetupPhase[] = [];
+  const stop = watchRosterSetup((phase) => { phases.push(phase); });
+  let ended: string | AuthError = "";
+  let resolvedAfter: string[] = [];
+  try {
+    await withFakes(async () => {
+      ended = await registerOwner("token", "owner", "Owner", async (_words, finish) => { await finish(); })
+        .catch((error: unknown) => error as AuthError);
+      resolvedAfter = [...seen];
+      await rosterSignInSettled();
+      await ownerGenesisSettled();
+    });
+    return { phases, ended, resolvedAfter };
+  } finally {
+    stop();
+  }
+}
+
+test("the registration's answer gives the token's time left only for a pending setup", () => {
+  expect(setupTokenLife({ ok: true })).toBeUndefined();
+  expect(setupTokenLife(undefined)).toBeUndefined();
+  expect(setupTokenLife({ ok: true, setup_pending: true, setup_expires_in: 1_200 })).toBe(1_200);
+  // A pending setup with no usable time left has none: the page expires it at once rather than guessing.
+  expect(setupTokenLife({ ok: true, setup_pending: true })).toBe(0);
+  expect(setupTokenLife({ ok: true, setup_pending: true, setup_expires_in: -5 })).toBe(0);
+  expect(setupTokenLife({ ok: true, setup_pending: true, setup_expires_in: "1200" })).toBe(0);
+});
+
+test("a pending setup holds the card until the genesis finishes, then opens the app (D26 amended 2026-12-12)", async () => {
+  const { phases, ended, resolvedAfter } = await registerPendingOwner({ state: "exists" }, 1_800);
+  expect(ended).toBe(USER);
+  // The account came back only after the genesis: before it, the pending session reaches nothing else.
+  expect(resolvedAfter).toEqual(["setup-start", "registration-finish", "roster-signer-save", "roster-genesis-start"]);
+  expect(phases).toEqual(["none", "finishing", "none"]);
+  expect(ownerSeed().every((byte) => byte === 0)).toBe(true);
+  await signOut();
+});
+
+test("a pending setup the server refuses for good ends with the expired message and no seed (D26 amended 2026-12-12)", async () => {
+  // 401: the setup token went (expired, or replaced by a new one), so the pending account went with it.
+  const { phases, ended } = await registerPendingOwner(401, 1_800);
+  expect(ended).toBeInstanceOf(AuthError);
+  expect((ended as AuthError).message).toBe(SETUP_EXPIRED);
+  expect((ended as AuthError).code).toBe("setup_unfinished");
+  expect(phases).toEqual(["none", "finishing", "expired"]);
+  expect(seen.filter((action) => action === "roster-genesis-start")).toHaveLength(1);
+  expect(setupAction()).toBeUndefined();
+  expect(ownerSeed().every((byte) => byte === 0)).toBe(true);
+  await signOut();
+});
+
+test("a pending setup's quiet retries stop at the token's end, not after ten minutes, and offer no Finish setup", async () => {
+  // Two minutes left on the token: well inside the ten-minute window.
+  const { phases, ended } = await registerPendingOwner({ state: "unavailable" }, 120);
+  expect((ended as AuthError).code).toBe("setup_unfinished");
+  expect(phases).toEqual(["none", "finishing", "expired"]);
+  expect(phases).not.toContain("stopped");
+  const attempts = seen.filter((action) => action === "roster-genesis-start").length;
+  // Waits of 2, 4, 8, 16, 30 and 30 s fit in 120 s; a ten-minute window would have made 23 attempts.
+  expect(attempts).toBeGreaterThan(1);
+  expect(attempts).toBeLessThan(10);
+  expect(ownerSeed().every((byte) => byte === 0)).toBe(true);
+  await signOut();
+});
+
+test("with the token still live after ten minutes, Finish setup is offered until the token's end, then the expired message", async () => {
+  const life = SETUP_GIVE_UP_MS / 1000 + 300;
+  const registered = registerPendingOwner({ state: "unavailable" }, life);
+  // The card waits; the window gives up at ten minutes with five left on the token.
+  for (let tries = 0; tries < 200 && rosterSetupPhase() !== "stopped"; tries += 1) await settle();
+  expect(rosterSetupPhase()).toBe("stopped");
+  expect(setupAction()).toBe("Finish setup");
+  // The token's end comes with no press: the offer goes and the line says so; the card's wait ends.
+  advanceSetupClock(300_000);
+  const { phases, ended } = await registered;
+  expect(phases).toEqual(["none", "finishing", "stopped", "expired"]);
+  expect((ended as AuthError).code).toBe("setup_unfinished");
+  expect(setupAction()).toBeUndefined();
+  await signOut();
+});
 
 /** The owner's new seed: the one 64-byte array drawn at random during registration. */
 function ownerSeed(): Uint8Array {

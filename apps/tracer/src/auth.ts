@@ -4,7 +4,7 @@ import {
   collidesWithVaultInput, forgetSignerMarks, markRosterAnchorMissing, markSignerOnOtherPasskey, newSignerSalt, newSignerSeed,
   openSignerSeed, sealSignerSeed, SIGNER_KIND, signerPrfInput, signerSaltOf,
 } from "./roster-signer";
-import type { SetupCeremony, SetupOutcome, SetupRun } from "./roster-setup";
+import type { SetupCeremony, SetupOutcome, SetupResult, SetupRun } from "./roster-setup";
 import { announceSignedInAgain, retractSignedInAgain, type SignedInAgain } from "./session-lifetime";
 
 const KEY_CONTEXT = "infraternal/keywrap/v1";
@@ -84,6 +84,8 @@ const PEOPLE_ERROR_MESSAGES = {
   people_last_ca_admin: "Another admin must set up server unlock before you can make this change.",
   people_full: "All six places are taken. Remove someone or cancel an invite to free one.",
   invite_signed_in: "You're already signed in.",
+  // The setup account of a setup that never finished (D26 amended 2026-12-12); `roster-setup.ts` SETUP_EXPIRED.
+  setup_unfinished: "Setup didn't finish. Run the setup command again at the server's console.",
 } as const;
 
 /** Carries safe guidance, HTTP status, and a deadline or People code when available. */
@@ -661,6 +663,8 @@ async function registerNewAccount(
       const rosterBase = owner ? await rosterKeyBase(dek) : undefined;
       const recoveryWrap = await wrapDek(recovery.wrap, dek, userId, "recovery");
       let finishPromise: Promise<void> | undefined;
+      // Seconds the setup token has left when the server kept the owner pending (D26 amended 2026-12-12).
+      let setupLife: number | undefined;
       await showRecoveryWords(recoveryWords, () => {
         // Keep a single ceremony response if the confirmation button is activated twice.
         if (!finishPromise) {
@@ -670,7 +674,7 @@ async function registerNewAccount(
             passkey_wrap: passkeyWrap,
             recovery_wrap: recoveryWrap,
             recovery_verifier: recovery.verifier,
-          }).then(() => undefined).catch((error: unknown) => {
+          }).then((answer) => { setupLife = setupTokenLife(answer); }).catch((error: unknown) => {
             // A transient rejection can be retried with the same ceremony proof.
             finishPromise = undefined;
             throw error;
@@ -680,13 +684,19 @@ async function registerNewAccount(
       });
       // The account and its session exist once the finish went through; the new owner's setup
       // ceremony then makes the server's roster genesis (G6: no screen) with the seed made above,
-      // held only while its window runs. Not awaited.
+      // held only while its window runs.
       // The new signer wrap is not listed here: only the server's confirmation of its save puts it in
       // the ceremony's plan (startOwnerSetup; r4 review P2-1).
       if (owner && finishPromise) {
         const stored: StoredWrap[] = [{ kind: "passkey", key_id: keyId, wrap: {} as Wrap, prf_input: vaultInput }];
-        startOwnerSetup(userId, signer, { base: rosterBase, rpId: publicKey.rp.id, stored }, needsPress);
+        const result = startOwnerSetup(userId, signer, { base: rosterBase, rpId: publicKey.rp.id, stored }, needsPress, setupLife);
         signer = undefined;
+        // A pending owner reaches nothing but the setup routes until the genesis finishes and the server spends the
+        // token (D26 amended 2026-12-12), so the setup card waits here, showing the setup line, and the app opens
+        // only once the setup is done. A token that ran out first leaves no account behind.
+        if (setupLife !== undefined && await result !== "done") {
+          throw new AuthError(PEOPLE_ERROR_MESSAGES.setup_unfinished, 409, undefined, "setup_unfinished");
+        }
       }
       return userId;
     } finally {
@@ -1515,19 +1525,33 @@ export function ownerGenesisSettled(): Promise<void> {
  * (`roster-setup.ts`: capped backoff, the line on screen, "Finish setup" once it gives up; orch Q1). Only an owner
  * setup ceremony signs a genesis (review P2-3, narrowed; D501 18:41 amendment). Without a seed (the passkey gave no
  * signer output, or its wrap was not saved), the line offers "Finish setup" at once; when the prompt for it needed a
- * fresh press (`needsPress`), "Continue" (r4 review P3-2). Takes ownership of `signer`. Never rejects.
+ * fresh press (`needsPress`), "Continue" (r4 review P3-2). Takes ownership of `signer`.
+ *
+ * `tokenLife` is the seconds the setup token had left when the server kept the owner pending (D26 amended 2026-12-12):
+ * the window is then bound to the token (`bindSetupToken`) and the result says how the setup ended, `done` or
+ * `expired`. Without it (no pending setup) the result is `undefined` at once. Never rejects; a setup module that could
+ * not load counts as `expired`, since nothing could finish the setup.
  */
-function startOwnerSetup(userId: string, signer: CeremonySigner | undefined, owner: OwnerSetup, needsPress = false): void {
-  rosterSignIn = rosterSignIn
-    .then(async () => {
-      const made = signer?.wrap;
-      let seed = signer ? await savedSigner(signer) : undefined;
-      // The ceremony's plan lists the new wrap only once the server confirmed it (r4 review P2-1): after a failed save,
-      // "Finish setup" makes and saves a fresh seed before it signs anything.
-      const confirmed: OwnerSetup = seed && made ? { ...owner, stored: [...owner.stored, confirmedSignerWrap(made)] } : owner;
+function startOwnerSetup(
+  userId: string,
+  signer: CeremonySigner | undefined,
+  owner: OwnerSetup,
+  needsPress = false,
+  tokenLife?: number,
+): Promise<SetupResult | undefined> {
+  // The result travels boxed: a bare promise would be adopted, holding the hand-over chain until the setup ends, while
+  // the genesis orders its own adoption behind that chain (orderedWithSignIn).
+  const bound = rosterSignIn.then(async (): Promise<{ result?: Promise<SetupResult> }> => {
+    const made = signer?.wrap;
+    let seed = signer ? await savedSigner(signer) : undefined;
+    // The ceremony's plan lists the new wrap only once the server confirmed it (r4 review P2-1): after a failed save,
+    // "Finish setup" makes and saves a fresh seed before it signs anything.
+    const confirmed: OwnerSetup = seed && made ? { ...owner, stored: [...owner.stored, confirmedSignerWrap(made)] } : owner;
+    try {
+      const setup = await rosterSetup();
+      const result = tokenLife === undefined ? undefined : setup.bindSetupToken(tokenLife * 1000);
       ownerGenesis = (async () => {
         try {
-          const setup = await rosterSetup();
           const ceremony = await setupCeremony(userId, confirmed);
           if (!seed && needsPress) { setup.offerSetupContinue(ceremony); return; }
           if (!seed) { setup.offerSetupFinish(ceremony); return; }
@@ -1538,8 +1562,26 @@ function startOwnerSetup(userId: string, signer: CeremonySigner | undefined, own
           seed?.fill(0);
         }
       })().catch(() => undefined);
-    })
-    .catch(() => undefined);
+      return result ? { result } : {};
+    } catch (error: unknown) {
+      seed?.fill(0);
+      throw error;
+    }
+  });
+  rosterSignIn = bound.then(() => undefined, () => undefined);
+  const unbound = tokenLife === undefined ? undefined : "expired";
+  return bound.then(({ result }) => result ?? unbound, () => unbound);
+}
+
+/**
+ * The seconds the setup token has left, from the registration's answer, when the server kept the new owner pending
+ * (`setup_pending`; D26 amended 2026-12-12); `undefined` when the setup was not left pending. Exported for its unit test.
+ */
+export function setupTokenLife(answer: unknown): number | undefined {
+  if (typeof answer !== "object" || answer === null) return undefined;
+  const { setup_pending: pending, setup_expires_in: left } = answer as Record<string, unknown>;
+  if (pending !== true) return undefined;
+  return typeof left === "number" && Number.isFinite(left) && left > 0 ? left : 0;
 }
 
 /**
@@ -1589,10 +1631,10 @@ function checkRosterAnchor(userId: string, admin: boolean, sealed: string | unde
 
 /**
  * Flag the D498 question for `userId`'s session (`markRosterAnchorMissing`) and, when the server
- * has no roster at all, show the unfinished-setup line (`roster-setup.ts`): the owner closed the
- * page that was making it, or the server's roster was reset. This sign-in signs nothing, and the
- * line offers no action, the owner's included: only the setup ceremony signs a genesis (orch ruling
- * 2026-12-12).
+ * has no roster at all, show the unfinished-setup line (`roster-setup.ts`). A setup now finishes
+ * only with its genesis (D26 amended 2026-12-12), so this is a server whose roster was reset. This
+ * sign-in signs nothing, and the line offers no action, the owner's included: only the setup
+ * ceremony signs a genesis (orch ruling 2026-12-12).
  */
 function anchorMissing(userId: string): void {
   markRosterAnchorMissing(userId);
@@ -1701,7 +1743,7 @@ export async function post<Result = unknown>(action: string, body: unknown, head
     throw new UnreachableError();
   }
   if (!response.ok) {
-    if (action.startsWith("people-") || action === "registration-finish" || action === "login-start") {
+    if (action.startsWith("people-") || action === "registration-finish" || action === "login-start" || action === "login-finish") {
       const answer = await response.json().catch(() => undefined) as { code?: unknown } | undefined;
       if (typeof answer?.code === "string" && Object.hasOwn(PEOPLE_ERROR_MESSAGES, answer.code)) {
         const code = answer.code as keyof typeof PEOPLE_ERROR_MESSAGES;

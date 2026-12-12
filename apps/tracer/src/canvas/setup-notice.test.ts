@@ -5,15 +5,16 @@
  * set up with the owner's "Finish setup" once they gave up, "Waiting for you to authenticate…"
  * while that ceremony waits, asks anyone else to ask the owner, and leaves once a roster exists;
  * showing the page again asks the server again. A prompt that needs one more press says "One more
- * step to finish setting up." with "Continue" (r4 review P3-2). The toast surface is a recorder.
+ * step to finish setting up." with "Continue" (r4 review P3-2). A setup whose token ran out says it
+ * didn't finish, with no action (D26 amended 2026-12-12). The toast surface is a recorder.
  */
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { ICON_ALERT, ICON_CLOCK } from "../../../../packages/ui/src/icons";
 import type { ToastController, ToastMessage } from "../../../../packages/ui/src/toast";
 import {
-  endRosterSetup, finishRosterSetup, noteSetupPress, noteUnfinishedSetup, offerSetupContinue, offerSetupFinish, rosterSetupPhase, runSetupCeremony,
-  SETUP_ASK_OWNER, SETUP_AUTHENTICATE, SETUP_CONTINUE, SETUP_FINISH, SETUP_FINISHING, SETUP_ONE_MORE, SETUP_PRESS_AGAIN, SETUP_UNFINISHED,
-  SETUP_UNREACHABLE, type SetupRun, useSetupClock,
+  bindSetupToken, endRosterSetup, finishRosterSetup, noteSetupPress, noteUnfinishedSetup, offerSetupContinue, offerSetupFinish,
+  rosterSetupPhase, runSetupCeremony, SETUP_ASK_OWNER, SETUP_AUTHENTICATE, SETUP_CONTINUE, SETUP_EXPIRED, SETUP_FINISH, SETUP_FINISHING,
+  SETUP_ONE_MORE, SETUP_PRESS_AGAIN, SETUP_UNFINISHED, SETUP_UNREACHABLE, type SetupRun, useSetupClock,
 } from "../roster-setup";
 import { SETUP_NOTICE_KEY, watchSetupNotice } from "./setup-notice";
 
@@ -118,4 +119,13 @@ test("a Finish setup press that made nothing says why, and the next press clears
     expect(shown.at(-1)).toMatchObject({ message: SETUP_UNFINISHED, action: { label: SETUP_FINISH } });
     stop();
   }
+});
+
+test("a setup whose token ran out says it didn't finish, with the alert glyph and no action (D26 amended 2026-12-12)", async () => {
+  const stop = watchSetupNotice(toast, () => {});
+  expect(await bindSetupToken(0)).toBe("expired");
+  expect(rosterSetupPhase()).toBe("expired");
+  expect(shown.at(-1)).toMatchObject({ key: SETUP_NOTICE_KEY, message: SETUP_EXPIRED, duration: 0, icon: ICON_ALERT });
+  expect(shown.at(-1)?.action).toBeUndefined();
+  stop();
 });

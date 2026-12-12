@@ -5,16 +5,18 @@
  * fake server) again on the capped backoff while it does not finish, shows the line the whole time,
  * releases (wipes) its seed exactly once however it ends, offers "Finish setup" to the owner once
  * it gives up, and clears the line once a roster exists. "Finish setup" runs a new ceremony (a fresh
- * authenticate) and a fresh window. A later sign-in offers it to nobody (orch ruling 2026-12-12). An attempt that
- * never answers is cut off at its time limit. Time is a fake clock stepped by each wait.
+ * authenticate) and a fresh window. A later sign-in offers it to nobody (orch ruling 2026-12-12).
+ * An attempt that never answers is cut off at its time limit. A window bound to its setup token
+ * (D26 amended 2026-12-12) gives up no later than the token's end, offers "Finish setup" only while
+ * the token is live, and then says the setup didn't finish. Time is a fake clock stepped by each wait.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { installFakeIndexedDb } from "../test/fake-indexeddb";
 import type { GenesisSigner } from "./roster-genesis.on-demand";
 import {
-  endRosterSetup, finishRosterSetup, genesisOutcome, noteUnfinishedSetup, offerContinueStep, offerSetupContinue, recheckRosterSetup,
+  bindSetupToken, endRosterSetup, finishRosterSetup, genesisOutcome, noteUnfinishedSetup, offerContinueStep, offerSetupContinue, recheckRosterSetup,
   rosterSetupPhase, rosterSetupSettled, runSetupCeremony, SETUP_CONTINUE, SETUP_CONTINUE_PROMPT_MS, SETUP_ATTEMPT_FLOOR_MS, SETUP_ATTEMPT_LIMIT_MS, SETUP_BACKOFF_MS, SETUP_FINISH,
-  SETUP_GIVE_UP_MS, setupAction, type SetupCeremony, type SetupOutcome, type SetupPhase, type SetupRun, stopForPageHide,
+  SETUP_EXPIRED, SETUP_GIVE_UP_MS, setupAction, setupLine, type SetupCeremony, type SetupOutcome, type SetupPhase, type SetupRun, stopForPageHide,
   useSetupClock, watchRosterSetup,
 } from "./roster-setup";
 
@@ -373,6 +375,7 @@ describe("unfinished server setup (#801 U5, review P2-B)", () => {
     expect(rosterSetupPhase()).toBe("unfinished");
     // Only the setup ceremony signs a genesis (orch ruling 2026-12-12): no action, the owner's included.
     expect(setupAction()).toBeUndefined();
+    expect(setupLine("unfinished")).toEqual({ message: "This server isn't fully set up. Ask the owner to finish setup." });
     await runSetupCeremony();
     expect(rosterSetupPhase()).toBe("unfinished");
     exists = true;
@@ -388,5 +391,101 @@ describe("unfinished server setup (#801 U5, review P2-B)", () => {
     await noteUnfinishedSetup(async () => { throw new Error("offline"); });
     expect(rosterSetupPhase()).toBe("none");
     await rosterSetupSettled();
+  });
+});
+
+/**
+ * A fake clock whose timers fire too: each wait moves time on and fires every timer it passes, so the token's end and
+ * each attempt's limit come exactly when the clock reaches them. `advance` moves it by hand.
+ */
+function timerClock() {
+  const clock = { now: 0, advance(ms: number) {
+    clock.now += ms;
+    for (const timer of timers.splice(0)) {
+      if (timer.stop.aborted) continue;
+      if (timer.at <= clock.now) timer.fire(); else timers.push(timer);
+    }
+  } };
+  const timers: { at: number; fire: () => void; stop: AbortSignal }[] = [];
+  useSetupClock({
+    now: () => clock.now,
+    wait: async (ms) => { clock.advance(ms); },
+    expire: (ms, stop) => new Promise<void>((fire) => { timers.push({ at: clock.now + ms, fire, stop }); }),
+  });
+  return clock;
+}
+
+describe("a setup bound to its token (D26 amended 2026-12-12)", () => {
+  beforeEach(() => { endRosterSetup(); useSetupClock(); });
+
+  test("with less than ten minutes left, the attempts stop at the token's end, offer no Finish setup, and say so", async () => {
+    const clock = timerClock();
+    const seen = phases();
+    const result = bindSetupToken(90_000);
+    const run = windowOf(async () => "retry");
+    await finishRosterSetup(run, unused);
+    expect(await result).toBe("expired");
+    expect(seen).toEqual(["none", "finishing", "expired"]);
+    expect(clock.now).toBeLessThanOrEqual(90_000);
+    expect(setupAction()).toBeUndefined();
+    expect(setupLine("expired")).toEqual({ message: SETUP_EXPIRED });
+    expect(run.released.count).toBe(1);
+  });
+
+  test("with time left after ten minutes, Finish setup is offered until the token's end, and a press after it asks nothing", async () => {
+    const clock = timerClock();
+    const seen = phases();
+    const result = bindSetupToken(SETUP_GIVE_UP_MS + 5 * 60_000);
+    let ceremonies = 0;
+    const ceremony: SetupCeremony = async () => { ceremonies += 1; return undefined; };
+    await finishRosterSetup(windowOf(async () => "retry"), ceremony);
+    expect(rosterSetupPhase()).toBe("stopped");
+    expect(setupAction()).toBe(SETUP_FINISH);
+    // A press while the token is live asks the person (and a cancelled ceremony puts the offer back).
+    await runSetupCeremony();
+    expect(ceremonies).toBe(1);
+    expect(setupAction()).toBe(SETUP_FINISH);
+    // The token's end takes the offer away.
+    clock.advance(5 * 60_000);
+    expect(await result).toBe("expired");
+    expect(rosterSetupPhase()).toBe("expired");
+    expect(setupAction()).toBeUndefined();
+    await runSetupCeremony();
+    expect(ceremonies).toBe(1);
+    expect(seen).toEqual(["none", "finishing", "stopped", "authenticating", "stopped", "expired"]);
+  });
+
+  test("a roster resolves the setup done; a final refusal expires it at once", async () => {
+    timerClock();
+    const done = bindSetupToken(60_000);
+    await finishRosterSetup(windowOf(async () => "done"), unused);
+    expect(await done).toBe("done");
+    expect(rosterSetupPhase()).toBe("none");
+
+    const refused = bindSetupToken(60_000);
+    const run = windowOf(async () => "stop");
+    await finishRosterSetup(run, unused);
+    expect(await refused).toBe("expired");
+    expect(rosterSetupPhase()).toBe("expired");
+    expect(run.released.count).toBe(1);
+  });
+
+  test("a token with no time left expires the offer at once, and sign-out ends the wait", async () => {
+    timerClock();
+    const none = bindSetupToken(0);
+    expect(await none).toBe("expired");
+    expect(rosterSetupPhase()).toBe("expired");
+
+    // An expired setup does not start again behind the line: the window that arrives late is released unused.
+    const late = windowOf(async () => "done");
+    await finishRosterSetup(late, unused);
+    expect(late.released.count).toBe(1);
+    expect(rosterSetupPhase()).toBe("expired");
+
+    endRosterSetup();
+    const waiting = bindSetupToken(60_000);
+    endRosterSetup();
+    expect(await waiting).toBe("expired");
+    expect(rosterSetupPhase()).toBe("none");
   });
 });
