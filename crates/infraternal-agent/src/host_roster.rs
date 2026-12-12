@@ -16,6 +16,10 @@
 //! be listed by a roster this host verified. A fresh deployment gets that roster from its first
 //! admin's device, which signs the genesis (`infraternal-browser-signer`, #801 U5).
 //!
+//! This refusal is Linux-only today: this module, and the mesh peer gate that asks it
+//! (`plugins.rs`, `roster_peer_gate`), compile only for Linux builds with `remote` and `mesh`.
+//! A macOS host has no host roster yet and does not run this check.
+//!
 //! # Sync on reconnect (`roster.sync`)
 //!
 //! When the server links to this host it calls `roster.sync` with its head tuple and at most one
@@ -79,7 +83,7 @@ struct Held {
 #[derive(Clone)]
 pub enum Published {
     /// No anchor has been installed yet. Admits no peer: with no verified roster there is no
-    /// key this host can trust.
+    /// key this host can trust. (Linux only, like this whole module; see the module docs.)
     Unanchored,
     /// The holder verified and stored this roster.
     Verified(Arc<PinnedView>),
