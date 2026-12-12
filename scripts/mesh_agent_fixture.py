@@ -39,8 +39,9 @@ class BinaryNode:
 
         With `identity=True`, the daemon also gets a new durable identity folder and installation
         ID, the way the server starts its own host (U5, #801, D436), so it can sign its genesis
-        record and keep a verified roster; see `admit_genesis`. Pass an earlier node's
-        `(identity, installation)` instead to restart that host with its identity key and roster.
+        record and keep a verified roster; see `HostFixtures` and `first_start`. Pass an earlier
+        node's `(identity, installation)` instead to restart that host with its identity key and
+        roster.
         Its mesh folder is its state folder, so the record names the `WireGuard` key the node
         really uses.
         """
@@ -78,28 +79,6 @@ class BinaryNode:
         identity = self.call("mesh.identity", {})
         assert identity is not None
         self.stdout = io.StringIO(json.dumps(identity) + "\n")
-
-    def admit_genesis(self, genesis_fixture, roles):
-        """Give this node a verified roster whose genesis tags it with `roles` (U5, #801, D491).
-
-        The same three steps the server takes for its own host: the node signs its own record
-        for a fresh deployment (`roster.genesis_proof`), the `roster_genesis_fixture` example
-        adds the role tags and signs the genesis with throwaway admin and keeper keys, and the
-        node verifies and pins it (`roster.genesis_admit`). The node then signs `applied` for
-        each role it can hold, on its own, a moment later; callers wait for the role they need.
-        Needs `identity=True` at start.
-        """
-        assert self.identity is not None, "admit_genesis needs a node started with identity=True"
-        deployment = base64.b64encode(os.urandom(32)).decode()
-        owner = base64.b64encode(os.urandom(16)).decode()
-        proof = self.call("roster.genesis_proof", {"deployment": deployment, "owner": owner})
-        lines = "\n".join([deployment, owner, proof["record"], proof["proof"], ",".join(roles)]) + "\n"
-        signed = subprocess.run([str(genesis_fixture)], input=lines, capture_output=True, text=True,
-                                timeout=60, check=False)
-        if signed.returncode:
-            raise RuntimeError(f"roster_genesis_fixture failed: {signed.stderr.strip()[:256]}")
-        head, genesis = signed.stdout.split()
-        self.call("roster.genesis_admit", {"head": head, "genesis": genesis})
 
     def until_accepted(self, action, value, timeout):
         """Repeat `action` until its reply says `accepted`, for at most `timeout` seconds.
