@@ -22,6 +22,8 @@
  * its terminal session is reattached through the infraternal agent". A `failed` event ends the run for that attempt; a
  * retry starts again from the failed stage with new `running` events. When `ready` is `done` the ring completes.
  */
+
+/** The four background stages that follow a live shell, in the order the server reports them. */
 export const SETUP_STAGES = ["install", "join", "start", "ready"] as const;
 /** One of the four background stages after the shell is up, in the order they happen. */
 export type SetupStageId = (typeof SETUP_STAGES)[number];
@@ -124,7 +126,7 @@ export const SETUP_LABEL: Record<SetupStageId, string> = { install: "Installing"
 
 /** What to do next, per failed step. The title already says what happened, so this says only what to try (plain words). */
 const NEXT: Record<FailedStep, string> = {
-  connect: "Make sure the host is still on, then try again.",
+  connect: "Make sure the device is still on, then try again.",
   upload: "Try again.",
   install: "Try again, or open the details to see where it stopped.",
   join: "Try again in a moment.",
@@ -146,6 +148,6 @@ export function setupGuide(host: string, view: SetupView): { title: string; effe
     start: `The infraternal agent didn't start on ${host}`,
     readiness: `${host} isn't ready yet`,
   } satisfies Record<FailedStep, string>)[step];
-  const next = view.retryAvailable === false ? "Setup has reached its retry limit. Remove this host, then add it again to start over." : NEXT[step];
+  const next = view.retryAvailable === false ? "Setup has reached its retry limit. Remove this device, then add it again to start over." : NEXT[step];
   return { title, effect: `Your other sessions keep working. ${next}`, details: view.message ?? "" };
 }

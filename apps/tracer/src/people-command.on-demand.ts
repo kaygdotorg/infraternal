@@ -4,18 +4,20 @@ import { ActionApprovalCancelled, checkSession, finishActionApproval, keyLifetim
 import { BRAND_MARK, KEY_MARK } from "./auth-marks";
 import { mountOnboarding, safeAuthMessage } from "./onboarding";
 
-/** Say exactly what the passkey tap will approve. */
-function describe(action: ActionApprovalReview["action"]): string {
+/**
+ * Say exactly what the passkey tap will approve. A computer is "this device" when the request carries no name (D469 as amended, #955).
+ */
+export function describeAction(action: ActionApprovalReview["action"]): string {
   const role = action.role === "admin" ? "an Admin" : "a Member";
   switch (action.kind) {
     case "invite": return `Invite ${action.username} as ${role}?`;
     case "role": return `Make ${action.username} ${role}?`;
     case "cancel": return `Cancel the invite for ${action.username}?`;
     case "remove": return `Remove ${action.username} from this server?`;
-    case "remote.host.remove": return `Remove ${action.host ?? "this host"}?`;
-    case "remote.host.promote": return `Move ${action.host ?? "this host"} to the system service?`;
+    case "remote.host.remove": return `Remove ${action.host ?? "this device"}?`;
+    case "remote.host.promote": return `Move ${action.host ?? "this device"} to the system service?`;
     case "security.admin-window.update": return `Set the browser admin window to ${keyLifetimeLabel((action.admin_window_minutes ?? 0) * 60)}?`;
-    case "mesh.node.delete": return `Remove ${action.target ?? "this host"} from Mesh?`;
+    case "mesh.node.delete": return `Remove ${action.target ?? "this device"} from Mesh?`;
   }
 }
 
@@ -64,7 +66,7 @@ export async function mountActionApproval(host: HTMLElement, token: string): Pro
       cancel.hidden = true;
       return;
     }
-    title.textContent = describe(review.action);
+    title.textContent = describeAction(review.action);
     const source = review.observed_source ? ` from ${review.observed_source}` : "";
     lede.textContent = [
       `Requested by ${review.requester}${source}. Reported device: ${review.device}. Reported surface: ${review.reported_surface}.`,
