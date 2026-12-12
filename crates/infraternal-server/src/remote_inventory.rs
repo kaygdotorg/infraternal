@@ -37,9 +37,15 @@ type AdmittedHostRow = (
 #[path = "remote_inventory_name_tests.rs"]
 mod name_tests;
 
+/// The admitted-device inventory behind the remote plugin: it lists and reads
+/// devices, and watches each one's census and session-ended reports.
 pub(crate) struct Source {
     pub pool: SqlitePool,
     pub hosts: RemoteHosts,
+    /// Sends "command finished" for sessions a device reports ended (#770,
+    /// #893). `None` where no account can be notified (feature registries
+    /// built without a server, tests).
+    pub push: Option<crate::push::Push>,
     #[cfg(feature = "mesh")]
     pub mesh: Option<infraternal_plugin_mesh::api::MeshService>,
 }
@@ -188,6 +194,9 @@ impl Inventory for Source {
                 return;
             };
             let mut inventory = actor.session_inventory();
+            // Sessions this device reports ended, already checked against its
+            // census by the actor (#893, #770).
+            let mut ends = actor.session_ends();
             let mut available = false;
             loop {
                 // Created before the pass reads anything, so a reservation recorded
@@ -264,6 +273,25 @@ impl Inventory for Source {
                             break;
                         }
                     }
+                    end = ends.recv() => match end {
+                        Ok(end) => {
+                            if let Ok(now) = crate::runtime::unix_seconds()
+                                && crate::terminal_device_end::record_and_notify(
+                                    &self.pool,
+                                    self.push.as_ref(),
+                                    Some(id),
+                                    end,
+                                    now,
+                                )
+                                .await
+                            {
+                                self.hosts.5.publish();
+                            }
+                        }
+                        // Lost reports cost notifications only; the census retires rows.
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
                     () = wait => {}
                     () = reserved => {}
                 }
@@ -403,6 +431,7 @@ mod tests {
         let source = Source {
             pool,
             hosts: RemoteHosts::default(),
+            push: None,
             #[cfg(feature = "mesh")]
             mesh: None,
         };
@@ -431,6 +460,7 @@ mod tests {
         let source = Source {
             pool: pool.clone(),
             hosts: RemoteHosts::default(),
+            push: None,
             #[cfg(feature = "mesh")]
             mesh: None,
         };
@@ -457,6 +487,7 @@ mod tests {
         let source = Source {
             pool,
             hosts: RemoteHosts::default(),
+            push: None,
             #[cfg(feature = "mesh")]
             mesh: None,
         };
@@ -480,6 +511,7 @@ mod tests {
         let source = Source {
             pool,
             hosts: RemoteHosts::default(),
+            push: None,
             #[cfg(feature = "mesh")]
             mesh: None,
         };
@@ -520,6 +552,7 @@ mod tests {
         let source = Source {
             pool,
             hosts: RemoteHosts::default(),
+            push: None,
             #[cfg(feature = "mesh")]
             mesh: None,
         };
@@ -556,6 +589,8 @@ mod tests {
             Err("host offline")
         );
     }
+    /// A device whose invitation was never redeemed (no certificate) is not listed, and a
+    /// cursor that is not a device's canonical id is refused.
     #[tokio::test]
     async fn unredeemed_invitations_are_not_admitted_and_cursors_are_canonical() {
         let (_, pool, host) = crate::enrollment::authority::tests::enrolled().await;
@@ -566,6 +601,7 @@ mod tests {
         let source = Source {
             pool,
             hosts: RemoteHosts::default(),
+            push: None,
             #[cfg(feature = "mesh")]
             mesh: None,
         };
@@ -590,6 +626,7 @@ mod tests {
         let source = Source {
             pool: pool.clone(),
             hosts: RemoteHosts::default(),
+            push: None,
             #[cfg(feature = "mesh")]
             mesh: None,
         };
@@ -691,6 +728,7 @@ mod tests {
         let source = Source {
             pool: pool.clone(),
             hosts: RemoteHosts::default(),
+            push: None,
             #[cfg(feature = "mesh")]
             mesh: None,
         };
@@ -769,6 +807,7 @@ mod pagination_tests {
         let source = Source {
             pool,
             hosts: RemoteHosts::default(),
+            push: None,
             #[cfg(feature = "mesh")]
             mesh: None,
         };
@@ -800,6 +839,7 @@ mod pagination_tests {
         let source = Source {
             pool,
             hosts: RemoteHosts::default(),
+            push: None,
             #[cfg(feature = "mesh")]
             mesh: None,
         };
@@ -848,6 +888,7 @@ mod cleanup_status_tests {
         let source = Source {
             pool: pool.clone(),
             hosts: RemoteHosts::default(),
+            push: None,
             #[cfg(feature = "mesh")]
             mesh: None,
         };

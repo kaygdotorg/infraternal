@@ -289,6 +289,45 @@ retire it; cached rows receive no such protection. An explicit saved exit or
 final Close remains conclusive even before that positive census, and no later
 census may revive a finally closed ID.
 
+A device also says when one of its sessions ended, because no server relay
+sees the exit any more (#893, D422 as amended, D491; owner answer
+2026-12-12, "Devices report"). Without it, a remote row the census stops
+listing stays open until it is older than the 30-minute reservation grace, and
+the account's "command finished" notification (#770) is never sent. The
+infraternal agent sends a complete `Event` on control stream 0 with
+`sub_id: 0` and exactly
+`{"type":"terminal.session.ended","session_id":UUID,"retired":BOOL}`, at most
+1024 bytes, with no other field. It carries no exit status, no output position
+and no time (D475). `retired` is `false` only when the session's program
+ended by itself and the shim left its saved ended record. A retirement, and a
+shim that died with no record (killed, crashed), sends `true`: the device
+cannot say a command finished. The agent sends one such Event per ended
+session, from the loop that publishes the census, on the same ordered lane and
+after the census that no longer lists the ID. That is when the shim's process
+is gone: right after the program exits when nobody holds the session, and at
+most the shim's ten-minute exit retention later when a viewer still drains
+it or its output is retained. A viewer attached at the exit already has
+`terminal.exited` on its own stream. Events that find the lane full
+wait in a bounded queue of 128 (oldest dropped) and go out when it has
+capacity, like the census; a lost Event costs only the notification, because
+the census still retires the row.
+
+The server accepts the Event on both the embedded link and leg B, through one
+path. It ignores, with no reply and no user-visible text, an Event for an ID
+that the link's latest census still lists (logged at debug, without the ID),
+and an ID with no row of the sending link's device. Otherwise it sets
+`closed_at` on that row if it is still open, scoped to the device (on leg B,
+`remote_host_id` is that device; the embedded link owns the rows with none).
+During an update switch that write is skipped like every terminal-row write,
+and the census closes the row later. When `retired` is `false`, the server
+sends the "command finished" notification to the row's account, if the
+account turned that kind on, while the row is open or closed for at most ten
+minutes. The census that precedes the Event may already have closed the row,
+so the notification does not depend on this write; a repeated Event stays
+quiet because the server remembers the sessions it already announced. What
+the server learns is one bit per ended session, whether it ended by itself or
+was taken down; when it ended is already visible from the census.
+
 Bodies of control frames are JSON. They are not on the hot path, and JSON
 lets the HTTP API, CLI, MCP and the wire share one schema per action. Terminal
 frames are binary, because they carry each keystroke and each output chunk.

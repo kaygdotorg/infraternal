@@ -221,6 +221,8 @@ mod socket_authority;
 mod stream_close;
 /// Closes local terminal rows a fresh shim census no longer lists, on the D379 writer (#562).
 mod terminal_census;
+/// Records a session its device reported ended and sends "command finished" (#893, #770).
+mod terminal_device_end;
 mod terminal_exit;
 /// Closes a remote host's terminal row once the host reports its shell gone (#588).
 mod terminal_remote_gone;

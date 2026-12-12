@@ -1446,6 +1446,8 @@ pub async fn compiled(pool: &sqlx::SqlitePool) -> Result<PluginRuntime, PluginEr
         None,
         #[cfg(feature = "remote")]
         crate::remote_runtime::RemoteHosts::default(),
+        #[cfg(feature = "remote")]
+        None,
     )
     .await
 }
@@ -1476,6 +1478,7 @@ pub(crate) async fn compiled_with_hosts(
         &infraternal_db::Database,
     >,
     #[cfg(feature = "remote")] hosts: crate::remote_runtime::RemoteHosts,
+    #[cfg(feature = "remote")] push: Option<crate::push::Push>,
 ) -> Result<PluginRuntime, PluginError> {
     #[cfg(feature = "mesh")]
     let mesh_plugin = Arc::new(public_origin.map_or_else(
@@ -1505,6 +1508,7 @@ pub(crate) async fn compiled_with_hosts(
             Arc::new(crate::remote_inventory::Source {
                 pool: pool.clone(),
                 hosts: hosts.clone(),
+                push,
                 #[cfg(feature = "mesh")]
                 mesh: Some(mesh_service.clone()),
             }),

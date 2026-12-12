@@ -206,6 +206,8 @@ pub(super) async fn run(
                     "Upgrade the infraternal session shim, or close this session in the app and recreate it.",
                 ));
             }
+            // A requested end is not a finished command (#893, #770).
+            crate::lifecycle::closing(session.id);
             send(&mut session.peer, &Frame::CloseSession).await?;
             Ok(Reply::ok(
                 "Session close requested.",
@@ -354,6 +356,7 @@ fn publish(
         if saved.is_err()
             && let Ok(mut cleanup) = sessions::connect_sequenced(session, session_id).await
         {
+            crate::lifecycle::closing(session_id);
             let _ = send(&mut cleanup.peer, &Frame::CloseSession).await;
         }
         saved

@@ -14,6 +14,11 @@ pub(super) enum Notice<'a> {
         #[serde(serialize_with = "serialize_session_ids")]
         session_ids: &'a [[u8; 16]],
     },
+    /// One session left this device's census (#893, #770). `retired` is false
+    /// only when its program ended by itself; it carries no exit status, output
+    /// position or time (D475). See contracts/wire.md.
+    #[serde(rename = "terminal.session.ended")]
+    SessionEnded { session_id: Uuid, retired: bool },
     /// Sent when a session's replay has caught up. `out_seq` is the output cursor,
     /// written as a decimal string; `cols` and `rows` are the terminal size.
     #[serde(rename = "terminal.replay_complete")]
@@ -117,6 +122,26 @@ mod tests {
         assert_eq!(replay["type"], "terminal.replay_complete");
         assert_eq!(replay["session_id"], id.to_string());
         assert_eq!(replay["out_seq"], "18446744073709551615");
+    }
+
+    /// The session-ended report carries exactly its type, the session id and
+    /// the retired bit, and stays inside the server's 1024-byte control bound.
+    #[test]
+    fn session_ended_is_identity_and_one_bit_only() {
+        let id = Uuid::from_bytes([3; 16]);
+        for retired in [false, true] {
+            let event = Notice::SessionEnded {
+                session_id: id,
+                retired,
+            }
+            .json()
+            .unwrap();
+            assert!(event.len() <= 1024);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&event).unwrap(),
+                serde_json::json!({"type":"terminal.session.ended", "session_id":id.to_string(), "retired":retired})
+            );
+        }
     }
 
     #[test]

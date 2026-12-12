@@ -323,6 +323,22 @@ pub(crate) enum SessionInventoryState {
     Available(Arc<[[u8; 16]]>),
 }
 
+/// One session a device reported ended (`terminal.session.ended`, contracts/wire.md).
+/// Carries only the session id and whether it was taken down rather than ended
+/// by its program; never an exit status (D475).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SessionEnd {
+    /// The session id.
+    pub(crate) id: [u8; 16],
+    /// True when the session was retired or its shim died without a saved
+    /// ended record; only `false` may lead to a "command finished" notification.
+    pub(crate) retired: bool,
+}
+
+/// Reports one actor buffers for each slow receiver; matches the device's own
+/// ended-report queue (`ENDED_QUEUE` in the infraternal agent's lifecycle).
+const SESSION_ENDS: usize = 128;
+
 /// Bounded command sender for the embedded agent actor.
 #[derive(Clone)]
 pub(crate) struct EmbeddedAgent {
@@ -342,6 +358,9 @@ pub(crate) struct EmbeddedAgent {
     session_inventory: watch::Sender<SessionInventoryState>,
     /// `infraternal windows` requests from the host's sessions (D493), for [`crate::windows`].
     window_requests: tokio::sync::broadcast::Sender<Bytes>,
+    /// Sessions the host's infraternal agent reported ended, after the actor
+    /// checked them against its latest census (#893, #770). See [`SessionEnd`].
+    session_ends: tokio::sync::broadcast::Sender<SessionEnd>,
     /// What the host's infraternal agent said about itself in its latest Hello:
     /// its OS ("macOS" or "Linux") and whether its enrollment has the server's
     /// direct address. `None` before a Hello, for the server itself and for
@@ -532,6 +551,7 @@ impl EmbeddedAgent {
         let (restarts, restart_notice) = tokio::sync::watch::channel(());
         let (session_inventory, _) = watch::channel(SessionInventoryState::Pending);
         let window_requests = tokio::sync::broadcast::channel(8).0;
+        let session_ends = tokio::sync::broadcast::channel(SESSION_ENDS).0;
         #[cfg(feature = "remote")]
         let browser_links = BrowserLinks::default();
         #[cfg(feature = "mesh")]
@@ -553,6 +573,7 @@ impl EmbeddedAgent {
             #[cfg(feature = "mesh")]
             relay_wakes.clone(),
             window_requests.clone(),
+            session_ends.clone(),
             #[cfg(feature = "remote")]
             browser_links.clone(),
         ));
@@ -566,6 +587,7 @@ impl EmbeddedAgent {
             next_attachment_id: Arc::new(AtomicU64::new(1)),
             session_inventory,
             window_requests,
+            session_ends,
             #[cfg(feature = "mesh")]
             relay_wakes,
             #[cfg(feature = "remote")]
@@ -588,6 +610,7 @@ impl EmbeddedAgent {
         drop(cleanup_rx);
         let (session_inventory, _) = watch::channel(SessionInventoryState::Pending);
         let window_requests = tokio::sync::broadcast::channel(8).0;
+        let session_ends = tokio::sync::broadcast::channel(SESSION_ENDS).0;
         #[cfg(feature = "remote")]
         let browser_links = BrowserLinks::default();
         #[cfg(feature = "mesh")]
@@ -602,6 +625,7 @@ impl EmbeddedAgent {
             next_attachment_id: Arc::new(AtomicU64::new(1)),
             session_inventory,
             window_requests,
+            session_ends,
             #[cfg(feature = "mesh")]
             relay_wakes,
             #[cfg(feature = "remote")]
@@ -622,6 +646,7 @@ impl EmbeddedAgent {
         let (accepts, incoming) = mpsc::channel(1);
         let (session_inventory, _) = watch::channel(SessionInventoryState::Pending);
         let window_requests = tokio::sync::broadcast::channel(8).0;
+        let session_ends = tokio::sync::broadcast::channel(SESSION_ENDS).0;
         #[cfg(feature = "remote")]
         let browser_links = BrowserLinks::default();
         #[cfg(feature = "mesh")]
@@ -645,6 +670,7 @@ impl EmbeddedAgent {
             #[cfg(feature = "mesh")]
             relay_wakes.clone(),
             window_requests.clone(),
+            session_ends.clone(),
             #[cfg(feature = "remote")]
             browser_links.clone(),
         ));
@@ -659,6 +685,7 @@ impl EmbeddedAgent {
                 next_attachment_id: Arc::new(AtomicU64::new(1)),
                 session_inventory,
                 window_requests,
+                session_ends,
                 #[cfg(feature = "mesh")]
                 relay_wakes,
                 #[cfg(feature = "remote")]
@@ -976,6 +1003,14 @@ impl EmbeddedAgent {
         self.window_requests.subscribe()
     }
 
+    /// Sessions this link's infraternal agent reported ended and its latest
+    /// census no longer lists (`terminal.session.ended`, #893, #770). A slow
+    /// receiver that lags loses the oldest reports: each costs only one
+    /// "command finished" notification, never a row, which the census retires.
+    pub(crate) fn session_ends(&self) -> tokio::sync::broadcast::Receiver<SessionEnd> {
+        self.session_ends.subscribe()
+    }
+
     /// The capability bits the host's infraternal agent offered in its latest Hello
     /// (`infraternal_plugin_api::channel`). The browser mesh lease and pin check
     /// `BROWSER_PEER_CAPABILITY` here, and setup's readiness check
@@ -1105,6 +1140,7 @@ impl EmbeddedAgent {
         let (restarts, restart_notice) = tokio::sync::watch::channel(());
         let (session_inventory, _) = watch::channel(SessionInventoryState::Pending);
         let window_requests = tokio::sync::broadcast::channel(8).0;
+        let session_ends = tokio::sync::broadcast::channel(SESSION_ENDS).0;
         #[cfg(feature = "remote")]
         let browser_links = BrowserLinks::default();
         #[cfg(feature = "mesh")]
@@ -1126,6 +1162,7 @@ impl EmbeddedAgent {
             #[cfg(feature = "mesh")]
             relay_wakes.clone(),
             window_requests.clone(),
+            session_ends.clone(),
             #[cfg(feature = "remote")]
             browser_links.clone(),
         ));
@@ -1139,6 +1176,7 @@ impl EmbeddedAgent {
             next_attachment_id: Arc::new(AtomicU64::new(1)),
             session_inventory,
             window_requests,
+            session_ends,
             #[cfg(feature = "mesh")]
             relay_wakes,
             #[cfg(feature = "remote")]
@@ -1585,6 +1623,8 @@ enum Incoming {
     },
     ControlEvent,
     SessionInventory(Vec<[u8; 16]>),
+    /// A device's `terminal.session.ended` report (#893, #770).
+    SessionEnded(SessionEnd),
     /// An `infraternal windows` request from one of the host's sessions (D493).
     WindowRequest(Bytes),
     Ack {
@@ -1821,6 +1861,7 @@ async fn run_actor(
         infraternal_protocol::RelayWake,
     >,
     window_requests: tokio::sync::broadcast::Sender<Bytes>,
+    session_ends: tokio::sync::broadcast::Sender<SessionEnd>,
     #[cfg(feature = "remote")] browser_links: BrowserLinks,
 ) {
     let mut attachments = HashMap::<u64, AttachmentState>::new();
@@ -2116,6 +2157,23 @@ async fn run_actor(
                 if let Incoming::WindowRequest(event) = incoming {
                     // No receiver just means nobody serves windows here; the command times out.
                     let _ = window_requests.send(event);
+                    continue;
+                }
+                if let Incoming::SessionEnded(end) = incoming {
+                    // A census that still lists the session outranks the report:
+                    // the device sends it only after the census that dropped it,
+                    // so this is a device bug. Ignore it; the id stays out of logs
+                    // a person reads.
+                    let listed = matches!(
+                        &*session_inventory.borrow(),
+                        SessionInventoryState::Available(ids) if ids.contains(&end.id)
+                    );
+                    if listed {
+                        tracing::debug!("ignored a session-ended report for a session the census lists");
+                    } else {
+                        // No receiver just means nothing records ends here.
+                        let _ = session_ends.send(end);
+                    }
                     continue;
                 }
                 if let Incoming::SessionInventory(ids) = incoming {
@@ -3760,7 +3818,10 @@ async fn process_incoming(
         Incoming::RelayWake(_) => true,
         #[cfg(feature = "remote")]
         Incoming::BrowserPeer { .. } => true,
-        Incoming::ControlEvent | Incoming::SessionInventory(_) | Incoming::WindowRequest(_) => true,
+        Incoming::ControlEvent
+        | Incoming::SessionInventory(_)
+        | Incoming::SessionEnded(_)
+        | Incoming::WindowRequest(_) => true,
         Incoming::Disconnected | Incoming::Hello { .. } => false,
     }
 }
@@ -3803,6 +3864,41 @@ fn decode_session_inventory(event: &[u8]) -> Option<Vec<[u8; 16]>> {
     (unique.len() == ids.len()).then_some(ids)
 }
 
+/// The exact `terminal.session.ended` report: at most 1024 bytes, these three
+/// fields and nothing else (contracts/wire.md). Anything else is not one.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionEndedEvent {
+    /// The Event type; only `terminal.session.ended` is a report.
+    #[serde(rename = "type")]
+    kind: String,
+    /// The session that ended.
+    session_id: uuid::Uuid,
+    /// True when the session was taken down rather than its program ending by itself.
+    retired: bool,
+}
+
+/// Whether the Event is a JSON object at all. A derived struct decoder also
+/// accepts the array form (`["terminal.session.ended", "<id>", false]`), which
+/// the wire contract does not allow, so the exact-shape decoders check this
+/// first.
+fn is_json_object(event: &[u8]) -> bool {
+    event.trim_ascii_start().first() == Some(&b'{')
+}
+
+/// Decode a device's session-ended report, or `None` when the Event is not one
+/// or is malformed (a malformed report is dropped like any unknown Event).
+fn decode_session_ended(event: &[u8]) -> Option<SessionEnd> {
+    if event.len() > 1024 || !is_json_object(event) {
+        return None;
+    }
+    let report: SessionEndedEvent = serde_json::from_slice(event).ok()?;
+    (report.kind == "terminal.session.ended").then_some(SessionEnd {
+        id: *report.session_id.as_bytes(),
+        retired: report.retired,
+    })
+}
+
 /// Leave other bounded control Events available for protocol extensions.
 fn is_session_inventory_event(event: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(event).is_ok_and(|value| {
@@ -3818,6 +3914,9 @@ fn decode_event(stream_id: u32, sub_id: u32, event_json: &[u8], wire: &Bytes) ->
     if stream_id == CONTROL_STREAM {
         if is_session_inventory_event(event_json) {
             return decode_session_inventory(event_json).map(Incoming::SessionInventory);
+        }
+        if let Some(end) = decode_session_ended(event_json) {
+            return Some(Incoming::SessionEnded(end));
         }
         // An `infraternal windows` request has its own, larger bound for its note (D493).
         if event_json.len() <= crate::WINDOW_REQUEST_BYTES
@@ -4329,6 +4428,11 @@ mod regressions;
 #[cfg(test)]
 #[path = "session_exit_latency_tests.rs"]
 mod exit_latency_tests;
+
+/// Decoding and census checks for device session-ended reports (#893, #770).
+#[cfg(test)]
+#[path = "embedded_session_end_tests.rs"]
+mod session_end_tests;
 
 #[cfg(feature = "remote")]
 #[path = "embedded_priming.rs"]
