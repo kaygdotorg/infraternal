@@ -157,6 +157,24 @@ test("a final Close before the first positive census never revives a new ID", ()
   inventory.dispose();
 });
 
+test("a final Close for an id nothing here has seen yet ends it for the window that asked (#909)", () => {
+  const inventory = createLiveInventory({ accountId: "reopened-ended", host: "server" });
+  let changes = 0;
+  const off = inventory.onChange(() => { changes += 1; });
+  inventory.gone("server", "old-id", 3);
+  expect(inventory.get("server", "old-id")?.gone).toBe(true);
+  expect(inventory.get("server", "old-id")?.exit?.code).toBe(3);
+  expect(changes).toBe(1);
+  // It is an ended record: no list offers it, a later census keeps it for its window, and no other device can claim it.
+  expect(inventory.list("server")).toEqual([]);
+  inventory.reconcile("server", []);
+  expect(inventory.get("server", "old-id")?.gone).toBe(true);
+  inventory.gone("worker", "old-id");
+  expect(inventory.get("worker", "old-id")).toBeUndefined();
+  off();
+  inventory.dispose();
+});
+
 test("a later absence retires a new ID after its first positive census", () => {
   const inventory = createLiveInventory({ accountId: "confirmed-absence", host: "server" });
   inventory.attach("server", "new-id");

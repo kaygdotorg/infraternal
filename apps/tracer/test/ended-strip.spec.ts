@@ -114,6 +114,26 @@ test("Enter on the focused ended window starts a new shell", async ({ page }) =>
   await expectNewShell(page, win, ended);
 });
 
+test("reopening an ended session's address says it ended, not that the device can't be reached, and offers a new shell", async ({ page }) => {
+  test.setTimeout(120_000);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await openConsole(page);
+  const { ended } = await endedWindow(page);
+  const address = await page.evaluate(() => location.hash);
+  // A load without `fresh`, as a reload or a shared link is: the page knows nothing of the ended id until the device
+  // answers the window's attach with its final Close (#909).
+  await page.goto(`/?mock=1&proto=product&theme=ink${address}`);
+  const win = page.locator(".ui-window[data-interactive]:visible").first();
+  const hint = win.locator(".cl-noaccess-hint");
+  await expect(hint).toHaveText("This session has ended.", { timeout: 30_000 });
+  // sleep: the window's "Can't reach" watchdog (live.ts CONNECT_SLOW_MS, 10 s from mount) has no event to wait on; once its deadline has passed it must not have covered the ended notice.
+  await page.waitForTimeout(11_000);
+  await expect(hint).toHaveText("This session has ended.");
+  await expect(win).toHaveAttribute("data-status", "offline");
+  await win.getByRole("button", { name: "New shell" }).click();
+  await expectNewShell(page, win, ended);
+});
+
 test("a refused new shell says why in its window, and Try again recovers", async ({ page }) => {
   test.setTimeout(120_000);
   await page.setViewportSize({ width: 1440, height: 900 });

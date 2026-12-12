@@ -345,6 +345,8 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
         case "open": return;
         case "waiting": {
           this.waiting = state.reason === "no_private_route" ? "not-yet" : "temporary";
+          // An ended window keeps its ended notice: a late waiting state is no reason to say "Can't reach" over it (#909).
+          if (this.retired) return;
           // An answer, not slowness: say it now (and keep the words current if the reason changed).
           if (this.waiting === "not-yet" || this.watchdog.showing) this.watchdog.showNow();
           else this.armSlow();
@@ -412,7 +414,15 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
           if (first) options.firstHooks?.onExited?.(status);
         },
         // The ghost of the last screen sits in the host element, which the ended state hides.
-        onSessionGone: (status) => { if (first) settle(); options.onSessionGone?.(this.model.host, this.model.sessionId ?? "", status); },
+        onSessionGone: (status) => {
+          if (first) settle();
+          // The device's final answer: the window shows its ended state, and the "Can't reach" watchdog that has run
+          // since mount must neither fire over it later nor stay up from before (#909). Stopping it first matters: its
+          // clear takes the window's notice down, and the ended notice comes after, through the inventory.
+          this.retired = status === undefined ? (this.retired ?? {}) : { status };
+          this.endSlow();
+          options.onSessionGone?.(this.model.host, this.model.sessionId ?? "", status);
+        },
         onOpenRefused: (message, sessionList, action, calm) => {
           if (this.disposed) return true;
           if (first) settle();

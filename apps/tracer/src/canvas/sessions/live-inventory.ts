@@ -130,6 +130,19 @@ export function createLiveInventory(options: { accountId: string; host: string; 
     dismiss() { /* not offered: an ended session is forgotten at the next load (it is not saved) */ },
     // A final host answer stays exited even when another window selects the session.
     gone(host, id, status) {
+      // A window reopened at an ended session's address hears the device's final answer before anything here has
+      // seen the id: no census row, no attachment (that waits for a live stream). The answer still comes from the
+      // window's own device, so the id becomes that device's ended record, kept for the window that shows it (#909).
+      // An id another device already owns stays fenced. The id comes from the window's address, so a stale link naming
+      // another device's live id can hide that row in this tab until a reload; nothing here is saved, as with attach().
+      if (!id) return;
+      if (!owners.has(id)) {
+        owners.set(id, host);
+        opened.add(id);
+        records.set(id, { ...blank(id, "shell"), state: "exited", gone: true, ...(status === undefined ? {} : { exit: { code: status } }) });
+        emit();
+        return;
+      }
       const s = only(host, id) && records.get(id);
       if (s && (!s.gone || (status !== undefined && s.exit?.code !== status))) {
         awaitingCensus.delete(id);
