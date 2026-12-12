@@ -67,58 +67,6 @@ pub(crate) const CLIENT_WENT_AWAY: CloseReason = CloseReason::new(
     "websocket_closed",
     "browser closed the connection",
 );
-/// The infraternal agent on the host ended the terminal stream.
-pub(crate) const AGENT_STREAM_ENDED: CloseReason = CloseReason::new(
-    "agent_stream_ended",
-    "terminal_stream_closed",
-    "the infraternal agent ended the terminal stream",
-);
-/// The infraternal agent's connection to the server was lost.
-pub(crate) const AGENT_CONNECTION_DROPPED: CloseReason = CloseReason::new(
-    "agent_connection_dropped",
-    "server_link_lost",
-    "the infraternal agent lost its connection to the server",
-);
-/// The host could not accept the terminal attachment.
-pub(crate) const AGENT_CONNECTION_REFUSED: CloseReason = CloseReason::new(
-    "agent_connection_refused",
-    "terminal_attach_unavailable",
-    "the host could not accept the terminal attachment",
-);
-/// The host already shows as many terminals as one link carries (#562).
-///
-/// Owner wording rule (TASTE.md, "Plain, spelled-out wording"): the sentence
-/// says what happened and what to do, with no protocol terms. It reaches the
-/// browser as the reason of a `Close 1013` on the stream that was refused.
-pub(crate) const HOST_STREAM_LIMIT: CloseReason = CloseReason::new(
-    "stream_limit",
-    "host_stream_limit",
-    "this host already shows as many terminals as it can; close one to open another",
-);
-/// The terminal's input queue overflowed its flow-control limit.
-pub(crate) const INPUT_QUEUE_FULL: CloseReason = CloseReason::new(
-    "flow_control_refusal",
-    "input_queue_full",
-    "terminal input exceeded the flow-control limit",
-);
-/// The browser reader fell too far behind and must reconnect.
-pub(crate) const READER_FELL_BEHIND: CloseReason = CloseReason::new(
-    "flow_control_refusal",
-    "reader_fell_behind",
-    "the terminal reader fell behind and is reconnecting",
-);
-/// The terminal on the host stopped responding.
-pub(crate) const TERMINAL_ROUTE_IDLE: CloseReason = CloseReason::new(
-    "idle",
-    "terminal_route_unresponsive",
-    "the terminal on the host stopped responding",
-);
-/// The terminal output credit exceeded its limit.
-pub(crate) const CREDIT_REFUSED: CloseReason = CloseReason::new(
-    "flow_control_refusal",
-    "credit_exceeded",
-    "terminal output credit exceeded its limit",
-);
 /// The server could not keep up with connection replies.
 pub(crate) const REPLY_QUEUE_FULL: CloseReason = CloseReason::new(
     "flow_control_refusal",
@@ -142,27 +90,6 @@ pub(crate) const ATTACH_REFUSED: CloseReason = CloseReason::new(
     "auth_resume_refusal",
     "terminal_attach_refused",
     "the server refused the terminal attachment",
-);
-/// The rules refused a terminal because they no longer allow the account its shell runs as.
-pub(crate) const ACCESS_ENDED: CloseReason = CloseReason::new(
-    "auth_resume_refusal",
-    "terminal_access_ended",
-    infraternal_protocol::ACCESS_ENDED_REASON,
-);
-/// The rules could not be applied to a terminal because the account it runs as was never
-/// recorded (it started before the update). The words tell the person the next step.
-pub(crate) const ACCESS_UNCONFIRMED: CloseReason = CloseReason::new(
-    "auth_resume_refusal",
-    "terminal_account_unconfirmed",
-    infraternal_protocol::ACCESS_UNCONFIRMED_REASON,
-);
-/// An attach naming a session this account has no record of. The line never carries
-/// the named id: it may be another account's session, and logging it would let a
-/// client write arbitrary ids into the log.
-pub(crate) const ATTACH_UNOWNED: CloseReason = CloseReason::new(
-    "auth_resume_refusal",
-    "unowned_session_attach",
-    "the account has no such terminal session",
 );
 /// The account already has as many live connections as the server allows (`websocket::new_connection`).
 /// It gets its own words because the person can act on them: closing a tab they no longer need frees a
@@ -223,8 +150,6 @@ const MIXED_REASON: CloseReason = CloseReason::new(
 /// Which side ended the stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CloseWho {
-    /// The browser.
-    Browser,
     /// The server.
     Server,
     /// The infraternal agent on the host.
@@ -237,7 +162,6 @@ impl CloseWho {
     /// Name written to the log.
     const fn as_str(self) -> &'static str {
         match self {
-            Self::Browser => "browser",
             Self::Server => "server",
             Self::InfraternalAgent => "infraternal_agent",
             Self::Multiple => "multiple",
@@ -295,10 +219,6 @@ pub(crate) struct CloseRecord {
     pub(crate) browser_stream_close_code: Option<u16>,
     /// Short fixed text for the browser stream's close, if any.
     pub(crate) browser_stream_close_reason: Option<&'static str>,
-    /// WebSocket close code, if any.
-    pub(crate) websocket_code: Option<u16>,
-    /// WebSocket close reason text, if any.
-    pub(crate) websocket_reason: Option<&'static str>,
 }
 
 impl CloseRecord {
@@ -327,8 +247,6 @@ impl CloseRecord {
             agent_close_reason: None,
             browser_stream_close_code: None,
             browser_stream_close_reason: None,
-            websocket_code: None,
-            websocket_reason: None,
         }
     }
 }
@@ -697,23 +615,7 @@ fn emit(record: &CloseRecord, closes: u64, scope: Scope) {
         agent_close_reason = record.agent_close_reason.unwrap_or_default(),
         stream_close_code = record.browser_stream_close_code.unwrap_or_default(),
         stream_close_reason = record.browser_stream_close_reason.unwrap_or_default(),
-        websocket_code = record.websocket_code.unwrap_or_default(),
-        websocket_reason = record.websocket_reason.unwrap_or_default(),
     );
-}
-
-/// Browser close reasons are untrusted text; only known local strings can enter server logs.
-pub(crate) fn safe_websocket_reason(reason: &str) -> &'static str {
-    match reason {
-        "" => "",
-        "connection unresponsive" => "connection unresponsive",
-        "tracer connection rotation" => "tracer connection rotation",
-        "tracer resume probe" => "tracer resume probe",
-        "window closed" => "window closed",
-        "connection closed" => "connection closed",
-        "connection ended" => "connection ended",
-        _ => "other",
-    }
 }
 
 /// Agent close text is untrusted protocol input; only known static reasons enter logs or UI.
@@ -742,20 +644,6 @@ pub(crate) fn safe_agent_close_reason(reason: &str) -> &'static str {
         "shim refused terminal request" => "shim refused terminal request",
         "terminal stream limit" => "terminal stream limit",
         _ => "other",
-    }
-}
-
-/// A missing agent stream is a link drop; other terminal closes end just that stream.
-pub(crate) fn classify_terminal_close(reason: &'static str) -> CloseReason {
-    match reason {
-        "remote stream unavailable" => AGENT_CONNECTION_DROPPED,
-        "terminal command queue full; reattach and replay unacknowledged input"
-        | "input queue full" => INPUT_QUEUE_FULL,
-        "reader fell behind; reattach" => READER_FELL_BEHIND,
-        "terminal route unresponsive" | "connection unresponsive" => TERMINAL_ROUTE_IDLE,
-        "standby writer unavailable" => AGENT_CONNECTION_REFUSED,
-        "terminal stream limit" => HOST_STREAM_LIMIT,
-        _ => AGENT_STREAM_ENDED,
     }
 }
 
@@ -827,7 +715,7 @@ mod tests {
             ..CloseRecord::new(
                 owner,
                 CloseWho::InfraternalAgent,
-                AGENT_STREAM_ENDED,
+                PROTOCOL_ERROR,
                 Some(uuid::Uuid::from_u128(0x1234)),
                 session_id,
                 3,
@@ -892,7 +780,7 @@ mod tests {
         let now = Instant::now();
         for i in 0..10_000 {
             let mut unowned = record(owner(7), NO_SESSION);
-            unowned.reason = ATTACH_UNOWNED;
+            unowned.reason = ATTACH_REFUSED;
             unowned.browser_stream_id = u32::try_from(i % 64).unwrap() * 2 + 1;
             limiter.record(unowned, now, &mut lines.sink());
         }
@@ -940,6 +828,7 @@ mod tests {
         assert_eq!(limiter.accounts.len(), 1);
     }
 
+    /// Two closes in one window with different reasons and closers are summarized as mixed.
     #[test]
     fn mixed_reasons_and_closers_in_one_window_are_named_as_mixed() {
         let mut limiter = Limiter::default();
@@ -953,8 +842,8 @@ mod tests {
         limiter.record(record(owner(1), session(1)), now, &mut out);
         let mut other = record(owner(1), session(2));
         other.who = CloseWho::Server;
-        other.reason = INPUT_QUEUE_FULL;
-        other.reason.category = AGENT_STREAM_ENDED.category;
+        other.reason = FRAME_TOO_LARGE;
+        other.reason.category = PROTOCOL_ERROR.category;
         limiter.record(other, now, &mut out);
         limiter.finish(&mut out);
         let last = last.unwrap();
@@ -989,10 +878,10 @@ mod tests {
         assert_eq!(summaries[0]["fields"]["limit_scope"], "account");
         assert_eq!(
             summaries[0]["fields"]["message"],
-            "closed 512 times in 60 s, reason terminal_stream_closed"
+            "closed 512 times in 60 s, reason invalid_frame"
         );
         assert_eq!(capture.text().lines().count(), 2);
-        assert!(capture.text().contains("agent_stream_ended"));
+        assert!(capture.text().contains("protocol_error"));
         assert!(
             capture
                 .text()
@@ -1000,34 +889,25 @@ mod tests {
         );
     }
 
+    /// A close line carries the session's cursors and credit, and the infraternal agent's close
+    /// text only as a known fixed string: untrusted text never reaches the log.
     #[tokio::test]
     async fn close_line_has_session_counters_and_never_copies_untrusted_close_text() {
         let (capture, _guard) = Capture::start();
         let logger = StreamCloseLog::new();
         let mut close = record(owner(9), [9; 16]);
-        close.who = CloseWho::Browser;
+        close.who = CloseWho::InfraternalAgent;
         close.reason = CLIENT_WENT_AWAY;
-        close.websocket_code = Some(4000);
-        close.websocket_reason = Some(safe_websocket_reason("connection unresponsive"));
         close.agent_close_reason = Some(safe_agent_close_reason("private terminal contents"));
         logger.record(&close);
         settled();
 
         let events = capture.events("terminal_stream_closed");
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0]["fields"]["who"], "browser");
+        assert_eq!(events[0]["fields"]["who"], "infraternal_agent");
         assert_eq!(events[0]["fields"]["reason_category"], "client_went_away");
-        assert_eq!(events[0]["fields"]["websocket_code"], 4000);
-        assert_eq!(
-            events[0]["fields"]["websocket_reason"],
-            "connection unresponsive"
-        );
         assert_eq!(events[0]["fields"]["out_seq"], 2048);
         assert_eq!(events[0]["fields"]["input_acked"], 128);
-        assert_eq!(
-            safe_websocket_reason("private-token https://private.invalid"),
-            "other"
-        );
         assert_eq!(
             safe_agent_close_reason("terminal content and private-token"),
             "other"
@@ -1037,19 +917,20 @@ mod tests {
         assert!(!capture.text().contains("private terminal contents"));
     }
 
+    /// A close that names no owned session logs "none" for its session and host, never an id.
     #[tokio::test]
     async fn a_close_naming_no_owned_session_prints_none_for_session_and_host() {
         let (capture, _guard) = Capture::start();
         let logger = StreamCloseLog::new();
         let mut unowned = record(owner(4), NO_SESSION);
-        unowned.reason = ATTACH_UNOWNED;
+        unowned.reason = ATTACH_REFUSED;
         logger.record(&unowned);
         settled();
         let events = capture.events("terminal_stream_closed");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["fields"]["session_id"], "none");
         assert_eq!(events[0]["fields"]["host_id"], "none");
-        assert_eq!(events[0]["fields"]["reason"], "unowned_session_attach");
+        assert_eq!(events[0]["fields"]["reason"], "terminal_attach_refused");
     }
 
     /// A full queue never blocks the caller: the close is dropped and counted.
@@ -1112,37 +993,6 @@ mod tests {
             assert_eq!(reports[1]["fields"]["dropped"], 2);
             assert!(logger.0.degraded.announced.load(Ordering::Relaxed));
         }
-    }
-
-    #[test]
-    fn an_unavailable_agent_stream_is_reported_as_a_link_drop() {
-        let reason = safe_agent_close_reason("remote stream unavailable");
-        let close = classify_terminal_close(reason);
-        assert_eq!(close.category, "agent_connection_dropped");
-        assert_eq!(close.kind, "server_link_lost");
-        let ended = classify_terminal_close(safe_agent_close_reason("attachment ended"));
-        assert_eq!(ended.category, "agent_stream_ended");
-        assert_eq!(ended.kind, "terminal_stream_closed");
-        let input = classify_terminal_close(safe_agent_close_reason(
-            "terminal command queue full; reattach and replay unacknowledged input",
-        ));
-        assert_eq!(input.category, "flow_control_refusal");
-        assert_eq!(input.kind, "input_queue_full");
-        let route = classify_terminal_close("terminal route unresponsive");
-        assert_eq!(route.category, "idle");
-        assert_eq!(route.kind, "terminal_route_unresponsive");
-    }
-
-    /// A host that is full says so in its own plain sentence (#562): the agent's refusal is a known reason
-    /// that classifies as the stream limit, and the browser's text names what to do.
-    #[test]
-    fn a_full_host_is_reported_as_the_stream_limit() {
-        let reason = safe_agent_close_reason("terminal stream limit");
-        assert_eq!(reason, "terminal stream limit");
-        let close = classify_terminal_close(reason);
-        assert_eq!(close, HOST_STREAM_LIMIT);
-        assert_eq!(close.category, "stream_limit");
-        assert!(close.client_text.contains("close one"));
     }
 
     /// Hand-run in release (`--ignored --nocapture`) on a multi-threaded runtime, with

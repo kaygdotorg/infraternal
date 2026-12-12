@@ -66,7 +66,6 @@ mod release_latest;
 #[cfg(feature = "release")]
 mod release_store;
 mod terminal_queries;
-pub(crate) mod terminal_startup;
 /// When someone last typed or attached, for the update quiet window (#211 S4).
 mod update_activity;
 /// The quiet-window apply, the new release's trial and the D295 undo (#211 S4).
@@ -223,21 +222,20 @@ mod stream_close;
 /// Closes local terminal rows a fresh shim census no longer lists, on the D379 writer (#562).
 mod terminal_census;
 mod terminal_exit;
-/// Records each terminal input Ack in one D379 writer transaction before the browser sees it (#562).
-mod terminal_input_ack;
 /// Closes a remote host's terminal row once the host reports its shell gone (#588).
 mod terminal_remote_gone;
 /// Periodically prunes closed `terminal_sessions` rows older than 30 days (#571, #579).
 mod terminal_session_prune;
 /// Persists a newly opened terminal's session row on the D379 writer (#562).
+///
+/// Only the browser mesh lease (remote + mesh) opens terminals since the server relay was cut
+/// (#893), so other builds leave it out.
+#[cfg(any(test, all(feature = "remote", feature = "mesh")))]
 mod terminal_session_record;
-/// Claims a device's durable input writer row for an attachment on the D379 writer (#562).
-mod terminal_writer_claim;
 /// Names the certificate, key or CA file that refused TLS startup, and the rule it broke (#595).
 mod tls_problem;
 mod web_assets;
 mod websocket;
-mod websocket_input;
 mod websocket_transport;
 #[cfg(any(test, feature = "native-streams"))]
 mod wire_identity;

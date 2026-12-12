@@ -5,20 +5,20 @@ Since D422 was amended on 2026-12-11 no server link opens, attaches or relays a 
 the browser socket refuses `terminal.open`, `ssh.session.open` and `terminal.startup` and
 ends every attach, input and screen stream with 4409 "no private path", and the infraternal
 agent closes every terminal stream a server link opens. The relay code behind those refusals
-is unreachable and is deleted in slices (S10c). This check is the guard for that work: it
-reads the sources, needs no build, and passes both before and after each deletion.
+is deleted in slices (S10c). This check is the guard for that work and for what comes after
+it: it reads the sources, needs no build, and keeps a relay entry from coming back.
 
 What it checks:
 
 1. In `handle_client_frame` (crates/infraternal-server/src/websocket.rs), the first arm that
    names any of the three open actions is the fixed refusal: it answers
    `NO_PRIVATE_PATH_REFUSAL` and calls nothing else.
-2. The first arm that names `Frame::AttachTerm` ends the stream with `refuse_private_stream`,
-   covers input, query replies, resize, credit and screen frames too, and lets through only a
-   stream already in `attachments`.
-3. Every `attachments.insert(` in that file sits in a later `Frame::AttachTerm` arm, which is
-   reachable only for a stream already in `attachments`. Since nothing else inserts, the map
-   stays empty and every arm behind the refusal stays dead. None at all is fine.
+2. The first arm that names `Frame::AttachTerm` or any terminal or screen stream frame ends
+   the stream with `refuse_private_stream`, covers attach, input, query replies, resize,
+   credit and screen frames, and refuses every browser-opened (odd) stream with no exception.
+3. The socket keeps no terminal attachment table: no `ClientAttachment` and no
+   `attachments.insert(` anywhere in that file. (Until S10c the table existed but stayed
+   empty; it is gone now, so bringing it back is a regression.)
 4. The agent keeps its compile-time stop (`SERVER_LINK_TERMINALS` is false and asserted).
 5. The runtime proofs still exist, so a deletion cannot take them along unnoticed.
 
@@ -46,7 +46,7 @@ RUNTIME_PROOFS = {
 }
 OPEN_ACTIONS = ('"terminal.open"', '"ssh.session.open"', '"terminal.startup"')
 STREAM_FRAMES = ("Frame::Input", "Frame::InputReply", "Frame::Resize", "Frame::Credit", "Frame::Desktop")
-ATTACH_GUARD = "stream_id % 2 == 1 && !attachments.contains_key(&stream_id)"
+ATTACH_GUARD = "stream_id % 2 == 1"
 # An arm of the frame match starts at exactly eight spaces of indentation.
 ARM_START = re.compile(r"^ {8}(?![ {}|/])\S")
 
@@ -89,12 +89,14 @@ def check_websocket(source):
             failures.append(f"websocket.rs:{line}: the first arm for a terminal open is not the no_private_path refusal")
         elif re.search(r"\.call\(|insert\(|agent|query|sqlx", body):
             failures.append(f"websocket.rs:{line}: the terminal open refusal does more than refuse")
-    attaches = [arm for arm in arms if "Frame::AttachTerm" in arm[2]]
-    if not attaches:
+    stream_names = ("Frame::AttachTerm",) + STREAM_FRAMES
+    streams = [arm for arm in arms if any(re.search(re.escape(name) + r"\b", arm[2]) for name in stream_names)]
+    if not streams:
         failures.append("no arm ends an attach with 4409")
-        refusal_line = None
     else:
-        refusal_line, _, pattern, body = attaches[0]
+        refusal_line, _, pattern, body = streams[0]
+        if "Frame::AttachTerm" not in pattern:
+            failures.append(f"websocket.rs:{refusal_line}: a terminal or screen frame is handled before the 4409 arm")
         if "refuse_private_stream(" not in body:
             failures.append(f"websocket.rs:{refusal_line}: the first attach arm does not end the stream with 4409")
         # Whole names: `Frame::Input` must not be satisfied by `Frame::InputReply`.
@@ -104,13 +106,9 @@ def check_websocket(source):
         guard = " ".join(pattern.partition(" if ")[2].split())
         if guard != ATTACH_GUARD:
             failures.append(f"websocket.rs:{refusal_line}: the 4409 arm's guard changed to `{guard}`")
-    later_attach = [(first, last) for first, last, _, _ in attaches[1:]]
     for number, text in enumerate(source.split("\n"), start=1):
-        if "attachments.insert(" not in text:
-            continue
-        inside = any(first <= number <= last for first, last in later_attach)
-        if refusal_line is None or not inside:
-            failures.append(f"websocket.rs:{number}: an attachment is inserted outside the dead attach arm")
+        if "attachments.insert(" in text or "ClientAttachment" in text:
+            failures.append(f"websocket.rs:{number}: the socket keeps a terminal attachment table again")
     return failures
 
 

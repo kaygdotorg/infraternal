@@ -2,7 +2,7 @@
 //! [`infraternal_plugin_api::terminal_queries`], which a node also uses for its
 //! direct viewers (#580). Only the drop diagnostics stay here.
 
-pub(crate) use infraternal_plugin_api::terminal_queries::{POSITIONS, Registry};
+pub(crate) use infraternal_plugin_api::terminal_queries::Registry;
 
 /// Sample cumulative, content-free diagnostics across admission and forwarding drops.
 pub(crate) fn record_drop() {

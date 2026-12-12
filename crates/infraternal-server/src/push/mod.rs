@@ -13,7 +13,9 @@
 //!   join (#580).
 //! - **A command finished** (off by default): a terminal's program ended while
 //!   a window had it attached (#770 Q2: a per-command signal for detached
-//!   windows is follow-up work).
+//!   windows is follow-up work). The server learned of exits only on its
+//!   terminal relay, which is gone (#893, D422 as amended, D491), so nothing
+//!   sends this notice until it gets a source on the private path.
 //!
 //! Each account turns either kind off or on (`push_preferences`). A per-device
 //! override can come later without changing the send path.
@@ -86,7 +88,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -112,6 +114,14 @@ enum Notice {
     /// A terminal's program ended. The exit status is never used: under
     /// D475 a command's output and status stay end to end, so the server
     /// only says that a session ended.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "#893: the server saw exits only on its terminal relay, which is gone; \
+                      the device's own exit event leads here next (owner answer 2026-12-12, S10d)"
+        )
+    )]
     Finished,
 }
 
@@ -168,6 +178,13 @@ pub(crate) enum Target {
     /// The Inbox, where a waiting phone join is reviewed.
     Inbox,
     /// The window of one terminal session.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "#893: only the finished-command notice led here, see `Notice::Finished`"
+        )
+    )]
     Window {
         /// The terminal session id (a UUID).
         session: String,
@@ -234,14 +251,10 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 /// How long a "command finished" message waits at the push service for an
 /// offline phone.
 const COMMAND_TTL: i64 = 3600;
-/// How long a tap id resolves, for notifications without their own deadline.
-const TARGET_LIFETIME: i64 = 86_400;
 /// The most tap ids kept in memory. The oldest goes first.
 const MAX_TARGETS: usize = 1024;
 /// The most concurrent HTTPS sends, across all events.
 const MAX_SENDS: usize = 16;
-/// The most terminal sessions remembered for duplicate exit notices.
-const RECENT_EXITS: usize = 256;
 /// The VAPID token lifetime. Push services refuse more than 24 hours.
 const VAPID_LIFETIME: i64 = 12 * 3600;
 
@@ -295,8 +308,6 @@ struct Inner {
     join_alerts: Mutex<HashMap<String, String>>,
     /// Whether a new join may alert, and how long join tap ids resolve.
     join_gate: Mutex<JoinGate>,
-    /// Terminal sessions already notified, so a repeated exit notice is quiet.
-    recent_exits: Mutex<VecDeque<[u8; 16]>>,
     /// Bounds concurrent HTTPS sends.
     sends: tokio::sync::Semaphore,
     /// How a message reaches a push service. HTTPS in production.
@@ -352,7 +363,6 @@ impl Push {
             targets: Mutex::default(),
             join_alerts: Mutex::default(),
             join_gate: Mutex::default(),
-            recent_exits: Mutex::default(),
             sends: tokio::sync::Semaphore::new(MAX_SENDS),
             delivery,
         }))
@@ -620,35 +630,6 @@ impl Push {
             now,
         };
         self.send(approvers, event).await
-    }
-
-    /// A terminal's program ended. A repeated notice for the same session is
-    /// ignored. It takes no exit status on purpose (D475): the notice says only
-    /// that the session ended, never how.
-    pub(crate) fn command_finished(&self, user_id: &str, session: [u8; 16], now: i64) {
-        {
-            let mut recent = self
-                .0
-                .recent_exits
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if recent.contains(&session) {
-                return;
-            }
-            if recent.len() == RECENT_EXITS {
-                recent.pop_front();
-            }
-            recent.push_back(session);
-        }
-        let event = Event {
-            notice: Notice::Finished,
-            target: Target::Window {
-                session: uuid::Uuid::from_bytes(session).to_string(),
-            },
-            expires: now.saturating_add(TARGET_LIFETIME),
-            now,
-        };
-        self.spawn(vec![user_id.to_owned()], event);
     }
 
     /// Run [`Self::send`] in its own task so the event source never waits.

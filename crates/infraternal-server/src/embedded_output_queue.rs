@@ -46,8 +46,10 @@ pub(super) const OUTPUT_ITEM_CHARGE: u64 = 64;
 /// The most one stream's queue may hold, in charged bytes: the 8 MiB credit ceiling plus 1 MiB of
 /// headroom for per-item charges and uncredited Acks and notices.
 pub(super) const OUTPUT_QUEUE_BYTES: u64 = MAX_OUTPUT_CREDIT + 1024 * 1024;
-/// Channel slots for a production attachment (147,456). Every item charges at least
-/// [`OUTPUT_ITEM_CHARGE`], so the byte cap is always reached first.
+/// Channel slots for an attachment (147,456). Every item charges at least
+/// [`OUTPUT_ITEM_CHARGE`], so the byte cap is always reached first. Test-only: no production
+/// code attaches since the server relay went (#893).
+#[cfg(test)]
 pub(super) const OUTPUT_QUEUE_SLOTS: usize = (OUTPUT_QUEUE_BYTES / OUTPUT_ITEM_CHARGE) as usize;
 /// A drained ledger keeps at most this many entries' worth of allocation after a flood.
 const LEDGER_KEEP: usize = 1024;
