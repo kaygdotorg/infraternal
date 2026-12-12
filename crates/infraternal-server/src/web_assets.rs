@@ -14,6 +14,11 @@
 //! Two places have no app page behind them. A path with a file extension that the bundle lacks is a bare `404` (#518).
 //! A path under `/docs/` that has no page is a `404` that carries the docs' own "not found" page (`docs/404.html`,
 //! written by the docs build), because the app shell cannot render a docs address and shows a blank page (#527).
+//!
+//! One place is never served at all: `/downloads/`. Releases before #931 Q10 put the browser extension's packages
+//! there, and an older web payload kept on disk can still hold them. The extension now comes only from the browser
+//! stores and infraternal.com (owner, 2026-12-13): a server's admin could swap a package the server hands out for a
+//! fake one. So every path under `/downloads/` is a bare `404`, whatever the folder holds ([`no_extension_downloads`]).
 
 use axum::{
     Router,
@@ -66,7 +71,57 @@ pub(crate) fn router(root: PathBuf) -> Router {
                 .append_index_html_on_directories(true)
                 .fallback(index),
         )
+        .layer(from_fn(no_extension_downloads))
         .layer(from_fn_with_state(fingerprint, headers))
+}
+
+/// The folder older releases served the browser extension's packages from (#784), refused since #931 Q10.
+const DOWNLOADS: &str = "downloads";
+
+/// Answers `404` for every path whose first folder is `/downloads/`, so no server hands out an extension package
+/// (#931 Q10). It looks at the path the way the file service will: percent escapes decoded and empty or `.` segments
+/// skipped, so `/download%73/`, `//downloads/` and `/./downloads/` are refused too, not only the plain spelling.
+async fn no_extension_downloads(request: Request, next: Next) -> Response {
+    if first_folder(request.uri().path()).is_some_and(|first| first == DOWNLOADS.as_bytes()) {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::NOT_FOUND;
+        return response;
+    }
+    next.run(request).await
+}
+
+/// The first real segment of a request path, percent-decoded, as the file service would resolve it: empty segments
+/// (from `//`) and `.` segments are skipped. `None` for the root. A `%` not followed by two hex digits stays as it is.
+fn first_folder(path: &str) -> Option<Vec<u8>> {
+    let hex = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
+    let mut decoded = Vec::with_capacity(path.len());
+    let bytes = path.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        match (
+            bytes[at],
+            bytes.get(at + 1).copied().and_then(hex),
+            bytes.get(at + 2).copied().and_then(hex),
+        ) {
+            (b'%', Some(high), Some(low)) => {
+                decoded.push(high * 16 + low);
+                at += 3;
+            }
+            (byte, _, _) => {
+                decoded.push(byte);
+                at += 1;
+            }
+        }
+    }
+    decoded
+        .split(|&byte| byte == b'/')
+        .find(|segment| !segment.is_empty() && *segment != b".")
+        .map(<[u8]>::to_vec)
 }
 
 /// Turns the answer of a docs "not found" page into a `404`, and keeps a `Range` request from cutting it short. The
@@ -97,8 +152,7 @@ async fn missing_file_is_not_found(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-/// Sets cache, framing, type and validator headers on every response from the file service, and marks downloads as
-/// attachments.
+/// Sets cache, framing, type and validator headers on every response from the file service.
 ///
 /// For a mutable file the service's own `Last-Modified` and `If-Modified-Since` handling is switched off (the file
 /// time is the same for every release, so it would always say "unchanged"), and its `ETag` is wrapped as
@@ -109,8 +163,6 @@ async fn headers(
     next: Next,
 ) -> Response {
     let immutable = immutable_name(request.uri().path());
-    // The extension packages under `/downloads/` are for saving and loading by hand, never for opening in the tab.
-    let download = request.uri().path().starts_with("/downloads/");
     // Taken out of the request so the file service never decides "not modified" on its (time, size) validators. A
     // chunk is fetched without validators in normal use (it is cached for a year), so answering it in full is fine.
     request.headers_mut().remove(header::IF_MODIFIED_SINCE);
@@ -149,18 +201,11 @@ async fn headers(
     );
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     // Every answer is read only as the type it is sent as, so a file in the bundle can never be taken for a script or
-    // a page by a browser that guesses types (#784). A download that exists is saved, not shown; a missing one stays
-    // an ordinary `404`.
+    // a page by a browser that guesses types (#784).
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    if download && response.status().is_success() {
-        response.headers_mut().insert(
-            header::CONTENT_DISPOSITION,
-            HeaderValue::from_static("attachment"),
-        );
-    }
     response
 }
 
