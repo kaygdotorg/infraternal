@@ -1,0 +1,33 @@
+# The person's roster signer for the browser tab, compiled to its own WebAssembly module (#801 U5).
+[package]
+name = "infraternal-browser-signer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The tab's roster signer: the person's composite key and the device side of the roster genesis (D449, D434)"
+
+# Only an rlib here, like the browser peer: scripts/build-browser-signer-wasm asks for the cdylib
+# with `cargo rustc --crate-type cdylib`, so native builds and tests never link a dynamic library.
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+getrandom = "0.4"
+# The roster's genesis ceremony and admin key alone (no keeper, no SQLite), the same features the
+# browser peer uses, so folding this module into the peer adds no dependency.
+infraternal-roster = { path = "../infraternal-roster", version = "0.1.0", default-features = false }
+infraternal-sig.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+wasm-bindgen = "=0.2.130"
+# Browser entropy (Web Crypto) for the seed and the admin ID.
+getrandom = { version = "0.4", features = ["wasm_js"] }
+
+[dev-dependencies]
+# Pins the anchor this crate encodes to the browser peer's own `roster::Anchor`, byte for byte.
+infraternal-browser-peer.workspace = true
+
+[lints]
+workspace = true

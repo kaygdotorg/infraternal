@@ -2415,6 +2415,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "infraternal-browser-signer"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "infraternal-browser-peer",
+ "infraternal-roster",
+ "infraternal-sig",
+ "wasm-bindgen",
+ "zeroize",
+]
+
+[[package]]
 name = "infraternal-canvas-model"
 version = "0.1.0"
 dependencies = [
