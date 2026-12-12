@@ -1213,6 +1213,8 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
         expected.push(("table".into(), table.into()));
     }
     expected.push(("index".into(), "roster_joined_at".into()));
+    // An unfinished owner setup's account (D26 as amended by kayg on 2026-12-12).
+    expected.push(("table".into(), "setup_pending".into()));
     expected.sort();
     assert_eq!(
         schema_objects(&pool).await,
