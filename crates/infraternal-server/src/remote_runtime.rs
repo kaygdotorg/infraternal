@@ -449,7 +449,8 @@ impl RemoteHosts {
         })
     }
     /// The CA key source the enrollment issuer uses; mesh SSH signs with it too (#221).
-    #[cfg(any(feature = "ssh", test))]
+    /// Mesh SSH is its only caller, so it has that plugin's gate (no test calls it).
+    #[cfg(all(feature = "ssh", feature = "mesh"))]
     pub(crate) fn ca_source(&self) -> Option<Arc<dyn crate::ca::CaKeySource>> {
         self.1.clone()
     }
