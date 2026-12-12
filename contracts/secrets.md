@@ -136,6 +136,8 @@ Every refusal is the same generic error. The proof binds the vault, both generat
 
 **`owner_list`** is the account's vault list for this host: `{after}` (optional cursor) returns `{vaults: [{vault_id, generation, size, write_key_sha256, wrap}], next}` in vault ID order. An entry names the write key by its short form (lowercase hex, or `null`), because a full key would leave room for only two vaults per page; a device derives the key and compares the hash. A page holds the entries that fit about 7.9 KiB; `next` is the cursor for the following page and `null` on the last.
 
+**Signed creates (#830, owner 2026-12-12).** Every create of a new vault is also signed by the account: a device first calls `secrets.vault.owner_create` with an `ISC1` statement under the account's composite create key, derived from `AccountDek`, and chunk 0 of the create then takes its write key from that admission instead of carrying one. Write streams never create a vault. Until a create key is pinned for the account (`NoCreateKeys`, the default), every remote create is refused. The whole format, its checks, its refusals and its threat model are in [contracts/secrets-create.md](secrets-create.md), which overrides the create rules of this section where they differ.
+
 **Delete.** A delete must carry a proof under the context `infraternal/secrets/delete/v2` over `vault [16] || generation u64`, the generation being deleted. No delete path exists yet.
 
 ## 5. Conditional writes, atomicity, and retries
@@ -183,7 +185,8 @@ Before decrypting or exposing any vault data, the client MUST verify all of the 
 - `secrets.vault.owner_list` (read): one page of the host's vaults (section 4a).
 - `secrets.vault.owner_head` (read): section 4a.
 - `secrets.vault.owner_get_chunk` (read): `{vault_id, offset, max_bytes}`; the reply is that of `get_chunk`.
-- `secrets.vault.owner_put_chunk` (write): the `put_chunk` fields without `grant`, plus `next_link` on every chunk, `write_proof` and `ciphertext_sha256` on chunk 0, and, on a create, `write_public_key` on chunk 0 and `wrap` on the final chunk (section 4a); the reply is that of `put_chunk`.
+- `secrets.vault.owner_create` (write): admits one signed vault create before its chunk 0 ([secrets-create.md](secrets-create.md) section 5).
+- `secrets.vault.owner_put_chunk` (write): the `put_chunk` fields without `grant`, plus `next_link` on every chunk, `write_proof` and `ciphertext_sha256` on chunk 0, and, on a create, `write_public_key` on chunk 0 and `wrap` on the final chunk (section 4a; the key is not on chunk 0 of a signed create, see [secrets-create.md](secrets-create.md)); the reply is that of `put_chunk`.
 
 The stream lanes (`open_read_stream`, `open_write_stream`) are not bound to the node transport yet; vaults move through the chunked actions (about 40 KB at 500 items).
 
