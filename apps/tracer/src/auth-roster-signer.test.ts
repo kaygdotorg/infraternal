@@ -804,3 +804,42 @@ test("a press that finds the server now holds a signer wrap makes no seed, and t
   expect(server.signers).toHaveLength(1);
   await signOut();
 });
+
+test("signing out while the pressed Continue prompt is open wipes the held copy, and its late answer saves nothing (r5 re-check P3-C)", async () => {
+  const seed = new Uint8Array(64).fill(7);
+  const old = await signerWrap(seed);
+  signInAnswers([await accountEnvelope(), old.entry], ADD_PASSKEY);
+  getPlan = [undefined, refused];
+  const held: Uint8Array[] = [];
+  const slice = Uint8Array.prototype.slice;
+  Uint8Array.prototype.slice = function (this: Uint8Array, ...args: [number?, number?]) {
+    const out = slice.apply(this, args);
+    if (out.length === 64 && out.every((byte) => byte === 7)) held.push(out);
+    return out;
+  };
+  try {
+    await withFakes(() => addSecondPasskey(USER), new Uint8Array(16), new Uint8Array(16).fill(0x10));
+  } finally {
+    Uint8Array.prototype.slice = slice;
+  }
+  expect(setupAction()).toBe(SETUP_CONTINUE);
+
+  // The press opens a prompt that answers only after the person signed out (in this tab or another).
+  let answerLate: () => void = () => {};
+  let askedSignal: AbortSignal | undefined;
+  getPlan = [(answer, signal) => { askedSignal = signal; return new Promise((done) => { answerLate = () => { void answer().then(done); }; }); }];
+  savedWrap = undefined;
+  await withFakes(async () => {
+    const pressed = runSetupCeremony();
+    expect(askedSignal).toBeDefined();
+    endRosterSetup();
+    expect(askedSignal!.aborted).toBe(true);
+    expect(held.every((copy) => copy.every((byte) => byte === 0))).toBe(true);
+    answerLate();
+    await pressed;
+    await settle();
+  }, new Uint8Array(16), new Uint8Array(16).fill(0x10));
+  expect(savedWrap).toBeUndefined();
+  expect(seen).not.toContain("roster-signer-save");
+  await signOut();
+});

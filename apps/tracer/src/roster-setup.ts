@@ -71,6 +71,19 @@ export const SETUP_CONTINUE = "Continue";
 export const SETUP_CONTINUE_HOLD_MS = 5 * 60_000;
 
 /**
+ * How long the passkey prompt a {@link SETUP_CONTINUE} press opens may stay open, in milliseconds: 2 minutes. The
+ * person just asked for it, so this is ample for a passkey on another device or a security key's PIN; past it the step
+ * is aborted and what it holds is wiped, so a prompt left open does not keep a seed in the page (r5 re-check P3-C).
+ */
+export const SETUP_CONTINUE_PROMPT_MS = 2 * 60_000;
+
+/**
+ * A step offered with {@link offerContinueStep}: asks the passkey when pressed. `signal` aborts when the step's time
+ * is up or its window ends (sign-out, page hide); the step must then stop and must not save anything.
+ */
+export type ContinueRun = (signal: AbortSignal) => Promise<void>;
+
+/**
  * The waits between quiet attempts, in milliseconds: 2, 4, 8 and 16 s, then every 30 s (the same
  * steps as the shell's other quiet retries, TASTE "No manual refresh"). A server restart or a host
  * that is still starting (K1) is usually back within the first few steps; 30 s keeps a long outage
@@ -189,7 +202,9 @@ let ownerCeremony: SetupCeremony | undefined;
  * A step waiting for its {@link SETUP_CONTINUE} press ({@link offerContinueStep}): `run` asks the passkey from the
  * press, `drop` wipes what it holds, `back` is the phase to return to, `expiry` ends the hold.
  */
-let pendingStep: { run: () => Promise<void>; drop: () => void; back: SetupPhase; expiry: AbortController } | undefined;
+let pendingStep: { run: ContinueRun; drop: () => void; back: SetupPhase; expiry: AbortController } | undefined;
+/** The pressed step still running: aborted at sign-out, on page hide and at {@link SETUP_CONTINUE_PROMPT_MS}. */
+let pressedStep: AbortController | undefined;
 /** The window in progress's seed release; called once when the window ends. */
 let release: (() => void) | undefined;
 /** Bumped by every new run and by {@link endRosterSetup}, so a superseded run stops at its next step. */
@@ -338,7 +353,7 @@ export function runSetupCeremony(): Promise<void> {
 }
 
 /** Take the step waiting for its press, if any, and stop its hold timer (its `drop` is the caller's now). */
-function takePendingStep(): { run: () => Promise<void>; drop: () => void; back: SetupPhase } | undefined {
+function takePendingStep(): { run: ContinueRun; drop: () => void; back: SetupPhase } | undefined {
   const step = pendingStep;
   pendingStep = undefined;
   step?.expiry.abort();
@@ -353,17 +368,38 @@ function dropPendingStep(): void {
   if (phase === "continue") setPhase(step.back);
 }
 
-/** Run a pressed step: its passkey prompt starts from the press; what it holds is wiped however it ends. */
-function runContinueStep(step: { run: () => Promise<void>; drop: () => void; back: SetupPhase }): Promise<void> {
+/**
+ * Run a pressed step: its passkey prompt starts from the press. What it holds is wiped as soon as the step ends, is
+ * aborted at sign-out or page hide, or runs past {@link SETUP_CONTINUE_PROMPT_MS}, whichever is first, and the
+ * step's signal tells it to stop (r5 re-check P3-C).
+ */
+function runContinueStep(step: { run: ContinueRun; drop: () => void; back: SetupPhase }): Promise<void> {
   const mine = generation;
+  const controller = new AbortController();
+  pressedStep?.abort();
+  pressedStep = controller;
+  let dropped = false;
+  const drop = (): void => { if (!dropped) { dropped = true; step.drop(); } };
+  controller.signal.addEventListener("abort", drop, { once: true });
+  const stopTimer = new AbortController();
+  void (clock.expire ?? realExpire)(SETUP_CONTINUE_PROMPT_MS, stopTimer.signal).then(() => { controller.abort(); });
   setPhase("authenticating");
   let ran: Promise<void>;
-  try { ran = step.run(); } catch { ran = Promise.resolve(); }
-  running = ran.catch(() => undefined).finally(() => {
-    step.drop();
+  try { ran = step.run(controller.signal); } catch { ran = Promise.resolve(); }
+  const ended = new Promise<void>((done) => { controller.signal.addEventListener("abort", () => { done(); }, { once: true }); });
+  running = Promise.race([ran.catch(() => undefined), ended]).finally(() => {
+    stopTimer.abort();
+    drop();
+    if (pressedStep === controller) pressedStep = undefined;
     if (mine === generation && phase === "authenticating") setPhase(step.back);
   });
   return running;
+}
+
+/** Abort the pressed step still running, if any (sign-out, page hide). */
+function abortPressedStep(): void {
+  pressedStep?.abort();
+  pressedStep = undefined;
 }
 
 /**
@@ -382,11 +418,13 @@ export function offerSetupContinue(ceremony: SetupCeremony): void {
 /**
  * A step the browser refused without a fresh press (r4 review P3-2): show {@link SETUP_ONE_MORE}
  * with {@link SETUP_CONTINUE}, whose press calls `run` (which must ask the passkey before any
- * await). `drop` wipes what the step holds; it is called exactly once: after `run`, after
- * {@link SETUP_CONTINUE_HOLD_MS}, at sign-out or when the page is hidden. A setup window in
+ * await) with a signal that aborts when its time is up or its window ends. `drop` wipes what the
+ * step holds; it is called exactly once: when the pressed step ends or is aborted
+ * ({@link SETUP_CONTINUE_PROMPT_MS}), after {@link SETUP_CONTINUE_HOLD_MS} unpressed, at sign-out
+ * or when the page is hidden. A setup window in
  * progress keeps its line; the step then waits unseen until its hold ends.
  */
-export function offerContinueStep(run: () => Promise<void>, drop: () => void): void {
+export function offerContinueStep(run: ContinueRun, drop: () => void): void {
   dropPendingStep();
   if (phase === "finishing" || phase === "authenticating") { drop(); return; }
   const expiry = new AbortController();
@@ -449,6 +487,7 @@ function listenForPageHide(): void {
 /** The `pagehide` handler ({@link listenForPageHide}); exported for tests, which have no page to hide. */
 export function stopForPageHide(): void {
   dropPendingStep();
+  abortPressedStep();
   if (release === undefined) return;
   generation += 1;
   releaseSeed();
@@ -475,6 +514,7 @@ export function previewRosterSetup(phase: string | null): void {
 export function endRosterSetup(): void {
   generation += 1;
   dropPendingStep();
+  abortPressedStep();
   releaseSeed();
   ownerCeremony = undefined;
   unfinishedCheck = undefined;

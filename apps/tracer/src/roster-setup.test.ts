@@ -13,7 +13,7 @@ import { installFakeIndexedDb } from "../test/fake-indexeddb";
 import type { GenesisSigner } from "./roster-genesis.on-demand";
 import {
   endRosterSetup, finishRosterSetup, genesisOutcome, noteUnfinishedSetup, offerContinueStep, offerSetupContinue, recheckRosterSetup,
-  rosterSetupPhase, rosterSetupSettled, runSetupCeremony, SETUP_CONTINUE, SETUP_ATTEMPT_FLOOR_MS, SETUP_ATTEMPT_LIMIT_MS, SETUP_BACKOFF_MS, SETUP_FINISH,
+  rosterSetupPhase, rosterSetupSettled, runSetupCeremony, SETUP_CONTINUE, SETUP_CONTINUE_PROMPT_MS, SETUP_ATTEMPT_FLOOR_MS, SETUP_ATTEMPT_LIMIT_MS, SETUP_BACKOFF_MS, SETUP_FINISH,
   SETUP_GIVE_UP_MS, setupAction, type SetupCeremony, type SetupOutcome, type SetupPhase, type SetupRun, stopForPageHide,
   useSetupClock, watchRosterSetup,
 } from "./roster-setup";
@@ -306,6 +306,30 @@ describe("unfinished server setup (#801 U5, review P2-B)", () => {
     expect(rosterSetupPhase()).toBe("none");
     await runSetupCeremony();
     expect(ran).toBe(1);
+  });
+
+  test("a pressed step is aborted, and what it holds wiped at once, at sign-out, on page hide and at its time limit (r5 re-check P3-C)", async () => {
+    for (const end of ["sign-out", "page hide", "time limit"] as const) {
+      endRosterSetup();
+      const timers = new Map<number, () => void>();
+      useSetupClock({ now: () => 0, wait: async () => {}, expire: (ms) => new Promise<void>((done) => { timers.set(ms, done); }) });
+      const signals: AbortSignal[] = [];
+      let dropped = 0;
+      // A prompt that never settles by itself.
+      offerContinueStep((signal) => { signals.push(signal); return new Promise<void>(() => {}); }, () => { dropped += 1; });
+      const pressed = runSetupCeremony();
+      expect(signals).toHaveLength(1);
+      expect(dropped).toBe(0);
+      if (end === "sign-out") endRosterSetup();
+      if (end === "page hide") stopForPageHide();
+      if (end === "time limit") timers.get(SETUP_CONTINUE_PROMPT_MS)!();
+      await Promise.resolve();
+      expect(signals[0]!.aborted).toBe(true);
+      expect(dropped).toBe(1);
+      await pressed;
+      expect(dropped).toBe(1);
+      expect(rosterSetupPhase()).not.toBe("authenticating");
+    }
   });
 
   test("the owner's Continue runs the setup ceremony, and a cancelled one puts Continue back (r4 review P3-2)", async () => {

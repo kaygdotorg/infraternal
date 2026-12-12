@@ -1176,12 +1176,13 @@ async function ceremonySignerAtTap(
  * its output (the caller wipes it), or `undefined` when cancelled, unplanned or without an output.
  */
 function askPlannedPrf(
-  plan: readonly Pick<SignerPlanEntry, "keyId" | "input">[], rpId: string | undefined, signal?: AbortSignal,
+  plan: readonly Pick<SignerPlanEntry, "keyId" | "input">[], rpId: string | undefined, signal?: AbortSignal, timeout?: number,
 ): Promise<{ keyId: string; prf: Uint8Array } | undefined> {
   if (plan.length === 0) return Promise.resolve(undefined);
   return navigator.credentials.get({
     ...(signal ? { signal } : {}),
     publicKey: {
+      ...(timeout ? { timeout } : {}),
       challenge: toArrayBuffer(crypto.getRandomValues(new Uint8Array(32))),
       ...(rpId ? { rpId } : {}),
       allowCredentials: plan.map((entry) => ({ type: "public-key" as const, id: toArrayBuffer(decodeBase64url(entry.keyId)) })),
@@ -1281,8 +1282,12 @@ async function wrapSeedForPasskey(seed: Uint8Array, userId: string, keyId: strin
     const held = seed.slice();
     const setup = await rosterSetup();
     setup.offerContinueStep(
-      () => askPlannedPrf([{ keyId, input }], rpId).then(async (pressed) => {
-        if (pressed) await sealAndSaveSigner(held, pressed.prf, userId, keyId, salt);
+      (signal) => askPlannedPrf([{ keyId, input }], rpId, signal, setup.SETUP_CONTINUE_PROMPT_MS).then(async (pressed) => {
+        if (!pressed) return;
+        // A step aborted meanwhile (time up, sign-out, page hide) has had `held` wiped: never seal it, and never post
+        // a save that could land under another session (r5 re-check P3-C).
+        if (signal.aborted) { pressed.prf.fill(0); return; }
+        await sealAndSaveSigner(held, pressed.prf, userId, keyId, salt, signal);
       }),
       () => { held.fill(0); },
     );
@@ -1292,11 +1297,16 @@ async function wrapSeedForPasskey(seed: Uint8Array, userId: string, keyId: strin
   await sealAndSaveSigner(seed, answer.prf, userId, keyId, salt);
 }
 
-/** Seal `seed` for passkey `keyId` under its signer PRF output `prf` (wiped here) and save the wrap. Rejects when it could not. */
-async function sealAndSaveSigner(seed: Uint8Array, prf: Uint8Array, userId: string, keyId: string, salt: Uint8Array): Promise<void> {
+/**
+ * Seal `seed` for passkey `keyId` under its signer PRF output `prf` (wiped here) and save the wrap. Rejects when it
+ * could not, or when `signal` aborted before the save left.
+ */
+async function sealAndSaveSigner(seed: Uint8Array, prf: Uint8Array, userId: string, keyId: string, salt: Uint8Array, signal?: AbortSignal): Promise<void> {
   try {
     const sealed = await sealSignerSeed(prf, seed, userId, keyId, salt);
-    await post("roster-signer-save", { key_id: keyId, sealed: base64url(sealed) });
+    // Checked again after the sealing await: a step aborted meanwhile saves nothing.
+    signal?.throwIfAborted();
+    await post("roster-signer-save", { key_id: keyId, sealed: base64url(sealed) }, {}, signal);
   } finally {
     prf.fill(0);
   }
