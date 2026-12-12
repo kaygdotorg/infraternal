@@ -634,3 +634,22 @@ test("the Settings lines show clock A's time and that fills and second passwords
     expect(lines.join(" ")).not.toMatch(/after you type it|keeps the unlock|\u00b7/);
   }
 });
+
+test("lockNow locks at once, and a lock that throws is retried on the clock's own timer until it goes through", () => {
+  const { clock, state } = fakeTab("relaxed");
+  clock.opened();
+  clock.lockNow();
+  expect(state.locks).toBe(1);
+  expect(state.reasons).toEqual(["tightened"]);
+  expect(clock.isOpen()).toBe(false);
+
+  const failing = fakeTab("relaxed");
+  failing.clock.opened();
+  failing.state.failLocks = 1;
+  expect(() => failing.clock.lockNow()).toThrow("the source could not lock");
+  expect(failing.state.locks).toBe(0);
+  failing.pass(LOCK_RETRY_FIRST_MS);
+  failing.fireDue();
+  expect(failing.state.locks).toBe(1);
+  expect(failing.state.reasons).toEqual(["tightened"]);
+});

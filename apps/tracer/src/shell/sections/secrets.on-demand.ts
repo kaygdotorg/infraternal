@@ -108,17 +108,41 @@ export function leaveHiddenSecrets(shell: SecretsExitShell, source: VaultSource)
   };
 }
 
-/** Registers the section's three pages and their deep links: `#/secrets`, `#/secrets/vault/<id>`, `#/secrets/vault/<id>/<item>`. */
-export function registerSecrets(registry: WindowRegistry, source: VaultSource, toast: ToastController): void {
+/** The events in a Secrets window that count as a use of Secrets: a press or a key. Moving the pointer is not one. */
+const USE_EVENTS = ["pointerdown", "keydown"] as const;
+
+/**
+ * Tells `activity` about every press or key inside this Secrets window, its header included, until the window closes. The
+ * idle lock listens there (`secrets-idle-wire.ts`, #830, D503): a person working in Secrets keeps them unlocked, and a
+ * press anywhere else in the shell does not.
+ *
+ * Only events the browser made from real input count (`isTrusted`). A script on the page, an extension's content script
+ * included, can dispatch key and pointer events at will; counted as uses, they would keep Secrets open for ever.
+ */
+export function reportUses(context: Pick<ViewContext, "body" | "signal">, activity: EventTarget | undefined): void {
+  if (!activity) return;
+  const root = context.body.closest(".ui-window") ?? context.body;
+  for (const type of USE_EVENTS) {
+    root.addEventListener(type, (event) => {
+      if (event.isTrusted) activity.dispatchEvent(new Event(type));
+    }, { capture: true, passive: true, signal: context.signal });
+  }
+}
+
+/**
+ * Registers the section's three pages and their deep links: `#/secrets`, `#/secrets/vault/<id>`, `#/secrets/vault/<id>/<item>`.
+ * `activity`, when given, hears each press or key inside a Secrets window (see {@link reportUses}).
+ */
+export function registerSecrets(registry: WindowRegistry, source: VaultSource, toast: ToastController, activity?: EventTarget): void {
   const visible = secretsVisibility(source);
   registry.register({
     section: "secrets", kind: "vaults", title: "Secrets", icon: lineIcon(ICONS.secrets), route: suffixRoute([]),
     navigation: () => visible() ? "" : undefined,
-    mount: (context) => mountList(context, source, toast, "vaults", ""),
+    mount: (context) => { reportUses(context, activity); return mountList(context, source, toast, "vaults", ""); },
   });
   registry.register({
     section: "secrets", kind: "items", list: "vaults", title: "Vault", icon: lineIcon(ICONS.vault), route: suffixRoute(["vault"], "required"),
-    mount: (context) => mountList(context, source, toast, "items", context.target.ref),
+    mount: (context) => { reportUses(context, activity); return mountList(context, source, toast, "items", context.target.ref); },
   });
   registry.register({
     section: "secrets", kind: "item", list: "items", title: "Secret", icon: lineIcon(ICONS.key),
@@ -128,7 +152,7 @@ export function registerSecrets(registry: WindowRegistry, source: VaultSource, t
       format: (ref) => ["vault", ...ref.split("/")],
       parse: (parts) => parts.length === 3 && parts[0] === "vault" && parts[1] && parts[2] ? `${parts[1]}/${parts[2]}` : undefined,
     },
-    mount: (context) => mountItem(context, source, toast),
+    mount: (context) => { reportUses(context, activity); return mountItem(context, source, toast); },
   });
 }
 

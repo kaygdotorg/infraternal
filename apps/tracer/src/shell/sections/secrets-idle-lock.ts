@@ -40,7 +40,7 @@ export const idleWindowMs = (preset: UnlockPreset): number => WEB_IDLE_MINUTES[p
  * The preset this module reads when nobody passes one: Careful, the shortest window, so a page that was never wired to
  * the device's preset store fails toward locking sooner.
  *
- * TODO(#830 slice P1): the per-device preset store passes its reader here once it lands; until then every tab uses this.
+ * The product passes the device's stored preset (`secrets-idle-wire.ts`); this default is for a caller that passes none.
  */
 export const unwiredPreset = (): UnlockPreset => "careful";
 
@@ -74,8 +74,11 @@ export interface TabClocks {
 /** The page's own clocks. */
 export const pageClocks: TabClocks = { wall: () => Date.now(), mono: () => performance.now() };
 
-/** Why a hold was refused; a test asserts on it, and the page does not show it (every reason reads "Secrets are locked"). */
-export type IdleLockReason = "idle" | "wall-back" | "mono-back" | "clocks-disagree";
+/**
+ * Why a hold was refused; a test asserts on it, and the page does not show it (every reason reads "Secrets are locked").
+ * `tightened` is a lock made because the preset became stricter ({@link IdleLock.lockNow}).
+ */
+export type IdleLockReason = "idle" | "wall-back" | "mono-back" | "clocks-disagree" | "tightened";
 
 /** One open hold of clock A, on both clocks (rule 1's `created_window`, `last_used` and `stored`, rule 4's pairs). */
 interface Hold {
@@ -135,6 +138,13 @@ export interface IdleLock {
    * of this module's that failed is still retried, because the source's status cannot prove its keys are gone.
    */
   closed(): void;
+  /**
+   * Locks now, whatever the clocks say: the preset became stricter, and the paper clears every hold on a tightening,
+   * unconditionally (clock rule 1). It goes through the same lock as an expiry, so a `target.lock()` that throws stays
+   * pending and is retried on its own timer and on every later read, until it returns.
+   * @throws whatever `target.lock()` throws; the retry is armed before the error leaves
+   */
+  lockNow(): void;
   /** True while a hold is open. Reads nothing; call {@link IdleLock.check} to enforce. */
   isOpen(): boolean;
   /** Drops the hold and the timer without locking. Used when the owner disposes the source, which locks on its own. */
@@ -142,7 +152,7 @@ export interface IdleLock {
 }
 
 /** Sets a real timer; browsers clamp it and may delay it, which is why it is cleanup only. */
-const pageSchedule = (ms: number, run: () => void): (() => void) => {
+export const pageSchedule = (ms: number, run: () => void): (() => void) => {
   const id = setTimeout(run, ms);
   return () => clearTimeout(id);
 };
@@ -301,6 +311,7 @@ export function createIdleLock(options: IdleLockOptions): IdleLock {
     check,
     // A failed lock stays pending through `closed`: see {@link pendingLock}.
     closed() { hold = undefined; stopTimer(); },
+    lockNow() { lock("tightened"); },
     isOpen: () => hold !== undefined,
     dispose() { hold = undefined; pendingLock = undefined; stopRetry(); stopTimer(); },
   };
@@ -357,11 +368,17 @@ const RETURN_EVENTS = ["focus", "pageshow"] as const;
  * Runs clock A over `source` for as long as the page lives: a source that turns `ready` opens a hold, one that turns
  * `locked` (or anything else) drops it, a press or key in `page.activity` is a use, and a return to the tab checks it.
  *
- * TODO(#830 slice P1): pass the preset store's reader as `preset`; without it the tab uses Careful's two minutes.
+ * The product passes the device's preset through `secrets-idle-wire.ts`; without a `preset` the tab uses Careful's two
+ * minutes. `presetChanged`, when given, subscribes to the preset changing. A change told as a tightening while Secrets are
+ * open locks them at once through {@link IdleLock.lockNow}, so a lock that throws is retried by the clock; any other change
+ * checks the clocks at once, so the cleanup timer follows the preset now rather than after an old, longer timer fires.
  * @returns the way to stop listening; it does not lock, because the source's owner locks it when disposing
  * @throws when a source that is already ready fails closed at once and its lock throws; nothing is left subscribed
  */
-export function watchIdleLock(source: LockableSource, page: IdleLockPage, options: Omit<IdleLockOptions, "target"> = {}): () => void {
+export function watchIdleLock(
+  source: LockableSource, page: IdleLockPage,
+  options: Omit<IdleLockOptions, "target"> & { readonly presetChanged?: (listener: (tightened: boolean) => void) => () => void } = {},
+): () => void {
   const clock = createIdleLock({ ...options, target: source });
   let ready = false;
   /**
@@ -389,11 +406,21 @@ export function watchIdleLock(source: LockableSource, page: IdleLockPage, option
     clock.dispose();
     throw error;
   }
+  // A failed lock here has armed its own retry, and the preset's announcer has no use for the error, so it stops here.
+  const onPreset = (tightened: boolean): void => {
+    if (!ready) return;
+    try {
+      if (tightened) clock.lockNow();
+      else clock.check();
+    } catch { /* the failed lock armed its retry */ }
+  };
+  const stopPreset = options.presetChanged?.(onPreset);
   for (const type of USE_EVENTS) page.activity.addEventListener(type, onUse, { capture: true, passive: true });
   page.document.addEventListener("visibilitychange", onReturn);
   for (const type of RETURN_EVENTS) page.window.addEventListener(type, onReturn);
   return () => {
     stopSource();
+    stopPreset?.();
     for (const type of USE_EVENTS) page.activity.removeEventListener(type, onUse, { capture: true });
     page.document.removeEventListener("visibilitychange", onReturn);
     for (const type of RETURN_EVENTS) page.window.removeEventListener(type, onReturn);
