@@ -789,6 +789,8 @@ async fn device_code_machine_join_returns_the_same_key_bound_receipt_on_retry() 
             "hostname": "laptop",
             "mode": "system",
             "key_fingerprint": key_fingerprint,
+            // This host sent no join link, so no person can approve it (D498 §7).
+            "link": null,
         })
     );
     // The bound passkey ceremony itself is covered by the auth tests; this

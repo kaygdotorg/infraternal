@@ -329,6 +329,44 @@ const _: () = assert!(!SERVER_LINK_TERMINALS);
 #[cfg(all(feature = "remote", target_os = "linux"))]
 const FD_BROWSER_PEERS_FOR_TESTS: bool = cfg!(feature = "test-only-fd-browser-peers");
 
+/// In the debug-only `test-only-fd-browser-peers` build, give the embedded link's browser host
+/// (`embedded`: no execution account) an identity home in its own state folder, bound to
+/// [`FD_TEST_INSTALLATION`]; any other host is returned as it is.
+#[cfg(all(
+    feature = "remote",
+    target_os = "linux",
+    feature = "test-only-fd-browser-peers"
+))]
+fn fd_test_identity(
+    host: crate::browser_peers::Host,
+    embedded: bool,
+    state: &std::path::Path,
+) -> crate::browser_peers::Host {
+    if embedded {
+        host.with_identity_home(crate::browser_peers::IdentityHome {
+            data: state.to_path_buf(),
+            installation: FD_TEST_INSTALLATION,
+        })
+    } else {
+        host
+    }
+}
+
+/// Every shipped build: the host keeps the identity home the infraternal agent service set, or
+/// none.
+#[cfg(all(
+    feature = "remote",
+    target_os = "linux",
+    not(feature = "test-only-fd-browser-peers")
+))]
+const fn fd_test_identity(
+    host: crate::browser_peers::Host,
+    _embedded: bool,
+    _state: &std::path::Path,
+) -> crate::browser_peers::Host {
+    host
+}
+
 /// The bytes scripts/release/check-production-trust.py looks for. The link loop reads them
 /// through `black_box` in every build with `test-only-fd-browser-peers`, so the linker keeps
 /// them and the static server gate refuses such an image. A backstop only: such a build is
@@ -340,6 +378,19 @@ const FD_BROWSER_PEERS_FOR_TESTS: bool = cfg!(feature = "test-only-fd-browser-pe
     feature = "test-only-fd-browser-peers"
 ))]
 static FD_BROWSER_PEERS_MARKER: [u8; 41] = *b"infraternal-test-only-fd-browser-peers-v1";
+
+/// The installation the embedded `--fd` link's identity key is bound to in a
+/// `test-only-fd-browser-peers` build. A browser link needs a durable identity home, and only the
+/// enrolled infraternal agent service sets one (`set_identity_home`, #801 U5); the embedded link
+/// has no installation, so this debug-only build names a fixed one. Being fixed, it keeps the
+/// key across restarts on the same state folder, as a real installation's key survives them.
+#[cfg(all(
+    feature = "remote",
+    target_os = "linux",
+    feature = "test-only-fd-browser-peers"
+))]
+const FD_TEST_INSTALLATION: uuid::Uuid =
+    uuid::Uuid::from_u128(0x6664_2d74_6573_742d_6964_656e_7469_7479);
 
 /// The answer to `terminal.open` and `terminal.startup` from a server link: the shell the
 /// server asks for is never started, and its startup lines are never read (D422, D491).
@@ -1738,20 +1789,26 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
     ))]
     std::hint::black_box(&FD_BROWSER_PEERS_MARKER);
     #[cfg(all(feature = "remote", target_os = "linux"))]
-    let mut browser_peers =
-        (!SESSION_ONLY && (execution_uid.is_some() || FD_BROWSER_PEERS_FOR_TESTS)).then(|| {
-            Box::new(crate::browser_peers::Peers::new(
-                // The login cell, not the link's own: on an anonymous root link the link
-                // cell is fixed to `Detached`, but browser shells must still detect the real
-                // login backend, exactly as `terminal.login.prepare` does (#893).
-                crate::browser_peers::Host::sharing_manager(
-                    state.clone(),
-                    exe.clone(),
-                    plugins.clone(),
-                    login_manager(&mut login_manager_slot),
-                ),
-            ))
-        });
+    let mut browser_peers = (!SESSION_ONLY
+        && (execution_uid.is_some() || FD_BROWSER_PEERS_FOR_TESTS))
+        .then(|| {
+            // The login cell, not the link's own: on an anonymous root link the link cell is
+            // fixed to `Detached`, but browser shells must still detect the real login
+            // backend, exactly as `terminal.login.prepare` does (#893).
+            crate::browser_peers::Host::sharing_manager(
+                state.clone(),
+                exe.clone(),
+                plugins.clone(),
+                login_manager(&mut login_manager_slot),
+            )
+        })
+        .map(|host| fd_test_identity(host, execution_uid.is_none(), &state))
+        // Only a process with a durable identity home serves browser links (#801 U5). The SSH
+        // session bridge runs this loop without one, so it claims none rather than accepting
+        // a lease that every open would refuse; whether SSH-managed devices get a home of
+        // their own is the owner's call (orchestrator, 2026-12-12).
+        .filter(crate::browser_peers::Host::has_identity)
+        .map(|host| Box::new(crate::browser_peers::Peers::new(host)));
     // The Hello claims browser mesh peers exactly where this loop serves them, so the
     // coordinator never leases a private terminal to a link that cannot end it (#893).
     #[cfg(all(feature = "remote", target_os = "linux"))]

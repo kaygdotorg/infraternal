@@ -42,6 +42,7 @@ async fn join(f: &Fixture, name: &str, mode: &str, execution_uid: Option<u32>) -
                 execution_uid,
                 key_fingerprint: fingerprint.clone(),
             },
+            None,
             TEST_SOURCE,
             NOW,
         )
@@ -99,10 +100,11 @@ async fn demote(f: &Fixture) {
         .unwrap();
 }
 
-/// The list holds only waiting phones, with the words each phone computes for
-/// itself, and reading it spends none of a request's inspections.
+/// The list holds only waiting phones, by name and with no match words (Q-U5DEV
+/// (b), contracts/join-link.md §10), and reading it spends none of a request's
+/// inspections.
 #[tokio::test]
-async fn a_waiting_phone_is_listed_with_the_words_it_shows() {
+async fn a_waiting_phone_is_listed_without_words() {
     let f = fixture().await;
     let waiting = phone(&f).await;
     join(&f, "build-01", "system", Some(0)).await;
@@ -110,8 +112,6 @@ async fn a_waiting_phone_is_listed_with_the_words_it_shows() {
         .device_start("cli", vec!["status:read".into()], TEST_SOURCE, NOW)
         .await
         .unwrap();
-    let words =
-        infraternal_sign_in::device_match_words(&waiting.code, &waiting.fingerprint).unwrap();
     for _ in 0..7 {
         let list = f.auth.device_waiting(&f.session, NOW + 1).await.unwrap();
         assert_eq!(
@@ -119,7 +119,6 @@ async fn a_waiting_phone_is_listed_with_the_words_it_shows() {
             json!({"devices": [{
                 "request": waiting.entry(),
                 "name": "iphone",
-                "match_words": words,
                 "expires_in": 599,
             }]})
         );
@@ -137,10 +136,10 @@ async fn a_waiting_phone_is_listed_with_the_words_it_shows() {
         .device_inspect(&f.session, waiting.code.as_str(), NOW)
         .await
         .unwrap();
-    assert_eq!(review["match_words"], json!(words));
+    assert!(review.get("match_words").is_none());
     assert_eq!(review["account"], json!(account));
     assert_eq!(review["mode"], "device");
-    // A machine's review carries neither: its terminal shows a code and a key.
+    // A machine's review carries neither words nor an account.
     let machine = join(&f, "build-02", "user", Some(1000)).await;
     let review = f
         .auth
@@ -311,9 +310,10 @@ async fn an_approval_from_the_list_needs_a_passkey_and_is_recorded_once() {
     assert_eq!(audit(&f.auth).await.len(), 1);
 }
 
-/// A machine that shows no match words, and a sign-in, cannot be approved by
-/// their stored digest: their code is still needed. Their approvals by code are
-/// recorded as well.
+/// A machine and a sign-in cannot be approved by their stored digest, as a
+/// waiting phone can: their code is still needed. The sign-in's approval by
+/// code is recorded. A host without a join link can't be approved even by its
+/// code (D498 §7 "Downgrade is closed"); `join_link_tests` covers the link.
 #[tokio::test]
 async fn a_list_entry_stands_only_for_a_phone() {
     let mut f = fixture().await;
@@ -347,19 +347,17 @@ async fn a_list_entry_stands_only_for_a_phone() {
     approve_with_passkey(&mut f, &sign_in_code, NOW)
         .await
         .unwrap();
-    approve_with_passkey(&mut f, &machine.code, NOW)
-        .await
-        .unwrap();
+    assert!(matches!(
+        approve_with_passkey(&mut f, &machine.code, NOW).await,
+        Err(Error::LinkRequired)
+    ));
     let records = audit(&f.auth).await;
-    assert_eq!(records.len(), 2);
+    assert_eq!(records.len(), 1);
     assert_eq!(records[0].1, "sign_in.approve");
     assert_eq!(records[0].2, "cli");
     assert_eq!(records[0].3["scopes"], json!(["status:read"]));
     assert_eq!(records[0].3["lifetime_seconds"], 86_400);
     assert_eq!(records[0].3["via"], "link");
-    assert_eq!(records[1].1, "device.approve");
-    assert_eq!(records[1].2, machine.host.to_string());
-    assert_eq!(records[1].3["via"], "link");
 }
 
 /// A person who may not approve sees no waiting device, opens no join link and
@@ -486,17 +484,18 @@ async fn the_http_routes_take_one_name_and_a_browser_session() {
     assert_eq!(review["hostname"], "iphone");
 }
 
-/// While host connections are locked, a machine join is refused with its own
+/// While host connections are locked, a phone's join is refused with its own
 /// reason before any passkey tap, and again at the tap if the lock came in
 /// between. The request stays waiting, so the same link approves after an
-/// unlock (#799).
+/// unlock (#799). A host is approved only by its join link (D498), whose tap
+/// meets the same lock (`join_link_tests`).
 #[tokio::test]
 async fn a_join_is_refused_while_host_connections_are_locked_and_approves_after() {
     use crate::auth::devices::JoinSigning;
     let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
-    let waiting = join(&f, "mac01", "user", Some(501)).await;
-    // A machine's join is approved from its link, by code.
+    let waiting = phone(&f).await;
+    // A phone's join can be approved from its link, by code.
     let target = waiting.code.as_str();
     f.auth
         .device_inspect(&f.session, target, NOW)

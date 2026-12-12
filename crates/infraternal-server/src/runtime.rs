@@ -1375,9 +1375,18 @@ struct SourceAdmission {
 enum AuthSourceLane {
     Browser,
     Device,
+    /// A joining host's join-link calls (`link-wait`, `link-checkpoint`, `link-subject`).
+    JoinLink,
     ExtensionBrowser,
     ExtensionRedeem,
 }
+
+/// The join-link budget per source and minute (D498, #801). One join polls `link-wait` about
+/// six times a minute (each holds up to 10 seconds), and each answer adds a checkpoint fetch, a
+/// signature and the wait that returns it; with the first answer and 3 re-signs that is about
+/// 18 calls in the busiest minute. 30 leaves room for a second host joining behind the same
+/// address. The host's start and redeem stay on the device budget.
+const JOIN_LINK_PER_MINUTE: u8 = 30;
 
 /// Total concurrent indexed session-admission reads across all callers.
 const GLOBAL_SESSION_READS: usize = 128;
@@ -1532,6 +1541,12 @@ async fn source_admission(
     let profile = auth::extension_profile_route(path);
     let auth_route = path.starts_with("/auth/") && path != "/auth/logout";
     let device_route = matches!(path, "/auth/device-start" | "/auth/device-redeem");
+    // A joining host's join-link calls carry its poll token like a redeem, but a join makes
+    // many more of them, so they have their own budget (D498).
+    let join_link_route = matches!(
+        path,
+        "/auth/link-wait" | "/auth/link-checkpoint" | "/auth/link-subject"
+    );
     let Some(peer) = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -1574,6 +1589,7 @@ async fn source_admission(
         Some(auth::ExtensionProfileRoute::Browser) => AuthSourceLane::ExtensionBrowser,
         Some(auth::ExtensionProfileRoute::Redeem) => AuthSourceLane::ExtensionRedeem,
         None if device_route => AuthSourceLane::Device,
+        None if join_link_route => AuthSourceLane::JoinLink,
         None => AuthSourceLane::Browser,
     };
     if source_lane == AuthSourceLane::ExtensionRedeem {
@@ -1630,6 +1646,7 @@ async fn source_admission(
         now,
         match source_lane {
             AuthSourceLane::Device | AuthSourceLane::ExtensionRedeem => 10,
+            AuthSourceLane::JoinLink => JOIN_LINK_PER_MINUTE,
             AuthSourceLane::Browser | AuthSourceLane::ExtensionBrowser => 30,
         },
     ) {
@@ -1692,6 +1709,8 @@ fn browser_admission_token<'a>(
         "/auth/device-inspect"
         | "/auth/device-approve-start"
         | "/auth/device-approve-finish"
+        | "/auth/link-propose"
+        | "/auth/link-status"
         | "/auth/action-approval-review"
         | "/auth/action-approve-start"
         | "/auth/action-approve-finish"
@@ -4327,6 +4346,48 @@ mod device_code_admission_tests {
                 "{action}: spent device source bucket must throttle unlocked session"
             );
         }
+    }
+
+    /// A joining host's join-link calls have their own budget: spending the device budget
+    /// (start and redeem) leaves them all, and spending theirs leaves the device budget alone.
+    #[tokio::test]
+    async fn join_link_calls_have_their_own_source_budget() {
+        let app = app().await;
+        let source = "203.0.113.43";
+        for _ in 0..10 {
+            assert_ne!(
+                browser(&app, "device-redeem", source).await,
+                StatusCode::TOO_MANY_REQUESTS
+            );
+        }
+        assert_eq!(
+            browser(&app, "device-redeem", source).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        for (attempt, action) in ["link-wait", "link-checkpoint", "link-subject"]
+            .into_iter()
+            .cycle()
+            .take(usize::from(JOIN_LINK_PER_MINUTE))
+            .enumerate()
+        {
+            assert_ne!(
+                browser(&app, action, source).await,
+                StatusCode::TOO_MANY_REQUESTS,
+                "{action}: join-link request {attempt} must be admitted"
+            );
+        }
+        assert_eq!(
+            browser(&app, "link-wait", source).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let other = "203.0.113.44";
+        for _ in 0..JOIN_LINK_PER_MINUTE {
+            browser(&app, "link-wait", other).await;
+        }
+        assert_ne!(
+            browser(&app, "device-start", other).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 
     /// Missing or fabricated cookies share the original 30-request source budget.

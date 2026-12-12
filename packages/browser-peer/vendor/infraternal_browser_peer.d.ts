@@ -38,6 +38,47 @@ export class BrowserPeer {
 }
 
 /**
+ * A join request the tab opened; see [`JoinApproval`]. Call `free()` when the screen
+ * is done with it.
+ */
+export class JoinRequest {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * True when the host joins the mesh (it offered a `WireGuard` key).
+     */
+    in_mesh(): boolean;
+    /**
+     * The host's 16-byte installation ID.
+     */
+    installation_id(): Uint8Array;
+    /**
+     * `system` or `user`.
+     */
+    mode(): string;
+    /**
+     * The host's name, as it sent it (ASCII letters, digits, `.`, `_`, `-`).
+     */
+    name(): string;
+    /**
+     * Check the request; see [`JoinApproval::open`]. `secret` is zeroed in place.
+     *
+     * # Errors
+     * A `kind: detail` string.
+     */
+    constructor(secret: Uint8Array, offer: Uint8Array | number[], identity_key: Uint8Array | number[], tag_machine: Uint8Array | number[]);
+    /**
+     * `add`, `replace`, `anchor` or `refuse:<retired|keys-in-use|remove-first|
+     * host-limit|key-history-full>`, from the tab's verified roster.
+     */
+    operation(roster: RosterPin): string;
+    /**
+     * The uid of a user install, or `undefined`.
+     */
+    uid(): number | undefined;
+}
+
+/**
  * Per-session X25519 key pair held inside the packet core with no private-key export.
  *
  * The private key lives only in memory for the current session and is cleared on drop by
@@ -72,7 +113,7 @@ export class LocalKey {
 }
 
 /**
- * One browser attempt of the post-quantum exchange.
+ * One browser attempt of the post-quantum exchange, a thin wrapper over [`Initiator`].
  *
  * Create it after relay admission, send [`PqHandshake::hello`]'s fragments on the link, feed
  * each incoming fragment to [`PqHandshake::receive`] until it returns `true`, then call
@@ -154,6 +195,7 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_browserpeer_free: (a: number, b: number) => void;
+    readonly __wbg_joinrequest_free: (a: number, b: number) => void;
     readonly __wbg_localkey_free: (a: number, b: number) => void;
     readonly __wbg_pqhandshake_free: (a: number, b: number) => void;
     readonly __wbg_rosterpin_free: (a: number, b: number) => void;
@@ -161,6 +203,13 @@ export interface InitOutput {
     readonly browserpeer_poll_timer: (a: number, b: number) => void;
     readonly browserpeer_receive_datagram: (a: number, b: number, c: number, d: number) => void;
     readonly browserpeer_send_message: (a: number, b: number, c: number, d: number) => void;
+    readonly joinrequest_in_mesh: (a: number) => number;
+    readonly joinrequest_installation_id: (a: number, b: number) => void;
+    readonly joinrequest_mode: (a: number, b: number) => void;
+    readonly joinrequest_name: (a: number, b: number) => void;
+    readonly joinrequest_new: (a: number, b: number, c: number, d: any, e: number, f: number, g: number, h: number, i: number, j: number) => void;
+    readonly joinrequest_operation: (a: number, b: number, c: number) => void;
+    readonly joinrequest_uid: (a: number) => number;
     readonly localkey_generate: (a: number) => void;
     readonly localkey_peer: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
     readonly localkey_public_bytes: (a: number, b: number) => void;

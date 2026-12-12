@@ -241,6 +241,7 @@ mod tests {
             let secret = infraternal_sig::SecretKey::generate().unwrap();
             let op = Operation::AddMachine(MachineRecord {
                 installation_id: InstallationId([7; 16]),
+                owner: admin.record().account_id,
                 identity_key: CompositeKey::from_public(secret.public_key()),
                 wireguard_key: None,
                 kind: MachineKind::Host,

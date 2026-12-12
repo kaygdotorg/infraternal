@@ -3766,9 +3766,13 @@ mod api_expiry;
 #[cfg(feature = "credential-proxy")]
 #[path = "credential_proxy_tests.rs"]
 mod credential_proxy_tests;
-/// The waiting list, match words and approval records (#580).
+/// The waiting list and approval records (#580); devices bring no words (Q-U5DEV (b)).
 #[path = "device_approval_tests.rs"]
 mod device_approval_tests;
+/// The join link's server side: start fields, relay, keeper ordering, closed downgrade (#801).
+#[cfg(feature = "remote")]
+#[path = "join_link_tests.rs"]
+mod join_link_tests;
 #[path = "key_lifetime_tests.rs"]
 mod key_lifetime_tests;
 /// Same-account inventory, confirmation and revocation on real SQLite and HTTP.

@@ -8,8 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use infraternal_protocol::{Frame, decode_frame, encode_frame_into};
 use infraternal_sign_in::{
-    CheckFailure, device_machine_start_body, device_match_words, join_approval_link,
-    parse_start_response, server_url,
+    CheckFailure, device_machine_start_body, join_approval_link, parse_start_response, server_url,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -121,8 +120,6 @@ impl std::fmt::Debug for HttpResponse {
 pub struct Approval {
     /// The server's own page for the owner to approve this device.
     pub approval_url: String,
-    /// The three words this device shows; the approval page shows the same.
-    pub match_words: Vec<String>,
     /// How long the app may poll before the approval expires.
     pub expires_in_seconds: u64,
 }
@@ -227,8 +224,6 @@ static NEXT_CALL_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 pub struct MachineJoin {
     server: Url,
     device_name: String,
-    /// The fingerprint of this device's key, one half of the match words.
-    key_fingerprint: String,
     start_body: Vec<u8>,
     poll_token: Mutex<Option<Zeroizing<String>>>,
 }
@@ -266,7 +261,6 @@ impl MachineJoin {
         Ok(Arc::new(Self {
             server,
             device_name,
-            key_fingerprint: facts.key_fingerprint,
             start_body,
             poll_token: Mutex::new(None),
         }))
@@ -297,11 +291,8 @@ impl MachineJoin {
         }
         let approval = parse_start_response(&reply.body).map_err(|_| ClientError::ApprovalReply)?;
         let url = join_approval_link(&self.server, &approval.user_code);
-        let words =
-            device_match_words(&approval.user_code, &self.key_fingerprint).map_err(map_check)?;
         let result = Approval {
             approval_url: url,
-            match_words: words.map(str::to_owned).to_vec(),
             expires_in_seconds: approval.lifetime.as_secs(),
         };
         let mut poll_token = self
@@ -469,10 +460,10 @@ mod tests {
         assert!(value["request"].get("execution_uid").is_none());
     }
 
-    /// The device shows the words that the server derives for the same request:
-    /// the pinned values are computed outside this workspace.
+    /// A started join gives the approval page for its code, and no match words:
+    /// devices have none (Q-U5DEV (b), contracts/join-link.md §10).
     #[test]
-    fn a_started_join_shows_the_match_words_of_its_code_and_key() {
+    fn a_started_join_gives_its_approval_page() {
         let join = MachineJoin::new(
             ServerOrigin {
                 value: "https://mesh.example".to_owned(),
@@ -492,7 +483,6 @@ mod tests {
                 retry_after_seconds: None,
             })
             .unwrap();
-        assert_eq!(approval.match_words, ["unit", "shock", "unhappy"]);
         assert_eq!(
             approval.approval_url,
             "https://mesh.example/#join=AbCdEfGhIjKlMnOp"

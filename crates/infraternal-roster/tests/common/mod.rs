@@ -10,6 +10,10 @@ use infraternal_roster::{
     propose, prove_possession,
 };
 
+/// The account the fixture's admin belongs to, and the owner of every host
+/// [`machine`] makes, so a join key the admin issues may admit them.
+pub const FIXTURE_OWNER: AccountId = AccountId([0x0a; 16]);
+
 /// A deployment with one admin, one keeper and no machines.
 pub struct Fixture {
     /// Deployment ID.
@@ -28,7 +32,7 @@ impl Fixture {
     /// Build and sign a fresh genesis.
     pub fn new() -> Self {
         let deployment = DeploymentId::random().unwrap();
-        let admin = LocalAdminKey::generate(AccountId::random().unwrap()).unwrap();
+        let admin = LocalAdminKey::generate(FIXTURE_OWNER).unwrap();
         let keeper = RoleKey::generate().unwrap();
         let builder = GenesisBuilder::new(deployment)
             .admin(admin.record())
@@ -50,13 +54,15 @@ impl Fixture {
     }
 }
 
-/// A fresh host record with random keys, and its secret.
+/// A fresh host record with random keys, owned by [`FIXTURE_OWNER`], and its
+/// secret.
 pub fn machine(tags: Vec<TagId>) -> (MachineRecord, infraternal_sig::SecretKey) {
     let secret = infraternal_sig::SecretKey::generate().unwrap();
     let mut wg = [0u8; 32];
     getrandom::fill(&mut wg).unwrap();
     let record = MachineRecord {
         installation_id: InstallationId::random().unwrap(),
+        owner: FIXTURE_OWNER,
         identity_key: infraternal_roster::CompositeKey::from_public(secret.public_key()),
         wireguard_key: Some(wg),
         kind: MachineKind::Host,

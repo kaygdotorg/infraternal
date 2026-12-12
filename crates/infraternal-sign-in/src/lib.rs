@@ -14,10 +14,10 @@
 //!   ([`server_capability_has_shape`], [`parse_start_response`],
 //!   [`parse_redemption_response`]),
 //! - the redeem status mapping ([`interpret_redemption`]),
-//! - the machine-join start body ([`machine_start_body`]) and its approval
+//! - the machine-join start body ([`machine_start_body`], and
+//!   [`machine_link_start_body`] with the join link's offer) and its approval
 //!   link ([`join_approval_link`]),
-//! - the three words a waiting device and its approval page both show
-//!   ([`device_match_words`]).
+//! - the join link's relay messages ([`join_link`]).
 //!
 //! **It never touches the network or the disk.** The caller moves the bytes:
 //! the CLI with its own HTTPS client, the app with `URLSession`. Credential
@@ -31,9 +31,8 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-/// The three words a waiting device and its approval page both show.
-mod match_words;
-pub use match_words::{MATCH_WORD_COUNT, device_match_words, match_words, stored_match_words};
+/// The join link's HTTP messages between the host, the server and the approver (D498).
+pub mod join_link;
 /// Private-input setup keys and the unattended join request (D370, D449).
 pub mod setup_key;
 
@@ -140,6 +139,10 @@ pub struct MachineStartRequest<'a> {
     pub kind: &'static str,
     /// The machine facts the owner inspects before approving.
     pub request: MachineRequest<'a>,
+    /// The join link's offer, identity key and `tag_machine` (D498). A host request without
+    /// it can no longer be approved; the field is left out when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<&'a join_link::LinkStart>,
 }
 
 /// The facts the owner reads before a passkey approves one machine.
@@ -198,6 +201,31 @@ pub fn machine_start_body(
     mode: &'static str,
     execution_uid: u32,
 ) -> Result<Vec<u8>, CheckFailure> {
+    machine_link_start_body(
+        host_id,
+        hostname,
+        key_fingerprint,
+        mode,
+        execution_uid,
+        None,
+    )
+}
+
+/// [`machine_start_body`] with the join link's fields (contracts/join-link.md §7 step 1.3).
+/// A host that shows a join link sends `link`; the server stores it unchanged for the
+/// approver. The same checks apply to the machine facts.
+///
+/// # Errors
+///
+/// [`CheckFailure::InvalidMachine`] when the host name or fingerprint is unusable.
+pub fn machine_link_start_body(
+    host_id: Uuid,
+    hostname: &str,
+    key_fingerprint: &str,
+    mode: &'static str,
+    execution_uid: u32,
+    link: Option<&join_link::LinkStart>,
+) -> Result<Vec<u8>, CheckFailure> {
     if hostname.is_empty()
         || hostname.len() > MAX_HOSTNAME_LENGTH
         || hostname.chars().any(char::is_control)
@@ -215,6 +243,7 @@ pub fn machine_start_body(
             execution_uid: Some(execution_uid),
             key_fingerprint,
         },
+        link,
     })
     .map_err(|_| CheckFailure::InvalidMachine)
 }
@@ -249,6 +278,7 @@ pub fn device_machine_start_body(
             execution_uid: None,
             key_fingerprint,
         },
+        link: None,
     })
     .map_err(|_| CheckFailure::InvalidMachine)
 }

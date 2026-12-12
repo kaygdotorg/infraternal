@@ -1712,6 +1712,20 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
     {
         return Err(Failure::IdentityMismatch.error(io::ErrorKind::PermissionDenied));
     }
+    // The node identity key lives in this data folder, bound to this host ID, so it survives
+    // reboots and upgrades instead of changing with the runtime folder (#801 U5). Browser peers
+    // end only on Linux hosts, where the infraternal agent builds them. The home is set once per
+    // process, so it comes after the local checks above: a refusal that needs no key reports
+    // its own reason, never a clash with a home set earlier. It still precedes the first link.
+    #[cfg(target_os = "linux")]
+    if !infraternal_agent::browser_peers::set_identity_home(
+        infraternal_agent::browser_peers::IdentityHome {
+            data: data.to_owned(),
+            installation: stored.host_id,
+        },
+    ) {
+        return Err(refused());
+    }
     #[cfg(target_os = "linux")]
     if let (None, Some(state)) = (&installation, &state) {
         infraternal_plugin_remote::runtime_lock::prepare_explicit(state)

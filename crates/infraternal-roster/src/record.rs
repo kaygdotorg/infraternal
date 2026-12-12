@@ -1,5 +1,5 @@
-//! The records a roster holds: administrator keys, machines, service
-//! delegations, setup policies and retirements.
+//! The records a roster holds: administrator keys, person keys, machines,
+//! service delegations, setup policies and retirements.
 //!
 //! Each record has one canonical encoding (see [`crate::codec`]). Public
 //! keys are kept as raw bytes. A composite key's Ed25519 half is checked for
@@ -81,13 +81,24 @@ impl CompositeKey {
             .map_err(|_| RosterError::Refused("invalid composite public key"))
     }
 
+    /// The key's short form: SHA-256 over the raw 1,984 key bytes, with no
+    /// label and no length (U5 contract, #801). Secrets write keys use the
+    /// same form in `owner_list` (D434 layout (b), #830), and save receipts
+    /// name a write key by it. One form everywhere, so a hash taken in one
+    /// place compares equal in another.
+    #[must_use]
+    pub fn sha256(&self) -> [u8; 32] {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(&self.0[..]).into()
+    }
+
     /// Append the raw key.
-    fn write(&self, w: &mut Writer) {
+    pub(crate) fn write(&self, w: &mut Writer) {
         w.raw(&self.0[..]);
     }
 
     /// Read a raw key without parsing it.
-    fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+    pub(crate) fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let bytes = r.take(COMPOSITE_KEY_BYTES)?;
         let mut boxed = Box::new([0; COMPOSITE_KEY_BYTES]);
         boxed.copy_from_slice(bytes);
@@ -169,6 +180,10 @@ impl InstallMode {
 pub struct MachineRecord {
     /// Stable installation ID, unique and never reused.
     pub installation_id: InstallationId,
+    /// The account that owns this host. That person's own roster key may add,
+    /// remove or replace the key of this host and of no other (R1-N (b),
+    /// D496); an admin may do the same for any host.
+    pub owner: AccountId,
     /// Composite identity key the machine proves on every link.
     pub identity_key: CompositeKey,
     /// Exact `WireGuard` public key, when the machine is in the mesh.
@@ -191,6 +206,7 @@ impl MachineRecord {
     /// Append the canonical encoding.
     pub fn write(&self, w: &mut Writer) {
         w.raw(&self.installation_id.0);
+        w.raw(&self.owner.0);
         self.identity_key.write(w);
         w.option(self.wireguard_key.as_ref(), |w, k| w.raw(k));
         w.u8(self.kind as u8);
@@ -216,6 +232,7 @@ impl MachineRecord {
     /// Any [`DecodeError`] for non-canonical input.
     pub fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let installation_id = InstallationId(r.array()?);
+        let owner = AccountId(r.array()?);
         let identity_key = CompositeKey::read(r)?;
         let wireguard_key = r.option(Reader::array::<32>)?;
         let kind = MachineKind::from_byte(r.u8()?)?;
@@ -226,6 +243,7 @@ impl MachineRecord {
         let tags = read_tags(r)?;
         Ok(Self {
             installation_id,
+            owner,
             identity_key,
             wireguard_key,
             kind,
@@ -289,6 +307,48 @@ impl AdminRecord {
     pub fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(Self {
             admin_id: AdminId(r.array()?),
+            account_id: AccountId(r.array()?),
+            key: CompositeKey::read(r)?,
+        })
+    }
+}
+
+/// One person's roster signing key (R1-N (b), D496).
+///
+/// With it, the person signs changes for the hosts their account owns:
+/// adding one, removing one, or replacing its key after a reinstall. They
+/// sign nothing else, and never for another account's host. Only an admin
+/// adds or removes this record, and each account has at most one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonRecord {
+    /// The account this key signs for.
+    pub account_id: AccountId,
+    /// Composite signing key on the person's device.
+    pub key: CompositeKey,
+}
+
+impl PersonRecord {
+    /// Append the canonical encoding.
+    pub fn write(&self, w: &mut Writer) {
+        w.raw(&self.account_id.0);
+        self.key.write(w);
+    }
+
+    /// The canonical bytes alone, for possession statements.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::with_capacity(limits::PERSON_RECORD_BYTES);
+        self.write(&mut w);
+        w.into_bytes()
+    }
+
+    /// Read one record.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError::Truncated`] for short input.
+    pub fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
             account_id: AccountId(r.array()?),
             key: CompositeKey::read(r)?,
         })
@@ -521,7 +581,7 @@ pub fn check_tags(tags: &[TagId]) -> Result<(), RosterError> {
 }
 
 /// Append a tag list: a 16-bit count, then strictly ascending IDs.
-fn write_tags(w: &mut Writer, tags: &[TagId]) {
+pub(crate) fn write_tags(w: &mut Writer, tags: &[TagId]) {
     w.u16(u16::try_from(tags.len()).unwrap_or(u16::MAX));
     for tag in tags {
         w.raw(&tag.0);
@@ -529,7 +589,7 @@ fn write_tags(w: &mut Writer, tags: &[TagId]) {
 }
 
 /// Read a tag list and refuse unsorted, duplicate or too many tags.
-fn read_tags(r: &mut Reader<'_>) -> Result<Vec<TagId>, DecodeError> {
+pub(crate) fn read_tags(r: &mut Reader<'_>) -> Result<Vec<TagId>, DecodeError> {
     let count = usize::from(r.u16()?);
     r.check_count(count, limits::MAX_TAGS, 16, "tags per record")?;
     let mut tags = Vec::with_capacity(count);

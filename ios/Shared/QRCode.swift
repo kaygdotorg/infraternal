@@ -4,22 +4,19 @@ import CoreImage
 import CoreImage.CIFilterBuiltins
 import Foundation
 
-/// A request that waits for approval: its link, the words that identify it and the
-/// link's code.
+/// A request that waits for approval: its link and the link's code. A device
+/// has no match words (Q-U5DEV (b), contracts/join-link.md §10).
 struct WaitingApproval {
     /// The server's approval page for this one request. It approves nothing
     /// without the owner's passkey.
     let link: URL
-    /// The words the approval page must show.
-    let words: [String]
     /// The link as a QR code, drawn once: a screen redraws far more often than
     /// the link changes.
     let code: CGImage?
 
     /// Draws the code for `link`.
-    init(link: URL, words: [String]) {
+    init(link: URL) {
         self.link = link
-        self.words = words
         code = QRCode.image(for: link.absoluteString)
     }
 }

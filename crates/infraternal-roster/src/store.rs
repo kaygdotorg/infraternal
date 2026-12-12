@@ -112,6 +112,39 @@ impl PinStore {
         Ok(Self { dir, logged: 0 })
     }
 
+    /// Admit a starting state from a checkpoint and the [`Pin`] that
+    /// authenticates it, and store it as the new base (join link §7 step
+    /// 4.2, D498). A host joining by link starts here: it needs no history
+    /// before the pin and never sees the genesis.
+    ///
+    /// Only call this with a pin the caller already trusts, which for a join
+    /// is the pin covered by a valid `tag_approver` or `tag_anchor`. The
+    /// checkpoint must hash to the pin's state digest and carry its
+    /// deployment, generation and head; anything else is refused before the
+    /// store is touched. Like [`PinStore::initialize`], it replaces whatever
+    /// the store held: a re-join writes into a fresh directory instead.
+    ///
+    /// Returns the verifier, ready to take the changes after the pin.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Roster`] when the checkpoint does not match the pin or
+    /// does not decode, [`StoreError::Io`] on a write failure.
+    pub fn admit_checkpoint(
+        &mut self,
+        checkpoint: &[u8],
+        pin: &Pin,
+    ) -> Result<Verifier, StoreError> {
+        let verifier = Verifier::from_checkpoint(checkpoint, pin)?;
+        let stored = self.initialize(&verifier)?;
+        // The checkpoint encoding is canonical, so re-encoding the admitted
+        // state gives the same digest; a mismatch would mean a codec bug.
+        if stored != *pin {
+            return Err(RosterError::PinMismatch.into());
+        }
+        Ok(verifier)
+    }
+
     /// Store a freshly trusted verifier (from genesis or an out-of-band
     /// checkpoint) as the new base, replacing anything stored before.
     ///

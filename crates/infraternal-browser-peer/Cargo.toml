@@ -40,6 +40,12 @@ wasm-bindgen = "=0.2.130"
 # rand 0.9, 0.4 under rand 0.10 and this crate. GotaTun reads its clocks through web-time on wasm.
 getrandom03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 getrandom = { version = "0.4", features = ["wasm_js"] }
+# GotaTun's handshake and timer code logs through `tracing`, but the tab installs no subscriber,
+# so every event is discarded at run time. `max_level_off` makes that a compile-time constant, so
+# the callsites, their strings and the callsite registry leave the WebAssembly (#801: the train
+# was over the browser-peer transfer budget). Only this wasm32 dependency carries the feature:
+# with the workspace's resolver, native builds (server, mesh node, tests) keep all their levels.
+tracing = { workspace = true, features = ["max_level_off"] }
 
 [dev-dependencies]
 # Writing and reading the tab roster test vector (contracts/vectors/browser-roster).

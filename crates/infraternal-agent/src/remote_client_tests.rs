@@ -795,6 +795,11 @@ async fn server_path_capability_is_advertised_on_native_and_fallback_transports(
         let identity = supervisor_identity(&ca, &client_identity, address);
         let state = StateDirectory::new();
         let path = state.0.clone();
+        // The infraternal agent service names its durable identity home before it dials
+        // (`set_identity_home`); this test stands in for that, or the link would claim no
+        // browser peers (#801 U5).
+        #[cfg(target_os = "linux")]
+        let _home = TestHome::register(&path);
         let supervisor = tokio::spawn(async move { run(&identity, Some(path)).await });
         // Capabilities only: supervisor latency belongs to the ignored
         // supervisor_300ms diagnostic, measured on a quiet machine.
@@ -854,6 +859,110 @@ async fn server_path_capability_is_advertised_on_native_and_fallback_transports(
             0
         );
     }
+}
+
+/// A test identity home for one state directory, standing in for `set_identity_home`.
+/// Dropping it removes the entry, so a failed assertion never leaves it behind for a later
+/// test that reuses the map.
+#[cfg(target_os = "linux")]
+struct TestHome(std::path::PathBuf);
+
+#[cfg(target_os = "linux")]
+impl TestHome {
+    /// Register a scratch identity home for `state` in the browser-peer test map.
+    fn register(state: &std::path::Path) -> Self {
+        crate::browser_peers::TEST_IDENTITY_HOMES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                state.to_path_buf(),
+                crate::browser_peers::IdentityHome {
+                    data: state.to_path_buf(),
+                    installation: uuid::Uuid::new_v4(),
+                },
+            );
+        Self(state.to_path_buf())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TestHome {
+    fn drop(&mut self) {
+        crate::browser_peers::TEST_IDENTITY_HOMES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+/// A native QUIC link with no identity home claims no browser peers in the Hello it sends
+/// first, and keeps serving after the server's Hello: its channel loop's own Hello (which
+/// claims none either) must equal that early one, or the session would end at the first
+/// write (#801 U5). The loop answering a Ping proves it got past that check.
+#[tokio::test]
+async fn a_homeless_native_link_claims_no_browser_peers_and_keeps_serving() {
+    let ca = root();
+    let server = quinn::Endpoint::server(
+        remote_quic::server_config(&leaf(&ca, true), std::slice::from_ref(&ca.certificate))
+            .unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let identity = supervisor_identity(&ca, &leaf(&ca, false), server.local_addr().unwrap());
+    // No identity home is registered for this state directory.
+    let state = StateDirectory::new();
+    let path = state.0.clone();
+    let supervisor = tokio::spawn(async move { run(&identity, Some(path)).await });
+    tokio::time::timeout(HANG, async {
+        let connection = server.accept().await.unwrap().await.unwrap();
+        let (send, receive) = connection.accept_bi().await.unwrap();
+        let channel = NativeChannel::control(send, receive).unwrap();
+        let mut receive = Receive::default();
+        let Frame::Hello { caps, .. } = receive.next(&channel).await.unwrap().frame else {
+            panic!("invalid greeting");
+        };
+        assert_eq!(
+            caps & infraternal_plugin_api::channel::BROWSER_PEER_CAPABILITY,
+            0,
+            "a link with no identity home claimed browser peers"
+        );
+        let mut tx = crate::transport::Transmit::default();
+        tx.send(
+            &channel,
+            0,
+            &Frame::Hello {
+                version: 1,
+                // A native server always offers the writer binding; without it the client
+                // refuses the session before its channel loop starts.
+                caps: infraternal_protocol::desktop::NATIVE_CAPABILITY
+                    | remote_quic::REMOTE_WRITER_BINDING,
+                client_info: "test",
+            },
+        )
+        .await
+        .unwrap();
+        tx.send(
+            &channel,
+            0,
+            &Frame::Ping {
+                nonce: 801,
+                sent_us: 0,
+            },
+        )
+        .await
+        .unwrap();
+        loop {
+            if let Frame::Pong { nonce: 801, .. } = receive.next(&channel).await.unwrap().frame {
+                break;
+            }
+        }
+        connection.close(0u32.into(), b"");
+    })
+    .await
+    .expect("the homeless native link stopped serving after the server's Hello");
+    supervisor.abort();
+    let _ = supervisor.await;
+    server.close(0u32.into(), b"");
 }
 
 #[cfg(target_os = "linux")]

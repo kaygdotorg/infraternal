@@ -17,12 +17,21 @@ keeper = ["dep:rusqlite"]
 [dependencies]
 # D434 composite ML-DSA-65 + Ed25519 signatures, the one implementation for signers and verifiers.
 infraternal-sig.workspace = true
+# Unpadded base64url of the join-link secret (contract join-link §3); already in the tree.
+base64.workspace = true
 getrandom = "0.4"
+# HMAC-SHA-256 join-link tags (contract join-link §6); the same RustCrypto HMAC the browser
+# Secrets build uses, with its key state wiped on drop through sha2's zeroize feature.
+hmac.workspace = true
 rusqlite = { workspace = true, optional = true }
 sha2.workspace = true
 # Constant-time comparison of a join key's secret commitment; already in the tree.
 subtle = "2.6"
 thiserror.workspace = true
+# WHATWG origin parsing with IDNA, for the join link's canonical server origin (§3). Already in
+# the tree (sign-in, server, client FFI); the browser build never calls it, so its tables are
+# dropped from the wasm by dead-code elimination.
+url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

@@ -981,7 +981,7 @@ func theQRCodeReadsAsTheLink() async {
 /// A waiting request draws its code when it is made, once.
 func aWaitingRequestCarriesItsCode() async {
     guard let link = URL(string: "https://mesh.example/#join=AbCdEfGhIjKlMnOp") else { return }
-    let waiting = WaitingApproval(link: link, words: ["unit", "shock", "unhappy"])
+    let waiting = WaitingApproval(link: link)
     report.expect(waiting.code != nil && waiting.code === waiting.code, "no stored code")
 }
 

@@ -71,6 +71,7 @@ fn machine() -> (MachineRecord, infraternal_sig::SecretKey) {
     getrandom::fill(&mut wg).unwrap();
     let record = MachineRecord {
         installation_id: InstallationId::random().unwrap(),
+        owner: AccountId::random().unwrap(),
         identity_key: CompositeKey::from_public(secret.public_key()),
         wireguard_key: Some(wg),
         kind: MachineKind::Host,

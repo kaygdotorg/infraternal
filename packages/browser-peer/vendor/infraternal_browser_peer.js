@@ -124,6 +124,164 @@ export class BrowserPeer {
 if (Symbol.dispose) BrowserPeer.prototype[Symbol.dispose] = BrowserPeer.prototype.free;
 
 /**
+ * A join request the tab opened; see [`JoinApproval`]. Call `free()` when the screen
+ * is done with it.
+ */
+export class JoinRequest {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        JoinRequestFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_joinrequest_free(ptr, 0);
+    }
+    /**
+     * True when the host joins the mesh (it offered a `WireGuard` key).
+     * @returns {boolean}
+     */
+    in_mesh() {
+        const ret = wasm.joinrequest_in_mesh(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * The host's 16-byte installation ID.
+     * @returns {Uint8Array}
+     */
+    installation_id() {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            wasm.joinrequest_installation_id(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var v1 = getArrayU8FromWasm0(r0, r1).slice();
+            wasm.__wbindgen_export4(r0, r1 * 1, 1);
+            return v1;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * `system` or `user`.
+     * @returns {string}
+     */
+    mode() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            wasm.joinrequest_mode(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            deferred1_0 = r0;
+            deferred1_1 = r1;
+            return getStringFromWasm0(r0, r1);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export4(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * The host's name, as it sent it (ASCII letters, digits, `.`, `_`, `-`).
+     * @returns {string}
+     */
+    name() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            wasm.joinrequest_name(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            deferred1_0 = r0;
+            deferred1_1 = r1;
+            return getStringFromWasm0(r0, r1);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export4(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * Check the request; see [`JoinApproval::open`]. `secret` is zeroed in place.
+     *
+     * # Errors
+     * A `kind: detail` string.
+     * @param {Uint8Array} secret
+     * @param {Uint8Array | number[]} offer
+     * @param {Uint8Array | number[]} identity_key
+     * @param {Uint8Array | number[]} tag_machine
+     */
+    constructor(secret, offer, identity_key, tag_machine) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
+            try {
+                ptr0 = passArray8ToWasm0(secret, wasm.__wbindgen_export5);
+                len0 = WASM_VECTOR_LEN;
+                ptr1 = passArray8ToWasm0(offer, wasm.__wbindgen_export5);
+                len1 = WASM_VECTOR_LEN;
+                ptr2 = passArray8ToWasm0(identity_key, wasm.__wbindgen_export5);
+                len2 = WASM_VECTOR_LEN;
+                ptr3 = passArray8ToWasm0(tag_machine, wasm.__wbindgen_export5);
+                len3 = WASM_VECTOR_LEN;
+            } catch (e) {
+                if (ptr3) { wasm.__wbindgen_export4(ptr3, len3 * 1, 1); }
+                if (ptr2) { wasm.__wbindgen_export4(ptr2, len2 * 1, 1); }
+                if (ptr1) { wasm.__wbindgen_export4(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
+                throw e;
+            }
+            wasm.joinrequest_new(retptr, ptr0, len0, secret, ptr1, len1, ptr2, len2, ptr3, len3);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            if (r2) {
+                throw takeFromExternrefTable0(r1);
+            }
+            this.__wbg_ptr = r0;
+            JoinRequestFinalization.register(this, this.__wbg_ptr, this);
+            return this;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * `add`, `replace`, `anchor` or `refuse:<retired|keys-in-use|remove-first|
+     * host-limit|key-history-full>`, from the tab's verified roster.
+     * @param {RosterPin} roster
+     * @returns {string}
+     */
+    operation(roster) {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            _assertClass(roster, RosterPin);
+            wasm.joinrequest_operation(retptr, this.__wbg_ptr, roster.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            deferred1_0 = r0;
+            deferred1_1 = r1;
+            return getStringFromWasm0(r0, r1);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export4(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * The uid of a user install, or `undefined`.
+     * @returns {number | undefined}
+     */
+    uid() {
+        const ret = wasm.joinrequest_uid(this.__wbg_ptr);
+        return ret === Number.MAX_SAFE_INTEGER ? undefined : ret;
+    }
+}
+if (Symbol.dispose) JoinRequest.prototype[Symbol.dispose] = JoinRequest.prototype.free;
+
+/**
  * Per-session X25519 key pair held inside the packet core with no private-key export.
  *
  * The private key lives only in memory for the current session and is cleared on drop by
@@ -226,7 +384,7 @@ export class LocalKey {
 if (Symbol.dispose) LocalKey.prototype[Symbol.dispose] = LocalKey.prototype.free;
 
 /**
- * One browser attempt of the post-quantum exchange.
+ * One browser attempt of the post-quantum exchange, a thin wrapper over [`Initiator`].
  *
  * Create it after relay admission, send [`PqHandshake::hello`]'s fragments on the link, feed
  * each incoming fragment to [`PqHandshake::receive`] until it returns `true`, then call
@@ -511,6 +669,9 @@ if (Symbol.dispose) RosterPin.prototype[Symbol.dispose] = RosterPin.prototype.fr
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
+        __wbg___wbindgen_copy_to_typed_array_680b191e71920dc1: function(arg0, arg1, arg2) {
+            new Uint8Array(arg2.buffer, arg2.byteOffset, arg2.byteLength).set(getArrayU8FromWasm0(arg0, arg1));
+        },
         __wbg___wbindgen_is_undefined_be5b34249ff1fc15: function(arg0) {
             const ret = arg0 === undefined;
             return ret;
@@ -572,6 +733,9 @@ function __wbg_get_imports() {
 const BrowserPeerFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_browserpeer_free(ptr, 1));
+const JoinRequestFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_joinrequest_free(ptr, 1));
 const LocalKeyFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_localkey_free(ptr, 1));

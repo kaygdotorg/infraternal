@@ -34,8 +34,9 @@ pub(crate) enum ApprovalTarget<'a> {
     /// The user code, from the link or the QR code the asking device showed.
     Link(&'a str),
     /// An entry of the list of waiting devices: the stored digest of that
-    /// code. Only a phone or tablet that asks to join can be named this way,
-    /// because only its screen shows the match words the approver compares.
+    /// code. Only a phone or tablet that asks to join can be named this way:
+    /// it brings no words to compare (Q-U5DEV (b)), and its approver approves
+    /// it only while setting it up. A host always needs its code and link.
     Waiting(&'a str),
 }
 
@@ -220,13 +221,13 @@ impl Auth {
         .await
     }
 
-    /// The phones and tablets waiting to be approved, newest first, with the
-    /// match words each one is showing. Only a person who may approve them sees
-    /// the list. Listing spends none of a request's inspections.
+    /// The phones and tablets waiting to be approved, newest first, by name.
+    /// Only a person who may approve them sees the list. Listing spends none of a request's inspections.
     ///
     /// Anybody who can reach the server can start a request, so an entry proves
-    /// nothing: the approver compares its words with the device in front of
-    /// them.
+    /// nothing, and a device brings no words to compare (Q-U5DEV (b),
+    /// contracts/join-link.md §10): the approver approves only a device they
+    /// are setting up right now.
     pub(crate) async fn device_waiting(&self, session_token: &str, now: i64) -> Result<Value> {
         let session = self.session(session_token, now).await?;
         if !can_approve_devices(&self.pool, &session.user_id, Some("device")).await? {
@@ -247,13 +248,10 @@ impl Auth {
         for row in rows {
             let entry: String = row.get("code_hash");
             let request: JoinMachineRequest = serde_json::from_str(row.get("request_json"))?;
-            let words = infraternal_sign_in::stored_match_words(&entry, &request.key_digest()?)
-                .map_err(|_| Error::Invalid)?;
             let expires: i64 = row.get("expires");
             devices.push(json!({
                 "request": entry,
                 "name": request.hostname,
-                "match_words": words,
                 "expires_in": (expires - now).clamp(0, APPROVAL_LIFETIME),
             }));
         }

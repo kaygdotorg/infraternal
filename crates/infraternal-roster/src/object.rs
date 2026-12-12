@@ -6,7 +6,7 @@
 //! | Object | Authenticated by |
 //! | --- | --- |
 //! | [`Genesis`] | its digest, pinned out of band, plus a signature from every admin and the keeper in it (proof that each holds its key) |
-//! | [`Delta`] | one admin signature (except a setup claim), the keeper countersignature, and a possession proof from any new key |
+//! | [`Delta`] | one approver signature, from an admin or, for their own hosts only, a person (none for a setup claim); the keeper countersignature; and a possession proof from any new key |
 //! | [`Checkpoint`] | only its state digest, which must match a pin the reader already trusts |
 //!
 //! A change's generation ID is the SHA-512 of its header, operation and
@@ -21,11 +21,17 @@ use crate::ids::{
     AccountId, AdminId, DelegationId, DeploymentId, Digest, InstallationId, PolicyId, RequestId,
 };
 use crate::limits;
-use crate::record::{AdminRecord, Delegation, MachineRecord, SIGNATURE_BYTES, SetupPolicy};
+use crate::record::{
+    AdminRecord, Delegation, MachineRecord, PersonRecord, SIGNATURE_BYTES, SetupPolicy,
+};
 use crate::state::RosterState;
 
-/// Four-byte marker at the start of every roster object, version 1.
-pub const FORMAT_MARKER: [u8; 4] = *b"IFR1";
+/// Four-byte marker at the start of every roster object, version 2.
+///
+/// Version 2 (#580, R1-N (b)) gives every host an owner account and adds
+/// person signing keys. Version 1 objects are refused outright: there is no
+/// compatibility path (D433).
+pub const FORMAT_MARKER: [u8; 4] = *b"IFR2";
 /// Encoded header size.
 pub const HEADER_BYTES: usize = 4 + 32 + 8 + 64 + 1;
 
@@ -35,12 +41,21 @@ pub mod contexts {
     pub const GENESIS: &str = "infraternal/roster/genesis/v1";
     /// An admin approving one change.
     pub const CHANGE: &str = "infraternal/roster/change/v1";
+    /// A person approving a change to a host they own (R1-N (b)). Its own
+    /// context, so an admin approval and a person approval never verify as
+    /// each other.
+    pub const PERSON_CHANGE: &str = "infraternal/roster/change/person/v1";
     /// The keeper ordering one change (one child per parent).
     pub const ORDER: &str = "infraternal/roster/order/v1";
     /// A new machine key proving possession.
     pub const MACHINE_POSSESSION: &str = "infraternal/roster/possession/machine/v1";
     /// A new admin key proving possession.
     pub const ADMIN_POSSESSION: &str = "infraternal/roster/possession/admin/v1";
+    /// A new person key proving possession.
+    pub const PERSON_POSSESSION: &str = "infraternal/roster/possession/person/v1";
+    /// A host's new identity key proving itself in a key replacement.
+    pub const MACHINE_REPLACEMENT_POSSESSION: &str =
+        "infraternal/roster/possession/machine-replacement/v1";
     /// A new delegation key proving possession.
     pub const DELEGATION_POSSESSION: &str = "infraternal/roster/possession/delegation/v1";
     /// A machine proving possession inside a setup claim.
@@ -64,6 +79,10 @@ pub(crate) mod domains {
     pub const MACHINE: &[u8] = b"infraternal roster machine possession v1";
     /// Possession statement for an admin record.
     pub const ADMIN: &[u8] = b"infraternal roster admin possession v1";
+    /// Possession statement for a person record.
+    pub const PERSON: &[u8] = b"infraternal roster person possession v1";
+    /// Possession statement of a host's replacement key.
+    pub const MACHINE_REPLACEMENT: &[u8] = b"infraternal roster machine replacement v1";
     /// Possession statement for a delegation.
     pub const DELEGATION: &[u8] = b"infraternal roster delegation possession v1";
     /// Setup claim statement.
@@ -227,7 +246,7 @@ pub enum Operation {
     AddAdmin(AdminRecord),
     /// Remove one administrator device key and cancel its setup policies.
     RemoveAdmin(AdminId),
-    /// Remove every administrator key of one account.
+    /// Remove every administrator key of one account, and its person key.
     RemoveAccount(AccountId),
     /// Set or replace a service delegation (new key proves possession).
     SetDelegation(Delegation),
@@ -241,6 +260,49 @@ pub enum Operation {
     ClaimSetupUse(SetupClaimOp),
     /// Remove one continuously offline setup machine under its signed policy.
     RemoveOfflineSetupMachine(OfflineSetupRemoval),
+    /// Add a person's signing key (admin approved, the key proves itself).
+    AddPerson(PersonRecord),
+    /// Remove a person's signing key and retire it.
+    RemovePerson(AccountId),
+    /// Give a live host new keys under the same installation ID, after a
+    /// reinstall or a lost disk (kayg F2, 2026-12-09). The new identity key
+    /// proves itself; the old identity and `WireGuard` keys retire for good.
+    ReplaceMachineKey(MachineKeyReplacement),
+}
+
+/// New keys for a host that keeps its installation ID. Everything else in
+/// its record (owner, kind, mode, mesh addresses, tags) stays as it was, so
+/// its name and access rules carry over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineKeyReplacement {
+    /// The live host whose keys change.
+    pub installation_id: InstallationId,
+    /// The new composite identity key, never used or retired before.
+    pub identity_key: crate::record::CompositeKey,
+    /// The new `WireGuard` key, or none when the host leaves the mesh.
+    pub wireguard_key: Option<[u8; 32]>,
+}
+
+impl MachineKeyReplacement {
+    /// Append the canonical encoding.
+    pub fn write(&self, w: &mut Writer) {
+        w.raw(&self.installation_id.0);
+        self.identity_key.write(w);
+        w.option(self.wireguard_key.as_ref(), |w, k| w.raw(k));
+    }
+
+    /// Read one replacement.
+    ///
+    /// # Errors
+    ///
+    /// Any [`DecodeError`] for non-canonical input.
+    pub fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            installation_id: InstallationId(r.array()?),
+            identity_key: crate::record::CompositeKey::read(r)?,
+            wireguard_key: r.option(Reader::array::<32>)?,
+        })
+    }
 }
 
 /// The reason and timing stored in the signed roster for an unattended removal.
@@ -271,6 +333,52 @@ pub struct SetupClaimOp {
     pub record: MachineRecord,
 }
 
+/// Who approved a change: an admin key, or a person's key for a change to a
+/// host their account owns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Approver {
+    /// An administrator device key; may approve every operation that needs
+    /// an approver.
+    Admin(AdminId),
+    /// A person's roster key; may approve only [`Operation::person_may_sign`]
+    /// operations on hosts its account owns.
+    Person(AccountId),
+}
+
+impl Approver {
+    /// Append the canonical encoding: a role byte, then the ID.
+    fn write(&self, w: &mut Writer) {
+        match self {
+            Self::Admin(id) => {
+                w.u8(1);
+                w.raw(&id.0);
+            }
+            Self::Person(id) => {
+                w.u8(2);
+                w.raw(&id.0);
+            }
+        }
+    }
+
+    /// Read one approver.
+    fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(match r.u8()? {
+            1 => Self::Admin(AdminId(r.array()?)),
+            2 => Self::Person(AccountId(r.array()?)),
+            _ => return Err(DecodeError::InvalidValue("approver")),
+        })
+    }
+
+    /// The signature context this approver signs under.
+    #[must_use]
+    pub fn context(&self) -> &'static str {
+        match self {
+            Self::Admin(_) => contexts::CHANGE,
+            Self::Person(_) => contexts::PERSON_CHANGE,
+        }
+    }
+}
+
 impl Operation {
     /// Wire tag of each operation.
     fn tag(&self) -> u8 {
@@ -286,16 +394,32 @@ impl Operation {
             Self::RevokeSetupPolicy(_) => 9,
             Self::ClaimSetupUse(_) => 10,
             Self::RemoveOfflineSetupMachine(_) => 11,
+            Self::AddPerson(_) => 12,
+            Self::RemovePerson(_) => 13,
+            Self::ReplaceMachineKey(_) => 14,
         }
     }
 
-    /// True when an administrator must sign the change. A setup claim or
-    /// offline removal uses the administrator signature on the policy.
+    /// True when an approver (an admin, or a person where
+    /// [`Operation::person_may_sign`] allows) must sign the change. A setup
+    /// claim or offline removal uses the administrator signature on the
+    /// policy instead.
     #[must_use]
-    pub fn needs_admin(&self) -> bool {
+    pub fn needs_approver(&self) -> bool {
         !matches!(
             self,
             Self::ClaimSetupUse(_) | Self::RemoveOfflineSetupMachine(_)
+        )
+    }
+
+    /// True when a person's own key may approve this operation, for a host
+    /// their account owns (R1-N (b); removal: kayg F1, key replacement:
+    /// kayg F2, both 2026-12-09). Every other operation needs an admin.
+    #[must_use]
+    pub fn person_may_sign(&self) -> bool {
+        matches!(
+            self,
+            Self::AddMachine(_) | Self::RemoveMachine(_) | Self::ReplaceMachineKey(_)
         )
     }
 
@@ -306,6 +430,8 @@ impl Operation {
             self,
             Self::AddMachine(_)
                 | Self::AddAdmin(_)
+                | Self::AddPerson(_)
+                | Self::ReplaceMachineKey(_)
                 | Self::SetDelegation(_)
                 | Self::ClaimSetupUse(_)
         )
@@ -319,7 +445,7 @@ impl Operation {
             Self::RemoveMachine(id) => w.raw(&id.0),
             Self::AddAdmin(record) => record.write(w),
             Self::RemoveAdmin(id) => w.raw(&id.0),
-            Self::RemoveAccount(id) => w.raw(&id.0),
+            Self::RemoveAccount(id) | Self::RemovePerson(id) => w.raw(&id.0),
             Self::SetDelegation(delegation) => delegation.write(w),
             Self::WithdrawDelegation(id) => w.raw(&id.0),
             Self::IssueSetupPolicy(policy) => policy.write(w),
@@ -337,6 +463,8 @@ impl Operation {
                 w.u64(removal.offline_since);
                 w.u64(removal.removed_at);
             }
+            Self::AddPerson(record) => record.write(w),
+            Self::ReplaceMachineKey(replacement) => replacement.write(w),
         }
     }
 
@@ -369,6 +497,9 @@ impl Operation {
                 offline_since: r.u64()?,
                 removed_at: r.u64()?,
             }),
+            12 => Self::AddPerson(PersonRecord::read(r)?),
+            13 => Self::RemovePerson(AccountId(r.array()?)),
+            14 => Self::ReplaceMachineKey(MachineKeyReplacement::read(r)?),
             _ => return Err(DecodeError::InvalidValue("operation")),
         })
     }
@@ -384,6 +515,20 @@ pub fn possession_statement(deployment: &DeploymentId, op: &Operation) -> Option
             domains::ADMIN,
             &[&deployment.0, &record.to_bytes()],
         )),
+        Operation::AddPerson(record) => Some(Digest::of(
+            domains::PERSON,
+            &[&deployment.0, &record.to_bytes()],
+        )),
+        // Binds the installation ID, so a proof for one host's new key
+        // never admits that key under another host.
+        Operation::ReplaceMachineKey(replacement) => {
+            let mut w = Writer::with_capacity(16 + crate::record::COMPOSITE_KEY_BYTES + 33);
+            replacement.write(&mut w);
+            Some(Digest::of(
+                domains::MACHINE_REPLACEMENT,
+                &[&deployment.0, w.as_slice()],
+            ))
+        }
         Operation::SetDelegation(delegation) => {
             let mut w = Writer::with_capacity(limits::DELEGATION_BYTES);
             delegation.write(&mut w);
@@ -402,15 +547,20 @@ pub fn possession_statement(deployment: &DeploymentId, op: &Operation) -> Option
     }
 }
 
-/// The context a possession proof for `op` is signed under.
+/// The context a possession proof for `op` is signed under, or `None` for
+/// an operation that adds no key (the same operations for which
+/// [`possession_statement`] is `None`).
 #[must_use]
-pub fn possession_context(op: &Operation) -> &'static str {
-    match op {
+pub fn possession_context(op: &Operation) -> Option<&'static str> {
+    Some(match op {
+        Operation::AddMachine(_) => contexts::MACHINE_POSSESSION,
         Operation::AddAdmin(_) => contexts::ADMIN_POSSESSION,
+        Operation::AddPerson(_) => contexts::PERSON_POSSESSION,
+        Operation::ReplaceMachineKey(_) => contexts::MACHINE_REPLACEMENT_POSSESSION,
         Operation::SetDelegation(_) => contexts::DELEGATION_POSSESSION,
         Operation::ClaimSetupUse(_) => contexts::CLAIM,
-        _ => contexts::MACHINE_POSSESSION,
-    }
+        _ => return None,
+    })
 }
 
 /// The machine possession statement, also used by the D168 cutover.
@@ -447,21 +597,25 @@ pub struct Delta {
     pub header: Header,
     /// The operation.
     pub op: Operation,
-    /// The approving admin, for every operation except a setup claim.
-    pub admin_id: Option<AdminId>,
+    /// The approving admin or person, for every operation except a setup
+    /// claim or offline removal.
+    pub approver: Option<Approver>,
     /// The keeper delegation that orders the change.
     pub keeper_id: DelegationId,
     /// Possession proof from the new key, when the operation adds one.
     pub subject_sig: Option<RawSignature>,
-    /// The admin signature over the generation ID.
-    pub admin_sig: Option<RawSignature>,
+    /// The approver's signature over the generation ID, under
+    /// [`Approver::context`].
+    pub approver_sig: Option<RawSignature>,
     /// The keeper countersignature over the generation ID. `None` only
     /// while a proposal travels from the admin to the keeper.
     pub keeper_sig: Option<RawSignature>,
 }
 
 impl Delta {
-    /// The generation ID: SHA-512 over header, operation and signer IDs.
+    /// The generation ID: SHA-512 over header, operation and signer IDs,
+    /// including which kind of approver signed, so a signature never moves
+    /// from one approver to another.
     #[must_use]
     pub fn digest(&self) -> Digest {
         let mut w = Writer::with_capacity(HEADER_BYTES + limits::MACHINE_RECORD_MIN_BYTES + 128);
@@ -473,7 +627,7 @@ impl Delta {
     fn write_signed_part(&self, w: &mut Writer) {
         self.header.write(w);
         self.op.write(w);
-        w.option(self.admin_id.as_ref(), |w, id| w.raw(&id.0));
+        w.option(self.approver.as_ref(), |w, approver| approver.write(w));
         w.raw(&self.keeper_id.0);
     }
 
@@ -486,7 +640,7 @@ impl Delta {
         );
         self.write_signed_part(&mut w);
         w.option(self.subject_sig.as_ref(), |w, s| s.write(w));
-        w.option(self.admin_sig.as_ref(), |w, s| s.write(w));
+        w.option(self.approver_sig.as_ref(), |w, s| s.write(w));
         w.option(self.keeper_sig.as_ref(), |w, s| s.write(w));
         w.into_bytes()
     }
@@ -499,6 +653,19 @@ impl Delta {
     /// [`DecodeError`] for non-canonical bytes, an oversize change, a wrong
     /// object type, or signer fields that do not fit the operation.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let delta = Self::decode_fields(bytes)?;
+        if delta.subject_sig.is_some() != delta.op.needs_subject_proof() {
+            return Err(DecodeError::InvalidValue("possession proof"));
+        }
+        Ok(delta)
+    }
+
+    /// Decode the canonical change encoding and check every signer-field
+    /// rule except whether a possession proof is present. [`Delta::from_bytes`]
+    /// adds that rule for changes; the join-link proposal parser
+    /// (`crate::join_link::Proposal::from_bytes`) requires the proof to be
+    /// absent instead.
+    pub(crate) fn decode_fields(bytes: &[u8]) -> Result<Self, DecodeError> {
         if bytes.len() > limits::MAX_DELTA_BYTES {
             return Err(DecodeError::OverLimit("change bytes"));
         }
@@ -508,17 +675,16 @@ impl Delta {
             return Err(DecodeError::InvalidValue("object type"));
         }
         let op = Operation::read(&mut r)?;
-        let admin_id = r.option(|r| r.array().map(AdminId))?;
+        let approver = r.option(Approver::read)?;
         let keeper_id = DelegationId(r.array()?);
         let subject_sig = r.option(RawSignature::read)?;
-        let admin_sig = r.option(RawSignature::read)?;
+        let approver_sig = r.option(RawSignature::read)?;
         let keeper_sig = r.option(RawSignature::read)?;
         r.finish()?;
-        if admin_id.is_some() != op.needs_admin() || admin_sig.is_some() != op.needs_admin() {
-            return Err(DecodeError::InvalidValue("admin signer"));
-        }
-        if subject_sig.is_some() != op.needs_subject_proof() {
-            return Err(DecodeError::InvalidValue("possession proof"));
+        if approver.is_some() != op.needs_approver()
+            || approver_sig.is_some() != op.needs_approver()
+        {
+            return Err(DecodeError::InvalidValue("approver"));
         }
         if header.generation == 0 {
             return Err(DecodeError::InvalidValue("change generation"));
@@ -526,10 +692,10 @@ impl Delta {
         Ok(Self {
             header,
             op,
-            admin_id,
+            approver,
             keeper_id,
             subject_sig,
-            admin_sig,
+            approver_sig,
             keeper_sig,
         })
     }

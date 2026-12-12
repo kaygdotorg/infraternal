@@ -7,10 +7,11 @@
 //! What it does:
 //!
 //! - **Ordering.** [`Keeper::order`] commits at most one child per parent.
-//!   It checks an admin-signed proposal against the head, countersigns it,
-//!   and stores it in one durable transaction. A proposal for an old parent
-//!   loses the compare-and-swap ([`KeeperError::Conflict`]) and the admin
-//!   signs a new proposal on the new head. A retry of a committed proposal
+//!   It checks a proposal approved by an admin, or by a person for their
+//!   own host, against the head, countersigns it, and stores it in one
+//!   durable transaction. A proposal for an old parent loses the
+//!   compare-and-swap ([`KeeperError::Conflict`]) and the approver signs a
+//!   new proposal on the new head. A retry of a committed proposal
 //!   returns its exact receipt.
 //! - **Setup uses.** [`Keeper::claim_setup_use`] checks a join key's bearer
 //!   secret against the committed policy, the machine's possession proof,
@@ -105,7 +106,7 @@ use crate::error::RosterError;
 use crate::gossip::HeadTuple;
 use crate::ids::{DelegationId, Digest, InstallationId, PolicyId, RequestId};
 use crate::object::{
-    Delta, GenesisPin, Header, ObjectType, OfflineSetupRemoval, Operation, RawSignature,
+    Approver, Delta, GenesisPin, Header, ObjectType, OfflineSetupRemoval, Operation, RawSignature,
     SetupClaimOp, claim_statement, contexts, verify_with,
 };
 use crate::record::MachineRecord;
@@ -648,8 +649,13 @@ impl Keeper {
         self.key.delegation_id
     }
 
-    /// Order an admin-signed proposal (a [`Delta`] without the keeper
-    /// signature) and commit it.
+    /// Order a proposal approved by an admin or by a person (a [`Delta`]
+    /// without the keeper signature) and commit it.
+    ///
+    /// A key replacement for a setup host that is being watched as offline
+    /// starts its offline window again: the reinstalled host gets a full
+    /// window to connect with its new key before the old install's timer
+    /// could retire it.
     ///
     /// `clock` supplies the monotonic time that ends the settle window
     /// after a restart ([`PEER_SETTLE`]); its wall time is not used.
@@ -665,7 +671,7 @@ impl Keeper {
         clock: &dyn TrustedClock,
     ) -> Result<Receipt, KeeperError> {
         let mut delta = Delta::from_bytes(proposal).map_err(RosterError::from)?;
-        if !delta.op.needs_admin() {
+        if !delta.op.needs_approver() {
             return Err(
                 RosterError::Refused("setup changes require their scoped keeper method").into(),
             );
@@ -694,7 +700,13 @@ impl Keeper {
             return Err(KeeperError::Conflict { head: self.head() });
         }
         check_change(&self.verifier.view(), &delta, &digest)?;
-        self.commit(&mut delta, digest, None)
+        let receipt = self.commit(&mut delta, digest, None)?;
+        if let Operation::ReplaceMachineKey(replacement) = &delta.op
+            && self.offline.remove(&replacement.installation_id).is_some()
+        {
+            self.observe_setup_offline(replacement.installation_id, clock)?;
+        }
+        Ok(receipt)
     }
 
     /// Begin an offline window after the last verified link and watched terminal close.
@@ -899,10 +911,10 @@ impl Keeper {
                 offline_since: offline.since.ok_or(KeeperError::ClockUntrusted)?,
                 removed_at: now,
             }),
-            admin_id: None,
+            approver: None,
             keeper_id: self.key.delegation_id,
             subject_sig: None,
-            admin_sig: None,
+            approver_sig: None,
             keeper_sig: None,
         };
         let digest = delta.digest();
@@ -1030,10 +1042,10 @@ impl Keeper {
                 accepted_at: now,
                 record: claim.record.clone(),
             }),
-            admin_id: None,
+            approver: None,
             keeper_id: self.key.delegation_id,
             subject_sig: Some(claim.proof.clone()),
-            admin_sig: None,
+            approver_sig: None,
             keeper_sig: None,
         };
         let digest = delta.digest();
@@ -1213,7 +1225,12 @@ impl Keeper {
         if !other_head || delta.header.deployment != view.deployment() {
             return false;
         }
-        let (Some(admin_id), Some(sig)) = (&delta.admin_id, &delta.admin_sig) else {
+        // Only an admin signature counts as proof of another head. A person
+        // key is narrower and there may be many: letting one halt the keeper
+        // would let any person's key stop every roster change by signing a
+        // change on an invented head.
+        let (Some(Approver::Admin(admin_id)), Some(sig)) = (&delta.approver, &delta.approver_sig)
+        else {
             return false;
         };
         view.admin(admin_id).is_some_and(|admin| {

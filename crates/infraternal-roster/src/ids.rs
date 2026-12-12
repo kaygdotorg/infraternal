@@ -46,7 +46,8 @@ opaque_id!(
     AdminId
 );
 opaque_id!(
-    /// The person's account that owns one or more administrator device keys.
+    /// A person's account: it owns their administrator device keys, their
+    /// person signing key and their hosts.
     AccountId
 );
 opaque_id!(

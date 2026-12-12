@@ -70,6 +70,7 @@ impl Deployment {
         let secret = infraternal_sig::SecretKey::generate().unwrap();
         let record = MachineRecord {
             installation_id: InstallationId::random().unwrap(),
+            owner: self.admin.record().account_id,
             identity_key: CompositeKey::from_public(secret.public_key()),
             wireguard_key: None,
             kind: MachineKind::Host,

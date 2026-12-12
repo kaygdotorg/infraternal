@@ -215,6 +215,11 @@ impl TabRoster {
         (checkpoint, pin.to_bytes())
     }
 
+    /// The verified roster state, for the join page's "which operation".
+    pub(crate) fn state(&self) -> std::sync::Arc<infraternal_roster::RosterState> {
+        self.verifier.view()
+    }
+
     /// The raw composite identity key the roster lists for `host_id`, or `None` when the host is
     /// not a roster member. The host's 16-byte ID is its roster installation ID.
     #[must_use]
@@ -237,6 +242,13 @@ pub mod wasm {
     /// A roster the tab verified; see [`TabRoster`].
     #[wasm_bindgen]
     pub struct RosterPin(TabRoster);
+
+    impl RosterPin {
+        /// The verified roster, for the join approver (`crate::join::wasm`).
+        pub(crate) fn inner(&self) -> &TabRoster {
+            &self.0
+        }
+    }
 
     /// Turn a [`PinError`] into the `kind: detail` string the tab classifies.
     fn to_js(error: &PinError) -> JsValue {

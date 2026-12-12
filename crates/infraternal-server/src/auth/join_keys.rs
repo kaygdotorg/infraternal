@@ -14,9 +14,10 @@ use axum::{
 };
 use infraternal_plugin_api::{is_join_key_id, storage::begin_immediate};
 use infraternal_roster::{
-    AccountId, AdminId, Delta, InstallMode, MachineKind, MachineRecord, Operation, PolicyId,
-    RequestId, RosterError, SetupPolicy, TagId,
+    AccountId, AdminId, Approver, Delta, InstallMode, MachineKind, MachineRecord, Operation,
+    PolicyId, RequestId, RosterError, SetupPolicy, TagId,
     codec::Reader,
+    join_link::HostOffer,
     keeper::{Keeper, KeeperError, Receipt, SetupClaim, SetupProjectionReceipt, TrustedClock},
     object::RawSignature,
     setup::SetupSecret,
@@ -39,6 +40,10 @@ use super::{
 #[path = "join_key_removals.rs"]
 mod removals;
 
+/// One checkpoint kept for joining hosts: the pin it was encoded at, and its bytes, shared
+/// with every host that fetches it.
+type CachedCheckpoint = (infraternal_roster::Pin, Arc<Vec<u8>>);
+
 /// A single writer, opened only when this deployment has a provisioned roster keeper.
 #[derive(Clone)]
 pub(super) struct JoinKeys {
@@ -48,6 +53,9 @@ pub(super) struct JoinKeys {
     work: Arc<Semaphore>,
     /// The roster runtime must attach presence before ephemeral keys are enabled.
     presence: Arc<removals::Presence>,
+    /// Checkpoints served to joining hosts, newest last, keyed by pin (D498 §7 step 4.2).
+    /// At most [`super::join_link::CHECKPOINT_CACHE`] entries; see [`JoinKeys::checkpoint_at`].
+    checkpoints: Arc<Mutex<Vec<CachedCheckpoint>>>,
 }
 
 /// An explicit upper bound on the incoming canonical machine record including all tags.
@@ -212,6 +220,7 @@ impl JoinKeys {
             keeper: Arc::new(Mutex::new(keeper)),
             work: Arc::new(Semaphore::new(PENDING_KEEPER_REQUESTS)),
             presence: Arc::default(),
+            checkpoints: Arc::default(),
         }
     }
 
@@ -266,6 +275,131 @@ impl JoinKeys {
         })
         .await
         .map_err(|_| Error::RemoteUnavailable)?
+    }
+}
+
+/// What the keeper's head says about the pin of an approver's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PinCheck {
+    /// The pin is the head, and an anchored host's record is live and equal to its offer.
+    Head,
+    /// The head has moved on: the answer is stale (§7 step 5).
+    Moved,
+    /// The pin is the head, but the anchored host has no live record equal to its offer
+    /// there, so an anchor alone approves nothing (§7, recovery step 2).
+    NotLive,
+}
+
+/// What the keeper did with a join-link change (D498 §7 step 5).
+pub(super) enum LinkOrder {
+    /// Committed: the exact change bytes, keeper countersignature included.
+    Committed(Vec<u8>),
+    /// The head moved off the proposal's parent.
+    Stale,
+    /// A rule refused the change, or the keeper cannot write now.
+    Refused,
+}
+
+impl JoinKeys {
+    /// Order one join-link change (D498 §7 step 5.2). The keeper checks its approver and
+    /// possession proof by its usual rules; a moved head is [`LinkOrder::Stale`].
+    pub(super) async fn order_link_change(&self, change: Delta) -> LinkOrder {
+        let keeper = self.keeper.clone();
+        let Ok(_work) = self.work.clone().try_acquire_owned() else {
+            return LinkOrder::Refused;
+        };
+        tokio::task::spawn_blocking(move || {
+            let Ok(mut keeper) = keeper.lock() else {
+                return LinkOrder::Refused;
+            };
+            if change.header.parent != keeper.view().head() {
+                return LinkOrder::Stale;
+            }
+            // Ordering reads only monotonic time (the restart settle window), so no wall
+            // sample is taken here.
+            match keeper.order(&change.to_bytes(), &Clock(None)) {
+                Ok(receipt) => LinkOrder::Committed(receipt.change),
+                Err(KeeperError::Conflict { .. }) => LinkOrder::Stale,
+                Err(_) => LinkOrder::Refused,
+            }
+        })
+        .await
+        .unwrap_or(LinkOrder::Refused)
+    }
+
+    /// Whether `pin` names the keeper's head exactly. When it does, the checkpoint at it is
+    /// cached for the joining host, which may fetch it after the head has moved on. A pin that
+    /// names the head with another state digest is refused: no honest approver holds one.
+    ///
+    /// `anchored` is the host's offer when the answer is an anchor alone. The anchor stands
+    /// for "a live record equal to the offer on every offer field already exists" (§7,
+    /// recovery step 2), and the server approves the request on it with no change ordered, so
+    /// that must hold at this same head: otherwise the answer is [`PinCheck::NotLive`].
+    ///
+    /// The head is read under the keeper's lock on every call, even when the checkpoint is
+    /// already cached: a cached pin only says the head *was* there, and an answer on an old head
+    /// must come back stale, never reach the host. The encoding is one pass over the state, done
+    /// once per head however many hosts join; the live check is one map lookup in the state
+    /// already in memory, with no database read.
+    pub(super) async fn checkpoint_at(
+        &self,
+        pin: &infraternal_roster::Pin,
+        anchored: Option<Arc<HostOffer>>,
+    ) -> Result<PinCheck> {
+        let keeper = self.keeper.clone();
+        let checkpoints = Arc::clone(&self.checkpoints);
+        let wanted = *pin;
+        tokio::task::spawn_blocking(move || {
+            let keeper = keeper.lock().map_err(|_| Error::RemoteUnavailable)?;
+            let head = keeper.head();
+            if head.deployment != wanted.deployment
+                || head.generation != wanted.generation
+                || head.digest != wanted.head
+            {
+                return Ok(PinCheck::Moved);
+            }
+            let view = keeper.view();
+            if anchored.is_some_and(|offer| !offer.is_live_in(&view)) {
+                return Ok(PinCheck::NotLive);
+            }
+            // The cache is read and written only while the keeper's lock is held, so no other
+            // call can evict the entry between this look and the answer. A hit moves to the
+            // newest place: the pin an answer was just given for is the last to be evicted.
+            {
+                let mut cache = checkpoints
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(at) = cache.iter().position(|(cached, _)| *cached == wanted) {
+                    let hit = cache.remove(at);
+                    cache.push(hit);
+                    return Ok(PinCheck::Head);
+                }
+            }
+            let (bytes, pin) = infraternal_roster::Checkpoint::encode(&view);
+            if pin != wanted {
+                return Err(Error::Invalid);
+            }
+            let mut cache = checkpoints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.len() >= super::join_link::CHECKPOINT_CACHE {
+                cache.remove(0);
+            }
+            cache.push((wanted, Arc::new(bytes)));
+            Ok(PinCheck::Head)
+        })
+        .await
+        .map_err(|_| Error::RemoteUnavailable)?
+    }
+
+    /// The cached checkpoint at `pin`, if one is kept.
+    pub(super) fn cached_checkpoint(&self, pin: &infraternal_roster::Pin) -> Option<Arc<Vec<u8>>> {
+        self.checkpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(cached, _)| cached == pin)
+            .map(|(_, bytes)| bytes.clone())
     }
 }
 
@@ -623,7 +757,7 @@ impl Auth {
         let Operation::IssueSetupPolicy(policy) = delta.op else {
             return Err(Error::Denied);
         };
-        if delta.admin_id != Some(policy.issuer) {
+        if delta.approver != Some(Approver::Admin(policy.issuer)) {
             return Err(Error::Denied);
         }
         let permit = authority
@@ -686,7 +820,9 @@ impl Auth {
         }
         let proposal = B64.decode(request.proposal).map_err(|_| Error::Invalid)?;
         let delta = Delta::from_bytes(&proposal).map_err(|_| Error::Invalid)?;
-        let (Operation::RevokeSetupPolicy(policy), Some(admin)) = (delta.op, delta.admin_id) else {
+        let (Operation::RevokeSetupPolicy(policy), Some(Approver::Admin(admin))) =
+            (delta.op, delta.approver)
+        else {
             return Err(Error::Denied);
         };
         let account = Uuid::parse_str(&session.user_id).map_err(|_| Error::Denied)?;
@@ -1125,6 +1261,8 @@ mod tests {
         let request = RequestId([id; 16]);
         let record = MachineRecord {
             installation_id: InstallationId([id; 16]),
+            // A join key's hosts belong to the admin who issued it.
+            owner: fixture.signer.record().account_id,
             identity_key: CompositeKey::from_public(key.secret.public_key()),
             wireguard_key: None,
             kind: MachineKind::Host,

@@ -51,6 +51,11 @@
 //!   leg-A message bound.
 //! - The identity key file is created 0600 in a 0700 directory owned by this process's user,
 //!   and refused when it is anything else. Its seed is never logged.
+//! - The identity key is durable: it lives in the infraternal agent's data folder, not in the
+//!   runtime folder the OS clears at boot, so a reboot or an upgrade keeps it (#801 U5, owner
+//!   2026-12-10). It is bound to this installation's host ID; a key left behind by an earlier
+//!   installation in the same folder is replaced, never reused, because a reinstall is a new host.
+//!   See [`IdentityHome`].
 
 use crate::daemon_writer::Message;
 use crate::{channel::Channel, daemon::Viewer, reply_arbiter::DirectViewer, transport::Receive};
@@ -78,7 +83,7 @@ use std::{
     net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::{
-        Arc, LazyLock,
+        Arc, LazyLock, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -200,11 +205,97 @@ pub(crate) static TEST_OPENERS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<PathBuf, TestOpener>>,
 > = std::sync::LazyLock::new(std::sync::Mutex::default);
 
+/// Identity homes that tests register for one state directory, as [`TEST_OPENERS`] does for
+/// shell openers. A test that drives the whole channel loop cannot call
+/// [`Host::with_identity_home`] on the host the loop builds, so [`Host::sharing_manager`] looks
+/// here when no process-wide home is set. Without a home a host refuses every browser open
+/// (#801 U5). Keyed by state, so tests running side by side never share a key.
+#[cfg(test)]
+pub(crate) static TEST_IDENTITY_HOMES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, IdentityHome>>,
+> = std::sync::LazyLock::new(std::sync::Mutex::default);
+
+/// Where this host keeps its durable node identity key, and which installation owns it.
+///
+/// The infraternal agent service names it once at start with [`set_identity_home`], before it
+/// dials the server. The key file is `<data>/node-identity/key`.
+///
+/// Why the data folder: the runtime folder (`/run/infraternal`, or `XDG_RUNTIME_DIR` for a
+/// rootless install) is cleared at every boot, so a key kept there changed on every reboot and
+/// the signed roster's pin for this host went stale (#801 U5, JPIN finding). The data folder
+/// survives reboots and upgrades and goes away only when the installation is removed.
+///
+/// Why the installation ID: a reinstall makes a new host ID, and the owner's rule is that a
+/// reinstall outside our own tools is a new host (2026-12-10). The roster also never lets a key
+/// return once its host was removed. So a key file written for another host ID is replaced with
+/// a fresh key rather than carried over to the new installation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentityHome {
+    /// The infraternal agent's private data folder (0700 or tighter, owned by this user).
+    pub data: PathBuf,
+    /// This installation's host ID, written into the key file beside the seed.
+    pub installation: Uuid,
+}
+
+/// The process-wide identity home, set once by the infraternal agent service.
+static IDENTITY_HOME: OnceLock<IdentityHome> = OnceLock::new();
+
+/// Name the folder and installation of this host's durable node identity key.
+///
+/// Call it once, before the first leg-B connection. Returns `false` (and changes nothing) when a
+/// different home was already set: one process serves one installation.
+#[must_use]
+pub fn set_identity_home(home: IdentityHome) -> bool {
+    match IDENTITY_HOME.set(home) {
+        Ok(()) => true,
+        Err(home) => IDENTITY_HOME.get() == Some(&home),
+    }
+}
+
+/// The identity home a link loop on `state` gets: the process-wide one, or in unit tests one
+/// registered in [`TEST_IDENTITY_HOMES`] for `state`.
+///
+/// [`Host::sharing_manager`] and [`claims_browser_peers`] both read it, so the host a loop
+/// builds and the Hello a QUIC session sends before that loop starts always agree.
+fn identity_home_for(state: &Path) -> Option<IdentityHome> {
+    IDENTITY_HOME
+        .get()
+        .cloned()
+        .or_else(|| test_identity_home(state))
+}
+
+/// The home a unit test registered for `state` in [`TEST_IDENTITY_HOMES`], if any.
+#[cfg(test)]
+fn test_identity_home(state: &Path) -> Option<IdentityHome> {
+    TEST_IDENTITY_HOMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(state)
+        .cloned()
+}
+
+/// Outside unit tests only the process-wide home counts. Not a `const fn`, so lints never
+/// suggest evaluating the lookup eagerly.
+#[cfg(not(test))]
+fn test_identity_home(_: &Path) -> Option<IdentityHome> {
+    None
+}
+
+/// Whether a channel loop on `state` will have an identity home, and so claim browser peers.
+///
+/// A native QUIC session sends its Hello before the loop starts, and the loop's own Hello must
+/// match it byte for byte. The session asks here so the early Hello claims browser peers only
+/// when the loop will (#801 U5): without a home the loop claims none, and a Hello that still
+/// claimed them would end the session at the first write.
+pub(crate) fn claims_browser_peers(state: &Path) -> bool {
+    identity_home_for(state).is_some()
+}
+
 /// Where new shells start and how they are admitted; shared by every link.
 pub(crate) struct Host {
     /// The terminal service of this node (its shell opener and component admission).
     terminals: Arc<crate::node_terminals::Terminals>,
-    /// The infraternal agent's runtime state directory.
+    /// The infraternal agent's runtime state directory (where sessions live).
     state: PathBuf,
     /// Tests replace the shell opener to control its timing.
     #[cfg(test)]
@@ -212,11 +303,17 @@ pub(crate) struct Host {
     /// Tests read which sessions had their shell ended after a cancelled open.
     #[cfg(test)]
     pub(crate) ended: std::sync::Mutex<Vec<Uuid>>,
+    /// Where the durable identity key lives. `None` means this process has no installation to
+    /// bind a key to (the embedded agent, the SSH session bridge, or any other process that did
+    /// not call [`set_identity_home`]); browser links are then refused rather than keyed by a
+    /// throwaway.
+    identity: Option<IdentityHome>,
 }
 
 impl Host {
     /// A host whose shells live under `state`, start from `executable` and pass `plugins`,
-    /// with its own login backend detection.
+    /// with its own login backend detection. Its identity home is chosen as in
+    /// [`Host::sharing_manager`].
     #[cfg(test)]
     pub(crate) fn new(
         state: PathBuf,
@@ -229,6 +326,9 @@ impl Host {
     /// A host whose shells live under `state`, start from `executable`, pass `plugins`, and
     /// share `manager`: the channel loop's login backend cell, the same one
     /// `terminal.login.prepare` uses, so the first browser shell does not probe again (#893).
+    ///
+    /// The identity key comes from the home set with [`set_identity_home`]. Test builds fall
+    /// back to a home registered in [`TEST_IDENTITY_HOMES`] for `state`.
     pub(crate) fn sharing_manager(
         state: PathBuf,
         executable: PathBuf,
@@ -247,14 +347,35 @@ impl Host {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&state)
             .cloned();
+        let identity = identity_home_for(&state);
         Self {
             terminals: Arc::new(terminals),
             state,
+            identity,
             #[cfg(test)]
             opener,
             #[cfg(test)]
             ended: std::sync::Mutex::default(),
         }
+    }
+
+    /// Whether this host has a durable identity home, and so may claim and serve browser links.
+    /// A process without one (the SSH session bridge, the embedded agent) claims none in its
+    /// Hello, so the coordinator says "no private route" instead of leasing a terminal that
+    /// every open would refuse (#801 U5, #893). The one exception is a debug build with
+    /// `test-only-fd-browser-peers`, where the embedded link gets a scratch home so the
+    /// real-binary test oracles can open browser links.
+    pub(crate) const fn has_identity(&self) -> bool {
+        self.identity.is_some()
+    }
+
+    /// The same host with its identity key in `home`. Unit tests use a scratch folder; the
+    /// debug-only `test-only-fd-browser-peers` build uses it to give the embedded `--fd` link,
+    /// which has no installation of its own, a home in its state folder (#801 U5, #893).
+    #[cfg(any(test, feature = "test-only-fd-browser-peers"))]
+    pub(crate) fn with_identity_home(mut self, home: IdentityHome) -> Self {
+        self.identity = Some(home);
+        self
     }
 }
 
@@ -464,7 +585,7 @@ impl Peers {
     /// # Errors
     /// Fails when the identity key cannot be created or read.
     pub(crate) fn identity_json(&self) -> io::Result<Vec<u8>> {
-        let key = identity(&self.host.state)?;
+        let key = identity(self.host.identity.as_ref())?;
         Ok(serde_json::to_vec(&serde_json::json!({
             "identity": BASE64.encode(key.public_key().to_bytes()),
         }))?)
@@ -508,8 +629,8 @@ impl Peers {
             None if request.opens => Some(execution_account(&request.login)?),
             account => account,
         };
-        let identity =
-            identity(&self.host.state).map_err(|_| BrowserPeerRefusal::ResourceUnavailable)?;
+        let identity = identity(self.host.identity.as_ref())
+            .map_err(|_| BrowserPeerRefusal::ResourceUnavailable)?;
         let key =
             LocalKey::generate_native().map_err(|_| BrowserPeerRefusal::ResourceUnavailable)?;
         let node_wg = key.public_key_array();
@@ -860,35 +981,60 @@ fn rand_u32() -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
-/// This node's browser identity key: the composite ML-DSA-65 + Ed25519 key that signs every
-/// post-quantum reply (D434), loaded once per process.
+/// Folder under the data folder that holds the node identity key.
+const IDENTITY_DIRECTORY: &str = "node-identity";
+/// Name of the key file inside [`IDENTITY_DIRECTORY`].
+const IDENTITY_FILE: &str = "key";
+/// Format marker at the start of the key file ("infraternal node identity, version 1").
+const IDENTITY_MARKER: [u8; 4] = *b"INI1";
+/// Exact size of the key file: marker, host ID, then the composite seed.
+const IDENTITY_FILE_BYTES: usize = IDENTITY_MARKER.len() + 16 + infraternal_sig::SECRET_KEY_BYTES;
+
+/// This node's identity key: the composite ML-DSA-65 + Ed25519 key that signs every
+/// post-quantum reply (D434), loaded once per process and installation.
 ///
-/// It lives in `<state>/browser-peer/identity` as the 64-byte seed. The directory is 0700 and
-/// the file 0600, both owned by this process's user; anything else is refused rather than
-/// trusted or repaired, so another account cannot plant or read the key.
+/// It lives in `<data>/node-identity/key` (see [`IdentityHome`]). The folder is 0700 and the
+/// file 0600, both owned by this process's user; anything else is refused rather than trusted
+/// or repaired, so another account cannot plant or read the key.
 ///
 /// # Errors
-/// Fails when the file is not private, has the wrong size, or cannot be created.
-fn identity(state: &Path) -> io::Result<Arc<SecretKey>> {
-    static KEY: std::sync::Mutex<Option<(PathBuf, Arc<SecretKey>)>> = std::sync::Mutex::new(None);
+/// Fails when no home was set, the file is not private or not a key file, or it cannot be
+/// created.
+fn identity(home: Option<&IdentityHome>) -> io::Result<Arc<SecretKey>> {
+    static KEY: std::sync::Mutex<Option<(IdentityHome, Arc<SecretKey>)>> =
+        std::sync::Mutex::new(None);
+    let home = home.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "this host has no durable identity folder",
+        )
+    })?;
     let mut cached = KEY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((path, key)) = cached.as_ref()
-        && path == state
+    if let Some((cached_home, key)) = cached.as_ref()
+        && cached_home == home
     {
         return Ok(Arc::clone(key));
     }
-    let key = Arc::new(load_or_create_identity(&state.join("browser-peer"))?);
-    *cached = Some((state.to_path_buf(), Arc::clone(&key)));
+    let key = Arc::new(load_or_create_identity(
+        &home.data.join(IDENTITY_DIRECTORY),
+        home.installation,
+    )?);
+    *cached = Some((home.clone(), Arc::clone(&key)));
     Ok(key)
 }
 
-/// Read the identity seed in `directory`, or create it once.
-fn load_or_create_identity(directory: &Path) -> io::Result<SecretKey> {
+/// Read the identity key in `directory` that belongs to `installation`, or create it.
+///
+/// A missing file gets a fresh key. A well-formed file written for another installation is
+/// replaced with a fresh key (a reinstall is a new host). A file that is not private, has the
+/// wrong size or the wrong marker is refused, never overwritten: that is damage or tampering,
+/// and replacing it silently would hide it.
+fn load_or_create_identity(directory: &Path, installation: Uuid) -> io::Result<SecretKey> {
     use std::{
         fs::{self, OpenOptions},
-        io::{Read as _, Write as _},
+        io::Read as _,
         os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _},
     };
     let owner = nix::unistd::geteuid().as_raw();
@@ -906,11 +1052,10 @@ fn load_or_create_identity(directory: &Path) -> io::Result<SecretKey> {
     if !private(&metadata, metadata.is_dir()) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "browser identity directory is not private",
+            "node identity directory is not private",
         ));
     }
-    let path = directory.join("identity");
-    let seed_len = infraternal_sig::SECRET_KEY_BYTES;
+    let path = directory.join(IDENTITY_FILE);
     match OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW)
@@ -918,51 +1063,92 @@ fn load_or_create_identity(directory: &Path) -> io::Result<SecretKey> {
     {
         Ok(mut file) => {
             let metadata = file.metadata()?;
-            if !private(&metadata, metadata.is_file()) || metadata.len() != seed_len as u64 {
+            if !private(&metadata, metadata.is_file())
+                || metadata.len() != IDENTITY_FILE_BYTES as u64
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "browser identity key is not a private seed",
+                    "node identity key is not a private key file",
                 ));
             }
+            let mut bytes = zeroize::Zeroizing::new([0_u8; IDENTITY_FILE_BYTES]);
+            file.read_exact(bytes.as_mut_slice())?;
+            let (marker, rest) = bytes.split_at(IDENTITY_MARKER.len());
+            let (owner_id, seed_bytes) = rest.split_at(16);
+            if marker != IDENTITY_MARKER {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "node identity key has an unknown format",
+                ));
+            }
+            if owner_id != installation.as_bytes() {
+                // Left by an earlier installation: that host is gone, so is its key.
+                write_identity(directory, &path, installation, true)?;
+                return load_or_create_identity(directory, installation);
+            }
             let mut seed = zeroize::Zeroizing::new([0_u8; infraternal_sig::SECRET_KEY_BYTES]);
-            file.read_exact(seed.as_mut_slice())?;
+            seed.copy_from_slice(seed_bytes);
             Ok(SecretKey::from_seed_bytes(seed))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let key = SecretKey::generate().map_err(|_| io::Error::other("no random source"))?;
-            let temporary = directory.join(format!("identity.{}", std::process::id()));
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(nix::libc::O_NOFOLLOW)
-                .open(&temporary)?;
-            let written = file
-                .write_all(key.seed_bytes())
-                .and_then(|()| file.sync_all());
-            if let Err(error) = written {
-                let _ = fs::remove_file(&temporary);
-                return Err(error);
-            }
-            // A concurrent first start may have won: its key is the one, so read it back.
-            match fs::hard_link(&temporary, &path) {
-                Ok(()) => {
-                    let _ = fs::remove_file(&temporary);
-                    fs::File::open(directory)?.sync_all()?;
-                    Ok(key)
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    let _ = fs::remove_file(&temporary);
-                    load_or_create_identity(directory)
-                }
-                Err(error) => {
-                    let _ = fs::remove_file(&temporary);
-                    Err(error)
-                }
-            }
+            // Read back what is on disk: if a concurrent first start won, its key is the one.
+            write_identity(directory, &path, installation, false)?;
+            load_or_create_identity(directory, installation)
         }
         Err(error) => Err(error),
     }
+}
+
+/// Write a fresh key for `installation` to `path`, durably (temporary file, fsync, link or
+/// rename, folder fsync).
+///
+/// With `replace`, the new file takes the place of an existing one atomically. Without it, an
+/// existing file wins and the fresh key is dropped (two first starts racing). Returns whether
+/// this call's key is the one on disk now.
+fn write_identity(
+    directory: &Path,
+    path: &Path,
+    installation: Uuid,
+    replace: bool,
+) -> io::Result<bool> {
+    use std::{
+        fs::{self, OpenOptions},
+        io::Write as _,
+        os::unix::fs::OpenOptionsExt as _,
+    };
+    let key = SecretKey::generate().map_err(|_| io::Error::other("no random source"))?;
+    let mut bytes = zeroize::Zeroizing::new([0_u8; IDENTITY_FILE_BYTES]);
+    bytes[..IDENTITY_MARKER.len()].copy_from_slice(&IDENTITY_MARKER);
+    bytes[IDENTITY_MARKER.len()..IDENTITY_MARKER.len() + 16]
+        .copy_from_slice(installation.as_bytes());
+    bytes[IDENTITY_MARKER.len() + 16..].copy_from_slice(key.seed_bytes());
+    let temporary = directory.join(format!("{IDENTITY_FILE}.{}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(&temporary)?;
+    let written = file
+        .write_all(bytes.as_slice())
+        .and_then(|()| file.sync_all());
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    let placed = if replace {
+        fs::rename(&temporary, path).map(|()| true)
+    } else {
+        match fs::hard_link(&temporary, path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error),
+        }
+    };
+    let _ = fs::remove_file(&temporary);
+    let placed = placed?;
+    fs::File::open(directory)?.sync_all()?;
+    Ok(placed)
 }
 
 /// One link from its post-quantum hello to its end.

@@ -2,8 +2,8 @@
 
 `Infraternal.xcodeproj` contains a small SwiftUI app and a Packet Tunnel
 extension for slice 1. The app sends device-start and redeem requests through
-`URLSession` and waits for approval. While it waits it shows the request's three
-match words and offers the approval link three ways: "Approve on this device"
+`URLSession` and waits for approval. While it waits it offers the approval link
+three ways: "Approve on this device"
 (the server's page in `ASWebAuthenticationSession`), "Share approval link" (the
 share sheet) and a QR code for another device's camera. The wait survives the app
 leaving the screen (`Shared/ApprovalWait.swift`). After approval the app passes

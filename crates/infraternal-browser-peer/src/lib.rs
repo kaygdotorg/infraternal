@@ -36,6 +36,10 @@
 
 #![forbid(unsafe_code)]
 
+/// The join-link page's check of a host's request (D498): it verifies the offer against the
+/// link's secret, names "which operation" the tab's roster allows, wipes the secret right after
+/// the check, and gives no answer (web never, kayg 2026-12-11 18:20).
+pub mod join;
 /// The post-quantum exchange that runs before the first WireGuard handshake: an ML-KEM-1024
 /// key exchange plus a composite node identity proof, which together yield the WireGuard
 /// preshared key (D434).

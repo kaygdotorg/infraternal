@@ -728,6 +728,7 @@ async fn start_phone_join(f: &Fixture, source: std::net::IpAddr) {
                 execution_uid: None,
                 key_fingerprint: fingerprint,
             },
+            None,
             source,
             NOW,
         )

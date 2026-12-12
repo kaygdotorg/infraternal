@@ -23,6 +23,9 @@
 //! - [`build`], [`admin`]: building and signing genesis and proposals; admin
 //!   key provisioning sits behind [`AdminKeyProvisioner`] (owner Q2 open).
 //! - [`setup`]: join key secrets and their roster commitment.
+//! - [`join_link`]: how a host joins by link with nothing to compare
+//!   (D498): the offer, the three tags, the link and the proposal wire
+//!   form the approver signs before the host proves its key.
 //! - [`permit`]: the permit publisher role's grant subkeys (owner Q3 a).
 //! - [`cutover`]: the one-time genesis from a D168 inventory.
 //! - `keeper` (feature `keeper`): the roster keeper (owner Q1 a), with its
@@ -59,8 +62,12 @@ pub mod error;
 mod fsutil;
 /// Head tuple exchange and the next gossip step.
 pub mod gossip;
+/// Capability reports, role statuses and save receipts a host signs (U5).
+pub mod host_statement;
 /// Opaque IDs and digests.
 pub mod ids;
+/// The join link: offer, tags, link and the proposal wire form (D498).
+pub mod join_link;
 /// The roster keeper: ordering and setup use counting (owner Q1 a).
 #[cfg(feature = "keeper")]
 pub mod keeper;
@@ -70,8 +77,12 @@ pub mod limits;
 pub mod object;
 /// The permit publisher role and its grant subkeys (owner Q3 a).
 pub mod permit;
-/// Admin, machine, delegation, setup policy and retirement records.
+/// Person signing keys for the hosts each person owns (R1-N (b)).
+pub mod person;
+/// Admin, person, machine, delegation, setup policy and retirement records.
 pub mod record;
+/// Host roles as signed tags, and the tag and rotation operations (U5).
+pub mod roles;
 /// Join key bearer secrets and their roster commitment.
 pub mod setup;
 /// The verified roster view and its lookup indexes.
@@ -82,17 +93,21 @@ pub mod store;
 pub mod verify;
 
 pub use admin::{AdminKeyProvisioner, AdminSigner, LocalAdminKey, SignError};
-pub use build::{GenesisBuilder, RoleKey, propose, prove_possession};
+pub use build::{GenesisBuilder, RoleKey, propose, propose_as_person, prove_possession};
 pub use error::{DecodeError, RosterError};
 pub use gossip::{HeadTuple, Next, compare};
 pub use ids::{
     AccountId, AdminId, DelegationId, DeploymentId, Digest, InstallationId, PolicyId, RequestId,
     TagId,
 };
-pub use object::{Checkpoint, Delta, Genesis, GenesisPin, Operation, Pin, SetupClaimOp};
+pub use object::{
+    Approver, Checkpoint, Delta, Genesis, GenesisPin, MachineKeyReplacement, Operation, Pin,
+    SetupClaimOp,
+};
+pub use person::{LocalPersonKey, PersonSigner};
 pub use record::{
-    AdminRecord, CompositeKey, Delegation, InstallMode, MachineKind, MachineRecord, Role,
-    SetupPolicy,
+    AdminRecord, CompositeKey, Delegation, InstallMode, MachineKind, MachineRecord, PersonRecord,
+    Role, SetupPolicy,
 };
 pub use state::RosterState;
 pub use store::PinStore;
