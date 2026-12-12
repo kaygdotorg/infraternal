@@ -1,4 +1,8 @@
 //! Verify generic discovery and control on the real socket when no Mesh code is compiled [198].
+//!
+//! This module builds whenever the mesh is off, also with the other plugin features on (the
+//! server's no-mesh lint and test set has ssh, release, remote, canvas and secrets). So it checks
+//! that no mesh plugin is listed, and that a build with no plugin feature at all lists none.
 use super::*;
 
 /// Feature free socket discovers no plugins and keeps pong.
@@ -41,7 +45,24 @@ async fn feature_free_socket_discovers_no_plugins_and_keeps_pong() {
         panic!("generic discovery was not available");
     };
     let inventory: Value = serde_json::from_slice(json).unwrap();
-    assert_eq!(inventory["plugins"], json!([]));
+    let ids: Vec<&str> = inventory["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|plugin| plugin["descriptor"]["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        !ids.contains(&"mesh"),
+        "a build without the mesh listed the mesh plugin: {ids:?}"
+    );
+    #[cfg(not(any(
+        feature = "ssh",
+        feature = "release",
+        feature = "remote",
+        feature = "canvas",
+        feature = "secrets"
+    )))]
+    assert_eq!(ids, Vec::<&str>::new());
     assert_eq!(inventory["actions"].as_array().unwrap().len(), 2);
     client_ws_send(
         &mut socket,
@@ -57,6 +78,9 @@ async fn feature_free_socket_discovers_no_plugins_and_keeps_pong() {
         decode_muxed_frame(&wire).unwrap().frame,
         Frame::Pong { nonce: 6, .. }
     ));
-    println!("feature_free_plugin_inventory plugins=0 shared_socket_pong=true");
+    println!(
+        "feature_free_plugin_inventory plugins={} shared_socket_pong=true",
+        ids.len()
+    );
     server.abort();
 }
