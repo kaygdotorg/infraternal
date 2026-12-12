@@ -1471,6 +1471,47 @@ fn publish_session_snapshot(
     Ok(true)
 }
 
+/// Sends the queued `terminal.session.ended` reports, oldest first, until the
+/// control lane is full; the rest stay queued in order (#893, #770,
+/// contracts/wire.md). The caller sends them only once the census is out, so
+/// each report follows the census that no longer lists its session. A full lane
+/// leaves reports queued; the loop's capacity wakeup sends them, with no timer
+/// (D81). Open Results never wait on this: their own census fence publishes the
+/// census alone.
+fn publish_ended(
+    tx: &mpsc::Sender<Message>,
+    registry: &mut crate::lifecycle::Registry,
+) -> io::Result<()> {
+    while let Some(ended) = registry.take_ended() {
+        let json = terminal_events::Notice::SessionEnded {
+            session_id: uuid::Uuid::from_bytes(ended.id),
+            retired: ended.retired(),
+        }
+        .json()?;
+        match tx.try_send(Message::Event(0, json)) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                registry.keep_ended(ended);
+                return Ok(());
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sends one `terminal.activity` flag, or drops it when the control lane is full
+/// (contracts/wire.md). It carries nothing but its type.
+fn publish_activity(tx: &mpsc::Sender<Message>) -> io::Result<()> {
+    let json = terminal_events::Notice::Activity.json()?;
+    match tx.try_send(Message::Event(0, json)) {
+        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+        Err(mpsc::error::TrySendError::Closed(_)) => Err(io::ErrorKind::BrokenPipe.into()),
+    }
+}
+
 /// Run until the trusted server closes its inherited channel.
 /// # Errors
 /// Rejects invalid fd, unsafe state, malformed wire requests and resource limits.
@@ -1890,6 +1931,8 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
             // cannot lose this capacity while polling a branch. Deferring the
             // source retains its existing bounded state and response ordering.
             let control_ready = control.capacity() >= 2;
+            // Session-ended reports go out only behind a published census.
+            let ended_pending = !census_pending && registry.has_ended();
             #[cfg(test)]
             if let Some(observer) = &control_observer {
                 observer.publish(&control, census_pending);
@@ -1905,11 +1948,20 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                     registry.refresh();
                     census_pending = !publish_session_snapshot(&control, &registry, &mut published_sessions)?;
                 }
-                capacity = control.reserve_many(if census_pending { 1 } else { 2 }), if census_pending || !control_ready => {
+                capacity = control.reserve_many(if census_pending { 1 } else { 2 }), if census_pending || !control_ready || ended_pending => {
                     // A pending census needs one slot; a fresh reply turn needs
                     // two. Capacity is the only retry wakeup, with no idle timer.
+                    // Queued session-ended reports follow the census here.
                     drop(capacity.map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?);
                     census_pending = !publish_session_snapshot(&control, &registry, &mut published_sessions)?;
+                    if !census_pending {
+                        publish_ended(&control, &mut registry)?;
+                    }
+                }
+                () = crate::terminal_activity::due(), if control_ready => {
+                    // A content-free "someone is typing here" flag (#893, D251). A
+                    // full lane drops it; the first mark after the interval sends the next.
+                    publish_activity(&control)?;
                 }
                 result=async { match plugin_calls.as_mut() { Some(control) => control.completed().await, None => std::future::pending().await } }, if !SESSION_ONLY && control_ready && plugin_calls.as_ref().is_some_and(crate::plugin_control::Control::pending) => {
                     let (call_id,result)=result?;
@@ -3020,6 +3072,8 @@ async fn terminal_run(
     // come back here as credit (#477, J799).
     let (refund_cell, mut refunds) = crate::daemon_writer::refunds();
     emit(&tx, Message::Attached(stream, attachment, refund_cell)).await?;
+    // An attach is activity for the server's update quiet window (#893, D251).
+    crate::terminal_activity::mark();
     // Install ownership before output requests can exhaust credit. Dropping this
     // guard on cancellation/ordered exit releases only this window, even when
     // several windows or daemon connections share a shim.
@@ -3483,6 +3537,9 @@ async fn terminal_run(
                             }
                             Command::Input(seq, bytes) => {
                                 if !bytes.is_empty() {
+                                    // Typing keeps the server's update quiet window
+                                    // closed; a load per key, a flag per ten seconds.
+                                    crate::terminal_activity::mark();
                                     // A small prior write is not a blocked flood;
                                     // this also catches a key just before bulk credit runs out.
                                     let output_waiting = output_waiting_for_key_repaint(

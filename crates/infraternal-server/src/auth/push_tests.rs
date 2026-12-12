@@ -432,6 +432,68 @@ async fn only_the_kinds_the_account_turned_on_are_sent() {
     );
 }
 
+/// A device's session-ended report notifies the row's account once, as a
+/// "finished" notice with no status, even after the census closed the row
+/// first; a retired end and a repeat send nothing (#893, #770).
+#[tokio::test]
+async fn a_device_reported_end_notifies_once_and_never_for_a_retired_one() {
+    let _guard = SERIAL.lock().await;
+    let recorder = Recorder::answering(&[]);
+    let f = fixture_recording(recorder.clone()).await;
+    let browser = subscribe(&f, &f.session, "laptop").await;
+    f.auth
+        .push_preferences_update(
+            &f.session,
+            serde_json::from_value(json!({"commands": true})).unwrap(),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let (finished, retired) = (
+        *uuid::Uuid::new_v4().as_bytes(),
+        *uuid::Uuid::new_v4().as_bytes(),
+    );
+    for id in [finished, retired] {
+        // The census already closed both rows, as it does for the server's own.
+        sqlx::query("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen,closed_at) VALUES (?,?,?,?,?)")
+            .bind(id.as_slice())
+            .bind(&f.user)
+            .bind(NOW - 60)
+            .bind(NOW - 60)
+            .bind(NOW - 1)
+            .execute(&f.auth.pool)
+            .await
+            .unwrap();
+    }
+    let report = |id, retired| crate::embedded::SessionEnd { id, retired };
+    for _ in 0..2 {
+        crate::terminal_device_end::record_and_notify(
+            &f.auth.pool,
+            Some(&f.auth.push),
+            None,
+            report(finished, false),
+            NOW,
+        )
+        .await;
+    }
+    crate::terminal_device_end::record_and_notify(
+        &f.auth.pool,
+        Some(&f.auth.push),
+        None,
+        report(retired, true),
+        NOW,
+    )
+    .await;
+    recorder.wait_for(1).await;
+    // sleep: a repeat or retired send would run in its own task; give it time to show up.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(recorder.count(), 1);
+    let request = recorder.requests.lock().unwrap().remove(0);
+    let payload = browser.open(&request);
+    assert_eq!(payload["kind"], "finished");
+    assert!(payload.get("status").is_none());
+}
+
 /// The encrypted body holds only a notice word and a random tap id (the
 /// service worker owns the titles); push-open resolves the id only for its
 /// own account and only until it expires.

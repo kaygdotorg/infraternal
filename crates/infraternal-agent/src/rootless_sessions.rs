@@ -308,6 +308,9 @@ async fn step<T>(
 /// already proof, including when a shim publishes it as the exchange closes.
 /// A closed endpoint without proof, a refusal or a hung step still fails.
 async fn stop(path: PathBuf, id: [u8; 16]) -> io::Result<()> {
+    // A stopped shell is not a finished command (#893, #770).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::lifecycle::closing(id);
     if infraternal_shim::ended::read(&path)?.is_some() {
         return Ok(());
     }

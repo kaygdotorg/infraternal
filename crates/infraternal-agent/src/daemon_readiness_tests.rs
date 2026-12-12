@@ -467,6 +467,51 @@ async fn a_saturated_census_queue_cannot_establish_the_open_fence() {
     ));
 }
 
+/// Session-ended reports go out in order behind the census and stop, still
+/// queued, when the control lane is full; the next capacity sends the rest
+/// (#893, #770).
+#[tokio::test]
+async fn session_ended_reports_follow_the_census_and_wait_for_capacity() {
+    let (control, mut receiver) = mpsc::channel(2);
+    let mut registry = crate::lifecycle::Registry::default();
+    for id in 1..=3_u8 {
+        registry.depart_for_test([id; 16]);
+    }
+    let mut published = None;
+    assert!(publish_session_snapshot(&control, &registry, &mut published).unwrap());
+    super::publish_ended(&control, &mut registry).unwrap();
+    assert!(registry.has_ended());
+    let mut events = Vec::new();
+    for _ in 0..2 {
+        let Message::Event(0, json) = receiver.recv().await.unwrap() else {
+            panic!("expected a control Event");
+        };
+        events.push(serde_json::from_slice::<serde_json::Value>(&json).unwrap());
+    }
+    super::publish_ended(&control, &mut registry).unwrap();
+    super::publish_ended(&control, &mut registry).unwrap();
+    assert!(!registry.has_ended());
+    for _ in 0..2 {
+        let Message::Event(0, json) = receiver.recv().await.unwrap() else {
+            panic!("expected a control Event");
+        };
+        events.push(serde_json::from_slice::<serde_json::Value>(&json).unwrap());
+    }
+    assert_eq!(events[0]["type"], "terminal.sessions.snapshot");
+    let ended: Vec<_> = events[1..]
+        .iter()
+        .map(|event| {
+            assert_eq!(event["type"], "terminal.session.ended");
+            assert_eq!(event["retired"], true);
+            event["session_id"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    let expected: Vec<_> = (1..=3_u8)
+        .map(|id| uuid::Uuid::from_bytes([id; 16]).to_string())
+        .collect();
+    assert_eq!(ended, expected);
+}
+
 /// Break-it #234 r2: why `uninstall_handoff_runs_only_after_a_successful_real_socket_write`
 /// used to flake. Its unhealthy case assumed `drop(reader)` closes the peer, so
 /// the write must fail. That holds only while no other descriptor refers to the

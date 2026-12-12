@@ -273,6 +273,8 @@ impl WebSocketState {
             auth.database(),
             #[cfg(feature = "remote")]
             hosts.clone(),
+            #[cfg(feature = "remote")]
+            Some(auth.push.clone()),
         )
         .await?;
         let (session_changes, _) = watch::channel(0_u64);
@@ -323,6 +325,32 @@ impl WebSocketState {
         }
         let inventory_auth = auth.clone();
         let inventory_changes = session_changes.clone();
+        // Sessions the server's own infraternal agent reports ended: their rows
+        // and the "command finished" notification (#893, #770).
+        let mut ends = agent.session_ends();
+        let (ends_pool, ends_push, ends_changes) =
+            (pool.clone(), auth.push.clone(), session_changes.clone());
+        tokio::spawn(async move {
+            loop {
+                let end = match ends.recv().await {
+                    Ok(end) => end,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                let Ok(now) = now_seconds() else { continue };
+                if crate::terminal_device_end::record_and_notify(
+                    &ends_pool,
+                    Some(&ends_push),
+                    None,
+                    end,
+                    now,
+                )
+                .await
+                {
+                    ends_changes.send_modify(|version| *version = version.wrapping_add(1));
+                }
+            }
+        });
         tokio::spawn(async move {
             loop {
                 let snapshot = inventory.borrow_and_update().clone();
