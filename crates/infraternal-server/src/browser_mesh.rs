@@ -844,6 +844,12 @@ async fn lease_on_device(
     if agent.peer_capabilities() & infraternal_plugin_api::channel::BROWSER_PEER_CAPABILITY == 0 {
         return Err(MeshRefusal::NoPrivateRoute);
     }
+    // A new enrollment's one-time login restore is spent before its first new shell, as the
+    // server-side open did (#893). Nothing has started yet, so a failure ends nothing.
+    terminal
+        .spend_login_restore(terminals, agent)
+        .await
+        .map_err(|_| MeshRefusal::Unavailable)?;
     let pair_token: [u8; 16] = random();
     let grant = serde_json::to_vec(&json!({
         "person": terminal.person,

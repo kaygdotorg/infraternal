@@ -439,8 +439,50 @@ pub(crate) struct BrowserTerminal {
     pub(crate) login: LoginGrant,
     /// Whether the link opens a new shell rather than attaching an existing one.
     pub(crate) opens: bool,
-    /// Held until the lease is answered (D393).
-    _admission: crate::remote_runtime::TerminalOpenGuard,
+    /// The device the checks were made for.
+    host: Uuid,
+    /// Whether, when it was checked, the device still owed this person's one-time login
+    /// restore (a new, passkey-approved system enrollment). Only a hint that saves a lock
+    /// and a read on every other lease: [`BrowserTerminal::spend_login_restore`] reads the
+    /// flag again under the device's restore lock before it spends anything. It must stay
+    /// the owner's own: today `owns_remote_host` admits only the owner, so it is. When access
+    /// rules let other people open shells (D421), a non-owner's hint must read false, or the
+    /// owner-bound restore would refuse that person's every new shell.
+    restore_pending: bool,
+    /// Held until the lease is answered (D393). Its restore lock also makes two leases that
+    /// race to spend the same restore spend it once.
+    admission: crate::remote_runtime::TerminalOpenGuard,
+}
+
+impl BrowserTerminal {
+    /// Spend the device's pending one-time login restore before a new shell opens there.
+    ///
+    /// The server-side terminal open used to do this; since D422 and D491 the browser mesh
+    /// lease is the only open, so without this a new enrollment's restore would stay pending
+    /// for good (#893). Only a lease that opens a new shell spends it: an attach never did.
+    /// The restore goes to `agent`, the device's infraternal agent on its authenticated leg
+    /// B, for the person and device this check was made for, never ones the caller names.
+    /// The flag is cleared only after the device answers that it restored the login (see
+    /// `TerminalOpenGuard::restore_approved_login`), and the device's restore lock makes
+    /// concurrent leases spend it once. The restore runs to completion even when the browser
+    /// goes away mid-call, so a dropped lease cannot leave a confirmed restore owed.
+    ///
+    /// # Errors
+    /// The same "unavailable" refusal as every other failed check, so a refusal never says
+    /// whether a restore was pending.
+    pub(crate) async fn spend_login_restore(
+        &self,
+        state: &WebSocketState,
+        agent: &crate::embedded::EmbeddedAgent,
+    ) -> Result<(), AgentError> {
+        if !self.opens || !self.restore_pending {
+            return Ok(());
+        }
+        self.admission
+            .restore_approved_login_to_completion(&state.pool, self.host, self.person, agent)
+            .await
+            .map_err(|_| unavailable())
+    }
 }
 
 /// Check a browser mesh terminal as a terminal open has always been checked: ownership,
@@ -466,7 +508,7 @@ pub(crate) async fn browser_terminal(
 ) -> Result<BrowserTerminal, GrantRefusal> {
     let person =
         Uuid::parse_str(user).map_err(|_| AgentError::OpenRefused(OpenRefusal::Invalid))?;
-    owns_remote_host(state, user, host)
+    let restore_pending = owns_remote_host(state, user, host)
         .await
         .map_err(|()| unavailable())?;
     let admission = state
@@ -512,7 +554,9 @@ pub(crate) async fn browser_terminal(
         account,
         login,
         opens: matches!(grant, Grant::TerminalOpen { .. }),
-        _admission: admission,
+        host,
+        restore_pending,
+        admission,
     })
 }
 
