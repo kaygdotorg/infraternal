@@ -8,8 +8,132 @@
 use super::*;
 use crate::auth::setup::SETUP_TOKEN_LIFE;
 
-/// What the pending session may reach beyond an anonymous caller: the setup's own reads.
-const SETUP_ROUTES: [&str; 2] = ["roster", "wraps"];
+/// The setup ceremony's own routes, the only ones the pending session may reach beyond an
+/// anonymous caller: its reads, and with `remote` the genesis and its signer wrap.
+fn setup_routes() -> Vec<&'static str> {
+    let mut routes = vec!["roster", "wraps"];
+    if cfg!(feature = "remote") {
+        routes.extend([
+            "roster-genesis-start",
+            "roster-genesis-finish",
+            "roster-signer-save",
+        ]);
+    }
+    routes
+}
+
+/// Valid-shaped bodies for the routes that decode their body before they read the session, as
+/// (action, the feature that compiles it in, body). With `{}` such a route answers 400 to every
+/// caller, so a pending session it wrongly accepted could not be told from no session. Routes
+/// that decode an empty body, or never read the cookie, need no entry.
+const BODIES: &[(&str, Option<&str>, &str)] = &[
+    ("people-invite", None, r#"{"username":"walk"}"#),
+    ("people-invite-rotate", None, r#"{"id":"walk"}"#),
+    ("people-invite-cancel", None, r#"{"id":"walk"}"#),
+    ("people-role", None, r#"{"id":"walk","role":"member"}"#),
+    ("move-start", None, r#"{"address":"walk.example.test"}"#),
+    ("move-check", None, r#"{"nonce":"walk","proof":"walk"}"#),
+    ("move-end", None, r#"{"keep":"new"}"#),
+    (
+        "push-subscribe",
+        None,
+        r#"{"endpoint":"https://walk.example.test","p256dh":"walk","auth":"walk"}"#,
+    ),
+    ("push-open", None, r#"{"id":"walk"}"#),
+    (
+        "security-settings-update",
+        None,
+        r#"{"admin_window_minutes":15}"#,
+    ),
+    ("api-revoke", None, r#"{"id":"walk","dry_run":true}"#),
+    (
+        "action-approval-refuse",
+        Some("remote"),
+        r#"{"token":"walk"}"#,
+    ),
+    (
+        "people-command-review",
+        Some("remote"),
+        r#"{"token":"walk"}"#,
+    ),
+    (
+        "action-approval-review",
+        Some("remote"),
+        r#"{"token":"walk"}"#,
+    ),
+    (
+        "action-approve-start",
+        Some("remote"),
+        r#"{"token":"walk"}"#,
+    ),
+    ("link-status", Some("remote"), r#"{"code":"walk"}"#),
+    (
+        "link-propose",
+        Some("remote"),
+        r#"{"code":"walk","pin":"walk"}"#,
+    ),
+    (
+        "roster-joined-dismiss",
+        Some("remote"),
+        r#"{"host_id":"walk","generation":0}"#,
+    ),
+    (
+        "api-join-dismiss",
+        Some("remote"),
+        r#"{"key_id":"walk","batch":0}"#,
+    ),
+    (
+        "api-join-removal-dismiss",
+        Some("remote"),
+        r#"{"generation":0}"#,
+    ),
+    (
+        "secrets-unlock-start",
+        Some("secrets"),
+        r#"{"purpose":"vault-unlock","request_id":"walk","device_name":"walk","public_key":"walk"}"#,
+    ),
+    (
+        "secrets-unlock-read",
+        Some("secrets"),
+        r#"{"request_id":"walk"}"#,
+    ),
+    (
+        "secrets-unlock-refuse",
+        Some("secrets"),
+        r#"{"request_id":"walk"}"#,
+    ),
+    (
+        "secrets-unlock-wait",
+        Some("secrets"),
+        r#"{"request_id":"walk"}"#,
+    ),
+    (
+        "secrets-unlock-approve-start",
+        Some("secrets"),
+        r#"{"request_id":"walk","approval_digest":"walk"}"#,
+    ),
+    (
+        "proxy-grant-review",
+        Some("credential-proxy"),
+        r#"{"token":"walk"}"#,
+    ),
+    (
+        "proxy-grant-approve",
+        Some("credential-proxy"),
+        r#"{"token":"walk"}"#,
+    ),
+];
+
+/// Whether `feature` is compiled into this test build.
+fn compiled(feature: Option<&str>) -> bool {
+    match feature {
+        None => true,
+        Some("remote") => cfg!(feature = "remote"),
+        Some("secrets") => cfg!(feature = "secrets"),
+        Some("credential-proxy") => cfg!(feature = "credential-proxy"),
+        Some(other) => panic!("unknown feature {other}"),
+    }
+}
 
 /// Register a pending setup account named `name` with `token` at `now`. Returns its account ID,
 /// its enrollment session and the authenticator that holds its passkey.
@@ -176,15 +300,20 @@ fn dispatched_actions() -> Vec<String> {
     actions
 }
 
-/// Programmatic check over every action the auth API dispatches: the pending account's session
-/// gets a success from no route an anonymous caller does not, except the setup's own reads
-/// (`roster`, and `wraps` for its own envelopes). People, keys, devices, moves, security settings and every other admin route answer
-/// it as they answer no session at all.
+/// Programmatic check over every action the auth API dispatches (JSETUP review P1-2, P3-3).
+/// Outside the setup's own routes, the pending account's session gets exactly the answer an
+/// anonymous caller gets, from every route: people, keys, devices, moves, security settings
+/// and every other admin route. Routes that decode their body first get a valid-shaped one
+/// ([`BODIES`]), and each of those must get past decoding, so none passes by answering 400 to
+/// both. The setup routes get valid bodies too, and each must answer the pending session
+/// otherwise than an anonymous caller: it reaches them. The pending session succeeds exactly at
+/// `roster`, `wraps` and, with `remote`, the genesis start and the signer save.
 #[tokio::test]
 async fn a_pending_session_reaches_nothing_beyond_the_setup_routes() {
+    use base64::Engine as _;
     let (auth, token) = empty().await;
     let app = router(auth.clone());
-    let (_, cookie) = register_pending_over_http(&app, &token).await;
+    let (user, cookie) = register_pending_over_http(&app, &token).await;
     let actions = dispatched_actions();
     for known in [
         "session",
@@ -193,31 +322,97 @@ async fn a_pending_session_reaches_nothing_beyond_the_setup_routes() {
         "roster",
         "security-settings",
         "api-list",
-    ] {
+    ]
+    .into_iter()
+    .chain(BODIES.iter().map(|(action, _, _)| *action))
+    .chain(setup_routes())
+    {
         assert!(
             actions.iter().any(|action| action == known),
             "the action list read from http.rs misses {known}: {actions:?}"
         );
     }
     assert!(actions.len() > 50, "{actions:?}");
+    let key_id: String = sqlx::query_scalar("SELECT id FROM passkeys WHERE user_id=?")
+        .bind(&user)
+        .fetch_one(&auth.pool)
+        .await
+        .unwrap();
+    let signer_public = crate::auth::B64.encode(
+        infraternal_sig::SecretKey::generate()
+            .unwrap()
+            .public_key()
+            .to_bytes(),
+    );
+    let setup_body = |action: &str| match action {
+        "roster-genesis-finish" => json!({ "signed": crate::auth::B64.encode([7u8; 64]) }),
+        "roster-signer-save" => json!({
+            "key_id": key_id,
+            "sealed": crate::auth::B64.encode([7u8; 124]),
+            "signer_public": signer_public,
+        }),
+        _ => json!({}),
+    };
+    let setup = setup_routes();
     let mut granted = Vec::new();
+    let mut differs = Vec::new();
+    let mut undecoded = Vec::new();
     for action in &actions {
         // Sign-out ends the session under test, and the test-only finish would end the setup.
         if matches!(action.as_str(), "logout" | "test-finish-setup") {
             continue;
         }
+        let listed = BODIES
+            .iter()
+            .find(|(name, _, _)| name == action)
+            .filter(|(_, feature, _)| compiled(*feature));
+        let body = if setup.contains(&action.as_str()) {
+            setup_body(action)
+        } else {
+            listed.map_or_else(
+                || json!({}),
+                |(_, _, body)| serde_json::from_str(body).unwrap(),
+            )
+        };
         auth.ingress.lock().await.clear_for_test();
-        let (anonymous, _, _) = http_post_json(&app, action, json!({})).await;
+        let (anonymous, _, _) = http_post_json(&app, action, body.clone()).await;
         auth.ingress.lock().await.clear_for_test();
-        let (pending, _, _) = http_post_json_with_cookie(&app, action, json!({}), &cookie).await;
+        let (pending, _, _) = http_post_json_with_cookie(&app, action, body, &cookie).await;
         if pending.is_success() && !anonymous.is_success() {
             granted.push(action.clone());
         }
+        if setup.contains(&action.as_str()) {
+            assert_eq!(anonymous, axum::http::StatusCode::UNAUTHORIZED, "{action}");
+            assert_ne!(
+                pending, anonymous,
+                "the setup route {action} refused the pending session"
+            );
+        } else if pending != anonymous {
+            differs.push(format!(
+                "{action}: pending {pending}, anonymous {anonymous}"
+            ));
+        }
+        if listed.is_some() && anonymous == axum::http::StatusCode::BAD_REQUEST {
+            undecoded.push(action.clone());
+        }
     }
-    granted.retain(|action| !SETUP_ROUTES.contains(&action.as_str()));
     assert!(
-        granted.is_empty(),
-        "the pending session reached {granted:?}"
+        differs.is_empty(),
+        "the pending session was answered differently: {differs:?}"
+    );
+    assert!(
+        undecoded.is_empty(),
+        "these bodies are not valid-shaped: {undecoded:?}"
+    );
+    let mut expected = vec!["roster", "wraps"];
+    if cfg!(feature = "remote") {
+        expected.extend(["roster-genesis-start", "roster-signer-save"]);
+    }
+    expected.sort_unstable();
+    granted.sort();
+    assert_eq!(
+        granted, expected,
+        "the pending session succeeded at exactly these"
     );
     // The session itself still works for the setup's own read, and nothing was spent.
     auth.ingress.lock().await.clear_for_test();
