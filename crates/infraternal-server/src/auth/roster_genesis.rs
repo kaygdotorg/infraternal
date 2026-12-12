@@ -36,17 +36,19 @@
 //! # Signer seed wraps
 //!
 //! Each person has one random 64-byte composite signing seed (Q5 (c)). Each of their passkeys
-//! wraps it once, on the device, under a key derived from that passkey's PRF output. The server
-//! keeps the wraps in `wraps` (kind `roster_signer`, key = the passkey's credential ID) and can
-//! open none of them. `wraps` already returns them at sign-in, so unwrapping costs no extra round
-//! trip. A wrap is written once per passkey and never replaced: a device that finds one uses it,
+//! wraps it once, on the device, under a key derived from that passkey's PRF output for the
+//! signer's own input (`infraternal_roster::ceremony::SIGNER_PRF_LABEL`), which only a ceremony
+//! asks for, never a routine sign-in (#926 P2-1). The server keeps the wraps in `wraps` (kind
+//! `roster_signer`, key = the passkey's credential ID) and can open none of them; it never chooses
+//! the salt. A wrap is written once per passkey and never replaced: a device that finds one uses it,
 //! so two devices can never leave two different seeds behind. Removing the account, a recovery
 //! reset (owner R1 (a): re-pair) and a server move drop the wraps with the other envelopes.
 //!
 //! Sealed form: `salt [32] | nonce [12] | AES-256-GCM(seed [64]) | tag [16]`, 124 bytes, with
 //! `HKDF-SHA-256(PRF output, salt, info)` as the key and
-//! `"infraternal/roster/signer-wrap/v1|" + user ID + "|" + credential ID` as both the HKDF info
-//! and the AES-GCM additional data, so a wrap moved to another passkey or account never opens.
+//! `"infraternal/roster/signer-wrap/v2|" + user ID + "|" + credential ID` as both the HKDF info
+//! and the AES-GCM additional data, so a wrap moved to another passkey or account never opens. The
+//! same salt enters the PRF input; the size is unchanged from v1.
 
 use std::{
     future::Future,

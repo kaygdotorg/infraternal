@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * Unfinished-setup tests (#801 U5, D498; orch GO 2026-12-12 on review P2-B): the owner's page
- * runs the real genesis attempt (`makeRosterGenesis`, with a stand-in signer and a fake server)
- * again on the capped backoff while it does not finish, shows the line the whole time, offers
- * Retry once it gives up, and clears the line once a roster exists. A later sign-in shows the line
- * without an action while the server has no roster. Time is a fake clock stepped by each wait.
+ * Unfinished-setup tests (#801 U5, D498; orch GO 2026-12-12 on review P2-B, Q1, Q2, review P3-4):
+ * a setup window runs the real genesis attempt (`makeRosterGenesis`, with a stand-in signer and a
+ * fake server) again on the capped backoff while it does not finish, shows the line the whole time,
+ * releases (wipes) its seed exactly once however it ends, offers "Finish setup" to the owner once
+ * it gives up, and clears the line once a roster exists. "Finish setup" runs a new ceremony (a fresh
+ * authenticate) and a fresh window. A later sign-in offers it to the owner only. An attempt that
+ * never answers is cut off at its time limit. Time is a fake clock stepped by each wait.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { installFakeIndexedDb } from "../test/fake-indexeddb";
 import type { GenesisSigner } from "./roster-genesis.on-demand";
 import {
-  endRosterSetup, finishRosterSetup, genesisOutcome, noteUnfinishedSetup, recheckRosterSetup, retryRosterSetup,
-  rosterSetupPhase, rosterSetupSettled, SETUP_BACKOFF_MS, SETUP_GIVE_UP_MS, type SetupPhase, useSetupClock, watchRosterSetup,
+  endRosterSetup, finishRosterSetup, genesisOutcome, noteUnfinishedSetup, recheckRosterSetup, rosterSetupPhase,
+  rosterSetupSettled, runSetupCeremony, SETUP_ATTEMPT_FLOOR_MS, SETUP_ATTEMPT_LIMIT_MS, SETUP_BACKOFF_MS, SETUP_FINISH,
+  SETUP_GIVE_UP_MS, setupAction, type SetupCeremony, type SetupOutcome, type SetupPhase, type SetupRun, stopForPageHide,
+  useSetupClock, watchRosterSetup,
 } from "./roster-setup";
 
 /** The owner account. */
@@ -102,26 +106,37 @@ function phases(): SetupPhase[] {
   return seen;
 }
 
-describe("unfinished server setup (#801 U5, review P2-B)", () => {
-  beforeEach(() => { endRosterSetup(); posted.length = 0; answers = {}; });
+/** A window around `attempt` whose `release` is counted in `released.count`. */
+function windowOf(attempt: () => Promise<SetupOutcome>): SetupRun & { released: { count: number } } {
+  const released = { count: 0 };
+  return { attempt, release: () => { released.count += 1; }, released };
+}
 
-  test("start answers unavailable: the line stays while the attempts go on, and success clears it", async () => {
+/** A ceremony that is never expected to run (the window under test has its own seed). */
+const unused: SetupCeremony = async () => { throw new Error("no ceremony expected"); };
+
+describe("unfinished server setup (#801 U5, review P2-B)", () => {
+  beforeEach(() => { endRosterSetup(); posted.length = 0; answers = {}; useSetupClock(); });
+
+  test("start answers unavailable: the line stays while the attempts go on, and success clears it and wipes the seed", async () => {
     const { attempt, store } = await ownerAttempt();
     answers["roster-genesis-start"] = { state: "unavailable" };
     const waits = fakeClock((count) => { if (count === 3) serverNeedsGenesis(); });
     const seen = phases();
-    await finishRosterSetup(attempt);
+    const run = windowOf(attempt);
+    await finishRosterSetup(run, unused);
     expect(waits).toEqual([2_000, 4_000, 8_000]);
     expect(posted.filter((action) => action === "roster-genesis-start")).toHaveLength(4);
     expect(seen).toEqual(["none", "finishing", "none"]);
     expect(await store.localAnchor()).toEqual(anchor());
+    expect(run.released.count).toBe(1);
   });
 
   test("still busy after its one retry: the next backoff step asks again", async () => {
     const { attempt, innerWaits } = await ownerAttempt();
     answers["roster-genesis-start"] = { state: "busy", retry_after: 30 };
     const waits = fakeClock(() => { answers["roster-genesis-start"] = { state: "exists" }; });
-    await finishRosterSetup(attempt);
+    await finishRosterSetup(windowOf(attempt), unused);
     // One attempt: start, its one busy wait, start again (still busy); then one backoff step.
     expect(innerWaits).toEqual([30_000]);
     expect(waits).toEqual([2_000]);
@@ -133,7 +148,7 @@ describe("unfinished server setup (#801 U5, review P2-B)", () => {
     const { attempt } = await ownerAttempt();
     answers["roster-genesis-start"] = 503;
     const waits = fakeClock((count) => { if (count === 2) serverNeedsGenesis(); });
-    await finishRosterSetup(attempt);
+    await finishRosterSetup(windowOf(attempt), unused);
     expect(waits).toEqual([2_000, 4_000]);
     expect(posted.at(-1)).toBe("roster-genesis-finish");
     expect(rosterSetupPhase()).toBe("none");
@@ -144,65 +159,142 @@ describe("unfinished server setup (#801 U5, review P2-B)", () => {
     const { attempt, store } = await ownerAttempt(() => loads);
     serverNeedsGenesis();
     const waits = fakeClock(() => { loads = true; });
-    await finishRosterSetup(attempt);
+    await finishRosterSetup(windowOf(attempt), unused);
     expect(waits).toEqual([2_000]);
     expect(posted).toEqual(["roster-genesis-start", "roster-genesis-start", "roster-genesis-finish"]);
     expect(await store.localAnchor()).toEqual(anchor());
   });
 
-  test("the attempts give up after ten minutes and offer Retry, which starts them again", async () => {
+  test("the attempts give up after ten minutes, wipe the seed, and Finish setup authenticates again for a fresh window", async () => {
     const { attempt } = await ownerAttempt();
     answers["roster-genesis-start"] = { state: "unavailable" };
     const waits = fakeClock();
     const seen = phases();
-    await finishRosterSetup(attempt);
+    const first = windowOf(attempt);
+    let ceremonies = 0;
+    const second = windowOf(attempt);
+    const ceremony: SetupCeremony = async () => { ceremonies += 1; return second; };
+    await finishRosterSetup(first, ceremony);
     expect(seen).toEqual(["none", "finishing", "stopped"]);
+    // Q1: the window's seed is gone once it gives up; the action asks for a fresh authenticate.
+    expect(first.released.count).toBe(1);
+    expect(setupAction()).toBe(SETUP_FINISH);
     expect(waits.slice(0, SETUP_BACKOFF_MS.length)).toEqual([...SETUP_BACKOFF_MS]);
     expect(waits.slice(SETUP_BACKOFF_MS.length).every((ms) => ms === 30_000)).toBe(true);
     const total = waits.reduce((sum, ms) => sum + ms, 0);
     expect(total).toBeLessThanOrEqual(SETUP_GIVE_UP_MS);
     expect(total + 30_000).toBeGreaterThan(SETUP_GIVE_UP_MS);
 
-    // Retry: a fresh backoff from the first step, and this time the server finishes.
+    // Finish setup: one ceremony, then a fresh window from the first step, and this time the server finishes.
     waits.length = 0;
     serverNeedsGenesis();
-    await retryRosterSetup();
+    await runSetupCeremony();
+    expect(ceremonies).toBe(1);
     expect(waits).toEqual([]);
-    expect(seen).toEqual(["none", "finishing", "stopped", "finishing", "none"]);
+    expect(seen).toEqual(["none", "finishing", "stopped", "authenticating", "finishing", "none"]);
+    expect(second.released.count).toBe(1);
+    expect(first.released.count).toBe(1);
   });
 
-  test("Retry does nothing while the attempts still run or once the line is gone", async () => {
+  test("a cancelled authenticate puts Finish setup back, and nothing runs", async () => {
+    answers["roster-genesis-start"] = { state: "unavailable" };
+    const { attempt } = await ownerAttempt();
+    fakeClock();
+    await finishRosterSetup(windowOf(attempt), async () => undefined);
+    const seen = phases();
+    posted.length = 0;
+    await runSetupCeremony();
+    expect(seen).toEqual(["stopped", "authenticating", "stopped"]);
+    expect(posted).toEqual([]);
+    expect(setupAction()).toBe(SETUP_FINISH);
+  });
+
+  test("Finish setup does nothing while the attempts still run or once the line is gone", async () => {
     const { attempt } = await ownerAttempt();
     answers["roster-genesis-start"] = { state: "exists" };
     fakeClock();
-    await finishRosterSetup(attempt);
+    let ceremonies = 0;
+    await finishRosterSetup(windowOf(attempt), async () => { ceremonies += 1; return undefined; });
     posted.length = 0;
-    await retryRosterSetup();
+    await runSetupCeremony();
     expect(posted).toEqual([]);
+    expect(ceremonies).toBe(0);
   });
 
-  test("signing out stops the attempts and takes the line down", async () => {
+  test("signing out stops the attempts, takes the line down and wipes the seed once", async () => {
     const { attempt } = await ownerAttempt();
     answers["roster-genesis-start"] = { state: "unavailable" };
     fakeClock((count) => { if (count === 1) endRosterSetup(); });
-    await finishRosterSetup(attempt);
+    const run = windowOf(attempt);
+    await finishRosterSetup(run, unused);
     expect(posted).toEqual(["roster-genesis-start"]);
     expect(rosterSetupPhase()).toBe("none");
-    expect(await finishRosterSetup(async () => "stop")).toBeUndefined();
+    expect(run.released.count).toBe(1);
+    const stopped = windowOf(async () => "stop");
+    expect(await finishRosterSetup(stopped, unused)).toBeUndefined();
     expect(rosterSetupPhase()).toBe("none");
+    expect(stopped.released.count).toBe(1);
   });
 
-  test("a later sign-in shows the line without Retry while the server has no roster", async () => {
+  test("the page going away wipes the seed and stops the window; the owner can finish it later", async () => {
+    let resolve: (outcome: SetupOutcome) => void = () => {};
+    const run = windowOf(() => new Promise<SetupOutcome>((done) => { resolve = done; }));
+    const running = finishRosterSetup(run, async () => undefined);
+    await Promise.resolve();
+    stopForPageHide();
+    expect(run.released.count).toBe(1);
+    expect(rosterSetupPhase()).toBe("stopped");
+    expect(setupAction()).toBe(SETUP_FINISH);
+    resolve("done");
+    await running;
+    // The superseded window's answer changes nothing, and its seed is not wiped twice.
+    expect(rosterSetupPhase()).toBe("stopped");
+    expect(run.released.count).toBe(1);
+  });
+
+  test("an attempt that never answers is cut off at its time limit, so the window still gives up", async () => {
+    const limits: number[] = [];
+    let now = 0;
+    useSetupClock({
+      now: () => now,
+      wait: async (ms) => { now += ms; },
+      // Every attempt runs out its whole limit at once.
+      expire: async (ms) => { limits.push(ms); now += ms; },
+    });
+    const aborted: number[] = [];
+    const run = windowOf(() => new Promise<SetupOutcome>(() => {}));
+    const never: SetupRun = {
+      attempt: (signal) => { signal.addEventListener("abort", () => { aborted.push(1); }); return run.attempt(signal); },
+      release: run.release,
+    };
+    await finishRosterSetup(never, unused);
+    expect(rosterSetupPhase()).toBe("stopped");
+    expect(limits[0]).toBe(SETUP_ATTEMPT_LIMIT_MS);
+    expect(limits.every((ms) => ms >= SETUP_ATTEMPT_FLOOR_MS && ms <= SETUP_ATTEMPT_LIMIT_MS)).toBe(true);
+    expect(aborted).toHaveLength(limits.length);
+    expect(now).toBeLessThanOrEqual(SETUP_GIVE_UP_MS + SETUP_ATTEMPT_FLOOR_MS);
+    expect(run.released.count).toBe(1);
+  });
+
+  test("a later sign-in offers Finish setup to the owner only, and the line goes once a roster exists", async () => {
     let exists = false;
     await noteUnfinishedSetup(async () => exists);
     expect(rosterSetupPhase()).toBe("unfinished");
-    // Nothing to retry from a later sign-in: it may not sign (review P2-3).
-    await retryRosterSetup();
+    // Anyone but the owner has no ceremony, so no action and nothing to run (review P2-3).
+    expect(setupAction()).toBeUndefined();
+    await runSetupCeremony();
     expect(rosterSetupPhase()).toBe("unfinished");
     exists = true;
     await recheckRosterSetup();
     expect(rosterSetupPhase()).toBe("none");
-    // A failed check shows nothing.
+
+    exists = false;
+    await noteUnfinishedSetup(async () => exists, async () => undefined);
+    expect(setupAction()).toBe(SETUP_FINISH);
+    // A failed check leaves what is shown as it is.
+    await noteUnfinishedSetup(async () => { throw new Error("offline"); });
+    expect(rosterSetupPhase()).toBe("unfinished");
+    endRosterSetup();
     await noteUnfinishedSetup(async () => { throw new Error("offline"); });
     expect(rosterSetupPhase()).toBe("none");
     await rosterSetupSettled();

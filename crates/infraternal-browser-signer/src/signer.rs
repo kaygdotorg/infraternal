@@ -14,11 +14,12 @@
 //! The app makes the seed itself (`newSignerSeed` in `apps/tracer/src/roster-signer.ts`, Web
 //! Crypto random bytes) and it leaves the device only wrapped under a passkey's PRF output (the
 //! wrap is the app's job, with the platform's HKDF and AES-GCM, under
-//! `infraternal_roster::ceremony::SIGNER_WRAP_LABEL`). The app opens the wrap at sign-in and holds
-//! the seed in page memory for the signed-in session (Q-U5KEY), so a sign-in never loads this
-//! WebAssembly. It makes a signer here only when something is signed ([`wasm::TabSigner`], from
-//! the seed), and frees it right after; a signature needs no further authentication within the
-//! session. [`RosterSigner::generate`] makes a seed in Rust, for tests and native callers.
+//! `infraternal_roster::ceremony::SIGNER_WRAP_LABEL`, for the signer's own PRF input). The app opens
+//! the wrap only inside a ceremony that asks the person to authenticate (the owner's setup, adding a
+//! passkey, approving a device; #926 P2-1, D504), never at a routine sign-in, and wipes the seed
+//! when the ceremony ends; a sign-in never loads this WebAssembly. It makes a signer here only when
+//! something is signed ([`wasm::TabSigner`], from the seed), and frees it right after.
+//! [`RosterSigner::generate`] makes a seed in Rust, for tests and native callers.
 //!
 //! Every copy of the seed this module holds is wiped when it is dropped: the signer's key
 //! (`infraternal_sig::SecretKey` wipes its seed), the admin key made for one signature, and the

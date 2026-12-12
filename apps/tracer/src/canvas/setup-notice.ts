@@ -1,26 +1,37 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * The unfinished-setup line on the signed-in page (#801 U5, D498; orch GO 2026-12-12 on review
- * P2-B). `roster-setup.ts` decides when the server's setup is unfinished; this draws it.
+ * P2-B, wording approved for review P3-2). `roster-setup.ts` decides when the server's setup is
+ * unfinished; this draws it.
  *
  * The line is one persistent toast in the shared toast surface (TASTE "No rogue notifications"
- * and "Pending actions come to the person"): it says {@link SETUP_LINE} for as long as the setup
- * is unfinished, cannot be swiped away (it is a state, not news), and leaves by itself once a
- * roster exists. While quiet attempts run it carries the clock glyph (waiting, not done); once
- * they gave up it carries the alert glyph and a Retry action that starts them again. A later
- * sign-in that may not sign shows the line alone.
+ * and "Pending actions come to the person"): it stays for as long as the setup is unfinished,
+ * cannot be swiped away (it is a state, not news), and leaves by itself once a roster exists.
+ * While quiet attempts run it says "Finishing server setup…" with the clock glyph (waiting, not
+ * done). Once they gave up, and on the owner's later sign-in, it says the server isn't fully set up,
+ * with the alert glyph and the owner's "Finish setup" action; anyone else is asked to ask the owner,
+ * with no action. The action runs the owner's setup ceremony, which asks the person to
+ * authenticate: meanwhile the line says "Waiting for you to authenticate…" (orch Q2, 2026-12-12).
  */
 import { ICON_ALERT, ICON_CLOCK } from "../../../../packages/ui/src/icons";
 import type { ToastController } from "../../../../packages/ui/src/toast";
-import { retryRosterSetup, SETUP_LINE, SETUP_RETRY, type SetupPhase, watchRosterSetup } from "../roster-setup";
+import {
+  runSetupCeremony, SETUP_ASK_OWNER, SETUP_AUTHENTICATE, SETUP_FINISHING, SETUP_UNFINISHED, setupAction, type SetupPhase, watchRosterSetup,
+} from "../roster-setup";
 
 /** The toast key: every phase updates one toast in place instead of stacking a second. */
 export const SETUP_NOTICE_KEY = "roster-setup";
 
-/** What the line shows in each phase; `undefined` is no line. */
-export function setupNotice(phase: SetupPhase): { icon: string; retry: boolean } | undefined {
+/**
+ * What the line shows in `phase`: its words, its glyph and the label of its action (`action`, from
+ * `setupAction`, absent for no action); `undefined` is no line.
+ */
+export function setupNotice(phase: SetupPhase, action = setupAction()): { message: string; icon: string; action?: string } | undefined {
   if (phase === "none") return undefined;
-  return { icon: phase === "stopped" ? ICON_ALERT : ICON_CLOCK, retry: phase === "stopped" };
+  if (phase === "finishing") return { message: SETUP_FINISHING, icon: ICON_CLOCK };
+  if (phase === "authenticating") return { message: SETUP_AUTHENTICATE, icon: ICON_CLOCK };
+  // Given up, or a later sign-in: the owner can finish it; anyone else can only ask the owner.
+  return action ? { message: SETUP_UNFINISHED, icon: ICON_ALERT, action } : { message: SETUP_ASK_OWNER, icon: ICON_ALERT };
 }
 
 /**
@@ -36,9 +47,10 @@ export function watchSetupNotice(toast: ToastController, recheck: () => void): (
       shown = undefined;
       return;
     }
+    // The action runs the ceremony straight from the click, so the passkey prompt keeps the activation.
     shown = toast.show({
-      key: SETUP_NOTICE_KEY, message: SETUP_LINE, duration: 0, icon: notice.icon,
-      ...(notice.retry ? { action: { label: SETUP_RETRY, onSelect: () => { void retryRosterSetup(); } } } : {}),
+      key: SETUP_NOTICE_KEY, message: notice.message, duration: 0, icon: notice.icon,
+      ...(notice.action ? { action: { label: notice.action, onSelect: () => { void runSetupCeremony(); } } } : {}),
     });
   });
   const onVisible = (): void => { if (document.visibilityState === "visible") recheck(); };

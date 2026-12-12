@@ -1,175 +1,183 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * The roster signer seed at passkey sign-in (#801 U5, Q5 (c), Q-U5KEY, G6): the passkey's own
- * wrap opens with the PRF output sign-in already has and the seed is held for the session; a
- * passkey without a wrap, while another passkey holds the seed, makes no second seed. Only the
- * page that has just made the owner's account asks for a roster genesis (review P2-3): an admin's
- * ordinary sign-in never asks or signs, and with no anchor anywhere it flags the D498 question (and
- * shows the unfinished-setup line when the server has no roster at all). The owner's page asks again
- * quietly while the genesis does not finish (review P2-B).
+ * The roster signer seed opens only inside a ceremony (#801 U5, Q5 (c), G6; #926 P2-1, D504, kayg
+ * 2026-12-12 21:40; orch Q1, Q2 and the salt separation of the #926 r3 paper review).
+ *
+ * A routine sign-in never asks the passkey for a signer input, never opens a wrap and holds no
+ * seed; a server that asks for the signer input in its place, or stores it as the vault input, is
+ * refused. The owner's new account is a setup ceremony: the new passkey is asked for its own signer
+ * input (bound to its credential ID), the seed is made, saved and held only while the setup window
+ * runs, and wiped when it ends, however it ends; a final error stops the window. Adding a passkey
+ * is a ceremony too. An admin's ordinary sign-in never asks for or signs a genesis.
+ *
+ * The fake passkey answers PRF like a real one: its output depends on the input asked (the
+ * all-zero input, the vault input here, gives all-zero output; any other input its SHA-256), so a
+ * wrap opens only when the ceremony asked for exactly the right input.
  */
-import { beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { installFakeIndexedDb } from "../test/fake-indexeddb";
-import { loginWithPasskey, logout, ownerGenesisSettled, registerOwner, rosterSignInSettled } from "./auth";
-import { heldSignerSeed, rosterAnchorMissing, sealSignerSeed, signerOnOtherPasskey } from "./roster-signer";
-import { rosterSetupPhase, type SetupPhase, useSetupClock, watchRosterSetup } from "./roster-setup";
-
-// Every test starts on an empty browser database.
-beforeEach(() => { installFakeIndexedDb(); });
+import { addSecondPasskey, AuthError, failedAttempt, loginWithPasskey, logout, ownerGenesisSettled, registerOwner, rosterSignInSettled, UnreachableError } from "./auth";
+import { openSignerSeed, rosterAnchorMissing, sealSignerSeed, signerOnOtherPasskey, signerPrfInput } from "./roster-signer";
+import {
+  endRosterSetup, rosterSetupPhase, rosterSetupSettled, runSetupCeremony, setupAction, type SetupPhase, useSetupClock,
+  watchRosterSetup,
+} from "./roster-setup";
 
 /** The signed-in account. */
 const USER = "11111111-1111-4111-8111-111111111111";
 /** base64url of the fake passkey's 16 zero-byte credential ID. */
 const KEY_ID = "A".repeat(22);
+/** base64url of a second passkey's credential ID (16 bytes of 0x10). */
+const NEW_KEY_ID = "EBAQEBAQEBAQEBAQEBAQEA";
+/** base64url of the 32 zero bytes the server uses as this passkey's vault (account key) PRF input. */
+const VAULT_INPUT = "A".repeat(43);
 
-/** The fake passkey's assertion response; its bytes are never checked here. */
+/** Every passkey prompt the page made: the options it passed. */
+let prompts: { kind: "get" | "create"; options: Record<string, unknown> }[] = [];
+/** Every 64-byte array the page drew at random (new seeds) and every 64-byte plaintext it opened (opened seeds). */
+let seeds: Uint8Array[] = [];
+/** Actions sent to the fake server, in order. */
+let seen: string[] = [];
+/** Answers of the fake server by action; a number answers that HTTP status. */
+let answers: Record<string, unknown> = {};
+/** The last `roster-signer-save` body the fake server received. */
+let savedWrap: { key_id?: string; sealed?: string } | undefined;
+
+beforeEach(() => {
+  installFakeIndexedDb();
+  prompts = []; seeds = []; seen = []; answers = {}; savedWrap = undefined;
+  endRosterSetup();
+});
+afterEach(() => { useSetupClock(); endRosterSetup(); });
+
+/** base64url without padding. */
+function b64url(bytes: Uint8Array): string {
+  return Buffer.from(bytes).toString("base64url");
+}
+
+/** The bytes of a WebAuthn input. */
+function bytesOf(input: BufferSource): Uint8Array<ArrayBuffer> {
+  return input instanceof ArrayBuffer ? new Uint8Array(input) : new Uint8Array(input.buffer as ArrayBuffer, input.byteOffset, input.byteLength).slice();
+}
+
+/** The fake passkey's PRF: the all-zero (vault) input gives zeros, anything else its SHA-256. */
+async function fakePrf(input: BufferSource | undefined): Promise<Uint8Array | undefined> {
+  if (input === undefined) return undefined;
+  const bytes = bytesOf(input);
+  if (bytes.every((byte) => byte === 0)) return new Uint8Array(32);
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+}
+
+/** The PRF inputs of one evaluation: `first` and, when asked, `second`. */
+type PrfInputs = { first?: BufferSource; second?: BufferSource };
+
+/** The PRF inputs a prompt asked credential `keyId` for: `evalByCredential` when it names it, else `eval`. */
+function inputsFor(options: Record<string, unknown>, keyId: string): PrfInputs | undefined {
+  const prf = (options.extensions as { prf?: { eval?: PrfInputs; evalByCredential?: Record<string, PrfInputs> } } | undefined)?.prf;
+  return prf?.evalByCredential?.[keyId] ?? prf?.eval;
+}
+
+/** The part of a passkey answer the sign-in sends to the server; its bytes are never checked here. */
 class Assertion { clientDataJSON = new Uint8Array(1); authenticatorData = new Uint8Array(1); signature = new Uint8Array(1); userHandle = null; }
-/** A passkey whose PRF output is 32 zero bytes. */
+/** The fake passkey's attestation response at registration. */
+class Attestation {
+  clientDataJSON = new Uint8Array(1); attestationObject = new Uint8Array(1);
+  /** The transports the fake passkey reports. */
+  getTransports(): string[] { return ["internal"]; }
+}
+/** A fake passkey answer carrying fixed PRF outputs. */
 class Credential {
-  id = "key"; type = "public-key"; rawId = new Uint8Array(16); response = new Assertion();
-  /** The PRF output the passkey returns at sign-in. */
-  getClientExtensionResults(): Record<string, unknown> { return { prf: { results: { first: new Uint8Array(32) } } }; }
+  id = "key"; type = "public-key"; response: Assertion | Attestation = new Assertion();
+  /** Keep the credential ID and the PRF outputs to report. */
+  constructor(readonly rawId: Uint8Array, private readonly prf: Record<string, unknown>) {}
+  /** The PRF outputs, as a browser reports them. */
+  getClientExtensionResults(): Record<string, unknown> { return { prf: this.prf }; }
+}
+/** A fake new passkey (an attestation answer). */
+class NewCredential extends Credential { override response = new Attestation(); }
+
+/** A passkey answer from credential `rawId` with the PRF outputs for what `options` asked. */
+async function answerFrom(Kind: typeof Credential, rawId: Uint8Array, options: Record<string, unknown>, created = false): Promise<Credential> {
+  const asked = inputsFor(options, b64url(rawId));
+  const first = await fakePrf(asked?.first);
+  const second = await fakePrf(asked?.second);
+  return new Kind(rawId, { ...(created ? { enabled: true } : {}), ...(first ? { results: { first, ...(second ? { second } : {}) } } : {}) });
 }
 
-/** The account-key envelope the fake passkey opens (as in auth-announce.test.ts). */
-async function accountEnvelope() {
-  const salt = new Uint8Array(32);
-  const aad = new TextEncoder().encode(`infraternal/keywrap/v1|${USER}|passkey`);
-  const material = await crypto.subtle.importKey("raw", salt, "HKDF", false, ["deriveKey"]);
-  const key = await crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt, info: aad }, material, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
-  const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv: new Uint8Array(12), additionalData: aad }, key, salt);
-  return { kind: "passkey", key_id: KEY_ID, prf_input: "A".repeat(43), wrap: {
-    salt: "A".repeat(43), nonce: "A".repeat(16), ciphertext: Buffer.from(ciphertext).toString("base64url"),
-  } };
-}
-
-/** Sign in against a fake server answering `wraps` and `extra`; returns the actions sent after the unlock. */
-async function signIn(wraps: unknown[], extra: Record<string, unknown> = {}): Promise<string[]> {
+/**
+ * Run `body` against the fake server and passkey: `get` answers from the first credential the
+ * prompt allows, else `getId`; `create` makes credential `createId`. Seeds drawn or opened are
+ * recorded in `seeds`.
+ */
+async function withFakes<T>(body: () => Promise<T>, getId = new Uint8Array(16), createId = new Uint8Array(16)): Promise<T> {
   const names = ["PublicKeyCredential", "AuthenticatorAssertionResponse", "AuthenticatorAttestationResponse"] as const;
   const globals = globalThis as unknown as Record<string, unknown>;
   const saved = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
   const savedCredentials = Object.getOwnPropertyDescriptor(navigator, "credentials");
   const original = globalThis.fetch;
-  globals.PublicKeyCredential = Credential; globals.AuthenticatorAssertionResponse = Assertion; globals.AuthenticatorAttestationResponse = class {};
-  Object.defineProperty(navigator, "credentials", { configurable: true, value: { get: async () => new Credential() } });
-  const seen: string[] = [];
-  const answers: Record<string, unknown> = {
-    "login-start": { ceremony: "ceremony", options: { publicKey: { challenge: "AAAA", extensions: { prf: { eval: { first: "A".repeat(43) } } } } } },
-    "login-finish": { pending_transaction: "pending" },
-    "unlock-session": { user_id: USER, session_incarnation: "next" },
-    "unlock-finish": { ok: true },
-    "roster-signer-save": { saved: true },
-    logout: {},
-    wraps,
-    ...extra,
-  };
-  globalThis.fetch = Object.assign(async (url: string | URL | Request) => {
+  const random = crypto.getRandomValues;
+  const decrypt = crypto.subtle.decrypt;
+  globals.PublicKeyCredential = Credential; globals.AuthenticatorAssertionResponse = Assertion; globals.AuthenticatorAttestationResponse = Attestation;
+  Object.defineProperty(navigator, "credentials", { configurable: true, value: {
+    get: (options: { publicKey: Record<string, unknown> }) => {
+      prompts.push({ kind: "get", options: options.publicKey });
+      // A prompt that names credentials is answered by the first it names, as a person picks the only one offered.
+      const allowed = (options.publicKey.allowCredentials as { id: BufferSource }[] | undefined)?.[0]?.id;
+      return answerFrom(Credential, allowed ? bytesOf(allowed) : getId, options.publicKey);
+    },
+    create: (options: { publicKey: Record<string, unknown> }) => {
+      prompts.push({ kind: "create", options: options.publicKey });
+      return answerFrom(NewCredential, createId, options.publicKey, true);
+    },
+  } });
+  crypto.getRandomValues = (<V extends ArrayBufferView | null>(array: V): V => {
+    const out = random.call(crypto, array as never) as V;
+    if (out instanceof Uint8Array && out.length === 64) seeds.push(out);
+    return out;
+  }) as typeof crypto.getRandomValues;
+  crypto.subtle.decrypt = (async (...args: Parameters<SubtleCrypto["decrypt"]>) => {
+    const plain = await decrypt.apply(crypto.subtle, args);
+    // The seed `openSignerSeed` returns is a view of exactly this buffer, so wiping it shows here.
+    if (plain.byteLength === 64) seeds.push(new Uint8Array(plain));
+    return plain;
+  }) as SubtleCrypto["decrypt"];
+  globalThis.fetch = Object.assign(async (url: string | URL | Request, init?: RequestInit) => {
     const action = String(url).replace("/auth/", "");
     seen.push(action);
-    return Response.json(answers[action]);
+    if (action === "roster-signer-save") savedWrap = JSON.parse(String(init?.body)) as typeof savedWrap;
+    const answer = answers[action];
+    if (typeof answer === "number") return new Response(null, { status: answer });
+    return Response.json(answer ?? {});
   }, { preconnect: original.preconnect }) as typeof fetch;
   try {
-    await loginWithPasskey("Browser");
-    await rosterSignInSettled();
-    // The setup check loads its module first; let it reach this fake server before it is put back.
-    await settle();
-    return seen.slice(seen.indexOf("unlock-finish") + 1);
+    return await body();
   } finally {
+    crypto.getRandomValues = random;
+    crypto.subtle.decrypt = decrypt;
     globalThis.fetch = original;
     names.forEach((name, index) => { const was = saved[index]; if (was) Object.defineProperty(globalThis, name, was); else delete globals[name]; });
     if (savedCredentials) Object.defineProperty(navigator, "credentials", savedCredentials); else delete (navigator as unknown as Record<string, unknown>).credentials;
   }
 }
 
-/** Sign out against a fake server, which also drops the held seed. */
-async function signOut(): Promise<void> {
-  const original = globalThis.fetch;
-  globalThis.fetch = (async () => Response.json({})) as unknown as typeof fetch;
-  try { await logout(); } finally { globalThis.fetch = original; }
+/** The account-key envelope the fake passkey's vault output (zeros) opens (as in auth-announce.test.ts). */
+async function accountEnvelope(keyId = KEY_ID, prfInput = VAULT_INPUT) {
+  const salt = new Uint8Array(32);
+  const aad = new TextEncoder().encode(`infraternal/keywrap/v1|${USER}|passkey`);
+  const material = await crypto.subtle.importKey("raw", salt, "HKDF", false, ["deriveKey"]);
+  const key = await crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt, info: aad }, material, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+  const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv: new Uint8Array(12), additionalData: aad }, key, salt);
+  return { kind: "passkey", key_id: keyId, prf_input: prfInput, wrap: {
+    salt: "A".repeat(43), nonce: "A".repeat(16), ciphertext: Buffer.from(ciphertext).toString("base64url"),
+  } };
 }
 
-test("this passkey's wrap opens the seed, which is held for the session and dropped at sign-out", async () => {
-  const seed = new Uint8Array(64).fill(9);
-  const sealed = await sealSignerSeed(new Uint8Array(32), seed, USER, KEY_ID);
-  const after = await signIn([await accountEnvelope(), { kind: "roster_signer", key_id: KEY_ID, wrap: { sealed: Buffer.from(sealed).toString("base64url") } }]);
-  expect(after).toEqual([]);
-  expect(heldSignerSeed(USER)).toEqual(seed);
-  await signOut();
-  expect(heldSignerSeed(USER)).toBeUndefined();
-});
-
-test("a passkey without a wrap makes no second seed while another passkey holds one", async () => {
-  const after = await signIn([await accountEnvelope(), { kind: "roster_signer", key_id: "B".repeat(22), wrap: { sealed: "x" } }]);
-  expect(after).toEqual([]);
-  expect(heldSignerSeed(USER)).toBeUndefined();
-  // The hook for the "sign in with your other passkey" message (Q-U5PK2), cleared at sign-out.
-  expect(signerOnOtherPasskey(USER)).toBe(true);
-  await signOut();
-  expect(signerOnOtherPasskey(USER)).toBe(false);
-});
-
-test("the account's first seed is saved before it is held", async () => {
-  const after = await signIn([await accountEnvelope()]);
-  expect(after).toEqual(["roster-signer-save"]);
-  expect(heldSignerSeed(USER)?.length).toBe(64);
-  await signOut();
-});
-
-test("a seed another device saved first for this passkey is not held", async () => {
-  const after = await signIn([await accountEnvelope()], { "roster-signer-save": { saved: false } });
-  expect(after).toEqual(["roster-signer-save"]);
-  expect(heldSignerSeed(USER)).toBeUndefined();
-});
-
-test("an admin's sign-in never asks for or signs a genesis, and with no anchor flags the D498 question", async () => {
-  installFakeIndexedDb();
-  const seed = new Uint8Array(64).fill(4);
-  const sealed = await sealSignerSeed(new Uint8Array(32), seed, USER, KEY_ID);
-  const signerWrap = { kind: "roster_signer", key_id: KEY_ID, wrap: { sealed: Buffer.from(sealed).toString("base64url") } };
-  // The server would say a genesis is needed; a sign-in must not even ask. It has no roster at all
-  // (the owner's page closed before its genesis finished), so the setup line shows, with no Retry.
-  const admin = {
-    "unlock-session": { user_id: USER, session_incarnation: "next", people_admin: true },
-    "roster-genesis-start": { state: "needed", offer: "AQ" },
-    roster: { available: false },
-  };
-  const after = await signIn([await accountEnvelope(), signerWrap], admin);
-  expect(after).not.toContain("roster-genesis-start");
-  expect(after).not.toContain("roster-genesis-finish");
-  expect(after).toContain("roster");
-  expect(heldSignerSeed(USER)).toEqual(seed);
-  expect(rosterAnchorMissing(USER)).toBe(true);
-  await settle();
-  expect(rosterSetupPhase()).toBe("unfinished");
-  await signOut();
-  expect(rosterAnchorMissing(USER)).toBe(false);
-  expect(rosterSetupPhase()).toBe("none");
-
-  // A server that has a roster (another admin's device made it) shows no line: that is D498 alone.
-  await signIn([await accountEnvelope(), signerWrap], { ...admin, roster: { available: true, genesis: null, changes: [] } });
-  await settle();
-  expect(rosterAnchorMissing(USER)).toBe(true);
-  expect(rosterSetupPhase()).toBe("none");
-  await signOut();
-
-  // An account with a sealed anchor is not the D498 case.
-  const withSealed = await signIn([await accountEnvelope(), signerWrap, { kind: "roster_anchor", wrap: { sealed: "c2VhbGVk" } }], admin);
-  expect(withSealed).not.toContain("roster-genesis-start");
-  expect(rosterAnchorMissing(USER)).toBe(false);
-  await signOut();
-});
-
-/** The fake passkey's attestation response at registration; its bytes are never checked here. */
-class Attestation {
-  clientDataJSON = new Uint8Array(1); attestationObject = new Uint8Array(1);
-  /** The transports the fake passkey reports. */
-  getTransports(): string[] { return ["internal"]; }
-}
-/** A new passkey with PRF enabled whose output is 32 zero bytes. */
-class NewCredential {
-  id = "key"; type = "public-key"; rawId = new Uint8Array(16); response = new Attestation();
-  /** The PRF state the passkey returns at creation. */
-  getClientExtensionResults(): Record<string, unknown> { return { prf: { enabled: true, results: { first: new Uint8Array(32) } } }; }
+/** A signer wrap of `seed` for passkey `keyId`, sealed exactly as a ceremony seals it (its salt, its input's output). */
+async function signerWrap(seed: Uint8Array, keyId = KEY_ID, salt = crypto.getRandomValues(new Uint8Array(32))) {
+  const input = await signerPrfInput(salt, USER, keyId);
+  const prf = (await fakePrf(input))!;
+  const sealed = await sealSignerSeed(prf, seed, USER, keyId, salt);
+  return { entry: { kind: "roster_signer", key_id: keyId, wrap: { sealed: b64url(sealed) } }, input, salt };
 }
 
 /** Let answered fake requests, module loads and their promise chains run to the end. */
@@ -177,65 +185,302 @@ async function settle(): Promise<void> {
   for (let turn = 0; turn < 5; turn += 1) await new Promise((done) => setTimeout(done, 0));
 }
 
-/**
- * Make the owner's account on a fake server answering `start` to every genesis start; `onWait`
- * runs at each quiet retry's wait (the setup clock is fake). Returns the actions sent and the
- * setup phases seen.
- */
-async function registerAsOwner(start: unknown, onWait: (answers: Record<string, unknown>) => void = () => {}) {
-  installFakeIndexedDb();
-  const names = ["PublicKeyCredential", "AuthenticatorAssertionResponse", "AuthenticatorAttestationResponse"] as const;
-  const globals = globalThis as unknown as Record<string, unknown>;
-  const saved = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
-  const savedCredentials = Object.getOwnPropertyDescriptor(navigator, "credentials");
+/** The answers of a sign-in that unlocks with `wraps`, plus `extra`. */
+function signInAnswers(wraps: unknown[], extra: Record<string, unknown> = {}): void {
+  Object.assign(answers, {
+    "login-start": { ceremony: "ceremony", options: { publicKey: { challenge: "AAAA", extensions: { prf: { eval: { first: VAULT_INPUT } } } } } },
+    "login-finish": { pending_transaction: "pending" },
+    "unlock-session": { user_id: USER, session_incarnation: "next" },
+    "unlock-finish": { ok: true },
+    "roster-signer-save": { saved: true },
+    logout: {},
+    wraps,
+    ...extra,
+  });
+}
+
+/** Sign in against the fake server; returns the actions sent after the unlock. */
+async function signIn(wraps: unknown[], extra: Record<string, unknown> = {}): Promise<string[]> {
+  signInAnswers(wraps, extra);
+  return withFakes(async () => {
+    await loginWithPasskey("Browser");
+    await rosterSignInSettled();
+    // The setup check loads its module first; let it reach this fake server before it is put back.
+    await settle();
+    return seen.slice(seen.indexOf("unlock-finish") + 1);
+  });
+}
+
+/** Sign out against a fake server. */
+async function signOut(): Promise<void> {
   const original = globalThis.fetch;
-  globals.PublicKeyCredential = NewCredential; globals.AuthenticatorAssertionResponse = class {}; globals.AuthenticatorAttestationResponse = Attestation;
-  Object.defineProperty(navigator, "credentials", { configurable: true, value: { create: async () => new NewCredential() } });
-  const seen: string[] = [];
-  const answers: Record<string, unknown> = {
+  globalThis.fetch = (async () => Response.json({})) as unknown as typeof fetch;
+  try { await logout(); } finally { globalThis.fetch = original; }
+}
+
+/** Whether no prompt the page made asked any credential for a second PRF input or a per-credential one. */
+function noSignerInputAsked(): boolean {
+  return prompts.every(({ options }) => {
+    const prf = (options.extensions as { prf?: { eval?: { second?: unknown }; evalByCredential?: unknown } } | undefined)?.prf;
+    return prf?.eval?.second === undefined && prf?.evalByCredential === undefined;
+  });
+}
+
+/** Whether every seed the page drew or opened is all zeros now. */
+function allSeedsWiped(): boolean {
+  return seeds.every((seed) => seed.every((byte) => byte === 0));
+}
+
+/** The answers that let a signed-in page add a passkey that `create` makes. */
+const ADD_PASSKEY = {
+  "login-start": { ceremony: "ceremony", options: { publicKey: { challenge: "AAAA", allowCredentials: [{ type: "public-key", id: KEY_ID }], extensions: { prf: { eval: { first: VAULT_INPUT } } } } } },
+  "add-start": { ceremony: "add", user_id: USER, options: { publicKey: {
+    challenge: "AAAA", rp: { id: "localhost", name: "infraternal" }, user: { id: "AAAA", name: "owner", displayName: "Owner" },
+    extensions: { prf: { eval: { first: VAULT_INPUT } } },
+  } } },
+  "registration-finish": { ok: true },
+};
+
+test("a routine sign-in never asks for the signer input, never opens a wrap and holds no seed", async () => {
+  const { entry } = await signerWrap(new Uint8Array(64).fill(9));
+  const after = await signIn([await accountEnvelope(), entry]);
+  expect(after).toEqual([]);
+  expect(prompts).toHaveLength(1);
+  expect(noSignerInputAsked()).toBe(true);
+  // Only the account key (32 bytes) was decrypted; no 64-byte seed was opened or drawn.
+  expect(seeds).toEqual([]);
+  await signOut();
+});
+
+test("a server that asks for the signer input at sign-in, or hands the vault input back as the signer salt, is refused", async () => {
+  const { entry, input } = await signerWrap(new Uint8Array(64).fill(9));
+  // The swap: the sign-in's input (sent and stored) is this passkey's signer input.
+  signInAnswers([await accountEnvelope(KEY_ID, b64url(input)), entry], {
+    "login-start": { ceremony: "ceremony", options: { publicKey: { challenge: "AAAA", extensions: { prf: { eval: { first: b64url(input) } } } } } },
+  });
+  await expect(withFakes(() => loginWithPasskey("Browser"))).rejects.toThrow("Couldn't open your account");
+  expect(seen).toContain("logout");
+  expect(seeds).toEqual([]);
+
+  // The vault input handed back as the signer salt: the wrap's salt is the passkey's vault input.
+  seen = [];
+  answers = {};
+  const swapped = await signerWrap(new Uint8Array(64).fill(9), KEY_ID, new Uint8Array(32));
+  signInAnswers([await accountEnvelope(), swapped.entry]);
+  await expect(withFakes(() => loginWithPasskey("Browser"))).rejects.toThrow("Couldn't open your account");
+  expect(seen).toContain("logout");
+  expect(seeds).toEqual([]);
+});
+
+test("an admin's sign-in never asks for or signs a genesis, and with no anchor flags the D498 question", async () => {
+  const { entry } = await signerWrap(new Uint8Array(64).fill(4));
+  // The server would say a genesis is needed; a sign-in must not even ask. It has no roster at all
+  // (the owner's page closed before its genesis finished), so the setup line shows.
+  const admin = {
+    "unlock-session": { user_id: USER, session_incarnation: "next", people_admin: true },
+    "roster-genesis-start": { state: "needed", offer: "AQ" },
+    "account-summary": { user_id: USER, session_incarnation: "next", role: "admin", passkeys: 1, recovery_set_up: true },
+    roster: { available: false },
+  };
+  const after = await signIn([await accountEnvelope(), entry], admin);
+  expect(after).not.toContain("roster-genesis-start");
+  expect(after).not.toContain("roster-genesis-finish");
+  expect(after).toContain("roster");
+  expect(noSignerInputAsked()).toBe(true);
+  expect(seeds).toEqual([]);
+  expect(rosterAnchorMissing(USER)).toBe(true);
+  await settle();
+  expect(rosterSetupPhase()).toBe("unfinished");
+  // Not the owner: the line has no action.
+  expect(setupAction()).toBeUndefined();
+  await signOut();
+  expect(rosterAnchorMissing(USER)).toBe(false);
+  expect(rosterSetupPhase()).toBe("none");
+
+  // A server that has a roster (another admin's device made it) shows no line: that is D498 alone.
+  await signIn([await accountEnvelope(), entry], { ...admin, roster: { available: true, genesis: null, changes: [] } });
+  await settle();
+  expect(rosterAnchorMissing(USER)).toBe(true);
+  expect(rosterSetupPhase()).toBe("none");
+  await signOut();
+
+  // An account with a sealed anchor is not the D498 case.
+  const withSealed = await signIn([await accountEnvelope(), entry, { kind: "roster_anchor", wrap: { sealed: "c2VhbGVk" } }], admin);
+  expect(withSealed).not.toContain("roster-genesis-start");
+  expect(rosterAnchorMissing(USER)).toBe(false);
+  await signOut();
+});
+
+test("the owner's later sign-in offers Finish setup, whose ceremony asks only for the signer input", async () => {
+  const { entry, input } = await signerWrap(new Uint8Array(64).fill(4));
+  await signIn([await accountEnvelope(), entry], {
+    "unlock-session": { user_id: USER, session_incarnation: "next", people_admin: true },
+    "account-summary": { user_id: USER, session_incarnation: "next", role: "owner", passkeys: 1, recovery_set_up: true },
+    roster: { available: false },
+  });
+  await settle();
+  expect(rosterSetupPhase()).toBe("unfinished");
+  expect(setupAction()).toBe("Finish setup");
+  expect(noSignerInputAsked()).toBe(true);
+
+  answers["roster-genesis-start"] = { state: "exists" };
+  prompts = [];
+  await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
+  expect(prompts).toHaveLength(1);
+  const asked = inputsFor(prompts[0]!.options, KEY_ID);
+  expect(bytesOf(asked!.first!)).toEqual(input);
+  expect(asked?.second).toBeUndefined();
+  expect(seen.at(-1)).toBe("roster-genesis-start");
+  expect(rosterSetupPhase()).toBe("none");
+  // The opened seed was wiped when the window ended.
+  expect(seeds).toHaveLength(1);
+  expect(allSeedsWiped()).toBe(true);
+  await signOut();
+});
+
+test("a passkey without a wrap opens nothing in a ceremony while another passkey holds the seed", async () => {
+  const other = await signerWrap(new Uint8Array(64).fill(9), NEW_KEY_ID);
+  signInAnswers([await accountEnvelope(), other.entry], ADD_PASSKEY);
+  await withFakes(() => addSecondPasskey(USER), new Uint8Array(16), new Uint8Array(16).fill(0x10));
+  // The hook for the "use your other passkey" message (Q-U5PK2); no seed was opened or made, so none is wrapped.
+  expect(signerOnOtherPasskey(USER)).toBe(true);
+  expect(seen).not.toContain("roster-signer-save");
+  expect(seeds).toEqual([]);
+  await signOut();
+  expect(signerOnOtherPasskey(USER)).toBe(false);
+});
+
+test("adding a passkey is a ceremony: the old passkey's tap answers its signer input, the new passkey its own, and the seed is wiped", async () => {
+  const seed = new Uint8Array(64).fill(7);
+  const old = await signerWrap(seed);
+  signInAnswers([await accountEnvelope(), old.entry], ADD_PASSKEY);
+  await withFakes(() => addSecondPasskey(USER), new Uint8Array(16), new Uint8Array(16).fill(0x10));
+  // One tap answered both the account key's input and the old passkey's signer input.
+  const tap = prompts.find(({ kind, options }) => kind === "get" && inputsFor(options, KEY_ID)?.second !== undefined);
+  expect(tap).toBeDefined();
+  expect(bytesOf(inputsFor(tap!.options, KEY_ID)!.second!)).toEqual(old.input);
+  expect(b64url(bytesOf(inputsFor(tap!.options, KEY_ID)!.first!))).toBe(VAULT_INPUT);
+  // The new passkey's wrap is sealed under its own input, bound to its own credential ID, and opens to the same seed.
+  expect(savedWrap?.key_id).toBe(NEW_KEY_ID);
+  const sealed = new Uint8Array(Buffer.from(savedWrap!.sealed!, "base64url"));
+  const newInput = bytesOf(inputsFor(prompts.at(-1)!.options, NEW_KEY_ID)!.first!);
+  expect(newInput).toEqual(await signerPrfInput(sealed.slice(0, 32), USER, NEW_KEY_ID));
+  expect(await openSignerSeed((await fakePrf(newInput))!, sealed, USER, NEW_KEY_ID)).toEqual(seed);
+  // Prompts: the old passkey's tap, the new passkey, and its signer input; the seed the tap opened is wiped.
+  expect(prompts.map(({ kind }) => kind)).toEqual(["get", "create", "get"]);
+  expect(seeds.length).toBeGreaterThan(0);
+  expect(seeds.slice(0, 1).every((opened) => opened.every((byte) => byte === 0))).toBe(true);
+  await signOut();
+});
+
+/**
+ * Make the owner's account on the fake server answering `start` to every genesis start; `onWait`
+ * runs at each quiet retry's wait (the setup clock is fake). Returns the setup phases seen.
+ */
+async function registerAsOwner(start: unknown, onWait: (answers: Record<string, unknown>) => void = () => {}): Promise<SetupPhase[]> {
+  Object.assign(answers, {
     "setup-start": { ceremony: "ceremony", user_id: USER, options: { publicKey: {
       challenge: "AAAA", rp: { id: "localhost", name: "infraternal" }, user: { id: "AAAA", name: "owner", displayName: "Owner" },
-      extensions: { prf: { eval: { first: "A".repeat(43) } } },
+      extensions: { prf: { eval: { first: VAULT_INPUT } } },
     } } },
     "registration-finish": { ok: true },
     "roster-signer-save": { saved: true },
     "roster-genesis-start": start,
-  };
+  });
   let now = 0;
   useSetupClock({ now: () => now, wait: async (ms) => { now += ms; onWait(answers); } });
   const phases: SetupPhase[] = [];
   const stop = watchRosterSetup((phase) => { phases.push(phase); });
-  globalThis.fetch = Object.assign(async (url: string | URL | Request) => {
-    const action = String(url).replace("/auth/", "");
-    seen.push(action);
-    return Response.json(answers[action] ?? {});
-  }, { preconnect: original.preconnect }) as typeof fetch;
   try {
-    await registerOwner("token", "owner", "Owner", async (_words, finish) => { await finish(); });
-    await rosterSignInSettled();
-    await ownerGenesisSettled();
-    expect(heldSignerSeed(USER)?.length).toBe(64);
-    return { seen, phases };
+    await withFakes(async () => {
+      await registerOwner("token", "owner", "Owner", async (_words, finish) => { await finish(); });
+      await rosterSignInSettled();
+      await ownerGenesisSettled();
+    });
+    return phases;
   } finally {
     stop();
-    useSetupClock();
-    globalThis.fetch = original;
-    names.forEach((name, index) => { const was = saved[index]; if (was) Object.defineProperty(globalThis, name, was); else delete globals[name]; });
-    if (savedCredentials) Object.defineProperty(navigator, "credentials", savedCredentials); else delete (navigator as unknown as Record<string, unknown>).credentials;
   }
 }
 
-test("the owner's new account page, and only it, asks for the roster genesis", async () => {
-  const { seen, phases } = await registerAsOwner({ state: "exists" });
+/** The owner's new seed: the one 64-byte array drawn at random during registration. */
+function ownerSeed(): Uint8Array {
+  expect(seeds).toHaveLength(1);
+  return seeds[0]!;
+}
+
+test("the owner's new account is a setup ceremony: its own signer input, then the genesis, then the seed is wiped", async () => {
+  const phases = await registerAsOwner({ state: "exists" });
   expect(seen).toEqual(["setup-start", "registration-finish", "roster-signer-save", "roster-genesis-start"]);
   expect(phases).toEqual(["none", "finishing", "none"]);
+  // The create asked only the vault input; the one extra authenticate asked only the new passkey's signer input.
+  expect(prompts.map(({ kind }) => kind)).toEqual(["create", "get"]);
+  expect(inputsFor(prompts[0]!.options, KEY_ID)?.second).toBeUndefined();
+  const signerAsk = inputsFor(prompts[1]!.options, KEY_ID);
+  expect(signerAsk?.second).toBeUndefined();
+  const sealed = new Uint8Array(Buffer.from(savedWrap!.sealed!, "base64url"));
+  expect(bytesOf(signerAsk!.first!)).toEqual(await signerPrfInput(sealed.slice(0, 32), USER, KEY_ID));
+  expect(ownerSeed().every((byte) => byte === 0)).toBe(true);
   await signOut();
 });
 
-test("the owner's page asks again quietly while the server cannot make the roster yet, then the line goes", async () => {
-  // The first start finds no keeper yet; by the first quiet retry the roster exists.
-  const { seen, phases } = await registerAsOwner({ state: "unavailable" }, (answers) => { answers["roster-genesis-start"] = { state: "exists" }; });
+test("the owner's page asks again quietly while the server cannot make the roster yet, then wipes the seed", async () => {
+  const phases = await registerAsOwner({ state: "unavailable" }, (next) => { next["roster-genesis-start"] = { state: "exists" }; });
   expect(seen.filter((action) => action === "roster-genesis-start")).toHaveLength(2);
   expect(phases).toEqual(["none", "finishing", "none"]);
+  expect(ownerSeed().every((byte) => byte === 0)).toBe(true);
   await signOut();
+});
+
+test("a window that gives up wipes the seed; Finish setup asks for a fresh authenticate with the signer input", async () => {
+  const phases = await registerAsOwner({ state: "unavailable" });
+  expect(phases).toEqual(["none", "finishing", "stopped"]);
+  expect(ownerSeed().every((byte) => byte === 0)).toBe(true);
+  expect(setupAction()).toBe("Finish setup");
+  const signerInput = bytesOf(inputsFor(prompts[1]!.options, KEY_ID)!.first!);
+
+  answers["roster-genesis-start"] = { state: "exists" };
+  prompts = [];
+  await withFakes(async () => { await runSetupCeremony(); await rosterSetupSettled(); });
+  expect(prompts.map(({ kind }) => kind)).toEqual(["get"]);
+  expect(bytesOf(inputsFor(prompts[0]!.options, KEY_ID)!.first!)).toEqual(signerInput);
+  expect(rosterSetupPhase()).toBe("none");
+  // The seed opened for the new window is wiped too.
+  expect(seeds).toHaveLength(2);
+  expect(allSeedsWiped()).toBe(true);
+  await signOut();
+});
+
+test("a final refusal stops the window at once and wipes the seed (review P3-3)", async () => {
+  const phases = await registerAsOwner(403);
+  expect(seen.filter((action) => action === "roster-genesis-start")).toHaveLength(1);
+  expect(phases).toEqual(["none", "finishing", "none"]);
+  expect(ownerSeed().every((byte) => byte === 0)).toBe(true);
+  expect(rosterAnchorMissing(USER)).toBe(false);
+  await signOut();
+});
+
+test("signing out mid-window stops it and wipes the seed", async () => {
+  let signedOut = false;
+  const phases = await registerAsOwner({ state: "unavailable" }, () => {
+    if (!signedOut) { signedOut = true; endRosterSetup(); }
+  });
+  expect(phases).toEqual(["none", "finishing", "none"]);
+  expect(seen.filter((action) => action === "roster-genesis-start")).toHaveLength(1);
+  expect(ownerSeed().every((byte) => byte === 0)).toBe(true);
+  await signOut();
+});
+
+test("only what a later attempt can get past is retried; another roster flags the D498 question (review P3-3)", () => {
+  const mismatch = new Error("the server finished another roster than the one signed");
+  mismatch.name = "RosterMismatchError";
+  expect(failedAttempt(USER, mismatch)).toBe("stop");
+  expect(rosterAnchorMissing(USER)).toBe(true);
+  expect(failedAttempt(USER, new AuthError("signed out", 401))).toBe("stop");
+  expect(failedAttempt(USER, new AuthError("refused", 403))).toBe("stop");
+  expect(failedAttempt(USER, new Error("the server's genesis offer is incomplete"))).toBe("stop");
+  expect(failedAttempt(USER, new UnreachableError())).toBe("retry");
+  expect(failedAttempt(USER, new TypeError("Failed to fetch"))).toBe("retry");
+  expect(failedAttempt(USER, new AuthError("starting", 503))).toBe("retry");
+  expect(failedAttempt(USER, new AuthError("slow down", 429))).toBe("retry");
 });

@@ -3,28 +3,53 @@
  * Whether this server's setup is still unfinished, and the quiet retries that finish it (#801 U5,
  * D498; orch GO 2026-12-12 on review P2-B).
  *
- * A new server gets its signed roster from the owner's new account page: that page, and no other,
- * signs the roster genesis (`roster-genesis.on-demand.ts`, review P2-3). One failed attempt must not
- * leave the server without a roster for good, because a host with no roster admits no peer and no
- * device can join. So while the owner's page stays open and no roster exists, the attempt runs again
- * on a capped backoff, without a word, and the page shows one plain line the whole time
- * ({@link SETUP_LINE}). When the backoff gives up, the line gains a Retry action that starts the
- * same backoff again. Line and action go away as soon as a roster exists.
+ * A new server gets its signed roster from the owner: only an owner setup ceremony signs the roster
+ * genesis (`roster-genesis.on-demand.ts`; review P2-3 as narrowed by the orch 2026-12-12, D501's
+ * 18:41 amendment lets the tab sign it). One failed attempt must not leave the server without a
+ * roster for good, because a host with no roster admits no peer and no device can join. So while
+ * the ceremony's page stays open and no roster exists, the attempt runs again on a capped backoff,
+ * without a word, and the page shows one plain line the whole time ({@link SETUP_FINISHING}).
+ *
+ * A setup ceremony is one window of these attempts (orch Q1, 2026-12-12). It opens the person's
+ * roster signer seed once, with an authenticate that asks for the signer's own PRF input
+ * (`roster-signer.ts`, #926 P2-1), and holds it only while the window runs: the seed is wiped when
+ * the roster exists, when the window gives up (10 minutes), when the page is hidden for good
+ * (`pagehide`) and at sign-out. A routine sign-in never opens it. Once the window gives up, the line
+ * says the server isn't fully set up and offers {@link SETUP_FINISH}, which asks the person to
+ * authenticate again and starts a fresh window.
  *
  * A later sign-in on a browser and account that trust no roster (the owner closed the tab before the
- * genesis finished, or the signer never loaded) signs nothing: only the owner's new account page
- * may (P2-3). There, when the server confirms it has no roster at all, the same line shows with no
- * action ("unfinished"), and it goes once a roster exists; the D498 question takes it from there.
+ * genesis finished, or the signer never loaded) signs nothing by itself. When the server confirms it
+ * has no roster at all, a line says so ("unfinished"). The owner's line is {@link SETUP_UNFINISHED}
+ * with "Finish setup", which runs the setup ceremony (orch Q2, 2026-12-12); anyone else's is
+ * {@link SETUP_ASK_OWNER}, with no action. Either goes once a roster exists, and the D498 question
+ * takes it from there. While a ceremony waits for the person, the line says
+ * {@link SETUP_AUTHENTICATE}.
  *
- * This module owns only the state and the timing; it touches no DOM. The signed-in shell draws the
- * line as one persistent toast (`canvas/product.ts`), and `auth.ts` supplies the attempts.
+ * Each attempt has a time limit ({@link SETUP_ATTEMPT_LIMIT_MS}, review P3-4): one whose requests
+ * never answer is aborted and counts as failed, so the window still gives up on time. Only errors
+ * that a later attempt could get past are retried; `auth.ts` maps a final one (signed out, refused,
+ * another roster finished) to `stop` (review P3-3).
+ *
+ * This module owns only the state and the timing, and listens only for `pagehide`; it draws
+ * nothing. The signed-in shell draws the line as one persistent toast (`canvas/setup-notice.ts`),
+ * and `auth.ts` supplies the ceremony.
  */
 
-/** The line the page shows while the server's setup is unfinished (orch wording, 2026-12-12). */
-export const SETUP_LINE = "Your account isn't set up yet, finishing setup…";
+/** The line while quiet attempts run (`finishing`; orch wording for review P3-2, 2026-12-12). */
+export const SETUP_FINISHING = "Finishing server setup…";
 
-/** The label of the action offered once the quiet retries gave up. */
-export const SETUP_RETRY = "Retry";
+/** The owner's line once the attempts gave up, and on the owner's later sign-in; it offers {@link SETUP_FINISH}. */
+export const SETUP_UNFINISHED = "This server isn't fully set up.";
+
+/** Everyone else's line while the server has no roster: no action, since only the owner can finish. */
+export const SETUP_ASK_OWNER = "This server isn't fully set up. Ask the owner to finish setup.";
+
+/** The line while a setup ceremony waits for the person to authenticate (orch Q2 wording). */
+export const SETUP_AUTHENTICATE = "Waiting for you to authenticate…";
+
+/** The label of the owner's action: run the setup ceremony (orch Q2, P3-2). */
+export const SETUP_FINISH = "Finish setup";
 
 /**
  * The waits between quiet attempts, in milliseconds: 2, 4, 8 and 16 s, then every 30 s (the same
@@ -35,7 +60,7 @@ export const SETUP_RETRY = "Retry";
 export const SETUP_BACKOFF_MS: readonly number[] = [2_000, 4_000, 8_000, 16_000, 30_000];
 
 /**
- * How long the quiet attempts go on before the line offers Retry, in milliseconds: 10 minutes. Long
+ * How long the quiet attempts go on before the line offers "Finish setup", in milliseconds: 10 minutes. Long
  * enough to outlast a server restart, the server's own start lock (120 s) and a slow host start;
  * short enough that a server that really cannot finish says so while the owner is still there.
  */
@@ -43,17 +68,51 @@ export const SETUP_GIVE_UP_MS = 10 * 60_000;
 
 /**
  * Where the setup stands: nothing to show; quiet attempts running (`finishing`); the attempts gave
- * up and Retry is offered (`stopped`); or a later sign-in found no roster and may not sign one
- * (`unfinished`).
+ * up and "Finish setup" is offered (`stopped`); a later sign-in found no roster (`unfinished`, with "Finish
+ * setup" for the owner); or a ceremony waits for the person to authenticate (`authenticating`).
  */
-export type SetupPhase = "none" | "finishing" | "stopped" | "unfinished";
+export type SetupPhase = "none" | "finishing" | "stopped" | "unfinished" | "authenticating";
 
 /**
  * What one attempt came to: the roster exists now (`done`), try again after the next wait
- * (`retry`), or stop without a line (`stop`: the person signed out, so there is no seed to sign
- * with). An attempt that throws counts as `retry`.
+ * (`retry`), or stop without a line (`stop`: the ceremony's seed is gone, so there is nothing to
+ * sign with). An attempt that throws counts as `retry`.
  */
 export type SetupOutcome = "done" | "retry" | "stop";
+
+/**
+ * One setup ceremony's signing window: `attempt` signs with the seed the ceremony opened, and
+ * `release` wipes that seed. This module calls `release` exactly once, whenever the window ends.
+ */
+export interface SetupRun {
+  /** One genesis attempt with the ceremony's seed; `signal` aborts once its time is up. */
+  attempt(signal: AbortSignal): Promise<SetupOutcome>;
+  /** Wipe the ceremony's seed; every later attempt answers `stop`. */
+  release(): void;
+}
+
+/**
+ * Ask the person to authenticate with the signer's PRF input and open their seed: the run to sign
+ * with, or `undefined` when they cancelled or the seed could not be opened. Started from a click,
+ * so the passkey prompt has the person's activation: it must ask the passkey before any await.
+ */
+export type SetupCeremony = () => Promise<SetupRun | undefined>;
+
+/**
+ * The longest one attempt may take, in milliseconds: 4 minutes. An attempt may itself wait out one
+ * `busy` answer (up to 180 s, `roster-genesis.on-demand.ts`) and still needs a start, a signature
+ * and a finish after it, so the limit sits above that. The window's remaining time caps it too, down
+ * to {@link SETUP_ATTEMPT_FLOOR_MS}, so the line offers "Finish setup" close to the 10 minutes even
+ * when a request never answers (review P3-4).
+ */
+export const SETUP_ATTEMPT_LIMIT_MS = 4 * 60_000;
+
+/**
+ * The least time an attempt gets, in milliseconds: 30 s. The last attempt of a window may start
+ * with almost no time left; it still gets long enough for a start, a signature and a finish, so it
+ * is not cut off mid-finish. A window that never hears back thus gives up within 10.5 minutes.
+ */
+export const SETUP_ATTEMPT_FLOOR_MS = 30_000;
 
 /** Time and waiting, injectable so tests can step through the backoff by hand. */
 export interface SetupClock {
@@ -61,13 +120,27 @@ export interface SetupClock {
   now(): number;
   /** Resolves after `ms` milliseconds. */
   wait(ms: number): Promise<void>;
+  /**
+   * Resolves once an attempt that started now has run for `ms` milliseconds; `stop` aborts when the
+   * attempt ended first, so the timer can go. The real clock uses a timer.
+   */
+  expire?(ms: number, stop: AbortSignal): Promise<void>;
 }
 
 /** The real clock: `performance.now` and `setTimeout`. */
 const realClock: SetupClock = {
   now: () => performance.now(),
   wait: (ms) => new Promise<void>((done) => setTimeout(done, ms)),
+  expire: realExpire,
 };
+
+/** A timer that resolves after `ms`, cleared when `stop` aborts (the attempt finished first). */
+function realExpire(ms: number, stop: AbortSignal): Promise<void> {
+  return new Promise<void>((done) => {
+    const timer = setTimeout(done, ms);
+    stop.addEventListener("abort", () => { clearTimeout(timer); }, { once: true });
+  });
+}
 
 /** The clock the attempts use; tests replace it ({@link useSetupClock}). */
 let clock: SetupClock = realClock;
@@ -90,8 +163,10 @@ export function genesisOutcome(result: string): SetupOutcome {
 let phase: SetupPhase = "none";
 /** Everyone watching the phase ({@link watchRosterSetup}). */
 const listeners = new Set<(phase: SetupPhase) => void>();
-/** The owner page's attempt, kept so Retry can run it again. */
-let ownerAttempt: (() => Promise<SetupOutcome>) | undefined;
+/** The owner's setup ceremony, kept so "Finish setup" can run it; absent for anyone else. */
+let ownerCeremony: SetupCeremony | undefined;
+/** The window in progress's seed release; called once when the window ends. */
+let release: (() => void) | undefined;
 /** Bumped by every new run and by {@link endRosterSetup}, so a superseded run stops at its next step. */
 let generation = 0;
 /** The run in progress, settled when there is none (tests wait on it). */
@@ -110,6 +185,15 @@ export function rosterSetupPhase(): SetupPhase {
 }
 
 /**
+ * The action the line offers now: "Finish setup" for the owner, once the owner page's window gave
+ * up or on the owner's later sign-in; none otherwise (no ceremony, so no seed can be opened here).
+ */
+export function setupAction(): string | undefined {
+  if (!ownerCeremony) return undefined;
+  return phase === "stopped" || phase === "unfinished" ? SETUP_FINISH : undefined;
+}
+
+/**
  * Call `listener` with the phase now and on every change; returns the call that stops it. The shell
  * uses it to put the line up and take it down.
  */
@@ -125,14 +209,42 @@ export function setupBackoff(failures: number): number {
   return steps[Math.min(Math.max(failures, 1), steps.length) - 1]!;
 }
 
+/** Wipe the current window's seed, once. */
+function releaseSeed(): void {
+  const wipe = release;
+  release = undefined;
+  wipe?.();
+}
+
+/**
+ * One attempt within `limit` milliseconds: one that throws, or is still running when the limit
+ * passes, counts as `retry`, and its signal aborts so its requests stop (review P3-4).
+ */
+async function limitedAttempt(attempt: (signal: AbortSignal) => Promise<SetupOutcome>, limit: number): Promise<SetupOutcome> {
+  const controller = new AbortController();
+  const expired = (clock.expire ?? realExpire)(limit, controller.signal).then(() => "retry" as const);
+  try {
+    return await Promise.race([attempt(controller.signal), expired]);
+  } catch {
+    return "retry";
+  } finally {
+    controller.abort();
+  }
+}
+
 /** Run attempts until one finishes, the give-up time passes, or a newer run replaces this one. */
-async function attemptUntilDone(attempt: () => Promise<SetupOutcome>, mine: number): Promise<void> {
+async function attemptUntilDone(attempt: (signal: AbortSignal) => Promise<SetupOutcome>, mine: number): Promise<void> {
   const started = clock.now();
   for (let failures = 1; ; failures += 1) {
-    let outcome: SetupOutcome;
-    try { outcome = await attempt(); } catch { outcome = "retry"; }
+    const left = SETUP_GIVE_UP_MS - (clock.now() - started);
+    const outcome = await limitedAttempt(attempt, Math.min(SETUP_ATTEMPT_LIMIT_MS, Math.max(SETUP_ATTEMPT_FLOOR_MS, left)));
     if (mine !== generation) return;
-    if (outcome === "done" || outcome === "stop") { ownerAttempt = undefined; setPhase("none"); return; }
+    if (outcome === "done" || outcome === "stop") {
+      ownerCeremony = undefined;
+      unfinishedCheck = undefined;
+      setPhase("none");
+      return;
+    }
     const delay = setupBackoff(failures);
     if (clock.now() - started + delay > SETUP_GIVE_UP_MS) { setPhase("stopped"); return; }
     await clock.wait(delay);
@@ -141,35 +253,58 @@ async function attemptUntilDone(attempt: () => Promise<SetupOutcome>, mine: numb
 }
 
 /**
- * Finish the server's setup from the owner's new account page: run `attempt` now and, while it
- * does not finish, again after each backoff step, showing the line the whole time. Only the owner's
- * new account page calls it (P2-3). Never rejects.
+ * Finish the server's setup with `run`, a setup ceremony's window: run its attempt now and, while it
+ * does not finish, again after each backoff step, showing the line the whole time. The window's
+ * seed is released when the window ends, however it ends. `ceremony` is kept for "Finish setup". Only an
+ * owner setup ceremony calls it (review P2-3, narrowed). Never rejects.
  */
-export function finishRosterSetup(attempt: () => Promise<SetupOutcome>): Promise<void> {
-  ownerAttempt = attempt;
+export function finishRosterSetup(run: SetupRun, ceremony: SetupCeremony): Promise<void> {
+  releaseSeed();
+  ownerCeremony = ceremony;
+  release = run.release;
   const mine = ++generation;
   setPhase("finishing");
-  running = attemptUntilDone(attempt, mine);
+  listenForPageHide();
+  running = attemptUntilDone((signal) => run.attempt(signal), mine).finally(() => {
+    // A newer window has its own seed; release only this one's, unless it was already released.
+    if (release === run.release) releaseSeed();
+  });
   return running;
 }
 
 /**
- * The line's Retry action: start the owner page's attempts again, with a fresh backoff. Does
- * nothing unless they gave up (`stopped`). Never rejects.
+ * The line's action, "Finish setup": run the owner's setup
+ * ceremony, which asks the person to authenticate, and start a fresh window with the seed it opens.
+ * Must be called from the click itself (see {@link SetupCeremony}). The line says
+ * {@link SETUP_AUTHENTICATE} while the ceremony waits; a cancelled ceremony puts the action back.
+ * Does nothing unless an action is offered. Never rejects.
  */
-export function retryRosterSetup(): Promise<void> {
-  if (phase !== "stopped" || !ownerAttempt) return running;
-  return finishRosterSetup(ownerAttempt);
+export function runSetupCeremony(): Promise<void> {
+  const ceremony = ownerCeremony;
+  if (!ceremony || setupAction() === undefined) return running;
+  const back = phase;
+  const mine = ++generation;
+  setPhase("authenticating");
+  let opened: Promise<SetupRun | undefined>;
+  try { opened = ceremony(); } catch { opened = Promise.resolve(undefined); }
+  running = opened.catch(() => undefined).then((run) => {
+    if (mine !== generation) { run?.release(); return; }
+    if (!run) { setPhase(back); return; }
+    return finishRosterSetup(run, ceremony);
+  });
+  return running;
 }
 
 /**
  * A later sign-in on a browser and account that trust no roster: ask `hasRoster` whether the server
- * has one, and show the line without an action while it has none (module docs). `hasRoster` is
+ * has one, and show the line while it has none (module docs). The owner passes `ceremony`, which the
+ * line offers as "Finish setup"; anyone else passes none and gets the line alone. `hasRoster` is
  * asked again by {@link recheckRosterSetup} (the page shown again), and the line goes once it says
  * yes. A failed ask shows nothing. Never rejects.
  */
-export function noteUnfinishedSetup(hasRoster: () => Promise<boolean>): Promise<void> {
+export function noteUnfinishedSetup(hasRoster: () => Promise<boolean>, ceremony?: SetupCeremony): Promise<void> {
   unfinishedCheck = hasRoster;
+  ownerCeremony = ceremony;
   return recheckRosterSetup();
 }
 
@@ -179,12 +314,12 @@ let unfinishedCheck: (() => Promise<boolean>) | undefined;
 /** Ask the kept server check again; for the page coming back into view. Never rejects. */
 export async function recheckRosterSetup(): Promise<void> {
   const check = unfinishedCheck;
-  if (!check || phase === "finishing" || phase === "stopped") return;
+  if (!check || phase === "finishing" || phase === "stopped" || phase === "authenticating") return;
   const mine = generation;
   let exists: boolean;
   try { exists = await check(); } catch { return; }
   if (mine !== generation || check !== unfinishedCheck) return;
-  if (exists) unfinishedCheck = undefined;
+  if (exists) { unfinishedCheck = undefined; ownerCeremony = undefined; }
   setPhase(exists ? "none" : "unfinished");
 }
 
@@ -193,22 +328,48 @@ export function rosterSetupSettled(): Promise<void> {
   return running;
 }
 
+/** Whether the `pagehide` listener is on (added once, on the first window). */
+let pageHideListening = false;
+
+/**
+ * Wipe the seed when the page goes away (`pagehide`: closed, navigated, or put in the back-forward
+ * cache), so a page kept in memory holds no seed (orch Q1). The window stops; a page shown again
+ * offers "Finish setup", which asks to authenticate again.
+ */
+function listenForPageHide(): void {
+  if (pageHideListening || typeof globalThis.addEventListener !== "function") return;
+  pageHideListening = true;
+  globalThis.addEventListener("pagehide", stopForPageHide);
+}
+
+/** The `pagehide` handler ({@link listenForPageHide}); exported for tests, which have no page to hide. */
+export function stopForPageHide(): void {
+  if (release === undefined) return;
+  generation += 1;
+  releaseSeed();
+  setPhase(ownerCeremony ? "stopped" : "none");
+}
+
 /**
  * Preview builds only (`&setup=` on the test double's product page, `main.ts`): put the line up
  * in `phase` with attempts that never answer, so a browser spec and a screenshot can show each
- * phase without a server that fails. `stopped` offers Retry, which moves to `finishing`.
+ * phase without a server that fails. `stopped` and `finish` offer an action whose ceremony never
+ * answers, so it shows {@link SETUP_AUTHENTICATE}.
  */
 export function previewRosterSetup(phase: string | null): void {
-  const never = (): Promise<SetupOutcome> => new Promise<SetupOutcome>(() => {});
-  if (phase === "finishing") void finishRosterSetup(never);
-  if (phase === "stopped") { ownerAttempt = never; generation += 1; setPhase("stopped"); }
+  const never = (): Promise<never> => new Promise<never>(() => {});
+  const ceremony: SetupCeremony = never;
+  if (phase === "finishing") void finishRosterSetup({ attempt: never, release: () => {} }, ceremony);
+  if (phase === "stopped") { ownerCeremony = ceremony; generation += 1; setPhase("stopped"); }
   if (phase === "unfinished") { unfinishedCheck = async () => false; setPhase("unfinished"); }
+  if (phase === "finish") { unfinishedCheck = async () => false; ownerCeremony = ceremony; setPhase("unfinished"); }
 }
 
-/** Forget everything at sign-out: no line, no attempts, no check. */
+/** Forget everything at sign-out: wipe the window's seed; no line, no attempts, no check. */
 export function endRosterSetup(): void {
   generation += 1;
-  ownerAttempt = undefined;
+  releaseSeed();
+  ownerCeremony = undefined;
   unfinishedCheck = undefined;
   setPhase("none");
 }

@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * The unfinished-setup line (#801 U5, D498, review P2-B): one persistent toast that says the setup
- * line while the setup is unfinished, gains Retry once the quiet attempts gave up, and leaves once
- * a roster exists; showing the page again asks the server again. The toast surface is a recorder.
+ * The unfinished-setup line (#801 U5, D498, review P2-B, wording for review P3-2): one persistent
+ * toast that says "Finishing server setup…" while quiet attempts run, says the server isn't fully
+ * set up with the owner's "Finish setup" once they gave up, "Waiting for you to authenticate…"
+ * while that ceremony waits, asks anyone else to ask the owner, and leaves once a roster exists;
+ * showing the page again asks the server again. The toast surface is a recorder.
  */
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { ICON_ALERT, ICON_CLOCK } from "../../../../packages/ui/src/icons";
 import type { ToastController, ToastMessage } from "../../../../packages/ui/src/toast";
-import { endRosterSetup, finishRosterSetup, noteUnfinishedSetup, rosterSetupPhase, SETUP_LINE, useSetupClock } from "../roster-setup";
+import {
+  endRosterSetup, finishRosterSetup, noteUnfinishedSetup, rosterSetupPhase, SETUP_ASK_OWNER, SETUP_AUTHENTICATE, SETUP_FINISHING,
+  SETUP_UNFINISHED, type SetupRun, useSetupClock,
+} from "../roster-setup";
 import { SETUP_NOTICE_KEY, watchSetupNotice } from "./setup-notice";
 
 /** Every toast the recorder was asked to show, in order. */
@@ -41,33 +46,38 @@ afterAll(() => {
 });
 beforeEach(() => { endRosterSetup(); shown.length = 0; dismissed.length = 0; });
 
-test("the line waits with the clock glyph, gains Retry once the attempts give up, and Retry runs them again", async () => {
+test("the line waits with the clock glyph, offers Finish setup once the attempts give up, and waits for the authenticate", async () => {
   let now = 0;
   useSetupClock({ now: () => now, wait: async (ms) => { now += ms; } });
   const stop = watchSetupNotice(toast, () => {});
-  let finishes = false;
-  await finishRosterSetup(async () => (finishes ? "done" : "retry"));
-  expect(shown[0]).toMatchObject({ key: SETUP_NOTICE_KEY, message: SETUP_LINE, duration: 0, icon: ICON_CLOCK });
+  const retrying: SetupRun = { attempt: async () => "retry", release() {} };
+  let authenticated: (run: SetupRun | undefined) => void = () => {};
+  await finishRosterSetup(retrying, () => new Promise((done) => { authenticated = done; }));
+  expect(shown[0]).toMatchObject({ key: SETUP_NOTICE_KEY, message: SETUP_FINISHING, duration: 0, icon: ICON_CLOCK });
   expect(shown[0]?.action).toBeUndefined();
   expect(shown[0]?.dismissible).toBeUndefined();
   const last = shown.at(-1);
-  expect(last).toMatchObject({ key: SETUP_NOTICE_KEY, message: SETUP_LINE, duration: 0, icon: ICON_ALERT });
-  expect(last?.action?.label).toBe("Retry");
+  expect(last).toMatchObject({ key: SETUP_NOTICE_KEY, message: SETUP_UNFINISHED, duration: 0, icon: ICON_ALERT });
+  expect(last?.action?.label).toBe("Finish setup");
 
-  finishes = true;
+  // The action asks the person to authenticate; the line says so, without an action, meanwhile.
   last?.action?.onSelect();
-  await Promise.resolve();
-  await Promise.resolve();
+  expect(rosterSetupPhase()).toBe("authenticating");
+  expect(shown.at(-1)).toMatchObject({ message: SETUP_AUTHENTICATE, icon: ICON_CLOCK });
+  expect(shown.at(-1)?.action).toBeUndefined();
+  authenticated({ attempt: async () => "done", release() {} });
+  for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
   expect(rosterSetupPhase()).toBe("none");
   expect(dismissed).toEqual([SETUP_NOTICE_KEY]);
   stop();
 });
 
-test("a later sign-in's line has no action, and showing the page again clears it once a roster exists", async () => {
+test("anyone but the owner is asked to ask the owner, with no action, and showing the page again clears it once a roster exists", async () => {
   let exists = false;
   const stop = watchSetupNotice(toast, () => { void noteUnfinishedSetup(async () => exists); });
   await noteUnfinishedSetup(async () => exists);
   expect(shown).toHaveLength(1);
+  expect(shown[0]).toMatchObject({ message: SETUP_ASK_OWNER, icon: ICON_ALERT });
   expect(shown[0]?.action).toBeUndefined();
   exists = true;
   for (const listener of visibility) listener();

@@ -65,11 +65,19 @@ use crate::state::RosterState;
 use infraternal_sig::SIGNATURE_BYTES;
 
 /// The label of a person's roster signer seed wrap (Q5 (c)): the HKDF-SHA-256 info and the
-/// AES-256-GCM additional data that seal the 64-byte seed under one passkey's PRF output, each
-/// followed by `|<user ID>|<credential ID>`. The wrap is made and opened on the person's device
-/// (`apps/tracer/src/roster-signer.ts`); the server stores it and cannot open it. In the U5 label
-/// registry (`roles::tests::every_label_is_unique`).
-pub const SIGNER_WRAP_LABEL: &str = "infraternal/roster/signer-wrap/v1";
+/// AES-256-GCM additional data that seal the 64-byte seed under one passkey's PRF output for
+/// [`SIGNER_PRF_LABEL`]'s input, each followed by `|<user ID>|<credential ID>`. The wrap is made and
+/// opened on the person's device (`apps/tracer/src/roster-signer.ts`); the server stores it and
+/// cannot open it. v2: sealed under the signer's own PRF input, never the sign-in input that opens
+/// the account key (#926 P2-1). In the U5 label registry (`roles::tests::every_label_is_unique`).
+pub const SIGNER_WRAP_LABEL: &str = "infraternal/roster/signer-wrap/v2";
+
+/// The domain label that starts a roster signer PRF input:
+/// `SHA-256(label | 0x00 | salt [32] | account [16] | credential ID)`, the salt being the wrap's own,
+/// drawn by the device when it first seals (#926 P2-1 and the orch's salt separation). Only a
+/// ceremony asks a passkey for it, never a routine sign-in (`apps/tracer/src/roster-signer.ts`). In
+/// the U5 label registry (`roles::tests::every_label_is_unique`).
+pub const SIGNER_PRF_LABEL: &str = "infraternal/roster/signer-prf/v1";
 
 /// The marker that starts an encoded [`GenesisOffer`].
 const OFFER_MARKER: &[u8; 4] = b"IGO1";

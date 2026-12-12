@@ -79,9 +79,9 @@ test.each([false, true])("the announced lifetime follows the exact confirmation,
     const start = ["login-start", "login-finish", "unlock-session", `announced ${USER} next`, "wraps"];
     if (loseReply) {
       await expect(loginWithPasskey("Browser")).resolves.toBe(USER);
-      // After activation, the account's first roster signer seed wrap is saved (#801 U5).
+      // A sign-in makes and saves no roster signer seed: that happens only in a ceremony (#926 P2-1).
       await rosterSignInSettled();
-      expect(seen).toEqual([...start, "unlock-finish", "unlock-finish", "roster-signer-save"]);
+      expect(seen).toEqual([...start, "unlock-finish", "unlock-finish"]);
     } else {
       await expect(loginWithPasskey("Browser")).rejects.toThrow("Could not load your account");
       expect(seen).toEqual([...start, `retracted ${USER} next`, "logout"]);
