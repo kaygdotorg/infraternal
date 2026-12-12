@@ -94,6 +94,26 @@ extension EnvironmentValues {
     }
 }
 
+/// The sizes the auto-type card counts its rows by, in the fonts in effect.
+enum AutoTypeCardRows {
+    /// The heights of a column heading, an entry row and a stacked field row in
+    /// `fonts`: each row's padding and gaps (`heading(_:colour:)`, `ActionRow`,
+    /// the stacked `FactRow`) plus the lines of text it holds. With the system
+    /// monospaced font this came to 32, 50 and 47 points, the sizes once read
+    /// off the mac01 shots; a settings font with taller lines adds to them, so
+    /// the card never cuts a row that would have fitted.
+    static func heights(_ fonts: AppFonts) -> (heading: CGFloat, entry: CGFloat, field: CGFloat) {
+        func line(_ type: TypeRole) -> CGFloat { type.lineHeight(in: fonts) }
+        // A heading: 12 above and 4 below its one line.
+        let heading = 12 + line(.group) + 4
+        // An entry: 8 above and below, the name and its detail 2 apart.
+        let entry = 8 + line(.button) + 2 + line(.label) + 8
+        // A stacked field: 6 above and below, the label and value 2 apart, 44 at least.
+        let field = max(44, 6 + line(.label) + 2 + line(.body) + 6)
+        return (heading, entry, field)
+    }
+}
+
 /// The card over one press.
 struct AutoTypeCard<Source: AutoTypeCardSource>: View {
     /// What the card shows, and what it asks to type.
@@ -103,6 +123,9 @@ struct AutoTypeCard<Source: AutoTypeCardSource>: View {
     /// The frame around the card, which decides where its glass ends and whether
     /// the header leaves room for the window's buttons.
     let chrome: AutoTypeCardChrome
+    /// The fonts set in the app's settings, read once as the card opens
+    /// (`LookFonts.current()`): every word on the card draws in them (#888).
+    let fonts: AppFonts
 
     /// The step the card is on.
     @State private var step: AutoTypeCardStep
@@ -151,22 +174,31 @@ struct AutoTypeCard<Source: AutoTypeCardSource>: View {
         self.source = source
         self.icon = icon
         self.chrome = chrome
+        fonts = LookFonts.current()
         _step = State(initialValue: step)
         _selection = State(initialValue: selection)
         _notice = State(initialValue: announce.flatMap { words in selection.map { (row: $0, words: words) } })
         _pattern = State(initialValue: AutoTypeCard.suggestedPattern(source.target.title))
     }
 
-    /// The header, then the content: any reason line and the step's columns.
+    /// The header, then the content: any reason line and the step's columns,
+    /// on one inner card inset evenly from the window's edges.
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .background { ContentBed() }
+                .modifier(FrostedCard())
+                .padding([.horizontal, .bottom], FrostedCard.inset)
+                .padding(.top, FrostedCard.inset)
         }
         .frame(width: metrics.width, height: height, alignment: .topLeading)
         .cardGlass(chrome)
+        // Text with no role of its own reads as body text, and every role draws
+        // in the settings fonts: the card sits in its own panel, outside the
+        // app window's root, so it hands them down itself.
+        .typeRole(.body)
+        .environment(\.appFonts, fonts)
         // Since macOS 14 a focusable view takes focus on a click anywhere inside
         // it, so while the title pattern is edited the card stops being focusable
         // and the click and the typing reach the text field.
@@ -187,8 +219,8 @@ struct AutoTypeCard<Source: AutoTypeCardSource>: View {
             if let reason = source.target.identity.unverifiedReason, !onRuleStep {
                 reasonLine(reason).padding(.horizontal, 16)
             }
-            if source.gate == .touchID {
-                touchID
+            if !source.gate.isOpen {
+                gateRow
                 Spacer(minLength: 0)
             } else {
                 switch step {
@@ -255,22 +287,25 @@ struct AutoTypeCard<Source: AutoTypeCardSource>: View {
     ///
     /// The content is counted, not measured, so the height does not change as the
     /// selection moves: the entries column by its headings and rows, the rows
-    /// column by the entry with the most fields. The sizes are the shared rows'
-    /// (a heading 32 points, an entry row 50, a stacked field row 47, read off
-    /// the mac01 shots of 7032be0169); a column taller than its share scrolls as
-    /// before. The rule step and the Touch ID step keep the full height.
+    /// column by the entry with the most fields. The row sizes come from the
+    /// fonts in effect (`AutoTypeCardRows`), plus the card's inset above and below
+    /// it; a column taller than its share scrolls as before. The rule
+    /// step and the Touch ID step keep the full height.
     private var height: CGFloat {
         let full = metrics.height
         guard source.gate == .open, !onRuleStep else { return full }
-        let heading: CGFloat = 32, entryRow: CGFloat = 50, fieldRow: CGFloat = 47, bottom: CGFloat = 8
+        let (heading, entryRow, fieldRow) = AutoTypeCardRows.heights(fonts)
+        let bottom: CGFloat = 8
         let current = plan
         let entries = associating
             ? heading + CGFloat(current.order.count) * entryRow
             : current.sections.reduce(0) { $0 + heading + CGFloat($1.entries.count) * entryRow }
         let fields = heading + CGFloat(source.entries.map(\.fields.count).max() ?? 0) * fieldRow
-        let header = chrome == .window ? 2 * titleBar.centre + 4 : 58
+        let header = chrome == .window ? 2 * titleBar.centre : 50
         let reason: CGFloat = source.target.identity.unverifiedReason == nil ? 0 : 28
-        let content = header + reason + max(entries, fields) + bottom
+        // The card's inset above and below it.
+        let frame = 2 * FrostedCard.inset
+        let content = header + frame + reason + max(entries, fields) + bottom
         return min(full, max(240, content.rounded(.up)))
     }
 
@@ -295,7 +330,6 @@ struct AutoTypeCard<Source: AutoTypeCardSource>: View {
             .frame(height: 2 * titleBar.centre)
             .padding(.leading, titleBar.leading + 12)
             .padding(.trailing, 12)
-            .padding(.bottom, 4)
         } else {
             HStack(spacing: 12) {
                 if let icon {
@@ -308,7 +342,6 @@ struct AutoTypeCard<Source: AutoTypeCardSource>: View {
             .padding(.leading, 16)
             .padding(.trailing, 12)
             .padding(.top, 14)
-            .padding(.bottom, 8)
         }
     }
 
@@ -336,12 +369,12 @@ struct AutoTypeCard<Source: AutoTypeCardSource>: View {
             : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
         layout {
             if stacked {
-                Text(target.app).font(TypeRole.button).foregroundStyle(Ink.text).lineLimit(1)
+                Text(target.app).typeRole(.button).foregroundStyle(Ink.text).lineLimit(1)
             } else {
                 // On one line the app's name takes at most its share of the strip,
                 // cut at its end, so a long name never crowds the title down to
                 // its last letter; a short name keeps its own width.
-                Text(target.app).font(TypeRole.button).foregroundStyle(Ink.text).lineLimit(1)
+                Text(target.app).typeRole(.button).foregroundStyle(Ink.text).lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: appNameCap, alignment: .leading)
                     .fixedSize(horizontal: true, vertical: false)
@@ -350,7 +383,7 @@ struct AutoTypeCard<Source: AutoTypeCardSource>: View {
                 // Middle truncation keeps both the start of a long title and
                 // its end, where apps usually put the site or document name.
                 Text("\u{201C}\(title)\u{201D}")
-                    .font(TypeRole.label)
+                    .typeRole(.label)
                     .foregroundStyle(Ink.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -399,17 +432,48 @@ struct AutoTypeCard<Source: AutoTypeCardSource>: View {
 
     /// Careful's step before the list: one row that asks for Touch ID. The list
     /// is not drawn until the source opens the gate.
-    private var touchID: some View {
-        ActionRow(
-            title: "Unlock with Touch ID",
-            detail: "Careful asks on every press.",
-            symbol: "touchid",
-            identifier: "autotype-touch-id",
-            selected: true,
-            accessory: "return",
-            singleLine: true
-        ) { source.unlock() }
-        .padding(.top, 8)
+    @ViewBuilder private var gateRow: some View {
+        switch source.gate {
+        case .open:
+            EmptyView()
+        case .touchID:
+            ActionRow(
+                title: "Unlock with Touch ID",
+                detail: "Asked before any entry shows.",
+                symbol: "touchid",
+                identifier: "autotype-touch-id",
+                selected: true,
+                accessory: "return",
+                singleLine: true
+            ) { source.unlock() }
+            .padding(.top, 8)
+        case .passkey:
+            ActionRow(
+                title: "Unlock with your passkey",
+                detail: "Asked before any entry shows.",
+                symbol: "person.badge.key",
+                identifier: "autotype-passkey",
+                selected: true,
+                accessory: "return",
+                singleLine: true
+            ) { source.unlock() }
+            .padding(.top, 8)
+        case .secondPassword:
+            ActionRow(
+                title: "Type this vault's second password in Secrets",
+                detail: "Touch ID or your passkey can't stand in for it.",
+                symbol: "lock.rectangle",
+                identifier: "autotype-second-password",
+                selected: true,
+                accessory: "return",
+                singleLine: true
+            ) { source.openInSecrets(entry: nil) }
+            .padding(.top, 8)
+        case .unavailable:
+            reasonLine("This device can't ask for Touch ID or a passkey, so auto-type can't open.")
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+        }
     }
 
     /// The left column: each group of entries under its heading, or every entry
@@ -426,6 +490,19 @@ struct AutoTypeCard<Source: AutoTypeCardSource>: View {
                         ForEach(current.sections, id: \.heading) { section in
                             heading(section.heading, colour: section.warns ? Ink.warning : Ink.secondary)
                             ForEach(section.entries, id: \.self) { id in entryRow(id) }
+                        }
+                        // A vault behind its second password stays closed while
+                        // the others list: say so, with the way in.
+                        if source.secondPasswordWaiting {
+                            ActionRow(
+                                title: "Some entries need a vault's second password",
+                                detail: "Open Secrets to type it.",
+                                symbol: "lock.rectangle",
+                                identifier: "autotype-second-password-waiting",
+                                selected: false,
+                                accessory: nil,
+                                singleLine: true
+                            ) { source.openInSecrets(entry: nil) }
                         }
                     }
                 }
@@ -470,7 +547,7 @@ struct AutoTypeCard<Source: AutoTypeCardSource>: View {
             }
         } else {
             Text("Pick an entry with \u{2191} \u{2193} to see what it can type.")
-                .font(TypeRole.label)
+                .typeRole(.label)
                 .foregroundStyle(Ink.secondary)
                 .padding(16)
         }
@@ -527,7 +604,7 @@ struct AutoTypeCard<Source: AutoTypeCardSource>: View {
                 Toggle("Preselect this next time", isOn: canTrust ? $trusted : .constant(false))
                     .toggleStyle(.switch)
                     .controlSize(.small)
-                    .font(TypeRole.label)
+                    .typeRole(.label)
                     .foregroundStyle(canTrust ? Ink.text : Ink.secondary)
                     .disabled(!canTrust)
                     .accessibilityIdentifier("autotype-rule-trust")
@@ -556,7 +633,7 @@ struct AutoTypeCard<Source: AutoTypeCardSource>: View {
     /// A warning in one line: why something is off, or what a choice risks.
     private func reasonLine(_ words: String) -> some View {
         Label(words, systemImage: "exclamationmark.triangle")
-            .font(TypeRole.label)
+            .typeRole(.label)
             .foregroundStyle(Ink.warning)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.vertical, 4)
@@ -566,7 +643,7 @@ struct AutoTypeCard<Source: AutoTypeCardSource>: View {
     /// A group's heading.
     private func heading(_ words: String, colour: Color = Ink.secondary) -> some View {
         Text(words)
-            .font(TypeRole.label)
+            .typeRole(.group)
             .foregroundStyle(colour)
             .lineLimit(1)
             .truncationMode(.middle)
@@ -590,11 +667,11 @@ struct AutoTypeCard<Source: AutoTypeCardSource>: View {
 
     /// Whether the rule being made matches this window and has fixed text: a rule
     /// that would not pick the window it was made in, or that is only `*`, is
-    /// never saved. With no readable title the rule is the app alone.
+    /// never saved. With no readable title there is nothing to match, and a rule
+    /// for the whole app is never saved, so no rule can be made.
     private var ruleMatches: Bool {
-        guard let title = source.target.title else { return true }
-        return pattern.contains { $0 != "*" && $0 != "?" && !$0.isWhitespace }
-            && AutoTypeTitlePattern.matches(pattern, title)
+        guard let title = source.target.title else { return false }
+        return AutoTypeTitlePattern.matches(pattern, title)
     }
 
     // MARK: - Keys
@@ -609,20 +686,19 @@ struct AutoTypeCard<Source: AutoTypeCardSource>: View {
 
     /// Acts on one key. Nothing animates: keyboard actions land at once.
     private func handle(_ press: KeyPress) -> KeyPress.Result {
-        if source.gate == .touchID {
-            switch press.key {
-            case .return: source.unlock()
-            case .escape: source.close()
+        if !source.gate.isOpen {
+            switch (press.key, source.gate) {
+            case (.return, .touchID), (.return, .passkey): source.unlock()
+            case (.return, .secondPassword): source.openInSecrets(entry: nil)
+            case (.escape, _): source.close()
             default: return .ignored
             }
             return .handled
         }
-        if case let .rule(entry, field) = step {
-            // With a title, the text field has the keys and Escape arrives through
-            // onExitCommand. With none, Return confirms the app-only rule here.
-            guard source.target.title == nil, press.key == .return else { return .ignored }
-            associate(entry, field)
-            return .handled
+        if case .rule = step {
+            // The rule step opens only over a window with a title; its text field
+            // has the keys, and Escape arrives through onExitCommand.
+            return .ignored
         }
         switch press.key {
         case .upArrow: move(-1)
@@ -691,6 +767,12 @@ struct AutoTypeCard<Source: AutoTypeCardSource>: View {
         case (.pickEntry, .entry), (.pickField, .entry):
             intoRows()
         case let (.pickEntry, .field(id, field)), let (.pickField, .field(id, field)):
+            // With no window title there is nothing a rule could match: say so on
+            // the row instead of opening a step whose rule would never be saved.
+            guard source.target.title != nil else {
+                say("This window has no title to match", on: row)
+                return
+            }
             // The default sequence binds the rule to the whole entry.
             let whole = summary(id)?.fields.first { $0.id == field }?.role == .defaultSequence
             step = .rule(id, whole ? nil : field)
@@ -726,17 +808,16 @@ struct AutoTypeCard<Source: AutoTypeCardSource>: View {
     }
 
     /// Saves the rule, and goes back to the chooser with the entry selected and
-    /// saying so for a moment.
+    /// saying for a moment whether it was saved. "Associated" shows only when the
+    /// source saved the rule.
     private func associate(_ id: AutoTypeEntryID, _ field: AutoTypeFieldID?) {
         guard ruleMatches else { return }
         let canTrust = AutoTypeCardPlan.trustOffReason(source.target) == nil
-        source.associate(
-            entry: id, field: field, pattern: source.target.title == nil ? nil : pattern, trusted: canTrust && trusted
-        )
+        let saved = source.associate(entry: id, field: field, pattern: pattern, trusted: canTrust && trusted)
         step = .choose
         selection = .entry(id)
         focused = true
-        say("Associated", on: .entry(id))
+        say(saved ? "Associated" : "Nothing was saved for this window", on: .entry(id))
     }
 
     /// Escape: one step back, and from the chooser, closes the card.
@@ -775,54 +856,63 @@ extension View {
     func cardGlass(_ chrome: AutoTypeCardChrome) -> some View { modifier(CardGlass(chrome: chrome)) }
 }
 
-/// The bed under the card's content, below the header.
+/// The one card inside the window that holds the card's content, below the
+/// header: any reason line, and the entries and details columns with a hairline
+/// between them (TASTE "The auto-type panel is a card inside its window").
 ///
-/// The macOS 26 glass blurs so little that text behind the card stayed legible
-/// as ghost text: the Debug mock's own menus could be read through the bottom
-/// of the card. TASTE "Glass shows colour, never
-/// legible text" forbids that. The content region therefore gets the system's
-/// regular material on top of the glass, which blurs what is behind it far
-/// enough that no glyph survives while its colour still shows, with a hairline
-/// where it meets the header. The header keeps the light glass alone, so the
-/// card still reads as glass and the window's frame. Before macOS 26 the whole
-/// card is already the regular material, so the bed adds only the hairline and
-/// the two systems look alike.
-private struct ContentBed: View {
-    /// The material, and the hairline along its top.
-    var body: some View {
-        if #available(macOS 26.0, *) {
-            Rectangle().fill(.regularMaterial).overlay(alignment: .top) { hairline }
-        } else {
-            hairline.frame(maxHeight: .infinity, alignment: .top)
-        }
-    }
+/// It is frosted glass in the theme's colours (owner, 2026-12-12: "inner card
+/// with a divider = frosted blur theme tinted"): the system material, then the
+/// theme's card colour over it, then a breath of the accent, with the theme's
+/// hairline and the grouped rows' 14 point continuous corners, as `RowGroup`
+/// draws them. It sits inset 12 points (the 4 point grid) from the window's
+/// edges and from the header.
+///
+/// The card colour is what keeps text behind the window from being read
+/// through the card (TASTE "Glass shows colour, never legible text") and what
+/// keeps the card's own text at its contrast over any backdrop, so it is the
+/// larger part: the window's liquid glass has already blurred what is behind
+/// it, the material blurs it again, and only colour and shape come through.
+private struct FrostedCard: ViewModifier {
+    /// The even space between the window's edges (and the header) and the
+    /// card.
+    static let inset: CGFloat = 12
+    /// The card's corners: the grouped rows' radius.
+    private let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+    /// Light or dark, which sets how much card colour covers the material.
+    @Environment(\.colorScheme) private var scheme
 
-    /// The line between the header and the content.
-    private var hairline: some View {
-        Rectangle().fill(Ink.line).frame(height: 1)
+    /// The content clipped to the card, on its frosted, tinted fill, with its
+    /// hairline.
+    func body(content: Content) -> some View {
+        content
+            .clipShape(shape)
+            .background {
+                ZStack {
+                    shape.fill(.regularMaterial)
+                    // Light card colour is white, so it needs more cover to hide
+                    // a dark page behind; the dark card is near the dark page.
+                    shape.fill(Ink.card.opacity(scheme == .light ? 0.72 : 0.62))
+                    shape.fill(Ink.accent.opacity(scheme == .light ? 0.05 : 0.08))
+                }
+            }
+            .overlay(shape.strokeBorder(Ink.line))
     }
 }
 
-/// The card's glass: one material from the header to the last row, an edge that
-/// shows on a light page, and nothing drawn past the card's shape.
-///
-/// In light mode the plain glass took the colour of whatever was under each part
-/// of the card, so a coloured band behind the header made the card two-toned, and
-/// its edge vanished on a near-white page. A light tint of the card colour evens
-/// it out, kept low so the page still shows through as colour (TASTE "Glass must
-/// let the page show through", "Glass shows colour, never legible text"). Dark
-/// mode reads well on plain glass, so it keeps it.
+/// The window's material: the system's liquid glass, plain (owner, 2026-12-12:
+/// "macos window = liquid glass"). The theme lives on the frosted card inside
+/// (`FrostedCard`); the glass shows only as the frame around it and behind the
+/// header, so the page behind shows through as colour, never as text (TASTE
+/// "Glass shows colour, never legible text").
 ///
 /// In a window frame the glass fills the window, which clips it to its own
 /// corners and draws the hairline and shadow, so an icon's soft edge cannot
-/// cross it. The Debug-only floating card draws them itself: the hairline and
-/// soft shadow the older systems' fallback already drew, with the content
-/// clipped to its shape.
+/// cross it. The Debug-only floating card draws them itself, with the content
+/// clipped to its shape. Before macOS 26 there is no liquid glass, and the
+/// window takes the regular material.
 private struct CardGlass: ViewModifier {
     /// The frame around the card.
     let chrome: AutoTypeCardChrome
-    /// Light or dark, which picks the tint.
-    @Environment(\.colorScheme) private var scheme
 
     /// The content on the glass for `chrome`.
     func body(content: Content) -> some View {
@@ -843,7 +933,7 @@ private struct CardGlass: ViewModifier {
     @ViewBuilder
     private func framed(_ content: Content) -> some View {
         if #available(macOS 26.0, *) {
-            content.glassEffect(scheme == .light ? .regular.tint(Ink.card.opacity(0.45)) : .regular, in: Rectangle())
+            content.glassEffect(.regular, in: Rectangle())
         } else {
             content.background(.regularMaterial)
         }
@@ -859,14 +949,10 @@ private struct CardGlass: ViewModifier {
     private func floating(_ content: Content) -> some View {
         let clipped = content.clipShape(shape)
         if #available(macOS 26.0, *) {
-            if scheme == .light {
-                clipped
-                    .glassEffect(.regular.tint(Ink.card.opacity(0.45)), in: shape)
-                    .overlay(shape.strokeBorder(Ink.line))
-                    .shadow(color: .black.opacity(0.12), radius: 24, y: 8)
-            } else {
-                clipped.glassEffect(.regular, in: shape)
-            }
+            clipped
+                .glassEffect(.regular, in: shape)
+                .overlay(shape.strokeBorder(Ink.line))
+                .shadow(color: .black.opacity(0.12), radius: 24, y: 8)
         } else {
             clipped
                 .background(.regularMaterial, in: shape)

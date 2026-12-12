@@ -303,12 +303,23 @@ enum AutoTypeCardAction: Hashable, Sendable {
     }
 }
 
-/// Before the list shows: open at once, or wait for Touch ID first (Careful).
+/// Before the list shows: open at once, or what must come first. Every case but
+/// `open` hides the list, so a new case can never show entries by mistake.
 enum AutoTypeCardGate: Hashable, Sendable {
     /// The list shows at once.
     case open
-    /// Touch ID, or the passkey, is asked before the list shows.
+    /// Touch ID is asked before the list shows.
     case touchID
+    /// The passkey is asked before the list shows, on a Mac without Touch ID.
+    case passkey
+    /// A vault's second password must be typed again in the Secrets app first;
+    /// Touch ID and the passkey never stand in for it.
+    case secondPassword
+    /// The card must ask but this Mac has no way to: nothing is listed.
+    case unavailable
+
+    /// Whether the list shows.
+    var isOpen: Bool { self == .open }
 }
 
 /// A place in the card the keyboard can be on. An entry row is in the entries
@@ -355,6 +366,9 @@ protocol AutoTypeCardSource: ObservableObject {
     var action: AutoTypeCardAction { get }
     /// Whether Touch ID comes before the list.
     var gate: AutoTypeCardGate { get }
+    /// Whether some vault's entries are left out of an open list until its
+    /// second password is typed; the card then says so under the list.
+    var secondPasswordWaiting: Bool { get }
 
     /// Asks for Touch ID or the passkey; the source opens the gate when it passes.
     func unlock()
@@ -362,8 +376,10 @@ protocol AutoTypeCardSource: ObservableObject {
     /// source reads the value only now.
     func type(entry: AutoTypeEntryID, field: AutoTypeFieldID?)
     /// Saves a rule that lists `entry` first for this app and `pattern`, typing
-    /// `field` or the whole entry, and trusts it when `trusted` is set.
-    func associate(entry: AutoTypeEntryID, field: AutoTypeFieldID?, pattern: String?, trusted: Bool)
+    /// `field` or the whole entry, and trusts it when `trusted` is set. Returns
+    /// whether the rule was saved; the card says "Associated" only then.
+    @discardableResult
+    func associate(entry: AutoTypeEntryID, field: AutoTypeFieldID?, pattern: String?, trusted: Bool) -> Bool
     /// Opens `entry` in the Secrets app, or the Secrets app itself when no entry
     /// is selected, and closes the card. Nothing is typed.
     func openInSecrets(entry: AutoTypeEntryID?)
@@ -371,6 +387,12 @@ protocol AutoTypeCardSource: ObservableObject {
     func openShortcuts()
     /// Closes the card without typing.
     func close()
+}
+
+/// Defaults for sources with nothing behind a second password.
+extension AutoTypeCardSource {
+    /// No vault waits for its second password.
+    var secondPasswordWaiting: Bool { false }
 }
 
 /// The card's layout for one press: its groups of entries in order, the row
@@ -512,10 +534,23 @@ struct AutoTypeCardPlan: Equatable, Sendable {
 /// A rule's window title pattern: `*` stands for any run of characters, `?` for
 /// one, and case does not count. There are no regular expressions, so no pattern
 /// can make matching slow.
+///
+/// A pattern with no fixed text (only `*`, `?` and spaces, or empty) matches
+/// nothing. Such a rule would be the whole app under a title rule's name, and
+/// it can arrive in an imported or shared vault, not only from this card, so the
+/// matcher refuses it itself rather than trusting every place that saves one.
 enum AutoTypeTitlePattern {
-    /// Whether `title` matches `pattern`.
+    /// Whether `title` matches `pattern`. Always false for a pattern with no
+    /// fixed text.
     static func matches(_ pattern: String, _ title: String) -> Bool {
-        matches(Array(pattern.lowercased()), Array(title.lowercased()))
+        guard hasFixedText(pattern) else { return false }
+        return matches(Array(pattern.lowercased()), Array(title.lowercased()))
+    }
+
+    /// Whether `pattern` has at least one character that is not a wildcard and
+    /// not white space.
+    static func hasFixedText(_ pattern: String) -> Bool {
+        pattern.contains { $0 != "*" && $0 != "?" && !$0.isWhitespace }
     }
 
     /// Glob matching on characters: each `*` remembers one place to come back to,

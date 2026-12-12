@@ -61,11 +61,11 @@ struct ThisMacView: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(standing.headline)
-                    .font(TypeRole.title)
+                    .typeRole(.title)
                     .foregroundStyle(Ink.text)
                     .accessibilityIdentifier("headline")
                 Text(standing.explanation)
-                    .font(TypeRole.body)
+                    .typeRole(.body)
                     .foregroundStyle(Ink.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("explanation")
@@ -137,10 +137,10 @@ struct ThisMacView: View {
         case .waiting:
             VStack(alignment: .leading, spacing: 4) {
                 Text("→ Waiting for \(permission.name) for \(permission.entry)…")
-                    .font(TypeRole.body)
+                    .typeRole(.body)
                     .foregroundStyle(Ink.text)
                 Text("Turn it on in System Settings > \(permission.paneName()).")
-                    .font(TypeRole.label)
+                    .typeRole(.label)
                     .foregroundStyle(Ink.secondary)
                 Button("Stop waiting", action: model.stopWaiting)
                     .buttonStyle(QuietButtonStyle())
@@ -274,13 +274,13 @@ struct ThisMacView: View {
         if let progress = model.progress {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text(progress).font(TypeRole.label).foregroundStyle(Ink.secondary)
+                Text(progress).typeRole(.label).foregroundStyle(Ink.secondary)
             }
             .accessibilityIdentifier("progress")
         }
         if let message = model.message {
             Label(message, systemImage: "exclamationmark.triangle")
-                .font(TypeRole.label)
+                .typeRole(.label)
                 .foregroundStyle(Ink.danger)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)

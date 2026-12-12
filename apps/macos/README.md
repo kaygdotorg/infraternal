@@ -42,6 +42,9 @@ shows "Signed in · no peer path yet", as on the iPhone.
   there that names a platform framework; `scripts/macos-app-portability` checks it.
 - `App/`: the Mac's views, and `MacSystem.swift` for its system calls.
 - `../../ios/Shared/DeviceName.swift`: the host-name rule shared with the iPhone app.
+- `../../ios/Shared/AppFonts.swift`, `WebFont.swift`, `WebFonts.swift`: the look's
+  fonts, shared with the iPhone app. `Shared/LookFonts.swift` says which look is in
+  effect; `scripts/macos-app-fonts` bundles the faces.
 
 ## Another app's identity
 

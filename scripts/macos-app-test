@@ -8,7 +8,7 @@ repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 # swiftc refuses two files with the same name in one build ("filename used
 # twice"), even in different folders, so check the names first. This needs no
 # Mac, so it runs before the Darwin check and fails fast anywhere.
-dupes="$(cd "$repo" && ls apps/macos/Core/*.swift apps/macos/App/*.swift apps/macos/Shared/*.swift apps/macos/Tests/*.swift ios/Shared/DeviceName.swift ios/Shared/ConsoleEnrollment.swift | xargs -n1 basename | sort | uniq -d)"
+dupes="$(cd "$repo" && ls apps/macos/Core/*.swift apps/macos/App/*.swift apps/macos/Shared/*.swift apps/macos/Tests/*.swift ios/Shared/DeviceName.swift ios/Shared/ConsoleEnrollment.swift ios/Shared/AppFonts.swift ios/Shared/WebFont.swift ios/Shared/WebFonts.swift | xargs -n1 basename | sort | uniq -d)"
 [[ -z "$dupes" ]] || { printf 'Swift file names used twice (swiftc refuses this): %s\n' "$dupes" >&2; exit 1; }
 [[ "$(uname -s)" = Darwin ]] || { printf 'macos-app-test needs a Mac with the Swift compiler\n' >&2; exit 2; }
 # Inside `nix develop`, Nix points at an SDK without Swift; use Apple's toolchain.
@@ -16,7 +16,9 @@ unset DEVELOPER_DIR TOOLCHAINS SDKROOT
 
 out="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-app-test.XXXXXX")"
 trap 'rm -rf -- "$out"' EXIT
-core=("$repo"/apps/macos/Core/*.swift "$repo/ios/Shared/DeviceName.swift" "$repo/ios/Shared/ConsoleEnrollment.swift")
+# The look's fonts are shared with the iPhone app too (#888).
+core=("$repo"/apps/macos/Core/*.swift "$repo/ios/Shared/DeviceName.swift" "$repo/ios/Shared/ConsoleEnrollment.swift"
+    "$repo/ios/Shared/AppFonts.swift" "$repo/ios/Shared/WebFont.swift" "$repo/ios/Shared/WebFonts.swift")
 /usr/bin/xcrun --sdk macosx swiftc -swift-version 5 -o "$out/app-tests" \
     "${core[@]}" "$repo"/apps/macos/Shared/*.swift "$repo"/apps/macos/App/Mac*.swift \
     "$repo"/apps/macos/App/AutoTypeCard.swift "$repo"/apps/macos/App/AutoTypePanel.swift \
