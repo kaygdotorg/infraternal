@@ -11,13 +11,21 @@
 //!
 //! Each person has one random 64-byte seed: 32 bytes seed the ML-DSA-65 half and 32 bytes the
 //! Ed25519 half of their D434 composite signing key (`infraternal_sig::SecretKey::from_seed_bytes`).
-//! The seed is made on the device ([`RosterSigner::generate`]) and leaves it only wrapped under a
-//! passkey's PRF output (the wrap is the app's job, with the platform's HKDF and AES-GCM, under
-//! `infraternal_roster::ceremony::SIGNER_WRAP_LABEL`). The app opens the wrap at sign-in and
-//! holds the seed in page memory for the signed-in session (Q-U5KEY, `apps/tracer/src/
-//! roster-signer.ts`), so a sign-in never loads this WebAssembly. It makes a signer here only
-//! when something is signed, and frees it right after; a signature needs no further
-//! authentication within the session.
+//! The app makes the seed itself (`newSignerSeed` in `apps/tracer/src/roster-signer.ts`, Web
+//! Crypto random bytes) and it leaves the device only wrapped under a passkey's PRF output (the
+//! wrap is the app's job, with the platform's HKDF and AES-GCM, under
+//! `infraternal_roster::ceremony::SIGNER_WRAP_LABEL`). The app opens the wrap at sign-in and holds
+//! the seed in page memory for the signed-in session (Q-U5KEY), so a sign-in never loads this
+//! WebAssembly. It makes a signer here only when something is signed ([`wasm::TabSigner`], from
+//! the seed), and frees it right after; a signature needs no further authentication within the
+//! session. [`RosterSigner::generate`] makes a seed in Rust, for tests and native callers.
+//!
+//! Every copy of the seed this module holds is wiped when it is dropped: the signer's key
+//! (`infraternal_sig::SecretKey` wipes its seed), the admin key made for one signature, and the
+//! copy of the JavaScript bytes that the WebAssembly binding receives in linear memory
+//! (`TabSigner::new` takes it as an owned buffer and wipes it). Wiping is best effort, as
+//! anywhere in Rust: a move may leave a stale stack copy that the compiler does not clear. The
+//! JavaScript side wipes its own copies (`roster-signer.ts`, `auth.ts`).
 //!
 //! # Genesis
 //!
@@ -144,10 +152,14 @@ impl RosterSigner {
 }
 
 /// WebAssembly bindings for [`RosterSigner`]. Errors are plain strings.
+///
+/// Only what the web app uses is bound: the signer from a seed and the signed genesis. The app
+/// makes and wraps the seed itself, so there is no binding that returns a seed to JavaScript.
 #[cfg(target_arch = "wasm32")]
 pub mod wasm {
     use super::{RosterSigner, SECRET_KEY_BYTES};
     use wasm_bindgen::prelude::*;
+    use zeroize::Zeroizing;
 
     /// The tab's roster signer; see [`RosterSigner`].
     #[wasm_bindgen]
@@ -185,53 +197,21 @@ pub mod wasm {
         }
     }
 
-    /// A new random seed, returned once to be wrapped, with its signer.
-    #[wasm_bindgen]
-    pub struct TabNewSigner {
-        /// The seed, taken once by [`TabNewSigner::take_seed`].
-        seed: Option<zeroize::Zeroizing<[u8; SECRET_KEY_BYTES]>>,
-        /// The signer, taken once by [`TabNewSigner::take_signer`].
-        signer: Option<RosterSigner>,
-    }
-
-    #[wasm_bindgen]
-    impl TabNewSigner {
-        /// Make a new seed.
-        ///
-        /// # Errors
-        /// The platform random source failed.
-        #[wasm_bindgen(constructor)]
-        pub fn new() -> Result<Self, JsValue> {
-            let (seed, signer) =
-                RosterSigner::generate().map_err(|_| JsValue::from_str("random failed"))?;
-            Ok(Self {
-                seed: Some(seed),
-                signer: Some(signer),
-            })
-        }
-
-        /// The seed bytes, once; the caller wraps and then zeroes them.
-        #[must_use]
-        pub fn take_seed(&mut self) -> Option<Vec<u8>> {
-            self.seed.take().map(|seed| seed.to_vec())
-        }
-
-        /// The signer, once.
-        #[must_use]
-        pub fn take_signer(&mut self) -> Option<TabSigner> {
-            self.signer.take().map(TabSigner)
-        }
-    }
-
     #[wasm_bindgen]
     impl TabSigner {
         /// The signer for an unwrapped 64-byte seed.
         ///
+        /// The binding copies the JavaScript bytes into this module's memory; taking them as an
+        /// owned buffer lets that copy be wiped here, on every path, instead of being freed with
+        /// the seed still in it.
+        ///
         /// # Errors
         /// The seed is not 64 bytes.
         #[wasm_bindgen(constructor)]
-        pub fn new(seed: &[u8]) -> Result<Self, JsValue> {
+        pub fn new(seed: Vec<u8>) -> Result<Self, JsValue> {
+            let seed = Zeroizing::new(seed);
             let seed: &[u8; SECRET_KEY_BYTES] = seed
+                .as_slice()
                 .try_into()
                 .map_err(|_| JsValue::from_str("seed is not 64 bytes"))?;
             Ok(Self(RosterSigner::from_seed(seed)))

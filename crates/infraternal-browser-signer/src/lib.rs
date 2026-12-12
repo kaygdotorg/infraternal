@@ -3,8 +3,8 @@
 //! A deployment's roster starts with a genesis that its first admin signs on their own device, so
 //! the tab can make the person's key and sign with it with no other device's help (kayg,
 //! 2026-12-12). This crate holds that signer: the seed's composite key and the device side of the
-//! genesis ceremony ([`signer`]). The web app loads it through `packages/browser-signer`, only
-//! when the server says a genesis is needed.
+//! genesis ceremony ([`signer`]). The web app loads it through `packages/browser-signer`, only on
+//! the page that has just made the owner's account, when the server says a genesis is needed.
 //!
 //! # Two layouts
 //!
@@ -25,10 +25,10 @@
 //!   pub mod signer;
 //!   ```
 //!
-//!   `scripts/build-browser-peer-wasm` then exports `TabSigner`, `TabNewSigner` and
-//!   `TabGenesis` from the peer's module, and the web app imports them from
-//!   `packages/browser-peer` instead (one import in `apps/tracer/src/roster-genesis.on-demand.ts`).
-//!   Once merged for good, move the file into the peer and delete this crate.
+//!   `scripts/build-browser-peer-wasm` then exports `TabSigner` and `TabGenesis` from the
+//!   peer's module, and the web app imports them from `packages/browser-peer` instead (one
+//!   import in `apps/tracer/src/roster-genesis.on-demand.ts`). Once merged for good, move the
+//!   file into the peer and delete this crate.
 
 #![forbid(unsafe_code)]
 

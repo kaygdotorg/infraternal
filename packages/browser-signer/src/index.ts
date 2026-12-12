@@ -9,8 +9,8 @@
  * the signer. Whether the two stay apart or the signer folds back into the peer is the owner's
  * open packaging call (D-M4); the crate's docs say how to fold it in.
  *
- * Load it with {@link loadBrowserSignerWasm} before making a {@link TabSigner} or
- * {@link TabNewSigner}. The web app does that only on the page that has just made the owner's
+ * Load it with {@link loadBrowserSignerWasm} before making a {@link TabSigner} from the person's
+ * seed (the web app makes and wraps the seed itself, `apps/tracer/src/roster-signer.ts`). The web app does that only on the page that has just made the owner's
  * account, and only when the server says a genesis is needed
  * (`apps/tracer/src/roster-genesis.on-demand.ts`). The offline shell leaves the module out
  * (`apps/tracer/precache.ts`, `SIGNER_WASM`), so neither an ordinary sign-in nor the offline
@@ -23,7 +23,7 @@
 import initWasm, { type InitOutput } from "../vendor/infraternal_browser_signer";
 import wasmUrl from "../vendor/infraternal_browser_signer_bg.wasm" with { type: "file" };
 
-export { TabGenesis, TabNewSigner, TabSigner } from "../vendor/infraternal_browser_signer";
+export { TabGenesis, TabSigner } from "../vendor/infraternal_browser_signer";
 
 /** The module once loaded, shared by every caller; cleared after a failed load so the next call retries. */
 let loading: Promise<InitOutput> | undefined;

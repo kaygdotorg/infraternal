@@ -26,29 +26,6 @@ export class TabGenesis {
 }
 
 /**
- * A new random seed, returned once to be wrapped, with its signer.
- */
-export class TabNewSigner {
-    free(): void;
-    [Symbol.dispose](): void;
-    /**
-     * Make a new seed.
-     *
-     * # Errors
-     * The platform random source failed.
-     */
-    constructor();
-    /**
-     * The seed bytes, once; the caller wraps and then zeroes them.
-     */
-    take_seed(): Uint8Array | undefined;
-    /**
-     * The signer, once.
-     */
-    take_signer(): TabSigner | undefined;
-}
-
-/**
  * The tab's roster signer; see [`RosterSigner`].
  */
 export class TabSigner {

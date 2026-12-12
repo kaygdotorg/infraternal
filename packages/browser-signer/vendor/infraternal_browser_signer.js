@@ -12,11 +12,6 @@ export class TabGenesis {
     constructor() { throw new Error(PLACEHOLDER); }
 }
 
-/** Placeholder for a new seed and its signer; never made. */
-export class TabNewSigner {
-    constructor() { throw new Error(PLACEHOLDER); }
-}
-
 /** Placeholder for the roster signer; never made. */
 export class TabSigner {
     constructor() { throw new Error(PLACEHOLDER); }
