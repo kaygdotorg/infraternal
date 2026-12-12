@@ -23,6 +23,11 @@ use tower::ServiceExt;
 /// charge, the device lane, the join-link lane and the first-anchor routes (#897).
 const STRICT_ACTIONS: [&str; 4] = ["machine-join", "device-start", "link-wait", "anchor-answer"];
 
+/// The public Browser lane's budget per source and minute: the literal `30` that
+/// `source_admission` gives `AuthSourceLane::Browser`. Kept in step by hand; if the lane grows
+/// past it, the burst test below stops proving its point and must follow.
+const BROWSER_LANE_PER_MINUTE: usize = 30;
+
 /// A sign-in `device-start` body the handler accepts with 200, so a request that reached it
 /// would be told apart from the admission refusal.
 fn sign_in_start() -> Value {
@@ -128,8 +133,13 @@ fn only_escapes_in_auth_paths_count() {
 }
 
 /// Each encoded spelling of machine-join, device-start, link-wait and anchor-answer is
-/// refused with the admission's own code. None spends the source's device budget: after more
-/// encoded device-starts than that budget holds, the plain path still starts a sign-in.
+/// refused with the admission's own code, before any budget is charged.
+///
+/// Before the fix an encoded spelling missed the exact-path lanes and was charged to the
+/// public Browser lane. So the proof that the refusal comes first is on that lane: one source
+/// sends more encoded requests than the Browser lane holds, every one is still the 400 refusal
+/// (a charged request would turn 429 once the lane is spent), and a plain Browser-lane action
+/// from the same source is then still admitted.
 #[tokio::test]
 async fn encoded_strict_auth_paths_are_refused_before_any_handler() {
     let (app, _directory, _peer) = server().await;
@@ -144,18 +154,30 @@ async fn encoded_strict_auth_paths_are_refused_before_any_handler() {
             refused += 1;
         }
     }
-    // The device lane allows 10 a minute; twelve more encoded tries leave it untouched.
-    for _ in 0..12 {
+    // Top the burst up past the Browser lane's budget, whatever the spelling loop sent.
+    for _ in refused..=BROWSER_LANE_PER_MINUTE {
         let (status, body) = post(&app, "/auth/device%2Dstart", source, &sign_in_start()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["code"], AUTH_PATH_ENCODED);
         refused += 1;
     }
+    assert!(refused > BROWSER_LANE_PER_MINUTE, "{refused}");
+    // Without an Origin and cookie, `status` is charged to the Browser lane the encoded
+    // requests would have spent. Its handler refuses an anonymous caller in its own way; a
+    // 429 would mean the lane was spent.
+    let (status_seen, body) = post(&app, "/auth/status", source, &json!({})).await;
+    assert_ne!(
+        status_seen,
+        StatusCode::TOO_MANY_REQUESTS,
+        "plain status: {body}"
+    );
+    assert_ne!(body["code"], AUTH_PATH_ENCODED, "plain status: {body}");
+    // The plain device-start, on its own lane, still reaches its handler and starts a sign-in.
     let (status, started) = post(&app, "/auth/device-start", source, &sign_in_start()).await;
     assert_eq!(status, StatusCode::OK, "plain device-start: {started}");
     assert!(started["poll_token"].is_string(), "{started}");
     println!(
-        "JPCT encoded /auth/ paths: {refused} refused with {AUTH_PATH_ENCODED} across {} actions x 5 spellings; plain device-start then answered 200",
+        "JPCT encoded /auth/ paths: {refused} refused with {AUTH_PATH_ENCODED} from one source (Browser lane holds {BROWSER_LANE_PER_MINUTE}) across {} actions x 5 spellings; plain status then answered {status_seen}, plain device-start 200",
         STRICT_ACTIONS.len()
     );
 }
