@@ -31,7 +31,7 @@
  */
 import type { FieldType } from "../../../../../packages/ui/src/item-field-types";
 import { ago } from "../../canvas/updates/words";
-import type { UploadPlan, VaultModule, VaultSession } from "./secrets-module";
+import { FOREIGN_WRITE_KEY, type UploadPlan, type VaultModule, type VaultSession } from "./secrets-module";
 import { SecretsMessage, type Vault, type VaultField, type VaultItem, type VaultSource, type VaultSourceStatus } from "./secrets-source";
 import { RolledBack, StaleGeneration, uploadChunkSizes, type SecretsTransport, type StoredVault } from "./secrets-transport";
 import type { VaultPins } from "./secrets-pins";
@@ -100,17 +100,6 @@ function requestId(): string {
 
 /** The fields as the module takes them: id, name, type and value only. */
 const fieldsJson = (fields: readonly VaultField[]): string => JSON.stringify(fields.map(({ id, key, type, value }) => ({ id, key, type, value })));
-
-/**
- * The short form of a write key a head returned (lowercase hex SHA-256 of its raw bytes), to compare with the module's
- * own as a list entry is compared. A key that is not base64url gives "", which matches no key.
- */
-async function keyHash(writeKey: string): Promise<string> {
-  if (!/^[A-Za-z0-9_-]*$/.test(writeKey)) return "";
-  const raw = Uint8Array.from(atob(writeKey.replace(/-/g, "+").replace(/_/g, "/")), (char) => char.charCodeAt(0));
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", raw));
-  return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
 
 /** The key binding a wrap names (it is authenticated when the module opens the wrap), or "" when it names none. */
 export function bindingOf(wrapJson: string): string {
@@ -231,20 +220,20 @@ export function createVaultSource(options: VaultSourceOptions): LiveVaultSource 
   };
   /**
    * Opens (or reopens) one vault from its stored file and wrap, with the binding and the generation floor `fetched` read.
-   * The host's write key must be the one the vault key makes, else the vault was made or replaced without the key and stays
-   * closed. Resolves with the pin to record, or undefined when the vault stays closed.
+   * The module checks the write key the storing device reports (JU5 P2): any key but the one the vault key makes means the
+   * vault was made or replaced without the key, and it stays closed. Resolves with the pin to record, or undefined when the vault stays closed.
    */
   const open = (current: VaultSession, ref: ListedVault, fetched: Fetched): { binding: string; generation: number } | undefined => {
     const id = ref.vault_id;
     if ("problem" in fetched) { close(id, fetched.problem); return undefined; }
     if (fetched.stored.generation < fetched.pin.generation) { close(id, PROBLEMS.rolledBack); return undefined; }
     try {
-      current.openVault(id, ref.wrap!, fetched.stored.envelope, fetched.pin.binding, fetched.pin.generation);
-    } catch {
-      close(id, PROBLEMS.unreadable);
+      // No reported key is sent as "", which the module refuses like any key that is not the vault's own.
+      current.openVault(id, ref.wrap!, fetched.stored.envelope, fetched.pin.binding, fetched.pin.generation, ref.write_key ?? "");
+    } catch (error) {
+      close(id, error instanceof Error && error.message === FOREIGN_WRITE_KEY ? PROBLEMS.changedElsewhere : PROBLEMS.unreadable);
       return undefined;
     }
-    if (!ref.write_key_sha256 || ref.write_key_sha256 !== current.vaultWriteKeyHash(id)) { close(id, PROBLEMS.changedElsewhere); return undefined; }
     opened.add(id);
     closed.delete(id);
     const generation = current.vaultGeneration(id);
@@ -312,7 +301,7 @@ export function createVaultSource(options: VaultSourceOptions): LiveVaultSource 
     let fresh: ListedVault;
     try {
       const head = await transport.head(ref.host_id, ref.vault_id);
-      fresh = { ...ref, generation: head.generation, write_key_sha256: head.write_public_key === null ? null : await keyHash(head.write_public_key), wrap: head.wrap ?? ref.wrap };
+      fresh = { ...ref, generation: head.generation, write_key: head.write_public_key, wrap: head.wrap ?? ref.wrap };
     } catch { if (live(at)) close(ref.vault_id, PROBLEMS.unreachable); return; }
     if (!live(at)) return;
     const fetched = await fetchOne(fresh);
@@ -443,7 +432,7 @@ export function createVaultSource(options: VaultSourceOptions): LiveVaultSource 
           unlocked(at).vaultCommitted(id, envelope);
           opened.add(id);
           if (!recorded) close(id, PROBLEMS.unreadable);
-          const listed: ListedVault = { vault_id: id, host_id: host, generation: 1, wrap, write_key_sha256: plan.write_key_sha256 };
+          const listed: ListedVault = { vault_id: id, host_id: host, generation: 1, wrap, write_key: plan.write_key_sha256 };
           await list.added(listed);
           // Stored, but locked meanwhile: the next unlock lists it from the host; this page adds nothing to a locked list.
           unlocked(at);

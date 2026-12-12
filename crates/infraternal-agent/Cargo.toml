@@ -30,6 +30,8 @@ plugin-host-facts = ["dep:infraternal-plugin-host-facts"]
 mesh = ["dep:infraternal-plugin-mesh", "infraternal-plugin-mesh/mesh-dns", "infraternal-plugin-api/native-wire", "logs"]
 proxy = ["dep:infraternal-plugin-proxy", "dep:tracing"]
 credential-proxy = ["infraternal-plugin-mesh?/credential-proxy"]
+# Hosts encrypted vaults for their owner once the `secrets` role is switched on (#830, D404).
+secrets = ["dep:infraternal-plugin-secrets"]
 
 [dependencies]
 base16ct.workspace = true
@@ -39,6 +41,7 @@ infraternal-plugin-host-facts = { path = "../plugins/host-facts", version = "0.1
 infraternal-plugin-remote = { path = "../plugins/remote", version = "0.1.0", optional = true, default-features = false }
 bytes.workspace = true
 infraternal-plugin-proxy = { path = "../plugins/proxy", version = "0.1.0", optional = true }
+infraternal-plugin-secrets = { path = "../plugins/secrets", version = "0.1.0", optional = true, default-features = false, features = ["host"] }
 infraternal-protocol.workspace = true
 # Leg B's client side: the frame codec always, the QUIC dial runtime with `remote` (#580).
 infraternal-link.workspace = true
@@ -106,6 +109,9 @@ tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }
 infraternal-plugin-remote = { path = "../plugins/remote", version = "0.1.0", default-features = false, features = ["test-support"] }
 # The offline-limit override and receiver inspection hooks used by the agent's tests.
 infraternal-link = { workspace = true, features = ["test-support"] }
+# The Secrets host tests seal real vault envelopes and send them as a client would (#830).
+infraternal-plugin-secrets = { path = "../plugins/secrets", version = "0.1.0", default-features = false, features = ["test-support"] }
+base64.workspace = true
 
 # The root upgrade's real-host proof driver seals like the browser (#399).
 aws-lc-rs.workspace = true

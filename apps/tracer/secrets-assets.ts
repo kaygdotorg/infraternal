@@ -40,7 +40,7 @@ export const SECRETS_LOADER_PATH = /^secrets\/infraternal_secrets_wasm\.[0-9a-f]
  */
 const VAULT_CALL_SET: Record<Exclude<keyof VaultSession, "free">, true> = {
   lockState: true, unlockWithPasskey: true, lock: true, createVault: true, openVault: true, vaultItems: true, revealField: true,
-  addItem: true, replaceItem: true, vaultGeneration: true, sealVault: true, vaultWriteKeyHash: true,
+  addItem: true, replaceItem: true, vaultGeneration: true, sealVault: true,
   vaultSignUpload: true, vaultName: true, vaultCommitted: true, closeVault: true,
 };
 /** The names of {@link VAULT_CALL_SET}. */

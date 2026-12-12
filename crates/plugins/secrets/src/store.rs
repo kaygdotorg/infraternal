@@ -11,14 +11,31 @@
 //! file. Every write, stream commit and restore refuses a tombstoned id, so a
 //! relay that kept an old first file (and its proof) cannot bring a deleted
 //! vault back under the same id ([`SecretsNodeStore::tombstone_vault`]).
+//!
+//! A vault created with a write key ([`SecretsNodeStore::put_proven`], #830)
+//! keeps that composite ML-DSA-65 + Ed25519 public key beside its envelope
+//! (`<vault_id>.wkey`, the 1,984 raw key bytes, `0600`; D434). From then on
+//! only a write whose chained proof verified against that key changes the
+//! vault ([`ProvenWrite`]): the grant-only paths (`put_conditional`, write
+//! streams, backup restore) refuse such a vault. The key file is published
+//! before the first envelope; the envelope's rename is what makes the vault
+//! exist, so a crash between the two leaves an unused key that the next create
+//! replaces.
+//!
+//! A proven create also stores the vault's key wrap (`<vault_id>.wrap`,
+//! `0600`): the vault key sealed under the account key, ciphertext the node
+//! cannot open. Only a well-formed `VaultKeyWrap` of this vault and key is
+//! stored ([`valid_wrap`]). It is written with the write key,
+//! before the envelope, and lets a device list its vaults from the node alone.
 
 use crate::{
     auth::{TransferAction, TransferAuthError, TransferAuthority, TransferGrant},
     envelope::{EnvelopeError, VaultEnvelope, VaultId, validate_envelope_structure},
+    write_proof::{ChainCheck, WritePublicKey, digest_to_hex},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Read as _, Seek as _, SeekFrom, Write as _},
     path::{Path, PathBuf},
@@ -39,6 +56,62 @@ pub struct VaultHead {
     pub generation: u64,
     /// Lowercase hex SHA-256 of the stored ciphertext, if present.
     pub ciphertext_sha256: Option<String>,
+}
+
+/// Largest vault key wrap a create may store, in bytes, counted as the wrap
+/// JSON-encoded as one string, the way a vault listing carries it (#830). A
+/// real `VaultKeyWrap` is about 300; [`valid_wrap`] checks the shape too.
+pub const MAX_WRAP_BYTES: usize = 2048;
+
+/// Most vaults one host stores (#830, review P2-1). A create is checked only
+/// against the key its own chunk 0 brings, so without this bound anyone who can
+/// reach the owner calls could fill the host with vaults.
+///
+/// A fail-closed default pending kayg's call on the real number (and on an
+/// account signature for creates, which is the owner's question, not built).
+pub const MAX_VAULTS_PER_HOST: usize = 1024;
+
+/// Most bytes one host stores across its live vaults' files: each envelope,
+/// `.wkey` and `.wrap` (#830, review P2-1). A fail-closed default pending
+/// kayg's call, like [`MAX_VAULTS_PER_HOST`].
+pub const MAX_STORED_BYTES_PER_HOST: u64 = 512 * 1024 * 1024;
+
+/// The storage limits one store enforces. Hosts use [`StorageLimits::default`],
+/// which is [`MAX_VAULTS_PER_HOST`] and [`MAX_STORED_BYTES_PER_HOST`]; tests
+/// build stores with small limits so they can reach them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StorageLimits {
+    /// Most live vaults.
+    pub(crate) vaults: usize,
+    /// Most bytes across the live vaults' files.
+    pub(crate) bytes: u64,
+}
+
+impl Default for StorageLimits {
+    /// The per-host defaults.
+    fn default() -> Self {
+        Self {
+            vaults: MAX_VAULTS_PER_HOST,
+            bytes: MAX_STORED_BYTES_PER_HOST,
+        }
+    }
+}
+
+/// One stored vault as [`SecretsNodeStore::stored_vault`] reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredVault {
+    /// Opaque vault identifier.
+    pub vault_id: VaultId,
+    /// Committed generation.
+    pub generation: u64,
+    /// Lowercase hex SHA-256 of the stored ciphertext.
+    pub ciphertext_sha256: String,
+    /// Stored envelope size in bytes.
+    pub size_bytes: u64,
+    /// The vault's write key, when it was created with one.
+    pub write_public_key: Option<WritePublicKey>,
+    /// The vault's key wrap (UTF-8 JSON, ciphertext), when its create stored one.
+    pub wrap: Option<String>,
 }
 
 /// Receipt returned after a conditional write succeeds on a Secrets node.
@@ -118,6 +191,77 @@ pub enum StorageError {
     /// The vault was deleted on this node. Its id stays used, so it can never be created again.
     #[error("vault was deleted on this secrets node")]
     Deleted,
+    /// A write proof is missing, does not verify, or tries to replace a vault's
+    /// write key; or a grant-only write reached a vault that has a write key.
+    #[error("vault write proof refused")]
+    ProofRefused,
+}
+
+/// A vault write whose proof held and whose every chunk followed it (#830, D434): what
+/// [`SecretsNodeStore::put_proven`] commits.
+///
+/// The proof is one composite ML-DSA-65 + Ed25519 signature, checked on chunk 0 before anything
+/// was staged ([`ChainCheck::start`]); every later chunk was checked against the link the chunk
+/// before it carried. This value exists only for a chain that also finished: every byte arrived
+/// and the last link was the terminator for this file and `wrap` ([`Self::from_chain`]). So the
+/// store does not verify the signature again; it re-checks under its write lock that the key the
+/// proof verified against is still the vault's key, and that the envelope carries the digest the
+/// proof signed.
+#[derive(Debug)]
+pub struct ProvenWrite {
+    /// The key the proof verified against: the one sent on chunk 0 of a create, else the stored one.
+    key: WritePublicKey,
+    /// True when chunk 0 sent the key: a create, or the same create sent again after a lost reply.
+    create: bool,
+    /// The vault key wrap the final chunk carried (UTF-8 JSON, at most [`MAX_WRAP_BYTES`]); a
+    /// create's only.
+    wrap: Option<String>,
+    /// The ciphertext digest the proof signed.
+    ciphertext_sha256: [u8; 32],
+    /// SHA-256 of the exact bytes the proof signed, which names this write in a save receipt.
+    write_digest: [u8; 32],
+}
+
+impl ProvenWrite {
+    /// The proven write of a chain the caller checked chunk by chunk from a proof made with `key`.
+    /// `create` says whether chunk 0 sent `key` (rather than the host taking its stored one) and
+    /// `wrap` is what the final chunk carried.
+    ///
+    /// The caller must have started `chain` with this same `key`: the pair is what the proof
+    /// verified, and this type only carries it to the commit.
+    ///
+    /// # Errors
+    /// [`StorageError::ProofRefused`] when the chain is not finished: bytes are missing, or the
+    /// last link is not the terminator for this file length, chunk count and `wrap`.
+    pub fn from_chain(
+        chain: &ChainCheck,
+        key: WritePublicKey,
+        create: bool,
+        wrap: Option<String>,
+    ) -> Result<Self, StorageError> {
+        chain
+            .finish(wrap.as_deref().map(str::as_bytes))
+            .map_err(|_| StorageError::ProofRefused)?;
+        Ok(Self {
+            key,
+            create,
+            wrap,
+            ciphertext_sha256: *chain.ciphertext_sha256(),
+            write_digest: *chain.write_digest(),
+        })
+    }
+
+    /// The key the proof verified against.
+    #[must_use]
+    pub const fn key(&self) -> &WritePublicKey {
+        &self.key
+    }
+
+    /// SHA-256 of the exact bytes the proof signed (`write_digest`, U5 contract §5).
+    #[must_use]
+    pub const fn write_digest(&self) -> &[u8; 32] {
+        &self.write_digest
+    }
 }
 
 /// Explicit ciphertext-only vault store for a single infraternal node.
@@ -193,6 +337,8 @@ struct StoreInner {
     authority: TransferAuthority,
     role_enabled: AtomicBool,
     write_lock: Mutex<()>,
+    /// How many vaults and bytes this host stores at most ([`SecretsNodeStore::admit`]).
+    limits: StorageLimits,
     /// Small `(generation, FileIdentity)` cache keyed by `vault_id` so `get_chunk_slice` is O(1) I/O per chunk.
     meta_cache: Mutex<HashMap<String, (u64, FileIdentity)>>,
     /// Count of metadata cache misses (for verifying linear chunked read behaviour in tests).
@@ -220,6 +366,17 @@ impl SecretsNodeStore {
         root_dir: PathBuf,
         authority: TransferAuthority,
     ) -> Self {
+        Self::with_limits(node_id, root_dir, authority, StorageLimits::default())
+    }
+
+    /// Like [`Self::new`], with storage limits other than the per-host
+    /// defaults. Tests use it to reach the limits with a few small vaults.
+    pub(crate) fn with_limits(
+        node_id: impl Into<String>,
+        root_dir: PathBuf,
+        authority: TransferAuthority,
+        limits: StorageLimits,
+    ) -> Self {
         Self {
             inner: Arc::new(StoreInner {
                 node_id: node_id.into(),
@@ -227,6 +384,7 @@ impl SecretsNodeStore {
                 authority,
                 role_enabled: AtomicBool::new(false),
                 write_lock: Mutex::new(()),
+                limits,
                 meta_cache: Mutex::new(HashMap::new()),
                 meta_cache_misses: AtomicU64::new(0),
                 staging: Mutex::new(crate::stream::StagingRegistry::default()),
@@ -282,7 +440,10 @@ impl SecretsNodeStore {
 
     /// Removes the temp files a crash left behind: stream staging files
     /// (`.stream.*.tmp`) no active stream owns, and conditional-write files
-    /// (`.vault_*.tmp`).
+    /// (`.vault_*.tmp`). Also removes a vault's `.wkey` and `.wrap` when no
+    /// envelope sits beside them: what a create leaves when its envelope write
+    /// or folder flush fails. Holding `write_lock` is what makes that safe, as
+    /// a create writes its side files and its envelope under that lock.
     ///
     /// Runs when the `secrets` role is enabled. The caller holds `write_lock`, so
     /// no conditional write is in flight.
@@ -306,6 +467,17 @@ impl SecretsNodeStore {
                 && !active_paths.contains(&path)
             {
                 // A file that cannot be removed now is retried at the next enable.
+                let _ = fs::remove_file(&path);
+            } else if let Some(id) = name
+                .strip_suffix(".wkey")
+                .or_else(|| name.strip_suffix(".wrap"))
+                && VaultId::parse(id).is_ok()
+                && matches!(
+                    fs::symlink_metadata(self.inner.root_dir.join(format!("{id}.env.json"))),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound
+                )
+            {
+                // A side file with no envelope: a failed create's leftover.
                 let _ = fs::remove_file(&path);
             }
         }
@@ -334,6 +506,165 @@ impl SecretsNodeStore {
             }
         }
         Ok(count)
+    }
+
+    /// Lists the IDs of stored vaults after `after`, in vault ID order.
+    ///
+    /// Only file names that are canonical vault IDs count, and a vault with a
+    /// tombstone never does (the file beside it is what a crash inside
+    /// [`Self::tombstone_vault`] left). The caller checks the role and its own
+    /// authority first, and pages through the result.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::RoleDisabled`] or [`StorageError::Io`].
+    pub fn list_vault_ids(&self, after: Option<&VaultId>) -> Result<Vec<VaultId>, StorageError> {
+        self.require_role()?;
+        let mut ids = Vec::new();
+        match fs::read_dir(&self.inner.root_dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    if let Some(id) = entry
+                        .file_name()
+                        .to_str()
+                        .filter(|name| self.live_envelope_name(name))
+                        .and_then(|name| name.strip_suffix(".env.json"))
+                        .and_then(|id| VaultId::parse(id).ok())
+                    {
+                        ids.push(id);
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(StorageError::Io(err)),
+        }
+        ids.retain(|id| after.is_none_or(|after| id > after));
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// What the node keeps for `vault_id`: generation, digest, size, write key
+    /// and wrap, all from one committed state (see [`Self::snapshot`]).
+    /// `None` when the vault does not exist. Nothing inside the ciphertext is
+    /// read.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::RoleDisabled`], [`StorageError::Deleted`] (so a
+    /// deleted vault's key and wrap are never served, even when a crash left
+    /// them on disk), [`StorageError::LockPoisoned`] or [`StorageError::Io`].
+    pub fn stored_vault(&self, vault_id: &VaultId) -> Result<Option<StoredVault>, StorageError> {
+        self.require_role()?;
+        self.snapshot(vault_id)
+    }
+
+    /// Like [`Self::stored_vault`], after verifying a read `grant`: what an
+    /// owner's head of one vault answers. One snapshot, so a reply can never
+    /// pair "no vault yet" with the key and wrap of a create that landed
+    /// between two reads, nor one generation with another's size.
+    ///
+    /// # Errors
+    /// As [`Self::head`], plus [`StorageError::LockPoisoned`].
+    pub fn head_stored(
+        &self,
+        grant: &TransferGrant,
+        vault_id: &VaultId,
+        now_unix_secs: i64,
+    ) -> Result<Option<StoredVault>, StorageError> {
+        self.require_role()?;
+        self.inner.authority.verify(
+            grant,
+            &self.inner.node_id,
+            vault_id,
+            TransferAction::Read,
+            None,
+            now_unix_secs,
+        )?;
+        self.snapshot(vault_id)
+    }
+
+    /// Reads a vault's envelope, write key and wrap as one committed state.
+    ///
+    /// Holds `write_lock`, which every commit holds from its first side file
+    /// to its envelope rename, so no write lands between the three reads. The
+    /// envelope file is read once: its size is the length of those bytes, not
+    /// a second `stat` that could see the next generation's file.
+    fn snapshot(&self, vault_id: &VaultId) -> Result<Option<StoredVault>, StorageError> {
+        let _guard = self
+            .inner
+            .write_lock
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        self.require_role()?;
+        self.refuse_deleted(vault_id)?;
+        let bytes = match read_envelope_file(&self.envelope_path(vault_id)) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(StorageError::Io(err)),
+        };
+        let envelope = parse_stored_envelope(vault_id, &bytes)?;
+        Ok(Some(StoredVault {
+            vault_id: vault_id.clone(),
+            generation: envelope.generation,
+            ciphertext_sha256: envelope.ciphertext_sha256,
+            size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            write_public_key: self.read_write_key(vault_id)?,
+            wrap: self.read_wrap(vault_id)?,
+        }))
+    }
+
+    /// What chunk 0 of an owner upload needs to know about `vault_id` before it
+    /// stages anything: `None` when the vault does not exist, else its committed
+    /// generation and its stored write key (`None` for a vault without one).
+    ///
+    /// The generation comes from the same `(generation, FileIdentity)` cache the
+    /// chunked reads use, so a start on a vault whose file has not changed costs
+    /// an open and an `fstat`; a cache miss reads the file once (bounded) and
+    /// fills the cache. It takes no lock: the commit checks the generation and
+    /// the key again under `write_lock`, so a race here can only refuse early,
+    /// never let a write through.
+    ///
+    /// # Errors
+    /// [`StorageError::RoleDisabled`], [`StorageError::Deleted`] for a
+    /// tombstoned vault, or [`StorageError::Io`].
+    pub(crate) fn upload_start_head(
+        &self,
+        vault_id: &VaultId,
+    ) -> Result<Option<(u64, Option<WritePublicKey>)>, StorageError> {
+        self.require_role()?;
+        self.refuse_deleted(vault_id)?;
+        let mut file = match open_vault_file(&self.envelope_path(vault_id)) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(StorageError::Io(err)),
+        };
+        let file_id = FileIdentity::from_metadata(&file.metadata()?);
+        let cached = self.inner.meta_cache.lock().ok().and_then(|cache| {
+            cache
+                .get(vault_id.as_str())
+                .copied()
+                .filter(|&(_, cached_id)| cached_id == file_id)
+                .map(|(generation, _)| generation)
+        });
+        let generation = if let Some(generation) = cached {
+            generation
+        } else {
+            // A miss reads the whole envelope, like the chunk-read path, so it counts the same way.
+            self.inner.meta_cache_misses.fetch_add(1, Ordering::AcqRel);
+            let limit = crate::plugin::MAX_SERIALIZED_ENVELOPE_BYTES;
+            let mut bytes = Vec::new();
+            (&mut file)
+                .take(len_u64(limit).saturating_add(1))
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > limit {
+                return Err(StorageError::Io(damaged_vault_file()));
+            }
+            let generation = parse_stored_envelope(vault_id, &bytes)?.generation;
+            if let Ok(mut cache) = self.inner.meta_cache.lock() {
+                cache.insert(vault_id.as_str().to_owned(), (generation, file_id));
+            }
+            generation
+        };
+        Ok(Some((generation, self.read_write_key(vault_id)?)))
     }
 
     /// Returns metadata (`generation` and `ciphertext_sha256`) for `vault_id` after verifying `grant`.
@@ -435,7 +766,8 @@ impl SecretsNodeStore {
         )?;
         self.refuse_deleted(vault_id)?;
         let path = self.envelope_path(vault_id);
-        let mut file = match File::open(&path) {
+        // As every envelope read: no link followed, no FIFO blocks (P2-a).
+        let mut file = match open_vault_file(&path) {
             Ok(f) => f,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 return Err(StorageError::NotFound);
@@ -546,6 +878,65 @@ impl SecretsNodeStore {
         envelope: &VaultEnvelope,
         now_unix_secs: i64,
     ) -> Result<WriteReceipt, StorageError> {
+        self.commit_envelope(grant, expected_generation, envelope, None, now_unix_secs)
+    }
+
+    /// Like [`Self::put_conditional`], for a write whose chained proof held ([`ProvenWrite`], #830).
+    ///
+    /// Checks, in order and all before anything is written: the grant; the
+    /// envelope's structure, which includes that `ciphertext_sha256` is the
+    /// SHA-256 of the decoded ciphertext ([`validate_envelope_structure`]);
+    /// `generation == expected_generation + 1`, the vault ID and the request
+    /// ID; then, under the write lock, that the envelope's digest is the one
+    /// the proof signed and the key rules. A create (no vault yet) stores the
+    /// key it sent and its wrap. Any later write must not have sent a key (a
+    /// key is never replaced), and the key its proof verified against must
+    /// still be the stored one. Only then is the generation compared, so a
+    /// stale write with a good proof is still refused.
+    ///
+    /// # Errors
+    /// As [`Self::put_conditional`], plus [`StorageError::ProofRefused`].
+    pub fn put_proven(
+        &self,
+        grant: &TransferGrant,
+        expected_generation: u64,
+        envelope: &VaultEnvelope,
+        proof: &ProvenWrite,
+        now_unix_secs: i64,
+    ) -> Result<WriteReceipt, StorageError> {
+        self.commit_envelope(
+            grant,
+            expected_generation,
+            envelope,
+            Some(proof),
+            now_unix_secs,
+        )
+    }
+
+    /// The write key stored with `vault_id`, if the vault exists and has one.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::RoleDisabled`], [`StorageError::Deleted`] or
+    /// [`StorageError::Io`].
+    pub fn write_key(&self, vault_id: &VaultId) -> Result<Option<WritePublicKey>, StorageError> {
+        self.require_role()?;
+        self.refuse_deleted(vault_id)?;
+        if !self.envelope_path(vault_id).exists() {
+            return Ok(None);
+        }
+        self.read_write_key(vault_id)
+    }
+
+    /// Shared body of [`Self::put_conditional`] (`proof` is `None`) and
+    /// [`Self::put_proven`].
+    fn commit_envelope(
+        &self,
+        grant: &TransferGrant,
+        expected_generation: u64,
+        envelope: &VaultEnvelope,
+        proof: Option<&ProvenWrite>,
+        now_unix_secs: i64,
+    ) -> Result<WriteReceipt, StorageError> {
         self.require_role()?;
         self.inner.authority.verify(
             grant,
@@ -574,6 +965,27 @@ impl SecretsNodeStore {
 
         let current = self.read_stored_envelope(&envelope.vault_id)?;
         let current_generation = current.as_ref().map_or(0, |env| env.generation);
+        let stored_key = match &current {
+            Some(_) => self.read_write_key(&envelope.vault_id)?,
+            None => None,
+        };
+        // A grant-only create next to an interrupted proven create's key files
+        // would publish a vault those files then vouch for. Refused before the
+        // limits are checked, so nothing is written (#830).
+        if proof.is_none() && current.is_none() && self.has_side_files(&envelope.vault_id)? {
+            return Err(StorageError::ProofRefused);
+        }
+        // Only a create sent again compares wraps; it carries the key, as a create does.
+        let stored_wrap = match (&current, proof.is_some_and(|proof| proof.create)) {
+            (Some(_), true) => self.read_wrap(&envelope.vault_id)?,
+            _ => None,
+        };
+        let new_vault = check_write_key(
+            envelope,
+            proof,
+            current.as_ref(),
+            (stored_key, stored_wrap.as_deref()),
+        )?;
 
         if let Some(existing) = &current
             && existing == envelope
@@ -594,7 +1006,30 @@ impl SecretsNodeStore {
             });
         }
 
-        let durable = self.write_envelope_atomic(envelope)?;
+        let serialized = serialize_envelope(envelope)?;
+        let side_bytes = match &new_vault {
+            Some(NewVaultKey { key, wrap }) => len_u64(wrap.len())
+                .checked_add(len_u64(key.as_bytes().len()))
+                .ok_or_else(storage_full)?,
+            None => self.side_file_bytes(&envelope.vault_id)?,
+        };
+        let planned_bytes = len_u64(serialized.len())
+            .checked_add(side_bytes)
+            .ok_or_else(storage_full)?;
+        // Before any file of this write exists, so a refusal leaves nothing behind.
+        self.admit(&[(&envelope.vault_id, planned_bytes)])?;
+
+        if let Some(NewVaultKey { key, wrap }) = new_vault {
+            // A create: the key and its checked wrap come as one value.
+            self.write_side_file_atomic(&envelope.vault_id, "wrap", wrap.as_bytes())?;
+            self.write_side_file_atomic(&envelope.vault_id, "wkey", key.as_bytes())?;
+            // Both renames must be on disk before the envelope's rename can be: a power
+            // loss must never leave a vault that exists without its write key, which
+            // the grant-only paths would then treat as a vault anyone with a grant may
+            // change. A failed flush fails the create before the vault exists.
+            self.flush_dir(&self.inner.root_dir)?;
+        }
+        let durable = self.write_serialized_atomic(envelope, &serialized)?;
         Ok(WriteReceipt {
             vault_id: envelope.vault_id.clone(),
             generation: envelope.generation,
@@ -628,7 +1063,7 @@ impl SecretsNodeStore {
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| self.live_envelope_name(name))
                 {
-                    let bytes = fs::read(&path)?;
+                    let bytes = read_envelope_file(&path)?;
                     let env: VaultEnvelope = serde_json::from_slice(&bytes)
                         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
                     validate_envelope_structure(&env)?;
@@ -685,6 +1120,10 @@ impl SecretsNodeStore {
             // A backup taken before a delete must not bring the vault back.
             self.refuse_deleted(&env.vault_id)?;
             if let Some(existing) = self.read_stored_envelope(&env.vault_id)? {
+                // A bundle carries no write proofs, so it never changes a proven vault.
+                if self.read_write_key(&env.vault_id)?.is_some() && existing != *env {
+                    return Err(StorageError::ProofRefused);
+                }
                 if existing.generation > env.generation {
                     return Err(StorageError::StaleGeneration {
                         current: existing.generation,
@@ -699,9 +1138,23 @@ impl SecretsNodeStore {
                         current: existing.generation,
                     });
                 }
+            } else if self.has_side_files(&env.vault_id)? {
+                // A bundle never creates a vault beside an interrupted proven
+                // create's key files; refused here, so no vault of it is written.
+                return Err(StorageError::ProofRefused);
             }
             to_write.push(env);
         }
+
+        // The bundle's vaults as they will be, against the limits, before any is written.
+        let mut planned = Vec::with_capacity(to_write.len());
+        for env in &to_write {
+            let bytes = serialized_len(env)?
+                .checked_add(self.side_file_bytes(&env.vault_id)?)
+                .ok_or_else(storage_full)?;
+            planned.push((&env.vault_id, bytes));
+        }
+        self.admit(&planned)?;
 
         // Phase 2: commit only after all bundle entries passed validation.
         let mut unconfirmed_vaults = 0usize;
@@ -725,8 +1178,8 @@ impl SecretsNodeStore {
         })
     }
 
-    /// Deletes `vault_id` from this node for good: a tombstone is written and flushed first, then the vault's file is
-    /// removed. From then on every write, stream commit and restore of this id fails with [`StorageError::Deleted`],
+    /// Deletes `vault_id` from this node for good: a tombstone is written and flushed first, then the vault's file, its
+    /// write key (`.wkey`) and its key wrap (`.wrap`) are removed. From then on every write, stream commit and restore of this id fails with [`StorageError::Deleted`],
     /// and reads say so too. Deleting a deleted (or never stored) id again is fine and only makes sure of the tombstone.
     ///
     /// This is the storage half of a delete. It does not authorise anything: the delete action that calls it must first
@@ -757,16 +1210,108 @@ impl SecretsNodeStore {
         }
         // The tombstone must be on disk before the file goes, or a crash could leave neither.
         self.flush_dir(&self.inner.root_dir)?;
-        match fs::remove_file(self.envelope_path(vault_id)) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
+        // The vault's file, then its write key and key wrap: with the tombstone on disk none of them is served any more
+        // (`refuse_deleted`), so the order among them does not matter, and a crash in between only leaves files a
+        // retried delete removes.
+        for path in [
+            self.envelope_path(vault_id),
+            self.write_key_path(vault_id),
+            self.wrap_path(vault_id),
+        ] {
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
         }
         if let Ok(mut cache) = self.inner.meta_cache.lock() {
             cache.remove(vault_id.as_str());
         }
         self.flush_dir(&self.inner.root_dir)?;
         Ok(())
+    }
+
+    /// Refuses a write that would leave this host over its [`StorageLimits`].
+    ///
+    /// `planned` names every vault the write leaves in place, with the bytes
+    /// its files (envelope, `.wkey`, `.wrap`) will hold afterwards. Every other
+    /// live vault is counted from disk as it is now, so a write to an existing
+    /// vault is measured by its new size, not added on top of its old one, and
+    /// a deleted vault's envelope (tombstone beside it) counts for nothing.
+    /// Every `.wkey` and `.wrap` not named in `planned` counts toward the byte
+    /// limit, even one with no envelope beside it (fail closed); the sweep at
+    /// role enable removes those ([`Self::sweep_orphaned_temps`]).
+    ///
+    /// The caller holds `write_lock` and calls this before it writes any file,
+    /// so a refusal changes nothing on disk. Cost: one directory listing plus
+    /// up to three `stat` calls per live vault; no vault file is opened.
+    ///
+    /// # Errors
+    /// The generic [`storage_full`] refusal when either limit would be passed
+    /// (or a byte count does not fit in a `u64`), or the I/O error of the scan.
+    fn admit(&self, planned: &[(&VaultId, u64)]) -> Result<(), StorageError> {
+        let skip: HashSet<&str> = planned.iter().map(|(id, _)| id.as_str()).collect();
+        let mut vaults = planned.len();
+        let mut bytes = planned
+            .iter()
+            .try_fold(0u64, |sum, (_, len)| sum.checked_add(*len))
+            .ok_or_else(storage_full)?;
+        let names: HashSet<String> = match fs::read_dir(&self.inner.root_dir) {
+            Ok(entries) => {
+                let mut names = HashSet::new();
+                for entry in entries {
+                    if let Ok(name) = entry?.file_name().into_string() {
+                        names.insert(name);
+                    }
+                }
+                names
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => HashSet::new(),
+            Err(err) => return Err(err.into()),
+        };
+        for name in &names {
+            let (id, envelope) = if let Some(id) = name.strip_suffix(".env.json") {
+                (id, true)
+            } else if let Some(id) = name
+                .strip_suffix(".wkey")
+                .or_else(|| name.strip_suffix(".wrap"))
+            {
+                (id, false)
+            } else {
+                continue;
+            };
+            if skip.contains(id) {
+                continue;
+            }
+            if envelope {
+                if names.contains(&format!("{id}.deleted")) {
+                    continue;
+                }
+                vaults += 1;
+            }
+            // Every `.wkey` and `.wrap` counts, with or without an envelope beside
+            // it: a create whose envelope write failed leaves its side files, and
+            // not counting them would let failed creates fill the disk.
+            bytes = bytes
+                .checked_add(file_len(&self.inner.root_dir.join(name))?)
+                .ok_or_else(storage_full)?;
+        }
+        if vaults > self.inner.limits.vaults {
+            return Err(storage_full());
+        }
+        if bytes > self.inner.limits.bytes {
+            return Err(storage_full());
+        }
+        Ok(())
+    }
+
+    /// Bytes in `vault_id`'s `.wkey` and `.wrap` as they are on disk now
+    /// (`0` for a file that does not exist): what a write that keeps them
+    /// counts toward [`StorageLimits::bytes`].
+    fn side_file_bytes(&self, vault_id: &VaultId) -> Result<u64, StorageError> {
+        file_len(&self.write_key_path(vault_id))?
+            .checked_add(file_len(&self.wrap_path(vault_id))?)
+            .ok_or_else(storage_full)
     }
 
     /// Returns the filesystem path of `vault_id`'s tombstone (see [`Self::tombstone_vault`]).
@@ -824,6 +1369,9 @@ impl SecretsNodeStore {
     }
 
     /// Opens a snapshot-isolated file handle for `vault_id` and returns `(file, generation, total_bytes)`.
+    ///
+    /// Refuses a tombstoned vault (`Deleted`) after the grant check, as every
+    /// other read does.
     pub(crate) fn open_verified_snapshot(
         &self,
         grant: &TransferGrant,
@@ -839,8 +1387,12 @@ impl SecretsNodeStore {
             None,
             now_unix_secs,
         )?;
+        // A tombstoned vault is never served, even if a crash left its file
+        // beside the tombstone (D495; Neon re-review P2-b).
+        self.refuse_deleted(vault_id)?;
         let path = self.envelope_path(vault_id);
-        let mut file = match File::open(&path) {
+        // As every envelope read: no link followed, no FIFO blocks (P2-a).
+        let mut file = match open_vault_file(&path) {
             Ok(f) => f,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 return Err(StorageError::NotFound);
@@ -911,6 +1463,20 @@ impl SecretsNodeStore {
 
         let current = self.read_stored_envelope(&envelope.vault_id)?;
         let current_generation = current.as_ref().map_or(0, |env| env.generation);
+        // Streams carry no write proof, so they never change a proven vault.
+        if current.is_some() && self.read_write_key(&envelope.vault_id)?.is_some() {
+            let _ = fs::remove_file(tmp_path);
+            return Err(StorageError::ProofRefused);
+        }
+        // Nor do they create one beside an interrupted proven create's key files.
+        let orphaned = current.is_none()
+            && self.has_side_files(&envelope.vault_id).inspect_err(|_| {
+                let _ = fs::remove_file(tmp_path);
+            })?;
+        if orphaned {
+            let _ = fs::remove_file(tmp_path);
+            return Err(StorageError::ProofRefused);
+        }
 
         if let Some(existing) = &current
             && existing == envelope
@@ -933,9 +1499,21 @@ impl SecretsNodeStore {
             });
         }
 
-        let committed_id = fs::metadata(tmp_path)
-            .ok()
-            .map(|meta| FileIdentity::from_metadata(&meta));
+        let committed_meta = fs::metadata(tmp_path).ok();
+        let admitted = committed_meta
+            .as_ref()
+            .ok_or_else(storage_full)
+            .and_then(|meta| {
+                meta.len()
+                    .checked_add(self.side_file_bytes(&envelope.vault_id)?)
+                    .ok_or_else(storage_full)
+            })
+            .and_then(|bytes| self.admit(&[(&envelope.vault_id, bytes)]));
+        if let Err(refused) = admitted {
+            let _ = fs::remove_file(tmp_path);
+            return Err(refused);
+        }
+        let committed_id = committed_meta.map(|meta| FileIdentity::from_metadata(&meta));
         let durable = self.publish(tmp_path, envelope, committed_id)?;
         Ok(WriteReceipt {
             vault_id: envelope.vault_id.clone(),
@@ -1028,6 +1606,109 @@ impl SecretsNodeStore {
         sync_dir(path)
     }
 
+    /// Path of the write key file kept beside `vault_id`'s envelope.
+    fn write_key_path(&self, vault_id: &VaultId) -> PathBuf {
+        self.inner
+            .root_dir
+            .join(format!("{}.wkey", vault_id.as_str()))
+    }
+
+    /// Reads `vault_id`'s write key file; `None` when there is none.
+    fn read_write_key(&self, vault_id: &VaultId) -> Result<Option<WritePublicKey>, StorageError> {
+        let damaged = || io::Error::new(io::ErrorKind::InvalidData, "damaged vault write key");
+        match read_side_file(
+            &self.write_key_path(vault_id),
+            infraternal_sig::PUBLIC_KEY_BYTES,
+        ) {
+            Ok(bytes) => {
+                // Exactly one composite key (D434); a key of any other length, or one whose
+                // Ed25519 half is weak, is damage, never a key to check proofs with.
+                let bytes: Box<[u8; infraternal_sig::PUBLIC_KEY_BYTES]> =
+                    bytes.into_boxed_slice().try_into().map_err(|_| damaged())?;
+                let key = WritePublicKey::from_bytes(bytes).map_err(|_| damaged())?;
+                Ok(Some(key))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(StorageError::Io(err)),
+        }
+    }
+
+    /// Whether `vault_id` has a `.wkey` or a `.wrap` on disk, of any kind (a
+    /// link or a damaged file counts too; nothing is opened or followed).
+    ///
+    /// Called with `write_lock` held and no envelope stored: such files are
+    /// what a proven create left when its envelope never landed (it writes the
+    /// wrap, then the key, then the envelope). A write without a proof must not
+    /// create the vault beside them, or the vault would count as proven under
+    /// that create's key. Only that create sent again, or the sweep at the
+    /// next role enable, clears them (#830, D491).
+    ///
+    /// # Errors
+    /// [`StorageError::Io`] when a name cannot be checked; unsure refuses.
+    fn has_side_files(&self, vault_id: &VaultId) -> Result<bool, StorageError> {
+        for path in [self.write_key_path(vault_id), self.wrap_path(vault_id)] {
+            match fs::symlink_metadata(path) {
+                Ok(_) => return Ok(true),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(StorageError::Io(err)),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Path of the key wrap file kept beside `vault_id`'s envelope.
+    fn wrap_path(&self, vault_id: &VaultId) -> PathBuf {
+        self.inner
+            .root_dir
+            .join(format!("{}.wrap", vault_id.as_str()))
+    }
+
+    /// Reads `vault_id`'s key wrap; `None` when there is none.
+    fn read_wrap(&self, vault_id: &VaultId) -> Result<Option<String>, StorageError> {
+        match read_side_file(&self.wrap_path(vault_id), MAX_WRAP_BYTES) {
+            Ok(bytes) => String::from_utf8(bytes).map(Some).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "damaged vault wrap").into()
+            }),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(StorageError::Io(err)),
+        }
+    }
+
+    /// Publishes `bytes` as `<vault_id>.<suffix>` beside the envelope: `0600`
+    /// temp file, flush, rename.
+    ///
+    /// Replaces only a file left by a create that never committed its
+    /// envelope; the caller holds `write_lock` and has seen no envelope.
+    fn write_side_file_atomic(
+        &self,
+        vault_id: &VaultId,
+        suffix_name: &str,
+        bytes: &[u8],
+    ) -> Result<(), StorageError> {
+        self.ensure_vault_dir()?;
+        let suffix = crate::os_random::hex::<8>().map_err(|_| {
+            StorageError::Io(io::Error::other("no random bytes for a temporary name"))
+        })?;
+        let tmp_path = self
+            .inner
+            .root_dir
+            .join(format!(".{}.{suffix_name}.{suffix}.tmp", vault_id.as_str()));
+        let target = self
+            .inner
+            .root_dir
+            .join(format!("{}.{suffix_name}", vault_id.as_str()));
+        let mut file = create_private_file(&tmp_path)?;
+        let written = file
+            .write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| fs::rename(&tmp_path, target));
+        if let Err(err) = written {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(StorageError::Io(err));
+        }
+        Ok(())
+    }
+
     /// Fails with [`StorageError::RoleDisabled`] unless this node has the `secrets` role enabled.
     fn require_role(&self) -> Result<(), StorageError> {
         if !self.is_role_enabled() {
@@ -1042,18 +1723,8 @@ impl SecretsNodeStore {
         vault_id: &VaultId,
     ) -> Result<Option<VaultEnvelope>, StorageError> {
         let path = self.envelope_path(vault_id);
-        match fs::read(&path) {
-            Ok(bytes) => {
-                let env: VaultEnvelope = serde_json::from_slice(&bytes)
-                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-                if &env.vault_id != vault_id {
-                    return Err(StorageError::Io(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "stored envelope vault_id mismatch",
-                    )));
-                }
-                Ok(Some(env))
-            }
+        match read_envelope_file(&path) {
+            Ok(bytes) => parse_stored_envelope(vault_id, &bytes).map(Some),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(StorageError::Io(err)),
         }
@@ -1062,6 +1733,17 @@ impl SecretsNodeStore {
     /// Writes `envelope` to a `0600` temp file (`O_EXCL`), flushes it and publishes
     /// it. The result is that of [`Self::publish`].
     fn write_envelope_atomic(&self, envelope: &VaultEnvelope) -> Result<bool, StorageError> {
+        self.write_serialized_atomic(envelope, &serialize_envelope(envelope)?)
+    }
+
+    /// [`Self::write_envelope_atomic`] for an envelope the caller has already
+    /// serialized (`serialized` is exactly `serde_json::to_vec(envelope)`), so a
+    /// write that measured its size first does not serialize twice.
+    fn write_serialized_atomic(
+        &self,
+        envelope: &VaultEnvelope,
+        serialized: &[u8],
+    ) -> Result<bool, StorageError> {
         self.ensure_vault_dir()?;
         let suffix = crate::os_random::hex::<8>().map_err(|_| {
             StorageError::Io(io::Error::other("no random bytes for a temporary name"))
@@ -1072,11 +1754,8 @@ impl SecretsNodeStore {
             envelope.generation,
         ));
 
-        let serialized = serde_json::to_vec(envelope)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-
         let mut file = create_private_file(&tmp_path)?;
-        if let Err(err) = file.write_all(&serialized).and_then(|()| file.sync_all()) {
+        if let Err(err) = file.write_all(serialized).and_then(|()| file.sync_all()) {
             let _ = fs::remove_file(&tmp_path);
             return Err(StorageError::Io(err));
         }
@@ -1092,24 +1771,295 @@ impl SecretsNodeStore {
     }
 }
 
-/// Creates the vault storage directory if missing with mode `0700` on Unix.
-fn ensure_private_dir(path: &Path) -> io::Result<()> {
-    if !path.exists() {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
-        }
-        builder.create(path)?;
+/// The refusal for a write past the host's storage limits ([`StorageLimits`]).
+/// One generic message that names no limit or count: the caller learns only
+/// that this host will not store more.
+fn storage_full() -> StorageError {
+    StorageError::Io(io::Error::other("secrets storage limit reached"))
+}
+
+/// The length of the file at `path` without following a link, or `0` when
+/// there is none.
+fn file_len(path: &Path) -> io::Result<u64> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.len()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(err),
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+}
+
+/// A byte length as a `u64`. `usize` is at most 64 bits on every target this
+/// crate builds for, so this never falls back; if it did, the length would
+/// count as `u64::MAX`, which every storage limit refuses (fail closed).
+fn len_u64(len: usize) -> u64 {
+    u64::try_from(len).unwrap_or(u64::MAX)
+}
+
+/// `envelope` serialized exactly as it is stored.
+fn serialize_envelope(envelope: &VaultEnvelope) -> Result<Vec<u8>, StorageError> {
+    serde_json::to_vec(envelope)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err).into())
+}
+
+/// The stored size of `envelope` in bytes, counted without keeping a copy:
+/// a restore measures every vault of a bundle before it writes any.
+fn serialized_len(envelope: &VaultEnvelope) -> Result<u64, StorageError> {
+    /// Counts what is written and drops it.
+    struct Counter(u64);
+    impl io::Write for Counter {
+        /// Adds the buffer's length to the count.
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.checked_add(len_u64(buf.len())).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "envelope size overflow")
+            })?;
+            Ok(buf.len())
+        }
+        /// Nothing is buffered.
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, envelope)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    Ok(counter.0)
+}
+
+/// Reads one of a vault's files (`.env.json`, `.wkey`, `.wrap`) without ever
+/// reading more than `limit + 1` bytes: one byte past the limit is enough to
+/// know the file is too long, so a damaged or planted multi-gigabyte file
+/// costs nothing.
+///
+/// Opened with `O_NOFOLLOW | O_NONBLOCK` and required to be a regular file on
+/// the descriptor, so a link is not followed and a FIFO cannot block a read,
+/// as for the host's key (`node_state`).
+///
+/// # Errors
+/// `NotFound` when there is no such file (callers treat it as "none"),
+/// `InvalidData` for anything but a regular file of at most `limit` bytes, or
+/// the read error.
+fn read_side_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let file = open_vault_file(path)?;
+    let mut bytes = Vec::with_capacity(limit.min(4096) + 1);
+    file.take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(damaged_vault_file());
+    }
+    Ok(bytes)
+}
+
+/// Opens one of a vault's files for reading with `O_NOFOLLOW | O_NONBLOCK`
+/// and requires a regular file on the descriptor, so a link is not followed
+/// and a FIFO can block neither the open nor a read.
+///
+/// # Errors
+/// `NotFound` when there is no such file, `InvalidData` for a link or
+/// anything but a regular file, or the open error.
+fn open_vault_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|err| {
+            if err.raw_os_error() == Some(nix::libc::ELOOP) {
+                damaged_vault_file()
+            } else {
+                err
+            }
+        })?;
+    if !file.metadata()?.is_file() {
+        return Err(damaged_vault_file());
+    }
+    Ok(file)
+}
+
+/// The error for a vault file that is not what the store wrote.
+fn damaged_vault_file() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "damaged vault file")
+}
+
+/// Reads a stored `<id>.env.json` through [`read_side_file`], bounded by the
+/// largest serialized envelope a write may store. Every envelope read goes
+/// through here: they run under `write_lock`, so a FIFO that blocked one, or
+/// a planted huge file read in full, would wedge or exhaust the whole store
+/// (Neon re-review of jsec-node-host, P2-a).
+///
+/// # Errors
+/// As [`read_side_file`].
+fn read_envelope_file(path: &Path) -> io::Result<Vec<u8>> {
+    read_side_file(path, crate::plugin::MAX_SERIALIZED_ENVELOPE_BYTES)
+}
+
+/// Parses a stored envelope file's bytes and checks they belong to `vault_id`.
+fn parse_stored_envelope(vault_id: &VaultId, bytes: &[u8]) -> Result<VaultEnvelope, StorageError> {
+    let env: VaultEnvelope = serde_json::from_slice(bytes)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    if &env.vault_id != vault_id {
+        return Err(StorageError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stored envelope vault_id mismatch",
+        )));
+    }
+    Ok(env)
+}
+
+/// The write key and wrap a proven create stores beside its first envelope.
+///
+/// The two travel together so a key can never be written without its wrap: a
+/// vault stored with a key and no wrap could never be opened by its owner's
+/// other devices (contracts/secrets.md §4a).
+struct NewVaultKey<'p> {
+    /// The public write key chunk 0 sent.
+    key: WritePublicKey,
+    /// The wrap the final chunk carried, already checked by [`valid_wrap`].
+    wrap: &'p str,
+}
+
+/// Applies the write key rules to one write; returns the key and wrap to
+/// store when this write creates a proven vault.
+///
+/// `current` is the committed envelope, if any, and `stored` its key and,
+/// for a create sent again, its stored wrap. The caller holds `write_lock`
+/// and has already checked the envelope's structure (so its digest is the
+/// SHA-256 of its ciphertext), generation, vault ID and request ID. The
+/// proof's signature was verified on chunk 0 against `proof.key`; here the
+/// store makes sure that key is still the right one for this vault, and that
+/// the file carries the digest the proof signed.
+///
+/// Wrap rules (§4a): a create carries a valid wrap and stores it; a later
+/// write carries none and never replaces the stored one; a create sent again
+/// carries the same wrap that is stored. The chain's terminator bound the
+/// exact wrap bytes ([`ProvenWrite::from_chain`]).
+fn check_write_key<'p>(
+    envelope: &VaultEnvelope,
+    proof: Option<&'p ProvenWrite>,
+    current: Option<&VaultEnvelope>,
+    stored: (Option<WritePublicKey>, Option<&str>),
+) -> Result<Option<NewVaultKey<'p>>, StorageError> {
+    let (stored_key, stored_wrap) = stored;
+    let Some(proof) = proof else {
+        // A grant alone never changes a vault that has a write key.
+        return if stored_key.is_some() {
+            Err(StorageError::ProofRefused)
+        } else {
+            Ok(None)
+        };
+    };
+    // The proof signed one ciphertext digest; the file must carry exactly that one.
+    if envelope.ciphertext_sha256 != digest_to_hex(&proof.ciphertext_sha256) {
+        return Err(StorageError::ProofRefused);
+    }
+    match (current, proof.create, stored_key) {
+        // A create stores the key it sent and the wrap its final chunk carried.
+        // No wrap, or a wrap of the wrong shape, means nothing may be stored.
+        (None, true, _) => match proof.wrap.as_deref() {
+            Some(wrap) if valid_wrap(wrap, envelope) => Ok(Some(NewVaultKey {
+                key: proof.key.clone(),
+                wrap,
+            })),
+            _ => Err(StorageError::ProofRefused),
+        },
+        // A later write: its proof verified against the stored key, which is
+        // still the vault's, and it brings no wrap.
+        (Some(_), false, Some(key)) if key == proof.key && proof.wrap.is_none() => Ok(None),
+        // The same create sent again after a lost reply: the same envelope,
+        // the key and the wrap already stored. It changes nothing. A "retry"
+        // with another wrap is not the same create, and is refused.
+        (Some(existing), true, Some(key))
+            if key == proof.key
+                && existing == envelope
+                && proof.wrap.as_deref().is_some_and(|wrap| {
+                    stored_wrap == Some(wrap) && valid_wrap(wrap, envelope)
+                }) =>
+        {
+            Ok(None)
+        }
+        // A create without a key, a key sent for an existing vault, a key that
+        // changed since chunk 0, an existing vault that never had one, or a
+        // later write that carries a wrap.
+        _ => Err(StorageError::ProofRefused),
+    }
+}
+
+/// Whether `wrap` may be stored with `envelope`'s vault: a `VaultKeyWrap`
+/// (contracts/secrets.md §4a) for this vault and key binding, with no ASCII
+/// control character anywhere in its text, and at most [`MAX_WRAP_BYTES`]
+/// once JSON-encoded as a string.
+///
+/// Why both bounds: a listing carries the wrap as a JSON string, where each
+/// control character becomes a six-byte escape. A raw-length cap alone let a
+/// 2 KiB wrap grow past a list page, and the page then came back empty
+/// (Neon review of jsec-node-host, P1-2). The node checks the shape it can
+/// see; the account key that opens the wrap never reaches it.
+fn valid_wrap(wrap: &str, envelope: &VaultEnvelope) -> bool {
+    if wrap.is_empty() || wrap.bytes().any(|byte| byte.is_ascii_control()) {
+        return false;
+    }
+    match serde_json::to_string(wrap) {
+        Ok(encoded) if encoded.len() <= MAX_WRAP_BYTES => {}
+        _ => return false,
+    }
+    serde_json::from_str::<crate::unlock::VaultKeyWrap>(wrap).is_ok_and(|parsed| {
+        crate::unlock::validate_vault_key_wrap(
+            &parsed,
+            &envelope.vault_id,
+            &envelope.account_key_binding,
+        )
+        .is_ok()
+    })
+}
+
+/// The effective user ID every Secrets file and folder must belong to.
+pub(crate) fn effective_uid() -> u32 {
+    nix::unistd::Uid::effective().as_raw()
+}
+
+/// Makes sure `path` is a private folder of this user: creates it (and any
+/// missing parent) `0700` from the start when absent, then opens it with
+/// `O_DIRECTORY | O_NOFOLLOW` and checks, on that descriptor, that it is owned
+/// by the effective user with no group or other bits.
+///
+/// Used for the host's `secrets/` folder ([`crate::node_state`]) and for the
+/// vault store root, so neither is ever entered through a link or kept wider
+/// than `0700`. An existing folder with a wider mode or another owner is
+/// refused, not repaired: a chmod by name after a check is a race (another
+/// process could swap the folder for a link in between, and the chmod would
+/// follow it), and quietly narrowing a widened folder hides that something
+/// widened it.
+///
+/// # Errors
+/// The creation or open error, or `PermissionDenied` for a folder that is not
+/// private to this user (a link, a file, another owner, a wider mode).
+pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    let folder = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| match error.raw_os_error() {
+            // A link (ELOOP) or a non-folder (ENOTDIR) in place of the folder.
+            Some(nix::libc::ELOOP | nix::libc::ENOTDIR) => not_private_folder(),
+            _ => error,
+        })?;
+    let meta = folder.metadata()?;
+    if !meta.is_dir() || meta.uid() != effective_uid() || meta.mode() & 0o077 != 0 {
+        return Err(not_private_folder());
     }
     Ok(())
+}
+
+/// The error for a Secrets folder that is not a private folder of this user.
+fn not_private_folder() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "the Secrets folder is not a private folder",
+    )
 }
 
 /// Opens a brand-new staging file with `O_EXCL` (`create_new`) and mode `0600` on Unix.

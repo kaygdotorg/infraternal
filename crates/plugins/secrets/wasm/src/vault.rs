@@ -13,9 +13,11 @@
 //! Text the page passes in is copied into the module's memory, and text handed back is copied out of it; the
 //! generated glue frees those buffers without clearing them, and freed memory stays readable in the page. So every
 //! call that carries item values:
-//! - takes its text by value and wipes the module's copy when done (`addItem`, `replaceItem`);
+//! - takes its text by value and wipes the module's copy when done (`addItem`, `replaceItem`, and the names given
+//!   to `createVault` and `renameVault`);
 //! - builds what it returns in a wiped buffer of exactly the right size and turns it into the page's string straight
-//!   from there (`vaultItems`, `revealField`), so no copy is left behind by a growing buffer;
+//!   from there (`vaultItems`, `revealField`), so no copy is left behind by a growing buffer, or makes the page's
+//!   string straight from the vault's own copy (`vaultName`);
 //! - runs inside [`scrubbed`], which clears the stack it used.
 //!
 //! Not covered, and not reachable from Rust: the page's own strings (JavaScript strings cannot be cleared and live
@@ -26,7 +28,7 @@ use crate::{Session, message, scrubbed, text};
 use infraternal_plugin_secrets::{
     envelope::{VaultEnvelope, VaultId},
     unlock::VaultKeyWrap,
-    vault_client::{Item, ItemField, ItemKind, OpenVault},
+    vault_client::{Item, ItemField, ItemKind, OpenVault, VaultClientError},
     write_proof::{WritePublicKey, digest_to_hex, link_to_b64},
 };
 use serde::Serialize;
@@ -150,9 +152,11 @@ impl Session {
     /// # Errors
     /// Fails while locked.
     #[wasm_bindgen(js_name = createVault)]
-    pub fn create_vault(&mut self, name: &str) -> Result<String, JsError> {
+    pub fn create_vault(&mut self, name: String) -> Result<String, JsError> {
+        // The vault name is as private as the vault's items: the module's copy is wiped on return.
+        let name = Zeroizing::new(name);
         let (vault, wrap) =
-            scrubbed(|| OpenVault::create(&self.inner, name)).map_err(JsError::from)?;
+            scrubbed(|| OpenVault::create(&self.inner, &name)).map_err(JsError::from)?;
         let created = Created {
             vault_id: vault.id().as_str().to_owned(),
             wrap,
@@ -163,10 +167,15 @@ impl Session {
     }
 
     /// Opens a stored vault from its wrap and file and keeps it open. `binding` is the one pinned before, or empty;
-    /// `min_generation` is the newest generation this device has seen.
+    /// `min_generation` is the newest generation this device has seen. `write_key` is the write key the storing
+    /// device reports for the vault, as its short form (a list entry) or the full key (a head): it must be the key
+    /// this vault's key makes, or the vault stays closed, because a device holding another key would take that
+    /// party's writes and refuse this device's (JU5 P2). This is the only place the reported key is compared.
     ///
     /// # Errors
-    /// Fails while locked, for a wrap or file of another vault or key, for an older file, or a file that does not read.
+    /// Fails while locked, for a wrap or file of another vault or key, for an older file, a file that does not read,
+    /// or a reported write key that is not the vault's own (the error then reads "the vault's stored write key is
+    /// not its own").
     #[wasm_bindgen(js_name = openVault)]
     pub fn open_vault(
         &mut self,
@@ -175,6 +184,7 @@ impl Session {
         envelope: &str,
         binding: &str,
         min_generation: f64,
+        write_key: &str,
     ) -> Result<(), JsError> {
         let id: VaultId =
             message(&serde_json::to_string(vault_id).map_err(|_| JsError::new("vault id"))?)?;
@@ -182,8 +192,13 @@ impl Session {
         let envelope: VaultEnvelope = message(envelope)?;
         let pinned = (!binding.is_empty()).then_some(binding);
         let min = generation(min_generation)?;
-        let vault = scrubbed(|| OpenVault::open(&self.inner, &id, &wrap, pinned, &envelope, min))
-            .map_err(JsError::from)?;
+        let vault = scrubbed(|| {
+            let vault = OpenVault::open(&self.inner, &id, &wrap, pinned, &envelope, min)?;
+            // Deriving the key pair to compare leaves its seeds on the stack, so the check runs inside the wipe.
+            vault.check_write_key(write_key)?;
+            Ok::<_, VaultClientError>(vault)
+        })
+        .map_err(JsError::from)?;
         self.vaults.insert(vault_id.to_owned(), vault);
         Ok(())
     }
@@ -233,17 +248,18 @@ impl Session {
     pub fn add_item(
         &mut self,
         vault_id: &str,
-        name: &str,
+        name: String,
         item_kind: &str,
         fields: String,
     ) -> Result<String, JsError> {
+        let name = Zeroizing::new(name);
         let fields = Zeroizing::new(fields);
         let item_kind = kind(item_kind)?;
         let vault = self.open_mut(vault_id)?;
         scrubbed(|| {
             let fields: Vec<ItemField> = message(&fields)?;
             vault
-                .add_item(name, item_kind, &fields)
+                .add_item(&name, item_kind, &fields)
                 .map_err(JsError::from)
         })
     }
@@ -258,15 +274,16 @@ impl Session {
         &mut self,
         vault_id: &str,
         item_id: &str,
-        name: &str,
+        name: String,
         fields: String,
     ) -> Result<(), JsError> {
+        let name = Zeroizing::new(name);
         let fields = Zeroizing::new(fields);
         let vault = self.open_mut(vault_id)?;
         scrubbed(|| {
             let fields: Vec<ItemField> = message(&fields)?;
             vault
-                .replace_item(item_id, name, &fields)
+                .replace_item(item_id, &name, &fields)
                 .map_err(JsError::from)
         })
     }
@@ -303,17 +320,6 @@ impl Session {
         let vault = self.open(vault_id)?;
         // Deriving the key pair leaves its seeds on the stack.
         Ok(scrubbed(|| vault.write_public_key().to_b64()))
-    }
-
-    /// Lowercase hex SHA-256 of the vault's write key (its short form): what a host's vault list names, to compare
-    /// with.
-    ///
-    /// # Errors
-    /// Fails for a vault that is not open.
-    #[wasm_bindgen(js_name = vaultWriteKeyHash)]
-    pub fn vault_write_key_hash(&self, vault_id: &str) -> Result<String, JsError> {
-        let vault = self.open(vault_id)?;
-        Ok(scrubbed(|| vault.write_public_key().sha256_hex()))
     }
 
     /// Signs the upload of `envelope`, the exact JSON text `sealVault` made last (sent byte for byte), over the vault's
@@ -363,13 +369,16 @@ impl Session {
         })
     }
 
-    /// The open vault's name.
+    /// The open vault's name, as a page string (TypeScript sees `any`; it is always a string).
+    ///
+    /// The string is made straight from the vault's own copy, so no Rust-owned copy of the name is left in the
+    /// module's memory after the call, as a returned `String` would leave one for the glue to free unwiped.
     ///
     /// # Errors
     /// Fails for a vault that is not open.
     #[wasm_bindgen(js_name = vaultName)]
-    pub fn vault_name(&self, vault_id: &str) -> Result<String, JsError> {
-        Ok(self.open(vault_id)?.name().to_owned())
+    pub fn vault_name(&self, vault_id: &str) -> Result<JsValue, JsError> {
+        Ok(JsValue::from_str(self.open(vault_id)?.name()))
     }
 
     /// Renames the open vault; the next `sealVault` saves it.
@@ -377,8 +386,11 @@ impl Session {
     /// # Errors
     /// Fails for a vault that is not open or an empty or too long name.
     #[wasm_bindgen(js_name = renameVault)]
-    pub fn rename_vault(&mut self, vault_id: &str, name: &str) -> Result<(), JsError> {
-        self.open_mut(vault_id)?.rename(name).map_err(JsError::from)
+    pub fn rename_vault(&mut self, vault_id: &str, name: String) -> Result<(), JsError> {
+        let name = Zeroizing::new(name);
+        self.open_mut(vault_id)?
+            .rename(&name)
+            .map_err(JsError::from)
     }
 
     /// Takes the file the node stored as the vault's new state.

@@ -25,6 +25,8 @@ const DESCRIPTORS: &[&PluginDescriptor] = &[
     &infraternal_plugin_mesh::node_actions::DESCRIPTOR,
     // The desktop source is never compiled in here: no server link serves a screen (D422 as
     // amended 2026-12-11, D491, #893). Screen sharing returns only end to end (U9).
+    #[cfg(feature = "secrets")]
+    &infraternal_plugin_secrets::DESCRIPTOR,
 ];
 #[cfg(all(feature = "remote", target_os = "linux"))]
 pub(crate) type Installation = infraternal_plugin_remote::uninstall::Context;
@@ -112,6 +114,7 @@ pub(crate) fn registry_at(
     not(any(
         feature = "plugin-host-facts",
         feature = "proxy",
+        feature = "secrets",
         all(feature = "remote", target_os = "linux"),
         all(feature = "mesh", any(target_os = "linux", target_os = "macos"))
     )),
@@ -135,6 +138,7 @@ pub(crate) fn registry_at_with_mesh_state(
     #[cfg(any(
         feature = "plugin-host-facts",
         feature = "proxy",
+        feature = "secrets",
         all(feature = "remote", target_os = "linux"),
         all(feature = "mesh", any(target_os = "linux", target_os = "macos"))
     ))]
@@ -142,6 +146,7 @@ pub(crate) fn registry_at_with_mesh_state(
     #[cfg(not(any(
         feature = "plugin-host-facts",
         feature = "proxy",
+        feature = "secrets",
         all(feature = "remote", target_os = "linux"),
         all(feature = "mesh", any(target_os = "linux", target_os = "macos"))
     )))]
@@ -203,6 +208,10 @@ pub(crate) fn registry_at_with_mesh_state(
     }
     #[cfg(feature = "proxy")]
     registry.register(Box::new(proxy_plugin))?;
+    #[cfg(feature = "secrets")]
+    if let Some(plugin) = state.and_then(secrets_plugin_at) {
+        registry.register(Box::new(plugin))?;
+    }
     #[cfg(all(feature = "remote", target_os = "linux"))]
     if mode == ExecutionMode::Remote
         && let Some(context) = installation
@@ -364,6 +373,30 @@ fn darwin_mesh_plugin(
             None => plugin,
         }
     })
+}
+
+/// The Secrets storage plugin for the agent state folder `state` (#830, D404).
+///
+/// Built only where node state exists, because its authority key lives there
+/// (`<state>/secrets`). The role is off: it comes only from the host's role
+/// source, the U5 signed role tag, which no host has until U5 lands (#830,
+/// D491), so nothing is stored yet. A key file that cannot be read or
+/// created leaves Secrets out of this agent instead of stopping it; the log
+/// names the error kind, never the path or the key.
+#[cfg(feature = "secrets")]
+fn secrets_plugin_at(
+    state: &std::path::Path,
+) -> Option<infraternal_plugin_secrets::SecretsAgentPlugin> {
+    match infraternal_plugin_secrets::SecretsAgentPlugin::for_node(state) {
+        Ok(plugin) => Some(plugin),
+        Err(error) => {
+            eprintln!(
+                "Infraternal Secrets storage unavailable on this host (kind={:?})",
+                error.kind()
+            );
+            None
+        }
+    }
 }
 
 /// Node-state-backed proxy plugin, or the stateless one used by registry tests.
@@ -880,3 +913,263 @@ fn retire_kernel_state(state: &std::path::Path) -> std::io::Result<Vec<&'static 
 /// Exact private handoff decoder shared with parser fuzzing; parsing grants no authority.
 #[cfg(all(feature = "remote", target_os = "linux"))]
 pub use infraternal_plugin_remote::uninstall::decode_request as decode_uninstall_request;
+
+#[cfg(all(test, feature = "secrets"))]
+mod secrets_registry_tests {
+    //! The agent hosts the Secrets plugin only with node state, with the role
+    //! off: the role comes from the host's role source, the U5 signed role tag,
+    //! and no host has one until U5 lands (#830, U5, D491). Tests that need the
+    //! role on give the plugin a source that grants it.
+    use super::{ExecutionMode, registry_at};
+    use infraternal_plugin_api::PluginError;
+
+    /// A role source that grants the `secrets` role: the stand-in for a host
+    /// whose verified roster record carries `role:secrets` (U5).
+    struct Granted;
+
+    impl infraternal_plugin_secrets::role_source::RoleSource for Granted {
+        /// Always `true`.
+        fn holds_secrets_role(&self) -> bool {
+            true
+        }
+    }
+
+    /// A registry holding only the hosted Secrets plugin on `state`, its role
+    /// granted by [`Granted`], built the way the agent builds it otherwise
+    /// ([`super::secrets_plugin_at`]).
+    fn granted_registry(state: &State) -> infraternal_plugin_api::PluginRegistry {
+        let plugin = super::secrets_plugin_at(state.path())
+            .expect("hosted Secrets plugin")
+            .with_role_source(std::sync::Arc::new(Granted));
+        let mut registry = infraternal_plugin_api::PluginRegistry::default();
+        registry
+            .register(Box::new(plugin))
+            .expect("register Secrets");
+        registry
+    }
+
+    /// A private state folder for one test, removed when dropped.
+    struct State(std::path::PathBuf);
+
+    impl State {
+        /// Creates a fresh, empty, owner-only (0700) state folder under the
+        /// system temp folder. Owner-only like a real agent state folder: the
+        /// proxy plugin, built into the same registry when its feature is on,
+        /// refuses any other.
+        fn new() -> Self {
+            use std::os::unix::fs::DirBuilderExt as _;
+            let path = std::env::temp_dir().join(format!("ifrv-secrets-{}", uuid::Uuid::new_v4()));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .expect("state folder");
+            Self(path)
+        }
+
+        /// The folder's path.
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for State {
+        /// Removes the folder and everything the test wrote into it.
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Reads `role_enabled` from `secrets.role.status`.
+    fn role_enabled(registry: &mut infraternal_plugin_api::PluginRegistry) -> bool {
+        let reply = registry.call("secrets.role.status", b"{}").expect("status");
+        let reply: serde_json::Value = serde_json::from_slice(&reply).expect("JSON status");
+        reply["role_enabled"].as_bool().expect("role flag")
+    }
+
+    /// Without a state folder there is nowhere for the key, so no Secrets plugin;
+    /// the descriptor is still listed for the server's authorisation.
+    #[test]
+    fn no_state_means_no_secrets_plugin() {
+        let mut registry =
+            registry_at(ExecutionMode::Remote, None, None).expect("build plugin registry");
+        assert_eq!(
+            registry.call("secrets.role.status", b"{}"),
+            Err(PluginError::UnknownAction)
+        );
+        assert!(
+            super::descriptors()
+                .iter()
+                .any(|descriptor| descriptor.id == "secrets"),
+            "the server authorises Secrets node actions from this list"
+        );
+    }
+
+    /// The agent hosts Secrets with the role off, whatever it was before: no
+    /// role source grants it until U5, so the owner actions are refused, and
+    /// a rebuild of the registry on the same state folder reuses the key file
+    /// and keeps the role off.
+    #[test]
+    fn the_hosted_role_is_off_and_stays_off_across_a_rebuild() {
+        let state = State::new();
+        let mut registry = registry_at(ExecutionMode::Remote, Some(state.path()), None)
+            .expect("build plugin registry");
+        assert!(!role_enabled(&mut registry));
+        let refused = registry.call("secrets.vault.owner_list", b"{}");
+        assert!(
+            refused.is_err() && refused != Err(PluginError::UnknownAction),
+            "owner list while the role is off: {refused:?}"
+        );
+        let key = state.path().join("secrets").join("authority.key");
+        let first_key = std::fs::read(&key).expect("authority key");
+        drop(registry);
+
+        let mut registry = registry_at(ExecutionMode::Remote, Some(state.path()), None)
+            .expect("rebuild plugin registry");
+        assert!(!role_enabled(&mut registry));
+        assert_eq!(std::fs::read(&key).expect("authority key"), first_key);
+    }
+
+    /// The four owner actions mint an `owner` grant on the host, so they are
+    /// host control actions too: `call_public` (plugins.sock) refuses each one
+    /// as unknown, and the admitted node link (`PluginRegistry::call`) still
+    /// dispatches each one to the Secrets plugin (#830, Neon re-review P1).
+    #[test]
+    fn owner_actions_run_only_over_the_admitted_link() {
+        const OWNER_ACTIONS: [&str; 4] = [
+            "secrets.vault.owner_list",
+            "secrets.vault.owner_head",
+            "secrets.vault.owner_get_chunk",
+            "secrets.vault.owner_put_chunk",
+        ];
+        let state = State::new();
+        let mut registry = granted_registry(&state);
+        for action in OWNER_ACTIONS {
+            assert_eq!(
+                registry.call_public(action, b"{}"),
+                Err(PluginError::UnknownAction),
+                "plugins.sock reached {action}"
+            );
+        }
+        let listed = registry
+            .call("secrets.vault.owner_list", b"{}")
+            .expect("owner list over the admitted link");
+        let listed: serde_json::Value = serde_json::from_slice(&listed).expect("JSON list");
+        assert_eq!(listed["vaults"], serde_json::json!([]));
+        for action in OWNER_ACTIONS {
+            // `{}` is not a valid request for most of them; the point is that
+            // the plugin, not the registry, answers.
+            assert_ne!(
+                registry.call(action, b"{}"),
+                Err(PluginError::UnknownAction),
+                "the admitted link lost {action}"
+            );
+        }
+    }
+
+    /// Nothing the agent serves switches the Secrets role: `secrets.role.set`
+    /// is gone, so `call_public` (`<state>/plugins.sock`, any local process
+    /// of the agent's user, an AI agent in a terminal included) and the
+    /// admitted node link (`PluginRegistry::call`, the server's word) both
+    /// answer it as unknown, and the role stays off. The role comes only
+    /// from the host's role source, the U5 signed role tag (#830, D491).
+    #[test]
+    fn no_path_switches_the_secrets_role() {
+        let state = State::new();
+        let mut registry = registry_at(ExecutionMode::Remote, Some(state.path()), None)
+            .expect("build plugin registry");
+        assert_eq!(
+            registry.call_public("secrets.role.set", br#"{"enabled":true}"#),
+            Err(PluginError::UnknownAction)
+        );
+        assert_eq!(
+            registry.call("secrets.role.set", br#"{"enabled":true}"#),
+            Err(PluginError::UnknownAction)
+        );
+        assert!(!role_enabled(&mut registry));
+    }
+
+    /// The owner renames hosts (2026-12-09). Secrets keys everything on the
+    /// agent state folder and the fixed node ID `local`: the plugin is built
+    /// from the state path alone and reads no host name or display name, so a
+    /// rename has no input here to change. This test pins that: a vault
+    /// stored before a "rename" (a rebuild of the registry with the same role
+    /// source, which is all a rename can cause) keeps its role, node ID,
+    /// envelope, write key and wrap.
+    #[test]
+    fn a_host_rename_changes_nothing_secrets_keeps() {
+        use base64::Engine as _;
+        use infraternal_plugin_secrets::{
+            VaultId, VaultKey,
+            test_support::{seal_vault_envelope, sign_owner_upload},
+            write_proof::WriteSigningKey,
+        };
+        /// Unpadded base64url, the encoding Secrets actions use for chunk data,
+        /// keys and wrap fields.
+        const B64: base64::engine::GeneralPurpose =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let state = State::new();
+        let mut registry = granted_registry(&state);
+        let vault_id = VaultId::generate().expect("id");
+        let key = VaultKey::generate().expect("key");
+        let envelope = seal_vault_envelope(&vault_id, 1, &key, "w1", b"kdbx").expect("seal");
+        let signer = WriteSigningKey::derive(&key, &vault_id);
+        // A wrap of the shape a device sends; the host checks its shape, never opens it.
+        let wrap = serde_json::to_string(&infraternal_plugin_secrets::unlock::VaultKeyWrap {
+            version: 1,
+            vault_id: vault_id.clone(),
+            account_key_binding: envelope.account_key_binding.clone(),
+            salt: B64.encode([1u8; 32]),
+            nonce: B64.encode([2u8; 12]),
+            ciphertext: B64.encode([3u8; 48]),
+        })
+        .expect("encode wrap");
+        let wrap = wrap.as_str();
+        let raw = serde_json::to_vec(&envelope).expect("encode");
+        assert!(raw.len() <= 4096, "one read chunk");
+        // A create, chunked and chained as a device sends it: chunk 0 holds the proof and key.
+        let upload = sign_owner_upload(&key, &envelope, 0, Some(wrap)).expect("sign upload");
+        for put in upload.requests(0) {
+            registry
+                .call(
+                    "secrets.vault.owner_put_chunk",
+                    &serde_json::to_vec(&put).expect("encode"),
+                )
+                .expect("create");
+        }
+        let status = |registry: &mut infraternal_plugin_api::PluginRegistry| {
+            let reply = registry.call("secrets.role.status", b"{}").expect("status");
+            serde_json::from_slice::<serde_json::Value>(&reply).expect("JSON status")
+        };
+        let list = |registry: &mut infraternal_plugin_api::PluginRegistry| {
+            let reply = registry
+                .call("secrets.vault.owner_list", b"{}")
+                .expect("list");
+            serde_json::from_slice::<serde_json::Value>(&reply).expect("JSON list")
+        };
+        let status_before = status(&mut registry);
+        let listed_before = list(&mut registry);
+        assert_eq!(status_before["node_id"], "local");
+        drop(registry);
+
+        let mut registry = granted_registry(&state);
+        assert_eq!(status(&mut registry), status_before);
+        let listed = list(&mut registry);
+        assert_eq!(listed, listed_before);
+        let entry = &listed["vaults"][0];
+        assert_eq!(entry["vault_id"], vault_id.as_str());
+        assert_eq!(entry["generation"], 1);
+        assert_eq!(entry["write_key_sha256"], signer.public().sha256_hex());
+        assert_eq!(entry["wrap"], wrap);
+        let get = serde_json::json!({ "vault_id": vault_id, "offset": 0, "max_bytes": 4096 });
+        let chunk = registry
+            .call(
+                "secrets.vault.owner_get_chunk",
+                &serde_json::to_vec(&get).expect("encode"),
+            )
+            .expect("read after rebuild");
+        let chunk: serde_json::Value = serde_json::from_slice(&chunk).expect("JSON chunk");
+        assert_eq!(chunk["data_b64"], B64.encode(&raw));
+        assert_eq!(chunk["done"], true);
+    }
+}

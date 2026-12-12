@@ -18,8 +18,14 @@ pub mod envelope;
 /// KDBX 4.1 vault encoding, item version history, external-change markers, and one-click restore.
 #[cfg(feature = "codec")]
 pub mod kdbx;
+/// The files a Secrets host keeps in its agent state folder: its own authority key and role choice.
+#[cfg(feature = "host")]
+pub mod node_state;
 /// Operating-system random bytes for keys, salts and nonces.
 pub(crate) mod os_random;
+/// Owner calls that carry no grant; the host mints one with its own key (Q6 seam, #830).
+#[cfg(feature = "host")]
+pub mod owner;
 /// Static plugin descriptor, node-role agent implementation, and CLI action metadata.
 #[cfg(feature = "host")]
 pub mod plugin;
@@ -47,6 +53,9 @@ pub mod proxy_tls;
 /// Private, local KDBX vault for keys used by the credential proxy.
 #[cfg(feature = "credential-proxy")]
 pub mod proxy_vault;
+/// Where a host learns whether it holds the `secrets` role: the U5 signed role tag, off until then.
+#[cfg(feature = "host")]
+pub mod role_source;
 /// Ciphertext-only persistent storage for explicit Secrets nodes, with conditional writes and backup/restore.
 #[cfg(feature = "host")]
 pub mod store;
@@ -54,7 +63,7 @@ pub mod store;
 #[cfg(feature = "host")]
 pub mod stream;
 /// Writers that skip the vault checks, for tests only.
-#[cfg(feature = "test-support")]
+#[cfg(any(feature = "test-support", all(test, feature = "host")))]
 pub mod test_support;
 /// Personal vault unlock via passkey PRF, the recovery key and QR unlock.
 pub mod unlock;
@@ -64,7 +73,7 @@ pub mod vault_client;
 /// Account-encrypted workspace sync shared by clients and the coordinator.
 pub mod workspace;
 /// Per-vault write proofs: only a holder of the vault key can change what a node stores (#830).
-#[cfg(feature = "codec")]
+#[cfg(any(feature = "codec", feature = "host"))]
 pub mod write_proof;
 
 pub use auth::{TransferAction, TransferAuthError, TransferAuthority, TransferGrant};

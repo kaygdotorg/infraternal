@@ -407,6 +407,36 @@ pub fn wrap_vault_key(
     })
 }
 
+/// Checks a [`VaultKeyWrap`]'s shape without opening it: version `1`, for `vault_id`, bound to `account_key_binding`,
+/// and salt, nonce and ciphertext of exactly 32, 12 and 48 bytes in canonical unpadded base64url.
+///
+/// A Secrets host stores a vault's wrap next to it but holds no account key, so this is all it can check. It is what
+/// keeps the stored wrap a small, fixed-size record (about 300 bytes of JSON), so a vault listing cannot be filled up
+/// with one oversized or escape-heavy wrap (#830).
+///
+/// # Errors
+/// [`UnlockError::InvalidWrapField`] naming the first field that does not fit, or
+/// [`UnlockError::KeyBindingMismatch`] for a wrap of another key.
+pub fn validate_vault_key_wrap(
+    wrap: &VaultKeyWrap,
+    vault_id: &VaultId,
+    account_key_binding: &str,
+) -> Result<(), UnlockError> {
+    if wrap.version != 1 {
+        return Err(UnlockError::InvalidWrapField("version"));
+    }
+    if &wrap.vault_id != vault_id {
+        return Err(UnlockError::InvalidWrapField("vault_id"));
+    }
+    if wrap.account_key_binding != account_key_binding {
+        return Err(UnlockError::KeyBindingMismatch);
+    }
+    decode_fixed_b64::<WRAP_SALT_BYTES>(&wrap.salt, "salt")?;
+    decode_fixed_b64::<WRAP_NONCE_BYTES>(&wrap.nonce, "nonce")?;
+    decode_fixed_b64::<WRAP_CIPHERTEXT_BYTES>(&wrap.ciphertext, "ciphertext")?;
+    Ok(())
+}
+
 /// Unwraps a personal [`VaultKey`] and verifies its `account_key_binding`.
 ///
 /// If `expected_binding` is provided (for example, pinned from a prior open or

@@ -14,6 +14,12 @@
 import type { SecretsModuleFiles } from "../../../secrets-assets";
 import { SecretsMessage } from "./secrets-source";
 
+/**
+ * The module's reason when {@link VaultSession.openVault} refuses a reported write key that is not the vault's own: another
+ * party made or replaced the vault. The page tells it apart from a file that does not read by this exact text.
+ */
+export const FOREIGN_WRITE_KEY = "the vault's stored write key is not its own";
+
 /** Set by the build (apps/tracer/build.ts): the module's two paths and digests, or null when this build has no module. */
 declare const __SECRETS_MODULE__: SecretsModuleFiles | null | undefined;
 
@@ -32,8 +38,13 @@ export interface VaultSession {
   free(): void;
   /** Makes an empty vault named `name` (sealed inside its file) and keeps it open: `{vault_id, wrap, binding}` as JSON. */
   createVault(name: string): string;
-  /** Opens a stored vault from its wrap (JSON), its stored file (JSON), the pinned binding and the newest generation seen. */
-  openVault(vaultId: string, wrapJson: string, envelopeJson: string, binding: string, minGeneration: number): void;
+  /**
+   * Opens a stored vault from its wrap (JSON), its stored file (JSON), the pinned binding, the newest generation seen and
+   * the write key its storing device reports, as the short form a list gives or the full key a head gives. The module
+   * refuses the open unless that key is the one the vault key makes (JU5 P2): it is the only place the key is compared, and
+   * its refusal then reads {@link FOREIGN_WRITE_KEY}.
+   */
+  openVault(vaultId: string, wrapJson: string, envelopeJson: string, binding: string, minGeneration: number, writeKey: string): void;
   /** The open vault's items as JSON, each secret value left out (null, with `secret: true`). */
   vaultItems(vaultId: string): string;
   /** One field's value, secrets included. */
@@ -46,11 +57,6 @@ export interface VaultSession {
   vaultGeneration(vaultId: string): number;
   /** Seals the open vault into the file for its next generation (JSON). Changes nothing until {@link vaultCommitted}. */
   sealVault(vaultId: string, requestId: string): string;
-  /**
-   * The short form of the vault's write key (lowercase hex SHA-256 of its raw bytes), compared with the one a host lists on
-   * every open, so a vault another party created is refused (D495).
-   */
-  vaultWriteKeyHash(vaultId: string): string;
   /**
    * Signs the upload of `envelopeJson`, the exact text {@link sealVault} made last, and returns the plan as JSON
    * ({@link UploadPlan}): the composite proof for chunk 0, the key on a create, and every chunk's place and link

@@ -43,9 +43,16 @@ use std::{
 };
 
 /// Creates a temporary Secrets node store with the `secrets` role enabled for stream tests.
+///
+/// The store is rooted at the temporary folder itself, so that folder is made
+/// `0700` as a host's vault folder is: the store refuses a vault folder that
+/// group or others may enter (it no longer chmods one into shape), and a
+/// temporary folder starts with the umask's wider mode.
 fn test_store(prefix: &str) -> (tempfile::TempDir, TransferAuthority, SecretsNodeStore) {
+    use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::Builder::new()
         .prefix(prefix)
+        .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
         .expect("tempdir");
     let auth = TransferAuthority::from_bytes([0x5au8; 32]);
@@ -1107,6 +1114,20 @@ fn expired_chunk_upload_frees_the_shared_budget() {
     );
 }
 
+/// Stops the re-enabling thread in
+/// [`reenabling_role_never_removes_an_active_write_stream_temp`] when the test
+/// body ends, a panic included: the scope joins that thread before it reports
+/// the panic, so without this a failed open would hang the run instead of
+/// failing the test.
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    /// Tells the spinning thread to stop.
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Re-running the orphan sweep never deletes the temp file of a stream that is opening.
 #[test]
 fn reenabling_role_never_removes_an_active_write_stream_temp() {
@@ -1120,17 +1141,16 @@ fn reenabling_role_never_removes_an_active_write_stream_temp() {
                 store.set_role_enabled(true);
             }
         });
+        let _stop = StopOnDrop(&done);
         let grant = issue_write_grant(&issuer, "actor-w", &vault_id, 0, "req-race", now + 600);
-        let missing = (0..4_000)
+        (0..4_000)
             .filter(|_| {
                 let stream =
                     VaultWriteStream::open(&store, &grant, &vault_id, 0, "req-race", 1024, now)
                         .expect("open");
                 !stream.staging_path().exists()
             })
-            .count();
-        done.store(true, std::sync::atomic::Ordering::Release);
-        missing
+            .count()
     });
     assert_eq!(missing, 0, "the sweep removed active staging files");
 }
