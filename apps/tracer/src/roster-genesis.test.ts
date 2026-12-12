@@ -191,12 +191,25 @@ describe("silent roster genesis (#801 U5)", () => {
     expect(await roster.localAnchor()).toEqual(anchor(1));
   });
 
-  test("a finish answer that names another roster is refused and nothing is kept", async () => {
+  test("a finish answer that names another roster is refused as a mismatch and nothing is kept", async () => {
     const { roster, genesis } = await load();
     answers["roster-genesis-start"] = { state: "needed", offer: b64url(new Uint8Array([1])) };
     answers["roster-genesis-finish"] = { deployment: b64url(anchor(9).slice(4, 36)), digest: b64url(anchor(1).slice(36, 100)) };
-    await expect(genesis.makeRosterGenesis({ userId: USER, seed, makeSigner: standIn, store: roster })).rejects.toThrow();
+    // A final answer (review P3-3): the setup does not retry it and flags the D498 question.
+    await expect(genesis.makeRosterGenesis({ userId: USER, seed, makeSigner: standIn, store: roster })).rejects.toMatchObject({ name: "RosterMismatchError" });
     expect(await roster.localAnchor()).toBeUndefined();
     expect(await roster.pendingGenesis()).toBeUndefined();
+  });
+});
+
+describe("an attempt's time limit (review P3-4)", () => {
+  test("an aborted attempt sends no further request", async () => {
+    const { roster, genesis } = await load();
+    answers["roster-genesis-start"] = { state: "busy", retry_after: 1 };
+    const stop = new AbortController();
+    // The time limit passes during the busy wait: the second start is never sent.
+    const made = genesis.makeRosterGenesis({ userId: USER, seed, makeSigner: standIn, store: roster, signal: stop.signal, wait: async () => { stop.abort(); } });
+    await expect(made).rejects.toThrow();
+    expect(posted.map(({ action }) => action)).toEqual(["roster-genesis-start"]);
   });
 });

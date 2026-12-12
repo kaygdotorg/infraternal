@@ -2,11 +2,13 @@
 /**
  * The device side of the silent roster genesis (#801 U5, D449, D491; owner G6, K1).
  *
- * **Who signs.** Only the page that has just made the server's owner account signs a genesis
- * (`registerOwner`, orch 2026-12-12 on review P2-3). No ordinary sign-in ever signs one, whatever
- * the server says: an admin whose browser and account trust no roster gets the D498 question
- * instead ("new account, or lost every admin device?", with its 3-day wait), never a fresh genesis
- * a server could have asked for with a keeper it controls. That path is flagged in
+ * **Who signs.** Only an owner setup ceremony signs a genesis (review P2-3 as narrowed by the orch
+ * 2026-12-12; D501's 18:41 amendment lets the tab sign it): the owner's new account page, and the
+ * owner's "Finish setup" on a later sign-in (`roster-setup.ts`). Each opens the owner's seed with
+ * an authenticate for the signer's own PRF input (#926 P2-1, D504). No ordinary sign-in ever signs
+ * one, whatever the server says: an admin whose browser and account trust no roster gets the D498
+ * question instead ("new account, or lost every admin device?", with its 3-day wait), never a fresh
+ * genesis a server could have asked for with a keeper it controls. That path is flagged in
  * `roster-signer.ts` (`rosterAnchorMissing`), outside this module.
  *
  * **What the owner's page does.** It first looks for an anchor it already has (this browser's,
@@ -35,15 +37,17 @@
  * already has an anchor, so it never leaves a start pending that blocks another admin.
  *
  * **When an attempt does not finish.** One attempt is one start (with its one busy retry), one
- * signature and one finish. The owner's page runs it again on a capped backoff while it does not
- * finish (`roster-setup.ts`, D498, orch GO 2026-12-12 on review P2-B); this module keeps no timers
- * of its own beyond the one busy wait.
+ * signature and one finish. The setup ceremony runs it again on a capped backoff while it does not
+ * finish (`roster-setup.ts`, D498, orch GO 2026-12-12 on review P2-B), and aborts it through
+ * `signal` once its time is up (review P3-4); this module keeps no timers of its own beyond the one
+ * busy wait. A finish that names another roster than the one signed throws
+ * {@link RosterMismatchError}, which the ceremony treats as final (review P3-3).
  *
  * A browser or account that already trusts a roster for this server never signs a second
  * genesis, whatever the server says. Starting over after a real reset is a deliberate step
  * (clearing site data, owner R1 (a) re-pair), not a server answer.
  *
- * Loaded only by the owner's new account page and by sign-ins that find a pending anchor. The
+ * Loaded only by an owner setup ceremony and by sign-ins that find a pending anchor. The
  * signer WebAssembly (`packages/browser-signer`, its own module apart from the mesh peer's) is
  * fetched only when the server says a genesis is needed.
  */
@@ -61,6 +65,19 @@ export type GenesisResult = "exists" | "unavailable" | "made" | "held" | "pendin
 
 /** What came of resuming a pending anchor: none kept, adopted, kept for later, or dropped. */
 export type ResumeResult = "none" | "adopted" | "kept" | "dropped";
+
+/**
+ * The server finished another roster than the one this browser signed, or this browser already
+ * trusts another one: a final answer, never retried (review P3-3). The setup flags the D498
+ * question for the session.
+ */
+export class RosterMismatchError extends Error {
+  /** Name the mismatch; `message` says which of the two it was. */
+  constructor(message: string) {
+    super(message);
+    this.name = "RosterMismatchError";
+  }
+}
 
 /** The longest `retry_after` this module waits, in seconds: a little over the server's offer life. */
 const MAX_RETRY_AFTER = 180;
@@ -128,6 +145,8 @@ export interface GenesisOptions extends ResumeOptions {
   makeSigner?: (seed: Uint8Array) => Promise<GenesisSigner>;
   /** Waits the given milliseconds before the one retry after `busy`; tests pass a stand-in. */
   wait?: (ms: number) => Promise<void>;
+  /** Aborts this attempt's start and finish requests once its time is up (review P3-4). */
+  signal?: AbortSignal | undefined;
 }
 
 /** The start answer as far as this module reads it. */
@@ -143,12 +162,13 @@ async function originStore(): Promise<AnchorStore> {
 
 /** Ask for a start; after a `busy` answer wait its `retry_after` once and ask again. */
 async function startGenesis(options: GenesisOptions): Promise<StartAnswer> {
-  const first = await post<StartAnswer>("roster-genesis-start", {});
+  const first = await post<StartAnswer>("roster-genesis-start", {}, {}, options.signal);
   if (first?.state !== "busy") return first;
   const after = typeof first.retry_after === "number" && Number.isFinite(first.retry_after) ? first.retry_after : 1;
   const seconds = Math.min(Math.max(after, 1), MAX_RETRY_AFTER);
   await (options.wait ?? ((ms) => new Promise<void>((done) => setTimeout(done, ms))))(seconds * 1000);
-  return post<StartAnswer>("roster-genesis-start", {});
+  options.signal?.throwIfAborted();
+  return post<StartAnswer>("roster-genesis-start", {}, {}, options.signal);
 }
 
 /** The WASM signer for `seed`, fetching the signer module first. */
@@ -211,12 +231,13 @@ export async function resumePendingGenesis(options: ResumeOptions = {}): Promise
 }
 
 /**
- * Make this deployment's roster genesis from the owner's new account page (module docs). Never
- * call it from an ordinary sign-in: that path resumes a pending anchor only.
+ * Make this deployment's roster genesis in an owner setup ceremony (module docs). Never call it
+ * from an ordinary sign-in: that path resumes a pending anchor only.
  *
  * @throws when the server refuses (for example K1: its own host did not answer), the signer
- * refuses the offer, the finish answer is lost (the anchor stays pending), or the finish answer
- * names another roster than the one signed (nothing is kept then).
+ * refuses the offer, `signal` aborts, or the finish answer is lost (the anchor stays pending);
+ * {@link RosterMismatchError} when the finish answer names another roster than the one signed
+ * (nothing is kept then).
  */
 export async function makeRosterGenesis(options: GenesisOptions): Promise<GenesisResult> {
   const store = options.store ?? (await originStore());
@@ -232,6 +253,7 @@ export async function makeRosterGenesis(options: GenesisOptions): Promise<Genesi
   if (start?.state !== "needed" || typeof start.offer !== "string") throw new Error("the server's genesis offer is incomplete");
 
   const offer = recoveryAuth.decodeBase64url(start.offer);
+  options.signal?.throwIfAborted();
   const signer = await (options.makeSigner ?? wasmSigner)(options.seed);
   let bytes: Uint8Array;
   let anchor: Uint8Array;
@@ -246,14 +268,14 @@ export async function makeRosterGenesis(options: GenesisOptions): Promise<Genesi
 
   // Kept before the finish leaves, so a lost answer is resumed at the next sign-in.
   await store.keepPendingGenesis(anchor);
-  const done = await post<{ deployment?: unknown; digest?: unknown }>("roster-genesis-finish", { signed: recoveryAuth.base64url(bytes) });
+  const done = await post<{ deployment?: unknown; digest?: unknown }>("roster-genesis-finish", { signed: recoveryAuth.base64url(bytes) }, {}, options.signal);
   if (done?.deployment !== recoveryAuth.base64url(anchor.slice(4, 36)) || done?.digest !== recoveryAuth.base64url(anchor.slice(36, 100))) {
     await store.dropPendingGenesis();
-    throw new Error("the server finished another roster than the one signed");
+    throw new RosterMismatchError("the server finished another roster than the one signed");
   }
   if (options.base) await store.rememberRosterKey(options.base, options.userId, undefined);
   const kept = await ordered(() => store.keepOwnGenesis(anchor));
   await store.dropPendingGenesis();
-  if (!kept) throw new Error("this browser already trusts another roster");
+  if (!kept) throw new RosterMismatchError("this browser already trusts another roster");
   return "made";
 }
