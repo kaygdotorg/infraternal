@@ -33,8 +33,17 @@ import { createKvStore } from "./kv-store";
 const { read, write, readModifyWrite } = createKvStore("infraternal-roster", "roster storage");
 /** Key of the trusted anchor (from the sealed copy, a pin code or a verified roster). */
 const ANCHOR_KEY = "anchor";
-/** Key of the verified roster copy ({@link SavedRoster}). */
-const SAVED_KEY = "saved";
+/**
+ * Key of the verified roster copy ({@link SavedRoster}). It names the roster rules version, the same "v2" as the
+ * checkpoint digest domain in crates/infraternal-roster/src/object.rs, and the two change together. A copy saved under
+ * older rules holds a state those rules produced, and the new verifier refuses its pin as `tampered`. Reading it would
+ * stop every terminal open in a browser that only upgraded. Under its own key the old copy is simply not found: the
+ * next check replays the roster from genesis, from this browser's trusted anchor and its floor, exactly as a new
+ * browser does, then saves a copy under this key (#951, Astra review of A4″, P2).
+ */
+const SAVED_KEY = "saved-v2";
+/** Keys of copies saved under older roster rules, deleted at the next save. */
+const OLD_SAVED_KEYS = ["saved"];
 /** Key of the account sealing key and its account. */
 const SEAL_KEY = "seal";
 /** Key of the highest floor already sealed to the server, so an unchanged anchor is not resent. */
@@ -242,6 +251,7 @@ export async function keepVerifiedRoster(saved: SavedRoster): Promise<void> {
       if (!next) return; // another roster than the trusted one: keep everything as it is
       const newer = !current || !sameRoster(current.anchor, saved.anchor) || saved.generation > current.generation;
       if (newer) store.put(saved, SAVED_KEY);
+      for (const old of OLD_SAVED_KEYS) store.delete(old);
       if (next !== anchor) { store.put(next.slice(), ANCHOR_KEY); changed = true; }
       done(next);
     };

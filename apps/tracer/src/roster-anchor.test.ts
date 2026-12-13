@@ -156,6 +156,21 @@ describe("roster anchor (#580 JPIN)", () => {
     expect(await roster.trustedAnchor()).toEqual(anchor(1, 10));
   });
 
+  test("a copy saved under older roster rules is not read, and the next save deletes it (#951 A4″ P2)", async () => {
+    const { createKvStore } = await import("./kv-store");
+    const db = createKvStore("infraternal-roster", "roster storage");
+    const old = { anchor: anchor(1, 5), checkpoint: new Uint8Array([5]), pin: new Uint8Array([5]), generation: 5 };
+    await roster.adoptAnchor(anchor(1, 5));
+    await db.write("saved", old);
+    // Not found: the next check replays from genesis under the anchor, whose floor stays 5.
+    expect(await roster.savedRoster()).toBeUndefined();
+    expect(await roster.trustedAnchor()).toEqual(anchor(1, 5));
+    const replayed = { anchor: anchor(1, 6), checkpoint: new Uint8Array([6]), pin: new Uint8Array([6]), generation: 6 };
+    await roster.keepVerifiedRoster(replayed);
+    expect(await roster.savedRoster()).toEqual(replayed);
+    expect(await db.read("saved")).toBeUndefined();
+  });
+
   test("a verified copy of another roster than the trusted one is not saved", async () => {
     await roster.adoptAnchor(anchor(1, 3));
     await roster.keepVerifiedRoster({ anchor: anchor(2, 9), checkpoint: new Uint8Array([1]), pin: new Uint8Array([2]), generation: 9 });
