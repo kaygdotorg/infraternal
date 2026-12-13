@@ -3266,9 +3266,10 @@ mod tests {
         assert_eq!(mode(&base.join("agent")), 0o700, "state stays private");
     }
 
+    /// J134 P3-4: the root helper installs the image it is running (`/proc/self/exe`), byte
+    /// for byte, never a file found by path.
     #[test]
     fn root_installs_the_running_image_byte_for_byte() {
-        // J134 P3-4: the helper copies /proc/self/exe, not a path.
         let temporary = TemporaryDirectory::new();
         let systemctl = temporary.0.join("systemctl");
         crate::test_executable::write(
