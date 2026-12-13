@@ -72,8 +72,7 @@ struct SetupStep: View {
                     submit: next
                 )
                 .disabled(model.progress != nil)
-                Text("Next, macOS asks an administrator to approve the mesh helper once. "
-                    + "Then you approve this Mac with your passkey on your server.")
+                Text(Words.setupNext)
                     .typeRole(.label)
                     .foregroundStyle(Ink.secondary)
                     .fixedSize(horizontal: false, vertical: true)

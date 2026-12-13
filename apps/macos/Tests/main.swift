@@ -250,6 +250,12 @@ checks.test("a typed host name means HTTPS, and failures name the fix") {
     checks.expect(Words.joinInTerminal(server: "https://b").contains("infraternal up https://b"))
 }
 
+checks.test("the setup card says the join goes on in Terminal") {
+    checks.equal(Words.setupNext, "Joining opens Terminal, which shows a link to approve from your browser.")
+    checks.expect(!Words.setupNext.contains("passkey"), "the card still describes the in-app join")
+    checks.expect(!Words.setupNext.contains("administrator"), "the card still describes the helper prompt")
+}
+
 checks.test("the Terminal join script runs the exact words and leaves nothing behind") {
     let folder = try temporaryFolder()
     let echo = folder.appendingPathComponent("echo words")

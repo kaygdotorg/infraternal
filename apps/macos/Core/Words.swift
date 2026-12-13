@@ -4,6 +4,11 @@ import Foundation
 
 /// Turns the bundled command's stable codes into words for a person.
 enum Words {
+    /// What happens after Continue on the setup card. While the app can't show a
+    /// join link itself, the join goes on in Terminal (#876, D532); change this line
+    /// with `APP_SHOWS_JOIN_LINKS` in `up_macos_app.rs`.
+    static let setupNext = "Joining opens Terminal, which shows a link to approve from your browser."
+
     /// The message once Terminal opened to finish a join with `server` (#876, D532).
     static func joinInTerminal(server: String) -> String {
         "Terminal opened with infraternal up \(server). Finish joining there; it shows the join link."
