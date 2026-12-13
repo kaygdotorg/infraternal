@@ -110,9 +110,10 @@ pub(super) struct RecoveryHold {
 }
 
 /// Lock the install journal under `root` for a join settle's recovery and say what state the
-/// install is in. When an unfinished install registered its service, that service may still
-/// be running from a first start whose helper died (Astra #901 r8): recovery must never move
-/// keys under a running infraternal agent.
+/// install is in. When an unfinished install recorded its service's unit or enablement link
+/// ([`service_recorded`]), that service may still be running from a first start whose helper
+/// died, or from a reboot (Astra #901 r8, r12 P1-1): recovery must never move keys under a
+/// running infraternal agent.
 ///
 /// This fails closed (Astra #901 r9 P2-4). When the unit file is the one this install
 /// created, the service is stopped through `systemctl` first, exactly as the rollback would.
@@ -132,12 +133,30 @@ pub(super) fn hold_for_recovery(
 ) -> io::Result<(RecoveryHold, crate::up_link_helper::InstallState)> {
     let (journal, recovery) = journal::Journal::open(root, owner)?;
     let state = state_of(&recovery);
-    if state == crate::up_link_helper::InstallState::Unfinished && recovery.registered {
+    if state == crate::up_link_helper::InstallState::Unfinished
+        && service_recorded(root, &recovery.created)
+    {
         stop_agent_service(root, systemctl, &recovery.created).map_err(|error| {
             io::Error::other(format!("An earlier install of this device: {error}"))
         })?;
     }
     Ok((RecoveryHold { _journal: journal }, state))
+}
+
+/// Whether an install's records hold the infraternal agent's unit or its enablement link,
+/// that is, whether the service may have been started (Astra #901 r12 P1-1). The records, not
+/// the `Registered` record, decide this: a journal an older build wrote may lack
+/// `Registered` while its unit is published and enabled, and a reboot then starts the
+/// service. Each path is recorded before it is published, so a recorded path that was never
+/// published only costs a check that finds the service stopped.
+fn service_recorded(root: &Path, created: &[Created]) -> bool {
+    let unit = root.join("etc/systemd/system").join(SERVICE_NAME);
+    let enabled = root
+        .join("etc/systemd/system/multi-user.target.wants")
+        .join(SERVICE_NAME);
+    created
+        .iter()
+        .any(|entry| entry.path == unit || entry.path == enabled)
 }
 
 /// Stop the infraternal agent service a registered install may have started, and prove it
@@ -1128,13 +1147,13 @@ impl Install {
     /// stopped (Astra #901 r10 P1-2). A failure after `enable --now`, such as an interruption,
     /// a failed active check or a journal error, can leave the service running, and the
     /// join's undo must not reset the mesh or move the identity under it. Nothing to do when
-    /// the unit was never registered or the install committed.
+    /// no unit or enablement link was recorded ([`service_recorded`]) or the install committed.
     ///
     /// # Errors
     /// [`ServiceStillRunning`] when the stop failed or the service cannot be shown stopped.
     /// The installer is then held: its rollback changes nothing and keeps the journal.
     pub(super) fn quiesce(&mut self) -> io::Result<()> {
-        if self.committed || !self.registered {
+        if self.committed || !service_recorded(&self.root, &self.created) {
             return Ok(());
         }
         stop_agent_service(&self.root, &self.systemctl, &self.created).map_err(|error| {
@@ -1146,6 +1165,11 @@ impl Install {
     /// Activate in the installer's process and network namespaces when a proc tree is present.
     fn activate_copied_in(&mut self, image: VerifiedImage, proc: Option<&Path>) -> io::Result<()> {
         self.check_interruption()?;
+        // Registration is durable before any unit or enablement link is published (Astra #901
+        // r12 P1-1): an enabled unit starts at the next boot, so power lost after it is
+        // published must leave a journal whose recovery stops the service first.
+        self.journal.register()?;
+        self.registered = true;
         #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
         if self.host_firewall_policy.is_some() {
             self.install_host_firewall()?;
@@ -1189,8 +1213,6 @@ impl Install {
             &enabled,
         )?;
         self.check_interruption()?;
-        self.journal.register()?;
-        self.registered = true;
         run_systemctl(&self.systemctl, &["daemon-reload"], None)?;
         self.check_interruption()?;
         // Reload can expose a changed configuration or a unit written during enrollment.
@@ -1401,8 +1423,10 @@ impl Install {
                     .is_some_and(|metadata| entry.identity == (metadata.dev(), metadata.ino()))
         });
         // Stop affects runtime state only. Disable would also delete administrator-owned
-        // unit aliases; the inode journal already owns our sole enablement link.
-        if self.registered && own_unit {
+        // unit aliases; the inode journal already owns our sole enablement link. Our own unit
+        // is stopped even without a `Registered` record: an older build published it first,
+        // and a reboot may have started it (Astra #901 r12 P1-1).
+        if own_unit {
             run_systemctl(&self.systemctl, &["stop", SERVICE_NAME], None)?;
         }
         if self.registered && own_firewall_unit {
@@ -1888,6 +1912,86 @@ mod tests {
         }
         fs::remove_file(&units).unwrap();
         fs::rename(&kept, &units).unwrap();
+    }
+
+    /// Astra #901 r12 P1-1: the `Registered` record is durable before the service's unit or
+    /// its enablement link is recorded, so no crash leaves an enabled unit in a journal that
+    /// does not say the service may run.
+    #[test]
+    fn registration_is_journalled_before_the_unit_is_published() {
+        let fixture = super::j218_review::Fixture::new();
+        super::cut_off_before_commit(&fixture.0);
+        let records = fs::read_to_string(fixture.0.join(journal::NAME)).unwrap();
+        let position = |needle: &str| {
+            records
+                .lines()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("no {needle} record in {records}"))
+        };
+        let registered = position("\"Registered\"");
+        for published in [
+            "etc/systemd/system/infraternal-agent.service",
+            "multi-user.target.wants/infraternal-agent.service",
+        ] {
+            assert!(
+                registered < position(published),
+                "{published} was recorded before the registration: {records}"
+            );
+        }
+    }
+
+    /// Astra #901 r12 P1-1, the crash boundary as an older build left it: the unit and its
+    /// enablement link are published and recorded, the `Registered` record is missing, and a
+    /// reboot started the service. Recovery still stops it and asks whether it stopped
+    /// before anything else; while it runs, recovery fails and the unit stays.
+    #[test]
+    fn an_unregistered_journal_with_an_enabled_unit_stops_the_service_first() {
+        use crate::up_link_helper::InstallState;
+        let fixture = super::j218_review::Fixture::new();
+        let owner = nix::unistd::geteuid().as_raw();
+        super::cut_off_before_commit(&fixture.0);
+        let path = fixture.0.join(journal::NAME);
+        let records = fs::read_to_string(&path).unwrap();
+        let unregistered: String = records
+            .lines()
+            .filter(|line| *line != "\"Registered\"")
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_ne!(unregistered, records, "the fixture registered nothing");
+        fs::write(&path, unregistered).unwrap();
+        let recovery = journal::inspect(&fixture.0, owner).unwrap();
+        assert!(!recovery.registered && !recovery.committed);
+
+        let calls = fixture.0.join("calls");
+        let answer = fixture.0.join("show-answer");
+        let manager = fixture.0.join("recovery-systemctl");
+        crate::test_executable::write(
+            &manager,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" != show ] || cat '{}'\n",
+                calls.display(),
+                answer.display()
+            ),
+            0o700,
+        );
+        let unit = fixture
+            .0
+            .join("etc/systemd/system/infraternal-agent.service");
+        fs::write(&answer, "ActiveState=active\nMainPID=4242\n").unwrap();
+        assert!(super::hold_for_recovery(&fixture.0, owner, &manager).is_err());
+        assert_eq!(
+            fs::read_to_string(&calls).unwrap(),
+            format!(
+                "stop {SERVICE_NAME}\nshow --property=ActiveState --property=MainPID {SERVICE_NAME}\n"
+            )
+        );
+        assert!(
+            unit.exists(),
+            "recovery changed the install under a running service"
+        );
+        fs::write(&answer, "ActiveState=inactive\nMainPID=0\n").unwrap();
+        let (_hold, state) = super::hold_for_recovery(&fixture.0, owner, &manager).unwrap();
+        assert_eq!(state, InstallState::Unfinished);
     }
 
     /// A start that failed after `enable --now` (Astra #901 r10 P1-2): `quiesce` stops the
