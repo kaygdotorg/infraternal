@@ -370,12 +370,15 @@ async fn a_file_only_failed_start_recovers_with_the_same_key() {
 
 /// A first start that made a link, then failed: its key cannot be kept. The identity still
 /// goes back to the pending join, `up` names both steps, and a re-run without
-/// `--start-over` is refused before any link and retires nothing. With `--start-over` the
-/// pending join is retired and removed, and the next offer has a new installation ID and
-/// new keys.
+/// `--start-over` is refused before any link and retires nothing.
+///
+/// What `--start-over` then does to the made link is the mesh crate's kernel retirement
+/// (`Retirement::execute`: delete the link, drop the filter through nft). That needs root,
+/// which the helper has and this test does not, so the new-identity half of start-over is
+/// [`starting_over_gives_a_new_installation_and_keys`] on a pending join without a link.
 #[cfg(feature = "plugin-mesh")]
 #[tokio::test]
-async fn a_failed_start_that_made_a_link_starts_over_only_on_request() {
+async fn a_failed_start_that_made_a_link_is_refused_until_start_over() {
     let root = Scratch::new();
     let (join, offer, settle, agent) = settled_join(&root).await;
     let named = offer.wireguard_key.unwrap();
@@ -403,11 +406,33 @@ async fn a_failed_start_that_made_a_link_starts_over_only_on_request() {
         key,
         "nothing is retired without --start-over"
     );
+}
+
+/// `--start-over` on a pending join retires it and removes it, so the next offer has a new
+/// installation ID, a new identity key and a new `WireGuard` key, and the old key is gone. The
+/// pending join here holds what a failed first start without a link leaves behind (the reset
+/// baseline), so no kernel state needs retiring.
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn starting_over_gives_a_new_installation_and_keys() {
+    let root = Scratch::new();
+    let (join, offer, settle, agent) = settled_join(&root).await;
+    let result = activate_settled(Some(&settle), &agent, || {
+        Err(io::Error::other("the service did not start"))
+    });
+    assert_eq!(result.unwrap_err().to_string(), "the service did not start");
+    let mesh = join.join(IDENTITY_FOLDER).join(MESH_FOLDER);
+    let old_key = std::fs::read(mesh.join("mesh-private-key")).unwrap();
 
     let fresh = fresh_holder(&join, "build-01".to_owned(), true).unwrap();
     assert_ne!(fresh.offer().installation_id, offer.installation_id);
     assert_ne!(fresh.offer().identity_key, offer.identity_key);
     assert_ne!(fresh.offer().wireguard_key, offer.wireguard_key);
+    assert_ne!(
+        std::fs::read(mesh.join("mesh-private-key")).unwrap(),
+        old_key,
+        "the old key was retired"
+    );
 }
 
 /// Starting over on a device with no pending join changes nothing and joins fresh.
