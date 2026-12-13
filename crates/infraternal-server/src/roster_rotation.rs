@@ -51,6 +51,12 @@ impl Channel {
         actor: &EmbeddedAgent,
         action: &str,
     ) -> Result<(), &'static str> {
+        if !matches!(action, "mesh.rotation.commit" | "mesh.configure") {
+            return Ok(());
+        }
+        // One roster exchange with this host at a time: its commit follower may be offering
+        // the same head right now (`RosterFeed::host_turn`).
+        let _turn = self.feed.host_turn(self.host).await;
         match action {
             "mesh.rotation.commit" => self.order_pending(actor).await,
             "mesh.configure" => self.sync_before_configure(actor).await?,

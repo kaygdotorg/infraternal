@@ -1,6 +1,7 @@
 //! Browser approval and machine admission for the hosts:join API scope (D336, D370, D449).
 
 use std::{
+    collections::HashMap,
     net::IpAddr,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
@@ -14,8 +15,8 @@ use axum::{
 };
 use infraternal_plugin_api::{is_join_key_id, storage::begin_immediate};
 use infraternal_roster::{
-    AccountId, AdminId, Approver, Delta, InstallMode, MachineKind, MachineRecord, Operation,
-    PolicyId, RequestId, RosterError, SetupPolicy, TagId,
+    AccountId, AdminId, Approver, Delta, InstallMode, InstallationId, MachineKind, MachineRecord,
+    Operation, PolicyId, RequestId, RosterError, SetupPolicy, TagId,
     codec::Reader,
     join_link::HostOffer,
     keeper::{Keeper, KeeperError, Receipt, SetupClaim, SetupProjectionReceipt, TrustedClock},
@@ -808,6 +809,10 @@ pub(crate) struct KeeperSlot {
     /// Wakes the hosts' roster followers when a keeper is installed and after every commit
     /// that moves its head ([`HeldKeeper`]). See [`RosterFeed::changes`].
     moved: Arc<tokio::sync::watch::Sender<()>>,
+    /// One roster turn per host, so the server never runs two `roster.sync` exchanges with the
+    /// same host at once (see [`RosterFeed::host_turn`]). Entries whose turn nobody holds or
+    /// waits for are dropped on the next lookup.
+    turns: Mutex<HashMap<InstallationId, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     /// Newest rotation ordered by this process, used to fence peer configuration.
     #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
     rotation_generation: std::sync::atomic::AtomicU64,
@@ -889,6 +894,33 @@ impl RosterFeed {
     /// sync, so a commit during that sync still wakes it afterwards.
     pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.slot.moved.subscribe()
+    }
+
+    /// Wait for `host`'s roster turn and hold it until the guard drops (#801 L1 d, Astra).
+    ///
+    /// A host's infraternal agent answers one `roster.sync` at a time and refuses a second one
+    /// while the first runs. Without a turn, a mesh configuration's catch-up and the host's
+    /// commit follower could collide, and the refused one would leave the host a change behind,
+    /// a revocation included, until the next commit. Every exchange with one host (its
+    /// follower, the mesh catch-up, a rotation) takes this turn first; different hosts never
+    /// wait for each other.
+    pub(crate) async fn host_turn(&self, host: InstallationId) -> tokio::sync::OwnedMutexGuard<()> {
+        let turn = {
+            let mut turns = self
+                .slot
+                .turns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            turns.retain(|_, turn| turn.strong_count() > 0);
+            if let Some(turn) = turns.get(&host).and_then(std::sync::Weak::upgrade) {
+                turn
+            } else {
+                let turn = Arc::new(tokio::sync::Mutex::new(()));
+                turns.insert(host, Arc::downgrade(&turn));
+                turn
+            }
+        };
+        turn.lock_owned().await
     }
 
     /// The generation-zero pin and signed genesis for first admission over the local socket.

@@ -311,7 +311,9 @@ mod tests {
             peer, calls,
         ));
         let agent = crate::embedded::EmbeddedAgent::from_test_socket(socket);
-        let sync = tokio::spawn(crate::remote_runtime::sync_embedded_roster(&agent, feed));
+        let sync = tokio::spawn(crate::remote_runtime::sync_embedded_roster(
+            &agent, feed, None,
+        ));
         let (action, _) = tokio::time::timeout(std::time::Duration::from_secs(5), seen.recv())
             .await
             .expect("the server host's agent was never offered the roster")
@@ -376,7 +378,9 @@ mod tests {
             ),
         );
         let agent = crate::embedded::EmbeddedAgent::from_test_socket(socket);
-        let sync = tokio::spawn(crate::remote_runtime::sync_embedded_roster(&agent, feed));
+        let sync = tokio::spawn(crate::remote_runtime::sync_embedded_roster(
+            &agent, feed, None,
+        ));
         assert!(
             auth.join_keeper
                 .install(super::super::join_keys::JoinKeys::new(keeper))

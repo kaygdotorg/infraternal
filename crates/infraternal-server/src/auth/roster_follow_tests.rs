@@ -181,6 +181,7 @@ async fn the_server_host_is_offered_each_commit() {
     let follower = tokio::spawn(crate::remote_runtime::sync_embedded_roster(
         &host.agent,
         feed,
+        None,
     ));
     assert_eq!(host.next("the head at start").await, "sync:0");
 
@@ -191,40 +192,167 @@ async fn the_server_host_is_offered_each_commit() {
     follower.abort();
 }
 
-/// Every connected host is offered the new head after a commit, once per round, and the
-/// worker ends once the registry is gone. Before slice d a linked host saw the chain only
-/// when it linked.
+/// A connected host is offered the new head after every commit and when it links again, and
+/// its follower ends once the server forgets the host. Before slice d a linked host saw the
+/// chain only when it linked.
 #[tokio::test]
-async fn connected_hosts_are_offered_each_commit() {
+async fn a_connected_host_is_offered_each_commit_and_each_relink() {
     let (deployment, keeper) = Deployment::new(43);
     let slot = KeeperSlot::holding(JoinKeys::new(keeper));
     let feed = RosterFeed::over(Arc::clone(&slot));
-    let mut first = StandIn::new(current);
-    let mut second = StandIn::new(current);
-    let registry = Arc::new(Mutex::new(Some(vec![
-        first.agent.clone(),
-        second.agent.clone(),
-    ])));
-    let listed = Arc::clone(&registry);
-    let worker = tokio::spawn(crate::remote_runtime::push_roster_on_commit(
+    let mut host = StandIn::new(current);
+    let (entry, relinked) = tokio::sync::watch::channel(uuid::Uuid::nil());
+    let follower = tokio::spawn(crate::remote_runtime::follow_host_roster(
+        host.agent.downgrade(),
         feed.clone(),
-        feed.changes(),
-        move || {
-            let hosts = listed.lock().unwrap().clone();
-            async move { hosts }
-        },
+        InstallationId([7; 16]),
+        relinked,
     ));
-    tokio::task::yield_now().await;
-    assert!(first.seen.try_recv().is_err(), "offered before any commit");
+    assert_eq!(host.next("the head when it links").await, "sync:0");
 
     deployment.join_host(slot.get().unwrap(), 7, [0x22; 32]);
-    assert_eq!(first.next("the head after a join").await, "sync:1");
-    assert_eq!(second.next("the head after a join").await, "sync:1");
+    assert_eq!(host.next("the head after a join").await, "sync:1");
+    entry.send_replace(uuid::Uuid::new_v4());
+    assert_eq!(host.next("the head after it linked again").await, "sync:1");
 
-    registry.lock().unwrap().take();
-    deployment.join_host(slot.get().unwrap(), 8, [0x33; 32]);
-    tokio::time::timeout(WAIT, worker)
+    drop(entry);
+    tokio::time::timeout(WAIT, follower)
         .await
-        .expect("the worker outlived its registry")
+        .expect("the follower outlived its host")
         .unwrap();
+}
+
+/// One answer from [`timed_host`]: the reply, or `None` for no answer.
+type Answer = std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send>>;
+
+/// A stand-in host as a plain function of its input, for tests on the paused clock: it waits
+/// `delay` before each answer and then answers `{"after": n}` when `answer(call number)` is
+/// `Some(n)` (it is behind), else `{}` (it is current). It counts the calls and sends the
+/// offered head's generation on `offers`.
+fn timed_host(
+    delay: Duration,
+    answer: fn(u64) -> Option<u64>,
+    calls: Arc<Mutex<u64>>,
+    offers: tokio::sync::mpsc::UnboundedSender<u64>,
+) -> impl FnMut(Vec<u8>) -> Answer {
+    move |input| {
+        let input: Value = serde_json::from_slice(&input).unwrap();
+        let head = STANDARD.decode(input["head"].as_str().unwrap()).unwrap();
+        let _ = offers.send(HeadTuple::from_bytes(&head).unwrap().generation);
+        let call = {
+            let mut calls = calls.lock().unwrap();
+            *calls += 1;
+            *calls
+        };
+        Box::pin(async move {
+            // sleep: the stand-in host's answer time, on the paused test clock (no real wait).
+            tokio::time::sleep(delay).await;
+            let reply = match answer(call) {
+                Some(after) => serde_json::json!({ "after": after }),
+                None => serde_json::json!({}),
+            };
+            Some(serde_json::to_vec(&reply).unwrap())
+        })
+    }
+}
+
+/// A host that answers every call just before the per-call timeout and never moves forward
+/// gets two calls, not 513, and delays no other host: a second host is offered each commit at
+/// once while the first one stalls (Astra P1 on slice d r1).
+#[tokio::test(start_paused = true)]
+async fn a_stalling_host_delays_only_itself() {
+    let (deployment, keeper) = Deployment::new(44);
+    let slot = KeeperSlot::holding(JoinKeys::new(keeper));
+    let feed = RosterFeed::over(Arc::clone(&slot));
+    deployment.join_host(slot.get().unwrap(), 7, [0x22; 32]);
+    let just_under = Duration::from_millis(9_900);
+
+    let stalled_calls = Arc::new(Mutex::new(0));
+    let (stalled_offers, mut stalled_seen) = tokio::sync::mpsc::unbounded_channel();
+    let (_stalled_entry, relinked) = tokio::sync::watch::channel(uuid::Uuid::nil());
+    let stalled = tokio::spawn({
+        let feed = feed.clone();
+        let calls = Arc::clone(&stalled_calls);
+        async move {
+            crate::remote_runtime::follow_roster(
+                &feed,
+                InstallationId([7; 16]),
+                relinked,
+                timed_host(just_under, |_| Some(0), calls, stalled_offers),
+            )
+            .await;
+        }
+    });
+
+    let (good_offers, mut good_seen) = tokio::sync::mpsc::unbounded_channel();
+    let (_good_entry, relinked) = tokio::sync::watch::channel(uuid::Uuid::nil());
+    let good = tokio::spawn({
+        let feed = feed.clone();
+        async move {
+            crate::remote_runtime::follow_roster(
+                &feed,
+                InstallationId([8; 16]),
+                relinked,
+                timed_host(
+                    Duration::ZERO,
+                    |_| None,
+                    Arc::new(Mutex::new(0)),
+                    good_offers,
+                ),
+            )
+            .await;
+        }
+    });
+    assert_eq!(stalled_seen.recv().await, Some(1));
+    assert_eq!(good_seen.recv().await, Some(1));
+
+    // The stalling host is still inside its first call; the other host is offered the next
+    // commit right away.
+    let started = tokio::time::Instant::now();
+    deployment.join_host(slot.get().unwrap(), 8, [0x33; 32]);
+    assert_eq!(good_seen.recv().await, Some(2));
+    assert!(
+        started.elapsed() < just_under,
+        "a stalling host delayed another"
+    );
+
+    // Each catch-up asks for the change after generation 0 twice and then ends: one for the
+    // first head, one for the head after the commit above, then the host is left alone. Without
+    // the progress check it would still be asking, one call every 9.9 s.
+    // sleep: on the paused clock, until both catch-ups would have ended (no real wait).
+    tokio::time::sleep(just_under * 11 / 2).await;
+    assert_eq!(
+        *stalled_calls.lock().unwrap(),
+        4,
+        "a host that never moved forward kept its catch-up"
+    );
+    stalled.abort();
+    good.abort();
+}
+
+/// A host that does move forward, one change per call just before each call's timeout,
+/// still has its whole catch-up cut at `ROSTER_CATCH_UP` (a minute), not 513 calls.
+#[tokio::test(start_paused = true)]
+async fn a_slow_host_catch_up_is_bounded_in_time() {
+    let (deployment, keeper) = Deployment::new(45);
+    let slot = KeeperSlot::holding(JoinKeys::new(keeper));
+    let feed = RosterFeed::over(Arc::clone(&slot));
+    for id in 0..20 {
+        deployment.join_host(slot.get().unwrap(), 10 + id, [20 + id; 32]);
+    }
+    let calls = Arc::new(Mutex::new(0));
+    let (offers, _seen) = tokio::sync::mpsc::unbounded_channel();
+    let started = tokio::time::Instant::now();
+    let made = crate::remote_runtime::sync_roster_steps(
+        &feed,
+        timed_host(
+            Duration::from_millis(9_900),
+            |call| Some(call - 1),
+            Arc::clone(&calls),
+            offers,
+        ),
+    )
+    .await;
+    assert!(made <= 7, "{made} calls ran past the catch-up bound");
+    assert!(started.elapsed() <= Duration::from_secs(61));
 }

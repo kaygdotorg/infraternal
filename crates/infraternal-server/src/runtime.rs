@@ -564,8 +564,6 @@ async fn remote_router(
     enrollment_store.2 = hosts.5.clone();
     enrollment_store.set_auth(auth.clone());
     crate::remote_runtime::install_move_push(&auth, &hosts);
-    // Every connected host follows the keeper's commits, not only its head at link time.
-    crate::remote_runtime::install_roster_push(&hosts);
     // No provisioning batch survives a process restart. Consume its durable
     // retirement intent before any listener can admit the abandoned identity.
     enrollment_store
@@ -962,7 +960,15 @@ async fn build_router_core(
     // #801, D436): now, after genesis installs the keeper, and after an agent restart.
     #[cfg(all(feature = "remote", target_os = "linux"))]
     if let Some(feed) = auth.roster_feed() {
-        tokio::spawn(crate::remote_runtime::sync_embedded_roster(&agent, feed));
+        // The server host's installation, when its identity folder was opened here: its
+        // follower then shares the host's roster turn with the mesh catch-up.
+        #[cfg(feature = "mesh")]
+        let host = server_roster_id.map(|id| infraternal_roster::InstallationId(id.into_bytes()));
+        #[cfg(not(feature = "mesh"))]
+        let host = None;
+        tokio::spawn(crate::remote_runtime::sync_embedded_roster(
+            &agent, feed, host,
+        ));
     }
     #[cfg(feature = "remote")]
     let auth_api_issuer = issuer.clone();
