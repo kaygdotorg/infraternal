@@ -848,6 +848,21 @@ fn remove_join_folder(join: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Tests only: leave `contents` as the [`SETTLING`] marker in the pending join `join`, as
+/// [`Settle::mark`] writes it (mode 0600), so recovery reads it like a crash's.
+#[cfg(test)]
+pub(crate) fn write_marker(join: &Path, contents: &[u8]) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(join.join(SETTLING))
+        .and_then(|mut marker| marker.write_all(contents))
+        .expect("test marker");
+}
+
 /// Remove the [`SETTLING`] marker from the pending join `join`, durably. Already gone counts
 /// as done, so a repeated undo or recovery lands in the same place.
 ///

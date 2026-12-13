@@ -201,7 +201,7 @@ fn marked(root: &Path) -> PathBuf {
     fs::create_dir(agent.join("node-identity")).unwrap();
     let join = root.join("var/lib/infraternal/join");
     fs::DirBuilder::new().mode(0o700).create(&join).unwrap();
-    fs::write(join.join("settling"), [7; 32]).unwrap();
+    crate::up_link_helper::write_marker(&join, &[7; 32]);
     join
 }
 
@@ -327,7 +327,7 @@ fn a_committed_install_with_a_leftover_marker_is_already_joined() {
 fn leftover_marker(root: &Path) -> PathBuf {
     let join = root.join("var/lib/infraternal/join");
     fs::DirBuilder::new().mode(0o700).create(&join).unwrap();
-    fs::write(join.join("settling"), [7; 32]).unwrap();
+    crate::up_link_helper::write_marker(&join, &[7; 32]);
     join
 }
 

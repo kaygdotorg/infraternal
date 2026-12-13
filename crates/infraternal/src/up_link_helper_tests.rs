@@ -734,7 +734,7 @@ async fn an_undo_cut_off_after_the_move_back_is_finished_next_time() {
     std::fs::remove_dir_all(&agent).unwrap();
     for _ in 0..2 {
         host_roster::pin_link_join(&settle.join, &settle.accepted).ok();
-        std::fs::write(join.join(SETTLING), settle.offer).unwrap();
+        write_marker(&join, &settle.offer);
         assert_eq!(
             recovered(&join, &agent, InstallState::Absent).unwrap(),
             Recovered::Fresh
@@ -802,7 +802,7 @@ async fn an_identity_in_both_folders_or_with_other_keys_is_not_taken_back() {
     assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_ok());
 
     std::fs::remove_dir(join.join(IDENTITY_FOLDER)).unwrap();
-    std::fs::write(join.join(SETTLING), [7; 32]).unwrap();
+    write_marker(&join, &[7; 32]);
     assert_eq!(
         recovered(&join, &agent, InstallState::Unfinished).unwrap(),
         Recovered::StartOver
@@ -836,6 +836,51 @@ fn no_marker_means_nothing_to_recover() {
             Recovered::Nothing
         );
     }
+}
+
+/// Astra #901 r12 P2-4: a marker that is no file `up` wrote (a FIFO, one others may read, one
+/// with a second link) is an error that keeps it and changes nothing, never "start over",
+/// and a FIFO is refused at once instead of hanging recovery. Contents that are no digest
+/// are the bad-digest case, which starts over.
+#[test]
+fn a_marker_up_did_not_write_is_an_error_not_a_start_over() {
+    let root = Scratch::new();
+    let join = root.0.join("join");
+    let agent = agent_folder(&root.0);
+    open_join_folder(&join).unwrap();
+    let marker = join.join(SETTLING);
+    let recover = || {
+        super::recover_settle::recover_with(
+            &join,
+            &agent,
+            InstallState::Absent,
+            #[cfg(feature = "plugin-mesh")]
+            test_enrolment,
+        )
+    };
+    nix::unistd::mkfifo(&marker, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+    assert!(recover().is_err(), "a FIFO marker read as a digest");
+    assert!(marked(&join));
+    std::fs::remove_file(&marker).unwrap();
+
+    write_marker(&join, &[7; 32]);
+    std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(recover().is_err(), "a marker others may read was trusted");
+    assert!(marked(&join));
+    std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let second = root.0.join("second-link");
+    std::fs::hard_link(&marker, &second).unwrap();
+    assert!(
+        recover().is_err(),
+        "a marker with a second link was trusted"
+    );
+    assert!(marked(&join));
+    std::fs::remove_file(&second).unwrap();
+
+    write_marker(&join, b"short");
+    assert_eq!(recover().unwrap(), Recovered::StartOver);
+    assert!(marked(&join), "the marker goes only with --start-over");
 }
 
 /// Starting over on a device with no pending join changes nothing and joins fresh.

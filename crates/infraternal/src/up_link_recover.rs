@@ -100,7 +100,7 @@ pub(super) fn recover_with(
         remove_join_folder(join)?;
         return Ok(Recovered::Installed);
     }
-    let Some(settled) = read_marker(&marker) else {
+    let Some(settled) = read_marker(&marker)? else {
         return Ok(Recovered::StartOver);
     };
     let in_agent = present(&agent.join(IDENTITY_FOLDER))?;
@@ -134,18 +134,41 @@ pub(super) fn recover_with(
     }
 }
 
-/// The offer digest a marker holds, or `None` when it cannot be read as one.
-fn read_marker(marker: &Path) -> Option<[u8; 32]> {
+/// The offer digest a marker holds, or `None` when its contents are not one digest.
+///
+/// Only a marker [`Settle::mark`](super::Settle::mark) could have written is read (Astra #901
+/// r12 P2-4): a regular file of this user's, mode 0600, with one link, opened without
+/// following a link and without blocking, so a FIFO or device at its name is refused at once
+/// instead of hanging recovery. Contents that are not 32 bytes are a bad digest (`None`, the
+/// join starts over); a marker that breaks a rule or cannot be read is an error, which keeps
+/// the marker and changes nothing. The two are never confused.
+///
+/// # Errors
+/// The marker is not such a file, or a filesystem error.
+fn read_marker(marker: &Path) -> io::Result<Option<[u8; 32]>> {
     use std::io::Read as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(marker)
-        .ok()?;
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(marker)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != nix::unistd::geteuid().as_raw()
+        || metadata.mode() & 0o7777 != 0o600
+        || metadata.nlink() != 1
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not the file infraternal up writes. Nothing was changed; report this before you run infraternal up again",
+                marker.display()
+            ),
+        ));
+    }
     let mut bytes = Vec::new();
-    file.take(33).read_to_end(&mut bytes).ok()?;
-    bytes.try_into().ok()
+    file.take(33).read_to_end(&mut bytes)?;
+    Ok(bytes.try_into().ok())
 }
 
 /// Whether `path` exists, not following a final link.
