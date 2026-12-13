@@ -8726,6 +8726,12 @@ access (#341 B19).
        deployment: it cannot open the vaults, open terminals or approve
        anything. The "customer's first device takes the Secrets role"
        part is withdrawn.
+     - *Clarified (owner, 2026-12-13 ~22:00 IST):* kayg: "don't build this
+       into the server role though? it should have a secrets role?". The
+       store is the Secrets role on the machine's own infraternal agent
+       (D497, D512), a separate service with its own systemd-made user
+       (D540). The server process never holds or reads vault files
+       (D491), and the server role gains nothing.
      - **(c) Each device signs its own relay's key,** the server's relay
        included, tied to the admin's grant. The certificate authority is
        not on the relay path. There is no extra admin pin on every relay
