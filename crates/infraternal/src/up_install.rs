@@ -516,6 +516,10 @@ pub(super) fn known_path_link(
         return Ok(false);
     }
     let target = fs::read_link(link)?;
+    // up's own link keeps its #338 rule, link facts only (orch on r13e): SERVICE_BINARY lives
+    // in the root-made tree up's own install creates and proves, so proving it again here
+    // could only turn a leftover own link into a printed move of up's own file. The server's
+    // image is in a tree up didn't make, so it is proven before its link is kept.
     Ok(target == Path::new(SERVICE_BINARY)
         || (target == Path::new(super::RELEASE_CLI_IMAGE) && release_image_trusted(root, owner)))
 }
