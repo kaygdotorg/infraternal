@@ -293,6 +293,11 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
                     return Err(tell(&mut output, Failure::LocalState));
                 }
             };
+            #[cfg(test)]
+            if TEST_STOP_AFTER_HOLDER.get() {
+                drop(holder);
+                return Err(tell(&mut output, Failure::Unreachable));
+            }
             write_started(&mut output, &Started::Offer(holder.offer().clone()))
                 .map_err(|_| Failure::Failed)?;
             match serve(&mut ReadAdapter(input), &mut output, holder) {
@@ -706,6 +711,11 @@ thread_local! {
     /// Whether the root helper on this thread stops (as `Unreachable`) once its recovery, set
     /// aside and preflight are done, before it offers a link (the entry tests' helper child).
     pub(super) static TEST_STOP_BEFORE_OFFER: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Whether the root helper on this thread stops (as `Unreachable`) once it holds the keys
+    /// of a fresh join, before it offers them: a `--start-over` has retired the old pending
+    /// join by then, so a test reads the new keys from disk (#801 L1).
+    pub(super) static TEST_STOP_AFTER_HOLDER: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 

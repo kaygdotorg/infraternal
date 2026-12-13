@@ -40,18 +40,23 @@ impl Substitute {
         // The root helper for `--start-over` runs: this test binary
         // again, as `link_helper_child`, on the same root. Its frames go to `up` on fd 3; the
         // test harness's own lines go to stderr.
-        let helper = format!(
-            "#!/bin/sh\necho \"$@\" >> '{ran}'\nexec 3>&1 1>&2\nUP_TEST_HELPER_ROOT='{root}' UP_TEST_HELPER_SERVER=\"$4\" exec '{test}' --exact up::entry_tests::link_helper_child --ignored --nocapture --test-threads=1\n",
-            ran = root.join("sudo-ran").display(),
-            root = root.display(),
-            test = std::env::current_exe().unwrap().display(),
-        );
-        crate::test_executable::write(&tools.join("helper-sudo"), &helper, 0o700);
+        crate::test_executable::write(&tools.join("helper-sudo"), &helper_sudo(&root, ""), 0o700);
         // The program `up` asks sudo to run, in a folder only this user can change.
         crate::test_executable::write(&tools.join("infraternal"), "#!/bin/sh\n", 0o700);
         super::TEST_EXECUTABLE.set(Some(tools.join("infraternal")));
         TEST_MACHINE.set(Some(machine_at(&root, is_root)));
         Self(root)
+    }
+
+    /// The root helper `tools/helper-sudo` starts goes one step further: past the fresh join's
+    /// key holder, so a `--start-over` has retired the old pending join and the new keys are
+    /// on disk, then it stops before it offers them (#801 L1).
+    fn helper_stops_after_holder(&self) {
+        crate::test_executable::write(
+            &self.0.join("tools/helper-sudo"),
+            &helper_sudo(&self.0, "UP_TEST_HELPER_AFTER_HOLDER=1 "),
+            0o700,
+        );
     }
 
     /// The substitute service manager shows the infraternal agent service stopped, the proof
@@ -87,6 +92,17 @@ impl Drop for Substitute {
     }
 }
 
+/// The substitute `sudo` that starts the root helper for a run under `root`: this test binary
+/// again, as [`link_helper_child`], with `environment` (`NAME=value `, or empty) added.
+fn helper_sudo(root: &Path, environment: &str) -> String {
+    format!(
+        "#!/bin/sh\necho \"$@\" >> '{ran}'\nexec 3>&1 1>&2\n{environment}UP_TEST_HELPER_ROOT='{root}' UP_TEST_HELPER_SERVER=\"$4\" exec '{test}' --exact up::entry_tests::link_helper_child --ignored --nocapture --test-threads=1\n",
+        ran = root.join("sudo-ran").display(),
+        root = root.display(),
+        test = std::env::current_exe().unwrap().display(),
+    )
+}
+
 /// The substitute machine under `root`, with its tools in `root/tools`.
 fn machine_at(root: &Path, is_root: bool) -> Machine {
     let tools = root.join("tools");
@@ -105,8 +121,10 @@ fn machine_at(root: &Path, is_root: bool) -> Machine {
 }
 
 /// The root helper `tools/helper-sudo` starts for a `--start-over` run: the real helper (`run_helper`) on the substitute machine the run names, which stops
-/// as `Unreachable` past its recovery, set aside and preflight. It writes its frames to fd 3,
-/// `up`'s pipe. Run alone it does nothing.
+/// as `Unreachable` past its recovery, set aside and preflight, or with
+/// `UP_TEST_HELPER_AFTER_HOLDER` once it holds a fresh join's keys
+/// ([`Substitute::helper_stops_after_holder`]). It writes its frames to fd 3, `up`'s pipe.
+/// Run alone it does nothing.
 #[test]
 #[ignore = "the root helper of the helper-flow tests; their sudo starts it with its environment"]
 fn link_helper_child() {
@@ -117,7 +135,11 @@ fn link_helper_child() {
         return;
     };
     TEST_MACHINE.set(Some(machine_at(Path::new(&root), true)));
-    super::link_flow::TEST_STOP_BEFORE_OFFER.set(true);
+    if std::env::var_os("UP_TEST_HELPER_AFTER_HOLDER").is_some() {
+        super::link_flow::TEST_STOP_AFTER_HOLDER.set(true);
+    } else {
+        super::link_flow::TEST_STOP_BEFORE_OFFER.set(true);
+    }
     let pipe = fs::OpenOptions::new()
         .write(true)
         .open("/proc/self/fd/3")
@@ -675,19 +697,20 @@ fn start_over_on_an_installed_device_names_the_uninstall() {
         ))
     );
     let printed = up_cli(&machine, &listener, &["up", &server, "--start-over"]);
-    // The reason, then the next step with the address filled in. Long lines may wrap.
+    // The reason, then the next step with the address filled in, exactly the owner's
+    // sentence and nothing else about where to go. Long lines may wrap.
     let words = printed.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(
-        words.contains("This device already has an infraternal install."),
-        "{printed}"
-    );
-    assert!(
-        words.contains(&format!(
+    let reason = words
+        .find("This device already has an infraternal install.")
+        .unwrap_or_else(|| panic!("{printed}"));
+    let next = words
+        .find(&format!(
             "To join it again as a new device, run sudo infraternal uninstall --system, then sudo infraternal up {server}."
-        )),
-        "{printed}"
-    );
+        ))
+        .unwrap_or_else(|| panic!("{printed}"));
+    assert!(reason < next, "{printed}");
     assert!(!printed.contains("--rejoin"), "{printed}");
+    assert!(!printed.contains("Devices"), "{printed}");
     let agent = machine.0.join("var/lib/infraternal/agent");
     assert_eq!(
         crate::remote::local_enrolled_host(&agent, nix::unistd::geteuid().as_raw()).unwrap(),
@@ -761,6 +784,117 @@ fn uninstall_then_up_joins_again_as_a_new_device() {
         assert_ne!(new.wireguard_key, old.wireguard_key);
     }
     assert!(join.join("retired-1/agent").is_dir());
+}
+
+/// How a join can be cut off after the roster commit landed, before anything finished
+/// installing (#801 L1): what the device has then.
+#[derive(Clone, Copy, Debug)]
+enum Interrupted {
+    /// The keys in the pending join, no marker: the device stopped before it settled.
+    Pending,
+    /// A settle marker beside the keys in the pending join: an undo that put them back and
+    /// stopped before it removed the marker.
+    Marked,
+    /// The keys in the pending join beside an install that stopped before it settled or
+    /// committed, its unit published, and a folder an earlier `--start-over` set aside. (A
+    /// marker beside a half install needs the install's enrollment to reset its mesh folder;
+    /// the helper's tests cover that recovery with their own enrollment reader.)
+    HalfInstalled,
+}
+
+/// Give the machine at `root` a join cut off as `how` says, and return the offer the
+/// approver saw: the keys the roster now holds.
+fn interrupted(root: &Path, how: Interrupted) -> infraternal_roster::join_link::HostOffer {
+    let base = root.join("var/lib/infraternal");
+    folders(&base);
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o711)).unwrap();
+    let join = base.join("join");
+    let offer = pending_offer(&join);
+    match how {
+        Interrupted::Pending => {}
+        Interrupted::Marked => crate::up_link_helper::write_marker(
+            &join,
+            &crate::up_link_helper::settle_digest(&offer),
+        ),
+        Interrupted::HalfInstalled => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(join.join("retired-1/agent"))
+                .unwrap();
+            super::install::cut_off_before_commit(root);
+            assert!(super::install::has_install_records(root).unwrap());
+        }
+    }
+    offer
+}
+
+/// The offer of the keys in the pending join `join`, made there first if there are none: what
+/// the next offer would be, read without starting over.
+fn pending_offer(join: &Path) -> infraternal_roster::join_link::HostOffer {
+    crate::up_link_helper::fresh_holder(join, "build-01".to_owned(), false)
+        .unwrap()
+        .offer()
+        .clone()
+}
+
+/// The approver's way out for a device the roster already holds (`anchor_refused`, slice c
+/// r3e), on a device whose join was cut off before anything finished installing (#801 L1):
+/// the person types `sudo infraternal up <address> --start-over` at the real command line.
+/// The root helper retires the old pending join and holds new keys: a new installation ID, a
+/// new identity key and a new `WireGuard` key, ready to offer. Nothing asks to remove it in
+/// Devices first, and a folder an earlier `--start-over` set aside is kept.
+#[test]
+fn start_over_on_an_interrupted_device_offers_new_keys() {
+    for how in [
+        Interrupted::Pending,
+        Interrupted::Marked,
+        Interrupted::HalfInstalled,
+    ] {
+        let machine = Substitute::new(true);
+        #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+        crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+        machine.service_stopped();
+        machine.helper_stops_after_holder();
+        let old = interrupted(&machine.0, how);
+        let join = machine.0.join("var/lib/infraternal/join");
+        let (listener, server) = quiet_server();
+        let printed = up_cli(&machine, &listener, &["up", &server, "--start-over"]);
+        assert!(
+            machine.sudo_runs().contains("__up-system"),
+            "{how:?}: the helper ran: {printed}"
+        );
+        assert!(!printed.contains("Devices"), "{how:?}: {printed}");
+        assert!(!join.join("settling").exists(), "{how:?}: {printed}");
+        let new = pending_offer(&join);
+        assert_ne!(
+            new.installation_id.0, old.installation_id.0,
+            "{how:?}: {printed}"
+        );
+        assert!(new.identity_key != old.identity_key, "{how:?}");
+        #[cfg(feature = "plugin-mesh")]
+        {
+            assert!(new.wireguard_key.is_some(), "{how:?}");
+            assert_ne!(new.wireguard_key, old.wireguard_key, "{how:?}");
+        }
+        if matches!(how, Interrupted::HalfInstalled) {
+            assert!(
+                join.join("retired-1/agent").is_dir(),
+                "{how:?}: set aside, kept"
+            );
+        }
+    }
+}
+
+/// Without `--start-over`, the same cut-off join is offered again with the keys the roster
+/// already holds, which the approver refuses: what the way out above is for (#801 L1).
+#[test]
+fn an_interrupted_join_left_alone_offers_the_same_keys() {
+    let machine = Substitute::new(true);
+    let old = interrupted(&machine.0, Interrupted::Pending);
+    let again = pending_offer(&machine.0.join("var/lib/infraternal/join"));
+    assert_eq!(again.installation_id.0, old.installation_id.0);
+    assert!(again.identity_key == old.identity_key);
 }
 
 /// Run the commands `up` prints for an install it didn't make under `root` (D545), exactly as
