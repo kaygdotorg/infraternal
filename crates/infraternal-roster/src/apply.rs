@@ -228,6 +228,10 @@ fn check_header_and_approver<'d>(
 ///   hosts belong to the owner).
 /// - **No admin key on another account that is a person's or owns devices.**
 ///   An admin key on that account would pass the own-account exemption above.
+/// - **No key on another admin's account.** An admin's own account gets new
+///   person and admin keys from that admin only. Otherwise an admin could
+///   plant a key on a device-free admin account and act as it once that
+///   account enrols or keeps a device (Astra review of #951 A4″, P1).
 ///
 /// The same holds between admins: a device whose owner account holds a live
 /// admin key is added or re-keyed only by an admin of that account. Without
@@ -244,9 +248,9 @@ fn check_header_and_approver<'d>(
 /// # Errors
 ///
 /// [`RosterError::Refused`] for an admin-approved add or key replacement of a
-/// device whose owner is another account with a live person key, or an
-/// admin-approved person or admin key for another account that holds a
-/// person key or owns a live device.
+/// device whose owner is another account with a live person or admin key, or
+/// an admin-approved person or admin key for another account that holds a
+/// person key, an admin key or owns a live device.
 fn check_admin_scope(
     state: &RosterState,
     op: &Operation,
@@ -259,6 +263,11 @@ fn check_admin_scope(
                     "an admin never gives a person key to an account that owns devices; remove its devices first",
                 ));
             }
+            if record.account_id != *admin_account && has_admin_key(state, &record.account_id) {
+                return Err(RosterError::Refused(
+                    "an admin never adds a key to another admin's account; that admin adds it",
+                ));
+            }
             return Ok(());
         }
         Operation::AddAdmin(record) => {
@@ -268,6 +277,11 @@ fn check_admin_scope(
             {
                 return Err(RosterError::Refused(
                     "an admin never adds an admin key to another person's account",
+                ));
+            }
+            if record.account_id != *admin_account && has_admin_key(state, &record.account_id) {
+                return Err(RosterError::Refused(
+                    "an admin never adds a key to another admin's account; that admin adds it",
                 ));
             }
             return Ok(());
@@ -300,6 +314,11 @@ fn check_admin_scope(
 /// the browser verifier's WebAssembly.
 fn owns_live_device(state: &RosterState, account: &crate::ids::AccountId) -> bool {
     state.machines().any(|machine| machine.owner == *account)
+}
+
+/// Whether `account` holds a live admin key.
+fn has_admin_key(state: &RosterState, account: &crate::ids::AccountId) -> bool {
+    state.admins().any(|admin| admin.account_id == *account)
 }
 
 /// Check that a host approves only the rotation of its own keys, that it

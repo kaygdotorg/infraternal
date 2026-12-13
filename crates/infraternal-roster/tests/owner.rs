@@ -682,6 +682,70 @@ fn admin_removes(fx: &Fixture, verifier: &mut Verifier, id: infraternal_roster::
     assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
 }
 
+/// An ordered change of `op` on `state`'s head, signed by `admin` and the
+/// keeper without asking the builder, which would refuse it first. A test
+/// offers it to prove the verifier refuses it on its own: a builder check
+/// alone stops nothing a dishonest admin signs by hand. Tests offer it to a
+/// clone of their verifier, so a refused change never leaves evidence that
+/// could halt the verifier they go on with.
+fn hand_signed(
+    fx: &Fixture,
+    state: &RosterState,
+    op: Operation,
+    subject_sig: Option<infraternal_roster::object::RawSignature>,
+    admin: &LocalAdminKey,
+) -> Vec<u8> {
+    use infraternal_roster::AdminSigner as _;
+    let mut delta = Delta {
+        header: infraternal_roster::object::Header {
+            deployment: fx.deployment,
+            generation: state.generation() + 1,
+            parent: state.head(),
+            object_type: infraternal_roster::object::ObjectType::Delta,
+        },
+        op,
+        approver: Some(Approver::Admin(admin.admin_id())),
+        keeper_id: state.keeper().delegation_id,
+        subject_sig,
+        approver_sig: None,
+        keeper_sig: None,
+    };
+    let digest = delta.digest();
+    delta.approver_sig = Some(admin.sign(contexts::CHANGE, &digest.0).unwrap());
+    order(delta, &fx.keeper)
+}
+
+/// The possession proof `key` gives for adding itself as an admin key.
+fn admin_proof(fx: &Fixture, key: &LocalAdminKey) -> infraternal_roster::object::RawSignature {
+    let op = Operation::AddAdmin(key.record());
+    let statement = possession_statement(&fx.deployment, &op).unwrap();
+    infraternal_roster::AdminSigner::sign(key, contexts::ADMIN_POSSESSION, &statement.0).unwrap()
+}
+
+/// The possession proof `key` gives for adding itself as a person key.
+fn person_proof(fx: &Fixture, key: &LocalPersonKey) -> infraternal_roster::object::RawSignature {
+    let op = Operation::AddPerson(key.record());
+    let statement = possession_statement(&fx.deployment, &op).unwrap();
+    PersonSigner::sign(key, contexts::PERSON_POSSESSION, &statement.0).unwrap()
+}
+
+/// `approver` adds a fresh admin key on a fresh account and returns it.
+fn add_admin_account(
+    fx: &Fixture,
+    verifier: &mut Verifier,
+    approver: &LocalAdminKey,
+) -> LocalAdminKey {
+    let key = LocalAdminKey::generate(AccountId::random().unwrap()).unwrap();
+    let op = Operation::AddAdmin(key.record());
+    let proof = admin_proof(fx, &key);
+    let change = order(
+        propose(&verifier.view(), op, approver, Some(proof)).unwrap(),
+        &fx.keeper,
+    );
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+    key
+}
+
 /// The takeover #976 describes cannot happen. The admin removes Mira and her
 /// kept devices move to the removing admin (D531). Adding her account back
 /// under a key the admin holds is allowed, but that key owns nothing: not
@@ -1007,4 +1071,61 @@ fn only_the_owning_admin_adds_or_rekeys_an_admins_device() {
 
     // Removal stays open to any admin.
     admin_removes(&fx, &mut verifier, device.installation_id);
+}
+
+// ---------------------------------------------------------------------------
+// No admin takes over another admin's account (Astra review of #951 A4″)
+
+/// An admin never plants a key on another admin's account, even one with no
+/// devices and no person key yet. A planted key would act as that account
+/// once it enrols or keeps a device. The account's own admin adds both kinds
+/// of key there. Each refusal holds at the verifier, not only in the builder.
+#[test]
+fn no_admin_plants_a_key_on_another_admins_account() {
+    let fx = Fixture::new();
+    let mut verifier = fx.verifier();
+    let bea = add_admin_account(&fx, &mut verifier, &fx.admin);
+    let account = bea.record().account_id;
+    assert!(verifier.view().machines().all(|m| m.owner != account));
+    assert!(verifier.view().person(&account).is_none());
+
+    let planted_admin = LocalAdminKey::generate(account).unwrap();
+    let planted_person = LocalPersonKey::generate(account).unwrap();
+    let plants = [
+        (
+            Operation::AddAdmin(planted_admin.record()),
+            admin_proof(&fx, &planted_admin),
+        ),
+        (
+            Operation::AddPerson(planted_person.record()),
+            person_proof(&fx, &planted_person),
+        ),
+    ];
+    for (op, proof) in &plants {
+        assert!(matches!(
+            propose(&verifier.view(), op.clone(), &fx.admin, Some(proof.clone())),
+            Err(RosterError::Refused(_))
+        ));
+        let forged = hand_signed(
+            &fx,
+            &verifier.view(),
+            op.clone(),
+            Some(proof.clone()),
+            &fx.admin,
+        );
+        assert!(matches!(
+            verifier.clone().offer(&forged),
+            Err(RosterError::Refused(_))
+        ));
+    }
+    assert!(verifier.halted().is_none());
+
+    // The account's own admin adds them.
+    for (op, proof) in plants {
+        let change = order(
+            propose(&verifier.view(), op, &bea, Some(proof)).unwrap(),
+            &fx.keeper,
+        );
+        assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+    }
 }
