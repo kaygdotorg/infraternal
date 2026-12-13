@@ -98,14 +98,16 @@ pub(in crate::up) struct Launchd<'a> {
 ///    `curl | sh` would hand `sh` nothing, which exits 0;
 /// 3. the installer, which verifies the publisher's signature and notarization and then runs
 ///    `up --system` for this Mac itself (`--join <server> --root`). The person fills in their
-///    server's address, an HTTPS origin as `--join` takes it.
+///    server's address, an HTTPS origin as `--join` takes it. The placeholder is in single
+///    quotes: bare, its `<` and `>` would be read as redirections; quoted and left as it is,
+///    the installer refuses it as no HTTPS address before it downloads anything.
 ///
 /// Every word is one `scripts/release/install.sh` accepts and documents; a test reads the
 /// script to keep them the same (D545: a printed step must be one that runs).
 pub(in crate::up) const REINSTALL_COMMANDS: [&str; 3] = [
     r#"fresh=$(mktemp -d "$HOME/infraternal.XXXXXX")"#,
     r#"curl -fsSL https://infraternal.com/install.sh -o "$fresh/install.sh""#,
-    r#"sh "$fresh/install.sh" --join https://<your server> --root"#,
+    r#"sh "$fresh/install.sh" --join 'https://<your server>' --root"#,
 ];
 
 /// `commands` as one shell command list a person can paste: one per line, joined by `&&`, so

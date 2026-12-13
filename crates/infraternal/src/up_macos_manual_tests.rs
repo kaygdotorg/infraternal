@@ -507,7 +507,7 @@ fn the_installer_line_is_one_the_installer_takes() {
     );
     assert_eq!(
         run,
-        r#"sh "$fresh/install.sh" --join https://<your server> --root"#
+        r#"sh "$fresh/install.sh" --join 'https://<your server>' --root"#
     );
     assert!(script.contains(r#""$cli" up --system -- "$server""#));
     assert!(script.contains("default_origin=\"https://infraternal.com\""));
@@ -540,4 +540,43 @@ fn a_start_over_rerun_is_named() {
         text.contains("then run the same infraternal up command again with --start-over:"),
         "{text}"
     );
+}
+
+/// The installer commands stop at a failed download: with a `curl` that fails, the installer
+/// is never run, and the list exits non-zero. With one that works, it is (Astra #901 r18 P1-a:
+/// `curl | sh` would have run `sh` on nothing and exited 0). Both stand-ins sit first on
+/// `PATH`, so nothing touches the network.
+#[test]
+fn a_failed_download_stops_the_installer_commands() {
+    let root = Root::installed();
+    let tools = root.path("tools");
+    std::fs::create_dir(&tools).unwrap();
+    let ran = root.path("home/installer-ran");
+    let fake = |name: &str, body: &str| {
+        let path = tools.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    fake("sh", &format!("touch {}", quoted(&ran)));
+    let path = format!("{}:/usr/bin:/bin", tools.display());
+    let run = || {
+        std::process::Command::new("/bin/sh")
+            .args(["-c", &super::chained(&super::REINSTALL_COMMANDS)])
+            .env("HOME", root.path("home"))
+            .env("PATH", &path)
+            .status()
+            .unwrap()
+    };
+
+    fake("curl", "exit 22");
+    assert!(!run().success());
+    assert!(
+        !Root::has(&ran),
+        "the installer ran after a failed download"
+    );
+
+    // `curl ... -o <file>`: the last argument is where the download goes.
+    fake("curl", r#"for last; do :; done; echo installer > "$last""#);
+    assert!(run().success());
+    assert!(Root::has(&ran), "the installer didn't run after a download");
 }
