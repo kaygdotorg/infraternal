@@ -527,8 +527,9 @@ fn a_host_replaced_twice_then_removed_round_trips() {
 
 /// D520 (#951 A6a): an admin never adds or re-keys a person's own device.
 /// The person does, and admins may still remove it. A device whose account
-/// has no live person key, a removed person's kept device included (D-M3),
-/// stays under admin control, and so does the admin's own account.
+/// has no live person key stays under admin control, and so does the admin's
+/// own account. A removed person's kept device moves to the removing admin
+/// (D531), who then re-keys it as their own.
 #[test]
 fn an_admin_never_adds_or_rekeys_a_persons_own_device() {
     let fx = Fixture::new();
@@ -588,7 +589,7 @@ fn an_admin_never_adds_or_rekeys_a_persons_own_device() {
     let change = add_machine_change(&fx, &verifier.view(), &mine, &mine_secret);
     assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
 
-    // Once Mira is removed, her kept device is under admin-only control.
+    // Once Mira is removed, her kept device moves to the removing admin (D531).
     let removed = plain_change(
         &fx,
         &verifier.view(),

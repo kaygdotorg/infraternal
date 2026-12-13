@@ -208,23 +208,24 @@ fn check_header_and_approver<'d>(
 /// the admin's key is trusted in its place.
 ///
 /// Everything else stays as it was:
-/// - Removal stays open to admins, because it only takes access away
-///   (D-M3: a removed person's kept devices are under admin-only control).
+/// - Removal stays open to admins, because it only takes access away. A
+///   removed person's kept devices (D-M3) move to the removing admin's
+///   account (`give_kept_devices`, D531).
 /// - Tag and role changes stay admin-signed, a person's own devices included
 ///   (D524: the admin assigns roles on every device; the person does not
 ///   co-sign).
-/// - An account with no live person key (the deployment's own machines, and
-///   a removed person's kept devices) is not a person's, so admins still add
-///   and re-key there. Company devices proper come with #951 OQ2.
+/// - An account with no live person key (for example the deployment's own
+///   machines) is not a person's, so admins still add and re-key there.
+///   Company devices proper come with #951 OQ2.
 ///
 /// An admin also never takes over another account (#976, #951 A4′):
 /// - **No person key for an account that owns devices.** Otherwise an admin
-///   could remove a person, add them back under a key the admin holds, and so
-///   own the person's kept devices and act as them. A removed person comes
-///   back only after their kept devices are removed, so the new key inherits
-///   nothing. Every account's first person key comes before its devices, and
-///   the admin's own account is exempt (the deployment's own hosts belong to
-///   the owner).
+///   could give a person key it holds to an account whose devices it did not
+///   enrol and act as that account. A removal already moves the removed
+///   person's devices to the removing admin (D531), so a re-added person
+///   starts with none. Every account's first person key comes before its
+///   devices, and the admin's own account is exempt (the deployment's own
+///   hosts belong to the owner).
 /// - **No admin key on another account that is a person's or owns devices.**
 ///   An admin key on that account would pass the own-account exemption above.
 ///
@@ -827,6 +828,11 @@ fn check_claim(state: &RosterState, claim: &SetupClaimOp) -> Result<(), RosterEr
 
 /// Apply a change that [`check_change`] and [`check_order`] accepted.
 pub(crate) fn commit_change(state: &mut RosterState, delta: &Delta, digest: Digest) {
+    // Read before the match: RemoveAccount may retire the approving key.
+    let approving_account = match &delta.approver {
+        Some(Approver::Admin(id)) => state.admin(id).map(|admin| admin.account_id),
+        _ => None,
+    };
     match &delta.op {
         Operation::AddMachine(record) => state.insert_machine(record.clone()),
         Operation::RemoveMachine(id) => retire_machine(state, id),
@@ -845,6 +851,7 @@ pub(crate) fn commit_change(state: &mut RosterState, delta: &Delta, digest: Dige
                 retire_admin(state, id);
             }
             retire_person(state, account);
+            give_kept_devices(state, account, approving_account);
         }
         Operation::AddPerson(record) => {
             // check_change refused an account that already has a key.
@@ -853,7 +860,10 @@ pub(crate) fn commit_change(state: &mut RosterState, delta: &Delta, digest: Dige
                 state.person_changes.insert(at, 0);
             }
         }
-        Operation::RemovePerson(account) => retire_person(state, account),
+        Operation::RemovePerson(account) => {
+            retire_person(state, account);
+            give_kept_devices(state, account, approving_account);
+        }
         Operation::ReplaceMachineKey(replacement) => replace_machine_key(
             state,
             replacement.installation_id,
@@ -990,6 +1000,35 @@ fn replace_machine_key(
     record.identity_key = identity_key.clone();
     record.wireguard_key = wireguard_key;
     state.insert_machine(record);
+}
+
+/// Move the live devices a removed account still owns to the account of the
+/// admin who approved the removal (D531, owner 2026-12-13, #951 A4″).
+///
+/// When a person is removed and "Also remove their devices" is unticked, the
+/// devices stay (D-M3), and they need an owner who answers for them. kayg
+/// chose the removing admin. The rejected options were leaving them frozen,
+/// and letting every admin open them. Moving the owner also means a re-added
+/// person starts with no devices, so a new person key never inherits the old
+/// one's (#976).
+///
+/// Nothing moves when there is no approving admin, or when the admin removes
+/// their own account: the devices stay with that account. Retired devices
+/// keep the owner they had. Every verifier makes the same move from the same
+/// signed change, so the result needs no new field in the roster.
+fn give_kept_devices(
+    state: &mut RosterState,
+    removed: &crate::ids::AccountId,
+    approving_account: Option<crate::ids::AccountId>,
+) {
+    let Some(new_owner) = approving_account.filter(|account| account != removed) else {
+        return;
+    };
+    for record in state.machines.values_mut() {
+        if record.owner == *removed {
+            Arc::make_mut(record).owner = new_owner;
+        }
+    }
 }
 
 /// Remove a person's signing key and retire it, so it never signs again

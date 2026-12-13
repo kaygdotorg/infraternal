@@ -12,7 +12,7 @@
 mod common;
 
 use common::{Fixture, add_machine_change, junk_signature, machine, order, plain_change};
-use infraternal_roster::object::{Approver, contexts, possession_statement};
+use infraternal_roster::object::{Approver, MachineKeyReplacement, contexts, possession_statement};
 use infraternal_roster::{
     AccountId, Checkpoint, DecodeError, Delta, LocalAdminKey, LocalPersonKey, Offer, Operation,
     PersonSigner, RosterError, RosterState, Verifier, propose, propose_as_person, prove_possession,
@@ -682,40 +682,20 @@ fn admin_removes(fx: &Fixture, verifier: &mut Verifier, id: infraternal_roster::
     assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
 }
 
-/// The takeover #976 describes is refused. The admin removes Mira, keeps her
-/// device (D-M3) and tries to add her back under a key the admin holds. The
-/// verifier refuses that while she still owns a live device. Once her kept
-/// devices are removed, she can come back, and the new key owns nothing.
+/// The takeover #976 describes cannot happen. The admin removes Mira and her
+/// kept devices move to the removing admin (D531). Adding her account back
+/// under a key the admin holds is allowed, but that key owns nothing: not
+/// her old devices, and no right to re-key them.
 #[test]
-fn a_removed_person_comes_back_only_without_their_old_devices() {
+fn a_removed_person_comes_back_with_none_of_their_old_devices() {
     for removal in [Operation::RemovePerson, Operation::RemoveAccount] {
         let fx = Fixture::new();
         let (mut verifier, mira) = with_person(&fx);
         let kept = person_adds_device(&fx, &mut verifier, &mira);
         let change = plain_change(&fx, &verifier.view(), removal(mira.account_id()));
         assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
-        assert!(verifier.view().machine(&kept.installation_id).is_some());
 
         let impostor = LocalPersonKey::generate(mira.account_id()).unwrap();
-        assert!(matches!(
-            propose_add_person(&fx, &verifier.view(), &impostor),
-            Err(RosterError::Refused(_))
-        ));
-        // A hand-built change with the admin's signature is refused by the
-        // verifier too, not only by the builder.
-        let mut delta = propose_add_person(&fx, &fx.verifier().view(), &impostor).unwrap();
-        delta.header.parent = verifier.view().head();
-        delta.header.generation = verifier.view().generation() + 1;
-        let digest = delta.digest();
-        delta.approver_sig = Some(
-            infraternal_roster::AdminSigner::sign(&fx.admin, contexts::CHANGE, &digest.0).unwrap(),
-        );
-        assert!(matches!(
-            verifier.offer(&order(delta, &fx.keeper)),
-            Err(RosterError::Refused(_))
-        ));
-
-        admin_removes(&fx, &mut verifier, kept.installation_id);
         let change = order(
             propose_add_person(&fx, &verifier.view(), &impostor).unwrap(),
             &fx.keeper,
@@ -727,6 +707,17 @@ fn a_removed_person_comes_back_only_without_their_old_devices() {
                 .machines()
                 .all(|machine| machine.owner != mira.account_id())
         );
+        let (fresh, secret) = machine(vec![]);
+        let op = Operation::ReplaceMachineKey(MachineKeyReplacement {
+            installation_id: kept.installation_id,
+            identity_key: fresh.identity_key,
+            wireguard_key: fresh.wireguard_key,
+        });
+        let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+        assert!(matches!(
+            propose_as_person(&verifier.view(), op, &impostor, Some(proof)),
+            Err(RosterError::Refused(_))
+        ));
     }
 }
 
@@ -762,6 +753,19 @@ fn add_person_edge_cases() {
     let person = LocalPersonKey::generate(account).unwrap();
     assert!(matches!(
         propose_add_person(&fx, &verifier.view(), &person),
+        Err(RosterError::Refused(_))
+    ));
+    // A hand-built change with the admin's signature is refused by the
+    // verifier too, not only by the builder.
+    let mut forged = propose_add_person(&fx, &fx.verifier().view(), &person).unwrap();
+    forged.header.parent = verifier.view().head();
+    forged.header.generation = verifier.view().generation() + 1;
+    let digest = forged.digest();
+    forged.approver_sig = Some(
+        infraternal_roster::AdminSigner::sign(&fx.admin, contexts::CHANGE, &digest.0).unwrap(),
+    );
+    assert!(matches!(
+        verifier.offer(&order(forged, &fx.keeper)),
         Err(RosterError::Refused(_))
     ));
     let before = verifier.view();
@@ -833,4 +837,107 @@ fn add_admin_edge_cases() {
         );
         assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Kept devices go to the removing admin (D531, #951 A4″)
+
+/// When an admin removes a person or their account, the person's live
+/// devices move to that admin's account. Retired devices and other accounts'
+/// devices keep their owner, the move survives a checkpoint, and the new
+/// owner may re-key a moved device as its own.
+#[test]
+fn kept_devices_go_to_the_removing_admin() {
+    for removal in [Operation::RemovePerson, Operation::RemoveAccount] {
+        let fx = Fixture::new();
+        let admin_account = fx.admin.record().account_id;
+        let (mut verifier, mira) = with_person(&fx);
+        let live = person_adds_device(&fx, &mut verifier, &mira);
+        let gone = person_adds_device(&fx, &mut verifier, &mira);
+        admin_removes(&fx, &mut verifier, gone.installation_id);
+        let stranger = AccountId::random().unwrap();
+        let other = admin_adds_device(&fx, &mut verifier, stranger);
+
+        let change = plain_change(&fx, &verifier.view(), removal(mira.account_id()));
+        assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+
+        let (bytes, pin) = verifier.checkpoint();
+        let reloaded = Verifier::from_checkpoint(&bytes, &pin).unwrap();
+        for view in [verifier.view(), reloaded.view()] {
+            assert_eq!(
+                view.machine(&live.installation_id).unwrap().owner,
+                admin_account
+            );
+            assert_eq!(
+                view.machine(&other.installation_id).unwrap().owner,
+                stranger
+            );
+            assert!(view.machine(&gone.installation_id).is_none());
+            assert!(view.is_retired(&gone.installation_id));
+        }
+
+        let (fresh, secret) = machine(vec![]);
+        let op = Operation::ReplaceMachineKey(MachineKeyReplacement {
+            installation_id: live.installation_id,
+            identity_key: fresh.identity_key.clone(),
+            wireguard_key: fresh.wireguard_key,
+        });
+        let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+        let change = order(
+            propose(&verifier.view(), op, &fx.admin, Some(proof)).unwrap(),
+            &fx.keeper,
+        );
+        assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+        assert!(
+            verifier
+                .view()
+                .authorizes(&live.installation_id, &fresh.identity_key)
+        );
+    }
+}
+
+/// An admin removing their own person key or their own account moves
+/// nothing: the devices stay with that account.
+#[test]
+fn removing_your_own_account_moves_nothing() {
+    // The admin's own person key.
+    let fx = Fixture::new();
+    let mut verifier = fx.verifier();
+    let own = fx.admin.record().account_id;
+    let me = LocalPersonKey::generate(own).unwrap();
+    verifier
+        .offer(&add_person_change(&fx, &verifier.view(), &me))
+        .unwrap();
+    let device = person_adds_device(&fx, &mut verifier, &me);
+    let change = plain_change(&fx, &verifier.view(), Operation::RemovePerson(own));
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+    assert_eq!(
+        verifier
+            .view()
+            .machine(&device.installation_id)
+            .unwrap()
+            .owner,
+        own
+    );
+
+    // The admin's whole account, with a second admin left to run the roster.
+    let fx = Fixture::new();
+    let mut verifier = fx.verifier();
+    let own = fx.admin.record().account_id;
+    let device = admin_adds_device(&fx, &mut verifier, own);
+    let change = order(
+        propose_add_admin(&fx, &verifier.view(), AccountId::random().unwrap()).unwrap(),
+        &fx.keeper,
+    );
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+    let change = plain_change(&fx, &verifier.view(), Operation::RemoveAccount(own));
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+    assert_eq!(
+        verifier
+            .view()
+            .machine(&device.installation_id)
+            .unwrap()
+            .owner,
+        own
+    );
 }
