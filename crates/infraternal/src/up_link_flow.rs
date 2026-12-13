@@ -214,14 +214,16 @@ impl LinkServer for HttpLinkServer<'_> {
 /// An agent folder no install journal records is set aside as on Linux (Astra #901 r12 P2-5,
 /// r13) only when it holds this join's own identity ([`Recovered::Orphaned`]) and
 /// `start_over` asks, through [`set_aside_mac`]. One holding an identity this join did not
-/// make is never moved (D545). Returns what was recovered and what the journal said about the
-/// install.
+/// make is never moved: `up` prints the commands that move it aside (D545). Returns what was
+/// recovered and what the journal said about the install.
 ///
 /// # Errors
-/// `ForeignAgentFolder` for an agent folder this join did not make;
-/// `AgentRunning` for a loaded launchd job no journal records, which `up` never stops, and
-/// `AgentInstalled` or `UnknownAgentUnit` from [`set_aside_mac`]; [`Failure::LocalState`] for
-/// what the hold, the recovery or a removal refused. The marker and the journal then stay.
+/// `ForeignAgentFolder` for an agent folder this join did not make, and `AgentInstalled` for a
+/// loaded launchd job no journal records, which `up` never stops, both with the commands that
+/// move the install aside printed; `UnknownAgentUnit` instead when a launchd job `up` didn't
+/// make is in the way, named with no command ([`refuse_with_steps`]); what [`set_aside_mac`]
+/// refuses; [`Failure::LocalState`] for what the hold, the recovery or a removal refused. The
+/// marker and the journal then stay.
 #[cfg(target_os = "macos")]
 fn recover_mac_join(start_over: bool) -> Result<(Recovered, InstallState), Failure> {
     use crate::up_link::LinkRefusal;
@@ -236,7 +238,8 @@ fn recover_mac_join(start_over: bool) -> Result<(Recovered, InstallState), Failu
     }
     let hold = super::macos::hold_for_recovery(join).map_err(|error| {
         if super::macos::unrecorded_job(&error) {
-            Failure::Link(LinkRefusal::AgentRunning)
+            // A loaded job no journal records: an install `up` didn't make (D545).
+            refuse_with_steps(true, LinkRefusal::AgentInstalled, LinkRefusal::AgentRunning)
         } else {
             local(error)
         }
@@ -261,13 +264,17 @@ fn recover_mac_join(start_over: bool) -> Result<(Recovered, InstallState), Failu
         );
         match found {
             Ok(Recovered::Orphaned) if start_over => {
-                set_aside_mac(false, &hold)?;
+                set_aside_mac(&hold)?;
                 Recovered::StartOver
             }
             Ok(Recovered::Orphaned) => Recovered::StartOver,
             Ok(recovered) => recovered,
             Err(error) if pipe::foreign_agent_folder(&error) => {
-                return Err(Failure::Link(LinkRefusal::ForeignAgentFolder));
+                return Err(refuse_with_steps(
+                    false,
+                    LinkRefusal::ForeignAgentFolder,
+                    LinkRefusal::ForeignAgentFolder,
+                ));
             }
             Err(error) => return Err(local(error)),
         }
@@ -293,43 +300,34 @@ fn recover_mac_join(start_over: bool) -> Result<(Recovered, InstallState), Failu
 }
 
 /// The Linux `set_aside` on a Mac (#876, Astra #901 r12 P2-5, r13, r14, r15 on the Mac): set
-/// the system install no install journal records aside into the pending join, under the
-/// recovery's lifecycle lock (`hold`), with every proof `macos::set_aside` makes first. It
-/// runs only in the root helper. Those proofs are: trusted folders held open, the property
-/// list proven one some build of `up` wrote, no other infraternal property list or disabled
-/// label `up` didn't make, launchd blocked from loading the job and then shown it stopped,
-/// before the move and again after the property list moved. What goes aside is the whole
-/// install folder with its property list and command link (see that module for why). It only
-/// goes forward. `up` then says where it went, on standard error, which the person sees and
-/// which a JSON result never mixes with.
+/// this join's own agent data, which no install journal records, aside into the pending join,
+/// under the recovery's lifecycle lock (the hold, taken only to prove it is held), with every
+/// proof `macos::set_aside` makes first: trusted folders held open, no install file beside it,
+/// no launchd property list `up` didn't write, the job shown stopped. It runs only in the root helper. `up` then says where
+/// it went, on standard error, which the person sees and which a JSON result never mixes with.
+/// When something `up` didn't make is in the way, it moves nothing and prints the commands that
+/// move it aside, or names what it can't move ([`refuse_with_steps`], D545).
 ///
 /// # Errors
 /// [`Failure::Link`] with [`AgentRunning`](crate::up_link::LinkRefusal::AgentRunning)
-/// (launchd shows the job loaded or running before anything moved; launchd is left as it
-/// was), [`AgentStarted`](crate::up_link::LinkRefusal::AgentStarted) (it started after the
-/// property list moved; that stays set aside, the rest waits for a rerun),
-/// [`AgentInstalled`](crate::up_link::LinkRefusal::AgentInstalled) (install files and no
-/// `with_files`), or [`UnknownAgentUnit`](crate::up_link::LinkRefusal::UnknownAgentUnit)
-/// (a property list or disabled label `up` didn't make, named and never changed);
-/// [`Failure::LocalState`] for anything else.
+/// (launchd shows the job loaded or running),
+/// [`AgentInstalled`](crate::up_link::LinkRefusal::AgentInstalled) (install files beside it,
+/// with their commands printed), or
+/// [`UnknownAgentUnit`](crate::up_link::LinkRefusal::UnknownAgentUnit) (a launchd job `up`
+/// didn't make, named); [`Failure::LocalState`] for anything else. Nothing moved.
 #[cfg(target_os = "macos")]
-fn set_aside_mac(with_files: bool, hold: &super::macos::RecoveryHold) -> Result<(), Failure> {
-    use super::macos::set_aside::{Job, Refused, foreign_text, set_aside};
+fn set_aside_mac(_hold: &super::macos::RecoveryHold) -> Result<(), Failure> {
+    use super::macos::set_aside::{Job, Refused, set_aside};
     use crate::up_link::LinkRefusal;
     use infraternal_plugin_mesh::{macos_service, macos_user_mode};
     let done = set_aside(
         Path::new("/"),
         0,
-        macos_service::MACHINE_BINARY,
         macos_service::is_written_machine_plist,
-        with_files,
         &mut Job {
             label: macos_service::LABEL,
             leave: &[macos_user_mode::HELPER_LABEL],
-            disabled: &mut || hold.disabled_labels(),
-            block: &mut || hold.block_restarts(),
             stopped: &mut super::macos::agent_job_stopped,
-            allow: &mut || hold.allow_restarts(),
         },
     );
     match done {
@@ -341,23 +339,68 @@ fn set_aside_mac(with_files: bool, hold: &super::macos::RecoveryHold) -> Result<
             Ok(())
         }
         Ok(None) => Ok(()),
+        // Only this join's own data is there, so `up` sets it aside itself once the job is
+        // stopped: no commands, only the stop.
         Err(Refused::Running) => Err(Failure::Link(LinkRefusal::AgentRunning)),
-        Err(Refused::Started(retired)) => {
-            eprintln!(
-                "infraternal up: The old agent's property list is set aside at {}.",
-                retired.display()
-            );
-            Err(Failure::Link(LinkRefusal::AgentStarted))
-        }
-        Err(Refused::Installed) => Err(Failure::Link(LinkRefusal::AgentInstalled)),
-        Err(Refused::UnknownJob(foreign)) => {
-            // The exact file or label, and its own way on (Astra #901 r15 P2-6).
-            eprintln!("{}", foreign_text(&foreign));
-            Err(Failure::Link(LinkRefusal::UnknownAgentUnit))
-        }
+        Err(Refused::Installed) => Err(refuse_with_steps(
+            false,
+            LinkRefusal::AgentInstalled,
+            LinkRefusal::AgentInstalled,
+        )),
+        // `refuse_with_steps` names it, with every other one.
+        Err(Refused::UnknownJob(_)) => Err(refuse_with_steps(
+            false,
+            LinkRefusal::AgentInstalled,
+            LinkRefusal::UnknownAgentUnit,
+        )),
         Err(Refused::Failed(error)) => {
             eprintln!("infraternal up: {error}");
             Err(Failure::LocalState)
+        }
+    }
+}
+
+/// Print what `up` says about a Mac system install it didn't make (D545, #876), and return
+/// the refusal that goes with it: the commands that move it aside, ending in `with_steps`;
+/// the launchd jobs it can't move, each named with no command, ending in `UnknownAgentUnit`;
+/// or, when nothing of an install is there, `without`. `loaded` says launchd shows the job
+/// loaded, so the commands unload it first. Runs as root, in the root helper.
+#[cfg(target_os = "macos")]
+fn refuse_with_steps(
+    loaded: bool,
+    with_steps: crate::up_link::LinkRefusal,
+    without: crate::up_link::LinkRefusal,
+) -> Failure {
+    use super::macos::manual::{Launchd, Manual, manual};
+    use crate::up_link::LinkRefusal;
+    use infraternal_plugin_mesh::{macos_service, macos_user_mode};
+    // Where the program running `up` is now, so the commands copy it first if it moves.
+    let running = super::own_image()
+        .and_then(super::macos::set_aside::held_path)
+        .ok();
+    let found = manual(
+        Path::new("/"),
+        &Launchd {
+            label: macos_service::LABEL,
+            leave: &[macos_user_mode::HELPER_LABEL],
+            ours: macos_service::is_written_machine_plist,
+            loaded,
+        },
+        running.as_deref(),
+    );
+    match found {
+        Ok(Some(Manual::Steps(text))) => {
+            eprintln!("infraternal up: {text}");
+            Failure::Link(with_steps)
+        }
+        Ok(Some(Manual::Other(text))) => {
+            eprintln!("infraternal up: {text}");
+            Failure::Link(LinkRefusal::UnknownAgentUnit)
+        }
+        Ok(None) => Failure::Link(without),
+        Err(error) => {
+            eprintln!("infraternal up: {error}");
+            Failure::LocalState
         }
     }
 }

@@ -421,13 +421,6 @@ pub(crate) async fn run(
     if !approval_display_is_terminal(json_output) {
         return Ok(needs_terminal(&origin, json_output));
     }
-    if flags.set_aside_foreign {
-        return Ok(emit(
-            set_aside_not_in_user_mode(&origin),
-            json_output,
-            Exit::NotAllowed,
-        ));
-    }
     let uid = nix::unistd::Uid::current().as_raw();
     if uid == 0 || nix::unistd::Uid::effective().is_root() {
         eprintln!(
@@ -603,25 +596,6 @@ pub(crate) async fn run(
 fn joined_elsewhere(paths: &Paths, origin: &str) -> Option<CommandResult<serde_json::Value>> {
     let joined = crate::remote::local_enrollment_origin(&paths.data).ok()??;
     (!super::same_server(&joined, origin)).then(|| joined_elsewhere_result(&joined, origin))
-}
-
-/// `--set-aside-foreign` in user mode (#876, Astra #901 r14). It sets aside an agent folder a
-/// system install left behind, and user mode has no settle recovery yet, so the flag is
-/// refused by name instead of being ignored. The one step printed is the one that works: the
-/// system-mode command, which is where such a folder lives.
-fn set_aside_not_in_user_mode(origin: &str) -> CommandResult<serde_json::Value> {
-    CommandResult::new(
-        "up",
-        CommandState::Refused,
-        "--set-aside-foreign isn't supported in user mode yet.",
-        json!({ "server": origin, "mode": "user" }),
-    )
-    .with_details(
-        "It sets aside the agent folder a system install of infraternal left on this Mac.",
-    )
-    .with_next_step(format!(
-        "sudo infraternal up {origin} --system --set-aside-foreign"
-    ))
 }
 
 /// The words of [`joined_elsewhere`]: both servers named, and the two commands that switch.
@@ -2260,18 +2234,6 @@ mod rollback_tests {
 
         assert!(!retired.exists());
         assert_eq!(fs::read(sentinel).unwrap(), b"replacement socket state");
-    }
-
-    /// `--set-aside-foreign` is refused by name in user mode, and the step it prints is the
-    /// system-mode command, never one that would run user mode again (Astra #901 r14).
-    #[test]
-    fn set_aside_in_user_mode_names_the_system_command() {
-        let result = super::set_aside_not_in_user_mode("https://a.example");
-        assert_eq!(result.state, super::CommandState::Refused);
-        assert_eq!(
-            result.next,
-            vec!["sudo infraternal up https://a.example --system --set-aside-foreign".to_owned()]
-        );
     }
 
     /// A second `up` to another server names both servers and the two commands that switch.

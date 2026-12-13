@@ -404,59 +404,50 @@ fn a_loaded_job_no_journal_records_is_never_stopped() {
 /// that stops it (Astra #901 r13: a refusal names a way out that works).
 #[test]
 fn the_agent_running_step_names_this_builds_job() {
-    for refusal in [
-        crate::up_link::LinkRefusal::AgentRunning,
-        crate::up_link::LinkRefusal::AgentStarted,
-    ] {
-        let (_, next) = super::super::link_refusal_text(refusal);
-        assert!(next.contains(&format!("system/{SERVICE_NAME},")), "{next}");
+    let (_, next) = super::super::link_refusal_text(crate::up_link::LinkRefusal::AgentRunning);
+    assert!(next.contains(&format!("system/{SERVICE_NAME},")), "{next}");
+}
+
+/// The `UnknownAgentUnit` refusal on a Mac points at the launchd job named above it
+/// (`macos::manual`) and prints no command for it (D545); the refusals with printed commands
+/// point at them (`MANUAL_STEPS_NEXT`).
+#[test]
+fn the_unknown_job_refusal_names_no_command() {
+    use crate::up_link::LinkRefusal;
+    let (text, next) = super::super::link_refusal_text(LinkRefusal::UnknownAgentUnit);
+    assert!(text.contains("named above"), "{text}");
+    assert!(
+        !next.contains("sudo") && !next.contains("launchctl"),
+        "{next}"
+    );
+    for refusal in [LinkRefusal::ForeignAgentFolder, LinkRefusal::AgentInstalled] {
+        assert_eq!(
+            super::super::link_refusal_text(refusal).1,
+            super::super::MANUAL_STEPS_NEXT
+        );
     }
 }
 
-/// The `UnknownAgentUnit` refusal on a Mac says to keep what it found and points at the line
-/// above it, which names the exact property list or label with its own step
-/// (`set_aside::foreign_text`); that it names this build's job is checked there, on the
-/// `PLIST` path as `up` prints it.
-#[test]
-fn the_unknown_job_step_keeps_what_was_found_and_points_at_its_named_step() {
-    let (text, next) =
-        super::super::link_refusal_text(crate::up_link::LinkRefusal::UnknownAgentUnit);
-    assert!(text.contains("named above"), "{text}");
-    assert!(next.starts_with("Keep it"), "{next}");
-    let named = super::set_aside::foreign_text(&super::set_aside::Foreign::File(
-        std::path::PathBuf::from(PLIST),
-    ));
-    assert!(named.contains(&format!("{PLIST} ")), "{named}");
-    assert!(
-        named.contains(&format!("system/{SERVICE_NAME} ")),
-        "{named}"
-    );
-}
-
-/// Every system-mode refusal whose next step is an `up` command names `--system` on a Mac, in
-/// the generic text and with the server's address: a Mac's `up` runs in user mode unless told
-/// otherwise, and these states belong to the system install (Astra #901 r14).
+/// The start-over refusal, the one system-mode refusal whose next step is an `up` command,
+/// names `--system` on a Mac, in the generic text and with the server's address: a Mac's `up`
+/// runs in user mode unless told otherwise, and this state belongs to the system install
+/// (Astra #901 r14).
 #[test]
 fn system_refusals_on_a_mac_print_a_system_mode_command() {
     use crate::up_link::LinkRefusal;
-    for refusal in [
-        LinkRefusal::StartOver,
-        LinkRefusal::ForeignAgentFolder,
-        LinkRefusal::AgentInstalled,
-    ] {
-        let (_, next) = super::super::link_refusal_text(refusal);
-        assert!(
-            next.contains("sudo infraternal up <address> --system --"),
-            "{next}"
-        );
-        let named =
-            super::super::named_next(super::super::Failure::Link(refusal), "https://a.example/")
-                .unwrap();
-        assert!(
-            named.contains("sudo infraternal up https://a.example --system --"),
-            "{named}"
-        );
-    }
+    let refusal = LinkRefusal::StartOver;
+    let (_, next) = super::super::link_refusal_text(refusal);
+    assert!(
+        next.contains("sudo infraternal up <address> --system --start-over"),
+        "{next}"
+    );
+    let named =
+        super::super::named_next(super::super::Failure::Link(refusal), "https://a.example/")
+            .unwrap();
+    assert!(
+        named.contains("sudo infraternal up https://a.example --system --start-over"),
+        "{named}"
+    );
 }
 
 /// The root helper installs only the file it runs (Astra #901 r15 P1-3 on the Mac): a file

@@ -1,0 +1,331 @@
+//! The Mac's printed steps on a scratch root (D545, #876): what gets steps, what only gets a
+//! name, the order, the kept folder and the quoting. The steps are then run exactly as printed,
+//! but without `sudo` (the test's account owns the scratch root) and with `~` as a scratch
+//! home, and the install's three places must be free after them, as a fresh install needs.
+//! The `launchctl` step is only checked as text: a test can't unload a launchd job.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a scratch-folder test fails loudly on any setup error"
+)]
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+
+use super::{Launchd, Manual, manual};
+
+/// The job's label.
+const LABEL: &str = "kayg.infraternal.mesh";
+/// The user-mode helper's label, which is `up`'s own and left alone.
+const HELPER: &str = "kayg.infraternal.mesh-helper";
+/// The bytes a property list `up` wrote holds, in these tests.
+const OUR_PLIST: &[u8] = b"<plist>this build</plist>";
+
+/// The tests' stand-in for `macos_service::is_written_machine_plist`.
+fn ours(contents: &[u8]) -> bool {
+    contents == OUR_PLIST
+}
+
+/// A private scratch root for one test, removed when it drops. Its name holds a space and a
+/// quote, so a step that isn't quoted as one shell word fails.
+struct Root(PathBuf);
+
+impl Root {
+    /// A whole install: the install folder with its program, this job's property list, and
+    /// the command link to the program.
+    fn installed() -> Self {
+        let parent = std::env::var_os("INFRATERNAL_TEST_STATE_ROOT").map_or_else(
+            || {
+                nix::unistd::User::from_uid(nix::unistd::Uid::effective())
+                    .unwrap()
+                    .expect("test account has a home directory")
+                    .dir
+                    .join(".cache/infraternal-link-tests")
+            },
+            PathBuf::from,
+        );
+        std::fs::create_dir_all(&parent).unwrap();
+        let scratch = nix::unistd::mkdtemp(&parent.join("mm-XXXXXX")).unwrap();
+        let root = scratch.join("it's a root");
+        let root = Self(root);
+        for folder in [
+            "Library/Application Support/infraternal/bin",
+            "Library/Application Support/infraternal/agent",
+            "Library/LaunchDaemons",
+            "usr/local/bin",
+            "home",
+        ] {
+            std::fs::create_dir_all(root.path(folder)).unwrap();
+        }
+        std::fs::write(root.program(), b"program").unwrap();
+        std::fs::write(
+            root.path("Library/Application Support/infraternal/agent/key"),
+            b"agent key",
+        )
+        .unwrap();
+        std::fs::write(root.plist(LABEL), OUR_PLIST).unwrap();
+        std::os::unix::fs::symlink(root.program(), root.path("usr/local/bin/infraternal")).unwrap();
+        root
+    }
+
+    /// `relative` under the root.
+    fn path(&self, relative: &str) -> PathBuf {
+        self.0.join(relative)
+    }
+
+    /// The install's program.
+    fn program(&self) -> PathBuf {
+        self.path("Library/Application Support/infraternal/bin/infraternal")
+    }
+
+    /// The property list of `label`.
+    fn plist(&self, label: &str) -> PathBuf {
+        self.path(&format!("Library/LaunchDaemons/{label}.plist"))
+    }
+
+    /// What `up` prints for this root, with launchd showing the job `loaded`, run from
+    /// `running`.
+    fn manual(&self, loaded: bool, running: Option<&Path>) -> Option<Manual> {
+        manual(
+            &self.0,
+            &Launchd {
+                label: LABEL,
+                leave: &[HELPER],
+                ours,
+                loaded,
+            },
+            running,
+        )
+        .unwrap()
+    }
+
+    /// Run every printed step but the `launchctl` one as printed, without `sudo` and with
+    /// `~` as this root's `home`. Each must succeed.
+    fn follow(&self, text: &str) {
+        let home = self.path("home");
+        for step in text.lines().skip(1).map(str::trim) {
+            if step.starts_with("sudo launchctl ") {
+                continue;
+            }
+            let command = step.replace("sudo ", "");
+            let status = std::process::Command::new("sh")
+                .args(["-c", &command])
+                .env("HOME", &home)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{command}");
+        }
+    }
+
+    /// Whether `path` exists, without following a link.
+    fn has(path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok()
+    }
+}
+
+impl Drop for Root {
+    /// Remove only this test's scratch folder, also after a failed assertion.
+    fn drop(&mut self) {
+        if let Some(scratch) = self.0.parent() {
+            let _ = std::fs::remove_dir_all(scratch);
+        }
+    }
+}
+
+/// `path` quoted as the steps quote it.
+fn quoted(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+}
+
+/// The printed steps of `text`, one per line after the first.
+fn steps(text: &str) -> Vec<String> {
+    text.lines()
+        .skip(1)
+        .map(|step| step.trim().to_owned())
+        .collect()
+}
+
+/// A whole install `up` didn't make gets one step each, in the module docs' order: the copy
+/// of the running program's folder first, `bootout` while the job is loaded, the kept folder,
+/// then the property list, the command and the install folder. Followed as printed, they free
+/// all three places a fresh install needs, keep everything in the kept folder, and leave a
+/// copy of the program to run again.
+#[test]
+fn a_whole_install_gets_one_quoted_step_each_and_following_them_frees_it() {
+    let root = Root::installed();
+    let Some(Manual::Steps(text)) = root.manual(true, Some(&root.program())) else {
+        panic!("no steps");
+    };
+    let kept = root.path("Library/Application Support/infraternal-kept-1");
+    let into = |parent: &str| quoted(&kept.join(parent));
+    assert_eq!(
+        steps(&text),
+        [
+            format!(
+                "cp -R {} ~/infraternal",
+                quoted(&root.path("Library/Application Support/infraternal/bin"))
+            ),
+            format!("sudo launchctl bootout system/{LABEL}"),
+            format!("sudo mkdir -m 0700 {}", quoted(&kept)),
+            format!(
+                "sudo mkdir -p {d} && sudo mv {} {d}/",
+                quoted(&root.plist(LABEL)),
+                d = into("Library/LaunchDaemons"),
+            ),
+            format!(
+                "sudo mkdir -p {d} && sudo mv {} {d}/",
+                quoted(&root.path("usr/local/bin/infraternal")),
+                d = into("usr/local/bin"),
+            ),
+            format!(
+                "sudo mkdir -p {d} && sudo mv {} {d}/",
+                quoted(&root.path("Library/Application Support/infraternal")),
+                d = into("Library/Application Support"),
+            ),
+        ]
+    );
+    assert!(
+        text.contains("then run ~/infraternal/infraternal with the same options:"),
+        "{text}"
+    );
+
+    root.follow(&text);
+    for gone in [
+        root.plist(LABEL),
+        root.path("usr/local/bin/infraternal"),
+        root.path("Library/Application Support/infraternal"),
+    ] {
+        assert!(!Root::has(&gone), "{} is still there", gone.display());
+    }
+    assert_eq!(
+        std::fs::read(kept.join("Library/Application Support/infraternal/agent/key")).unwrap(),
+        b"agent key"
+    );
+    assert_eq!(
+        std::fs::read(kept.join("Library/LaunchDaemons/kayg.infraternal.mesh.plist")).unwrap(),
+        OUR_PLIST
+    );
+    assert!(Root::has(&kept.join("usr/local/bin/infraternal")));
+    assert_eq!(
+        std::fs::read(root.path("home/infraternal/infraternal")).unwrap(),
+        b"program"
+    );
+    assert_eq!(
+        std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+
+    // Nothing is left, so nothing is printed.
+    assert_eq!(root.manual(false, None), None);
+}
+
+/// With the job not loaded there is no `bootout`, and run from elsewhere there is no copy and
+/// the rerun is the same command. A kept folder from before is never in the way: the next
+/// number is used.
+#[test]
+fn no_bootout_unless_loaded_and_the_next_kept_folder_is_free() {
+    let root = Root::installed();
+    std::fs::create_dir(root.path("Library/Application Support/infraternal-kept-1")).unwrap();
+    let Some(Manual::Steps(text)) = root.manual(false, Some(Path::new("/elsewhere/infraternal")))
+    else {
+        panic!("no steps");
+    };
+    let steps = steps(&text);
+    assert!(
+        steps.iter().all(|step| !step.contains("launchctl")),
+        "{text}"
+    );
+    assert!(steps.iter().all(|step| !step.starts_with("cp ")), "{text}");
+    assert_eq!(
+        steps[0],
+        format!(
+            "sudo mkdir -m 0700 {}",
+            quoted(&root.path("Library/Application Support/infraternal-kept-2"))
+        )
+    );
+    assert!(
+        text.contains("then run the same infraternal up command again:"),
+        "{text}"
+    );
+}
+
+/// A file at the command's place that `up` didn't link is moved too, since a fresh install
+/// needs the place free. When it is the running program, it is copied home first and the
+/// rerun names the copy.
+#[test]
+fn a_command_file_up_did_not_link_moves_and_is_copied_when_it_runs() {
+    let root = Root::installed();
+    let command = root.path("usr/local/bin/infraternal");
+    std::fs::remove_file(&command).unwrap();
+    std::fs::write(&command, b"another program").unwrap();
+    let Some(Manual::Steps(text)) = root.manual(false, Some(&command)) else {
+        panic!("no steps");
+    };
+    assert_eq!(
+        steps(&text)[0],
+        format!("cp {} ~/infraternal", quoted(&command))
+    );
+    assert!(
+        text.contains("then run ~/infraternal with the same options:"),
+        "{text}"
+    );
+    root.follow(&text);
+    assert!(!Root::has(&command));
+    assert_eq!(
+        std::fs::read(root.path("home/infraternal")).unwrap(),
+        b"another program"
+    );
+}
+
+/// A launchd job that isn't infraternal's to move is named, with why `up` can't go on, and no
+/// command is printed at all: one of this job's with other bytes, another label's, or an old
+/// `org.infraternal` one. The user-mode helper's is `up`'s own and is never named.
+#[test]
+fn a_job_up_did_not_write_is_named_with_no_command() {
+    for (label, contents, why) in [
+        (
+            LABEL,
+            b"<plist>someone else</plist>".as_slice(),
+            "didn't write",
+        ),
+        ("kayg.infraternal.extra", OUR_PLIST, "didn't write"),
+        (
+            "org.infraternal.mesh",
+            b"<plist>old</plist>".as_slice(),
+            "older infraternal",
+        ),
+    ] {
+        let root = Root::installed();
+        std::fs::write(root.plist(label), contents).unwrap();
+        let Some(Manual::Other(text)) = root.manual(true, None) else {
+            panic!("{label}: not named");
+        };
+        assert!(
+            text.contains(&root.plist(label).display().to_string()),
+            "{text}"
+        );
+        assert!(text.contains(why), "{text}");
+        assert!(text.contains(super::OTHER_SOFTWARE), "{text}");
+        assert!(!text.contains("sudo"), "{text}");
+        assert!(!text.contains("launchctl"), "{text}");
+    }
+
+    let root = Root::installed();
+    std::fs::write(root.plist(HELPER), b"<plist>helper</plist>").unwrap();
+    let Some(Manual::Steps(text)) = root.manual(false, None) else {
+        panic!("no steps");
+    };
+    assert!(!text.contains(HELPER), "{text}");
+}
+
+/// A link in the property list's place is never taken for `up`'s own file.
+#[test]
+fn a_linked_property_list_is_not_ours() {
+    let root = Root::installed();
+    let real = root.path("Library/real.plist");
+    std::fs::write(&real, OUR_PLIST).unwrap();
+    std::fs::remove_file(root.plist(LABEL)).unwrap();
+    std::os::unix::fs::symlink(&real, root.plist(LABEL)).unwrap();
+    assert!(matches!(root.manual(false, None), Some(Manual::Other(_))));
+}

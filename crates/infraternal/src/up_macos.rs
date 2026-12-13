@@ -39,10 +39,15 @@ use std::{
 #[path = "up_macos_refresh.rs"]
 mod refresh;
 
-/// Setting aside a system install no journal records, from pinned folders, with launchd
-/// blocked and shown stopped first (#876, Astra #901 r14 on the Mac).
+/// Setting aside this join's own agent data no journal records, from pinned folders, with
+/// launchd shown stopped first (#876, Astra #901 r14 on the Mac).
 #[path = "up_macos_set_aside.rs"]
 pub(super) mod set_aside;
+
+/// The commands `up` prints for a system install it didn't make, and the names of launchd jobs
+/// it can't install beside (D545, #876).
+#[path = "up_macos_manual.rs"]
+pub(super) mod manual;
 
 /// Whether the fixed machine install path exists, for routing `up --system` to refresh.
 pub(super) fn system_install_exists() -> io::Result<bool> {
@@ -169,7 +174,32 @@ fn existing(path: &Path) -> io::Result<Option<fs::Metadata>> {
 /// Runs twice: once as the person before the approval is requested, so a
 /// conflict never wastes a passkey approval, and again as root before the
 /// first write. Existing installations are managed by their own service.
+///
+/// What is left of an install `up` didn't make stops everything first, with the exact
+/// commands that move it aside, or the launchd jobs it can't install beside named
+/// (`manual`, D545). launchd is asked whether the job is loaded, so the commands unload it
+/// only then; an answer that can't be read counts as loaded.
 pub(super) fn preflight() -> io::Result<()> {
+    let loaded = match job_status() {
+        Ok(status) => status.loaded,
+        Err(_) => true,
+    };
+    let found = manual::manual(
+        Path::new("/"),
+        &manual::Launchd {
+            label: macos_service::LABEL,
+            leave: &[infraternal_plugin_mesh::macos_user_mode::HELPER_LABEL],
+            ours: macos_service::is_written_machine_plist,
+            loaded,
+        },
+        super::own_image()
+            .and_then(set_aside::held_path)
+            .ok()
+            .as_deref(),
+    )?;
+    if let Some(manual::Manual::Steps(text) | manual::Manual::Other(text)) = found {
+        return Err(refused(text));
+    }
     for path in [
         MACHINE_BASE,
         PLIST,
@@ -932,32 +962,6 @@ impl RecoveryHold {
     pub(super) const fn journal(&self) -> Option<&Journal> {
         self.journal.as_ref()
     }
-
-    /// Keep launchd from loading or starting this build's job while an install no journal
-    /// records is set aside (Astra #901 r14 P1 on the Mac), under this hold's lifecycle lock.
-    ///
-    /// # Errors
-    /// A failed launchd operation.
-    pub(super) fn block_restarts(&self) -> io::Result<()> {
-        self.lock.disable_service()
-    }
-
-    /// Undo [`Self::block_restarts`] when the set aside was refused and the install stays.
-    ///
-    /// # Errors
-    /// A failed launchd operation.
-    pub(super) fn allow_restarts(&self) -> io::Result<()> {
-        self.lock.enable_service()
-    }
-
-    /// Every label launchd has disabled now, so a set aside accepts only the one it disabled
-    /// itself and enables it again after a refusal only then.
-    ///
-    /// # Errors
-    /// A failed launchd operation.
-    pub(super) fn disabled_labels(&self) -> io::Result<Vec<String>> {
-        self.lock.disabled_labels()
-    }
 }
 
 /// Take the lifecycle lock for a recovery, read the journal in the pending join `join`, and
@@ -1028,7 +1032,7 @@ pub(super) fn settle_hold(
     let status = status()?;
     if status.loaded || status.running || status.pid.is_some() {
         // A job no journal records as this build's own was not stopped here, and never is:
-        // the person stops it, and `up` names how (`LinkRefusal::AgentRunning`).
+        // the person stops it, and `up` prints how (`macos::manual`, D545).
         if !ours {
             return Err(io::Error::new(ErrorKind::ResourceBusy, UnrecordedJob));
         }
@@ -1046,8 +1050,9 @@ pub(super) fn settle_hold(
 
 /// A loaded infraternal launchd job that no install journal records as this build's own
 /// (Astra #901 r13 P1 on the Mac, #876). `up` never stops a job it has no record of starting,
-/// so recovery stops here and `up` tells the person how to stop it
-/// (`LinkRefusal::AgentRunning`).
+/// so recovery stops here and `up` prints the commands that stop it and move its install
+/// aside (`macos::manual`, D545), or `LinkRefusal::AgentRunning` when nothing of an install is
+/// left to move.
 #[derive(Debug)]
 pub(super) struct UnrecordedJob;
 
@@ -1067,7 +1072,7 @@ pub(super) fn unrecorded_job(error: &io::Error) -> bool {
 }
 
 /// Whether launchd shows this build's system job stopped: not loaded, not running, no
-/// process. This is the proof `up --set-aside-foreign` and a start-over need before an agent
+/// process. This is the proof `up --start-over` needs before an agent
 /// folder no journal records is set aside (Astra #901 r13 P1 on the Mac). Nothing is stopped
 /// here, since no record says `up` started the job.
 ///

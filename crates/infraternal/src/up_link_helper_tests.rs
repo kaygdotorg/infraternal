@@ -2594,8 +2594,9 @@ async fn a_macs_undo_cut_off_after_the_move_back_is_finished_next_time() {
 /// A Mac marker beside an agent folder no unfinished install owns (Astra #901 r12 P2-5 on the
 /// Mac). This settle's own identity is orphaned and an identity that is not this settle's is
 /// a foreign agent folder; either way recovery itself moves nothing and the key stays in the
-/// node's state folder. Setting the folder aside is the flow's step after the proofs
-/// (`up::macos::set_aside`, which has its own tests).
+/// node's state folder. Setting this join's own folder aside on `--start-over` is the flow's
+/// step after the proofs (`up::macos::set_aside`); a foreign one gets printed commands
+/// (`up::macos::manual`). Both have their own tests.
 #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
 #[tokio::test]
 async fn a_macs_unrecorded_agent_folder_is_orphaned_only_when_it_is_ours() {

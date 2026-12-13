@@ -148,8 +148,9 @@ const FOREIGN_AGENT_TEXT: &str = "This device's agent folder, /var/lib/infratern
 #[cfg(target_os = "macos")]
 const FOREIGN_AGENT_TEXT: &str = "This device's agent folder, /Library/Application Support/infraternal/agent, holds keys from an install that infraternal up didn't finish, and up won't change it.";
 /// The next step for an install `up` didn't make (D545): the exact commands, printed above it
-/// by `install::manual_steps`, that move it into a root-only folder the person keeps. Each
-/// one is tested as printed, by a person who isn't root, on a real device.
+/// by `install::manual_steps` (on a Mac `macos::manual`), that move it into a root-only
+/// folder the person keeps. Each one is tested as printed, by a person who isn't root, on a
+/// real device.
 const MANUAL_STEPS_NEXT: &str = "To keep its keys and any Secrets and go on, run the commands printed above, then run this again.";
 /// What a printed system-mode `up` command adds so it reaches system mode: nothing on Linux,
 /// `--system` on a Mac, whose `up` runs in user mode by default (#876, Astra #901 r14).
@@ -513,18 +514,11 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
             "This device has an infraternal-agent.service file that infraternal up didn't write, so up won't move it.",
             MANUAL_STEPS_NEXT,
         ),
-        // The file or label is named above with its own step (`macos::set_aside::foreign_text`):
-        // a property list, or a label someone else disabled (#876, Astra #901 r15 P2-6).
+        // Each launchd job is named above, with why, and no command (D545, #876).
         #[cfg(target_os = "macos")]
         LinkRefusal::UnknownAgentUnit => (
-            "This device has a launchd job or setting for infraternal that infraternal up didn't make, so up won't change it. It is named above.",
-            "Keep it, take the step named above, then run this again.",
-        ),
-        // The label is `macos_service::LABEL`; a Mac test checks the two agree (#876).
-        #[cfg(target_os = "macos")]
-        LinkRefusal::AgentStarted => (
-            "The infraternal agent's launchd job started while up was setting it aside. Its property list is already set aside (named above), so it won't load again at boot, but it keeps running until it is stopped.",
-            "Stop it with sudo launchctl bootout system/kayg.infraternal.mesh, then run this again to finish.",
+            "This device has a launchd job for infraternal that infraternal up didn't make, so up can't go on. It is named above.",
+            "Run this again once it is gone.",
         ),
         // The label is `macos_service::LABEL`; a Mac test checks the two agree (#876).
         #[cfg(target_os = "macos")]
@@ -532,7 +526,6 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
             "The infraternal agent's launchd job is still loaded, so its folder wasn't set aside.",
             "Stop it with sudo launchctl bootout system/kayg.infraternal.mesh, then run this again.",
         ),
-        #[cfg(target_os = "linux")]
         LinkRefusal::AgentInstalled => (
             "This device has infraternal agent service files that up didn't install, so up won't move them.",
             MANUAL_STEPS_NEXT,
@@ -540,11 +533,6 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
         LinkRefusal::InstalledStartOver => (
             "This device already has an infraternal install.",
             "To join it again as a new device, run this again with the server's address as its join link shows it.",
-        ),
-        #[cfg(target_os = "macos")]
-        LinkRefusal::AgentInstalled => (
-            "This device has infraternal agent service files that up didn't install, so its folder wasn't set aside.",
-            "Run sudo infraternal up <address> --system --set-aside-foreign to set them aside with the folder.",
         ),
     }
 }
@@ -1242,10 +1230,10 @@ fn already_joined(origin: &str, json_output: bool) -> ExitCode {
 
 /// Reconcile a join settle a crash or a failed undo left behind, before `up` looks at the
 /// install (#801 L1, #876, Astra #901 r10 P1-1). Nothing happens when no marker (or, on a
-/// Mac, no install journal) can be there, for `--rejoin --abort`, and for `--start-over` and
-/// `--set-aside-foreign`, whose recovery and set aside the root helper the run starts does
-/// itself (Astra #901 r15 P1-3). Otherwise recovery runs as root: here when `up` already is
-/// root, else through the root helper's [`SETTLE_CHECK_REQUEST`]. Returns whether the install
+/// Mac, no install journal) can be there, for `--rejoin --abort`, and for `--start-over`,
+/// whose recovery and set aside the root helper the run starts does itself (Astra #901 r15
+/// P1-3). Otherwise recovery runs as root: here when `up` already is root, else through the
+/// root helper's [`SETTLE_CHECK_REQUEST`]. Returns whether the install
 /// had committed, only its marker was left, and its enrollment names exactly this server
 /// (`link_flow::settle_check`, Astra #901 r12 P2-3), so the device had already joined it.
 ///
@@ -1613,8 +1601,7 @@ fn install_handoff(
                     &mut install,
                     |install| {
                         // The file this helper runs, which `check_image` matched to `up`'s
-                        // start frame, from wherever a set aside may have moved it (#876,
-                        // Astra #901 r15 P1-3).
+                        // start frame, from wherever it is now (#876, Astra #901 r15 P1-3).
                         let image = own_image()?;
                         let source = macos::set_aside::held_path(image)?;
                         let metadata = image.metadata()?;
@@ -2318,9 +2305,9 @@ fn own_executable() -> Result<PathBuf, Failure> {
 /// A Mac has no `/proc/self/exe`, so the program is opened by the path it was started from
 /// the first time it is needed: in `up` by [`trusted_image`] right after it checked that path,
 /// and in the root helper by [`check_image`] before it does anything as root. From then on the
-/// handle names the same file wherever it moves. A set aside may move it, when `up` was
-/// started from the installed program, and the helper still installs this very file
-/// (`macos::set_aside::held_path`).
+/// handle names the same file wherever it moves, and the helper installs this very file
+/// (`macos::set_aside::held_path`). The printed commands that move an install aside name it
+/// too, when it is inside what they move (`macos::manual`).
 ///
 /// # Errors
 /// This process's own program cannot be opened.
