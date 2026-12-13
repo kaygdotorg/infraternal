@@ -1732,9 +1732,11 @@ pub(crate) enum Resume {
 /// The state one catch-up keeps across its exchanges with one host (#801 L1 d).
 #[derive(Debug, Default)]
 pub(crate) struct CatchUp {
-    /// The newest `after` whose change the host was sent in any exchange so far, its
-    /// high-water mark: it moved forward when an exchange sends past it.
+    /// The newest `after` whose change the host was sent and answered in any exchange so far
+    /// ([`Exchange::sent`]).
     sent: Option<u64>,
+    /// The newest `after` the host asked for in any exchange so far ([`Exchange::asked`]).
+    asked: Option<u64>,
     /// Waits for a busy host since it last moved forward ([`ROSTER_BUSY_WAITS`]).
     waits: u32,
 }
@@ -1748,10 +1750,12 @@ impl CatchUp {
     /// continuation always needs progress past every earlier exchange, so the chain is at most
     /// one exchange per change up to the offered head.
     ///
-    /// The floor counts what was sent, not what was asked for: an exchange the bound cuts
-    /// right after the host asked for a change, before that change went out, leaves the host
-    /// asking for it again, and the continuation must send it. A floor on the ask refused that
-    /// repeat and the change (a revocation committed last) was never delivered.
+    /// The floor counts what the host was sent and answered, not what it asked for: an
+    /// exchange the bound cuts right after the host asked for a change, before that change went
+    /// out, leaves the host asking for it again, and the continuation must send it. Likewise a
+    /// change whose call the host refused (busy) or the server's queue to it turned away. A
+    /// floor raised before the answer refused that repeat, and the change (a revocation
+    /// committed last) was never delivered.
     pub(crate) fn floor(&self) -> Option<u64> {
         self.sent
     }
@@ -1767,9 +1771,19 @@ impl CatchUp {
     /// A refusal counts even with no dropped call in this catch-up: the call the host is
     /// still working on can be another caller's, such as a mesh catch-up whose own call bound
     /// ran out just before this follower took the host's turn.
+    ///
+    /// The wait count starts over whenever the host moved forward: it answered a change past
+    /// the floor, or asked past every earlier ask. The second covers a slow host whose every
+    /// change-carrying call is dropped: it takes each change anyway, and only its next ask
+    /// shows it. Both only grow and stay below the offered head, so the count starts over at
+    /// most twice per change.
     pub(crate) fn next(&mut self, exchange: &Exchange) -> Resume {
         if exchange.sent > self.sent {
             self.sent = exchange.sent;
+            self.waits = 0;
+        }
+        if exchange.asked > self.asked {
+            self.asked = exchange.asked;
             self.waits = 0;
         }
         // Started from the floor, an exchange is only moving if the host asked past it.
@@ -1951,10 +1965,15 @@ pub(crate) struct Exchange {
     /// still taking changes. The follower then runs another exchange at once instead of
     /// waiting for the next commit ([`follow_roster`]).
     pub(crate) cut_while_moving: bool,
-    /// The newest `after` whose change was sent to the host (the floor it started from, if no
-    /// change went out in this exchange). A change fetched for the host's last ask but cut by a
-    /// bound before it was sent does not count.
+    /// The newest `after` whose change the host was sent and answered (the floor it started
+    /// from, if none was in this exchange). A change fetched for the host's last ask but cut by
+    /// a bound before it was sent does not count, nor does one whose call was refused or
+    /// dropped: the host may ask for it again.
     pub(crate) sent: Option<u64>,
+    /// The newest `after` the host asked for in this exchange, if any: how far it says it has
+    /// got. A change whose call was dropped and that the host took anyway shows up here, in
+    /// its next ask, and not in [`Self::sent`].
+    pub(crate) asked: Option<u64>,
     /// The last call ran past [`ROSTER_SYNC_CALL`] and the server stopped waiting for it. The
     /// host may still be working on it ([`CatchUp::next`]).
     pub(crate) cancelled: bool,
@@ -2006,20 +2025,24 @@ where
     let deadline = tokio::time::Instant::now() + ROSTER_CATCH_UP;
     let mut change: Option<Vec<u8>> = None;
     let mut last_after: Option<u64> = floor;
-    // The `after` of the newest change that actually went out: what a continuation starts from.
+    // The `after` of the newest change the host answered a call carrying: what a continuation
+    // starts from. A change whose call was refused or dropped does not count.
     let mut sent: Option<u64> = floor;
+    // The newest `after` the host asked for in this exchange: how far it says it has got.
+    let mut asked: Option<u64> = None;
     let mut calls = 0;
     // Set once the host took a change in this exchange: it asked for one past an earlier ask.
     let mut moving = false;
-    let ended = |calls, cut_while_moving, sent| Exchange {
+    let ended = |calls, cut_while_moving, sent, asked| Exchange {
         calls,
         cut_while_moving,
         sent,
+        asked,
         ..Exchange::default()
     };
     loop {
         if calls == ROSTER_SYNC_STEPS || tokio::time::Instant::now() + ROSTER_SYNC_CALL > deadline {
-            return ended(calls, moving, sent);
+            return ended(calls, moving, sent, asked);
         }
         let mut input = serde_json::json!({
             "head": head,
@@ -2031,25 +2054,29 @@ where
         let Ok(input) = serde_json::to_vec(&input) else {
             break;
         };
-        if change.is_some() {
-            sent = last_after;
-        }
+        let carries_change = change.is_some();
         calls += 1;
         let reply = match tokio::time::timeout(ROSTER_SYNC_CALL, call(input)).await {
             Ok(Some(reply)) => reply,
             Ok(None) => {
                 return Exchange {
                     refused: true,
-                    ..ended(calls, false, sent)
+                    ..ended(calls, false, sent, asked)
                 };
             }
             Err(_) => {
                 return Exchange {
                     cancelled: true,
-                    ..ended(calls, false, sent)
+                    ..ended(calls, false, sent, asked)
                 };
             }
         };
+        // Only an answered call delivered its change. A refused one (the host was busy, or the
+        // server's queue to it was full) or a dropped one leaves the floor where it was, so the
+        // host asking for that same change again is still progress and gets it.
+        if carries_change {
+            sent = last_after;
+        }
         let Ok(reply) = serde_json::from_slice::<serde_json::Value>(&reply) else {
             break;
         };
@@ -2058,9 +2085,11 @@ where
                 calls,
                 reply: Some(reply),
                 sent,
+                asked,
                 ..Exchange::default()
             };
         };
+        asked = asked.max(Some(after));
         // Each change the host takes moves it forward. A host that asks for the same change
         // again (or an older one) refused it or is stalling: stop here, and the next commit
         // offers the head again.
@@ -2076,13 +2105,13 @@ where
         last_after = Some(after);
         change = match tokio::time::timeout_at(deadline, feed.change_after(after)).await {
             Ok(change) => change,
-            Err(_) => return ended(calls, moving, sent),
+            Err(_) => return ended(calls, moving, sent, asked),
         };
         if change.is_none() {
             break;
         }
     }
-    ended(calls, false, sent)
+    ended(calls, false, sent, asked)
 }
 
 /// Tell connected infraternal agents where the server lives after a move starts or ends (D478,

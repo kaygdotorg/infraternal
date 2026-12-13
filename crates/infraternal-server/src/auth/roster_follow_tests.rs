@@ -940,6 +940,9 @@ struct BusyHost {
     dropped: u64,
     /// The changes it started to verify, by generation, in order.
     taken: Vec<u64>,
+    /// A change whose first call is turned away at once, as the server's full queue to the
+    /// host or a busy refusal does, before the host sees it.
+    turn_away: Option<u64>,
 }
 
 impl BusyHost {
@@ -1008,6 +1011,11 @@ fn busy_host(
             state.refused += 1;
             return Box::pin(std::future::ready(None));
         }
+        if change.is_some() && change == state.turn_away {
+            state.turn_away = None;
+            state.refused += 1;
+            return Box::pin(std::future::ready(None));
+        }
         match change {
             Some(generation) if generation == state.at + 1 => {
                 let done = now + slow;
@@ -1030,18 +1038,24 @@ fn busy_host(
     }
 }
 
+/// What else goes wrong in [`follow_a_busy_host`], besides the host's verify time.
+#[derive(Debug, Default, Clone, Copy)]
+struct Trouble {
+    /// Another caller first runs one exchange with the host (as the mesh catch-up before a
+    /// configuration does) and stops waiting for its call while the host is still verifying,
+    /// so the follower starts against a host that is busy with a call that is not its own.
+    preflight: bool,
+    /// The first call carrying this change is turned away ([`BusyHost::turn_away`]).
+    turn_away: Option<u64>,
+}
+
 /// A keeper whose head is generation 8, with host 9 joined at generation 1, six more hosts
 /// joined after it and the first of them removed last (the revocation), and a follower for
 /// host 9 whose `roster.sync` is a [`BusyHost`] at generation 1 that takes `verify_time` per
 /// change, in a deployment whose ID is `id_byte` repeated.
 /// Returns the host's state after ten minutes on the paused clock, with no commit or relink
-/// after the follower starts.
-///
-/// With `preflight`, another caller first runs one exchange with the host (as the mesh
-/// catch-up before a configuration does) and stops waiting for its call while the host is
-/// still verifying, so the follower starts against a host that is busy with a call that is
-/// not its own.
-async fn follow_a_busy_host(id_byte: u8, verify_time: Duration, preflight: bool) -> BusyHost {
+/// after the follower starts. `trouble` adds what else goes wrong ([`Trouble`]).
+async fn follow_a_busy_host(id_byte: u8, verify_time: Duration, trouble: Trouble) -> BusyHost {
     let (deployment, keeper) = Deployment::new(id_byte);
     let slot = KeeperSlot::holding(JoinKeys::new(keeper));
     let feed = RosterFeed::over(Arc::clone(&slot));
@@ -1051,7 +1065,8 @@ async fn follow_a_busy_host(id_byte: u8, verify_time: Duration, preflight: bool)
     }
     deployment.remove_host(slot.get().unwrap(), 10);
     let host = BusyHost::at(1);
-    if preflight {
+    host.lock().unwrap().turn_away = trouble.turn_away;
+    if trouble.preflight {
         let head = feed.head().await.unwrap();
         let exchange = crate::remote_runtime::sync_roster_position(
             &feed,
@@ -1093,7 +1108,7 @@ async fn follow_a_busy_host(id_byte: u8, verify_time: Duration, preflight: bool)
 /// was dropped at 60 s, the host was still busy with it, and the next call was refused.
 #[tokio::test(start_paused = true)]
 async fn a_call_starts_only_when_it_fits_before_the_catch_up_bound() {
-    let host = follow_a_busy_host(58, Duration::from_millis(9_900), false).await;
+    let host = follow_a_busy_host(58, Duration::from_millis(9_900), Trouble::default()).await;
     assert_eq!(host.at, 8, "the host was left behind");
     assert_eq!(
         host.dropped, 0,
@@ -1108,7 +1123,7 @@ async fn a_call_starts_only_when_it_fits_before_the_catch_up_bound() {
 /// refusal for a stall and waiting for a commit that may never come.
 #[tokio::test(start_paused = true)]
 async fn a_host_busy_after_its_call_is_dropped_still_gets_the_revocation() {
-    let host = follow_a_busy_host(59, Duration::from_secs(25), false).await;
+    let host = follow_a_busy_host(59, Duration::from_secs(25), Trouble::default()).await;
     assert_eq!(host.at, 8, "a busy host was left without the head");
     assert!(host.dropped > 0, "no call outlasted the per-call timeout");
     assert!(host.refused > 0, "the host was never asked while busy");
@@ -1215,7 +1230,7 @@ async fn a_forgotten_host_is_not_caught_up_any_further() {
 /// committed last was never sent.
 #[tokio::test(start_paused = true)]
 async fn a_change_asked_for_as_the_bound_cuts_is_sent_by_the_continuation() {
-    let host = follow_a_busy_host(62, Duration::from_millis(9_900), false).await;
+    let host = follow_a_busy_host(62, Duration::from_millis(9_900), Trouble::default()).await;
     assert_eq!(
         host.taken,
         [2, 3, 4, 5, 6, 7, 8],
@@ -1231,10 +1246,32 @@ async fn a_change_asked_for_as_the_bound_cuts_is_sent_by_the_continuation() {
 /// may never come, with the revocation unread.
 #[tokio::test(start_paused = true)]
 async fn a_host_busy_with_another_callers_call_still_gets_the_revocation() {
-    let host = follow_a_busy_host(63, Duration::from_secs(25), true).await;
+    let trouble = Trouble {
+        preflight: true,
+        ..Trouble::default()
+    };
+    let host = follow_a_busy_host(63, Duration::from_secs(25), trouble).await;
     assert_eq!(
         host.at, 8,
         "a host busy with another caller's call was left behind"
     );
     assert!(host.refused > 0, "the follower never met the busy host");
+}
+
+/// A change whose call the host refuses is sent again when the host asks for it again. The
+/// revocation's first call is turned away (the host was busy, or the server's queue to it was
+/// full). Before, the floor rose as the call went out, so the host's repeated ask for the
+/// change after 7 read as no progress and the revocation committed last was never delivered.
+#[tokio::test(start_paused = true)]
+async fn a_change_whose_call_was_refused_is_sent_again() {
+    let trouble = Trouble {
+        turn_away: Some(8),
+        ..Trouble::default()
+    };
+    let host = follow_a_busy_host(64, Duration::from_secs(1), trouble).await;
+    assert_eq!(
+        host.refused, 1,
+        "the revocation's call was never turned away"
+    );
+    assert_eq!(host.at, 8, "a refused revocation was never sent again");
 }
