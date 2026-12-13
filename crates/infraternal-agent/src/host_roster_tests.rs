@@ -676,12 +676,14 @@ fn deployment_of(held: &Held) -> Option<[u8; 32]> {
 
 /// Entering `up --rejoin` is written to disk before the pin is dropped, and holds across a
 /// restart: no pin, no verified roster, no peer admitted (not even one the old roster lists),
-/// no genesis record, no genesis reset, no direct admission. The old files stay.
+/// no genesis record, no genesis reset, no direct admission, and no roster sync writes a
+/// change, so `up`'s own pin is the only writer while it re-joins (#801 L1). The old files
+/// stay.
 #[test]
 fn rejoining_admits_no_peer_and_refuses_genesis_calls() {
     let data = Scratch::new();
     let home = home(&data);
-    let old = TestRoster::admitting(&home);
+    let mut old = TestRoster::admitting(&home);
     let held = admitted_host(&home, &old);
     assert!(admits_peer_in(&held, &[0x11; 32]));
     assert!(!admits_peer_in(&held, &[0x22; 32]));
@@ -696,8 +698,30 @@ fn rejoining_admits_no_peer_and_refuses_genesis_calls() {
         std::fs::metadata(&state).unwrap().permissions().mode() & 0o777,
         0o600
     );
+    // The server moves on after the host entered the state: a newer change it would sync.
+    let secret = infraternal_sig::SecretKey::generate().unwrap();
+    let op = Operation::AddMachine(MachineRecord {
+        installation_id: InstallationId([9; 16]),
+        owner: AccountId([7; 16]),
+        identity_key: CompositeKey::from_public(secret.public_key()),
+        wireguard_key: Some([0x22; 32]),
+        kind: MachineKind::Host,
+        mode: InstallMode::System,
+        execution_uid: None,
+        mesh_v4: Some([100, 80, 0, 3]),
+        mesh_v6: None,
+        tags: Vec::new(),
+    });
+    let proof = prove_possession(&old.deployment, &op, &secret).unwrap();
+    old.push(op, Some(proof));
+    let newest = old.changes.last().unwrap().clone();
     for held in [&held, &held_from_disk(Some(&home))] {
         assert!(is_rejoining(held));
+        let synced = answer(&sync_in(held, &old.sync_input(Some(&newest))).unwrap());
+        assert!(
+            synced["head"].is_null(),
+            "a re-joining host reported a head"
+        );
         assert!(held.pin.lock().unwrap().is_none());
         assert!(held.view.borrow().verified().is_none());
         assert!(!admits_peer_in(held, &[0x11; 32]));
@@ -715,8 +739,8 @@ fn rejoining_admits_no_peer_and_refuses_genesis_calls() {
         let changes: Vec<&[u8]> = old.changes.iter().map(Vec::as_slice).collect();
         assert!(admit_in(held, &home, &old.anchor(1), &old.genesis, &changes).is_err());
     }
-    // The old roster is still on disk, only not trusted.
-    assert!(load(&home).unwrap().is_some());
+    // The old roster is still on disk at its own head, only not trusted: the sync wrote nothing.
+    assert_eq!(load(&home).unwrap().unwrap().head().generation, 1);
 }
 
 /// A re-join interrupted at any point leaves the old set or the new set in force, never a mix,
