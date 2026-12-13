@@ -1082,9 +1082,15 @@ fn run_up(matches: &ArgMatches, json_output: bool) -> ExitCode {
         return report_failure_as(
             "up",
             "--start-over is for a device that couldn't finish joining, not for a re-join.",
+            // A Mac's start-over belongs to the system install, so it names `--system`.
             format!(
-                "run sudo infraternal up {} --start-over",
-                up::command_address(server).unwrap_or_else(|| "<address>".to_owned())
+                "run sudo infraternal up {}{} --start-over",
+                up::command_address(server).unwrap_or_else(|| "<address>".to_owned()),
+                if cfg!(target_os = "macos") {
+                    " --system"
+                } else {
+                    ""
+                }
             ),
             json_output,
             Exit::Usage,

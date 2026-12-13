@@ -39,6 +39,11 @@ use std::{
 #[path = "up_macos_refresh.rs"]
 mod refresh;
 
+/// Setting aside a system install no journal records, from pinned folders, with launchd
+/// blocked and shown stopped first (#876, Astra #901 r14 on the Mac).
+#[path = "up_macos_set_aside.rs"]
+pub(super) mod set_aside;
+
 /// Whether the fixed machine install path exists, for routing `up --system` to refresh.
 pub(super) fn system_install_exists() -> io::Result<bool> {
     refresh::system_install_exists()
@@ -868,7 +873,7 @@ fn shown_stopped(status: &macos_service::Status) -> io::Result<()> {
 /// takes the lock again.
 pub(super) struct RecoveryHold {
     /// Held so no install or uninstall changes anything during the recovery.
-    _lock: macos_service::MachineLock,
+    lock: macos_service::MachineLock,
     /// The readable journal, if there is one.
     journal: Option<Journal>,
     /// What the journal says about the install.
@@ -885,6 +890,32 @@ impl RecoveryHold {
     /// The readable journal, if there is one.
     pub(super) const fn journal(&self) -> Option<&Journal> {
         self.journal.as_ref()
+    }
+
+    /// Keep launchd from loading or starting this build's job while an install no journal
+    /// records is set aside (Astra #901 r14 P1 on the Mac), under this hold's lifecycle lock.
+    ///
+    /// # Errors
+    /// A failed launchd operation.
+    pub(super) fn block_restarts(&self) -> io::Result<()> {
+        self.lock.disable_service()
+    }
+
+    /// Undo [`Self::block_restarts`] when the set aside was refused and the install stays.
+    ///
+    /// # Errors
+    /// A failed launchd operation.
+    pub(super) fn allow_restarts(&self) -> io::Result<()> {
+        self.lock.enable_service()
+    }
+
+    /// Whether launchd has this build's job disabled now, so a refused set aside enables it
+    /// again only when it was the one that disabled it.
+    ///
+    /// # Errors
+    /// A failed launchd operation.
+    pub(super) fn service_disabled(&self) -> io::Result<bool> {
+        self.lock.service_disabled()
     }
 }
 
@@ -924,7 +955,7 @@ pub(super) fn hold_for_recovery(join: &Path) -> io::Result<RecoveryHold> {
         job_status,
     )?;
     Ok(RecoveryHold {
-        _lock: lock,
+        lock,
         journal,
         state,
     })
@@ -1005,56 +1036,6 @@ pub(super) fn unrecorded_job(error: &io::Error) -> bool {
 /// launchd can't be read; an answer that can't be read is never taken for stopped.
 pub(super) fn agent_job_stopped() -> io::Result<bool> {
     Ok(shown_stopped(&job_status()?).is_ok())
-}
-
-/// The install files a Mac's set aside looks for when no journal records the install (Astra
-/// #901 r13 on the Mac): [`unrecorded_files_at`] at this Mac's paths.
-///
-/// # Errors
-/// A path can't be inspected.
-pub(super) fn unrecorded_files() -> io::Result<Vec<(PathBuf, &'static str)>> {
-    unrecorded_files_at(
-        Path::new(MACHINE_BASE),
-        Path::new(PLIST),
-        Path::new(super::PATH_BINARY),
-        Path::new(MACHINE_BINARY),
-    )
-}
-
-/// The system install's files under `base` (its program folder and ownership receipt), its
-/// launchd property list `plist`, and the command link `command` while it is a link to the
-/// install's program `binary`, the one `up` makes; each with the name it gets in a retired
-/// folder, and only those that exist. Any other file at `command` is the preflight's to
-/// refuse, never moved.
-///
-/// The caller runs this only where no journal records the install, so every file listed is
-/// one `up` cannot account for: a plain start-over refuses on any of them, and
-/// `--set-aside-foreign` sets them aside. Paths are given so tests run it on a scratch folder.
-///
-/// # Errors
-/// A path can't be inspected.
-pub(super) fn unrecorded_files_at(
-    base: &Path,
-    plist: &Path,
-    command: &Path,
-    binary: &Path,
-) -> io::Result<Vec<(PathBuf, &'static str)>> {
-    let mut files = Vec::new();
-    for (path, name) in [
-        (base.join("bin"), "bin"),
-        (base.join(macos_service::MACHINE_OWNER), "receipt"),
-        (plist.to_owned(), "plist"),
-    ] {
-        if existing(&path)?.is_some() {
-            files.push((path, name));
-        }
-    }
-    if existing(command)?.is_some_and(|metadata| metadata.file_type().is_symlink())
-        && fs::read_link(command)? == binary
-    {
-        files.push((command.to_owned(), "command"));
-    }
-    Ok(files)
 }
 
 /// Whether the launchd property list is there and is the one this build writes: root's, a

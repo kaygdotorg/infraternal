@@ -511,13 +511,28 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
             "Remove it in Devices, then run sudo infraternal up <address> --system --start-over.",
         ),
         LinkRefusal::ForeignAgentFolder => (FOREIGN_AGENT_TEXT, MANUAL_STEPS_NEXT),
+        #[cfg(target_os = "linux")]
         LinkRefusal::AgentRunning => (
             "The infraternal agent service is still running, so its folder wasn't set aside.",
             "Stop it with sudo systemctl stop infraternal-agent.service, then run this again.",
         ),
+        #[cfg(target_os = "linux")]
         LinkRefusal::UnknownAgentUnit => (
             "This device has an infraternal-agent.service file that infraternal up didn't write, so up won't move it.",
             MANUAL_STEPS_NEXT,
+        ),
+        // The label and path are `macos_service::LABEL` and `PLIST`; a Mac test checks they
+        // agree (#876).
+        #[cfg(target_os = "macos")]
+        LinkRefusal::UnknownAgentUnit => (
+            "This device has a launchd job at /Library/LaunchDaemons/kayg.infraternal.mesh.plist that infraternal up didn't write, so up won't move it.",
+            "Stop it with sudo launchctl bootout system/kayg.infraternal.mesh and remove that file, then run this again.",
+        ),
+        // The label is `macos_service::LABEL`; a Mac test checks the two agree (#876).
+        #[cfg(target_os = "macos")]
+        LinkRefusal::AgentRunning => (
+            "The infraternal agent's launchd job is still loaded, so its folder wasn't set aside.",
+            "Stop it with sudo launchctl bootout system/kayg.infraternal.mesh, then run this again.",
         ),
         #[cfg(target_os = "linux")]
         LinkRefusal::AgentInstalled => (

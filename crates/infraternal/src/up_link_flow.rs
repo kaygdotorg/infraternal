@@ -209,24 +209,38 @@ impl LinkServer for HttpLinkServer<'_> {
 /// pending join, and only the install's leftovers remain to remove. A committed journal there
 /// is what a finished join left; only the journal goes. With `start_over`, a device that must
 /// start over also loses what the unfinished install kept of its approved keys, as its
-/// pending join does, and this join's own orphaned agent folder is retired whole
-/// (`up_link_helper::retire_mac_agent_folder`). Returns what was recovered and what the
-/// journal said about the install.
+/// pending join does.
+///
+/// An agent folder no install journal records is set aside as on Linux (Astra #901 r12 P2-5,
+/// r13) only when it holds this join's own identity ([`Recovered::Orphaned`]) and
+/// `start_over` asks, through [`set_aside_mac`]. One holding an identity this join did not
+/// make is never moved (D545). Returns what was recovered and what the journal said about the
+/// install.
 ///
 /// # Errors
-/// `ForeignAgentFolder` for an agent folder this join did not make; [`Failure::LocalState`]
-/// for what the hold, the recovery or a removal refused. The marker and the journal then stay.
+/// `ForeignAgentFolder` for an agent folder this join did not make;
+/// `AgentRunning` for a loaded launchd job no journal records, which `up` never stops, and
+/// `AgentInstalled` or `UnknownAgentUnit` from [`set_aside_mac`]; [`Failure::LocalState`] for
+/// what the hold, the recovery or a removal refused. The marker and the journal then stay.
 #[cfg(target_os = "macos")]
 fn recover_mac_join(start_over: bool) -> Result<(Recovered, InstallState), Failure> {
+    use crate::up_link::LinkRefusal;
     let local = |error: io::Error| {
         eprintln!("infraternal up: {error}");
         Failure::LocalState
     };
     let join = Path::new(JOIN_DATA);
-    if !settle_marker_seen(Path::new("/")) {
+    let marked_or_journaled = settle_marker_seen(Path::new("/"));
+    if !marked_or_journaled {
         return Ok((Recovered::Nothing, InstallState::Absent));
     }
-    let hold = super::macos::hold_for_recovery(join).map_err(local)?;
+    let hold = super::macos::hold_for_recovery(join).map_err(|error| {
+        if super::macos::unrecorded_job(&error) {
+            Failure::Link(LinkRefusal::AgentRunning)
+        } else {
+            local(error)
+        }
+    })?;
     // Read again under the lock: a probe that failed above may have been no marker at all.
     let marked = maybe_there(&join.join(SETTLING));
     let install = hold.state();
@@ -245,9 +259,18 @@ fn recover_mac_join(start_over: bool) -> Result<(Recovered, InstallState), Failu
                 None => Ok(()),
             },
         );
-        recovered_or_refused(found, start_over, || {
-            pipe::retire_mac_agent_folder(join, agent, state)
-        })?
+        match found {
+            Ok(Recovered::Orphaned) if start_over => {
+                set_aside_mac(false, &hold)?;
+                Recovered::StartOver
+            }
+            Ok(Recovered::Orphaned) => Recovered::StartOver,
+            Ok(recovered) => recovered,
+            Err(error) if pipe::foreign_agent_folder(&error) => {
+                return Err(Failure::Link(LinkRefusal::ForeignAgentFolder));
+            }
+            Err(error) => return Err(local(error)),
+        }
     } else {
         match hold.journal() {
             Some(journal) if !journal.committed() => {
@@ -267,6 +290,61 @@ fn recover_mac_join(start_over: bool) -> Result<(Recovered, InstallState), Failu
     }
     drop(hold);
     Ok((recovered, install))
+}
+
+/// The Linux `set_aside` on a Mac (#876, Astra #901 r12 P2-5, r13, r14 on the Mac): set the
+/// system install no install journal records aside into the pending join, under the
+/// recovery's lifecycle lock (`hold`), with every proof `macos::set_aside` makes first.
+/// Those proofs are: trusted folders held open, the property list proven this build's own,
+/// launchd blocked from loading the job and then shown it stopped, before the move and again
+/// after the property list moved. What goes aside is the whole install folder with its
+/// property list and command link (see that module for why). `up` then says where it went,
+/// on standard error, which the person sees and which a JSON result never mixes with.
+///
+/// # Errors
+/// [`Failure::Link`] with [`AgentRunning`](crate::up_link::LinkRefusal::AgentRunning)
+/// (launchd shows the job loaded or running; what moved is put back and launchd is left as
+/// it was), [`AgentInstalled`](crate::up_link::LinkRefusal::AgentInstalled) (install files
+/// and no `with_files`), or [`UnknownAgentUnit`](crate::up_link::LinkRefusal::UnknownAgentUnit)
+/// (a property list `up` didn't write, never moved); [`Failure::LocalState`] for anything
+/// else.
+#[cfg(target_os = "macos")]
+fn set_aside_mac(with_files: bool, hold: &super::macos::RecoveryHold) -> Result<(), Failure> {
+    use super::macos::set_aside::{Job, Refused, set_aside};
+    use crate::up_link::LinkRefusal;
+    use infraternal_plugin_mesh::macos_service;
+    let plist = Path::new(macos_service::PLIST)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(Failure::LocalState)?;
+    let done = set_aside(
+        Path::new("/"),
+        0,
+        plist,
+        macos_service::MACHINE_BINARY,
+        |contents| macos_service::is_machine_plist(contents).unwrap_or(false),
+        with_files,
+        &mut Job {
+            disabled: &mut || hold.service_disabled(),
+            block: &mut || hold.block_restarts(),
+            stopped: &mut super::macos::agent_job_stopped,
+            allow: &mut || hold.allow_restarts(),
+        },
+    );
+    match done {
+        Ok(Some(done)) => {
+            eprintln!("{}", set_aside_text(&done.retired));
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(Refused::Running) => Err(Failure::Link(LinkRefusal::AgentRunning)),
+        Err(Refused::Installed) => Err(Failure::Link(LinkRefusal::AgentInstalled)),
+        Err(Refused::UnknownJob) => Err(Failure::Link(LinkRefusal::UnknownAgentUnit)),
+        Err(Refused::Failed(error)) => {
+            eprintln!("infraternal up: {error}");
+            Err(Failure::LocalState)
+        }
+    }
 }
 
 /// The root helper's whole join link: see the module docs. `input` is the helper's stdin right
@@ -527,36 +605,6 @@ pub(super) fn recover_settle(
         return Err(Failure::Link(crate::up_link::LinkRefusal::StartOver));
     }
     Ok((recovered, install))
-}
-
-/// What a recovery's result means for the run: an orphaned agent folder is retired by
-/// `retire` when `start_over` is set and the join starts over either way; a foreign agent
-/// folder is its typed refusal; any other error is printed and is local state.
-///
-/// # Errors
-/// `ForeignAgentFolder`, or [`Failure::LocalState`].
-#[cfg(target_os = "macos")]
-fn recovered_or_refused(
-    found: io::Result<Recovered>,
-    start_over: bool,
-    retire: impl FnOnce() -> io::Result<()>,
-) -> Result<Recovered, Failure> {
-    let local = |error: io::Error| {
-        eprintln!("infraternal up: {error}");
-        Failure::LocalState
-    };
-    match found {
-        Ok(Recovered::Orphaned) if start_over => {
-            retire().map_err(local)?;
-            Ok(Recovered::StartOver)
-        }
-        Ok(Recovered::Orphaned) => Ok(Recovered::StartOver),
-        Ok(recovered) => Ok(recovered),
-        Err(error) if pipe::foreign_agent_folder(&error) => Err(Failure::Link(
-            crate::up_link::LinkRefusal::ForeignAgentFolder,
-        )),
-        Err(error) => Err(local(error)),
-    }
 }
 
 /// [`recover_settle`] on Linux. With no marker, nothing is recovered and the install's state

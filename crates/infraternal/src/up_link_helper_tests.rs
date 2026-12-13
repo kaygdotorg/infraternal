@@ -2592,13 +2592,13 @@ async fn a_macs_undo_cut_off_after_the_move_back_is_finished_next_time() {
 }
 
 /// A Mac marker beside an agent folder no unfinished install owns (Astra #901 r12 P2-5 on the
-/// Mac). This settle's own identity is orphaned: recovery moves nothing, the key stays in the
-/// node's state folder, and only a start-over retires the agent folder whole into the pending
-/// join, with the key back beside the identity. An identity that is not this settle's is a
-/// foreign agent folder: an error that moves nothing.
+/// Mac). This settle's own identity is orphaned and an identity that is not this settle's is
+/// a foreign agent folder; either way recovery itself moves nothing and the key stays in the
+/// node's state folder. Setting the folder aside is the flow's step after the proofs
+/// (`up::macos::set_aside`, which has its own tests).
 #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
 #[tokio::test]
-async fn a_macs_unrecorded_agent_folder_is_retired_only_when_it_is_ours() {
+async fn a_macs_unrecorded_agent_folder_is_orphaned_only_when_it_is_ours() {
     let root = Scratch::new();
     let (join, _, settle, agent) = settled_join(&root).await;
     settle.apply(&agent).unwrap();
@@ -2614,20 +2614,6 @@ async fn a_macs_unrecorded_agent_folder_is_retired_only_when_it_is_ours() {
     assert!(super::foreign_agent_folder(&outcome.unwrap_err()));
     assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_ok());
     assert!(key_in_state(&root.0), "a foreign folder's key moved");
-    write_marker(&join, &settle.offer);
-
-    super::retire_mac_agent_folder(&join, &agent, &mac_mesh_state(&root.0)).unwrap();
-    assert!(std::fs::symlink_metadata(&agent).is_err());
-    assert!(!key_in_state(&root.0));
-    let retired = join.join(format!("{}1", super::RETIRED_PREFIX));
-    assert!(
-        retired
-            .join(IDENTITY_FOLDER)
-            .join(MESH_FOLDER)
-            .join(MAC_KEY_FILE)
-            .exists(),
-        "the key was not kept with the retired identity"
-    );
 }
 
 /// An identity in both folders changes nothing, the key included; an identity whose keys are

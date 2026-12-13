@@ -581,6 +581,23 @@ mod tests {
         );
     }
 
+    /// The steps a Mac's refusals print (`sudo infraternal up <address> --system
+    /// --start-over` and `--system --set-aside-foreign`) parse as written: system mode, which
+    /// carries out the set aside, with the flag on (#876, Astra #901 r14).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_macs_printed_system_steps_parse_as_system_mode() {
+        let registry = registry().expect("action registry");
+        for flag in ["--start-over", "--set-aside-foreign"] {
+            let matches = build(&registry)
+                .try_get_matches_from(["infraternal", "up", "https://a.example", "--system", flag])
+                .expect("a printed step");
+            let selected = super::selected(&matches);
+            assert!(selected.matches.get_flag("system"), "{flag}");
+            assert!(selected.matches.get_flag(&flag[2..]), "{flag}");
+        }
+    }
+
     #[test]
     fn sign_in_accepts_repeated_additional_scopes() {
         let registry = registry().expect("action registry");

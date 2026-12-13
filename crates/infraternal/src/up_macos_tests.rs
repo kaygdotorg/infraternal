@@ -400,46 +400,22 @@ fn a_loaded_job_no_journal_records_is_never_stopped() {
     assert!(!unrecorded_job(&error));
 }
 
-/// The install files a set aside looks for are listed only when they are there, and the
-/// command link only while it points at the install's program (Astra #901 r13 on the Mac).
+/// The `AgentRunning` refusal names this build's launchd job, so the command it prints is one
+/// that stops it (Astra #901 r13: a refusal names a way out that works).
 #[test]
-fn unrecorded_install_files_are_listed_only_when_there() {
-    let join = Join::new();
-    let base = join.0.join("base");
-    let plist = join.0.join("job.plist");
-    let command = join.0.join("infraternal");
-    let binary = base.join("bin").join("infraternal");
-    fs::create_dir(&base).unwrap();
-    assert!(
-        unrecorded_files_at(&base, &plist, &command, &binary)
-            .unwrap()
-            .is_empty()
-    );
+fn the_agent_running_step_names_this_builds_job() {
+    let (_, next) = super::super::link_refusal_text(crate::up_link::LinkRefusal::AgentRunning);
+    assert!(next.contains(&format!("system/{SERVICE_NAME},")), "{next}");
+}
 
-    fs::create_dir(base.join("bin")).unwrap();
-    fs::write(&binary, b"program").unwrap();
-    fs::write(base.join(macos_service::MACHINE_OWNER), b"receipt").unwrap();
-    fs::write(&plist, b"plist").unwrap();
-    std::os::unix::fs::symlink(&binary, &command).unwrap();
-    let names: Vec<_> = unrecorded_files_at(&base, &plist, &command, &binary)
-        .unwrap()
-        .into_iter()
-        .map(|(_, name)| name)
-        .collect();
-    assert_eq!(names, ["bin", "receipt", "plist", "command"]);
-
-    fs::remove_file(&command).unwrap();
-    std::os::unix::fs::symlink("/usr/bin/true", &command).unwrap();
-    let names: Vec<_> = unrecorded_files_at(&base, &plist, &command, &binary)
-        .unwrap()
-        .into_iter()
-        .map(|(_, name)| name)
-        .collect();
-    assert_eq!(
-        names,
-        ["bin", "receipt", "plist"],
-        "another command was listed"
-    );
+/// The `UnknownAgentUnit` refusal names this build's property list and launchd job, so the
+/// person stops and removes the right one; once it is gone, the set aside goes on without it.
+#[test]
+fn the_unknown_job_step_names_this_builds_property_list_and_job() {
+    let (text, next) =
+        super::super::link_refusal_text(crate::up_link::LinkRefusal::UnknownAgentUnit);
+    assert!(text.contains(&format!(" {PLIST} ")), "{text}");
+    assert!(next.contains(&format!("system/{SERVICE_NAME} ")), "{next}");
 }
 
 /// Every system-mode refusal whose next step is an `up` command names `--system` on a Mac, in

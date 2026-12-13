@@ -391,25 +391,6 @@ fn mac_identity_digest(agent: &Path, state: &Path) -> io::Result<Option<[u8; 32]
     Ok(Some(super::settle_digest(&offer)))
 }
 
-/// `up --start-over` on a Mac's [`Recovered::Orphaned`]: the key a settle moved into the
-/// node's state folder `state` goes back beside the identity in `agent` first, then the whole
-/// agent folder is retired into the pending join `join` ([`retire_agent_folder`]), so the
-/// approved keys are kept together and nothing is deleted. The caller holds the pending
-/// join's lock and the lifecycle lock.
-///
-/// # Errors
-/// The key can't go back, or [`retire_agent_folder`]'s; the agent folder then stays.
-#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
-pub(crate) fn retire_mac_agent_folder(join: &Path, agent: &Path, state: &Path) -> io::Result<()> {
-    if infraternal_plugin_mesh::macos_key::public_key(state)?.is_some() {
-        infraternal_plugin_mesh::macos_key::return_join_key(
-            state,
-            &agent.join(IDENTITY_FOLDER).join(super::MESH_FOLDER),
-        )?;
-    }
-    retire_agent_folder(join, agent)
-}
-
 /// The offer digest a marker holds, or `None` when its contents are not one digest.
 ///
 /// Only a marker [`Settle::mark`](super::Settle::mark) could have written is read (#901):
