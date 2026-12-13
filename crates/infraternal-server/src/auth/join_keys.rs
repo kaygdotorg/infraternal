@@ -921,27 +921,28 @@ impl RosterFeed {
         turn.lock_owned().await
     }
 
-    /// Whether `host` is a live machine in the keeper's roster right now: listed and not
-    /// removed. `false` with no keeper, or when the keeper cannot be read.
+    /// Where `host` stands in the keeper's roster, read with the head in one keeper read
+    /// (#801 L1 d, Astra r2), or `None` with no keeper or when it cannot be read.
     ///
-    /// The mesh catch-up before a configuration or rotation runs only when this holds (#801
-    /// L1 d, Astra P1): the chain names every machine, admin and key, and a host with a legacy
-    /// transport authority but no roster row must not read it. A removed host gets its own
-    /// removal from its follower or its cleanup link ([`Self::head_for_host`]), not here: it
-    /// has no mesh to configure. Fails closed.
-    #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
-    pub(crate) async fn lists_live_host(&self, host: InstallationId) -> bool {
-        let Some(keys) = self.slot.get() else {
-            return false;
-        };
-        let keeper = keys.keeper.clone();
+    /// One read matters: with membership and head read apart, a host removed between the two
+    /// reads, followed by a join, would be offered a head past its removal and could fetch the
+    /// new machine's keys and addresses.
+    pub(crate) async fn standing(&self, host: InstallationId) -> Option<Standing> {
+        let keeper = self.slot.get()?.keeper.clone();
         tokio::task::spawn_blocking(move || {
-            keeper
-                .lock()
-                .is_ok_and(|keeper| keeper.view().machine(&host).is_some())
+            let keeper = keeper.lock().ok()?;
+            let view = keeper.view();
+            Some(if view.machine(&host).is_some() {
+                Standing::Member(keeper.head())
+            } else if view.is_retired(&host) {
+                Standing::Removed(removal_head(&keeper, host))
+            } else {
+                Standing::Unlisted
+            })
         })
         .await
-        .unwrap_or(false)
+        .ok()
+        .flatten()
     }
 
     /// The head `host` may be caught up to, or `None` when it may be offered nothing.
@@ -955,28 +956,17 @@ impl RosterFeed {
     /// - A host the roster never listed, or whose removal is no longer in the keeper's
     ///   changes, is offered nothing. Fails closed.
     ///
-    /// For a removed host the keeper's changes are read from the newest down until its
-    /// removal, under the keeper lock. A removal is the last change a removed host is part of,
-    /// and the follower that asks is usually woken by that very commit, so the walk is short.
+    /// Read through [`Self::standing`], so the head and the host's place in the roster come
+    /// from the same keeper read.
     pub(crate) async fn head_for_host(
         &self,
         host: InstallationId,
     ) -> Option<infraternal_roster::HeadTuple> {
-        let keeper = self.slot.get()?.keeper.clone();
-        tokio::task::spawn_blocking(move || {
-            let keeper = keeper.lock().ok()?;
-            let view = keeper.view();
-            if view.machine(&host).is_some() {
-                return Some(keeper.head());
-            }
-            if !view.is_retired(&host) {
-                return None;
-            }
-            removal_head(&keeper, host)
-        })
-        .await
-        .ok()
-        .flatten()
+        match self.standing(host).await? {
+            Standing::Member(head) => Some(head),
+            Standing::Removed(head) => head,
+            Standing::Unlisted => None,
+        }
     }
 
     /// The generation-zero pin and signed genesis for first admission over the local socket.
@@ -1014,6 +1004,21 @@ impl RosterFeed {
         .ok()
         .flatten()
     }
+}
+
+/// Where one host stands in the keeper's roster, with the head it may read, all from one keeper
+/// read ([`RosterFeed::standing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Standing {
+    /// A live machine, at the keeper's head.
+    Member(infraternal_roster::HeadTuple),
+    /// A removed machine, with the head its own removal produced (`None` when that change is
+    /// no longer stored). It may read the chain up to its removal and nothing after; it takes
+    /// no mesh configuration.
+    Removed(Option<infraternal_roster::HeadTuple>),
+    /// A host the roster never listed: a legacy host the transport may still admit. It is
+    /// offered nothing of the chain.
+    Unlisted,
 }
 
 /// The head right after the change that removed `host`, read from the keeper's changes from

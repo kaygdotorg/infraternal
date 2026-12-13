@@ -32,6 +32,8 @@ pub(crate) use devices::ApprovedMachineJoin;
 pub(crate) use devices::check_join_machine_sample;
 #[cfg(feature = "remote")]
 pub(crate) use join_keys::RosterFeed;
+#[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
+pub(crate) use join_keys::Standing;
 #[cfg(feature = "remote")]
 pub(crate) use roster_genesis::{CollectFuture, Collected, GenesisInventory};
 /// Browser extension enrollment and session-scoped profile revocation.

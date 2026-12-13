@@ -473,6 +473,38 @@ async fn the_mesh_catch_up_offers_nothing_to_a_host_missing_from_the_roster() {
     );
 }
 
+/// A removed host takes no mesh configuration and orders no rotation while its transport
+/// authority lasts, and the refusal offers it nothing of the chain: before, the catch-up
+/// skipped it like a legacy host and the configuration went on (Astra r2).
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn a_removed_host_takes_no_mesh_configuration() {
+    let (deployment, keeper) = Deployment::new(52);
+    let slot = KeeperSlot::holding(JoinKeys::new(keeper));
+    let feed = RosterFeed::over(Arc::clone(&slot));
+    deployment.join_host(slot.get().unwrap(), 7, [0x22; 32]);
+    deployment.join_host(slot.get().unwrap(), 8, [0x33; 32]);
+    deployment.remove_host(slot.get().unwrap(), 7);
+
+    let mut removed = StandIn::new(current);
+    let channel = crate::roster_rotation::Channel::new(feed, uuid::Uuid::from_bytes([7; 16]));
+    assert_eq!(
+        channel.before_call(&removed.agent, "mesh.configure").await,
+        Err("Node was removed from the roster.")
+    );
+    assert_eq!(
+        channel
+            .before_call(&removed.agent, "mesh.rotation.commit")
+            .await,
+        Err("Node was removed from the roster.")
+    );
+    tokio::task::yield_now().await;
+    assert!(
+        removed.seen.try_recv().is_err(),
+        "the mesh catch-up offered a removed host the chain"
+    );
+}
+
 /// A host whose roster is current with whatever head it is offered: it acknowledges that head.
 /// Each answer is leaked, a few bytes per call, because the test socket answers with static
 /// bytes.

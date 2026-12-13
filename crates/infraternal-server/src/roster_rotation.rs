@@ -23,7 +23,7 @@ use infraternal_roster::{HeadTuple, InstallationId};
 use serde_json::{Value, json};
 
 use crate::{
-    auth::RosterFeed,
+    auth::{RosterFeed, Standing},
     embedded::EmbeddedAgent,
     remote_runtime::{roster_call, sync_roster_position},
 };
@@ -62,14 +62,22 @@ impl Channel {
         // One roster exchange with this host at a time: its commit follower may be offering
         // the same head right now (`RosterFeed::host_turn`).
         let _turn = self.feed.host_turn(self.host).await;
-        // A host the roster does not list (a legacy peer) is never offered the signed chain
-        // (Astra P1). Its configuration goes on as before; it has no rotation to order.
-        if !self.feed.lists_live_host(self.host).await {
-            return Ok(());
-        }
+        // Membership and head come from one keeper read (Astra r2): a host removed between
+        // two reads could otherwise be offered a head past its removal.
+        let head = match self.feed.standing(self.host).await {
+            // No keeper: the existing mesh behavior stays available. A host the roster never
+            // listed (a legacy peer) is never offered the signed chain (Astra P1); its
+            // configuration goes on as before, and it has no rotation to order.
+            None | Some(Standing::Unlisted) => return Ok(()),
+            // A removed host takes no mesh configuration and orders no rotation, even while its
+            // transport authority lasts. It reads its own removal from its follower or its
+            // cleanup link, not here.
+            Some(Standing::Removed(_)) => return Err("Node was removed from the roster."),
+            Some(Standing::Member(head)) => head,
+        };
         match action {
-            "mesh.rotation.commit" => self.order_pending(actor).await,
-            "mesh.configure" => self.sync_before_configure(actor).await?,
+            "mesh.rotation.commit" => self.order_pending(actor, head).await,
+            "mesh.configure" => self.sync_before_configure(actor, head).await?,
             _ => {}
         }
         Ok(())
@@ -77,17 +85,18 @@ impl Channel {
 
     /// Fetch, order and return at most one host proposal. The host stays queued
     /// when roster sync or ordering fails and decides independently at commit.
-    async fn order_pending(&self, actor: &EmbeddedAgent) {
+    ///
+    /// `member_head` is the head this host was read as a member at. Without a rotation window
+    /// (the keeper has no clock, or the host left the roster since), the host is caught up to
+    /// that head only: never to whatever head the keeper holds by now (Astra r2).
+    async fn order_pending(&self, actor: &EmbeddedAgent, member_head: HeadTuple) {
         let (head, window) =
             if let Some((head, now, next_at)) = self.feed.rotation_window(self.host).await {
                 (head, Some(json!({"now": now, "next_at": next_at})))
             } else {
-                let Some(head) = self.feed.head().await else {
-                    return;
-                };
                 // An already signed change can still arrive when the
                 // keeper currently lacks a clock for new proposals.
-                (head, None)
+                (member_head, None)
             };
         let wire = actor.downgrade();
         let (_, reply) =
@@ -116,11 +125,14 @@ impl Channel {
     /// new host would stay unreachable from this peer until some later view (Astra P1). Every
     /// host in a view joined before the view was made, so the head read here lists it. With
     /// equal heads this costs one 108-byte call. A peer that does not catch up gets no view;
-    /// the coordinator retries. A missing keeper leaves the existing mesh behavior available.
-    async fn sync_before_configure(&self, actor: &EmbeddedAgent) -> Result<(), &'static str> {
-        let Some(head) = self.feed.head().await else {
-            return Ok(());
-        };
+    /// the coordinator retries.
+    ///
+    /// `head` is the keeper's head as read together with this host's membership.
+    async fn sync_before_configure(
+        &self,
+        actor: &EmbeddedAgent,
+        head: HeadTuple,
+    ) -> Result<(), &'static str> {
         if *self
             .configured_at
             .lock()
