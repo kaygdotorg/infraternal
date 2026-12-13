@@ -60,9 +60,21 @@ impl Drop for Substitute {
 
 /// Run `up` against a local listener and fail if anything connected to it.
 fn up_without_contact() -> Result<(), Failure> {
+    let (listener, server) = quiet_server();
+    up_without_contact_at(&listener, &server)
+}
+
+/// A local listener that nothing should connect to, and its origin.
+fn quiet_server() -> (TcpListener, String) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let server = format!("https://{}", listener.local_addr().unwrap());
+    (listener, server)
+}
+
+/// Run `up` for `server`, served by `listener`, and fail if anything connected to it.
+fn up_without_contact_at(listener: &TcpListener, server: &str) -> Result<(), Failure> {
+    let server = server.to_owned();
     let result = super::termination::scope(|cancelled| async move {
         Box::pin(super::run(
             &server,
@@ -303,13 +315,56 @@ fn a_committed_install_with_a_leftover_marker_is_already_joined() {
     let machine = Substitute::new(true);
     #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
     crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
-    super::install::committed_install(&machine.0);
-    let join = machine.0.join("var/lib/infraternal/join");
-    fs::DirBuilder::new().mode(0o700).create(&join).unwrap();
-    fs::write(join.join("settling"), [7; 32]).unwrap();
-    assert_eq!(up_without_contact(), Ok(()));
+    let (listener, server) = quiet_server();
+    super::install::committed_install(&machine.0, Some(&server));
+    let join = leftover_marker(&machine.0);
+    assert_eq!(up_without_contact_at(&listener, &server), Ok(()));
     assert!(!join.exists(), "the leftover marker stayed");
     assert_eq!(machine.sudo_runs(), "");
+}
+
+/// Leave a committed settle's marker in a private pending join folder under `root`.
+fn leftover_marker(root: &Path) -> PathBuf {
+    let join = root.join("var/lib/infraternal/join");
+    fs::DirBuilder::new().mode(0o700).create(&join).unwrap();
+    fs::write(join.join("settling"), [7; 32]).unwrap();
+    join
+}
+
+/// Astra #901 r12 P2-3: a device committed to another server, or with no enrollment, has not
+/// joined the server `up` names. The leftover marker still goes (the install did commit), and
+/// `up` goes on to the refusal any existing install gets, never "already joined".
+#[test]
+fn a_leftover_marker_is_no_join_to_another_server() {
+    for enrolled in [Some("https://other.example.org"), None] {
+        let machine = Substitute::new(true);
+        #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+        crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+        super::install::committed_install(&machine.0, enrolled);
+        let join = leftover_marker(&machine.0);
+        assert_eq!(
+            up_without_contact(),
+            Err(Failure::InstallConflict),
+            "{enrolled:?}"
+        );
+        assert!(!join.exists(), "the leftover marker stayed: {enrolled:?}");
+        assert_eq!(machine.sudo_runs(), "");
+    }
+}
+
+/// The one reader of a device's enrolled server: the canonical origin, and `None` only when
+/// there is no enrollment (r12 P2-3).
+#[test]
+fn the_enrolled_origin_is_read_in_canonical_form() {
+    let machine = Substitute::new(true);
+    assert_eq!(super::link_flow::enrolled_origin(&machine.0).unwrap(), None);
+    super::install::committed_install(&machine.0, Some("https://Infra.Example.org:443/"));
+    assert_eq!(
+        super::link_flow::enrolled_origin(&machine.0)
+            .unwrap()
+            .as_deref(),
+        Some("https://infra.example.org")
+    );
 }
 
 /// The same as an ordinary account: the root helper says the device had joined, and `up`
@@ -337,10 +392,28 @@ fn an_ordinary_account_hears_from_root_that_the_device_had_joined() {
 #[test]
 fn the_root_helper_says_when_the_marker_was_only_left_over() {
     let machine = Substitute::new(true);
-    super::install::committed_install(&machine.0);
-    let join = machine.0.join("var/lib/infraternal/join");
-    fs::DirBuilder::new().mode(0o700).create(&join).unwrap();
-    fs::write(join.join("settling"), [7; 32]).unwrap();
+    super::install::committed_install(&machine.0, Some("https://mesh.example.org"));
+    let join = leftover_marker(&machine.0);
     assert_eq!(helper(b"UPSETTL\0"), Ok(()));
     assert!(!join.exists());
+}
+
+/// The root helper's answer to the settle check names the device joined only to the server
+/// it was asked about (r12 P2-3); the marker goes either way.
+#[test]
+fn the_settle_check_says_joined_only_for_the_enrolled_server() {
+    let machine = Substitute::new(true);
+    let substitute = Machine::this();
+    super::install::committed_install(&machine.0, Some("https://mesh.example.org"));
+    let join = leftover_marker(&machine.0);
+    assert_eq!(
+        super::link_flow::settle_check(&substitute, "https://other.example.org", false),
+        Ok(false)
+    );
+    assert!(!join.exists());
+    leftover_marker(&machine.0);
+    assert_eq!(
+        super::link_flow::settle_check(&substitute, "https://mesh.example.org", false),
+        Ok(true)
+    );
 }

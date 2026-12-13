@@ -895,8 +895,7 @@ pub(crate) async fn run(
     #[cfg(target_os = "linux")]
     if !flags.abort && link_flow::settle_marker_seen(&machine.root) {
         let installed = if machine.is_root {
-            link_flow::recover_settle(&machine, flags.start_over)?.0
-                == crate::up_link_helper::Recovered::Installed
+            link_flow::settle_check(&machine, &origin, flags.start_over)?
         } else {
             let check = sudo_command(&machine, &executable, &origin, json_output)?;
             let request = [SETTLE_CHECK_REQUEST, &[u8::from(flags.start_over)]].concat();
@@ -906,7 +905,9 @@ pub(crate) async fn run(
                 .any(|line| line == SETTLED_INSTALLED_MARKER.as_bytes())
         };
         // The install had committed and only its marker was left: the device joined, and
-        // `up` says so calmly instead of refusing an existing install (Astra #901 r10).
+        // `up` says so calmly instead of refusing an existing install (Astra #901 r10). Only
+        // when its enrollment names this server: a device joined elsewhere, or with no
+        // enrollment, goes on to the existing install's refusal (r12 P2-3).
         if installed {
             return Ok(already_joined(&origin, json_output));
         }
@@ -1282,8 +1283,7 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
             _ => None,
         })
     {
-        let (recovered, _) = link_flow::recover_settle(&machine, start_over)?;
-        if recovered == crate::up_link_helper::Recovered::Installed {
+        if link_flow::settle_check(&machine, &origin, start_over)? {
             println!("{SETTLED_INSTALLED_MARKER}");
         }
         return Ok(());

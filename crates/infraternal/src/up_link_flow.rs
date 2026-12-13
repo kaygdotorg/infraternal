@@ -389,6 +389,40 @@ pub(super) fn recover_settle(
     Ok((recovered, install))
 }
 
+/// The canonical server origin the device under `root` is enrolled to, or `None` when it has
+/// no enrollment (Astra #901 r12 P2-3). This is the one reader for "joined to which server":
+/// `up` and `server init` both call it, so a committed install is never reported as joined to
+/// a server it did not enroll with. The form is `server.origin().ascii_serialization()`'s.
+///
+/// # Errors
+/// The enrollment exists but is unsafe, unreadable, or names no valid HTTPS origin.
+pub(crate) fn enrolled_origin(root: &Path) -> io::Result<Option<String>> {
+    crate::remote::local_enrolled_origin(&rooted(root, SERVICE_DATA))
+}
+
+/// `up`'s settle check, as root: reconcile a marked root ([`recover_settle`]) and say whether
+/// the device already joined `origin`. That is only so when recovery found the install
+/// committed (`Recovered::Installed`) and its enrollment names exactly `origin`. Another
+/// server's enrollment, or none, is no join to `origin`: the answer is `false`, and `up` goes
+/// on to the ordinary refusal of an existing install (Astra #901 r12 P2-3).
+///
+/// # Errors
+/// [`recover_settle`]'s, and [`Failure::LocalState`] when the enrollment cannot be read.
+pub(super) fn settle_check(
+    machine: &Machine,
+    origin: &str,
+    start_over: bool,
+) -> Result<bool, Failure> {
+    if recover_settle(machine, start_over)?.0 != Recovered::Installed {
+        return Ok(false);
+    }
+    let enrolled = enrolled_origin(&machine.root).map_err(|error| {
+        eprintln!("infraternal up: {error}");
+        Failure::LocalState
+    })?;
+    Ok(enrolled.as_deref() == Some(origin))
+}
+
 /// The installed agent's identity home, or `None` on a device with no install yet. The host ID
 /// comes from the agent's own enrollment, read as the agent reads it.
 ///

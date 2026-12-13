@@ -1296,6 +1296,30 @@ pub(crate) fn local_enrolled_host(data: &Path, uid: u32) -> io::Result<uuid::Uui
     Ok(identity.host_id)
 }
 
+/// The canonical server origin the device's infraternal agent is enrolled to, read from the
+/// private identity in `data` through the same checked, no-follow read as
+/// [`local_enrolled_host`]; `None` only when no identity is stored there (Astra #901 r12 P2-3).
+///
+/// The origin is in the form `up` compares with: the ASCII serialization of the parsed HTTPS
+/// origin. A legacy identity without a public origin is read as `https://<server name>`, the
+/// way the service's own migration reads it. `up` and `server init` both decide "this device
+/// already joined this server" from this one reader, never from the install alone.
+///
+/// # Errors
+/// The identity is unsafe, unreadable, or names no valid HTTPS origin.
+#[cfg(all(machine_up, target_os = "linux"))]
+pub(crate) fn local_enrolled_origin(data: &Path) -> io::Result<Option<String>> {
+    let identity = match load_snapshot(data) {
+        Ok((identity, _)) => identity,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let value = identity
+        .public_origin
+        .unwrap_or_else(|| format!("https://{}", identity.server_name));
+    Ok(Some(https_origin(&value)?.1))
+}
+
 /// Check whether the Mac's private enrollment names this host, user and HTTPS origin.
 #[cfg(all(machine_up, target_os = "macos"))]
 pub(crate) fn local_enrollment_matches(

@@ -242,9 +242,38 @@ fn service_stopped(systemctl: &Path) -> io::Result<bool> {
 }
 
 /// Leave a finished, committed install under the private `root`: its service answered
-/// active and the journal holds the commit. Tests add the leftover settle marker themselves.
+/// active and the journal holds the commit. With `origin`, the agent's folder holds an
+/// enrollment to that server (only what `remote::local_enrolled_origin` reads; the
+/// certificate fields are placeholders). Tests add the leftover settle marker themselves.
 #[cfg(test)]
-pub(super) fn committed_install(root: &Path) {
+pub(super) fn committed_install(root: &Path, origin: Option<&str>) {
+    committed_install_only(root);
+    let Some(origin) = origin else {
+        return;
+    };
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let identity = serde_json::json!({
+        "host_id": uuid::Uuid::new_v4(),
+        "execution_uid": nix::unistd::geteuid().as_raw(),
+        "server_name": url::Url::parse(origin).expect("fixture origin").host_str().expect("host"),
+        "public_origin": origin,
+        "ca_der": "",
+        "certificate_der": "",
+        "key_der": "",
+    });
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join("var/lib/infraternal/agent/identity.json"))
+        .expect("fixture enrollment");
+    file.write_all(identity.to_string().as_bytes())
+        .expect("fixture enrollment written");
+}
+
+/// [`committed_install`] without an enrollment.
+#[cfg(test)]
+fn committed_install_only(root: &Path) {
     let manager = root.join("systemctl-active");
     crate::test_executable::write(
         &manager,
