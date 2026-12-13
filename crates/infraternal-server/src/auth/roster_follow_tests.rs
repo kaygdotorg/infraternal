@@ -948,6 +948,9 @@ struct BusyHost {
     /// A change whose first call is turned away at once, as the server's full queue to the
     /// host or a busy refusal does, before the host sees it.
     turn_away: Option<u64>,
+    /// A change whose first call is lost: the host never answers it and never takes the change,
+    /// so only the server's call bound ends it.
+    lose: Option<u64>,
 }
 
 impl BusyHost {
@@ -1022,6 +1025,14 @@ fn busy_host(
             state.refused += 1;
             return Box::pin(std::future::ready(None));
         }
+        if change.is_some() && change == state.lose {
+            state.lose = None;
+            let host = Arc::clone(&host);
+            return Box::pin(async move {
+                let _pending = Pending(Some(host));
+                std::future::pending::<Option<Vec<u8>>>().await
+            });
+        }
         match change {
             Some(generation) if generation == state.at + 1 => {
                 let done = now + slow;
@@ -1053,6 +1064,8 @@ struct Trouble {
     preflight: bool,
     /// The first call carrying this change is turned away ([`BusyHost::turn_away`]).
     turn_away: Option<u64>,
+    /// The first call carrying this change is lost ([`BusyHost::lose`]).
+    lose: Option<u64>,
     /// From this long after the follower starts, every keeper read of a change takes two
     /// minutes, longer than a whole catch-up exchange.
     slow_reads_from: Option<Duration>,
@@ -1075,6 +1088,7 @@ async fn follow_a_busy_host(id_byte: u8, verify_time: Duration, trouble: Trouble
     deployment.remove_host(slot.get().unwrap(), 10);
     let host = BusyHost::at(1);
     host.lock().unwrap().turn_away = trouble.turn_away;
+    host.lock().unwrap().lose = trouble.lose;
     if trouble.preflight {
         let head = feed.head().await.unwrap();
         let exchange = crate::remote_runtime::sync_roster_position(
@@ -1311,4 +1325,22 @@ async fn a_keeper_too_slow_for_the_bound_stops_the_catch_up() {
         host.calls, 11,
         "exchanges cut with nothing delivered went on"
     );
+}
+
+/// A change whose call the server stopped waiting for, and that the host never took, is sent
+/// again when the host asks for it again. The revocation's first call is lost on the way: the
+/// host neither answers it nor applies it, so it still holds generation 7 and asks for the
+/// change after 7 once more. A floor raised for the dropped call would read that repeat as no
+/// progress, and the revocation committed last would never be delivered. The other stand-ins
+/// always apply a change in the end, so they could not tell.
+#[tokio::test(start_paused = true)]
+async fn a_change_whose_call_was_lost_is_sent_again() {
+    let trouble = Trouble {
+        lose: Some(8),
+        ..Trouble::default()
+    };
+    let host = follow_a_busy_host(66, Duration::from_secs(1), trouble).await;
+    assert_eq!(host.dropped, 1, "the revocation's call was never lost");
+    assert_eq!(host.taken, [2, 3, 4, 5, 6, 7, 8], "each change taken once");
+    assert_eq!(host.at, 8, "a lost revocation was never sent again");
 }
