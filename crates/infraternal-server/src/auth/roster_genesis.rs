@@ -150,6 +150,11 @@ struct Pending {
     deployment: DeploymentId,
     /// The keeper key offered. Becomes the keeper's key on finish.
     keeper: Box<RoleKey>,
+    /// The account this start bound the server's host to ([`Auth::genesis_host_owner`]). The
+    /// finish refuses a genesis whose hosts name anyone else: an offer kept from an earlier
+    /// start (a setup account the token's rotation removed, say) carries the same deployment
+    /// and keeper but a host proved for that other account.
+    host_owner: AccountId,
     /// When the offer lapses.
     expires: i64,
 }
@@ -348,6 +353,7 @@ impl Auth {
             user: session.user_id,
             deployment,
             keeper,
+            host_owner,
             expires: now.saturating_add(PENDING_LIFETIME),
         }));
         Ok(json!({ "state": "needed", "offer": offer }))
@@ -496,6 +502,7 @@ impl Auth {
         // Countersign and check first: pure work, nothing written yet.
         let deployment = pending.deployment;
         let keeper_key = pending.keeper;
+        let host_owner = pending.host_owner;
         let (countersigned, keeper_key, admin_key) = tokio::task::spawn_blocking(move || {
             let countersigned =
                 countersign_genesis(&signed, &keeper_key).map_err(|_| Error::Invalid)?;
@@ -506,7 +513,13 @@ impl Auth {
                     && admins.next().is_none();
                 (only, first.map(|record| B64.encode(&record.key.0[..])))
             };
-            if !only_caller || countersigned.pin.deployment != deployment {
+            // The hosts must be bound to the account this start asked the server's host for,
+            // not to one an older offer named (see `Pending::host_owner`).
+            let hosts_bound = countersigned
+                .state
+                .machines()
+                .all(|record| record.owner == host_owner);
+            if !only_caller || !hosts_bound || countersigned.pin.deployment != deployment {
                 return Err(Error::Invalid);
             }
             Ok((countersigned, keeper_key, admin_key.unwrap_or_default()))

@@ -959,6 +959,70 @@ impl GenesisInventory for AskedFor {
     }
 }
 
+/// A stand-in for an offer an earlier setup account kept: the server's host comes back bound to
+/// `owner`, whatever account the start asked for.
+struct BoundElsewhere {
+    /// The answering host.
+    host: OneHost,
+    /// The account its record names.
+    owner: AccountId,
+}
+
+impl GenesisInventory for BoundElsewhere {
+    fn collect(
+        &self,
+        deployment: infraternal_roster::DeploymentId,
+        host_owner: AccountId,
+        reset_server_host: bool,
+    ) -> CollectFuture<'_> {
+        Box::pin(async move {
+            let mut collected = self
+                .host
+                .collect(deployment, host_owner, reset_server_host)
+                .await;
+            for entry in &mut collected.inventory {
+                entry.record.owner = self.owner;
+                entry.proof =
+                    Some(prove_for_cutover(&deployment, &entry.record, &self.host.secret).unwrap());
+            }
+            collected
+        })
+    }
+}
+
+/// A setup finish refuses a genesis whose server host is bound to another account than the one
+/// the start asked for: the shape of an offer kept from a setup account the token's rotation
+/// removed, which shares the deployment and keeper (narrow review of 34c08f5008, P2). Nothing is
+/// spent and no keeper is made.
+#[tokio::test]
+async fn a_setup_finish_refuses_a_host_bound_to_another_account() {
+    let (auth, storage) = pending_setup_with(
+        true,
+        Arc::new(BoundElsewhere {
+            host: OneHost {
+                secret: infraternal_sig::SecretKey::generate().unwrap(),
+            },
+            owner: account(OTHER_ADMIN),
+        }),
+    )
+    .await;
+    let offer = start(&auth, ADMIN).await;
+    let finished = auth
+        .roster_genesis_finish(
+            &token(ADMIN),
+            GenesisFinish {
+                signed: sign(offer, ADMIN),
+            },
+            NOW,
+        )
+        .await;
+    assert!(
+        matches!(finished, Err(Error::Invalid)),
+        "a host bound to another account is refused"
+    );
+    assert!(!storage.path().join("keeper").join("keeper.db").exists());
+}
+
 /// The setup's genesis binds the server's host to the calling pending account (jsetup8y,
 /// #801): with no owner yet, the start still asks the host, for the caller's own account, and
 /// answers an offer. Before, the host was asked only for an owner, never during the setup, and
