@@ -1270,8 +1270,9 @@ fn a_set_aside_asks_sudo_once_and_the_helper_moves_the_install() {
 }
 
 /// Astra #901 r15 P1-3, r16 P1-2: `up` asks for administrator access only to run a program
-/// that only root can change, on a path only root can change (here the substitute machine's
-/// owner stands in for root). A folder above it others may write to, even a sticky one, a
+/// that only root or the person can change, on a path only they can change (here the
+/// substitute machine's owner and the person are this test's account). A folder above it
+/// others may write to, even a sticky one, a
 /// link on the way, or a program its group may write are refused, and sudo is never asked.
 /// The printed way out works as printed: the same program in `/usr/local/bin` runs.
 #[test]
@@ -1357,12 +1358,49 @@ fn the_program_checked_is_the_one_this_process_runs() {
     let mode = fs::metadata(&program).unwrap().permissions().mode() & 0o7777;
     fs::set_permissions(&program, fs::Permissions::from_mode(mode & !0o022)).unwrap();
     let at = machine_at(&machine.0, false);
-    assert_eq!(super::trusted_image(&at, &program), Ok(()));
+    assert_eq!(
+        super::trusted_image(&at, &program, nix::unistd::getuid().as_raw()),
+        Ok(())
+    );
     fs::remove_file(&program).unwrap();
     fs::copy(&running, &program).unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(
-        super::trusted_image(&at, &program),
+        super::trusted_image(&at, &program, nix::unistd::getuid().as_raw()),
+        Err(Failure::Refused(JoinRefusalReason::LocalExecutable))
+    );
+}
+
+/// Orch on r13 (Astra #901 r16 P1-2): the program the install script leaves in the person's
+/// own home folder is run as root, since only root and the person can change it. A folder
+/// on the way owned by a third account, or one its group may write, is refused.
+#[test]
+fn a_program_in_the_persons_own_folder_is_run() {
+    let machine = Substitute::new(false);
+    super::TEST_EXECUTABLE.set(None);
+    let home = machine.0.join("home/person");
+    folders(&home);
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    let running = fs::read_link("/proc/self/exe").unwrap();
+    let program = home.join("infraternal");
+    fs::hard_link(&running, &program).unwrap();
+    let mode = fs::metadata(&program).unwrap().permissions().mode() & 0o7777;
+    fs::set_permissions(&program, fs::Permissions::from_mode(mode & !0o022)).unwrap();
+    // This test runs unprivileged, so it can't make files of other accounts. It stands root
+    // in with an account that owns nothing here, so every folder is "the person's".
+    let person = nix::unistd::geteuid().as_raw();
+    let mut at = machine_at(&machine.0, false);
+    at.owner = person.wrapping_add(1);
+    assert_eq!(super::trusted_image(&at, &program, person), Ok(()));
+    // The same folders seen as a third account's: neither root's nor the person's.
+    assert_eq!(
+        super::trusted_image(&at, &program, person.wrapping_add(2)),
+        Err(Failure::Refused(JoinRefusalReason::LocalExecutable))
+    );
+    // The person's home folder writable by its group.
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o770)).unwrap();
+    assert_eq!(
+        super::trusted_image(&at, &program, person),
         Err(Failure::Refused(JoinRefusalReason::LocalExecutable))
     );
 }

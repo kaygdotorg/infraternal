@@ -919,7 +919,7 @@ pub(crate) async fn run(
     // Only root may be able to change the program sudo runs as root, or anything on the way
     // to it (Astra #901 r15 P1-3, r16 P1-2).
     #[cfg(target_os = "linux")]
-    trusted_image(&machine, &executable)?;
+    trusted_image(&machine, &executable, nix::unistd::getuid().as_raw())?;
     #[cfg(target_os = "macos")]
     if let Err(error) = macos::validate_desktop_source(&executable) {
         eprintln!("{error}");
@@ -2223,30 +2223,32 @@ fn own_executable() -> Result<PathBuf, Failure> {
 }
 
 /// The way out [`trusted_image`] prints: the one folder every device has that only root can
-/// change and that is on the person's `PATH`.
+/// change and that is on the person's `PATH`, for a program some other account could change.
 #[cfg(target_os = "linux")]
 const MOVE_TO_LOCAL_BIN: &str = "Move infraternal to /usr/local/bin and run it from there.";
 
-/// Refuse to ask sudo to run `executable` as root unless only root can change it or any
-/// folder on the way to it (Astra #901 r15 P1-3, r16 P1-2). The walk starts at the machine's
-/// root and goes down one held folder at a time ([`pinned::walk`], never following a link),
-/// so no folder can be swapped between two checks; every folder and the program must be
-/// root's and not writable by group or others, and the program a regular file. Because only
-/// root can change anything on that path, sudo finding the same file again when it runs it is
-/// not a race anyone else can win. Last, the file must be the one this process runs (same
-/// device and inode); the helper checks that again from its side, as a consistency check.
+/// Refuse to ask sudo to run `executable` as root unless only root or `person` (the account
+/// running `up`, which asks sudo) can change it or any folder on the way to it (Astra #901 r15
+/// P1-3, r16 P1-2). The walk starts at the machine's root and goes down one held folder at a
+/// time ([`pinned::walk_owned`], never following a link), so no folder can be swapped between
+/// two checks; every folder and the program must be root's or the person's and not writable
+/// by group or others, and the program a regular file. Last, the file must be the one this
+/// process runs (same device and inode); the helper checks that again from its side, as a
+/// consistency check only.
 ///
-/// A program the person keeps in their own folders is refused: the person, or anything
-/// running as them, could swap it between this check and sudo's start. The printed way out,
-/// [`MOVE_TO_LOCAL_BIN`], is a folder only root can change.
+/// sudo finds the file again by its path when it runs it. Only root or the person could
+/// change it in between, and that is no new power: anything running as the person can
+/// already change what their `sudo` runs (their shell, its startup files, their `PATH`). So a
+/// program in the person's own folders, where the install script puts it, is run. One that
+/// any other account could change is refused, with [`MOVE_TO_LOCAL_BIN`] as the way out.
 ///
 /// # Errors
 /// [`JoinRefusalReason::LocalExecutable`], with the path and the way out printed.
 #[cfg(target_os = "linux")]
-fn trusted_image(machine: &Machine, executable: &Path) -> Result<(), Failure> {
+fn trusted_image(machine: &Machine, executable: &Path, person: u32) -> Result<(), Failure> {
     let refuse = || {
         eprintln!(
-            "infraternal up: {} can be changed by an account other than root, so up won't ask for administrator access to run it. {MOVE_TO_LOCAL_BIN}",
+            "infraternal up: {} can be changed by an account other than root or yours, so up won't ask for administrator access to run it. {MOVE_TO_LOCAL_BIN}",
             executable.display()
         );
         Failure::Refused(JoinRefusalReason::LocalExecutable)
@@ -2260,11 +2262,12 @@ fn trusted_image(machine: &Machine, executable: &Path) -> Result<(), Failure> {
     ) else {
         return Err(refuse());
     };
-    let root = pinned::open_root(&machine.root, machine.owner).map_err(|_| refuse())?;
+    let owners = [machine.owner, person];
+    let root = pinned::open_root_owned(&machine.root, &owners).map_err(|_| refuse())?;
     let folder = if folders.is_empty() {
         root
     } else {
-        pinned::walk(&root, folders, machine.owner)
+        pinned::walk_owned(&root, folders, &owners)
             .ok()
             .flatten()
             .ok_or_else(refuse)?
@@ -2274,7 +2277,7 @@ fn trusted_image(machine: &Machine, executable: &Path) -> Result<(), Failure> {
         .flatten()
         .ok_or_else(refuse)?;
     if !pinned::is(&program, nix::libc::S_IFREG)
-        || program.st_uid != machine.owner
+        || !owners.contains(&program.st_uid)
         || program.st_mode & 0o022 != 0
     {
         return Err(refuse());

@@ -106,8 +106,18 @@ pub(in crate::up) fn is(stat: &FileStat, kind: libc::mode_t) -> bool {
 
 /// Check the open folder `fd` at `path` (see [`Folder`]).
 pub(in crate::up) fn checked(fd: OwnedFd, path: PathBuf, owner: u32) -> io::Result<Folder> {
+    checked_owned(fd, path, &[owner])
+}
+
+/// [`checked`], with any of `owners` as the folder's owner: a folder, not writable by group
+/// or others, owned by one of them.
+pub(in crate::up) fn checked_owned(
+    fd: OwnedFd,
+    path: PathBuf,
+    owners: &[u32],
+) -> io::Result<Folder> {
     let stat = fstat(&fd)?;
-    if !is(&stat, libc::S_IFDIR) || stat.st_uid != owner || stat.st_mode & 0o022 != 0 {
+    if !is(&stat, libc::S_IFDIR) || !owners.contains(&stat.st_uid) || stat.st_mode & 0o022 != 0 {
         return Err(untrusted(&path));
     }
     Ok(Folder {
@@ -119,12 +129,17 @@ pub(in crate::up) fn checked(fd: OwnedFd, path: PathBuf, owner: u32) -> io::Resu
 
 /// Open the root folder `root` (`/` in production) as a trusted [`Folder`].
 pub(in crate::up) fn open_root(root: &Path, owner: u32) -> io::Result<Folder> {
+    open_root_owned(root, &[owner])
+}
+
+/// [`open_root`], with any of `owners` as its owner ([`checked_owned`]).
+pub(in crate::up) fn open_root_owned(root: &Path, owners: &[u32]) -> io::Result<Folder> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(root)?;
-    checked(OwnedFd::from(file), root.to_owned(), owner)
+    checked_owned(OwnedFd::from(file), root.to_owned(), owners)
 }
 
 /// Open the folder `name` in `parent` as a trusted [`Folder`], or `None` when there is none.
@@ -133,8 +148,17 @@ pub(in crate::up) fn open_folder(
     name: &str,
     owner: u32,
 ) -> io::Result<Option<Folder>> {
+    open_folder_owned(parent, name, &[owner])
+}
+
+/// [`open_folder`], with any of `owners` as its owner ([`checked_owned`]).
+pub(in crate::up) fn open_folder_owned(
+    parent: &Folder,
+    name: &str,
+    owners: &[u32],
+) -> io::Result<Option<Folder>> {
     match openat(&parent.fd, name, folder_flags(), Mode::empty()) {
-        Ok(fd) => checked(fd, parent.path.join(name), owner).map(Some),
+        Ok(fd) => checked_owned(fd, parent.path.join(name), owners).map(Some),
         Err(Errno::ENOENT) => Ok(None),
         Err(Errno::ELOOP | Errno::ENOTDIR) => Err(untrusted(&parent.path.join(name))),
         Err(errno) => Err(errno.into()),
@@ -143,15 +167,24 @@ pub(in crate::up) fn open_folder(
 
 /// Walk `relative` from `from`, one trusted folder at a time; `None` when one is missing.
 pub(in crate::up) fn walk(from: &Folder, relative: &str, owner: u32) -> io::Result<Option<Folder>> {
+    walk_owned(from, relative, &[owner])
+}
+
+/// [`walk`], with any of `owners` as each folder's owner ([`checked_owned`]).
+pub(in crate::up) fn walk_owned(
+    from: &Folder,
+    relative: &str,
+    owners: &[u32],
+) -> io::Result<Option<Folder>> {
     let mut names = relative.split('/');
     let Some(first) = names.next() else {
         return Ok(None);
     };
-    let Some(mut folder) = open_folder(from, first, owner)? else {
+    let Some(mut folder) = open_folder_owned(from, first, owners)? else {
         return Ok(None);
     };
     for name in names {
-        match open_folder(&folder, name, owner)? {
+        match open_folder_owned(&folder, name, owners)? {
             Some(next) => folder = next,
             None => return Ok(None),
         }
