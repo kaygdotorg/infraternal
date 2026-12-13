@@ -658,6 +658,77 @@ fn anchor_answer(approver: &Approver, host: &Host, code: &str) -> LinkPropose {
     }
 }
 
+/// The way out the refusal names works when followed (D545, #801): after a refused anchor the
+/// person removes the device (its roster record goes, and a server row it has is revoked), and
+/// `up --start-over` on it gives a new installation ID and new keys (slice a's
+/// `starting_over_gives_a_new_installation_and_keys`). That fresh offer's link join commits
+/// and is approved, with no server row in the way of its redeem. Both for an interrupted
+/// enrollment (no row) and for a host enrolled before.
+#[tokio::test]
+async fn the_way_out_of_a_refused_anchor_joins_the_device_again() {
+    for enrolled in [false, true] {
+        let (mut f, mut approver) = keeper_fixture().await;
+        let host = Host::new("build-01");
+        let add = Operation::AddMachine(record(&approver, &host));
+        commit(&f, &mut approver, add, Some(&host.key)).await;
+        if enrolled {
+            enroll(&f, &host, false).await;
+        }
+        let host = Host {
+            secret: JoinSecret::random().unwrap(),
+            ..host
+        };
+        let (poll, code) = start(&f, &host, true).await;
+        tap(&mut f, &code).await.unwrap();
+        let status = f
+            .auth
+            .link_propose(&f.session, anchor_answer(&approver, &host, &code), NOW)
+            .await
+            .unwrap();
+        assert_eq!(status["reason"], "anchor_refused", "enrolled {enrolled}");
+        assert!(!f.auth.device_join_approved(&poll, NOW).await.unwrap());
+
+        // Remove it in Devices.
+        commit(
+            &f,
+            &mut approver,
+            Operation::RemoveMachine(host.offer.installation_id),
+            None,
+        )
+        .await;
+        sqlx::query("UPDATE remote_hosts SET revoked_at=? WHERE id=?")
+            .bind(NOW)
+            .bind(host.id.as_bytes().as_slice())
+            .execute(&f.auth.pool)
+            .await
+            .unwrap();
+
+        // `up --start-over` on it: a new installation ID and new keys, under the same name.
+        let fresh = Host::new(&host.name);
+        let (poll, code) = start(&f, &fresh, true).await;
+        tap(&mut f, &code).await.unwrap();
+        f.auth
+            .link_propose(&f.session, add_answer(&approver, &fresh, &code), NOW)
+            .await
+            .unwrap();
+        assert_eq!(
+            f.auth
+                .link_subject(&poll, 1, &subject_sig(&fresh, &approver), NOW)
+                .await
+                .unwrap(),
+            LinkSubjectReply::Committed,
+            "enrolled {enrolled}"
+        );
+        assert!(f.auth.device_join_approved(&poll, NOW).await.unwrap());
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM remote_hosts WHERE id=?")
+            .bind(fresh.id.as_bytes().as_slice())
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "a row is in the way of the fresh device's redeem");
+    }
+}
+
 /// An anchor is refused whatever the roster holds for its offer (#801): no record, a retired
 /// one, one whose keys were replaced, or a live one equal to the offer. Before, the server
 /// approved an anchor for a live equal record; that check proved what the record says, never
