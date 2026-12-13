@@ -102,7 +102,7 @@ test("a throttled host review retries without starting approval", async ({ page 
   await page.clock.resume();
   await expect(page.getByRole("alert")).toHaveText(SCAN);
   expect(inspections).toBe(2);
-  await expect(page.getByRole("button", { name: "Approve with passkey" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
   expect(mock.approvalStarts()).toBe(0);
   expect(mock.approvals()).toBe(0);
 });
@@ -127,7 +127,7 @@ test("a host name that is not a plain host name is refused, never shown", async 
     await page.goto(LINK);
     await expect(page.getByRole("heading", { name: "Can't add this host" })).toBeVisible();
     await expect(page.locator("img")).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Approve with passkey" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
   }
 });
 
@@ -172,7 +172,7 @@ test("a host request without a join link offers no approval and never starts a p
   await page.goto(LINK);
   await expect(page.getByRole("heading", { name: "Can't add this host" })).toBeVisible();
   await expect(page.getByRole("alert")).toHaveText(SCAN);
-  await expect(page.getByRole("button", { name: "Approve with passkey" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
   expect(mock.approvalStarts()).toBe(0);
 });
 
@@ -182,7 +182,7 @@ test("a request that has expired offers no approval and says what to do", async 
   await page.goto(LINK);
   await expect(page.getByRole("heading", { name: "Can't add this host" })).toBeVisible();
   await expect(page.getByRole("alert")).toContainText("infraternal up again");
-  await expect(page.getByRole("button", { name: "Approve with passkey" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
 });
 
 test("a sign-in answer behind a join link is refused", async ({ page }) => {
@@ -190,7 +190,7 @@ test("a sign-in answer behind a join link is refused", async ({ page }) => {
   await page.route("**/auth/device-inspect", route => route.fulfill({ json: { device: "kayg-laptop", scopes: ["hosts:read", "terminal:connect", "actions:dry-run"], lifetime_seconds: 86400 } }));
   await page.goto(LINK);
   await expect(page.getByRole("heading", { name: "Can't add this host" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Approve with passkey" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
 });
 
 test("two codes in one link are refused before any request", async ({ page }) => {
@@ -222,9 +222,9 @@ test("a phone is reviewed by its name, type and account, from its link, with no 
   await expect(page.locator("#device-approval-code")).toHaveCount(0);
   await expect(page.getByText("Host key", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Back to infraternal" })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Approve with passkey" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Approve", exact: true })).toBeDisabled();
   await page.getByText(SETTING_UP).click();
-  await page.getByRole("button", { name: "Approve with passkey" }).click();
+  await page.getByRole("button", { name: "Approve", exact: true }).click();
   await expect(page.getByRole("alert").filter({ hasText: "passkey prompt was cancelled" })).toBeVisible();
   expect(mock.approvalStarts()).toBe(1);
   expect(mock.approvals()).toBe(0);
@@ -236,7 +236,7 @@ test("a phone review without its account offers no approval", async ({ page }) =
     await page.goto("about:blank");
     await page.goto(LINK);
     await expect(page.getByRole("heading", { name: "Can't add this host" })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Approve with passkey" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
   }
 });
 
@@ -264,7 +264,7 @@ test("a waiting-list entry is approved by one passkey tap and offers the way bac
   expect(await page.evaluate(() => location.hash)).toBe("");
   await expect(page.getByRole("button", { name: "Back to infraternal" })).toBeVisible();
   await page.getByText(SETTING_UP).click();
-  await page.getByRole("button", { name: "Approve with passkey" }).click();
+  await page.getByRole("button", { name: "Approve", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Device approved" })).toBeVisible();
   await expect(page.getByText("iphone connects by itself now.", { exact: true })).toBeVisible();
   // The quiet action at the card's end leaves the same visible space under its text as above the mark.

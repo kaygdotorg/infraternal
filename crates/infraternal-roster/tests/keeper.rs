@@ -895,3 +895,110 @@ fn genesis_and_change_pages_catch_a_fresh_peer_up() {
     assert_eq!(peer.head(), keeper.head());
     assert_eq!(keeper.changes_page(3, 2).unwrap(), Vec::<Vec<u8>>::new());
 }
+
+/// Commit `count` machine additions and return each receipt's generation and digest, oldest
+/// first.
+fn commit_machines(
+    fx: &Fixture,
+    keeper: &mut Keeper,
+    count: usize,
+) -> Vec<(u64, infraternal_roster::Digest)> {
+    (0..count)
+        .map(|_| {
+            let (proposal, _) = add_proposal(fx, keeper);
+            let receipt = keeper.order(&proposal, &common::SystemClock).unwrap();
+            (receipt.generation, receipt.digest)
+        })
+        .collect()
+}
+
+/// `head_at` answers every generation up to the head (#897 FA3): the genesis digest at 0, the
+/// committed digest at a middle generation and at the head, and `None` for any generation past
+/// the head, so the relay can tell a stale approver from one claiming a future generation.
+#[test]
+fn head_at_each_generation() {
+    let (fx, mut keeper, _dir) = keeper();
+    // Genesis only: generation 0 is the genesis digest, which is also the head.
+    assert_eq!(keeper.head().generation, 0);
+    assert_eq!(keeper.head_at(0).unwrap(), Some(fx.pin.digest));
+    assert_eq!(keeper.head().digest, fx.pin.digest);
+    assert_eq!(keeper.head_at(1).unwrap(), None);
+
+    let committed = commit_machines(&fx, &mut keeper, 3);
+    assert_eq!(
+        committed.iter().map(|(g, _)| *g).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    assert_eq!(keeper.head_at(0).unwrap(), Some(fx.pin.digest));
+    // A middle generation.
+    assert_eq!(keeper.head_at(2).unwrap(), Some(committed[1].1));
+    // Every generation, and the head itself.
+    for (generation, digest) in &committed {
+        assert_eq!(keeper.head_at(*generation).unwrap(), Some(*digest));
+    }
+    let head = keeper.head();
+    assert_eq!(keeper.head_at(head.generation).unwrap(), Some(head.digest));
+    // Future generations, including one past i64::MAX, are refused, never an error.
+    for future in [head.generation + 1, head.generation + 100, u64::MAX] {
+        assert_eq!(keeper.head_at(future).unwrap(), None, "{future}");
+    }
+}
+
+/// The first-anchor record check (#897 FA3) accepts an approver at any generation it can
+/// honestly hold, so the keeper must keep every committed change's digest, across a restart
+/// too. A later change that prunes `changes` (or drops its `digest`) makes this test fail; it
+/// must keep the digests or the relay starts refusing stale approvers.
+#[test]
+fn keeper_keeps_every_generation_digest() {
+    let (fx, mut keeper, dir) = keeper();
+    let committed = commit_machines(&fx, &mut keeper, 6);
+    let head = keeper.head();
+    drop(keeper);
+
+    let reopened = Keeper::open(dir.path().join("k")).unwrap();
+    assert_eq!(reopened.head(), head);
+    assert_eq!(reopened.head_at(0).unwrap(), Some(fx.pin.digest));
+    for (generation, digest) in &committed {
+        assert_eq!(
+            reopened.head_at(*generation).unwrap(),
+            Some(*digest),
+            "generation {generation} lost its digest"
+        );
+    }
+    assert_eq!(reopened.head_at(head.generation + 1).unwrap(), None);
+}
+
+/// Timing row for `head_at` (#897 FA3; the plan estimates under 0.1 ms). Ignored in the
+/// functional run, which never asserts speed; the build-std runner runs it with `--ignored
+/// --nocapture` and records the printed numbers.
+#[test]
+#[ignore = "timing row: run with --ignored --nocapture; prints, asserts nothing about speed"]
+fn head_at_timing_row() {
+    const GENERATIONS: usize = 64;
+    const LOOKUPS: usize = 20_000;
+    let (fx, mut keeper, _dir) = keeper();
+    let committed = commit_machines(&fx, &mut keeper, GENERATIONS);
+    let mut samples = Vec::with_capacity(LOOKUPS);
+    for i in 0..LOOKUPS {
+        // Walk every generation, genesis included, so both read paths are timed.
+        let generation = u64::try_from(i % (GENERATIONS + 1)).unwrap();
+        let started = Instant::now();
+        let digest = keeper.head_at(generation).unwrap();
+        samples.push(started.elapsed());
+        std::hint::black_box(digest);
+    }
+    assert_eq!(
+        keeper.head_at(u64::try_from(GENERATIONS).unwrap()).unwrap(),
+        Some(committed[GENERATIONS - 1].1)
+    );
+    samples.sort_unstable();
+    let at = |q: usize| samples[(samples.len() - 1) * q / 100];
+    let total: Duration = samples.iter().sum();
+    println!(
+        "head_at timing: generations={GENERATIONS} lookups={LOOKUPS} p50={:?} p99={:?} max={:?} mean={:?}",
+        at(50),
+        at(99),
+        samples[samples.len() - 1],
+        total / u32::try_from(LOOKUPS).unwrap(),
+    );
+}

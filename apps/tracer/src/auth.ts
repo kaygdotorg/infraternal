@@ -205,6 +205,7 @@ export const DEVICE_APPROVAL_SCOPES = new Set([
   "secrets:proxy",
   "security:admin-window",
   "logs:read",
+  "device:approve",
 ]);
 
 /**

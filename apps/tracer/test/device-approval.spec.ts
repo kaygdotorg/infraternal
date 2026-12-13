@@ -58,7 +58,7 @@ test("device approval link reviews the exact laptop and scopes before approval",
   await expect(page.getByText("status:read", { exact: true })).toBeVisible();
   // D333: the tap approves the key's lifetime with its scopes, so the review states it.
   await expect(page.locator("#device-approval-lifetime")).toHaveText("24 hours");
-  await expect(page.getByRole("button", { name: "Approve with passkey" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Approve", exact: true })).toBeVisible();
 
   const expectApprovalAlignment = async (): Promise<void> => {
     const alignment = await page.evaluate(() => {
@@ -75,8 +75,6 @@ test("device approval link reviews the exact laptop and scopes before approval",
         confirmation: rect(".auth-check"),
         checkbox: rect("#device-approval-code-match"),
         confirmationText: rect(".auth-check span"),
-        approveIcon: rect("#device-approval-approve svg"),
-        approveText: rect("#device-approval-approve > span:not(.busy-count)"),
         deviceLabel: rect(".device-approval-facts > div:first-child dt"),
         deviceValue: rect("#device-approval-device"),
         lifetimeLabel: rect(".device-approval-facts > div:nth-child(2) dt"),
@@ -90,7 +88,8 @@ test("device approval link reviews the exact laptop and scopes before approval",
     withinHalfPixel(alignment.hint.left, alignment.label.left);
     withinHalfPixel(alignment.confirmation.left, alignment.label.left);
     withinHalfPixel(alignment.checkbox.centerY, alignment.confirmationText.centerY);
-    withinHalfPixel(alignment.approveIcon.centerY, alignment.approveText.centerY);
+    // The Approve button carries no key mark: it names the action only (D504).
+    expect(await page.locator("#device-approval-approve svg").count()).toBe(0);
     // D333's lifetime row lines up with the device row and its label stays on one line.
     withinHalfPixel(alignment.lifetimeLabel.left, alignment.deviceLabel.left);
     withinHalfPixel(alignment.lifetimeValue.left, alignment.deviceValue.left);
@@ -124,7 +123,7 @@ test("device approval link reviews the exact laptop and scopes before approval",
   }
 
   await page.getByText("I checked that this code matches the code in my terminal").click();
-  await page.getByRole("button", { name: "Approve with passkey" }).click();
+  await page.getByRole("button", { name: "Approve", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText("Passkey prompt was cancelled or timed out. Try again.");
   expect(approvalStarts).toBe(1);
   expect(approvals).toBe(0);
@@ -152,7 +151,7 @@ test("approval page shows the code so a person can match it with the CLI", async
   await expect(page.getByText(code, { exact: true })).toBeVisible();
   const codeMatch = page.getByRole("checkbox", { name: "I checked that this code matches the code in my terminal" });
   await expect(codeMatch).toBeVisible();
-  const approve = page.getByRole("button", { name: "Approve with passkey" });
+  const approve = page.getByRole("button", { name: "Approve", exact: true });
   await expect(approve).toBeDisabled();
   await page.getByText("I checked that this code matches the code in my terminal").click();
   await expect(approve).toBeEnabled();
@@ -230,7 +229,7 @@ test("a fresh virtual passkey tap approves the reviewed device request", async (
   await page.goto("/?device_code=AbCdEfGhIjKlMnOp");
   await expect(page.getByRole("heading", { name: "Approve device sign-in" })).toBeVisible();
   await page.getByText("I checked that this code matches the code in my terminal").click();
-  await page.getByRole("button", { name: "Approve with passkey" }).click();
+  await page.getByRole("button", { name: "Approve", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Device approved" })).toBeVisible();
   expect(approvals).toBe(1);
   expect(await page.evaluate(() => document.documentElement.dataset.deviceApprovalPasskeyGets)).toBe("1");
@@ -296,7 +295,7 @@ test("an expired device request gives a next step without offering approval", as
   await expect(page.getByRole("heading", { name: "Device sign-in unavailable" })).toBeVisible();
   await expect(page.getByRole("alert")).toContainText("expired or was already used");
   await expect(page.getByRole("alert")).toContainText("run infraternal sign-in again");
-  await expect(page.getByRole("button", { name: "Approve with passkey" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
 });
 
 test("every duplicate device code is removed before showing the link error", async ({ page }) => {

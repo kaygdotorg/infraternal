@@ -162,7 +162,7 @@ function keyNeverSent(seen: Seen): boolean {
 }
 
 /** An Approve control, which no host screen has. */
-const APPROVE = (page: Page) => page.getByRole("button", { name: "Approve with passkey" });
+const APPROVE = (page: Page) => page.getByRole("button", { name: "Approve", exact: true });
 /** The add title for build-01. */
 const TITLE = "Add build-01";
 /** Where every host screen says to approve instead of the page. */

@@ -249,6 +249,10 @@ pub enum KeeperError {
         /// accepted.
         next_at: u64,
     },
+    /// A generation at or below the head has no stored change ([`Keeper::head_at`]). The
+    /// keeper keeps every committed change, so this means the database lost rows.
+    #[error("roster keeper has no stored change at generation {0}")]
+    MissingGeneration(u64),
 }
 
 /// The committed change returned to the requester and gossiped to peers.
@@ -573,6 +577,45 @@ impl Keeper {
     #[must_use]
     pub fn head(&self) -> HeadTuple {
         self.verifier.head()
+    }
+
+    /// The head digest the roster had at `generation`, for any generation up to the committed
+    /// head: the genesis digest at 0, otherwise the digest of the change committed at that
+    /// generation. `None` means `generation` is past the head (a future generation).
+    ///
+    /// The server's first-anchor relay (#897 FA3) uses it to check a browser anchor record from
+    /// an approver that may be several generations behind: its `head` must equal the head this
+    /// keeper had at the record's generation. It costs one primary-key read on `changes` (or on
+    /// `meta` at generation 0); no replay and no schema change. It reads only rows the keeper
+    /// never deletes, so it answers while writes are refused too ([`Continuity`]).
+    ///
+    /// # Errors
+    ///
+    /// A database error, or [`KeeperError::MissingGeneration`] when a generation at or below
+    /// the head has no stored change. That cannot happen while every committed change is kept;
+    /// a pruned `changes` table would refuse every approver behind the head.
+    pub fn head_at(&self, generation: u64) -> Result<Option<Digest>, KeeperError> {
+        if generation > self.head().generation {
+            return Ok(None);
+        }
+        if generation == 0 {
+            let digest = meta(&self.db, "genesis_digest")?
+                .ok_or(KeeperError::Key("keeper has no genesis digest"))?;
+            return Ok(Some(Digest(fixed(&digest)?)));
+        }
+        // At or below the head, so it fits: the head generation came from an i64 row.
+        let key =
+            i64::try_from(generation).map_err(|_| KeeperError::MissingGeneration(generation))?;
+        let digest: Option<Vec<u8>> = self
+            .db
+            .query_row(
+                "SELECT digest FROM changes WHERE generation = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let digest = digest.ok_or(KeeperError::MissingGeneration(generation))?;
+        Ok(Some(Digest(fixed(&digest)?)))
     }
 
     /// The verified state at the committed head.

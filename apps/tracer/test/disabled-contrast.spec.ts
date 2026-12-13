@@ -11,7 +11,7 @@
  * - the steps of that flow that cannot be reached yet, shell step pills on the same card. An enabled step pill has only a
  *   faint hairline, so a disabled one is not held to a 3:1 edge; it drops the hairline instead, and that is checked here,
  *   because on a solved glass window its label colour can measure within a few hundredths of an enabled step's;
- * - the sign-in card's "Approve with passkey" while it waits for the passkey, an `.auth-primary` disabled with its busy counter
+ * - the sign-in card's "Approve" while it waits for the person to authenticate, an `.auth-primary` disabled with its busy counter
  *   showing. The counter is text inside the disabled button, so it is held to 4.5:1 like the label. Its edge is not measured:
  *   the card is translucent over the moving glyph backdrop, so a glyph passing beside the button changes the edge reading from
  *   one run to the next (2.86 to 3.89:1 measured on #853), and the edge is judged from the captures on the issue instead.

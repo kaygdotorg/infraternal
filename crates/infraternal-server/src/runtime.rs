@@ -1449,7 +1449,16 @@ enum AuthSourceLane {
     JoinLink,
     ExtensionBrowser,
     ExtensionRedeem,
+    /// An approver's first-anchor answer (`anchor-answer`, #897 FA3). It carries a bearer key
+    /// and never a cookie, and its budget is its own, so neither browsers nor device codes at
+    /// the same address can spend it.
+    Anchor,
 }
+
+/// The first-anchor answer budget per source and minute (#897 FA3, plan §Limits). One person
+/// approving a browser sends one answer; 30 leaves room for a household behind one address and
+/// for retries, and the relay adds its own 10 answers a minute per person.
+const ANCHOR_ANSWER_PER_MINUTE: u8 = 30;
 
 /// The join-link budget per source and minute (D498, #801). One join polls `link-wait` about
 /// six times a minute (each holds up to 10 seconds), and each answer adds a checkpoint fetch, a
@@ -1617,6 +1626,8 @@ async fn source_admission(
         path,
         "/auth/link-wait" | "/auth/link-checkpoint" | "/auth/link-subject"
     );
+    // An approver's bearer-only answer to a browser's first-anchor request (#897 FA3).
+    let anchor_route = path == "/auth/anchor-answer";
     let Some(peer) = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -1660,10 +1671,15 @@ async fn source_admission(
         Some(auth::ExtensionProfileRoute::Redeem) => AuthSourceLane::ExtensionRedeem,
         None if device_route => AuthSourceLane::Device,
         None if join_link_route => AuthSourceLane::JoinLink,
+        None if anchor_route => AuthSourceLane::Anchor,
         None => AuthSourceLane::Browser,
     };
-    if source_lane == AuthSourceLane::ExtensionRedeem {
-        // The proof route stays cookie-free even through the API cookie refresh layer.
+    if matches!(
+        source_lane,
+        AuthSourceLane::ExtensionRedeem | AuthSourceLane::Anchor
+    ) {
+        // These routes stay cookie-free even through the API cookie refresh layer. A browser
+        // session never answers a first-anchor request (D501): only the bearer is left.
         request.headers_mut().remove(header::COOKIE);
     }
     let Ok(now) = admission_time(&policy.auth) else {
@@ -1717,6 +1733,7 @@ async fn source_admission(
         match source_lane {
             AuthSourceLane::Device | AuthSourceLane::ExtensionRedeem => 10,
             AuthSourceLane::JoinLink => JOIN_LINK_PER_MINUTE,
+            AuthSourceLane::Anchor => ANCHOR_ANSWER_PER_MINUTE,
             AuthSourceLane::Browser | AuthSourceLane::ExtensionBrowser => 30,
         },
     ) {
@@ -1800,6 +1817,9 @@ fn browser_admission_token<'a>(
         | "/auth/secrets-unlock-read"
         | "/auth/secrets-unlock-refuse"
         | "/auth/secrets-unlock-wait"
+        // A tab's first-anchor start and its long-poll (#897 FA3); the answer is bearer-only.
+        | "/auth/anchor-start"
+        | "/auth/anchor-wait"
         | "/auth/security-settings"
         | "/auth/security-settings-update"
         | "/auth/api-list"
@@ -4460,6 +4480,9 @@ mod device_code_admission_tests {
             StatusCode::TOO_MANY_REQUESTS
         );
     }
+
+    /// The first-anchor answer admission tests (#897 FA3), kept in their own file.
+    mod anchor_admission;
 
     /// Missing or fabricated cookies share the original 30-request source budget.
     #[tokio::test]

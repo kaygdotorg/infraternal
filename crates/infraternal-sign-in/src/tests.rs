@@ -15,14 +15,42 @@ fn scopes_without_an_action_are_refused() {
     assert!(requested_scopes(&["hosts:write"]).is_ok());
 }
 
-/// The default scopes are read-only, and asking for one again does not repeat it.
+/// The default scopes are three reads and the approval scope, and asking for one again does not
+/// repeat it.
 #[test]
-fn default_scopes_are_read_only_and_not_repeated() {
-    assert_eq!(SCOPES, ["hosts:read", "sessions:read", "status:read"]);
+fn default_scopes_are_exact_and_not_repeated() {
+    assert_eq!(
+        SCOPES,
+        [
+            "hosts:read",
+            "sessions:read",
+            "status:read",
+            "device:approve"
+        ]
+    );
     assert_eq!(
         requested_scopes(&["hosts:read", "hosts:write"]).unwrap(),
-        ["hosts:read", "sessions:read", "status:read", "hosts:write"]
+        [
+            "hosts:read",
+            "sessions:read",
+            "status:read",
+            "device:approve",
+            "hosts:write"
+        ]
     );
+}
+
+/// The approval scope (#897 FA3) has the owner's id and label, every sign-in gets it by default
+/// (M5), and asking for it by name grants it once, not twice.
+#[test]
+fn device_approve_scope_is_a_default_and_grantable() {
+    assert_eq!(DEVICE_APPROVE_SCOPE, "device:approve");
+    assert_eq!(DEVICE_APPROVE_LABEL, "Approve new browsers and devices");
+    assert!(SCOPES.contains(&DEVICE_APPROVE_SCOPE));
+    assert!(!ADDITIONAL_SCOPES.contains(&DEVICE_APPROVE_SCOPE));
+    let defaults = requested_scopes(&[]).unwrap();
+    assert!(defaults.iter().any(|scope| scope == DEVICE_APPROVE_SCOPE));
+    assert_eq!(requested_scopes(&[DEVICE_APPROVE_SCOPE]).unwrap(), defaults);
 }
 
 /// Grant key inventory and revocation independently, only when each scope is requested.
