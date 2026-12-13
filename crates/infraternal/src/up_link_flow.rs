@@ -587,10 +587,13 @@ impl Link {
 }
 
 /// `up --link` or `up --rejoin` on a device that is already installed: the re-joining flow of
-/// §7 and §9. The root helper enters the durable re-joining state first; after the commit it
-/// pins the new roster and the running agent reloads. The approved request is redeemed so the
-/// server's request ends the same way as a fresh join, and this device keeps its enrollment:
-/// nothing is installed. `--rejoin --abort` only leaves the re-joining state.
+/// §7 and §9. The root helper enters the durable re-joining state first; once the device's
+/// commit is accepted it pins the new roster and the running agent reloads. This device keeps
+/// its enrollment, so nothing is installed and the approved request is not redeemed: the
+/// server issues a receipt only for a host row the approval itself created
+/// (`issue_approved_machine_join`, infraternal-server remote_http.rs), so a redeem here would
+/// always be refused and, done before the pin, would leave the device re-joining with its
+/// commit already in the roster. `--rejoin --abort` only leaves the re-joining state.
 ///
 /// # Errors
 /// The [`Failure`] that ended the re-join; the device stays re-joining after a failed link
@@ -633,18 +636,7 @@ pub(super) async fn rejoin(
         let approval = super::start_approval(server, &body).await?;
         link.show(server, &approval.user_code)?;
         link.wait(server, &approval.poll_token, approval.lifetime)
-            .await?;
-        let mut invitation = super::wait_for_approval(
-            server,
-            &approval,
-            link.host_id(),
-            origin,
-            super::JoinMode::System,
-            None,
-        )
-        .await?;
-        invitation.wipe();
-        Ok::<_, Failure>(())
+            .await
     };
     cancelled
         .during(approval)
