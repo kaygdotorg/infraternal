@@ -219,8 +219,11 @@ fn shared_base(
             continue;
         }
         let metadata = fs::symlink_metadata(entry.path())?;
+        // `join` is a pending join link's key, waiting for this install (up_link_helper.rs):
+        // a real folder (`symlink_metadata` never follows a link), private to the owner like
+        // the server's entries. The installer moves its identity in; it never fixes one.
         let server_entry = match entry.file_name().as_encoded_bytes() {
-            b"server" => metadata.is_dir(),
+            b"server" | b"join" => metadata.is_dir(),
             b"host-firewall-server.json" => metadata.is_file(),
             _ => false,
         };
@@ -229,6 +232,30 @@ fn shared_base(
         }
     }
     Ok(true)
+}
+
+/// A pending join link's private `join` folder may wait beside the install; one that others
+/// may read, or a link in its place, is refused like any other stranger in the base.
+#[cfg(test)]
+#[test]
+fn preflight_accepts_a_private_pending_join_only() {
+    let fixture = crate::restart_binary::fixture::Directory::new();
+    let shared = fixture.0.join("var/lib/infraternal");
+    let join = shared.join("join");
+    fs::create_dir_all(&join).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o711)).unwrap();
+    fs::set_permissions(&join, fs::Permissions::from_mode(0o700)).unwrap();
+    let owner = nix::unistd::geteuid().as_raw();
+    preflight(&fixture.0, owner).unwrap();
+
+    fs::set_permissions(&join, fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(preflight(&fixture.0, owner).is_err());
+    fs::set_permissions(&join, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let elsewhere = fixture.0.join("elsewhere");
+    fs::rename(&join, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &join).unwrap();
+    assert!(preflight(&fixture.0, owner).is_err());
 }
 
 /// Run the ordinary installer preflight against a system base with split server state.
