@@ -104,6 +104,29 @@ impl MachineLock {
         stop()
     }
 
+    /// Disable this build's launchd job, so launchd refuses to load or start it until it is
+    /// enabled again, without unloading a job that is loaded. A set aside of an install no
+    /// journal records (#876, Astra #901 r14 P1 on the Mac) blocks restarts with this, then
+    /// shows the job stopped, then moves the install: nothing can start the job in between.
+    /// The next install enables the label before it loads its own job.
+    ///
+    /// # Errors
+    /// A failed launchd operation.
+    pub fn disable_service(&self) -> io::Result<()> {
+        require_root()?;
+        launchctl_checked(&["disable".into(), format!("system/{LABEL}")])
+    }
+
+    /// Enable this build's launchd job again after [`Self::disable_service`], when the set
+    /// aside it guarded was refused and the install stays where it was.
+    ///
+    /// # Errors
+    /// A failed launchd operation.
+    pub fn enable_service(&self) -> io::Result<()> {
+        require_root()?;
+        launchctl_checked(&["enable".into(), format!("system/{LABEL}")])
+    }
+
     /// Open the lifecycle lock file, checking every folder on the way, without locking it.
     fn lock_file() -> io::Result<File> {
         require_root()?;
