@@ -404,18 +404,33 @@ fn a_loaded_job_no_journal_records_is_never_stopped() {
 /// that stops it (Astra #901 r13: a refusal names a way out that works).
 #[test]
 fn the_agent_running_step_names_this_builds_job() {
-    let (_, next) = super::super::link_refusal_text(crate::up_link::LinkRefusal::AgentRunning);
-    assert!(next.contains(&format!("system/{SERVICE_NAME},")), "{next}");
+    for refusal in [
+        crate::up_link::LinkRefusal::AgentRunning,
+        crate::up_link::LinkRefusal::AgentStarted,
+    ] {
+        let (_, next) = super::super::link_refusal_text(refusal);
+        assert!(next.contains(&format!("system/{SERVICE_NAME},")), "{next}");
+    }
 }
 
-/// The `UnknownAgentUnit` refusal names this build's property list and launchd job, so the
-/// person stops and removes the right one; once it is gone, the set aside goes on without it.
+/// The `UnknownAgentUnit` refusal on a Mac says to keep what it found and points at the line
+/// above it, which names the exact property list or label with its own step
+/// (`set_aside::foreign_text`); that it names this build's job is checked there, on the
+/// `PLIST` path as `up` prints it.
 #[test]
-fn the_unknown_job_step_names_this_builds_property_list_and_job() {
+fn the_unknown_job_step_keeps_what_was_found_and_points_at_its_named_step() {
     let (text, next) =
         super::super::link_refusal_text(crate::up_link::LinkRefusal::UnknownAgentUnit);
-    assert!(text.contains(&format!(" {PLIST} ")), "{text}");
-    assert!(next.contains(&format!("system/{SERVICE_NAME} ")), "{next}");
+    assert!(text.contains("named above"), "{text}");
+    assert!(next.starts_with("Keep it"), "{next}");
+    let named = super::set_aside::foreign_text(&super::set_aside::Foreign::File(
+        std::path::PathBuf::from(PLIST),
+    ));
+    assert!(named.contains(&format!("{PLIST} ")), "{named}");
+    assert!(
+        named.contains(&format!("system/{SERVICE_NAME} ")),
+        "{named}"
+    );
 }
 
 /// Every system-mode refusal whose next step is an `up` command names `--system` on a Mac, in

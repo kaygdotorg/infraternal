@@ -952,13 +952,13 @@ impl RecoveryHold {
         self.lock.enable_service()
     }
 
-    /// Whether launchd has this build's job disabled now, so a refused set aside enables it
-    /// again only when it was the one that disabled it.
+    /// Every label launchd has disabled now, so a set aside accepts only the one it disabled
+    /// itself and enables it again after a refusal only then.
     ///
     /// # Errors
     /// A failed launchd operation.
-    pub(super) fn service_disabled(&self) -> io::Result<bool> {
-        self.lock.service_disabled()
+    pub(super) fn disabled_labels(&self) -> io::Result<Vec<String>> {
+        self.lock.disabled_labels()
     }
 }
 

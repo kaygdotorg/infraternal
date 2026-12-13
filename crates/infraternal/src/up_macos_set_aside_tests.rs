@@ -1,4 +1,4 @@
-//! The Mac set aside on a scratch root (#876, Astra #901 r14 on the Mac). The root, its
+//! The Mac set aside on a scratch root (#876, Astra #901 r14 and r15 on the Mac). The root, its
 //! folders and its files belong to the account running the tests, which stands in for root.
 //! launchd is a log of the steps the set aside asks for. So these tests need no root and no
 //! launchd, and they cover the order of the proofs and the moves, not launchd itself.
@@ -13,16 +13,23 @@ use std::cell::RefCell;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use super::{Job, Refused, SetAside, held_path, set_aside};
+use super::{
+    DISABLED_MARK, Foreign, Job, Refused, SetAside, TEST_STOP_AFTER_PLIST, foreign_text, held_path,
+    set_aside,
+};
 
+/// The job's label.
+const LABEL: &str = "kayg.infraternal.mesh";
 /// The property list's name in the scratch root's `Library/LaunchDaemons`.
 const PLIST: &str = "kayg.infraternal.mesh.plist";
+/// The user-mode helper's label, which a set aside leaves alone.
+const HELPER: &str = "kayg.infraternal.mesh-helper";
 /// The install's program, the only target of a command link `up` made.
 const PROGRAM: &str = "/Library/Application Support/infraternal/bin/infraternal";
 /// The bytes the scratch install's own property list holds.
 const OUR_PLIST: &[u8] = b"<plist>this build</plist>";
 
-/// The tests' stand-in for `macos_service::is_machine_plist`.
+/// The tests' stand-in for `macos_service::is_written_machine_plist`.
 fn ours(contents: &[u8]) -> bool {
     contents == OUR_PLIST
 }
@@ -132,7 +139,21 @@ impl Root {
 
     /// The pending join's first retired folder.
     fn retired(&self) -> PathBuf {
-        self.path("Library/Application Support/infraternal-join/retired-1")
+        self.retired_n(1)
+    }
+
+    /// The pending join's retired folder `n`.
+    fn retired_n(&self, n: u32) -> PathBuf {
+        self.path(&format!(
+            "Library/Application Support/infraternal-join/retired-{n}"
+        ))
+    }
+
+    /// Whether the pending join holds the marker that a set aside disabled the label.
+    fn marked(&self) -> bool {
+        self.has(&format!(
+            "Library/Application Support/infraternal-join/{DISABLED_MARK}"
+        ))
     }
 }
 
@@ -143,13 +164,14 @@ impl Drop for Root {
     }
 }
 
-/// launchd as the set aside sees it: each step is logged. The label starts `disabled` or not,
-/// and the job shows stopped as `stopped` answers, one answer per question.
+/// launchd as the set aside sees it: each step is logged. It keeps a list of disabled labels,
+/// which blocking and allowing change, and the job shows stopped as `stopped` answers, one
+/// answer per question.
 struct Launchd {
     /// The steps asked for, in order.
     log: RefCell<Vec<&'static str>>,
-    /// Whether the label was disabled before the set aside.
-    disabled: bool,
+    /// The labels launchd has disabled.
+    disabled: RefCell<Vec<String>>,
     /// The answers to "is the job stopped?", in order. Once they run out, the answer is yes.
     stopped: RefCell<Vec<bool>>,
 }
@@ -159,7 +181,7 @@ impl Launchd {
     fn new(stopped: &[bool]) -> Self {
         Self {
             log: RefCell::new(Vec::new()),
-            disabled: false,
+            disabled: RefCell::new(Vec::new()),
             stopped: RefCell::new(stopped.iter().rev().copied().collect()),
         }
     }
@@ -170,17 +192,19 @@ impl Launchd {
         set_aside(
             &root.0,
             owner,
-            PLIST,
             PROGRAM,
             ours,
             with_files,
             &mut Job {
+                label: LABEL,
+                leave: &[HELPER],
                 disabled: &mut || {
                     self.log.borrow_mut().push("disabled?");
-                    Ok(self.disabled)
+                    Ok(self.disabled.borrow().clone())
                 },
                 block: &mut || {
                     self.log.borrow_mut().push("block");
+                    self.disabled.borrow_mut().push(LABEL.to_owned());
                     Ok(())
                 },
                 stopped: &mut || {
@@ -189,6 +213,7 @@ impl Launchd {
                 },
                 allow: &mut || {
                     self.log.borrow_mut().push("allow");
+                    self.disabled.borrow_mut().retain(|label| label != LABEL);
                     Ok(())
                 },
             },
@@ -199,6 +224,32 @@ impl Launchd {
     fn log(&self) -> Vec<&'static str> {
         self.log.borrow().clone()
     }
+
+    /// Forget the steps asked for so far, and answer "stopped?" with `stopped` from now on.
+    fn again(&self, stopped: &[bool]) {
+        self.log.borrow_mut().clear();
+        *self.stopped.borrow_mut() = stopped.iter().rev().copied().collect();
+    }
+
+    /// Run `command`, the step `up` printed, as launchd would. Only `sudo launchctl enable
+    /// system/<label>` is understood; anything else fails the test, so a printed step that
+    /// isn't exactly that one is caught.
+    fn run_printed(&self, command: &str) {
+        let words: Vec<&str> = command.split(' ').collect();
+        let ["sudo", "launchctl", "enable", target] = words.as_slice() else {
+            panic!("not a launchctl enable step: {command}");
+        };
+        let label = target.strip_prefix("system/").expect("a system label");
+        self.disabled
+            .borrow_mut()
+            .retain(|disabled| disabled != label);
+    }
+}
+
+/// The step `text` prints after "run ", up to the next comma.
+fn printed_step(text: &str) -> &str {
+    let (_, step) = text.split_once("run ").expect("a printed step");
+    step.split_once(',').map_or(step, |(step, _)| step)
 }
 
 /// With every proof met, `--set-aside-foreign` moves the property list, then the command link,
@@ -214,7 +265,12 @@ fn a_whole_install_goes_aside_after_launchd_shows_it_stopped_twice() {
         .unwrap()
         .expect("something was set aside");
     assert_eq!(done.retired, root.retired());
+    assert_eq!(done.kept, [root.retired()]);
     assert!(done.files);
+    assert!(
+        root.marked(),
+        "the label this set aside disabled is marked as its own"
+    );
     assert_eq!(
         launchd.log(),
         ["disabled?", "block", "stopped?", "stopped?"]
@@ -268,42 +324,177 @@ fn a_start_over_moves_only_an_install_folder_without_install_files() {
     assert!(root.retired().join("agent/agent/key").exists());
 }
 
-/// A job launchd shows loaded or running is never moved: the label is enabled again and
-/// nothing moves. A label that was already disabled is neither blocked nor enabled.
+/// A job launchd shows loaded or running before anything moved is never moved: the label
+/// this run disabled is enabled again, its marker removed, and nothing moves. A label an
+/// earlier run disabled and marked is neither blocked nor enabled.
 #[test]
 fn a_running_job_refuses_and_leaves_launchd_as_it_was() {
     let root = Root::installed();
     let launchd = Launchd::new(&[false]);
     assert!(matches!(launchd.run(&root, true), Err(Refused::Running)));
     assert_eq!(launchd.log(), ["disabled?", "block", "stopped?", "allow"]);
+    assert!(launchd.disabled.borrow().is_empty());
+    assert!(!root.marked());
     assert!(root.has("Library/Application Support/infraternal/state/key"));
     assert!(root.has(&format!("Library/LaunchDaemons/{PLIST}")));
-    assert!(!root.has("Library/Application Support/infraternal-join/retired-1"));
+    assert!(!root.retired().exists());
 
-    let mut launchd = Launchd::new(&[false]);
-    launchd.disabled = true;
+    root.file(
+        &format!("Library/Application Support/infraternal-join/{DISABLED_MARK}"),
+        b"",
+    );
+    let launchd = Launchd::new(&[false]);
+    launchd.disabled.borrow_mut().push(LABEL.to_owned());
     assert!(matches!(launchd.run(&root, true), Err(Refused::Running)));
     assert_eq!(launchd.log(), ["disabled?", "stopped?"]);
+    assert_eq!(*launchd.disabled.borrow(), [LABEL]);
+    assert!(root.marked());
 }
 
-/// A job that started while the property list moved puts the property list back, removes
-/// the empty retired folder and enables the label again. The install stays whole.
+/// A job that started while the property list moved stops the set aside there, going forward
+/// only (Astra #901 r15 P1-2): the property list stays in `retired-1`, so the job won't load
+/// at boot, the label stays disabled, and the install folder with its keys stays. Once the job
+/// stopped, the same step moves the rest into `retired-2` and names both.
 #[test]
-fn a_job_started_during_the_move_puts_the_property_list_back() {
+fn a_job_started_during_the_move_keeps_the_property_list_aside_and_a_rerun_finishes() {
     let root = Root::installed();
     let launchd = Launchd::new(&[true, false]);
-    assert!(matches!(launchd.run(&root, true), Err(Refused::Running)));
+    match launchd.run(&root, true) {
+        Err(Refused::Started(retired)) => assert_eq!(retired, root.retired()),
+        other => panic!("not Started: {other:?}"),
+    }
     assert_eq!(
         launchd.log(),
-        ["disabled?", "block", "stopped?", "stopped?", "allow"]
+        ["disabled?", "block", "stopped?", "stopped?"]
     );
     assert_eq!(
-        std::fs::read(root.path(&format!("Library/LaunchDaemons/{PLIST}"))).unwrap(),
+        std::fs::read(root.retired().join("plist")).unwrap(),
         OUR_PLIST
     );
+    assert!(!root.has(&format!("Library/LaunchDaemons/{PLIST}")));
+    assert_eq!(*launchd.disabled.borrow(), [LABEL]);
+    assert!(root.marked());
     assert!(root.has("usr/local/bin/infraternal"));
     assert!(root.has("Library/Application Support/infraternal/state/key"));
-    assert!(!root.retired().exists(), "the empty retired folder stayed");
+
+    launchd.again(&[]);
+    let done = launchd
+        .run(&root, true)
+        .unwrap()
+        .expect("the rest was set aside");
+    assert_eq!(launchd.log(), ["disabled?", "stopped?", "stopped?"]);
+    assert_eq!(done.retired, root.retired_n(2));
+    assert_eq!(done.kept, [root.retired(), root.retired_n(2)]);
+    assert!(root.retired_n(2).join("agent/state/key").exists());
+    assert!(root.retired_n(2).join("command").exists());
+    assert!(!root.has("Library/Application Support/infraternal"));
+}
+
+/// A run that stops between two moves, as a crash would, leaves what moved set aside, and the
+/// next run goes on from what is on disk: the label it disabled is still disabled and marked,
+/// so it is accepted, and the rest goes into a new `retired-<n>`.
+#[test]
+fn a_run_stopped_between_moves_is_finished_by_the_next() {
+    let root = Root::installed();
+    let launchd = Launchd::new(&[]);
+    TEST_STOP_AFTER_PLIST.set(true);
+    let stopped = launchd.run(&root, true);
+    TEST_STOP_AFTER_PLIST.set(false);
+    assert!(matches!(stopped, Err(Refused::Failed(_))), "{stopped:?}");
+    assert!(root.retired().join("plist").exists());
+    assert!(root.has("Library/Application Support/infraternal/state/key"));
+    assert!(root.marked());
+
+    launchd.again(&[]);
+    let done = launchd.run(&root, true).unwrap().expect("finished");
+    assert_eq!(done.kept, [root.retired(), root.retired_n(2)]);
+    assert!(root.retired_n(2).join("agent/agent/key").exists());
+    assert!(!root.has("usr/local/bin/infraternal"));
+}
+
+/// A label launchd has disabled that no set aside marked is someone else's: nothing moves and
+/// launchd is not changed. The refusal names it with `launchctl enable` as the way on, and
+/// that step, run exactly as printed, lets the same set aside go on.
+#[test]
+fn a_label_disabled_by_someone_else_refuses_until_the_printed_step_enables_it() {
+    let root = Root::installed();
+    let launchd = Launchd::new(&[]);
+    launchd.disabled.borrow_mut().push(LABEL.to_owned());
+    let refused = launchd.run(&root, true);
+    let foreign = match refused {
+        Err(Refused::UnknownJob(foreign)) => foreign,
+        other => panic!("not refused: {other:?}"),
+    };
+    assert_eq!(foreign, Foreign::Disabled(LABEL.to_owned()));
+    assert_eq!(launchd.log(), ["disabled?"]);
+    assert!(!root.marked());
+    assert!(root.has(&format!("Library/LaunchDaemons/{PLIST}")));
+
+    let text = foreign_text(&foreign);
+    assert!(text.contains(LABEL), "{text}");
+    launchd.run_printed(printed_step(&text));
+    launchd.again(&[]);
+    launchd.run(&root, true).unwrap().expect("set aside");
+    assert!(root.retired().join("agent/state/key").exists());
+}
+
+/// Another infraternal label launchd has disabled, an old one included, is refused and named.
+/// The user-mode helper's label is `up`'s own and is left alone.
+#[test]
+fn another_disabled_infraternal_label_is_refused_and_named() {
+    let root = Root::installed();
+    let launchd = Launchd::new(&[]);
+    launchd
+        .disabled
+        .borrow_mut()
+        .extend([HELPER.to_owned(), "org.infraternal.mesh".to_owned()]);
+    let refused = launchd.run(&root, true);
+    let foreign = match refused {
+        Err(Refused::UnknownJob(foreign)) => foreign,
+        other => panic!("not refused: {other:?}"),
+    };
+    assert_eq!(
+        foreign,
+        Foreign::Disabled("org.infraternal.mesh".to_owned())
+    );
+    assert!(foreign_text(&foreign).contains("org.infraternal.mesh"));
+    assert!(root.has("Library/Application Support/infraternal/state/key"));
+}
+
+/// A property list of the old `org.infraternal` labels stays where it is and is named (#580
+/// moves those over), and nothing else moves. The user-mode helper's property list is left
+/// alone and doesn't stop the set aside.
+#[test]
+fn an_old_labels_property_list_is_named_and_never_moved() {
+    let root = Root::installed();
+    root.file(
+        "Library/LaunchDaemons/org.infraternal.mesh.plist",
+        b"<plist>old</plist>",
+    );
+    let launchd = Launchd::new(&[]);
+    let refused = launchd.run(&root, true);
+    let foreign = match refused {
+        Err(Refused::UnknownJob(foreign)) => foreign,
+        other => panic!("not refused: {other:?}"),
+    };
+    let old = root.path("Library/LaunchDaemons/org.infraternal.mesh.plist");
+    assert_eq!(foreign, Foreign::File(old.clone()));
+    let text = foreign_text(&foreign);
+    assert!(text.contains(&old.display().to_string()), "{text}");
+    assert!(text.contains("system/org.infraternal.mesh"), "{text}");
+    assert!(launchd.log().is_empty());
+    assert!(root.has(&format!("Library/LaunchDaemons/{PLIST}")));
+
+    std::fs::remove_file(&old).unwrap();
+    root.file(
+        &format!("Library/LaunchDaemons/{HELPER}.plist"),
+        b"<plist>helper</plist>",
+    );
+    Launchd::new(&[])
+        .run(&root, true)
+        .unwrap()
+        .expect("set aside");
+    assert!(root.has(&format!("Library/LaunchDaemons/{HELPER}.plist")));
 }
 
 /// A property list that isn't this build's is never moved, and nothing else is either.
@@ -316,7 +507,12 @@ fn a_property_list_up_did_not_write_is_never_moved() {
     )
     .unwrap();
     let launchd = Launchd::new(&[]);
-    assert!(matches!(launchd.run(&root, true), Err(Refused::UnknownJob)));
+    let refused = launchd.run(&root, true);
+    let path = match refused {
+        Err(Refused::UnknownJob(Foreign::File(path))) => path,
+        other => panic!("not refused: {other:?}"),
+    };
+    assert_eq!(path, root.path(&format!("Library/LaunchDaemons/{PLIST}")));
     assert!(launchd.log().is_empty());
     assert!(root.has("Library/Application Support/infraternal/state/key"));
 }

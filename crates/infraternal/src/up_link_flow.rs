@@ -292,40 +292,41 @@ fn recover_mac_join(start_over: bool) -> Result<(Recovered, InstallState), Failu
     Ok((recovered, install))
 }
 
-/// The Linux `set_aside` on a Mac (#876, Astra #901 r12 P2-5, r13, r14 on the Mac): set the
-/// system install no install journal records aside into the pending join, under the
-/// recovery's lifecycle lock (`hold`), with every proof `macos::set_aside` makes first.
-/// Those proofs are: trusted folders held open, the property list proven one `up` wrote,
-/// launchd blocked from loading the job and then shown it stopped, before the move and again
-/// after the property list moved. What goes aside is the whole install folder with its
-/// property list and command link (see that module for why). `up` then says where it went,
-/// on standard error, which the person sees and which a JSON result never mixes with.
+/// The Linux `set_aside` on a Mac (#876, Astra #901 r12 P2-5, r13, r14, r15 on the Mac): set
+/// the system install no install journal records aside into the pending join, under the
+/// recovery's lifecycle lock (`hold`), with every proof `macos::set_aside` makes first. It
+/// runs only in the root helper. Those proofs are: trusted folders held open, the property
+/// list proven one some build of `up` wrote, no other infraternal property list or disabled
+/// label `up` didn't make, launchd blocked from loading the job and then shown it stopped,
+/// before the move and again after the property list moved. What goes aside is the whole
+/// install folder with its property list and command link (see that module for why). It only
+/// goes forward. `up` then says where it went, on standard error, which the person sees and
+/// which a JSON result never mixes with.
 ///
 /// # Errors
 /// [`Failure::Link`] with [`AgentRunning`](crate::up_link::LinkRefusal::AgentRunning)
-/// (launchd shows the job loaded or running; what moved is put back and launchd is left as
-/// it was), [`AgentInstalled`](crate::up_link::LinkRefusal::AgentInstalled) (install files
-/// and no `with_files`), or [`UnknownAgentUnit`](crate::up_link::LinkRefusal::UnknownAgentUnit)
-/// (a property list `up` didn't write, never moved); [`Failure::LocalState`] for anything
-/// else.
+/// (launchd shows the job loaded or running before anything moved; launchd is left as it
+/// was), [`AgentStarted`](crate::up_link::LinkRefusal::AgentStarted) (it started after the
+/// property list moved; that stays set aside, the rest waits for a rerun),
+/// [`AgentInstalled`](crate::up_link::LinkRefusal::AgentInstalled) (install files and no
+/// `with_files`), or [`UnknownAgentUnit`](crate::up_link::LinkRefusal::UnknownAgentUnit)
+/// (a property list or disabled label `up` didn't make, named and never changed);
+/// [`Failure::LocalState`] for anything else.
 #[cfg(target_os = "macos")]
 fn set_aside_mac(with_files: bool, hold: &super::macos::RecoveryHold) -> Result<(), Failure> {
-    use super::macos::set_aside::{Job, Refused, set_aside};
+    use super::macos::set_aside::{Job, Refused, foreign_text, set_aside};
     use crate::up_link::LinkRefusal;
-    use infraternal_plugin_mesh::macos_service;
-    let plist = Path::new(macos_service::PLIST)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or(Failure::LocalState)?;
+    use infraternal_plugin_mesh::{macos_service, macos_user_mode};
     let done = set_aside(
         Path::new("/"),
         0,
-        plist,
         macos_service::MACHINE_BINARY,
         macos_service::is_written_machine_plist,
         with_files,
         &mut Job {
-            disabled: &mut || hold.service_disabled(),
+            label: macos_service::LABEL,
+            leave: &[macos_user_mode::HELPER_LABEL],
+            disabled: &mut || hold.disabled_labels(),
             block: &mut || hold.block_restarts(),
             stopped: &mut super::macos::agent_job_stopped,
             allow: &mut || hold.allow_restarts(),
@@ -334,12 +335,26 @@ fn set_aside_mac(with_files: bool, hold: &super::macos::RecoveryHold) -> Result<
     match done {
         Ok(Some(done)) => {
             eprintln!("{}", set_aside_text(&done.retired));
+            if let Some(text) = kept_text(&done.kept, &done.retired) {
+                eprintln!("{text}");
+            }
             Ok(())
         }
         Ok(None) => Ok(()),
         Err(Refused::Running) => Err(Failure::Link(LinkRefusal::AgentRunning)),
+        Err(Refused::Started(retired)) => {
+            eprintln!(
+                "infraternal up: The old agent's property list is set aside at {}.",
+                retired.display()
+            );
+            Err(Failure::Link(LinkRefusal::AgentStarted))
+        }
         Err(Refused::Installed) => Err(Failure::Link(LinkRefusal::AgentInstalled)),
-        Err(Refused::UnknownJob) => Err(Failure::Link(LinkRefusal::UnknownAgentUnit)),
+        Err(Refused::UnknownJob(foreign)) => {
+            // The exact file or label, and its own way on (Astra #901 r15 P2-6).
+            eprintln!("{}", foreign_text(&foreign));
+            Err(Failure::Link(LinkRefusal::UnknownAgentUnit))
+        }
         Err(Refused::Failed(error)) => {
             eprintln!("infraternal up: {error}");
             Err(Failure::LocalState)

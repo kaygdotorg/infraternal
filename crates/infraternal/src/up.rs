@@ -513,12 +513,18 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
             "This device has an infraternal-agent.service file that infraternal up didn't write, so up won't move it.",
             MANUAL_STEPS_NEXT,
         ),
-        // The label and path are `macos_service::LABEL` and `PLIST`; a Mac test checks they
-        // agree (#876).
+        // The file or label is named above with its own step (`macos::set_aside::foreign_text`):
+        // a property list, or a label someone else disabled (#876, Astra #901 r15 P2-6).
         #[cfg(target_os = "macos")]
         LinkRefusal::UnknownAgentUnit => (
-            "This device has a launchd job at /Library/LaunchDaemons/kayg.infraternal.mesh.plist that infraternal up didn't write, so up won't move it.",
-            "Stop it with sudo launchctl bootout system/kayg.infraternal.mesh and remove that file, then run this again.",
+            "This device has a launchd job or setting for infraternal that infraternal up didn't make, so up won't change it. It is named above.",
+            "Keep it, take the step named above, then run this again.",
+        ),
+        // The label is `macos_service::LABEL`; a Mac test checks the two agree (#876).
+        #[cfg(target_os = "macos")]
+        LinkRefusal::AgentStarted => (
+            "The infraternal agent's launchd job started while up was setting it aside. Its property list is already set aside (named above), so it won't load again at boot, but it keeps running until it is stopped.",
+            "Stop it with sudo launchctl bootout system/kayg.infraternal.mesh, then run this again to finish.",
         ),
         // The label is `macos_service::LABEL`; a Mac test checks the two agree (#876).
         #[cfg(target_os = "macos")]

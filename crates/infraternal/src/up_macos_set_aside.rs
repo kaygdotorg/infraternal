@@ -1,8 +1,10 @@
 //! Setting aside a Mac's system install that no install journal records (#876; Astra #901
-//! r12 P2-5, r13 and r14 on the Mac). This is the Mac's side of `up --start-over` and
-//! `up --system --set-aside-foreign`. The folder work is the same as on Linux and uses the
-//! shared pinned-folder code (`up::pinned`). Only the launchd steps and the proof that a
-//! file is `up`'s own are the Mac's.
+//! r12 P2-5, r13, r14 and r15 on the Mac). This is the Mac's side of `up --system
+//! --start-over` and `up --system --set-aside-foreign`. It runs only inside the root helper
+//! that `up` started with its one sudo, after the helper checked it is the program `up` was
+//! started from. The folder work is the same as on Linux and uses the shared pinned-folder
+//! code (`up::pinned`). Only the launchd steps and the proof that a file is `up`'s own are the
+//! Mac's.
 //!
 //! What goes aside is the whole install folder, `/Library/Application Support/infraternal`,
 //! together with its launchd property list and the command link. It is not just the agent
@@ -25,19 +27,29 @@
 //!    - The install folder is a real folder of root's that no one else may change, on the
 //!      pending join's volume, and it is the folder that was inspected (same device and inode).
 //!    - The property list is a regular file of root's with one link, and its bytes are
-//!      exactly the ones some build of `up` wrote (`macos_service::is_written_machine_plist`).
-//!      Any other property list is never moved ([`Refused::UnknownJob`]).
+//!      exactly the ones some build of `up` wrote (`macos_service::is_written_machine_plist`,
+//!      which lists every one with its commit). Any other property list is never moved.
+//!    - No other launchd property list for infraternal is in `/Library/LaunchDaemons`, except
+//!      the ones `up` leaves alone (the user-mode helper's). A property list of the old
+//!      `org.infraternal` labels stays where it is and is named: moving those over is #580's.
 //!    - The command link moves only while it points at the install's program.
-//! 3. **Nothing runs, and nothing can start.** The label's override is read first. Unless it
-//!    is already disabled, launchd is told to disable it, so it will neither load nor start
-//!    the job. Only then must launchd show the job not loaded, not running and with no
-//!    process. A job that loaded or started before the block is caught by that check. After
-//!    the block, a job that is not loaded cannot be started: kickstart needs a loaded job,
-//!    and launchd refuses to load a disabled one.
+//!
+//!    Anything else is refused and named ([`Refused::UnknownJob`]), and the person keeps it.
+//! 3. **Nothing runs, and nothing can start.** launchd's disabled labels are read first. A
+//!    disabled infraternal label is accepted only when it is this job's and this set aside's
+//!    own marker in the pending join ([`DISABLED_MARK`]) says `up` disabled it. Any other is
+//!    refused and named, with `launchctl enable` as the way on. Unless the job's label is
+//!    already disabled, the marker is written and synced, and only then is launchd told to
+//!    disable the label, so it will neither load nor start the job. Then launchd must show the
+//!    job not loaded, not running and with no process. A job that loaded or started before
+//!    the block is caught by that check. After the block, a job that is not loaded cannot be
+//!    started: kickstart needs a loaded job, and launchd refuses to load a disabled one. A
+//!    refusal here, before anything moved, enables the label again and removes the marker,
+//!    but only when this run disabled it.
 //! 4. **Nothing started while the property list moved.** The property list moves first, and
-//!    launchd must show the job stopped once more. If it does not, the property list goes
-//!    back where it was, the label is enabled again (only if this set aside disabled it) and
-//!    nothing else moves.
+//!    launchd must show the job stopped once more. If it does not, nothing else moves and the
+//!    set aside ends with [`Refused::Started`]: the property list stays set aside, so the job
+//!    won't load at boot, but it keeps running until it is stopped.
 //!
 //! Only then do the command link and, last, the install folder move. The install folder holds
 //! the agent's keys, any Secrets and the node's mesh key. Each move checks before and after
@@ -45,13 +57,19 @@
 //! volume than the pending join is copied in, the copy and its folder are synced, the original
 //! is checked again, and only then is its name removed. A folder never crosses volumes.
 //!
+//! A set aside only goes forward, never back (Astra #901 r15 P1-2). Each step is one move into
+//! a fresh `retired-<n>` and a sync. A run that stops part way, by a refusal or a crash, leaves
+//! what moved in its `retired-<n>`, and the next run goes on from what is left on disk: the
+//! label it disabled is still disabled and still marked, so it is accepted. A finished set
+//! aside names every `retired-<n>` that holds anything.
+//!
 //! After a set aside the label stays disabled, and no property list is left to load. The next
 //! install enables the label before it loads its own job.
 //!
 //! The running program may be inside the install folder, for example when `up` was started
 //! from the installed command. Because the install folder only ever moves by rename, the
-//! program keeps its file. `up` reads its new place from a handle it opened at start
-//! ([`held_path`]) and starts the root helper from there.
+//! program keeps its file. The root helper installs that very file from its new place
+//! ([`held_path`]).
 
 use std::fs::File;
 use std::io;
@@ -83,30 +101,55 @@ const LOCAL_BIN: &str = "usr/local/bin";
 const COMMAND: &str = "infraternal";
 /// The largest property list read for the ownership proof; `up`'s own are under 2 KiB.
 const PLIST_LIMIT: i64 = 64 * 1024;
+/// The marker in the pending join that says a set aside disabled the job's label (step 3 of
+/// the module docs). It is written and synced before launchd is told to disable the label, so
+/// a label disabled without it was disabled by someone else, and a rerun after a crash knows
+/// the disabled label is its own. The pending join's removal takes it with it.
+pub(in crate::up) const DISABLED_MARK: &str = "launchd-disabled";
+/// The beginnings of every launchd label any build of infraternal used: today's, and the old
+/// one (#580).
+const LABEL_ROOTS: [&str; 2] = ["kayg.infraternal.", "org.infraternal."];
 
 /// What a set aside moved, for `up` to say where it went.
 #[derive(Debug)]
 pub(in crate::up) struct SetAside {
     /// The new `retired-<n>` folder in the pending join.
     pub(in crate::up) retired: PathBuf,
+    /// Every `retired-<n>` in the pending join that holds anything, `retired` among them, in
+    /// order: an earlier run that stopped part way left the others.
+    pub(in crate::up) kept: Vec<PathBuf>,
     /// Whether any install file went too: the program folder or ownership receipt inside the
     /// install folder, the property list, or the command link.
     pub(in crate::up) files: bool,
 }
 
-/// Why a set aside did not happen. Except for [`Refused::Failed`], nothing moved, or what
-/// moved was put back.
+/// Something launchd would act on for infraternal that `up` didn't write, so a set aside never
+/// moves or changes it.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::up) enum Foreign {
+    /// A property list in `/Library/LaunchDaemons`: this job's with other bytes than `up`
+    /// writes, or another infraternal label's.
+    File(PathBuf),
+    /// A label launchd has disabled that no set aside marked as its own.
+    Disabled(String),
+}
+
+/// Why a set aside did not finish. A set aside only goes forward: what moved before the
+/// refusal stays in its `retired-<n>`, and the next run goes on from there.
 #[derive(Debug)]
 pub(in crate::up) enum Refused {
-    /// launchd shows the job loaded or running, before the move or after the property list
-    /// moved (`LinkRefusal::AgentRunning`).
+    /// launchd shows the job loaded or running before anything moved
+    /// (`LinkRefusal::AgentRunning`).
     Running,
+    /// launchd showed the job loaded or running again after its property list moved into this
+    /// `retired-<n>` (`LinkRefusal::AgentStarted`). Nothing else moved.
+    Started(PathBuf),
     /// Install files are there and only the agent's data may move (`--start-over`;
     /// `LinkRefusal::AgentInstalled`).
     Installed,
-    /// The property list is not one `up` wrote, so it is never moved
-    /// (`LinkRefusal::UnknownAgentUnit`).
-    UnknownJob,
+    /// launchd has something for infraternal that `up` didn't write
+    /// (`LinkRefusal::UnknownAgentUnit`). Nothing moved.
+    UnknownJob(Foreign),
     /// Anything else, with what went wrong. What moved before it stays in `retired-<n>`.
     Failed(io::Error),
 }
@@ -123,17 +166,23 @@ impl From<Errno> for Refused {
     }
 }
 
-/// The launchd steps of a set aside. They are passed in so tests can run [`set_aside`]
-/// without root or launchd. In production they are the recovery hold's lifecycle lock
+/// The launchd side of a set aside. It is passed in so tests can run [`set_aside`] without
+/// root or launchd. In production these are the recovery hold's lifecycle lock
 /// (`RecoveryHold`) and `macos::agent_job_stopped`.
 pub(in crate::up) struct Job<'a> {
-    /// Whether the label is disabled now (`MachineLock::service_disabled`).
-    pub(in crate::up) disabled: &'a mut dyn FnMut() -> io::Result<bool>,
+    /// The job's label (`macos_service::LABEL`); its property list is `<label>.plist`.
+    pub(in crate::up) label: &'a str,
+    /// Other infraternal labels `up` writes and a set aside leaves alone: the user-mode
+    /// helper's (`macos_user_mode::HELPER_LABEL`).
+    pub(in crate::up) leave: &'a [&'a str],
+    /// Every label launchd has disabled now (`MachineLock::disabled_labels`).
+    pub(in crate::up) disabled: &'a mut dyn FnMut() -> io::Result<Vec<String>>,
     /// Keep launchd from loading or starting the job (`MachineLock::disable_service`).
     pub(in crate::up) block: &'a mut dyn FnMut() -> io::Result<()>,
     /// Whether launchd shows the job not loaded, not running and with no process.
     pub(in crate::up) stopped: &'a mut dyn FnMut() -> io::Result<bool>,
-    /// Undo `block` when the set aside is refused (`MachineLock::enable_service`).
+    /// Undo `block` when the set aside is refused before anything moved
+    /// (`MachineLock::enable_service`).
     pub(in crate::up) allow: &'a mut dyn FnMut() -> io::Result<()>,
 }
 
@@ -150,6 +199,40 @@ struct Entry<'a> {
     kind: Kind,
     /// Its device and inode when checked.
     identity: (u64, u64),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests on this thread stop a set aside right after its property list moved and launchd
+    /// showed the job stopped, as a crash there would, to check that the next run finishes.
+    pub(in crate::up) static TEST_STOP_AFTER_PLIST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// What `up` prints about `foreign` before its refusal: the exact file or label, and the one
+/// step that lets a set aside go on while the person keeps what is theirs (Astra #901 r15
+/// P2-6). For a disabled label that step is `launchctl enable`, which a test runs as printed.
+pub(in crate::up) fn foreign_text(foreign: &Foreign) -> String {
+    match foreign {
+        Foreign::File(path) => {
+            let label = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or_default();
+            format!(
+                "infraternal up: {} wasn't written by infraternal up, so up won't move it. Keep it. If its job is no longer needed, run sudo launchctl bootout system/{label} and move the file to a folder you keep, then run this again.",
+                path.display()
+            )
+        }
+        Foreign::Disabled(label) => format!(
+            "infraternal up: launchd has {label} disabled, and infraternal up didn't disable it, so up won't change it. If it should load again, run sudo launchctl enable system/{label}, then run this again."
+        ),
+    }
+}
+
+/// Whether `label` is one any build of infraternal used ([`LABEL_ROOTS`]).
+fn infraternal_label(label: &str) -> bool {
+    LABEL_ROOTS.iter().any(|root| label.starts_with(root))
 }
 
 /// Whether the property list `stat`, named `name` in `daemons`, is `up`'s own: a regular
@@ -185,6 +268,23 @@ fn plist_is_ours(
         .take(PLIST_LIMIT.unsigned_abs())
         .read_to_end(&mut contents)?;
     Ok(ours(&contents))
+}
+
+/// The first property list in `daemons` for an infraternal label other than `plist` and the
+/// ones named in `leave`, as its path: one `up` didn't write, or one of the old labels
+/// (#580). A set aside never moves those, so it refuses while one is there.
+fn other_plist(daemons: &Folder, plist: &str, leave: &[&str]) -> io::Result<Option<PathBuf>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(&daemons.path)? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let label = name.strip_suffix(".plist").unwrap_or(name);
+        if name != plist && infraternal_label(label) && !leave.contains(&label) {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names.first().map(|name| daemons.path.join(name)))
 }
 
 /// The command link's folder, `/usr/local/bin`, as a trusted [`Folder`], or `None` when it is
@@ -226,10 +326,43 @@ fn command_folder(root: &Folder, owner: u32) -> io::Result<Option<Folder>> {
     }
 }
 
+/// Write [`DISABLED_MARK`] into `join` and sync it, before the label is disabled.
+fn mark_disabled(join: &Folder) -> io::Result<()> {
+    let mark = openat(
+        &join.fd,
+        DISABLED_MARK,
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )?;
+    fsync(&mark)?;
+    fsync(&join.fd)?;
+    Ok(())
+}
+
+/// Every `retired-<n>` folder in `join` that holds anything, in order of `n`; one a run made
+/// but put nothing in keeps nothing, so it isn't named.
+fn kept(join: &Folder) -> io::Result<Vec<PathBuf>> {
+    let mut kept = Vec::new();
+    for entry in std::fs::read_dir(&join.path)? {
+        let name = entry?.file_name();
+        let number = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(pinned::RETIRED_PREFIX))
+            .and_then(|number| number.parse::<u32>().ok());
+        let path = join.path.join(name);
+        if let Some(number) = number
+            && std::fs::read_dir(&path)?.next().is_some()
+        {
+            kept.push((number, path));
+        }
+    }
+    kept.sort();
+    Ok(kept.into_iter().map(|(_, path)| path).collect())
+}
+
 /// Set aside the install that no install journal records under `root` (see the module docs).
-/// `plist` is the property list's name in `/Library/LaunchDaemons`, `program` the install's
-/// program (the command link's only accepted target), and `ours` the proof that a property
-/// list's bytes are ones `up` wrote.
+/// `program` is the install's program (the command link's only accepted target), and `ours`
+/// the proof that a property list's bytes are ones `up` wrote.
 ///
 /// With `with_files` (`--set-aside-foreign`), the install files go with the agent's data.
 /// Without it (`--start-over`), any of them refuses ([`Refused::Installed`]). Returns `None`
@@ -241,12 +374,13 @@ fn command_folder(root: &Folder, owner: u32) -> io::Result<Option<Folder>> {
 pub(in crate::up) fn set_aside(
     root: &Path,
     owner: u32,
-    plist: &str,
     program: &str,
     ours: fn(&[u8]) -> bool,
     with_files: bool,
     job: &mut Job<'_>,
 ) -> Result<Option<SetAside>, Refused> {
+    let plist = format!("{}.plist", job.label);
+    let plist = plist.as_str();
     // Step 1: every folder is checked and held.
     let root_folder = open_root(root, owner)?;
     let Some(app_support) = walk(&root_folder, APP_SUPPORT, owner)? else {
@@ -280,19 +414,22 @@ pub(in crate::up) fn set_aside(
         files |= stat_at(&base, name)?.is_some();
     }
     let mut entries = Vec::new();
-    if let Some(daemons) = &daemons
-        && let Some(stat) = stat_at(daemons, plist)?
-    {
-        if !plist_is_ours(daemons, plist, &stat, owner, ours)? {
-            return Err(Refused::UnknownJob);
+    if let Some(daemons) = &daemons {
+        if let Some(other) = other_plist(daemons, plist, job.leave)? {
+            return Err(Refused::UnknownJob(Foreign::File(other)));
         }
-        entries.push(Entry {
-            folder: daemons,
-            name: plist,
-            kept_as: "plist",
-            kind: Kind::File,
-            identity: identity(&stat),
-        });
+        if let Some(stat) = stat_at(daemons, plist)? {
+            if !plist_is_ours(daemons, plist, &stat, owner, ours)? {
+                return Err(Refused::UnknownJob(Foreign::File(daemons.path.join(plist))));
+            }
+            entries.push(Entry {
+                folder: daemons,
+                name: plist,
+                kept_as: "plist",
+                kind: Kind::File,
+                identity: identity(&stat),
+            });
+        }
     }
     if let Some(local_bin) = &local_bin
         && let Some(stat) = stat_at(local_bin, COMMAND)?
@@ -312,16 +449,37 @@ pub(in crate::up) fn set_aside(
         return Err(Refused::Installed);
     }
 
-    // Step 3: restarts are blocked, then the job must show stopped.
-    let was_disabled = (job.disabled)()?;
+    // Step 3: only disabled labels this set aside marked, then restarts blocked, then the job
+    // must show stopped.
+    let disabled = (job.disabled)()?;
+    if let Some(other) = disabled.iter().find(|label| {
+        *label != job.label && infraternal_label(label) && !job.leave.contains(&label.as_str())
+    }) {
+        return Err(Refused::UnknownJob(Foreign::Disabled(other.clone())));
+    }
+    let marked = stat_at(&join, DISABLED_MARK)?.is_some();
+    let was_disabled = disabled.iter().any(|label| label == job.label);
+    if was_disabled && !marked {
+        return Err(Refused::UnknownJob(Foreign::Disabled(job.label.to_owned())));
+    }
     if !was_disabled {
+        if !marked {
+            mark_disabled(&join)?;
+        }
         (job.block)()?;
     }
+    // Before anything moved, a refusal leaves launchd as it found it: the label is enabled
+    // again, and its marker removed, only when this run disabled it.
     let refuse = |job: &mut Job<'_>, refused: Refused| -> Refused {
         if was_disabled {
             return refused;
         }
-        match (job.allow)() {
+        let undone = (job.allow)().and_then(|()| {
+            unlinkat(&join.fd, DISABLED_MARK, UnlinkatFlags::NoRemoveDir)?;
+            fsync(&join.fd)?;
+            Ok(())
+        });
+        match undone {
             Ok(()) => refused,
             Err(error) => Refused::Failed(error),
         }
@@ -332,18 +490,30 @@ pub(in crate::up) fn set_aside(
         Err(error) => return Err(refuse(job, Refused::Failed(error))),
     }
 
-    // Step 4: the property list first, then launchd must still show the job stopped.
+    // Step 4: the property list first, then launchd must still show the job stopped. From
+    // here on nothing goes back.
     let retired = match make_retired(&join, owner) {
         Ok(retired) => retired,
         Err(error) => return Err(refuse(job, error.into())),
     };
     let (first, rest): (Vec<&Entry>, Vec<&Entry>) =
         entries.iter().partition(|entry| entry.kept_as == "plist");
-    let mut moved = Vec::new();
-    let held = take_plist(&first, &retired, &mut moved, job);
-    if let Err(refused) = held {
-        put_back(&moved, &retired, &join)?;
-        return Err(refuse(job, refused));
+    for entry in &first {
+        move_entry(
+            entry.folder,
+            entry.name,
+            &retired,
+            entry.kept_as,
+            entry.kind,
+            entry.identity,
+        )?;
+    }
+    if !(job.stopped)()? {
+        return Err(Refused::Started(retired.path));
+    }
+    #[cfg(test)]
+    if TEST_STOP_AFTER_PLIST.get() {
+        return Err(io::Error::other("stopped after the property list, for a test").into());
     }
 
     // The command link, then the install folder with the keys, last.
@@ -365,7 +535,9 @@ pub(in crate::up) fn set_aside(
         Kind::Folder,
         base_identity,
     )?;
-    // Whatever modes it had, the kept folder is root's alone (Astra #901 r13 P1).
+    // Whatever modes it had, the kept folder is root's alone (Astra #901 r13 P1). That is also
+    // why only root can reach the program in it, which the root helper may still install from
+    // (`held_path`): `retired-<n>` is root's and 0700.
     let agent = openat(&retired.fd, "agent", pinned::folder_flags(), Mode::empty())?;
     fchown(
         &agent,
@@ -378,63 +550,20 @@ pub(in crate::up) fn set_aside(
     fsync(&join.fd)?;
     fsync(&app_support.fd)?;
     Ok(Some(SetAside {
+        kept: kept(&join)?,
         retired: retired.path,
         files,
     }))
 }
 
-/// Step 4 of the module docs: move the property list (`first`) into `retired`, recording it in
-/// `moved`, and show the job stopped again. A refusal leaves in `moved` what the caller must
-/// put back.
-fn take_plist<'a, 'b>(
-    first: &[&'b Entry<'a>],
-    retired: &Folder,
-    moved: &mut Vec<(&'b Entry<'a>, (u64, u64))>,
-    job: &mut Job<'_>,
-) -> Result<(), Refused> {
-    for entry in first {
-        let identity = move_entry(
-            entry.folder,
-            entry.name,
-            retired,
-            entry.kept_as,
-            entry.kind,
-            entry.identity,
-        )?;
-        moved.push((*entry, identity));
-    }
-    if (job.stopped)()? {
-        Ok(())
-    } else {
-        Err(Refused::Running)
-    }
-}
-
-/// Put what [`take_plist`] moved back where it was, then remove the empty `retired` folder
-/// from `join`. Removing it only ever removes an empty folder.
-fn put_back(moved: &[(&Entry, (u64, u64))], retired: &Folder, join: &Folder) -> io::Result<()> {
-    for (entry, identity) in moved.iter().rev() {
-        move_entry(
-            retired,
-            entry.kept_as,
-            entry.folder,
-            entry.name,
-            entry.kind,
-            *identity,
-        )?;
-    }
-    if let Some(name) = retired.path.file_name() {
-        unlinkat(&join.fd, name, UnlinkatFlags::RemoveDir)?;
-        fsync(&join.fd)?;
-    }
-    Ok(())
-}
-
-/// Where the file open as `file` is now (Astra #901 r14 P2-3 on the Mac).
+/// Where the file open as `file` is now: the root helper's install source on a Mac (#876;
+/// Astra #901 r14 P2-3, r15 P1-3).
 ///
-/// `up` opens its own program when it starts. After a set aside has moved the install folder,
-/// this names the program's new place, so the root helper `up` starts is still this build.
-/// The kernel answers from the open file (`F_GETPATH`). The answer counts only while that
+/// The root helper holds its own program open from its first check (`up::own_image`). When
+/// `up` was started from the installed program, a set aside has since moved that file into a
+/// `retired-<n>`, and this names its new place, so the helper installs this very build. It
+/// only copies from there, never runs it. Only root can reach that place: `retired-<n>` and
+/// the folder in it are root's and 0700. The kernel answers from the open file (`F_GETPATH`). The answer counts only while that
 /// path holds the same file (device and inode): a path that now names another file, or none,
 /// is an error, never a guess.
 ///

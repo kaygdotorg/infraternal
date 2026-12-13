@@ -127,20 +127,22 @@ impl MachineLock {
         launchctl_checked(&["enable".into(), format!("system/{LABEL}")])
     }
 
-    /// Whether launchd has this build's job disabled now, as `launchctl print-disabled system`
-    /// shows it. A set aside asks before it blocks restarts, so a refused one enables the
-    /// label again only when it was the one that disabled it: a job someone switched off stays
-    /// off (#876, Astra #901 r14 P1 on the Mac).
+    /// Every label launchd has disabled in the system domain now, as `launchctl print-disabled
+    /// system` shows it. A set aside reads them before it blocks restarts: it accepts this
+    /// build's label disabled only when its own marker says it disabled it, refuses any other
+    /// infraternal label it finds there, and enables the label again after a refusal only when
+    /// it was the one that disabled it, so a job someone switched off stays off (#876, Astra
+    /// #901 r14 P1 and r15 on the Mac).
     ///
     /// # Errors
     /// A failed launchd operation, or an answer that can't be read.
-    pub fn service_disabled(&self) -> io::Result<bool> {
+    pub fn disabled_labels(&self) -> io::Result<Vec<String>> {
         require_root()?;
         let output = launchctl(&["print-disabled".into(), "system".into()])?;
         checked_launchctl(&output)?;
         let text = std::str::from_utf8(&output.stdout)
             .map_err(|_| io::Error::other("launchctl print-disabled answered in no text"))?;
-        Ok(disabled_in(text, LABEL))
+        Ok(disabled_in(text))
     }
 
     /// Open the lifecycle lock file, checking every folder on the way, without locking it.
@@ -803,17 +805,17 @@ fn status_of(daemon: Daemon) -> io::Result<Status> {
     })
 }
 
-/// Whether `launchctl print-disabled` output `text` lists `label` as disabled. Each entry is a
-/// line `"<label>" => disabled` (or `=> true` on older systems); a label not listed has no
-/// override and is enabled.
-fn disabled_in(text: &str, label: &str) -> bool {
-    let quoted = format!("\"{label}\"");
-    text.lines().any(|line| {
-        line.trim()
-            .strip_prefix(quoted.as_str())
-            .and_then(|rest| rest.trim_start().strip_prefix("=>"))
-            .is_some_and(|value| matches!(value.trim(), "disabled" | "true"))
-    })
+/// The labels `launchctl print-disabled` output `text` lists as disabled. Each entry is a line
+/// `"<label>" => disabled` (or `=> true` on older systems); a label not listed has no override
+/// and is enabled, as is one listed `=> enabled` (or `=> false`).
+fn disabled_in(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| {
+            let (label, rest) = line.trim().strip_prefix('"')?.split_once('"')?;
+            let value = rest.trim_start().strip_prefix("=>")?.trim();
+            matches!(value, "disabled" | "true").then(|| label.to_owned())
+        })
+        .collect()
 }
 
 /// Run the launchd request to completion before a foreground install can roll it back.
@@ -1111,21 +1113,18 @@ mod tests {
     }
     use std::{os::unix::process::ExitStatusExt, process::Output};
 
-    /// Only this label's own entry counts, in both forms launchd prints, and an unlisted label
-    /// is enabled.
+    /// Every label listed disabled counts, whole and in both forms launchd prints; one listed
+    /// enabled, or not listed at all, is enabled.
     #[test]
-    fn print_disabled_is_read_for_this_label_only() {
-        let text = "disabled services = {\n\t\"com.example.other\" => disabled\n\t\"kayg.infraternal.mesh\" => enabled\n}\n";
-        assert!(!super::disabled_in(text, "kayg.infraternal.mesh"));
-        assert!(super::disabled_in(text, "com.example.other"));
-        let older = "disabled services = {\n\t\"kayg.infraternal.mesh\" => true\n}\n";
-        assert!(super::disabled_in(older, "kayg.infraternal.mesh"));
-        let prefix = "disabled services = {\n\t\"kayg.infraternal.mesh.extra\" => disabled\n}\n";
-        assert!(!super::disabled_in(prefix, "kayg.infraternal.mesh"));
-        assert!(!super::disabled_in(
-            "disabled services = {\n}\n",
-            "kayg.infraternal.mesh"
-        ));
+    fn print_disabled_lists_every_disabled_label() {
+        let text = "disabled services = {\n\t\"com.example.other\" => disabled\n\t\"kayg.infraternal.mesh\" => enabled\n\t\"kayg.infraternal.mesh.extra\" => disabled\n}\n";
+        assert_eq!(
+            super::disabled_in(text),
+            ["com.example.other", "kayg.infraternal.mesh.extra"]
+        );
+        let older = "disabled services = {\n\t\"kayg.infraternal.mesh\" => true\n\t\"org.infraternal.mesh\" => false\n}\n";
+        assert_eq!(super::disabled_in(older), ["kayg.infraternal.mesh"]);
+        assert!(super::disabled_in("disabled services = {\n}\n").is_empty());
     }
 
     /// A non-zero `launchctl` exit status must be reported as an I/O error.
