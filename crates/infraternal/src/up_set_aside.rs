@@ -62,8 +62,8 @@ use nix::unistd::{fchown, fsync};
 
 use super::{SERVICE_BINARY, SERVICE_NAME};
 use crate::up::pinned::{
-    Folder, Kind, folder_flags, is, link_points_at, make_retired, move_entry, open_folder,
-    open_root, stat_at, untrusted, walk,
+    Folder, Kind, folder_flags, identity, is, link_points_at, make_retired, move_entry,
+    open_folder, open_join, open_root, stat_at, untrusted, walk,
 };
 
 /// The install's shared data folder, under the root.
@@ -180,24 +180,6 @@ fn make_base(root: &Folder, owner: u32) -> io::Result<Folder> {
     Ok(base)
 }
 
-/// The pending join folder in `base`, made 0700 when missing, and checked to be private.
-fn open_join(base: &Folder, owner: u32, create: bool) -> io::Result<Option<Folder>> {
-    if create {
-        match mkdirat(&base.fd, JOIN, Mode::from_bits_truncate(0o700)) {
-            Ok(()) => fsync(&base.fd)?,
-            Err(Errno::EEXIST) => {}
-            Err(errno) => return Err(errno.into()),
-        }
-    }
-    let Some(join) = open_folder(base, JOIN, owner)? else {
-        return Ok(None);
-    };
-    if fstat(&join.fd)?.st_mode & 0o077 != 0 {
-        return Err(untrusted(&join.path));
-    }
-    Ok(Some(join))
-}
-
 /// Check the folders a recovery or a set aside works in before it reads anything there (Astra
 /// #901 r14 P1-2): every folder from `root` down to the install's data folder, and the
 /// pending join when there is one (see the module docs). Nothing missing is an error; a link,
@@ -208,7 +190,7 @@ fn open_join(base: &Folder, owner: u32, create: bool) -> io::Result<Option<Folde
 pub(in crate::up) fn trusted_folders(root: &Path, owner: u32) -> io::Result<()> {
     let root = open_root(root, owner)?;
     if let Some(base) = walk(&root, BASE, owner)? {
-        open_join(&base, owner, false)?;
+        open_join(&base, JOIN, owner, false)?;
     }
     Ok(())
 }
@@ -358,7 +340,7 @@ fn unit_not_ours(
         OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
         Mode::empty(),
     )?;
-    if crate::up::pinned::identity(&fstat(&fd)?) != crate::up::pinned::identity(stat) {
+    if identity(&fstat(&fd)?) != identity(stat) {
         return Ok(Some(published));
     }
     let mut bytes = Vec::new();
@@ -436,7 +418,9 @@ fn inventory(
         };
         let trusted = match kind {
             Kind::Folder => {
-                is(&stat, libc::S_IFDIR) && stat.st_mode & 0o022 == 0 && stat.st_dev == join_device
+                is(&stat, libc::S_IFDIR)
+                    && stat.st_mode & 0o022 == 0
+                    && identity(&stat).0 == join_device
             }
             Kind::File => is(&stat, libc::S_IFREG) && stat.st_nlink == 1,
             Kind::Link => false,
@@ -449,7 +433,7 @@ fn inventory(
             name,
             kept_as: name,
             kind,
-            identity: (stat.st_dev, stat.st_ino),
+            identity: identity(&stat),
         });
     }
     entries.extend(outside_entries(
@@ -485,7 +469,7 @@ fn outside_entries(
             name: SERVICE_NAME,
             kept_as: "unit",
             kind: Kind::File,
-            identity: (stat.st_dev, stat.st_ino),
+            identity: identity(&stat),
         });
     }
     if let Some(wants) = wants
@@ -508,7 +492,7 @@ fn outside_entries(
             name: SERVICE_NAME,
             kept_as: "wants",
             kind: Kind::Link,
-            identity: (stat.st_dev, stat.st_ino),
+            identity: identity(&stat),
         });
     }
     if let Some(local_bin) = local_bin
@@ -521,7 +505,7 @@ fn outside_entries(
             name: "infraternal",
             kept_as: "command",
             kind: Kind::Link,
-            identity: (stat.st_dev, stat.st_ino),
+            identity: identity(&stat),
         });
     }
     Ok(entries)
@@ -651,7 +635,8 @@ pub(in crate::up) fn set_aside(
             make_base(&root_folder, owner)?
         }
     };
-    let join = open_join(&base, owner, true)?.ok_or_else(|| untrusted(&base.path.join(JOIN)))?;
+    let join =
+        open_join(&base, JOIN, owner, true)?.ok_or_else(|| untrusted(&base.path.join(JOIN)))?;
     let folders = Folders {
         base,
         join,

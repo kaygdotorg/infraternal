@@ -34,11 +34,41 @@ pub(in crate::up) fn identity(stat: &FileStat) -> (u64, u64) {
     (stat.st_dev, stat.st_ino)
 }
 
-/// The device and inode of `stat`, the identity a move checks (macOS: the device number is
-/// signed, and only its bits matter).
+/// The device and inode of `stat`, the identity a move checks. On macOS the device number is
+/// a signed 32-bit value; it is widened with its sign, as the standard library's
+/// `MetadataExt::dev()` does, so an identity from here equals one read through `std` (the
+/// install journal's records are) even for a negative device number.
 #[cfg(target_os = "macos")]
 pub(in crate::up) fn identity(stat: &FileStat) -> (u64, u64) {
-    (u64::from(stat.st_dev.cast_unsigned()), stat.st_ino)
+    (i64::from(stat.st_dev).cast_unsigned(), stat.st_ino)
+}
+
+/// The pending join folder `name` in `parent`, made 0700 when missing and `create` is set,
+/// and checked to be private (no group or other access). Linux keeps it inside the data
+/// folder (`join`); macOS beside it.
+///
+/// # Errors
+/// The folder can't be made or opened, or isn't private.
+pub(in crate::up) fn open_join(
+    parent: &Folder,
+    name: &str,
+    owner: u32,
+    create: bool,
+) -> io::Result<Option<Folder>> {
+    if create {
+        match mkdirat(&parent.fd, name, Mode::from_bits_truncate(0o700)) {
+            Ok(()) => fsync(&parent.fd)?,
+            Err(Errno::EEXIST) => {}
+            Err(errno) => return Err(errno.into()),
+        }
+    }
+    let Some(join) = open_folder(parent, name, owner)? else {
+        return Ok(None);
+    };
+    if fstat(&join.fd)?.st_mode & 0o077 != 0 {
+        return Err(untrusted(&join.path));
+    }
+    Ok(Some(join))
 }
 
 /// A folder held open by a handle, checked once: a real folder (never a link), owned by the
