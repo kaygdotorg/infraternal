@@ -28,7 +28,7 @@ Most of these keys you never see. They renew by themselves while a host is onlin
 | Host CA root | 10 years | Rollover is planned | Works. Expiry warnings are planned |
 | WireGuard session keys | About 2 minutes | By WireGuard itself | Works |
 | WireGuard static key | [Connection keys](#connection-keys) | Automatically, with overlap | Planned |
-| Node identity key | [Host identity](#host-identity) | Automatically, signed by the old key | Planned |
+| Node identity key | [Device identity](#device-identity) | Automatically, signed by the old key | Planned |
 | Mesh SSH person certificate | 24 hours | Silently, before it runs out | Planned |
 
 > [!WHY] Why keys expire and rotate
@@ -235,12 +235,12 @@ This happens only while the host is online and can reach the server, and a key t
 
 ### Node identity key
 
-Each node also has an identity key. The decision is to replace it automatically, on the schedule [Host identity](#host-identity) sets, with the new key signed by the old one, and only while the node is online.
+Each node also has an identity key. The decision is to replace it automatically, on the schedule [Device identity](#device-identity) sets, with the new key signed by the old one, and only while the node is online.
 
 > [!WARNING] Under review
 > Today the mesh has no separate identity key. A host's identity is its host certificate key, which stays the same when the certificate renews. The separate key is planned.
 
-### Host identity
+### Device identity
 
 > [!FACTS]
 > Default every 7 days. The new key is signed by the old one, and only while the node is online.

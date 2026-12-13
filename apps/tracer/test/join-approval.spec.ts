@@ -82,7 +82,7 @@ async function mockJoin(page: Page, request: Record<string, unknown> = {}, optio
 }
 
 /** What a host request without a join link says instead of any Approve control (contracts/join-link.md §7, #801). */
-const SCAN = "Scan the code on the host's screen to approve.";
+const SCAN = "Scan the code on the device's screen to approve.";
 
 /** A refused inspection retries the read; a host request without a join link then offers no approval (#801). */
 test("a throttled host review retries without starting approval", async ({ page }) => {
@@ -125,7 +125,7 @@ test("a host name that is not a plain host name is refused, never shown", async 
     await mockJoin(page, { hostname });
     await page.goto("about:blank");
     await page.goto(LINK);
-    await expect(page.getByRole("heading", { name: "Can't add this host" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Can't add this device" })).toBeVisible();
     await expect(page.locator("img")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
   }
@@ -170,7 +170,7 @@ test("a host request without a join link offers no approval and never starts a p
   // A host's request carries `link: null` when it came without a join link (§7 "Downgrade is closed").
   const mock = await mockJoin(page, { mode: "user", link: null });
   await page.goto(LINK);
-  await expect(page.getByRole("heading", { name: "Can't add this host" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Can't add this device" })).toBeVisible();
   await expect(page.getByRole("alert")).toHaveText(SCAN);
   await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
   expect(mock.approvalStarts()).toBe(0);
@@ -180,7 +180,7 @@ test("a request that has expired offers no approval and says what to do", async 
   await mockJoin(page);
   await page.route("**/auth/device-inspect", route => route.fulfill({ status: 401, json: { error: "authorization failed" } }));
   await page.goto(LINK);
-  await expect(page.getByRole("heading", { name: "Can't add this host" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Can't add this device" })).toBeVisible();
   await expect(page.getByRole("alert")).toContainText("infraternal up again");
   await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
 });
@@ -189,7 +189,7 @@ test("a sign-in answer behind a join link is refused", async ({ page }) => {
   await mockJoin(page);
   await page.route("**/auth/device-inspect", route => route.fulfill({ json: { device: "kayg-laptop", scopes: ["hosts:read", "terminal:connect", "actions:dry-run"], lifetime_seconds: 86400 } }));
   await page.goto(LINK);
-  await expect(page.getByRole("heading", { name: "Can't add this host" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Can't add this device" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
 });
 
@@ -197,7 +197,7 @@ test("two codes in one link are refused before any request", async ({ page }) =>
   let authRequests = 0;
   await page.route("**/auth/**", async route => { authRequests += 1; await route.fulfill({ json: {} }); });
   await page.goto("/#join=AbCdEfGhIjKlMnOp&join=QwErTyUiOpAsDfGh");
-  await expect(page.getByRole("heading", { name: "Can't add this host" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Can't add this device" })).toBeVisible();
   await expect(page.getByRole("alert")).toContainText("more than one code");
   expect(await page.evaluate(() => location.hash)).toBe("");
   expect(authRequests).toBe(0);
@@ -235,7 +235,7 @@ test("a phone review without its account offers no approval", async ({ page }) =
     await mockJoin(page, { ...PHONE, ...bad });
     await page.goto("about:blank");
     await page.goto(LINK);
-    await expect(page.getByRole("heading", { name: "Can't add this host" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Can't add this device" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
   }
 });

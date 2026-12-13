@@ -264,7 +264,7 @@ function scenarios(name: string, setup: () => Promise<{ module: VaultModule; prf
       expect(storedFiles(double).get(id)!.envelope).toBe(file.envelope);
     });
 
-    test("no host keeps Secrets: a new vault is refused in the person's words", async () => {
+    test("no device keeps Secrets: a new vault is refused in the person's words", async () => {
       const double = createHostsDouble(["host-1", "host-2"], { notStoring: ["host-2"], proofs });
       const vaults = await source(double);
       await vaults.unlock!();
@@ -330,7 +330,7 @@ async function standIn(double: HostsDouble, pins: VaultPins, module = fakeModule
   return made;
 }
 
-test("after a reload, a host that serves an older copy of a vault is refused (#830, P1-3)", async () => {
+test("after a reload, a device that serves an older copy of a vault is refused (#830, P1-3)", async () => {
   const double = createHostsDouble(["host-1"]);
   const pins = createMemoryPins();
   const first = await standIn(double, pins);
@@ -650,7 +650,7 @@ test("a vault listed by two hosts is shown once, closed, and never written, whic
     double.hosts.get("host-b")!.vaults.set(id, { ...double.hosts.get("host-a")!.vaults.get(id)! });
     const { made } = await raceSource(double);
     await made.unlock!();
-    expect(made.vaults().map((vault) => [vault.id, vault.name, vault.problem, vault.items.length])).toEqual([[id, "Closed vault", "This vault is listed by more than one host.", 0]]);
+    expect(made.vaults().map((vault) => [vault.id, vault.name, vault.problem, vault.items.length])).toEqual([[id, "Closed vault", "This vault is listed by more than one device.", 0]]);
     const puts = () => double.calls.filter((call) => call.action === "secrets.vault.owner_put_chunk").length;
     const before = puts();
     await expect(made.save!(id, itemId, [{ id: "note", key: "Note", type: "text", value: "x" }])).rejects.toBeInstanceOf(SecretsMessage);

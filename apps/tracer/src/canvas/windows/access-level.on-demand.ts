@@ -160,7 +160,7 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
     const openDocs = env.docs;
     const docs = openDocs ? iconButton("cl-pv-docs", "What changes? Read the docs", QUESTION, () => { close(); openDocs(); }) : undefined;
     const no = iconButton("ui-confirm-no", "Not now", CROSS, () => close());
-    const yes = iconButton("ui-confirm-yes", many ? `Apply to all ${targets().length} hosts that allow sudo` : "Continue", TICK, () => { passwordStep(1); });
+    const yes = iconButton("ui-confirm-yes", many ? `Apply to all ${targets().length} devices that allow sudo` : "Continue", TICK, () => { passwordStep(1); });
     go(pane(title, body, bar(...(docs ? [docs] : []), no, yes)), direction, () => no.focus({ preventScroll: true }));
   };
 

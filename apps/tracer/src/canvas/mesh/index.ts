@@ -74,7 +74,7 @@ export function createMesh(cx: Ctx, source: MeshSource): MeshModule {
       const box = el("div", "cl-empty cl-meshstate");
       const mark = el("div", "cl-meshstate-mark");
       mark.append(createSpinner());
-      box.append(mark, el("p", "cl-empty-title", "Loading the mesh"), el("p", "cl-empty-hint", "Getting your hosts and who can reach what."));
+      box.append(mark, el("p", "cl-empty-title", "Loading the mesh"), el("p", "cl-empty-hint", "Getting your devices and who can reach what."));
       box.setAttribute("role", "status");
       box.dataset.open = "false";
       c.content.append(box);

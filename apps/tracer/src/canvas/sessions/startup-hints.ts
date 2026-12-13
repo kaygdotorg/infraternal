@@ -30,6 +30,11 @@ export interface StartupHintOptions {
   /** Opens the docs; the default is a new tab that cannot reach back into this one. */
   openDocs?: (url: string) => void;
 }
+/**
+ * Builds the startup offer for one connection: `inspect` checks a new session and shows the offer when another
+ * multiplexer started by itself; `switches` gives the Settings switches (one for everything, one per device), which the
+ * server saves; `onChange` tells listeners when they change.
+ */
 export function createStartupHints(connection: Connection, toast: ToastController, confirm = mountConfirmTip, options: StartupHintOptions = {}) {
   const docsUrl = options.docsUrl ?? MULTIPLEXER_DOCS_URL;
   const openDocs = options.openDocs ?? ((url: string) => { window.open(url, "_blank", "noopener,noreferrer"); });
@@ -65,7 +70,7 @@ export function createStartupHints(connection: Connection, toast: ToastControlle
   const offWelcome = connection.onWelcome(() => { void refresh(); });
   if (connection.isWelcomed) void refresh();
   return {
-    async inspect(session: string, host?: string, name = "This host"): Promise<void> {
+    async inspect(session: string, host?: string, name = "This device"): Promise<void> {
       if (disposed) return;
       if (!hosts.has(host ?? "")) { hosts.set(host ?? "", { name }); publish(); void refresh(); }
       try {
@@ -84,7 +89,7 @@ export function createStartupHints(connection: Connection, toast: ToastControlle
     switches(): SwitchPref[] {
       const save = (on: boolean, host?: string, global = true) => { void set(on, host, global).catch(() => { if (!disposed) toast.show({ message: "Could not save startup hints. Try again.", tone: "error" }); }); };
       return [{ id: "startup-hints", title: "Multiplexer", label: "Offer the Infraternal Multiplexer", hint: "When tmux or Zellij starts by itself in a terminal", get: () => globalEnabled, set: (on) => save(on), onChange: this.onChange },
-        ...[...hosts].map(([id, host]) => ({ id: `startup-${id || "local"}`, title: host.name, label: "Offer the Infraternal Multiplexer", hint: "Only for this host", get: () => host.override ?? globalEnabled, set: (on: boolean) => save(on, id || undefined, false), onChange: this.onChange }))];
+        ...[...hosts].map(([id, host]) => ({ id: `startup-${id || "local"}`, title: host.name, label: "Offer the Infraternal Multiplexer", hint: "Only for this device", get: () => host.override ?? globalEnabled, set: (on: boolean) => save(on, id || undefined, false), onChange: this.onChange }))];
     },
     refresh,
     onChange(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },

@@ -177,9 +177,9 @@ export function createPhoneContextBar(
     else selectView("console");
   }, "Back");
   const section = el("span", "phone-context-section");
-  const addHost = button("add-host", "Add host", ICONS.plus, () => cx.adapters.addHost?.(), "Add host");
+  const addHost = button("add-host", "Add devices", ICONS.plus, () => cx.adapters.addHost?.(), "Add devices");
   const fitMesh = button("fit", "Fit Mesh", ICONS.overview, () => cx.nav.flyView("mesh"), "Fit");
-  const hosts = button("hosts", "Show hosts", ICONS.sidebar, () => stage.querySelector<HTMLButtonElement>("#sidebar-toggle")?.click());
+  const hosts = button("hosts", "Show devices", ICONS.sidebar, () => stage.querySelector<HTMLButtonElement>("#sidebar-toggle")?.click());
   const compactFull = button("keyboard-fullscreen", "Full screen", ICONS.expandPage, toggleFullscreen);
   const compactSplit = button("keyboard-split", "Split terminal", ICONS.splitDown, split);
   const hide = button("hide-keyboard", "Hide keyboard", DOWN, hideKeyboard);

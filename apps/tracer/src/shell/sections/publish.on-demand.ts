@@ -44,7 +44,7 @@ export function publishSpec(source: PublishSource, toast: ToastController): Reco
       { group: "Address", key: "Address", value: `https://${service.url}` },
       { group: "Address", key: "Who can open it", value: service.audience },
       { group: "Address", key: "State", value: STATE_WORDS[service.status], mark: service.status === "Ready" ? "ok" : service.status === "Unreachable" ? "warn" : "busy" },
-      { group: "Service", key: "Host", value: service.node },
+      { group: "Service", key: "Device", value: service.node },
       { group: "Service", key: "Port", value: service.port },
     ],
     actions: (service) => [

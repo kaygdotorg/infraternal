@@ -24,13 +24,13 @@ test("server and host close reasons identify why a terminal reconnects, in plain
     expect(text).not.toMatch(/shim|reattach|queue|credit|flow.control|protocol|frame|stream|limit|\bunacknowledged\b|Connection closed:/i);
     expect(text.endsWith(".")).toBe(true);
   }
-  expect(plainCloseReason("remote stream unavailable")).toBe("The infraternal agent on the host lost its connection to the server.");
+  expect(plainCloseReason("remote stream unavailable")).toBe("The infraternal agent on the device lost its connection to the server.");
   expect(plainCloseReason("the server was too busy to confirm the session")).toBe("The server was too busy to confirm your session.");
 });
 
 test("routine detach and connection rotation reasons stay neutral", () => {
   // A full host refuses a new terminal at once and says what to do (#562).
-  const full = "This host already shows as many terminals as it can. Close one to open this one.";
+  const full = "This device already shows as many terminals as it can. Close one to open this one.";
   expect(plainCloseReason("this host already shows as many terminals as it can; close one to open another")).toBe(full);
   expect(plainCloseReason("terminal stream limit")).toBe(full);
   expect(plainCloseReason("tracer connection rotation")).toBe("The connection is being refreshed.");
@@ -40,12 +40,12 @@ test("a stream close that reattaches never says the terminal ended", () => {
   for (const reason of ["session ended", "detached", "attachment ended", "", undefined, "something new"]) {
     expect(reattachReason(reason)).toBe("Reconnecting to the terminal…");
   }
-  expect(reattachReason("the host could not accept the terminal attachment")).toBe("The host could not open this terminal right now.");
+  expect(reattachReason("the host could not accept the terminal attachment")).toBe("The device could not open this terminal right now.");
 });
 
 test("a recovering server link names its cause as routine status, never as a failure", () => {
   const text = recoveringReason("the infraternal agent lost its connection to the server");
-  expect(text).toBe("The infraternal agent on the host lost its connection to the server. Reconnecting…");
+  expect(text).toBe("The infraternal agent on the device lost its connection to the server. Reconnecting…");
   expect(text.endsWith("…")).toBe(true);
   expect(recoveringReason("secret")).toBe("Catching up…");
 });

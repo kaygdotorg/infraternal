@@ -306,10 +306,10 @@ export function createViews(cx: Ctx): ViewsModule {
     c.empty?.remove();
     const box = el("div", "cl-empty");
     box.dataset.mode = mode;
-    const title = hosts.length === 0 ? "No hosts yet" : "No windows open";
-    const hint = hosts.length === 0 ? "Add a host and its shell opens here."
+    const title = hosts.length === 0 ? "No devices yet" : "No windows open";
+    const hint = hosts.length === 0 ? "Add a device and its shell opens here."
       : locked.length ? `${locked.join(", ")} ${locked.length === 1 ? "is" : "are"} ${LOCKED_NOTE}.`
-      : only ? `Open a shell on ${only.name} to pick up where you left off.` : "Open a shell on one of your hosts to pick up where you left off.";
+      : only ? `Open a shell on ${only.name} to pick up where you left off.` : "Open a shell on one of your devices to pick up where you left off.";
     box.innerHTML = `<div class="cl-empty-slot" aria-hidden="true"></div><p class="cl-empty-title"></p><p class="cl-empty-hint"></p>`;
     box.querySelector(".cl-empty-title")!.textContent = title;
     box.querySelector(".cl-empty-hint")!.textContent = hint;
@@ -331,7 +331,7 @@ export function createViews(cx: Ctx): ViewsModule {
     if (locked.length) {
       pill("Unlock host connections", '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 7.5-2"/>', () => { void cx.adapters.authority?.unlock(); }).dataset.action = "unlock";
     } else if (hosts.length === 0 && addHost) {
-      pill("Add host", '<path d="M12 5v14M5 12h14"/>', () => addHost());
+      pill("Add devices", '<path d="M12 5v14M5 12h14"/>', () => addHost());
     }
     c.content.append(box);
     c.empty = box;

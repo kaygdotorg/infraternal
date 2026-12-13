@@ -294,7 +294,7 @@ export function startWindowRequests(host: WindowRequestHost): () => void {
   const act = (request: WindowRequest): Answer => {
     if (request.verb === "list") return list();
     const target = terminalTarget(request.host, request.session);
-    if (!terminalIdentity(target.ref)) return refuse(2, "That window request names no session.", "Update infraternal on the host that asked.");
+    if (!terminalIdentity(target.ref)) return refuse(2, "That window request names no session.", "Update infraternal on the device that asked.");
     const label = request.name || host.title(target);
     const shown = find(layout, target);
     if (request.verb === "close") {

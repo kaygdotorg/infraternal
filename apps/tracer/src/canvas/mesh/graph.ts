@@ -448,7 +448,7 @@ export function createGraph(cx: Ctx, c: ViewRec, source: MeshSource, layoutOf: (
     if (kind === "loading") {
       const spin = el("div", "cl-meshstate-mark");
       spin.append(createSpinner());
-      box.append(spin, el("p", "cl-empty-title", "Loading the mesh"), el("p", "cl-empty-hint", "Getting your hosts and who can reach what."));
+      box.append(spin, el("p", "cl-empty-title", "Loading the mesh"), el("p", "cl-empty-hint", "Getting your devices and who can reach what."));
       box.setAttribute("role", "status");
     } else if (kind === "error") {
       const mark = el("div", "cl-meshstate-mark");
@@ -465,12 +465,12 @@ export function createGraph(cx: Ctx, c: ViewRec, source: MeshSource, layoutOf: (
     } else {
       const mark = el("div", "cl-meshstate-mark");
       mark.innerHTML = lineIcon(ICON.node);
-      box.append(mark, el("p", "cl-empty-title", "No hosts in the mesh yet"), el("p", "cl-empty-hint", "Hosts join the mesh as they are added."));
+      box.append(mark, el("p", "cl-empty-title", "No devices in the mesh yet"), el("p", "cl-empty-hint", "Devices join the mesh as they are added."));
       const addHost = cx.adapters.addHost;
       if (addHost) {
         const add = el("button", "ui-pill cl-empty-add");
         add.type = "button";
-        add.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${ICON.plus}</svg><span>Add host</span>`;
+        add.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${ICON.plus}</svg><span>Add devices</span>`;
         add.addEventListener("click", () => addHost(), { signal: cx.signal });
         box.append(add);
       }

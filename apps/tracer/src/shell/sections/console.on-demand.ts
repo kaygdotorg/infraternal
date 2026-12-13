@@ -168,7 +168,7 @@ function mountTerminalWindow(context: ViewContext, services: ConsoleServices): M
     if (context.signal.aborted || attachment) return;
     const host = services.sessions.hosts().find((entry) => entry.id === hostId && !entry.state && !entry.device);
     if (!host) {
-      context.body.textContent = "This host is unavailable. Check the host in Console, then try again.";
+      context.body.textContent = "This device is unavailable. Check the device in Console, then try again.";
       return;
     }
     context.body.replaceChildren();

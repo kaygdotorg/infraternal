@@ -81,7 +81,7 @@ export interface SecretsTransport {
 /** A host answered with an older copy of a vault than this device has seen, or than it named a moment before. Refused at once. */
 export class RolledBack extends Error {
   /** A refusal for `vaultId`. */
-  constructor(readonly vaultId: string) { super("the host answered with an older copy of the vault"); this.name = "RolledBack"; }
+  constructor(readonly vaultId: string) { super("the device answered with an older copy of the vault"); this.name = "RolledBack"; }
 }
 
 /** A vault id as the host makes them: `vault_` and 32 lowercase hex digits. */
@@ -198,7 +198,7 @@ function checkedPlan(plan: UploadPlan, bytes: Uint8Array, expectedGeneration: nu
 /** Checks one vault entry of a list page. */
 function entryOf(value: unknown): OwnerVaultEntry {
   const entry = value as Record<string, unknown> | null;
-  if (!entry || typeof entry !== "object" || typeof entry.vault_id !== "string" || !VAULT_ID.test(entry.vault_id)) throw new Error("the list names a vault id the host cannot make");
+  if (!entry || typeof entry !== "object" || typeof entry.vault_id !== "string" || !VAULT_ID.test(entry.vault_id)) throw new Error("the list names a vault id the device cannot make");
   return {
     vault_id: entry.vault_id,
     generation: storedGeneration(entry.generation),
@@ -320,15 +320,15 @@ export function createConnectionTransport(call: CallAction): SecretsTransport {
           throw error;
         }
         if (reply.vault_id !== vaultId) throw new Error("the reply names another vault");
-        if (count(reply.received_bytes, "received bytes") !== offset + slice.byteLength) throw new Error("the host kept another number of bytes");
-        if (reply.committed !== last) throw new Error(last ? "the host did not keep the file" : "the host kept the file before its end");
+        if (count(reply.received_bytes, "received bytes") !== offset + slice.byteLength) throw new Error("the device kept another number of bytes");
+        if (reply.committed !== last) throw new Error(last ? "the device did not keep the file" : "the device kept the file before its end");
         if (last) {
           const receipt = reply.receipt as Record<string, unknown> | undefined;
-          if (!receipt || receipt.vault_id !== vaultId || receipt.generation !== expectedGeneration + 1) throw new Error("the host's receipt is not for this write");
+          if (!receipt || receipt.vault_id !== vaultId || receipt.generation !== expectedGeneration + 1) throw new Error("the device's receipt is not for this write");
           // The digest the host stored is the one this file carries (SHA-256 of its decoded ciphertext, contracts/secrets.md
           // §3), so the receipt is for these bytes and not for some other file at the same generation.
-          if (receipt.ciphertext_sha256 !== digest) throw new Error("the host's receipt names other bytes");
-          if (typeof receipt.idempotent_retry !== "boolean" || typeof receipt.durable !== "boolean") throw new Error("the host's receipt is not a receipt");
+          if (receipt.ciphertext_sha256 !== digest) throw new Error("the device's receipt names other bytes");
+          if (typeof receipt.idempotent_retry !== "boolean" || typeof receipt.durable !== "boolean") throw new Error("the device's receipt is not a receipt");
         }
       }
     },

@@ -25,7 +25,7 @@ export const JOIN_KEY_TEXT_LENGTH = 43;
 export const JOIN_SECRET_BYTES = 32;
 
 /** What the page tells a person whose link was refused (contract §3). */
-export const JOIN_LINK_INCOMPLETE = "This link is incomplete. Copy or scan it again from the host.";
+export const JOIN_LINK_INCOMPLETE = "This link is incomplete. Copy or scan it again from the device.";
 
 /** A join link that has the exact shape, or the reason it was refused. */
 export type JoinLink = { userCode: string; secret: Uint8Array } | { error: string };

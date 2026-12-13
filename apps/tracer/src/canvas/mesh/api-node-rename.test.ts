@@ -45,7 +45,7 @@ test("an accepted rename is sent by node id and written through every place the 
 
 test("a refused rename rejects with a plain sentence and changes nothing", async () => {
   for (const [reason, sentence] of [
-    ["conflict", "Could not rename build-01: another host is already called ops."],
+    ["conflict", "Could not rename build-01: another device is already called ops."],
     ["forbidden", "Could not rename build-01: you are not allowed to rename hosts."],
     ["not found", "Could not rename build-01: it is no longer in the mesh."],
   ] as const) {
@@ -59,7 +59,7 @@ test("a refused rename rejects with a plain sentence and changes nothing", async
   }
 });
 
-test("a dropped connection says so, and a host that left the mesh is not sent at all", async () => {
+test("a dropped connection says so, and a device that left the mesh is not sent at all", async () => {
   const restore = timers();
   const calls: Array<{ action: string; input: unknown }> = [];
   const source = createMeshApi({ transport: transportFor(() => Promise.reject(new Error("connection lost")), calls), prime: prime() });

@@ -32,7 +32,7 @@ test("the offer asks in the owner's words and offers ✓, ✗ and ? with a name 
   expect(f.notice()?.message).toBe("tmux started automatically. Would you like to switch to the Infraternal Multiplexer instead?");
   expect(f.notice()?.action).toBeUndefined();
   expect(f.notice()?.iconActions?.map((choice) => choice.label)).toEqual([
-    "Switch to the Infraternal Multiplexer", "Keep tmux, don't ask again on this host", "About the Infraternal Multiplexer",
+    "Switch to the Infraternal Multiplexer", "Keep tmux, don't ask again on this device", "About the Infraternal Multiplexer",
   ]);
   expect(JSON.stringify(f.notice())).not.toMatch(/guard/i);
   f.hints.dispose();
