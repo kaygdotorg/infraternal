@@ -47,9 +47,13 @@ fn child_through(through: &str, marker: Option<&str>) -> Seen {
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
+    // The test harness prints the child's test name on the same line, before the report.
     let line = stdout
         .lines()
-        .find_map(|line| line.strip_prefix("relayed-session-report "))
+        .find_map(|line| {
+            line.split_once("relayed-session-report ")
+                .map(|(_, report)| report)
+        })
         .unwrap_or_else(|| panic!("the child sent no report:\n{stdout}"));
     let field = |name: &str| {
         line.split(' ')
