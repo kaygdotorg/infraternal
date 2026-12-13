@@ -1535,7 +1535,14 @@ impl Drop for AgentConnection {
     }
 }
 impl AgentConnection {
-    /// Fence transport authority synchronously.
+    /// Retire a remote link immediately. Local connections have no link to retire.
+    #[cfg_attr(
+        not(feature = "remote"),
+        expect(
+            clippy::unused_self,
+            reason = "only remote builds use the connection to retire its link"
+        )
+    )]
     fn interrupt(&mut self) {
         #[cfg(feature = "remote")]
         if let Peer::Remote(link) = &self.peer {
