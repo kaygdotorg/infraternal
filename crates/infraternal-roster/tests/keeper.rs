@@ -475,6 +475,8 @@ fn a_key_replacement_restarts_the_offline_window() {
 fn claim(fx: &Fixture, policy_id: PolicyId, tags: Vec<TagId>) -> SetupClaim {
     let (mut record, secret) = machine(tags);
     record.mesh_v4 = None;
+    // Claimed hosts start without a WireGuard key (D449).
+    record.wireguard_key = None;
     let request_id = RequestId::random().unwrap();
     let statement = claim_statement(&fx.deployment, &policy_id, &request_id, &record);
     let proof = RawSignature::from_sig(&secret.sign(contexts::CLAIM, &statement.0).unwrap());
@@ -543,6 +545,7 @@ fn setup_claims_with_mesh_addresses_are_refused_on_replay() {
         let (mut record, identity) = machine(vec![]);
         record.mesh_v4 = mesh_v4;
         record.mesh_v6 = mesh_v6;
+        record.wireguard_key = None;
         let request_id = RequestId::random().unwrap();
         let statement = claim_statement(&fx.deployment, &policy_id, &request_id, &record);
         let proof = RawSignature::from_sig(&identity.sign(contexts::CLAIM, &statement.0).unwrap());
@@ -586,6 +589,68 @@ fn setup_claims_with_mesh_addresses_are_refused_on_replay() {
         ));
         assert_eq!(peer.head(), head);
     }
+}
+
+/// A setup claim cannot carry a `WireGuard` key, even with valid signatures
+/// from its identity and from the keeper. A claim has no approver and peers
+/// cannot check the join key's secret, so a keeper holding a live policy
+/// could otherwise add a mesh-ready host in one change (#951, #949). The
+/// keeper refuses it, and so does every peer that replays it.
+#[test]
+fn setup_claims_with_a_wireguard_key_are_refused_on_replay() {
+    let (fx, mut keeper, _dir) = keeper();
+    let clock = TestClock(Cell::new(Some(1_000)));
+    let (policy_id, secret) = issue_policy(&fx, &mut keeper, (500, 2_000), 2, vec![]);
+    let mut peer = fx.verifier();
+    for bytes in keeper.changes_after(0).unwrap() {
+        assert_eq!(peer.offer(&bytes).unwrap(), Offer::Applied);
+    }
+    let head = peer.head();
+    let (mut record, identity) = machine(vec![]);
+    record.mesh_v4 = None;
+    assert!(record.wireguard_key.is_some());
+    let request_id = RequestId::random().unwrap();
+    let statement = claim_statement(&fx.deployment, &policy_id, &request_id, &record);
+    let proof = RawSignature::from_sig(&identity.sign(contexts::CLAIM, &statement.0).unwrap());
+    let claim = SetupClaim {
+        policy_id,
+        request_id,
+        record: record.clone(),
+        proof: proof.clone(),
+    };
+    assert!(matches!(
+        keeper.claim_setup_use(&claim, &secret, &clock),
+        Err(KeeperError::Refused(RosterError::Refused(
+            "setup claims cannot carry a WireGuard key"
+        )))
+    ));
+    let admission = Delta {
+        header: Header {
+            deployment: head.deployment,
+            generation: head.generation + 1,
+            parent: head.digest,
+            object_type: ObjectType::Delta,
+        },
+        op: Operation::ClaimSetupUse(SetupClaimOp {
+            policy_id,
+            request_id,
+            use_number: 1,
+            accepted_at: 1_000,
+            record,
+        }),
+        approver: None,
+        keeper_id: fx.keeper.delegation_id,
+        subject_sig: Some(proof),
+        approver_sig: None,
+        keeper_sig: None,
+    };
+    assert!(matches!(
+        peer.offer(&common::order(admission, &fx.keeper)),
+        Err(RosterError::Refused(
+            "setup claims cannot carry a WireGuard key"
+        ))
+    ));
+    assert_eq!(peer.head(), head);
 }
 
 /// Setup uses: exact counting, idempotent retries, and every refusal.

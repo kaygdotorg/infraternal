@@ -50,6 +50,8 @@ fn new_keeper(fx: &Fixture, dir: &std::path::Path) -> Keeper {
 fn claim(fx: &Fixture, policy_id: PolicyId) -> SetupClaim {
     let (mut record, secret) = machine(vec![]);
     record.mesh_v4 = None;
+    // Claimed hosts start without a WireGuard key (D449).
+    record.wireguard_key = None;
     let request_id = RequestId::random().unwrap();
     let st = claim_statement(&fx.deployment, &policy_id, &request_id, &record);
     SetupClaim {

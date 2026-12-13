@@ -788,7 +788,8 @@ fn check_delegation(
 }
 
 /// Check one setup use as every peer replays it: scope, window at the
-/// keeper's acceptance time, exact increment and the machine rules.
+/// keeper's acceptance time, exact increment and the machine rules. A
+/// claimed host never carries a mesh address or a `WireGuard` key.
 fn check_claim(state: &RosterState, claim: &SetupClaimOp) -> Result<(), RosterError> {
     let entry = state
         .policies
@@ -813,6 +814,17 @@ fn check_claim(state: &RosterState, claim: &SetupClaimOp) -> Result<(), RosterEr
     if record.mesh_v4.is_some() || record.mesh_v6.is_some() {
         return Err(RosterError::Refused(
             "setup claims cannot assign mesh addresses",
+        ));
+    }
+    // A WireGuard key is what lets a host into the mesh, and a claim has no
+    // approver: the keeper alone orders it, and peers cannot check the join
+    // key's secret, only its commitment. So a claimed host always starts
+    // without one and gets it through the restricted mesh enrollment
+    // handshake (D449). Without this rule a keeper that holds a live policy
+    // could add a mesh-ready host in one change (#951, #949).
+    if record.wireguard_key.is_some() {
+        return Err(RosterError::Refused(
+            "setup claims cannot carry a WireGuard key",
         ));
     }
     // A host admitted by a join key belongs to the account of the admin who
