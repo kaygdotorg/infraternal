@@ -186,6 +186,10 @@ function mountTerminalWindow(context: ViewContext, services: ConsoleServices): M
    * computer was chosen as a device, §7.4) goes to the chosen device's ID while there is a choice: its row has then
    * taken the built-in one's place. Read again at every try, so a choice cleared meanwhile falls back to the built-in
    * row, and the window never binds to the built-in row while a choice waits for its device to be listed (#901 G3).
+   *
+   * An existing window's address keeps the built-in route: the shell remounts a window whose target changes, so
+   * rewriting it would bind the terminal twice. A reload and a split resolve it again the same way, and a new terminal's
+   * adopted session is addressed by the device it opened on (`adopt` below).
    */
   const resolveHost = (): string => routed === "embedded" ? services.ownDevice?.get() ?? routed : routed;
   /** A direct link may arrive before the live host list. Mount when its host becomes known. */
@@ -210,8 +214,6 @@ function mountTerminalWindow(context: ViewContext, services: ConsoleServices): M
       openSessions: () => context.open(consoleTarget),
       close: () => context.close(),
     });
-    // The address names the device it opened on, so a reload or a split keeps that ID, not the built-in route.
-    if (attachment && hostId !== routed && target) context.replaceTarget(terminalTarget(hostId, target.sessionId));
     attachment?.binding.setActive(active);
     attachment?.binding.setVisible(visible);
   };

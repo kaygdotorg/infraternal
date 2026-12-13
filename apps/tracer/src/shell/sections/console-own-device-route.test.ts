@@ -84,12 +84,13 @@ function world(chosen: string | undefined) {
   return { sessions, bound, targets, body, mount };
 }
 
-test("device list first, then the built-in route: the window opens on the chosen device's ID and its address follows", () => {
+test("device list first, then the built-in route: the window opens once on the chosen device's ID", () => {
   const w = world(LINKED);
   w.sessions.replaceHosts([{ id: LINKED, name: SERVER }]);
   w.mount();
   expect(w.bound.map((model) => model.hostId)).toEqual([LINKED]);
-  expect(w.targets).toEqual([{ section: "console", kind: "terminal", ref: `${LINKED}/${SESSION}` }]);
+  // Its target is left alone: the shell would remount a window whose target changes, binding the terminal twice.
+  expect(w.targets).toEqual([]);
 });
 
 test("route first, then the device list: the window waits for the chosen device and never binds to the built-in row", () => {
@@ -98,7 +99,7 @@ test("route first, then the device list: the window waits for the chosen device 
   expect(w.bound).toEqual([]);
   w.sessions.replaceHosts([{ id: LINKED, name: SERVER }]);
   expect(w.bound.map((model) => model.hostId)).toEqual([LINKED]);
-  expect(w.targets.at(-1)).toEqual({ section: "console", kind: "terminal", ref: `${LINKED}/${SESSION}` });
+  expect(w.targets).toEqual([]);
 });
 
 test("with nothing chosen, the built-in route opens on the built-in row as before", () => {

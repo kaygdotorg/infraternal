@@ -83,6 +83,28 @@ function watchOpens(page: Page) {
   return { relays, leases };
 }
 
+/**
+ * Starts recording, from the page's next load, every terminal window frame the shell adds to the page or removes from it.
+ * The shell disposes a window's frame and mounts a new one when its address changes, so a window that bound once has one
+ * frame added and none removed.
+ */
+async function watchTerminalFrames(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const seen = { added: 0, removed: 0 };
+    (window as unknown as { __terminalFrames: typeof seen }).__terminalFrames = seen;
+    const terminal = (node: Node): boolean => node instanceof HTMLElement && node.matches(".ui-window") && /Terminal$/.test(node.getAttribute("aria-label") ?? "");
+    new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of record.addedNodes) if (terminal(node)) seen.added += 1;
+        for (const node of record.removedNodes) if (terminal(node)) seen.removed += 1;
+      }
+    }).observe(document, { childList: true, subtree: true });
+  });
+}
+
+/** The terminal window frames added and removed since the page loaded (`watchTerminalFrames`). */
+const terminalFrames = (page: Page) => page.evaluate(() => (window as unknown as { __terminalFrames: { added: number; removed: number } }).__terminalFrames);
+
 /** The built-in row's own route: a window saved before the choice, on one of its sessions. */
 const builtInRoute = (session: string): string => `#/console/terminal/${encodeURIComponent(`embedded/${session}`)}`;
 
@@ -97,6 +119,7 @@ async function choose(page: Page, device: string): Promise<void> {
 
 for (const order of ["device list first", "route first"] as const) {
   test(`the built-in route opens on the chosen device's ID, ${order} (#901 G3)`, async ({ page }) => {
+    await watchTerminalFrames(page);
     const device = await openConsole(page, true);
     await choose(page, device);
     const session = crypto.randomUUID();
@@ -108,11 +131,17 @@ for (const order of ["device list first", "route first"] as const) {
       // A fresh page on the route: the window mounts before the device list arrives.
       await page.goto(`/?mock=1&proto=product&theme=ink${builtInRoute(session)}`);
     }
-    // One lease, for the chosen device's ID (the double no longer supplies one), one relay, and the address names it.
+    // The lease is for the chosen device's ID (the double no longer supplies one).
     await expect.poll(() => opens.leases.length, { timeout: 30_000 }).toBe(1);
     expect(opens.leases[0]!.target_host_id).toBe(device);
     await expect.poll(() => opens.relays.length, { timeout: 30_000 }).toBe(1);
-    await expect.poll(() => decodeURIComponent(new URL(page.url()).hash), { timeout: 30_000 }).toBe(`#/console/terminal/${device}/${session}`);
+    await expect.poll(() => page.evaluate(() => Object.values(window.__infraternalBrowserMeshRoutes ?? {})), { timeout: 30_000 }).toEqual(["mesh"]);
+    // The window bound exactly once: its frame was mounted once and never disposed, and it asked for one lease and one relay.
+    expect(await terminalFrames(page)).toEqual({ added: 1, removed: 0 });
+    expect(opens.leases.length).toBe(1);
+    expect(opens.relays.length).toBe(1);
+    // The address is left on the built-in route, which a reload resolves again the same way.
+    expect(decodeURIComponent(new URL(page.url()).hash)).toBe(decodeURIComponent(builtInRoute(session)));
   });
 }
 
