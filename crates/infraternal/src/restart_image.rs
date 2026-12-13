@@ -110,8 +110,9 @@ impl Image {
     /// Only returns when the kernel refused the exec.
     ///
     /// Only tests call it: the server goes through [`Image::execute_with_listeners`], which
-    /// also hands over socket-activated listeners (D436, #892).
-    #[cfg(test)]
+    /// also hands over socket-activated listeners (D436, #892). Those tests are Linux-only, so
+    /// on macOS the method would be dead code (#998).
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn execute(
         &self,
         argv: &[std::ffi::CString],
