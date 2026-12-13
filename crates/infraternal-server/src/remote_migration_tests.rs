@@ -1504,3 +1504,159 @@ async fn device_host_mode_migration_aborts_on_a_p256_certificate_of_a_non_device
         "rolled back: the invitation stays, the schema is the old one, the version is unrecorded"
     );
 }
+
+/// The version of the join-link refusal migration (#801 L1 slice c): `approvals.link_refused`.
+const JOIN_LINK_REFUSED: i64 = 20_261_213_205_644;
+
+/// The first half of an approval's columns, for [`ApprovalRow`]: token and code hashes,
+/// scopes, device, approver, expiry and kind.
+type ApprovalHead = (String, String, String, String, Option<String>, i64, String);
+
+/// The second half of an approval's columns, for [`ApprovalRow`]: the token hash again (to
+/// pair the halves), request, inspections, lifetime, and the join link's offer, key and tag.
+type ApprovalTail = (
+    String,
+    Option<String>,
+    i64,
+    i64,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+);
+
+/// Every column of an approval this migration could touch, in a fixed order, for before/after
+/// comparisons. Two halves, because the standard library compares and prints tuples of at most
+/// 12 fields.
+type ApprovalRow = (ApprovalHead, ApprovalTail);
+
+/// All approval rows, ordered by token hash.
+async fn approval_rows(pool: &sqlx::SqlitePool) -> Vec<ApprovalRow> {
+    let head: Vec<ApprovalHead> = sqlx::query_as(
+        "SELECT token_hash,code_hash,scopes,device,user_id,expires,kind \
+         FROM approvals ORDER BY token_hash",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let tail: Vec<ApprovalTail> = sqlx::query_as(
+        "SELECT token_hash,request_json,inspect_attempts,lifetime,link_offer,link_identity_key,\
+         link_tag FROM approvals ORDER BY token_hash",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    head.into_iter().zip(tail).collect()
+}
+
+/// One pending approval as an older server stored it: token, code, kind, request, inspections,
+/// lifetime, and the join link's offer, identity key and tag.
+type PendingApproval = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    i64,
+    i64,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+);
+
+/// A database upgraded with approvals still pending keeps every one as it was (#801 L1 slice
+/// c): a host's join-link request mid-approval (offer, key and tag stored, inspected once), a
+/// host join without a link, and a sign-in. Each reads as not refused, so a tap after the
+/// upgrade starts as before; only the anchor refusal's own word may be kept.
+#[tokio::test]
+async fn join_link_refused_migration_keeps_pending_approvals_unrefused() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let mut deployed = sqlx::migrate!("./migrations");
+    deployed
+        .migrations
+        .to_mut()
+        .retain(|migration| migration.version < JOIN_LINK_REFUSED);
+    deployed.run(&pool).await.unwrap();
+    let insert = "INSERT INTO approvals(token_hash,code_hash,scopes,device,user_id,expires,kind,\
+                  request_json,inspect_attempts,lifetime,link_offer,link_identity_key,link_tag) \
+                  VALUES (?,?,?,?,NULL,1600,?,?,?,?,?,?,?)";
+    let rows: [PendingApproval; 3] = [
+        (
+            "link-pending",
+            "code-link",
+            "join_machine",
+            Some(r#"{"mode":"rootful"}"#),
+            1,
+            600,
+            Some(vec![3; 100]),
+            Some(vec![4; 1984]),
+            Some(vec![5; 32]),
+        ),
+        (
+            "join-pending",
+            "code-join",
+            "join_machine",
+            Some(r#"{"mode":"rootful"}"#),
+            0,
+            600,
+            None,
+            None,
+            None,
+        ),
+        (
+            "signin-pending",
+            "code-signin",
+            "sign_in",
+            None,
+            0,
+            86_400,
+            None,
+            None,
+            None,
+        ),
+    ];
+    for (token, code, kind, request, inspected, lifetime, offer, key, tag) in rows {
+        sqlx::query(insert)
+            .bind(token)
+            .bind(code)
+            .bind("host:join")
+            .bind("build-01")
+            .bind(kind)
+            .bind(request)
+            .bind(inspected)
+            .bind(lifetime)
+            .bind(offer)
+            .bind(key)
+            .bind(tag)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let before = approval_rows(&pool).await;
+    assert_eq!(before.len(), 3);
+
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+
+    assert_eq!(approval_rows(&pool).await, before);
+    let refused: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT link_refused FROM approvals ORDER BY token_hash")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(refused, vec![None; 3]);
+    sqlx::query(
+        "UPDATE approvals SET link_refused='anchor_refused' WHERE token_hash='link-pending'",
+    )
+    .execute(&pool)
+    .await
+    .expect("the anchor refusal is kept");
+    assert!(
+        sqlx::query("UPDATE approvals SET link_refused='refused' WHERE token_hash='join-pending'")
+            .execute(&pool)
+            .await
+            .is_err(),
+        "no other word is kept"
+    );
+}
