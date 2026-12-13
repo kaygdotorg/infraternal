@@ -1,5 +1,5 @@
-//! Folders held open by a handle, and moves between them that never follow a link (#801 L1;
-//! Astra #901 r14 P1-2, P2-4). A set aside on Linux (`up::install::set_aside`) and on macOS
+//! Folders held open by a handle, and moves between them that never follow a link (#801 L1; #901).
+//! A set aside on Linux (`up::install::set_aside`) and on macOS
 //! uses these to check every folder it works in once, keep it open, and name entries only
 //! relative to the open folder, so no folder can be swapped for a link in between.
 //!
@@ -262,7 +262,7 @@ pub(in crate::up) fn changed(path: &Path) -> io::Error {
 /// Move `name` in `from`, a `kind` with identity `checked_as`, to `to_name` in `to`; returns the
 /// identity it has there. The entry must still be the one checked, before and after a rename;
 /// across filesystems a link is made again and a file copied (0600, synced), the destination
-/// folder synced, the source checked once more, and only then removed (Astra #901 r14 P2-4).
+/// folder synced, the source checked once more, and only then removed (#901).
 pub(in crate::up) fn move_entry(
     from: &Folder,
     name: &str,
@@ -279,7 +279,7 @@ pub(in crate::up) fn move_entry(
         }
     };
     still(from, name, checked_as)?;
-    // Never over an existing name (Astra #901 r16 P3): RENAME_NOREPLACE on Linux,
+    // Never over an existing name (#901): RENAME_NOREPLACE on Linux,
     // RENAME_EXCL on macOS. A plain rename would replace whatever appeared at `to_name`.
     match rustix::fs::renameat_with(
         &from.fd,
@@ -385,7 +385,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Astra #901 r16 P3: a move never replaces what is already at the new name. Both
+    /// A move never replaces what is already at the new name. Both
     /// entries stay as they were, and the move fails.
     #[test]
     fn a_move_never_replaces_the_name_it_moves_to() {

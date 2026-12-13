@@ -687,7 +687,7 @@ async fn the_host_listens_ten_minutes_after_signing() {
 
 /// The key holder breaks while it accepts the committed change, after this host sent its
 /// proof: the keeper did commit, so the end is "commit unknown" with the holder's error kept
-/// for the diagnostic, never a partial install (Astra #901 r8). Before any signature a broken
+/// for the diagnostic, never a partial install (#901). Before any signature a broken
 /// holder stays what it is.
 #[tokio::test]
 async fn a_holder_that_breaks_after_a_signature_leaves_the_commit_unknown() {
@@ -734,7 +734,7 @@ fn only_a_signature_makes_the_commit_unknown() {
 
 /// The server ends the request after this host signed (here the keeper refused the change as
 /// stale and no new answer came): the keeper may still have committed, so the end is
-/// "commit unknown", not "ended" (Astra r6 P2-6).
+/// "commit unknown", not "ended".
 #[tokio::test]
 async fn a_server_end_after_a_signature_is_commit_unknown() {
     let mut run = Run::new(Deployment::new(), vec![Answer::Propose]);

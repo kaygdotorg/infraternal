@@ -131,7 +131,7 @@ pub(super) struct Journal {
     root: PathBuf,
 }
 
-/// How every journal open behaves (Astra #901 r12 P2-4): never through a final link, and never
+/// How every journal open behaves (#901): never through a final link, and never
 /// blocking. A FIFO or device put at the journal's name would otherwise hang the open, and
 /// with it `up` and `server init`, before [`checked`] could refuse it; with `O_NONBLOCK` the
 /// open returns and [`checked`] refuses anything but a regular file. Reads and writes of a
@@ -590,7 +590,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// Astra #901 r12 P2-4: a FIFO at the journal's name is refused at once by every open, never
+    /// A FIFO at the journal's name is refused at once by every open, never
     /// waited on, so a planted FIFO cannot hang `up` or `server init`.
     #[test]
     fn a_fifo_at_the_journal_name_is_refused_without_blocking() {

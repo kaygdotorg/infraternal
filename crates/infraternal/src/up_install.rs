@@ -52,13 +52,12 @@ pub(super) mod inspect;
 #[cfg(test)]
 pub(super) use inspect::assert_no_command;
 
-/// Setting aside an install no journal records, with every proof first (#801 L1, Astra #901
-/// r14).
+/// Setting aside an install no journal records, with every proof first (#801 L1, #901).
 #[path = "up_set_aside.rs"]
 pub(super) mod set_aside;
 
 /// What the service manager would really run for `up`'s two root units, the agent's and the
-/// firewall loader's, checked before either starts (Astra #901 r16 P1-3, P2-5; r17 P1-3).
+/// firewall loader's, checked before either starts (#901).
 #[path = "up_effective_unit.rs"]
 pub(super) mod effective_unit;
 
@@ -197,10 +196,10 @@ impl RecoveryHold {
 /// Lock the install journal under `root` for a join settle's recovery and say what state the
 /// install is in. When an unfinished install recorded its service's unit or enablement link
 /// ([`service_recorded`]), that service may still be running from a first start whose helper
-/// died, or from a reboot (Astra #901 r8, r12 P1-1): recovery must never move keys under a
+/// died, or from a reboot (#901): recovery must never move keys under a
 /// running infraternal agent.
 ///
-/// This fails closed (Astra #901 r9 P2-4). When the unit file is the one this install
+/// This fails closed (#901). When the unit file is the one this install
 /// created, the service is stopped through `systemctl` first, exactly as the rollback would.
 /// Whether or not it was stopped, the service manager must then report the service inactive
 /// with no main process; a service can outlive its unit file, so a missing, replaced or
@@ -235,7 +234,7 @@ pub(super) fn hold_for_recovery(
 }
 
 /// Whether an install's records hold the infraternal agent's unit or its enablement link,
-/// that is, whether the service may have been started (Astra #901 r12 P1-1). The records, not
+/// that is, whether the service may have been started (#901). The records, not
 /// the `Registered` record, decide this: a journal an older build wrote may lack
 /// `Registered` while its unit is published and enabled, and a reboot then starts the
 /// service. Each path is recorded before it is published, so a recorded path that was never
@@ -251,7 +250,7 @@ fn service_recorded(root: &Path, created: &[Created]) -> bool {
 }
 
 /// Stop the infraternal agent service a registered install may have started, and prove it
-/// stopped, before any key moves (Astra #901 r8, r9 P2-4, r10 P1-2). Shared by a join
+/// stopped, before any key moves (#901). Shared by a join
 /// settle's recovery ([`hold_for_recovery`]) and a failed activation ([`Install::quiesce`]).
 ///
 /// The service is stopped only when the unit file is the one `created` records, so a unit
@@ -311,7 +310,7 @@ pub(super) fn service_still_running(error: &io::Error) -> bool {
 
 /// Write a stand-in service manager to `path` for tests: `show` answers `shown` (for example
 /// `ActiveState=inactive\nMainPID=0\n`, the stopped proof), every other call succeeds
-/// silently. Shared by the `up` entry tests and the G2 `server init` tests (Astra #901 r13).
+/// silently. Shared by the `up` entry tests and the G2 `server init` tests (#901).
 #[cfg(test)]
 pub(crate) fn service_manager_stub(path: &Path, shown: &str) {
     let answer = path.with_extension("shown");
@@ -1030,7 +1029,7 @@ impl Install {
             ));
         }
         // A rollback puts this unit back and restarts it as root, so what the manager runs
-        // for it must be this file alone before anything is replaced (Astra r18 P1-b).
+        // for it must be this file alone before anything is replaced.
         self.prove_hand_firewall()?;
 
         let (staging, mut output) = self.staging(destination)?;
@@ -1101,7 +1100,7 @@ impl Install {
     /// `/etc/systemd/system/infraternal-firewall.service` as it is, and nothing more
     /// ([`effective_unit::Unit::HandFirewall`]): no drop-in of its own, wherever the manager
     /// finds one, and no setting that changes what runs or as whom. Checked before `up` takes
-    /// that unit over and again before a rollback restarts it (Astra r18 P1-b).
+    /// that unit over and again before a rollback restarts it.
     ///
     /// # Errors
     /// The disagreement, in words that name the file or setting and give no command.
@@ -1373,7 +1372,7 @@ impl Install {
 
     /// After a failed activation, before anything moves keys out of the agent's folder: stop
     /// the infraternal agent service a registered install may have started and prove it
-    /// stopped (Astra #901 r10 P1-2). A failure after `enable --now`, such as an interruption,
+    /// stopped (#901). A failure after `enable --now`, such as an interruption,
     /// a failed active check or a journal error, can leave the service running, and the
     /// join's undo must not reset the mesh or move the identity under it. Nothing to do when
     /// no unit or enablement link was recorded ([`service_recorded`]) or the install committed.
@@ -1394,8 +1393,8 @@ impl Install {
     /// Activate in the installer's process and network namespaces when a proc tree is present.
     fn activate_copied_in(&mut self, image: VerifiedImage, proc: Option<&Path>) -> io::Result<()> {
         self.check_interruption()?;
-        // Registration is durable before any unit or enablement link is published (Astra #901
-        // r12 P1-1): an enabled unit starts at the next boot, so power lost after it is
+        // Registration is durable before any unit or enablement link is published (#901):
+        // an enabled unit starts at the next boot, so power lost after it is
         // published must leave a journal whose recovery stops the service first.
         self.journal.register()?;
         self.registered = true;
@@ -1448,9 +1447,9 @@ impl Install {
         inspect::installed_services(&self.root, self.owner, &self.systemctl, &recovery)?;
         self.check_interruption()?;
         // What the manager would run must be exactly the units just published: no drop-in
-        // may change their commands, user, environment or mounts (Astra #901 r16 P1-3). The
+        // may change their commands, user, environment or mounts (#901). The
         // firewall unit runs as root too, before the network is up, so it gets the same
-        // proof before it is enabled or restarted (Astra r17 P1-3): the inspection above
+        // proof before it is enabled or restarted: the inspection above
         // skips it when this transaction published it, which proves only its file.
         if self.root == Path::new("/") {
             let busctl = effective_unit::busctl_beside(&self.systemctl)?;
@@ -1666,7 +1665,7 @@ impl Install {
         // Stop affects runtime state only. Disable would also delete administrator-owned
         // unit aliases; the inode journal already owns our sole enablement link. Our own unit
         // is stopped even without a `Registered` record: an older build published it first,
-        // and a reboot may have started it (Astra #901 r12 P1-1).
+        // and a reboot may have started it (#901).
         if own_unit {
             run_systemctl(&self.systemctl, &["stop", SERVICE_NAME], None)?;
         }
@@ -1718,8 +1717,7 @@ impl Install {
         if self.registered && !self.replaced.is_empty() {
             // The restored unit runs as root: restart it only when the manager, just
             // reloaded, would run that file alone. Otherwise the journal stays and nothing
-            // starts; the next `up` checks again before it restarts anything (Astra r18 P1-b,
-            // D545: what to settle is named, with no command for a file `up` didn't write).
+            // starts; the next `up` checks again before it restarts anything (D545: what to settle is named, with no command for a file `up` didn't write).
             if let Err(error) = self.prove_hand_firewall() {
                 eprintln!(
                     "infraternal up: {error} The firewall unit that was here before is back in place, and up didn't start it again. Once that is settled, run the same infraternal up command again: it starts that unit first, then goes on."
@@ -2055,7 +2053,7 @@ mod tests {
     }
 
     /// A join settle's recovery after the root helper died once the service had started
-    /// (Astra #901 r8): the unfinished install's own service may still be running, so it is
+    /// (#901): the unfinished install's own service may still be running, so it is
     /// stopped under the journal's lock before any key moves; while the hold lasts no other
     /// run can open the journal; and a stop that fails is an error, so the caller keeps its
     /// marker and changes nothing.
@@ -2102,7 +2100,7 @@ mod tests {
         );
 
         // A stop that leaves it running, or an answer that cannot be read, never reads as
-        // stopped (Astra #901 r9 P2-4).
+        // stopped (#901).
         for running in [
             "ActiveState=active\nMainPID=4242\n",
             "ActiveState=deactivating\nMainPID=0\n",
@@ -2165,7 +2163,7 @@ mod tests {
         fs::rename(&kept, &units).unwrap();
     }
 
-    /// Astra #901 r12 P1-1: the `Registered` record is durable before the service's unit or
+    /// The `Registered` record is durable before the service's unit or
     /// its enablement link is recorded, so no crash leaves an enabled unit in a journal that
     /// does not say the service may run.
     #[test]
@@ -2191,7 +2189,7 @@ mod tests {
         }
     }
 
-    /// Astra #901 r12 P1-1, the crash boundary as an older build left it: the unit and its
+    /// The crash boundary as an older build left it: the unit and its
     /// enablement link are published and recorded, the `Registered` record is missing, and a
     /// reboot started the service. Recovery still stops it and asks whether it stopped
     /// before anything else; while it runs, recovery fails and the unit stays.
@@ -2245,7 +2243,7 @@ mod tests {
         assert_eq!(state, InstallState::Unfinished);
     }
 
-    /// A start that failed after `enable --now` (Astra #901 r10 P1-2): `quiesce` stops the
+    /// A start that failed after `enable --now` (#901): `quiesce` stops the
     /// service and asks whether it stopped. Shown stopped, the rollback runs as before. Not
     /// shown stopped, the installer is held: its rollback changes nothing, so the files and
     /// the journal stay for the next run's recovery.
@@ -2465,7 +2463,7 @@ done
     const OTHER_DROP_IN: &str =
         "/usr/local/lib/systemd/system/infraternal-firewall.service.d/10-x.conf";
 
-    /// Astra r18 P1-b: a hand-written firewall unit that a drop-in of its own changes, in a
+    /// A hand-written firewall unit that a drop-in of its own changes, in a
     /// folder `up` never lists, is never taken over: the proof runs before anything is
     /// replaced, names the drop-in, and the unit stays as it was.
     #[cfg(feature = "plugin-mesh")]
@@ -2503,7 +2501,7 @@ done
         assert_eq!(fs::read(&unit_path).unwrap(), HAND_UNIT);
     }
 
-    /// Astra r18 P1-b: a rollback that put the hand-written firewall unit back restarts it
+    /// A rollback that put the hand-written firewall unit back restarts it
     /// only when the manager, reloaded, would run that file alone. A drop-in that turned up
     /// after the takeover keeps the journal and starts nothing; once it is gone, the next
     /// install's recovery restarts the unit and finishes.

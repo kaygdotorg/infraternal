@@ -409,7 +409,7 @@ pub(crate) async fn run(
     cancelled: &Cancellation,
 ) -> Result<ExitCode, Failure> {
     let server = server_url(server_input)?;
-    // The join link's canonical form, as on Linux (Astra #901 r14 P2-5).
+    // The join link's canonical form, as on Linux (#901).
     let origin = super::server_origin(&server)?;
     if !approval_display_is_terminal(json_output) {
         return Ok(needs_terminal(&origin, json_output));

@@ -60,7 +60,7 @@ impl Substitute {
     }
 
     /// The substitute service manager shows the infraternal agent service stopped, the proof
-    /// a set aside needs (Astra #901 r13).
+    /// a set aside needs (#901).
     fn service_stopped(&self) {
         super::install::service_manager_stub(
             &self.0.join("tools/systemctl"),
@@ -171,7 +171,7 @@ fn up_without_contact_at(listener: &TcpListener, server: &str) -> Result<(), Fai
 }
 
 /// [`up_without_contact_at`] with the person's link options. With `--start-over` the
-/// work happens in the root helper (Astra #901 r15 P1-3): the
+/// work happens in the root helper (#901): the
 /// server check passes, the terminal is a stand-in, and sudo starts the real helper
 /// ([`link_helper_child`]), which stops as `Unreachable` once it is past its preflight.
 fn up_with_flags(
@@ -228,7 +228,7 @@ fn as_the_person_runs<R>(through_helper: bool, run: impl FnOnce() -> R) -> R {
 
 /// `infraternal <arguments>` as a person types it, run in a child of this test binary
 /// ([`up_cli_child`]) on `machine`: the real command-line parsing and dispatch, and what it
-/// printed, both streams, as the person reads it (Astra r18 P2-c). Fails if anything
+/// printed, both streams, as the person reads it. Fails if anything
 /// connected to `listener`.
 fn up_cli(machine: &Substitute, listener: &TcpListener, arguments: &[&str]) -> String {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -332,7 +332,7 @@ fn helper(input: &[u8]) -> Result<(), Failure> {
 }
 
 /// Make `path` and any missing folder above it, 0755, whatever the umask lets others write,
-/// as a set aside checks every folder from the root down (Astra #901 r14 P1-2).
+/// as a set aside checks every folder from the root down (#901).
 fn folders(path: &Path) {
     fs::DirBuilder::new()
         .recursive(true)
@@ -423,7 +423,7 @@ fn the_root_helper_refuses_the_check_request_on_an_installed_machine() {
 
 /// Give the machine at `root` a join settle's marker in a private pending join folder, and
 /// an identity in an agent folder that no journal owns: a marked root as a crash after the
-/// move leaves it once the install records are gone (Astra #901 r10 P1-1, case a).
+/// move leaves it once the install records are gone (#901, case a).
 fn marked(root: &Path) -> PathBuf {
     installed(root);
     let agent = root.join("var/lib/infraternal/agent");
@@ -434,10 +434,10 @@ fn marked(root: &Path) -> PathBuf {
     join
 }
 
-/// Astra #901 r10 P1-1: an ordinary `up` (as `server init` runs it) on a marked root is
+/// An ordinary `up` (as `server init` runs it) on a marked root is
 /// recovered before its preflight, so it hears what to do about the agent folder instead of
 /// being refused because the folder exists. As root this runs in process. The folder holds
-/// keys this join did not make, so it is named and never changed (r12 P2-5).
+/// keys this join did not make, so it is named and never changed.
 #[test]
 fn a_marked_root_is_recovered_before_the_preflight() {
     let machine = Substitute::new(true);
@@ -463,7 +463,7 @@ fn a_marked_root_is_recovered_before_the_preflight() {
     assert_eq!(machine.sudo_runs(), "");
 }
 
-/// Astra #901 r10 P1-1: as an ordinary account, `up` cannot look inside root's pending join,
+/// As an ordinary account, `up` cannot look inside root's pending join,
 /// so a pending join folder sends it to the root helper's settle check before anything else,
 /// and the helper's answer is final.
 #[test]
@@ -481,7 +481,7 @@ fn an_ordinary_account_asks_root_to_recover_before_the_preflight() {
 
 /// The root helper's settle check: without `--start-over` a join that must start over is a
 /// typed refusal, with it the check passes and leaves the retiring to the join itself. An
-/// agent folder this join did not make is refused with either (r12 P2-5) and never moved
+/// agent folder this join did not make is refused with either and never moved
 /// (D545): the commands that move it aside are printed instead.
 #[test]
 fn the_root_helper_answers_the_settle_check() {
@@ -505,7 +505,7 @@ fn the_root_helper_answers_the_settle_check() {
     assert!(agent.join("node-identity").exists());
 }
 
-/// Astra #901 r10 P2-3: a marker is reconciled only under the install journal's exclusive
+/// A marker is reconciled only under the install journal's exclusive
 /// lock. While another run holds it (an install that is writing its own marker), recovery
 /// fails and changes nothing; and a probe that fails for another reason than "not found"
 /// takes the same locked way, never the unlocked one.
@@ -583,7 +583,7 @@ fn root_only(path: &Path) -> bool {
 }
 
 /// The agent unit exactly as `up` writes it: only those bytes (or an older `up`'s) make a
-/// unit `up`'s own (Astra #901 r15 P1-1).
+/// unit `up`'s own (#901).
 fn own_unit() -> String {
     super::systemd_unit()
 }
@@ -606,7 +606,7 @@ fn unrecorded_service_files(root: &Path) -> [PathBuf; 3] {
     [unit, enabled, command]
 }
 
-/// Astra #901 r12 P2-5 and r13 P1, this join's own identity in an agent folder with no install
+/// This join's own identity in an agent folder with no install
 /// records, through each command `up` names. Without `--start-over` it is the start-over
 /// refusal; with it while the service runs, the service refusal; once it is shown stopped,
 /// the whole agent folder is set aside into a root-only `retired-1` (kept, never deleted)
@@ -944,7 +944,7 @@ fn kept_folder(root: &Path) -> PathBuf {
     kept.remove(0)
 }
 
-/// Astra #901 r13 P1, D545: `--start-over` never moves an agent folder that sits beside
+/// D545: `--start-over` never moves an agent folder that sits beside
 /// install files `up` did not record. It refuses, moves nothing, and prints the commands
 /// that move them all aside.
 #[test]
@@ -976,7 +976,7 @@ fn unrecorded_service_files_refuse_start_over_and_move_nothing() {
     assert!(text.contains(&agent.display().to_string()), "{text}");
 }
 
-/// Astra #901 r12 P2-5, D545: an identity this join did not make is never moved. Both commands
+/// D545: an identity this join did not make is never moved. Both commands
 /// are refused as a foreign agent folder and change nothing; the printed commands move it, whole,
 /// into a root-only kept folder.
 #[test]
@@ -1001,7 +1001,7 @@ fn a_foreign_agent_folder_is_never_moved_by_up() {
     assert_eq!(foreign.text().1, super::MANUAL_STEPS_NEXT);
     // `infraternal up <server>` as the person types it: the settle's recovery prints the
     // commands, which say to rerun with --start-over, since once they move the folder the
-    // settle marker is all that is left (Astra r17 P2-9, r18 P2-c).
+    // settle marker is all that is left.
     let printed = up_cli(&machine, &listener, &["up", &server]);
     let text = printed_steps(&printed);
     assert!(
@@ -1085,7 +1085,7 @@ fn an_unmarked_foreign_install_moves_aside_by_its_printed_commands() {
     );
 }
 
-/// Astra #901 r15 P2-4, D545: only the service files are left, with no
+/// D545: only the service files are left, with no
 /// `/var/lib/infraternal`. The preflight refuses with the commands, which move them aside, and
 /// `up` goes on. With nothing left at all, it goes on at once.
 #[test]
@@ -1198,7 +1198,7 @@ fn a_servers_published_command_is_kept() {
     );
 }
 
-/// Astra #901 r13 P1: a set aside checks the agent folder itself first. One that others may
+/// A set aside checks the agent folder itself first. One that others may
 /// change, or a link in its place, is refused, and nothing moves.
 #[test]
 fn a_set_aside_refuses_an_agent_folder_it_cannot_vouch_for() {
@@ -1238,7 +1238,7 @@ fn a_set_aside_refuses_an_agent_folder_it_cannot_vouch_for() {
     );
 }
 
-/// Astra #901 r15 P1-2: a set aside names every `retired-<n>` the pending join keeps, so one
+/// A set aside names every `retired-<n>` the pending join keeps, so one
 /// an earlier run left is never lost from view; the new one is the next number.
 #[test]
 fn a_set_aside_names_every_place_it_keeps() {
@@ -1280,7 +1280,7 @@ fn unit_proof(machine: &Substitute) -> super::install::set_aside::UnitProof {
     .unwrap()
 }
 
-/// Astra #901 r15 P1-1: a unit is `up`'s own only when its bytes are exactly a unit `up`
+/// A unit is `up`'s own only when its bytes are exactly a unit `up`
 /// wrote. `up`'s unit with an emptied `ExecStart=` and another command after it, which the
 /// service manager would run instead, is someone else's, named by its path.
 #[test]
@@ -1311,7 +1311,7 @@ fn a_unit_that_overrides_its_command_is_not_ours() {
     );
 }
 
-/// Astra #901 r15 P1-1: a drop-in folder for the agent's unit can change what it runs, so
+/// A drop-in folder for the agent's unit can change what it runs, so
 /// with one the unit is not `up`'s own, and the drop-in is the path named. Moving the drop-in
 /// away (to a folder the person keeps) and running again sets the install aside.
 #[test]
@@ -1375,7 +1375,7 @@ fn a_drop_in_for_the_agent_unit_is_named_and_refused() {
     );
 }
 
-/// Astra #901 r16 P1-3: a drop-in for the agent's unit, left with no unit file beside it,
+/// A drop-in for the agent's unit, left with no unit file beside it,
 /// would apply to the unit `up` is about to write. The preflight refuses it with the commands
 /// that move it aside (D545); run as printed, that refusal is gone, and each refusal keeps its
 /// file in a kept folder of its own.
@@ -1422,7 +1422,7 @@ fn an_orphaned_drop_in_is_refused_before_anything_is_installed() {
     }
 }
 
-/// Astra #901 r16 P2-6: a set aside refused for something other than a running service says
+/// A set aside refused for something other than a running service says
 /// so. With the service stopped, an orphaned drop-in found by the conflict checks is an
 /// install conflict (its own text names it), never "the service is still running", whose
 /// "stop it" step would change nothing. With the service running too, running comes first.
@@ -1474,7 +1474,7 @@ fn a_conflict_found_while_setting_aside_is_not_a_running_service() {
     assert!(!join.join("retired-1").exists());
 }
 
-/// Astra #901 r15 P2-6: an enablement link at the agent's name that points somewhere else is
+/// An enablement link at the agent's name that points somewhere else is
 /// what the refusal names, by its own path, never the unit file beside it.
 #[test]
 fn a_stray_enablement_link_is_named_by_its_own_path() {
@@ -1496,7 +1496,7 @@ fn a_stray_enablement_link_is_named_by_its_own_path() {
     assert!(files.iter().all(|file| fs::symlink_metadata(file).is_ok()));
 }
 
-/// Astra #901 r14 P1-2: before a recovery reads the pending join or a set aside moves
+/// Before a recovery reads the pending join or a set aside moves
 /// anything, every folder from the root down is checked. An install folder others may write
 /// to, or a pending join that is a link to a folder elsewhere, is refused, and nothing moves.
 #[test]
@@ -1529,7 +1529,7 @@ fn a_set_aside_refuses_folders_above_it_that_others_could_change() {
     assert!(!elsewhere.join("retired-1").exists());
 }
 
-/// Astra #901 r14 P2-3 and r15 P2-5: `up --start-over` run as a person. `up` itself moves
+/// `up --start-over` run as a person. `up` itself moves
 /// nothing: it asks sudo once, for the program it was started from, and the root helper does
 /// the set aside of this join's own agent folder.
 #[test]
@@ -1557,13 +1557,13 @@ fn a_set_aside_asks_sudo_once_and_the_helper_moves_the_install() {
     assert!(!agent.exists());
 }
 
-/// Astra #901 r15 P1-3, r16 P1-2: `up` asks for administrator access only to run a program
+/// `up` asks for administrator access only to run a program
 /// that only root or the person can change, on a path only they can change (here the
 /// substitute machine's owner and the person are this test's account). A folder above it
 /// others may write to, even a sticky one, a
 /// link on the way, or a program its group may write are refused, and sudo is never asked.
 /// The printed way out is the install command into the person's home folder, never a copy
-/// of the refused file (Astra r17 P1-1); the program it leaves there runs (not
+/// of the refused file; the program it leaves there runs (not
 /// `/usr/local/bin`, whose `infraternal` the install's preflight refuses).
 #[test]
 fn a_program_another_account_can_change_is_not_run_as_root() {
@@ -1609,7 +1609,7 @@ fn a_program_another_account_can_change_is_not_run_as_root() {
     assert_eq!(machine.sudo_runs(), "");
     // The printed way out is the install commands, joined by `&&`, which save a fresh,
     // verified copy in a new folder only the person can open, and then print its path; never
-    // a copy of the refused file, whose path it doesn't print (Astra r17 P1-1, r18 P1-a).
+    // a copy of the refused file, whose path it doesn't print.
     let step = super::fresh_copy_step();
     let mut commands = super::FRESH_COPY_COMMANDS.to_vec();
     commands.push(super::fresh_copy_run(false));
@@ -1648,7 +1648,7 @@ fn a_program_another_account_can_change_is_not_run_as_root() {
     );
 }
 
-/// Astra #901 r16 P3: with no test substitute, the program `up` checks before it asks sudo
+/// With no test substitute, the program `up` checks before it asks sudo
 /// must be the very file this process runs (same device and inode). This test binary, linked
 /// under a root-only path, passes; a byte-for-byte copy of it at that path is refused.
 #[test]
@@ -1678,7 +1678,7 @@ fn the_program_checked_is_the_one_this_process_runs() {
     );
 }
 
-/// Orch on r13 (Astra #901 r16 P1-2): the program the install script leaves in the person's
+/// Orch on r13 (#901): the program the install script leaves in the person's
 /// own home folder is run as root, since only root and the person can change it. A folder
 /// on the way owned by a third account, or one its group may write, is refused.
 #[test]
@@ -1713,7 +1713,7 @@ fn a_program_in_the_persons_own_folder_is_run() {
     );
 }
 
-/// Astra #901 r15 P1-3: the root helper first checks that it is the very program `up` was
+/// The root helper first checks that it is the very program `up` was
 /// started from (device and inode). Any other identity stops it before it does anything.
 #[test]
 fn the_helper_stops_when_it_is_not_the_program_up_ran() {
@@ -1731,7 +1731,7 @@ fn the_helper_stops_when_it_is_not_the_program_up_ran() {
     assert!(!join.join("retired-1").exists());
 }
 
-/// Astra #901 r12 P1-2: while one run owns the pending join (a link helper waiting for its
+/// While one run owns the pending join (a link helper waiting for its
 /// approval, or settling), every other run that would recover or retire it stops at once
 /// and changes nothing: a second lock, `up`'s settle check in process, and the root helper's.
 #[test]
@@ -1771,7 +1771,7 @@ fn a_link_at_the_join_lock_is_refused() {
     assert!(crate::up_link_helper::lock_join(&machine.0).is_err());
 }
 
-/// Astra #901 r10, case b: an install that committed and left only its settle marker. As
+/// Case b: an install that committed and left only its settle marker. As
 /// root, `up` clears the marker and ends in the calm "already joined" outcome, never the
 /// refusal an existing install gets.
 #[test]
@@ -1795,7 +1795,7 @@ fn leftover_marker(root: &Path) -> PathBuf {
     join
 }
 
-/// Astra #901 r12 P2-3: a device committed to another server, or with no enrollment, has not
+/// A device committed to another server, or with no enrollment, has not
 /// joined the server `up` names. The leftover marker still goes (the install did commit), and
 /// `up` goes on to the refusal any existing install gets, never "already joined".
 #[test]
@@ -1817,7 +1817,7 @@ fn a_leftover_marker_is_no_join_to_another_server() {
 }
 
 /// The one reader of a device's enrolled server: the canonical origin, and `None` only when
-/// there is no enrollment (r12 P2-3).
+/// there is no enrollment.
 #[test]
 fn the_enrolled_origin_is_read_in_canonical_form() {
     let machine = Substitute::new(true);
@@ -1833,7 +1833,7 @@ fn the_enrolled_origin_is_read_in_canonical_form() {
 
 /// A trailing DNS dot names the same server on both sides: an identity enrolled as
 /// `https://infra.example.org.` reads back without it, the form `server init` puts in a join
-/// link, and the settle check takes the typed server with or without it (Astra #901 r13).
+/// link, and the settle check takes the typed server with or without it (#901).
 #[test]
 fn a_trailing_dot_is_the_same_enrolled_server() {
     let machine = Substitute::new(true);
@@ -1892,7 +1892,7 @@ fn the_root_helper_says_when_the_marker_was_only_left_over() {
 }
 
 /// The root helper's answer to the settle check names the device joined only to the server
-/// it was asked about (r12 P2-3); the marker goes either way.
+/// it was asked about; the marker goes either way.
 #[test]
 fn the_settle_check_says_joined_only_for_the_enrolled_server() {
     let machine = Substitute::new(true);
@@ -1911,7 +1911,7 @@ fn the_settle_check_says_joined_only_for_the_enrolled_server() {
     );
 }
 
-/// The real service manager on a lane test VM (Astra #901 r15 and r16, D545, VM rows): the
+/// The real service manager on a lane test VM (#901, D545, VM rows): the
 /// unit proof, the set aside and the printed commands on `/`, against systemd itself. Every
 /// command `up` prints is run exactly as printed by the person who ran sudo (`$SUDO_USER`,
 /// through `runuser`), never as root and never by the test's own hand, and then the install's
@@ -2100,7 +2100,7 @@ fn real_service_manager_rows() {
         "systemd's own answers for up's unit pass the proof"
     );
 
-    // Row 2b (Astra #901 r16): a drop-in for every service that only sets how a stop
+    // Row 2b (#901): a drop-in for every service that only sets how a stop
     // failure ends passes; one that preloads a library into every service is named as
     // shared, never as a file of up's to move (P2-6).
     fs::DirBuilder::new()
@@ -2124,7 +2124,7 @@ fn real_service_manager_rows() {
                 && text.contains("every other service")),
         "{proof:?}"
     );
-    // The exact setting and the variable's name, never its value (Astra r17 P2-8), whose
+    // The exact setting and the variable's name, never its value, whose
     // call it is, and no command (orch on r13c).
     let UnitProof::Shared(text) = &proof else {
         unreachable!()
@@ -2225,7 +2225,7 @@ fn real_service_manager_rows() {
     run(&["daemon-reload"]);
 }
 
-/// VM rows for the program `up` asks sudo to run (orch on r13, Astra #901 r16 P1-2), run by
+/// VM rows for the program `up` asks sudo to run (orch on r13, #901), run by
 /// a person (not root) from the copy of this test binary under test: `UP_PROGRAM_ROW=refused`
 /// expects it refused (the script then checks the printed way out and follows it as
 /// printed), `UP_PROGRAM_ROW=run` expects it accepted. The device's own root is root, and

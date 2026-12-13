@@ -537,7 +537,7 @@ async fn join(
     cancelled: &Cancellation,
 ) -> Result<Value, Stop> {
     let server = server_url(server_input)?;
-    // The join link's canonical form, as on Linux (Astra #901 r14 P2-5).
+    // The join link's canonical form, as on Linux (#901).
     let origin = super::super::server_origin(&server)?;
     if !acceptable_name(name) {
         return Err(Stop::new("invalid_name"));

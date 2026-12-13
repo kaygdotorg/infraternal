@@ -28,7 +28,7 @@ use std::io::{self, Write};
 use infraternal_roster::join_link;
 use zeroize::Zeroizing;
 
-/// The three ways a join link ends without a join, as `up` reports them (Astra r6 P2-6): the
+/// The three ways a join link ends without a join, as `up` reports them: the
 /// wait's `up_link_wait::LinkEnd` without the broken key holder, which is no link end. It
 /// carries no error, so it is `Copy` and fits in `up`'s failure kinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,8 +74,7 @@ pub(crate) enum LinkRefusal {
     /// and whatever else that install left, into a root-only folder the person keeps (D545).
     ForeignAgentFolder,
     /// An agent folder no install journal records is to be set aside, and the infraternal
-    /// agent service is not shown stopped: nothing moves until the person stops it (Astra
-    /// #901 r13 P1).
+    /// agent service is not shown stopped: nothing moves until the person stops it (#901).
     AgentRunning,
     /// `--start-over` found the infraternal agent's install files (its unit, enablement link,
     /// program folder or command link) with no install journal: they are not this join's, so
@@ -92,7 +91,7 @@ pub(crate) enum LinkRefusal {
 }
 
 /// Every refusal, in the order of [`LinkRefusal::code`]: the root helper sends a refusal to
-/// `up` as its index in this list plus one (Astra #901 r15 P1-3).
+/// `up` as its index in this list plus one (#901).
 #[cfg_attr(
     not(target_os = "linux"),
     expect(
@@ -121,7 +120,7 @@ const LINK_REFUSALS: [LinkRefusal; 9] = [
 )]
 impl LinkRefusal {
     /// The one byte the root helper sends for this refusal, so `up` names exactly it and its
-    /// next step: the set aside runs in the helper, whose refusals `up` reports (r15 P1-3).
+    /// next step: the set aside runs in the helper, whose refusals `up` reports.
     pub(crate) fn code(self) -> u8 {
         let index = LINK_REFUSALS
             .iter()
@@ -251,7 +250,7 @@ pub(crate) fn link_qr(link: &str) -> Option<Zeroizing<String>> {
     Some(rendered)
 }
 
-/// The trusted-terminal warning (paper §6.1, Astra #901 r8). Both `up` and `server init`
+/// The trusted-terminal warning (paper §6.1, #901). Both `up` and `server init`
 /// print it before any link, so the person checks the terminal path (the console, or SSH from
 /// their own device) before a secret is on the screen. One string for both, so the two
 /// prompts cannot drift.

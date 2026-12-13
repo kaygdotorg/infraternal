@@ -105,7 +105,7 @@ pub(crate) trait KeyHolder {
 /// Once this host has sent a possession proof, [`wait_for_join`] reports every end as
 /// [`LinkEnd::CommitUnknown`]: neither the listen window closing, nor the server ending the
 /// request, nor the key holder breaking proves that the keeper did not commit the change
-/// (Astra r6 P2-6, #901 r8).
+/// (#901).
 #[derive(Debug)]
 pub(crate) enum LinkEnd {
     /// The server ended the request before this host signed anything: it expired, was

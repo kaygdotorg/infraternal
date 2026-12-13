@@ -549,7 +549,7 @@ fn read_pending_key(data: &Path) -> io::Result<Option<PKey<openssl::pkey::Privat
     let file = match std::fs::OpenOptions::new()
         .read(true)
         // Nonblocking, so a FIFO at the name is opened, refused as not a file, and never
-        // waited on (Astra #901 r13).
+        // waited on (#901).
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(data.join(PENDING_JOIN_KEY))
     {
@@ -1262,7 +1262,7 @@ fn load_snapshot(data: &Path) -> io::Result<(StoredIdentity, Snapshot)> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         // Nonblocking, so a FIFO at the name is opened, refused as not a file, and never
-        // waited on (Astra #901 r13).
+        // waited on (#901).
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(data.join("identity.json"))?;
     let metadata = file.metadata()?;
@@ -1302,11 +1302,11 @@ pub(crate) fn local_enrolled_host(data: &Path, uid: u32) -> io::Result<uuid::Uui
 
 /// The canonical server origin the device's infraternal agent is enrolled to, read from the
 /// private identity in `data` through the same checked, no-follow read as
-/// [`local_enrolled_host`]; `None` only when no identity is stored there (Astra #901 r12 P2-3).
+/// [`local_enrolled_host`]; `None` only when no identity is stored there (#901).
 ///
 /// The origin is in the join link's canonical form (`join_link::canonical_origin`: no default
-/// port, no trailing DNS dot), the one form `up` and `server init` both compare in (Astra
-/// #901 r13). A legacy identity without a public origin is read as `https://<server name>`,
+/// port, no trailing DNS dot), the one form `up` and `server init` both compare in (#901).
+/// A legacy identity without a public origin is read as `https://<server name>`,
 /// the way the service's own migration reads it. `up` and `server init` both decide "this device
 /// already joined this server" from this one reader, never from the install alone.
 ///
@@ -1343,7 +1343,7 @@ pub(crate) fn local_enrollment_matches(
 
 /// A stored origin in the join link's canonical form, so one written before `up` canonicalized
 /// (`https://example.org.`) still names the same server; a value that does not parse is kept
-/// as it is and so never matches a canonical one (Astra #901 r13).
+/// as it is and so never matches a canonical one (#901).
 #[cfg(all(machine_up, target_os = "macos"))]
 fn canonical_or_same(stored: &str) -> String {
     infraternal_roster::join_link::canonical_origin(stored).unwrap_or_else(|_| stored.to_owned())

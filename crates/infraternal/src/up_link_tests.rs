@@ -43,7 +43,7 @@ fn the_link_for_the_configured_server_matches_the_contract_vector() {
 }
 
 /// The machine-readable names of a link's end are stable: scripts read them from the command
-/// output's `data.link` (Astra r6 P2-6).
+/// output's `data.link`.
 #[test]
 fn link_end_names_are_stable() {
     assert_eq!(LinkEndKind::Expired.as_str(), "expired");
@@ -140,7 +140,7 @@ fn the_qr_code_is_byte_mode_at_level_m() {
 }
 
 /// The terminal gets the trusted-terminal warning first, exactly [`TRUSTED_TERMINAL`], and
-/// only then the link, the QR code and the closing warning (Astra #901 r8).
+/// only then the link, the QR code and the closing warning (#901).
 #[test]
 fn the_terminal_shows_the_warning_before_the_link_and_qr() {
     let link = "https://x.example/#join=a&k=b";

@@ -38,8 +38,8 @@ futures-util = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 nix = { workspace = true, features = ["resource", "dir"] }
 # Always built, for its renameat_with(NOREPLACE): `up`'s set aside never replaces a name it
-# moves to, and nix's renameat2 is glibc-only while release builds are musl (Astra #901 r16
-# P3). The server plugin adds the process feature it uses.
+# moves to, and nix's renameat2 is glibc-only while release builds are musl (#901).
+# The server plugin adds the process feature it uses.
 rustix = { version = "1.1.6", features = ["fs"] }
 openssl = { workspace = true, optional = true }
 qrcodegen = { version = "1.8.0", optional = true }

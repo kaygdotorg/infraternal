@@ -230,7 +230,7 @@ pub(super) fn remove_at(
     retire: impl FnOnce(&Path, &Snapshot) -> io::Result<(Vec<String>, bool)>,
 ) -> io::Result<Vec<String>> {
     // A pending join left beside the install goes too (#801 L1), under its own lock, which is
-    // taken before the install journal's, in the order `up` takes them (Astra #901 r12 P1-2).
+    // taken before the install journal's, in the order `up` takes them (#901).
     // Without a pending join nothing is locked, so no lock file is made here.
     let join = root.join(JOIN);
     let join_lock = match existing(&join)? {

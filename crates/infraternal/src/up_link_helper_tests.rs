@@ -509,7 +509,7 @@ async fn an_install_cut_off_before_the_move_recovers_the_same_keys() {
 }
 
 /// Power lost after the move into the agent's folder, before the service started or the
-/// installer committed (Astra #901 r7 F1): the device is not taken for a joined one. The
+/// installer committed (#901): the device is not taken for a joined one. The
 /// identity comes back from the agent's folder, unpinned and unbound, so the installer's
 /// rollback cannot take it and the next approval is anchor-only with the same keys.
 #[cfg(feature = "plugin-mesh")]
@@ -606,7 +606,7 @@ async fn a_committed_install_only_loses_its_leftover_marker() {
     assert!(host_roster::holds_anchor(&settled).unwrap());
 }
 
-/// An undo that failed before it moved anything (Astra #901 r7 F2), so the installer's
+/// An undo that failed before it moved anything (#901), so the installer's
 /// rollback then took the agent's folder and the identity with it: the marker stays, and the
 /// next run is told to start over, never offered fresh keys while the record is live. Only
 /// `--start-over` clears it. This is the failed undo, not [`Undone::StartOver`].
@@ -637,7 +637,7 @@ async fn a_failed_undo_makes_the_next_run_start_over() {
     assert_ne!(fresh.offer().installation_id, offer.installation_id);
 }
 
-/// A start that failed after the service came up (Astra #901 r10 P1-2): the service is
+/// A start that failed after the service came up (#901): the service is
 /// stopped and shown stopped before the undo moves anything. When that fails, nothing is
 /// undone: the identity and its mesh key stay in the agent's folder, the pin and the marker
 /// stay, and the next run recovers once the service is stopped.
@@ -753,8 +753,8 @@ async fn an_undo_cut_off_after_the_move_back_is_finished_next_time() {
     assert_eq!(again.offer(), &offer);
 }
 
-/// A marker beside an agent folder that holds the identity but no install records (JU5's
-/// fixture; Astra #901 r12 P2-5). When the identity is this settle's own, it is orphaned:
+/// A marker beside an agent folder that holds the identity but no install records (JU5's fixture; #901).
+/// When the identity is this settle's own, it is orphaned:
 /// recovery moves nothing by itself and the fresh path is not taken; once the folder is set
 /// aside into the pending join, the join starts over and the retired folder is kept. When the
 /// identity is not this settle's, the folder is someone else's: an error that moves nothing.
@@ -872,7 +872,7 @@ fn no_marker_means_nothing_to_recover() {
     }
 }
 
-/// Astra #901 r12 P2-4: a marker that is no file `up` wrote (a FIFO, one others may read, one
+/// A marker that is no file `up` wrote (a FIFO, one others may read, one
 /// with a second link) is an error that keeps it and changes nothing, never "start over",
 /// and a FIFO is refused at once instead of hanging recovery. Contents that are no digest
 /// are the bad-digest case, which starts over.
@@ -917,7 +917,7 @@ fn a_marker_up_did_not_write_is_an_error_not_a_start_over() {
     assert!(marked(&join), "the marker goes only with --start-over");
 }
 
-/// Astra #901 r12 P1-2: under the pending join's lock, a start-over removes a marked join only
+/// Under the pending join's lock, a start-over removes a marked join only
 /// when the recovery under that same lock said the join must start over. A marker that
 /// recovery did not leave for it is refused and kept, never removed with the join.
 #[test]
@@ -1075,7 +1075,7 @@ fn frames_are_bounded_and_exact() {
     assert!(parse_start(&[16, b'a']).is_err(), "an unknown flag");
 }
 
-/// Astra #901 r15 P1-3: the set aside runs in this helper, so a refusal it reaches goes to `up`
+/// The set aside runs in this helper, so a refusal it reaches goes to `up`
 /// by name, one byte each, and `up` prints that refusal's own next step; the install
 /// preflight's refusal has a byte apart from all of them.
 #[test]

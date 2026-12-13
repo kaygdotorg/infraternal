@@ -2020,7 +2020,7 @@ fn linux_default_agent_data_is_the_xdg_folder() {
 
 /// A FIFO at the identity's or the pending join key's name is refused at once, never waited
 /// on: `server init`'s enrolled-origin read and `up`'s recovery would otherwise hang until
-/// something wrote to it (Astra #901 r13).
+/// something wrote to it (#901).
 #[cfg(target_os = "linux")]
 #[test]
 fn a_fifo_at_the_identity_or_pending_key_is_refused_without_blocking() {

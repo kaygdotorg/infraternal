@@ -1302,7 +1302,7 @@ fn packaged_unit_text(path: &Path) -> String {
 }
 
 /// [`installed_services`], with the agent unit files in `retiring` not counted: a set aside
-/// has proven them `up`'s own and is about to move them (Astra #901 r15 P2-7). They are kept
+/// has proven them `up`'s own and is about to move them (#901). They are kept
 /// apart from `recovery`, an unfinished install's own records, so a set aside never turns
 /// off what only an unfinished install may skip (the existing-interface check).
 pub(super) fn installed_services_except(
@@ -1313,7 +1313,7 @@ pub(super) fn installed_services_except(
     retiring: &[PathBuf],
 ) -> io::Result<()> {
     // A drop-in for the agent's unit alone changes how it would run, whether or not a unit
-    // file is there yet (Astra #901 r16 P1-3); one left by another install is named.
+    // file is there yet (#901); one left by another install is named.
     if let Some(path) = super::set_aside::drop_in(root)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -1341,20 +1341,20 @@ pub(super) fn installed_services_except(
                 continue;
             }
             if entry.file_name() == SERVICE_NAME {
-                // An /etc unit is told apart as `up`'s or not (JU5 on r10, Astra #901 r14
-                // P1-1, r15 P1-1); the preflight's printed commands name it first (D545). One a
+                // An /etc unit is told apart as `up`'s or not (JU5 on r10, #901);
+                // the preflight's printed commands name it first (D545). One a
                 // package put elsewhere is the package's.
                 if relative != "etc/systemd/system" {
                     return Err(refused(packaged_unit_text(&entry.path())));
                 }
                 // Each cause keeps its own text: a proof that couldn't be read is that error,
                 // and shared configuration is named as shared, never as a file to move
-                // (Astra #901 r16 P2-6).
+                // (#901).
                 return Err(
                     match super::set_aside::agent_unit_proof(root, owner, systemctl)? {
                         super::set_aside::UnitProof::Ours => refused(super::UNRECORDED_INSTALL),
                         super::set_aside::UnitProof::NotOurs(path) => {
-                            // The exact file the refusal is about (Astra #901 r15 P2-6).
+                            // The exact file the refusal is about (#901).
                             eprintln!(
                                 "infraternal up: {} wasn't written by infraternal up.",
                                 path.display()

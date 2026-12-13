@@ -338,7 +338,7 @@ fn identity_key_is_private_stable_and_refused_when_readable() {
 }
 
 /// A FIFO at the key's name is refused at once by both readers, the agent's load and `up`'s
-/// installation read, instead of blocking until something writes to it (Astra #901 r13).
+/// installation read, instead of blocking until something writes to it (#901).
 #[test]
 fn a_fifo_at_the_identity_key_is_refused_without_blocking() {
     let scratch = Scratch::new();

@@ -1,5 +1,5 @@
-//! Setting aside this join's own agent folder when no install journal records it (#801 L1;
-//! Astra #901 r12 P2-5, r13, r14). `up --start-over` does this for the agent folder an
+//! Setting aside this join's own agent folder when no install journal records it (#801 L1; #901).
+//! `up --start-over` does this for the agent folder an
 //! earlier try of this join left (its identity is this join's own). Nothing is ever deleted:
 //! the folder goes, whole, into a new root-only `retired-<n>` folder inside the pending join,
 //! which every later removal of the pending join keeps.
@@ -28,12 +28,12 @@
 //!    with no main process ([`Refused::Running`] otherwise, and only then). Then the process
 //!    and service conflict checks the preflight runs (any infraternal agent process, the
 //!    mesh interface, any unit that uses the install's paths) run; what they find, or can't
-//!    read, is a [`Refused::Conflict`] with its own text (Astra #901 r16 P2-6). An unfinished
-//!    install's own exemptions are never borrowed (Astra #901 r15 P2-7).
+//!    read, is a [`Refused::Conflict`] with its own text (#901). An unfinished
+//!    install's own exemptions are never borrowed (#901).
 //!
 //! Then the agent folder moves. The move never replaces an entry (no-replace rename) and
 //! checks that the folder is still the one checked in step 2 (device and inode), before and
-//! after. A set aside only goes forward (Astra #901 r15 P1-2): what moved stays in its
+//! after. A set aside only goes forward (#901): what moved stays in its
 //! `retired-<n>`, and `up` names every `retired-<n>` in the pending join
 //! ([`SetAside::kept`]), so nothing set aside earlier is lost from view.
 
@@ -118,7 +118,7 @@ pub(in crate::up) struct SetAside {
 pub(in crate::up) enum Refused {
     /// The service manager shows the agent service running (`LinkRefusal::AgentRunning`).
     /// Nothing moved. Only that: stopping the service is the step this refusal prints, so
-    /// any other cause gets its own variant (Astra #901 r16 P2-6).
+    /// any other cause gets its own variant (#901).
     Running,
     /// Install files are there and only the agent folder may move (`--start-over`;
     /// `LinkRefusal::AgentInstalled`).
@@ -148,8 +148,8 @@ impl From<Errno> for Refused {
     }
 }
 
-/// Check the folders a recovery or a set aside works in before it reads anything there (Astra
-/// #901 r14 P1-2): every folder from `root` down to the install's data folder, and the
+/// Check the folders a recovery or a set aside works in before it reads anything there (#901):
+/// every folder from `root` down to the install's data folder, and the
 /// pending join when there is one (see the module docs). Nothing missing is an error; a link,
 /// another owner, or a folder others may write to is.
 ///
@@ -284,7 +284,7 @@ fn unit_proof(
         return Ok(UnitProof::NotOurs(path));
     }
     if root == Path::new("/") {
-        // What the manager would run must be exactly that unit (Astra #901 r16 P1-3, P2-5).
+        // What the manager would run must be exactly that unit (#901).
         let busctl = super::effective_unit::busctl_beside(systemctl)?;
         let unit = super::effective_unit::Unit::Agent {
             with_pre: known.contains("ExecStartPre="),
@@ -292,7 +292,7 @@ fn unit_proof(
         if let Err(disagreement) = super::effective_unit::verify(&busctl, unit) {
             // The unit is up's own; what differs comes from files that apply to other services
             // too, or from an answer that can't be read. Neither is fixed by moving the unit,
-            // so it gets its own text (Astra #901 r16 P2-6).
+            // so it gets its own text (#901).
             return Ok(UnitProof::Shared(disagreement.text(unit)));
         }
     }
@@ -459,9 +459,9 @@ fn path_of(folders: &Folders, entry: &Entry) -> io::Result<PathBuf> {
 /// The preflight's conflict checks, before anything moves (step 3): on a real root, no
 /// infraternal agent process may run, and the existing-interface check runs as for a fresh
 /// install; and no unit may use the install's paths but the proven unit file in `entries`,
-/// the only exemption (Astra #901 r15 P2-7). Whatever they find, or fail to read, is a
+/// the only exemption (#901). Whatever they find, or fail to read, is a
 /// [`Refused::Conflict`] with its own text, never [`Refused::Running`]: that one's step (stop
-/// the service) would not help, and `up` would ask for it again (Astra #901 r16 P2-6).
+/// the service) would not help, and `up` would ask for it again (#901).
 fn no_conflicts(
     root: &Path,
     owner: u32,
@@ -573,7 +573,7 @@ pub(in crate::up) fn set_aside(
             entry.identity,
         )?;
     }
-    // Whatever modes it had, the kept folder is root's alone (Astra #901 r13 P1).
+    // Whatever modes it had, the kept folder is root's alone (#901).
     let agent = openat(&retired.fd, "agent", folder_flags(), Mode::empty())?;
     fchown(
         &agent,

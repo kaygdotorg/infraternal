@@ -209,7 +209,7 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
     let mut output = io::stdout();
     let tell = |output: &mut io::Stdout, failure: Failure| {
         // The person reads the reason from `up`; a broken pipe here changes nothing. A refusal
-        // with its own next step goes by name, so `up` prints that step (Astra #901 r15 P1-3).
+        // with its own next step goes by name, so `up` prints that step (#901).
         let started = match failure {
             Failure::Link(refusal) => Started::Refused(refusal.code()),
             Failure::InstallConflict => Started::Refused(pipe::PREFLIGHT_REFUSED),
@@ -221,7 +221,7 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
     };
     // This run owns the pending join until it returns: recovery, the offer, a start-over,
     // the wait for the approval and the settle all happen under one lock, taken before the
-    // install journal's (Astra #901 r12 P1-2).
+    // install journal's (#901).
     let lock = pipe::lock_join(&machine.root).map_err(|error| {
         eprintln!("infraternal up: {error}");
         tell(&mut output, Failure::LocalState)
@@ -241,7 +241,7 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
     }
     // A settle a crash or a failed undo left behind is reconciled before anything else, so a
     // half-finished install is never taken for a joined device and `--start-over` never
-    // discards keys this could recover (Astra #901 r7; `up_link_helper::recover`).
+    // discards keys this could recover (#901; `up_link_helper::recover`).
     let (recovered, install) = match recover_settle(machine, start_over, &lock) {
         Ok(found) => found,
         Err(Failure::Link(crate::up_link::LinkRefusal::StartOver)) => {
@@ -372,7 +372,7 @@ fn rooted(root: &Path, path: &str) -> std::path::PathBuf {
 /// Whether a join settle's marker may be there, as far as this process can tell: anything
 /// but a clean "not found" counts, so an unreadable pending join (an ordinary account
 /// cannot look inside root's 0700 folder) or an error goes to the privileged recovery
-/// rather than past it (Astra #901 r10 P2-3).
+/// rather than past it (#901).
 pub(super) fn settle_marker_seen(root: &Path) -> bool {
     !matches!(
         std::fs::symlink_metadata(rooted(root, JOIN_DATA).join(SETTLING)),
@@ -381,7 +381,7 @@ pub(super) fn settle_marker_seen(root: &Path) -> bool {
 }
 
 /// Reconcile a join settle that a crash or a failed undo left behind, as root, before any
-/// other step of `up` looks at the install (Astra #901 r7, r10 P1-1 and P2-3). Every `up`
+/// other step of `up` looks at the install (#901). Every `up`
 /// that can install or re-join comes here first: the link helper, and an ordinary `up` before
 /// its preflight (`up::run`, through the root helper's `SETTLE_CHECK_REQUEST` when it
 /// is not root), so a marked root never fails the preflight before it is recovered.
@@ -393,14 +393,14 @@ pub(super) fn settle_marker_seen(root: &Path) -> bool {
 /// the marker read again and reconciled ([`recover`]); the lock is held throughout. A
 /// concurrent install holds that lock, so its fresh marker is never taken for a crash.
 ///
-/// The caller holds the pending join's lock (`lock`, Astra #901 r12 P1-2) and keeps it for
+/// The caller holds the pending join's lock (`lock`, #901) and keeps it for
 /// whatever it does with the result, so no other run changes the pending join in between.
 ///
 /// Paths are under `machine.root`, so tests run this on a scratch root.
 ///
 /// An agent folder no install journal records holding this join's own identity
 /// ([`Recovered::Orphaned`]) is set aside whole into the pending join under both locks with
-/// `start_over` ([`set_aside`], Astra #901 r12 P2-5, r13). The result is then `StartOver`:
+/// `start_over` ([`set_aside`], #901). The result is then `StartOver`:
 /// the install begins again on an empty agent folder. One holding an identity this join did
 /// not make is never moved: `up` prints the commands that move it aside (D545).
 ///
@@ -428,7 +428,7 @@ pub(super) fn recover_settle(
         ),
         _ => {
             // The folders recovery reads and moves in are checked first, so none can be a
-            // link or another account's (Astra #901 r14 P1-2).
+            // link or another account's (#901).
             super::install::set_aside::trusted_folders(&machine.root, machine.owner)
                 .map_err(local)?;
             let systemctl = machine.tool(&machine.systemctl, Failure::NoSystemd)?;
@@ -445,8 +445,7 @@ pub(super) fn recover_settle(
                 Ok(recovered) => recovered,
                 Err(error) if pipe::foreign_agent_folder(&error) => {
                     // Once the commands move the foreign folder, this join's settle marker is
-                    // all that is left, which only `--start-over` goes on from (Astra r17
-                    // P2-9).
+                    // all that is left, which only `--start-over` goes on from.
                     let rerun = if start_over {
                         Rerun::Same
                     } else {
@@ -470,7 +469,7 @@ pub(super) fn recover_settle(
 }
 
 /// Set aside this join's own agent folder, which no install journal records, into a
-/// root-only `retired-<n>` in the pending join (Astra #901 r12 P2-5, r13, r14), with every
+/// root-only `retired-<n>` in the pending join (#901), with every
 /// proof `install::set_aside` makes first: trusted folders held open, no install files beside
 /// it, no conflicting process or unit, the service shown stopped. `up` then says where it
 /// went, on standard error, which the person sees and which a JSON result never mixes with.
@@ -512,7 +511,7 @@ fn set_aside(
             Err(Failure::Link(LinkRefusal::AgentInstalled))
         }
         Err(Refused::UnknownUnit(path)) => {
-            // The exact file (Astra #901 r15 P2-6), then the commands that move it aside.
+            // The exact file (#901), then the commands that move it aside.
             eprintln!(
                 "infraternal up: {} wasn't written by infraternal up.",
                 path.display()
@@ -522,7 +521,7 @@ fn set_aside(
         }
         Err(Refused::Conflict(error)) => {
             // Its own text; "resolve the conflict shown above" follows it, as for a fresh
-            // install refused for the same thing (Astra #901 r16 P2-6).
+            // install refused for the same thing (#901).
             eprintln!("infraternal up: {error}");
             print_manual_steps(machine, hold, Rerun::Same)?;
             Err(Failure::InstallConflict)
@@ -564,7 +563,7 @@ pub(super) fn set_aside_text(retired: &Path) -> String {
 }
 
 /// The line `up` adds after [`set_aside_text`] when the pending join keeps set-aside files in
-/// more places than `retired` (an earlier run stopped part way, Astra #901 r15 P1-2): every
+/// more places than `retired` (an earlier run stopped part way, #901): every
 /// one of them, so nothing set aside is lost from view. `None` when `retired` is the only one.
 pub(super) fn kept_text(kept: &[std::path::PathBuf], retired: &Path) -> Option<String> {
     if kept.iter().all(|place| place == retired) {
@@ -581,7 +580,7 @@ pub(super) fn kept_text(kept: &[std::path::PathBuf], retired: &Path) -> Option<S
 }
 
 /// The canonical server origin the device under `root` is enrolled to, or `None` when it has
-/// no enrollment (Astra #901 r12 P2-3). This is the one reader for "joined to which server":
+/// no enrollment (#901). This is the one reader for "joined to which server":
 /// `up` and `server init` both call it, so a committed install is never reported as joined to
 /// a server it did not enroll with. The form is `join_link::canonical_origin`'s.
 ///
@@ -595,7 +594,7 @@ pub(crate) fn enrolled_origin(root: &Path) -> io::Result<Option<String>> {
 /// the device already joined `origin`. That is only so when recovery found the install
 /// committed (`Recovered::Installed`) and its enrollment names exactly `origin`. Another
 /// server's enrollment, or none, is no join to `origin`: the answer is `false`, and `up` goes
-/// on to the ordinary refusal of an existing install (Astra #901 r12 P2-3).
+/// on to the ordinary refusal of an existing install (#901).
 ///
 /// # Errors
 /// [`recover_settle`]'s, and [`Failure::LocalState`] when the enrollment cannot be read.
@@ -616,7 +615,7 @@ pub(super) fn settle_check(
         Failure::LocalState
     })?;
     // Both sides in the join link's canonical form, so `https://example.org.` and
-    // `https://example.org` are one server here as they are in `server init` (Astra #901 r13).
+    // `https://example.org` are one server here as they are in `server init` (#901).
     let origin = infraternal_roster::join_link::canonical_origin(origin)
         .map_err(|_| Failure::InvalidServer)?;
     Ok(enrolled.as_deref() == Some(origin.as_str()))
@@ -705,7 +704,7 @@ pub(super) fn installed() -> bool {
 #[cfg(test)]
 thread_local! {
     /// The file a test on this thread hands [`open_terminal`] as the controlling terminal, so
-    /// an entry test can follow `up` as far as starting the root helper (Astra #901 r14 P2-3).
+    /// an entry test can follow `up` as far as starting the root helper (#901).
     pub(super) static TEST_TERMINAL: std::cell::RefCell<Option<std::fs::File>> =
         const { std::cell::RefCell::new(None) };
     /// Whether the root helper on this thread stops (as `Unreachable`) once its recovery, set
@@ -793,7 +792,7 @@ impl Link {
         let input = child.stdout.take().ok_or(Failure::Runtime)?;
         let mut output = child.stdin.take().ok_or(Failure::Runtime)?;
         // First the identity of the program `up` is, which the helper checks against its own
-        // before it does anything as root (Astra #901 r15 P1-3).
+        // before it does anything as root (#901).
         {
             use tokio::io::AsyncWriteExt as _;
             let image = super::image_frame()

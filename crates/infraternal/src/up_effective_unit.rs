@@ -1,9 +1,9 @@
 //! What the service manager would really run for `up`'s two root units, the infraternal
 //! agent's and the host firewall loader's, checked against what `up` writes before either
-//! starts (#801 L1; Astra #901 r16 P1-3, P2-5; Astra r17 P1-3, P1-4, P2-8). The firewall
+//! starts (#801 L1; #901). The firewall
 //! loader unit a person wrote by hand, which `up` takes over and a rollback puts back and
 //! restarts as root, gets the same proof against the one shape `up` accepts for it, before
-//! the takeover and before the restart (Astra r18 P1-b).
+//! the takeover and before the restart.
 //!
 //! The unit file's bytes are not enough: drop-ins can change what a service runs, or as
 //! whom, without touching the file. Drop-ins for every service (`service.d`, `-.service.d`)
@@ -42,7 +42,7 @@
 //! Each cause is named in the refusal.
 //!
 //! A refusal never prints an environment value or a credential: only their names and the
-//! files they come from, since either can hold a secret (Astra r17 P2-8).
+//! files they come from, since either can hold a secret.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -243,7 +243,7 @@ pub(in crate::up) enum Disagreement {
         name: &'static str,
         /// The manager's answer for it, as `busctl` printed it, so the person can find the
         /// line that sets it (orch on r13c); for an environment or credential setting only
-        /// the names and source files in it ([`redacted`], Astra r17 P2-8).
+        /// the names and source files in it ([`redacted`]).
         value: String,
         /// Drop-ins for every service that apply to this unit.
         shared: Vec<PathBuf>,
@@ -552,7 +552,7 @@ pub(in crate::up) fn disagreement(
                 };
                 let path = PathBuf::from(path);
                 // Only a drop-in for every service is shared configuration; any other one is
-                // the unit's own or every infraternal unit's (Astra r17 P1-3, P2-6).
+                // the unit's own or every infraternal unit's.
                 let folder = path.parent().and_then(Path::file_name);
                 if !folder.is_some_and(|folder| SHARED_DROP_INS.iter().any(|name| folder == *name))
                 {
@@ -786,7 +786,7 @@ mod tests {
         }
     }
 
-    /// The firewall unit gets the same proof as the agent's (Astra r17 P1-3): it must come
+    /// The firewall unit gets the same proof as the agent's: it must come
     /// from the file `up` publishes, run only the firewall loader, and have no drop-in of its
     /// own; the agent's command is not the firewall's.
     #[test]
@@ -822,7 +822,7 @@ mod tests {
     }
 
     /// The hand-written firewall loader unit, which a rollback restores and restarts as root,
-    /// gets the same proof against the one shape `up` accepts (Astra r18 P1-b): `nft` loading
+    /// gets the same proof against the one shape `up` accepts: `nft` loading
     /// the rules file, after an optional table delete, from the unit's own file, with no
     /// drop-in of its own, as in `/usr/local/lib/systemd/system`, and nothing else set.
     #[test]
@@ -900,7 +900,7 @@ mod tests {
     }
 
     /// A drop-in for every `infraternal-` unit is shared with a server's units: it is
-    /// refused and named as shared, never as a file to move (Astra r17 P2-6).
+    /// refused and named as shared, never as a file to move.
     #[test]
     fn the_prefix_drop_in_is_named_as_shared() {
         let prefix = "/etc/systemd/system/infraternal-.service.d/10-x.conf";
@@ -919,10 +919,10 @@ mod tests {
         }
     }
 
-    /// The orch's two rows (Astra #901 r16): a drop-in for every service that only sets
+    /// The orch's two rows (#901): a drop-in for every service that only sets
     /// `TimeoutStopFailureMode=` changes nothing read here and passes; one that sets
     /// `Environment=LD_PRELOAD=…` is refused, named, and said to affect every service. The
-    /// variable's value is never shown (Astra r17 P2-8).
+    /// variable's value is never shown.
     #[test]
     fn a_shared_drop_in_passes_unless_it_changes_what_runs() {
         let shared = "/usr/lib/systemd/system/service.d/10-x.conf";
@@ -957,8 +957,7 @@ mod tests {
     }
 
     /// Environment values and credentials never reach the text: only names, and the files
-    /// and globs they come from; an answer that can't be taken apart shows no value at all
-    /// (Astra r17 P2-8).
+    /// and globs they come from; an answer that can't be taken apart shows no value at all.
     #[test]
     fn environment_and_credential_values_are_never_shown() {
         for (name, answer, shown) in [
@@ -1062,8 +1061,8 @@ mod tests {
         }
     }
 
-    /// Who it runs as, where, and with what is compared too, the settings Astra r17 P1-4
-    /// named among them; and the unit must come from the file `up` publishes.
+    /// Who it runs as, where, and with what is compared too, the settings a
+    /// review named among them; and the unit must come from the file `up` publishes.
     #[test]
     fn who_and_where_it_runs_is_compared() {
         let (exec, settings, answers) = ours(AGENT, 262, &[]);
@@ -1140,7 +1139,7 @@ mod tests {
     }
 
     /// The version is the manager's `Version` property, read only when it starts with a
-    /// number; anything else refuses (Astra r17 P1-4).
+    /// number; anything else refuses.
     #[test]
     fn the_manager_version_is_read_strictly() {
         for (answer, read) in [

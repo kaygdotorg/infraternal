@@ -1,7 +1,7 @@
 //! The exact commands `up` prints when it finds an infraternal agent install it didn't make
 //! (D545). In this release `up` never moves such an install itself: it stops, changes
 //! nothing, and prints one command per step, joined by `&&` so the list stops at the first
-//! command that fails (Astra r18 P1-a). The person runs them as printed (the moves with
+//! command that fails. The person runs them as printed (the moves with
 //! sudo), then runs `up` again as the text says, which goes on. Every step is tested as
 //! printed, by a person who isn't root, on a real device (the vm-row program and install
 //! rows).
@@ -10,7 +10,7 @@
 //! the agent's unit and its enablement link, the agent unit's own drop-in folder, a
 //! `/usr/local/bin/infraternal` that isn't one `up` keeps, and the data folder's `agent`,
 //! `bin` and `host-firewall-agent.json`. No name read from a folder listing ever goes into a
-//! command (Astra r17 P1-2). Before any command is worked out, the root and every folder on
+//! command. Before any command is worked out, the root and every folder on
 //! the way to each of those files must be a real folder (no link), root's, and closed to
 //! other accounts' writes; otherwise nobody but root decides what a path names by the time the
 //! person runs the command, and `up` names the folder and why, with no command.
@@ -20,7 +20,7 @@
 //! - anything else in the data folder that no agent or server install makes, its name
 //!   escaped (`inspect::shown`);
 //! - the drop-in folder for every unit whose name starts `infraternal-`
-//!   (`infraternal-.service.d`), which a server's units share (Astra r17 P2-6), and one for
+//!   (`infraternal-.service.d`), which a server's units share, and one for
 //!   the firewall loader's unit (`infraternal-firewall.service.d`), which a server's install
 //!   may own.
 //!
@@ -29,10 +29,10 @@
 //!    data folder's `bin` it links to), the commands that save a fresh, verified copy into a
 //!    new folder only the person can open (`FRESH_COPY_COMMANDS`, no sudo); the last command
 //!    of all prints that copy's path and what to run (`fresh_copy_run`), so a failed
-//!    download leaves nothing moved and nothing to run (Astra r17 P1-1, P2-5; r18 P1-a).
+//!    download leaves nothing moved and nothing to run.
 //!    Never a copy of the file found on disk.
 //! 2. `sudo systemctl stop infraternal-agent.service`, when its unit file is in /etc or the
-//!    service manager shows it running (a transient unit has no file; Astra r17 P2-7), so
+//!    service manager shows it running (a transient unit has no file), so
 //!    nothing runs from the files about to move.
 //! 3. `sudo mkdir -m 0700 <kept>`: a new folder only root can read, for the keys and any
 //!    Secrets. `<kept>` is `/var/lib/infraternal-kept-<n>`, the first `n` from 1 with no
@@ -40,12 +40,11 @@
 //! 4. One `sudo mkdir -p <kept>/<parent> && sudo mv <path> <kept>/<parent>/` per path: every
 //!    file keeps its place under `<kept>`, so no two can collide (the unit and its link share
 //!    a name). `up`'s own `/usr/local/bin/infraternal` link moves too when the `bin` it points
-//!    into moves, so no command is left pointing at nothing (Astra r17 P2-5). One entry
+//!    into moves, so no command is left pointing at nothing. One entry
 //!    reached by two paths (`/lib` and `/usr/lib` on a merged `/usr`) moves once (P2-6);
-//!    two hard links are two entries and each moves (Astra r18 P2-b).
+//!    two hard links are two entries and each moves.
 //! 5. `sudo systemctl daemon-reload` when a service file or drop-in moved, or the service
-//!    manager still has the agent's unit loaded from a file that is gone (a person stopped
-//!    after the moves; Astra r17 P2-7).
+//!    manager still has the agent's unit loaded from a file that is gone (a person stopped after the moves).
 //! 6. `sudo systemctl reset-failed infraternal-agent.service` when the manager shows a unit
 //!    with no file failed: it stays known after its file is gone, which the preflight refuses.
 //!
@@ -97,7 +96,7 @@ pub(in crate::up) enum Rerun {
     /// The same command again.
     Same,
     /// The same command with `--start-over`: a join settle's recovery whose agent folder the
-    /// commands move can only start over (Astra r17 P2-9).
+    /// commands move can only start over.
     StartOver,
 }
 
@@ -263,7 +262,7 @@ pub(super) fn foreign_paths(
     // paths name one entry when their folders are one folder (after links) and the names
     // match, as `/lib` and `/usr/lib` do on a merged `/usr`. Never by the entry's own inode:
     // a hard link is a second name in its folder, which needs its own command, or it stays
-    // behind and the next run refuses again (Astra r18 P2-b).
+    // behind and the next run refuses again.
     let mut seen = BTreeSet::new();
     let mut unique = Vec::new();
     for relative in paths {
@@ -512,7 +511,7 @@ fn word(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     //! The steps text for a scratch root: the order, the kept folder, the quoting, and every
-    //! case Astra r17 found where a command must not be printed.
+    //! case where a command must not be printed.
     use super::{Found, Rerun};
     use std::{
         fs,
@@ -651,7 +650,7 @@ mod tests {
             "{text}"
         );
         // A join settle's recovery whose agent folder these move can only start over, so
-        // the text says so (Astra r17 P2-9).
+        // the text says so.
         let text = super::manual_steps(&root, owner(), &none, Rerun::StartOver)
             .unwrap()
             .unwrap();
@@ -664,7 +663,7 @@ mod tests {
 
     /// A `/usr/local/bin/infraternal` that isn't `up`'s own link moves into the kept folder;
     /// `up`'s own link stays. When it is the running program, the first step is the install
-    /// command that saves a fresh copy, never a copy of that file (Astra r17 P1-1).
+    /// command that saves a fresh copy, never a copy of that file.
     #[test]
     fn a_command_on_the_path_up_didnt_link_moves_aside() {
         let root = scratch();
@@ -747,7 +746,7 @@ mod tests {
 
     /// `up`'s own PATH link points into the data folder's `bin`: when `bin` moves, the link
     /// moves with it, so no command is left pointing at nothing; and when the running program
-    /// is the one in `bin`, the fresh copy comes first (Astra r17 P2-5).
+    /// is the one in `bin`, the fresh copy comes first.
     #[test]
     fn the_path_link_moves_with_the_program_it_points_to() {
         let root = scratch();
@@ -839,7 +838,7 @@ mod tests {
         format!("#!/bin/sh\n[ \"$3\" = -o ] && cat > \"$4\" <<'END'\n{installer}END\n")
     }
 
-    /// Astra r18 P1-a: when the download fails, nothing after it runs. The commands are joined
+    /// When the download fails, nothing after it runs. The commands are joined
     /// by `&&` and the installer is a file `curl -f` must save, so a failed download (where
     /// `curl | sh` would hand `sh` nothing and exit 0) stops the list: nothing moves and no
     /// path to run is printed. When every command works, the last one prints the fresh copy's
@@ -878,7 +877,7 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Astra r18 P2-a: the fresh copy never replaces anything already in the person's home.
+    /// The fresh copy never replaces anything already in the person's home.
     /// The installer renames its download over `--output` (`mv -f`), so it gets a path in a
     /// folder made for it just now; an `~/infraternal` that was there, a file or a link, is
     /// left as it was.
@@ -930,7 +929,7 @@ mod tests {
     }
 
     /// A name in the data folder that no install makes is never put into a command, whatever
-    /// it is (Astra r17 P1-2): it is named, escaped, with no command, and nothing else in the
+    /// it is: it is named, escaped, with no command, and nothing else in the
     /// folder gets one either.
     #[test]
     fn an_unknown_name_is_named_never_moved() {
@@ -962,7 +961,7 @@ mod tests {
 
     /// The root and every folder on the way to a file a command would move must be a real
     /// folder, root's, closed to other accounts' writes; otherwise the folder is named with
-    /// why, and no command is printed at all (Astra r17 P1-2). The data folder as a link to
+    /// why, and no command is printed at all. The data folder as a link to
     /// another folder, a data folder others can write to, `/var/lib` open to the group, and a
     /// unit folder that is a link each refuse that way.
     #[test]
@@ -1020,7 +1019,7 @@ mod tests {
     }
 
     /// The drop-in folder for every `infraternal-` unit is a server's too, and the firewall
-    /// unit's may be a server's: each is named, never moved (Astra r17 P2-6). One drop-in
+    /// unit's may be a server's: each is named, never moved. One drop-in
     /// folder reached through `/lib` and `/usr/lib` on a merged `/usr` moves once.
     #[test]
     fn shared_drop_ins_are_named_and_one_folder_moves_once() {
@@ -1051,7 +1050,7 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Astra r18 P2-b: a unit whose enablement entry is a hard link to it (two names, one
+    /// A unit whose enablement entry is a hard link to it (two names, one
     /// inode) gets a command for each name, beside a merged `/usr` whose `/lib` path is the
     /// same folder as `/usr/lib` and moves once. Followed as printed, the commands leave
     /// nothing to name, so the next run goes on.
@@ -1103,8 +1102,8 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// The service manager's answer gives a step only for a unit with no file on disk
-    /// (Astra r17 P2-7): loaded from a file that is gone (reload), transient and running
+    /// The service manager's answer gives a step only for a unit with no file on disk:
+    /// loaded from a file that is gone (reload), transient and running
     /// (stop), or failed after its file went (reset). A unit with a file gets none.
     #[test]
     fn the_manager_gives_steps_only_for_a_unit_with_no_file() {

@@ -1,5 +1,5 @@
 //! What the next `up` does with a join settle that a crash or a failed undo left behind
-//! (#801 L1, Astra #901 r7 F1 and F2; the boundary agreed with JU5 on #801).
+//! (#801 L1, #901; the boundary agreed with JU5 on #801).
 //!
 //! [`Settle::apply`](super::Settle::apply) writes the [`SETTLING`] marker into the pending
 //! join folder before it pins, and only a committed install ([`Settle::finish`](super::Settle::finish))
@@ -26,8 +26,8 @@
 //! - **The identity is in neither place, or it does not match the marker.** The approved keys
 //!   are gone: the device starts over, after its record is removed in Devices. The marker
 //!   stays until `--start-over` removes the pending join.
-//! - **The identity is in an agent folder no unfinished install records** (Astra #901 r12
-//!   P2-5). When it is this settle's own identity (it matches the marker), nothing ever ran
+//! - **The identity is in an agent folder no unfinished install records** (#901).
+//! When it is this settle's own identity (it matches the marker), nothing ever ran
 //!   there: [`Recovered::Orphaned`], and `--start-over` sets the whole agent folder aside into
 //!   the pending join, never deleting it (`up::install::set_aside`). When it does not match,
 //!   the folder is someone else's and may hold Secrets: [`ForeignAgentFolder`]. `up` never
@@ -76,7 +76,7 @@ pub(crate) enum Recovered {
 }
 
 /// The error [`recover`] gives for an agent folder that holds an identity this settle did not
-/// make, with no install records (Astra #901 r12 P2-5): someone else's folder, which may hold
+/// make, with no install records (#901): someone else's folder, which may hold
 /// Secrets. Nothing is moved, and the marker stays.
 #[derive(Debug)]
 pub(crate) struct ForeignAgentFolder;
@@ -178,8 +178,8 @@ pub(super) fn recover_with(
 
 /// The offer digest a marker holds, or `None` when its contents are not one digest.
 ///
-/// Only a marker [`Settle::mark`](super::Settle::mark) could have written is read (Astra #901
-/// r12 P2-4): a regular file of this user's, mode 0600, with one link, opened without
+/// Only a marker [`Settle::mark`](super::Settle::mark) could have written is read (#901):
+/// a regular file of this user's, mode 0600, with one link, opened without
 /// following a link and without blocking, so a FIFO or device at its name is refused at once
 /// instead of hanging recovery. Contents that are not 32 bytes are a bad digest (`None`, the
 /// join starts over); a marker that breaks a rule or cannot be read is an error, which keeps

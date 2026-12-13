@@ -29,12 +29,12 @@
 //! [`SETTLING`], into the pending join folder, which stays (holding only the marker) until the
 //! installer commits ([`Settle::finish`]) or the undo has put everything back. Power lost in
 //! between, or an undo that failed, leaves the marker, and the next `up` reconciles it before
-//! it decides anything else ([`recover`], Astra #901 r7): it never mistakes a half-finished
+//! it decides anything else ([`recover`], #901): it never mistakes a half-finished
 //! install for a joined device, and never makes fresh keys while the approved record is live.
 //!
 //! **One `up` at a time owns the pending join.** Every run that reads or changes it (the link
 //! helper from recovery through the offer, a start-over, the settle and its undo; `up`'s own
-//! settle check) holds [`JoinLock`] throughout (Astra #901 r12 P1-2). Without it a second
+//! settle check) holds [`JoinLock`] throughout (#901). Without it a second
 //! helper could pass recovery, pause, then remove a join another helper had just marked and
 //! moved. The lock is always taken before the install journal's, never after, so the two
 //! cannot deadlock.
@@ -115,7 +115,7 @@ const ABORTED: [u8; 4] = *b"ABRT";
 const START_OVER: [u8; 4] = *b"OVER";
 /// Helper → `up`: link mode stopped at a refusal `up` names with its own next step; the
 /// payload is one byte (`LinkRefusal::code`, [`PREFLIGHT_REFUSED`] or [`LOCAL_STATE`]). The set aside runs
-/// in the helper, so its refusals reach `up` this way (Astra #901 r15 P1-3).
+/// in the helper, so its refusals reach `up` this way (#901).
 const REFUSAL: [u8; 4] = *b"RFSL";
 /// The [`REFUSAL`] byte for the install preflight's refusal (`up::Failure::InstallConflict`),
 /// whose text the helper printed; apart from every `LinkRefusal::code`.
@@ -750,7 +750,7 @@ pub(super) const START_OVER_TEXT: &str = "This device couldn't finish joining. R
 
 /// The error a failed first start ends with when the join must start over: its words are
 /// [`START_OVER_TEXT`], and [`must_start_over`] finds it, so `up` reports the typed refusal
-/// with the server's address instead of a partial install (Astra #901 r8).
+/// with the server's address instead of a partial install (#901).
 #[derive(Debug)]
 pub(super) struct MustStartOver;
 
@@ -777,7 +777,7 @@ pub(super) fn must_start_over(error: &io::Error) -> bool {
 ///
 /// `installer` is what `activate` and `quiesce` act on (the installer in production).
 /// After a failed start and before the undo, `quiesce` stops the service and proves it
-/// stopped (Astra #901 r10 P1-2): a failure after the service started must not reset the
+/// stopped (#901): a failure after the service started must not reset the
 /// mesh or move the identity under a running infraternal agent. When `quiesce` fails,
 /// nothing is undone: the identity stays in `agent`, the pin and the settle marker stay,
 /// and the installer keeps its journal (`Install::quiesce`), so the next `up` recovers once
@@ -895,7 +895,7 @@ pub(crate) enum Cleared {
 }
 
 /// The name a retired agent folder gets in the pending join, followed by its number
-/// (`up::install::set_aside`, Astra #901 r12 P2-5, r14).
+/// (`up::install::set_aside`, #901).
 pub(super) const RETIRED_PREFIX: &str = "retired-";
 
 /// Remove the pending join folder `join` and everything in it, then make the removal durable;
@@ -936,7 +936,7 @@ fn remove_join_folder(join: &Path) -> io::Result<()> {
 /// 0600, never removed, so every run locks the same inode.
 pub(crate) const JOIN_LOCK: &str = ".infraternal-up.join-lock";
 
-/// The pending join's exclusive lock (Astra #901 r12 P1-2; see the module docs). Holding one is
+/// The pending join's exclusive lock (#901; see the module docs). Holding one is
 /// what lets a run recover, offer, retire or settle the pending join; dropping it lets go.
 #[derive(Debug)]
 pub(crate) struct JoinLock {
@@ -1113,7 +1113,7 @@ pub(super) fn fresh_holder(
 }
 
 /// The fresh key holder (as the test-only `fresh_holder` makes it) for the link helper,
-/// under the pending join's lock (Astra #901 r12 P1-2).
+/// under the pending join's lock (#901).
 /// `recovered` is what [`recover`] found under the same lock. A start-over removes a marked
 /// pending join only when that recovery said the join must start over; a marker it did not
 /// see is checked again here and refused, never removed.

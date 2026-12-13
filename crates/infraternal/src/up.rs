@@ -5,7 +5,7 @@
 #[path = "up_install.rs"]
 mod install;
 /// Folders held open and moves that never follow a link, for setting an install aside on
-/// Linux and macOS (#801 L1, Astra #901 r14).
+/// Linux and macOS (#801 L1, #901).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg_attr(
     target_os = "macos",
@@ -99,12 +99,12 @@ const MAX_HANDOFF_BYTES: usize = 16 * 1024;
 /// The whole private input of a root helper that only checks the machine: it runs the
 /// privileged preflight and changes nothing (#714). No enrollment input starts like this.
 const INSTALL_CHECK_REQUEST: &[u8] = b"UPCHECK1";
-/// The root helper's request to reconcile a join settle before `up`'s preflight (#801 L1,
-/// Astra #901 r10 P1-1). The last byte says whether `--start-over` was given.
+/// The root helper's request to reconcile a join settle before `up`'s preflight (#801 L1, #901).
+/// The last byte says whether `--start-over` was given.
 #[cfg(target_os = "linux")]
 const SETTLE_CHECK_REQUEST: &[u8] = b"UPSETTL";
 /// The tag of the frame every private input to the Linux root helper starts with: the
-/// device and inode of the program `up` runs (`image_frame`, Astra #901 r15 P1-3).
+/// device and inode of the program `up` runs (`image_frame`, #901).
 #[cfg(target_os = "linux")]
 const IMAGE_FRAME: &[u8; 4] = b"UPIM";
 /// The root helper's result line when the settle check found a committed install and only
@@ -113,23 +113,23 @@ const IMAGE_FRAME: &[u8; 4] = b"UPIM";
 const SETTLED_INSTALLED_MARKER: &str = "UP_SETTLE_INSTALLED";
 /// The root helper's result line for a machine without `nft` (#713).
 const MISSING_NFT_MARKER: &str = "UP_MISSING_NFT";
-/// The root helper's result line for a join that must start over (#801 L1, Astra #901 r8):
+/// The root helper's result line for a join that must start over (#801 L1, #901):
 /// its exit code alone reads as a refused permission.
 const START_OVER_MARKER: &str = "UP_START_OVER";
 /// The root helper's result line for an agent folder this join did not make
-/// (`LinkRefusal::ForeignAgentFolder`, Astra #901 r12 P2-5).
+/// (`LinkRefusal::ForeignAgentFolder`, #901).
 const FOREIGN_AGENT_MARKER: &str = "UP_FOREIGN_AGENT";
 /// The root helper's result line for a set aside refused because the infraternal agent
-/// service is not shown stopped (`LinkRefusal::AgentRunning`, Astra #901 r13).
+/// service is not shown stopped (`LinkRefusal::AgentRunning`, #901).
 const AGENT_RUNNING_MARKER: &str = "UP_AGENT_RUNNING";
 /// The root helper's result line for `--start-over` refused over install files no journal
-/// records (`LinkRefusal::AgentInstalled`, Astra #901 r13).
+/// records (`LinkRefusal::AgentInstalled`, #901).
 const AGENT_INSTALLED_MARKER: &str = "UP_AGENT_INSTALLED";
 /// The root helper's result line for a set aside refused over an agent unit `up` did not
-/// write (`LinkRefusal::UnknownAgentUnit`, Astra #901 r14).
+/// write (`LinkRefusal::UnknownAgentUnit`, #901).
 const UNKNOWN_AGENT_UNIT_MARKER: &str = "UP_UNKNOWN_AGENT_UNIT";
 /// The link refusals the root helper reports by a result line of their own, since an exit
-/// code alone reads as a refused permission (Astra #901 r8, r12, r13).
+/// code alone reads as a refused permission (#901).
 const LINK_REFUSAL_MARKERS: [(crate::up_link::LinkRefusal, &str); 5] = [
     (crate::up_link::LinkRefusal::StartOver, START_OVER_MARKER),
     (
@@ -257,7 +257,7 @@ pub(crate) enum Failure {
     )]
     Link(crate::up_link::LinkRefusal),
     /// The join link's request ended without a join, and how: it expired, the server ended
-    /// it, or this device signed and no commit arrived (Astra r6 P2-6).
+    /// it, or this device signed and no commit arrived.
     #[cfg_attr(
         not(target_os = "linux"),
         allow(dead_code, reason = "only a Linux device joins by link (#801 L1)")
@@ -464,7 +464,7 @@ impl Failure {
 
 /// How a join link ended without a join, and what to do next, in the words a person reads
 /// (D469: "device"). After a signature the approval may have gone through, so the person
-/// checks Devices before approving again (Astra r6 P2-6).
+/// checks Devices before approving again.
 const fn link_end_text(kind: crate::up_link::LinkEndKind) -> (&'static str, &'static str) {
     use crate::up_link::LinkEndKind;
     match kind {
@@ -813,7 +813,7 @@ thread_local! {
     static TEST_SERVER_CHECK: std::cell::Cell<Option<Result<(), Failure>>> =
         const { std::cell::Cell::new(None) };
     /// The path a test on this thread stands in for `up`'s own program, whose folders the
-    /// check before sudo walks (Astra #901 r15 P1-3).
+    /// check before sudo walks (#901).
     static TEST_EXECUTABLE: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -912,7 +912,7 @@ pub(crate) async fn run(
     // missing or replaceable one never wastes the owner's passkey approval.
     let executable = own_executable()?;
     // Only root may be able to change the program sudo runs as root, or anything on the way
-    // to it (Astra #901 r15 P1-3, r16 P1-2).
+    // to it (#901).
     #[cfg(target_os = "linux")]
     trusted_image(&machine, &executable, nix::unistd::getuid().as_raw())?;
     #[cfg(target_os = "macos")]
@@ -975,12 +975,12 @@ pub(crate) async fn run(
     // "Re-joining", §9).
     // A join settle a crash or a failed undo left behind is reconciled first, as root, so a
     // marked root is never refused by the preflight below or taken for an installed device
-    // before it is recovered (Astra #901 r10 P1-1). Only `--rejoin --abort` skips it, as in
+    // before it is recovered (#901). Only `--rejoin --abort` skips it, as in
     // the link helper.
     //
     // `--start-over` skips this check and the preflight below: the root helper this run
     // starts recovers, sets aside and runs the preflight itself, before it offers a link
-    // (Astra #901 r15 P1-3, P2-5). So nothing moves before the one sudo launch.
+    // (#901). So nothing moves before the one sudo launch.
     #[cfg(target_os = "linux")]
     let helper_sets_aside = flags.start_over;
     #[cfg(target_os = "linux")]
@@ -997,9 +997,9 @@ pub(crate) async fn run(
                 .any(|line| line == SETTLED_INSTALLED_MARKER.as_bytes())
         };
         // The install had committed and only its marker was left: the device joined, and
-        // `up` says so calmly instead of refusing an existing install (Astra #901 r10). Only
+        // `up` says so calmly instead of refusing an existing install (#901). Only
         // when its enrollment names this server: a device joined elsewhere, or with no
-        // enrollment, goes on to the existing install's refusal (r12 P2-3).
+        // enrollment, goes on to the existing install's refusal.
         if installed {
             return Ok(already_joined(&origin, json_output));
         }
@@ -1187,8 +1187,8 @@ pub(crate) async fn run(
 
 /// `up` on a device whose join had already committed, with only the settle marker left
 /// behind (a crash after the commit): recovery cleared the marker, and this is the same
-/// calm outcome as a finished join, never the refusal an existing install gets (Astra #901
-/// r10). `data.joined` is true; the service's state is read by `infraternal status`.
+/// calm outcome as a finished join, never the refusal an existing install gets (#901).
+/// `data.joined` is true; the service's state is read by `infraternal status`.
 #[cfg(target_os = "linux")]
 fn already_joined(origin: &str, json_output: bool) -> ExitCode {
     let hostname = local_hostname();
@@ -1507,7 +1507,7 @@ fn install_handoff(
             // From here the server lists this machine, so a failure removes that record
             // while the installer still holds the key that may ask for it (#713).
             // Not when a failed start left the service running with the keys in place
-            // (Astra #901 r10 P1-2): that record is what the next `up` recovers into.
+            // (#901): that record is what the next `up` recovers into.
             #[cfg(target_os = "linux")]
             let mut kept = false;
             let finished: Result<(), Failure> = async {
@@ -1564,7 +1564,7 @@ fn install_handoff(
 }
 
 /// What a failed activation means for the person. A join that must start over is that typed
-/// refusal, whose words `up` prints with the server's address (Astra #901 r8); anything else
+/// refusal, whose words `up` prints with the server's address (#901); anything else
 /// is printed here and is a partial install.
 fn activation_failure(error: &io::Error) -> Failure {
     #[cfg(target_os = "linux")]
@@ -1599,7 +1599,7 @@ fn server_url(input: &str) -> Result<Url, Failure> {
 /// The server's origin in the join link's canonical form (`join_link::canonical_origin`): no
 /// default port, no trailing DNS dot. `up` names, compares and records the server in this one
 /// form, the same one `server init` writes into a join link, so `https://example.org.` and
-/// `https://example.org` are one server everywhere (Astra #901 r13).
+/// `https://example.org` are one server everywhere (#901).
 fn server_origin(server: &Url) -> Result<String, Failure> {
     infraternal_roster::join_link::canonical_origin(server.as_str())
         .map_err(|_| Failure::InvalidServer)
@@ -1607,7 +1607,7 @@ fn server_origin(server: &Url) -> Result<String, Failure> {
 
 /// Whether a stored origin and a requested one name the same server once both are in the join
 /// link's canonical form ([`server_origin`]'s), so `https://example.org.` and
-/// `https://example.org` match whichever side has the dot (Astra #901 r14 P2-5). A stored
+/// `https://example.org` match whichever side has the dot (#901). A stored
 /// value that does not parse is compared as it is, so it never matches a canonical one by
 /// accident.
 #[cfg(any(target_os = "macos", test))]
@@ -2215,11 +2215,11 @@ fn own_executable() -> Result<PathBuf, Failure> {
 }
 
 /// The commands that save a fresh, verified copy of infraternal for the person: the way out
-/// whenever `up` won't run, or is about to move, the program running now (Astra r17 P1-1).
+/// whenever `up` won't run, or is about to move, the program running now.
 /// They run as the person, never with sudo, and are always printed joined by `&&`, so each
-/// runs only when the one before it worked (Astra r18 P1-a):
+/// runs only when the one before it worked:
 /// 1. a new folder only the person can open, under their home, with a name nobody chose
-///    before (`mktemp -d`), so the copy never replaces anything already there (r18 P2-a);
+///    before (`mktemp -d`), so the copy never replaces anything already there;
 /// 2. the documented installer, saved to a file there; `curl -f` fails on any error, where
 ///    `curl | sh` would hand `sh` nothing, which exits 0 and lets the next command run;
 /// 3. the installer, which checks the signed channel and the payload's checksum and fails
@@ -2272,8 +2272,8 @@ fn fresh_copy_step() -> String {
 }
 
 /// Refuse to ask sudo to run `executable` as root unless only root or `person` (the account
-/// running `up`, which asks sudo) can change it or any folder on the way to it (Astra #901 r15
-/// P1-3, r16 P1-2). The walk starts at the machine's root and goes down one held folder at a
+/// running `up`, which asks sudo) can change it or any folder on the way to it (#901).
+/// The walk starts at the machine's root and goes down one held folder at a
 /// time ([`pinned::walk_owned`], never following a link), so no folder can be swapped between
 /// two checks; every folder and the program must be root's or the person's and not writable
 /// by group or others, and the program a regular file. Last, the file must be the one this
@@ -2349,7 +2349,7 @@ fn trusted_image(machine: &Machine, executable: &Path, person: u32) -> Result<()
 /// The first bytes of every private input `up` gives its root helper: [`IMAGE_FRAME`] and the
 /// device and inode of the program this process runs. The helper compares them with its own
 /// before it does anything as root, so the program sudo started is the very file `up` was
-/// started from, checked by [`trusted_image`] (Astra #901 r15 P1-3). It is a consistency check
+/// started from, checked by [`trusted_image`] (#901). It is a consistency check
 /// only: the trust comes from the root-only path `trusted_image` proved.
 ///
 /// # Errors
@@ -2450,7 +2450,7 @@ async fn run_sudo_helper(
         .map_err(|_| Failure::SudoUnavailable)?;
     let mut stdin = child.stdin.take().ok_or(Failure::Runtime)?;
     let mut stdout = child.stdout.take().ok_or(Failure::Runtime)?;
-    // The helper first checks that it is the program `up` runs (Astra #901 r15 P1-3).
+    // The helper first checks that it is the program `up` runs (#901).
     #[cfg(target_os = "linux")]
     let payload = &[
         image_frame()
@@ -2770,7 +2770,7 @@ fn named_failure(failure: Failure, server: &str) -> Option<String> {
 }
 
 /// The next step for `failure` with the server's real address in the command, when the step
-/// is a command that needs it: starting over takes the address (Astra #901 r7), and so does
+/// is a command that needs it: starting over takes the address (#901), and so does
 /// the fresh `up` after an uninstall that joins an installed device again as a new one
 /// (#801 L1). `None` keeps the generic step, which names `<address>`.
 fn named_next(failure: Failure, server: &str) -> Option<String> {
@@ -2802,7 +2802,7 @@ mod tests {
 
     /// A stored and a requested origin are one server with or without a trailing DNS dot,
     /// in either order, and as the Mac entry points read them: the requested side in
-    /// `server_origin`'s form, the stored side as written (Astra #901 r14 P2-5).
+    /// `server_origin`'s form, the stored side as written (#901).
     #[test]
     fn a_trailing_dot_names_the_same_server_both_ways() {
         let dotted = super::server_url("https://Infra.Example.org.:443/").unwrap();
@@ -2827,7 +2827,7 @@ mod tests {
 
     /// A join that must start over reaches the person as that typed refusal, with the
     /// server's real address in the command, both on the first failure (the failed start in
-    /// the root helper, carried back by its marker) and on the retry (Astra #901 r8). Only
+    /// the root helper, carried back by its marker) and on the retry (#901). Only
     /// without an address does the text name `<address>`.
     #[test]
     fn a_start_over_names_the_whole_command_on_the_first_failure_and_the_retry() {
@@ -2886,8 +2886,8 @@ mod tests {
     }
 
     /// Every way a join link ends is a refusal with the same D303 exit, and only the end
-    /// after a signature tells the person to check Devices instead of asking for a new link
-    /// (Astra r6 P2-6). The words say "device", never "host" (D469).
+    /// after a signature tells the person to check Devices instead of asking for a new link.
+    /// The words say "device", never "host" (D469).
     #[test]
     fn a_link_that_ended_after_a_signature_is_told_apart() {
         use crate::up_link::LinkEndKind;
