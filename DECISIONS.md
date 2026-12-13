@@ -8785,3 +8785,33 @@ access (#341 B19).
      - **Std time for the macOS terminal timing:** "sure you can, you need
        to collaborate with calternal though". Quiet windows on std are
        agreed with the calternal orch through the Maintainer.
+
+545. **Foreign installs stop with manual steps in L1; faster releases
+     (owner, 2026-12-13 ~22:50 IST, #801 and #901; narrows the join-link
+     slice a scope, follows D532 and D544):**
+     - **Foreign installs.** kayg asked "why not just replace the install
+       because as root, I can replace the install manually anyways? it's
+       just a matter of convenience?". The orch explained that replacing
+       in place loses the old install's keys and vault files, and that any
+       root write into paths another account could swap needs the same
+       guards, so replacing costs as much as moving aside. Asked whether
+       `up` should, for this release, stop and print exact steps (stop
+       and disable the named service, move the named paths to a folder
+       you keep), tested on a real VM, with the automatic
+       `--set-aside-foreign` after the release, kayg said "agreed".
+     - Every printed step must pass when a non-root person runs it
+       exactly as printed on a real VM. A step that is refused again when
+       followed is a bug.
+     - **Faster releases without more machines:** kayg said "agreed" to the
+       orch's plan:
+       - no strict review starts on code without a green compile row and
+         lint rows for the crates it changes;
+       - scope that a tested manual step can cover waits for a later
+         release;
+       - join-link slices c and d start now on top of the current heads,
+         not after a and b;
+       - lanes run lint on the crates they changed first, failing fast;
+       - the flaky reds that force reruns (#960, #1002, #974) get fixed;
+       - after this release, a release is cut from `main` every week, with
+         unfinished features behind switches, so one late feature never
+         holds the others back.
