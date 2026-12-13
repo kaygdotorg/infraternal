@@ -47,7 +47,8 @@ type CachedCheckpoint = (infraternal_roster::Pin, Arc<Vec<u8>>);
 
 /// The keeper behind its one lock, announcing every commit that moves its head (#801 L1 d).
 ///
-/// Every host keeps a roster it verified itself, and only the server can tell it the chain
+/// Every Linux host keeps a roster it verified itself (a macOS host has no host roster yet,
+/// see the agent's `host_roster` module), and only the server can tell it the chain
 /// moved: hosts never ask. So each change the keeper commits (a join-link approval, a
 /// removal, a rotation, a setup claim) must wake the followers that offer `roster.sync`
 /// to the hosts, or a host would keep refusing a peer the roster already lists until it
