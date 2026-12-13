@@ -96,10 +96,20 @@ impl CleanupSlots {
 /// confirms nothing, so the next reconnect asks again. A refusal confirms
 /// nothing either (#715, D134): the entry stays listed as removal pending,
 /// recorded as `unreachable`, until the host accepts or a person forgets it.
+///
+/// Between the receipt and the uninstall request the host is offered its roster, up to and
+/// including its own signed removal and nothing after it ([`sync_host_roster`] over `feed`,
+/// #801 L1 d, #965, D522). This reconnect is how a host that was offline when it was removed
+/// first hears of it, and a host that holds an anchor verifies its removal from its own roster
+/// before it uninstalls. The roster comes after the receipt because a host that verifies its
+/// removal may start its own uninstall at once, which must not stop it before the receipt is
+/// in. The cleanup link's write guard admits `roster.sync` for this (#965). Without a keeper
+/// (`None`) nothing is offered.
 async fn deliver_login_cleanup(
     authority: AuthorityGuard,
     link: RemoteLink,
     person: Uuid,
+    feed: Option<crate::auth::RosterFeed>,
 ) -> io::Result<()> {
     let _cleanup = tokio::select! {
         biased;
@@ -136,6 +146,12 @@ async fn deliver_login_cleanup(
                     let revoked = crate::remote_guard::durable_cleanup(actor.downgrade(), person, report).await?;
                     if !uninstall {
                         return Some((revoked, None));
+                    }
+                    if let Some(feed) = &feed {
+                        let installation = infraternal_roster::InstallationId(host.into_bytes());
+                        let _turn = feed.host_turn(installation).await;
+                        let weak = actor.downgrade();
+                        sync_host_roster(feed, installation, |input| roster_call(&weak, input)).await;
                     }
                     match crate::remote_removal::ask_uninstall(&actor, host).await {
                         // Its report of the kernel objects it leaves is kept
@@ -652,7 +668,7 @@ impl RemoteHosts {
         observed_ip: Option<std::net::IpAddr>,
     ) -> io::Result<()> {
         if let Some(person) = authority.cleanup_person() {
-            return deliver_login_cleanup(authority, link, person).await;
+            return deliver_login_cleanup(authority, link, person, self.9.clone()).await;
         }
         // A root upgrade's successor never enters the registry (J415 R2).
         if authority.successor_authority().is_some() {

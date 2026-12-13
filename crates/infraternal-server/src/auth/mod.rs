@@ -139,7 +139,7 @@ mod migration_timestamp_tests;
 /// Hosts are offered every keeper commit, not only their head at link time
 /// (#801 L1 slice d).
 #[cfg(all(test, feature = "remote", target_os = "linux"))]
-mod roster_follow_tests;
+pub(crate) mod roster_follow_tests;
 /// The guard that keeps old-address sessions out of every query on `sessions` (D478, #784).
 #[cfg(test)]
 mod session_query_guard_tests;

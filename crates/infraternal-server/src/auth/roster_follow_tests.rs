@@ -69,9 +69,14 @@ impl Deployment {
     /// Commit one host joining with `wireguard_key`, as a join-link approval does, through
     /// the same lock every commit path takes.
     fn join_host(&self, keys: &JoinKeys, id: u8, wireguard_key: [u8; 32]) {
+        self.join(keys, InstallationId([id; 16]), wireguard_key);
+    }
+
+    /// [`Self::join_host`] for any installation ID.
+    fn join(&self, keys: &JoinKeys, installation_id: InstallationId, wireguard_key: [u8; 32]) {
         let secret = infraternal_sig::SecretKey::generate().unwrap();
         let op = Operation::AddMachine(MachineRecord {
-            installation_id: InstallationId([id; 16]),
+            installation_id,
             owner: self.admin.record().account_id,
             identity_key: CompositeKey::from_public(secret.public_key()),
             wireguard_key: Some(wireguard_key),
@@ -91,7 +96,12 @@ impl Deployment {
 
     /// Commit the removal of host `id`, signed by the admin, through the same lock.
     fn remove_host(&self, keys: &JoinKeys, id: u8) {
-        let op = Operation::RemoveMachine(InstallationId([id; 16]));
+        self.remove(keys, InstallationId([id; 16]));
+    }
+
+    /// [`Self::remove_host`] for any installation ID.
+    fn remove(&self, keys: &JoinKeys, installation_id: InstallationId) {
+        let op = Operation::RemoveMachine(installation_id);
         keys.with_keeper(|keeper| {
             let proposal = propose(&keeper.view(), op, &self.admin, None).unwrap();
             keeper.order(&proposal.to_bytes(), &NoWall).unwrap();
@@ -740,4 +750,31 @@ async fn a_removal_is_looked_up_once() {
     assert_eq!(feed.head_for_host(removed).await, Some(first));
     assert_eq!(feed.head_for_host(removed).await, Some(first));
     assert_eq!(slot.removal_walks(), 1, "the removal was looked up again");
+}
+
+/// A roster keeper for tests outside `auth`, and what keeps its folder alive.
+pub(crate) struct RemovedRoster {
+    /// The feed over the keeper.
+    pub(crate) feed: RosterFeed,
+    /// Holds the keeper folder until the test ends.
+    _deployment: Deployment,
+}
+
+/// A keeper whose roster lists `host` among other hosts and then removes it, with one more
+/// join after the removal: generation 2 adds `host`, 4 removes it, 5 is past its removal.
+/// `host` joins at generation 2, so a host that went offline right after joining is at 2.
+pub(crate) fn roster_that_removed(host: uuid::Uuid) -> RemovedRoster {
+    let (deployment, keeper) = Deployment::new(54);
+    let slot = KeeperSlot::holding(JoinKeys::new(keeper));
+    let keys = slot.get().unwrap();
+    let host = InstallationId(host.into_bytes());
+    deployment.join_host(keys, 7, [0x22; 32]);
+    deployment.join(keys, host, [0x99; 32]);
+    deployment.join_host(keys, 8, [0x33; 32]);
+    deployment.remove(keys, host);
+    deployment.join_host(keys, 6, [0x44; 32]);
+    RemovedRoster {
+        feed: RosterFeed::over(slot),
+        _deployment: deployment,
+    }
 }

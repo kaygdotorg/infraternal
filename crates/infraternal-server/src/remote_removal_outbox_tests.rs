@@ -37,12 +37,22 @@ struct Removed {
     root: X509,
     /// The server's agent route, stopped when the fixture is dropped.
     route: Route,
+    /// The roster keeper behind the route, when the test has one (#965).
+    #[cfg(target_os = "linux")]
+    _roster: Option<crate::auth::roster_follow_tests::RemovedRoster>,
 }
 
 /// Enrol a host, then record its removal the way `publish` commits it for a
 /// person's host: the cleanup row plus a removal row whose uninstall is
 /// `pending`.
 async fn removed() -> Removed {
+    removed_with(false).await
+}
+
+/// [`removed`], with a roster keeper behind the route when `roster` is set: the keeper listed
+/// the host, removed it, and committed once more after (Linux only; elsewhere `roster` is
+/// ignored).
+async fn removed_with(roster: bool) -> Removed {
     let (leaf, identity, root, _) = crate::remote_runtime::tests::identities();
     let fingerprint = openssl::sha::sha256(&identity.certificate.to_der().unwrap());
     // The shared fixture gives every test the same host id, but the cleanup
@@ -106,7 +116,15 @@ async fn removed() -> Removed {
         .await
         .unwrap();
     let waiter = store.clone();
-    let hosts = RemoteHosts::default();
+    #[cfg(target_os = "linux")]
+    let roster = roster.then(|| crate::auth::roster_follow_tests::roster_that_removed(host));
+    #[cfg(target_os = "linux")]
+    let hosts = RemoteHosts::default().with_roster_feed(roster.as_ref().map(|r| r.feed.clone()));
+    #[cfg(not(target_os = "linux"))]
+    let hosts = {
+        let _ = roster;
+        RemoteHosts::default()
+    };
     let route = route(
         store,
         hosts.clone(),
@@ -124,6 +142,8 @@ async fn removed() -> Removed {
         identity,
         root,
         route,
+        #[cfg(target_os = "linux")]
+        _roster: roster,
     }
 }
 
@@ -692,4 +712,56 @@ async fn connected_publish_keeps_uninstall_pending_until_reconnect() {
         .unwrap();
     assert_eq!(kept, 0);
     drop(removed);
+}
+
+/// #965 B4 through the real cleanup admission: a host that went offline right after it joined
+/// comes back after its removal and one more commit. After the receipt and before the
+/// uninstall request, it is offered every change from where it stopped up to and including
+/// its own removal under the removal's head, and nothing after (#801 L1 d, Astra r2).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn outbox_offers_the_chain_up_to_the_removal_between_the_receipt_and_the_uninstall() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let removed = removed_with(true).await;
+    let mut socket = removed.reconnect().await;
+    receipt(&mut socket).await;
+    let mut offered = Vec::new();
+    let mut after = 2;
+    let action = loop {
+        let (call_id, action, input) = next_call(&mut socket).await;
+        if action != "roster.sync" {
+            break action;
+        }
+        let input: serde_json::Value = serde_json::from_slice(&input).unwrap();
+        let head = STANDARD.decode(input["head"].as_str().unwrap()).unwrap();
+        let head = infraternal_roster::HeadTuple::from_bytes(&head)
+            .unwrap()
+            .generation;
+        let change = input["change"].as_str().map(|change| {
+            infraternal_roster::Delta::from_bytes(&STANDARD.decode(change).unwrap())
+                .unwrap()
+                .header
+                .generation
+        });
+        offered.push((head, change));
+        // Claim each change and keep asking for the next, past any head offered.
+        after = change.unwrap_or(after);
+        let reply = serde_json::to_vec(&serde_json::json!({ "after": after })).unwrap();
+        send(
+            &mut socket,
+            &Frame::Result {
+                call_id,
+                ok: true,
+                json: &reply,
+            },
+        )
+        .await;
+    };
+    assert_eq!(
+        offered,
+        vec![(4, None), (4, Some(3)), (4, Some(4))],
+        "the host was not offered exactly the chain up to its own removal"
+    );
+    assert_eq!(action, infraternal_plugin_remote::UNINSTALL.id);
 }
