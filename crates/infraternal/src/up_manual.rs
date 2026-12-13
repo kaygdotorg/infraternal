@@ -609,7 +609,7 @@ mod tests {
             .unwrap();
         let kept = text
             .split_once("move it into ")
-            .and_then(|(_, rest)| rest.split_once(", then"))
+            .and_then(|(_, rest)| rest.split_once(" and stop at the first one that fails, then"))
             .map(|(kept, _)| kept.to_owned())
             .unwrap();
         let r = root.display();
@@ -645,7 +645,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            text.contains(&format!("move it into {r}/var/lib/infraternal-kept-2,")),
+            text.contains(&format!(
+                "move it into {r}/var/lib/infraternal-kept-2 and stop"
+            )),
             "{text}"
         );
         // A join settle's recovery whose agent folder these move can only start over, so

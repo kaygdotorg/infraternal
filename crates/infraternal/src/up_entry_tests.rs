@@ -660,6 +660,13 @@ fn committed_with_leftover_join(
 ) -> infraternal_roster::join_link::HostOffer {
     let owner = nix::unistd::geteuid().as_raw();
     super::install::uninstall::tests::installed(root, owner, host);
+    // The base as the installer leaves it (0711, up_install.rs), not the uninstall fixture's
+    // 0700: a base an uninstall leaves behind for a kept folder is checked by that mode.
+    fs::set_permissions(
+        root.join("var/lib/infraternal"),
+        fs::Permissions::from_mode(0o711),
+    )
+    .unwrap();
     let join = root.join("var/lib/infraternal/join");
     let holder = crate::up_link_helper::fresh_holder(&join, "build-01".to_owned(), false).unwrap();
     let offer = holder.offer().clone();
@@ -995,7 +1002,7 @@ fn a_foreign_agent_folder_is_never_moved_by_up() {
     // `infraternal up <server>` as the person types it: the settle's recovery prints the
     // commands, which say to rerun with --start-over, since once they move the folder the
     // settle marker is all that is left (Astra r17 P2-9, r18 P2-c).
-    let printed = up_cli(&machine, &listener, &[&server]);
+    let printed = up_cli(&machine, &listener, &["up", &server]);
     let text = printed_steps(&printed);
     assert!(
         text.contains("then run the same infraternal up command again with --start-over:"),
@@ -1011,10 +1018,10 @@ fn a_foreign_agent_folder_is_never_moved_by_up() {
     );
     // The retry, typed: without --start-over it is the start-over refusal (why the text
     // says it), and with it, as printed, `up` goes on past the preflight to the server.
-    let printed = up_cli(&machine, &listener, &[&server]);
+    let printed = up_cli(&machine, &listener, &["up", &server]);
     let (start_over, _) = Failure::Link(crate::up_link::LinkRefusal::StartOver).text();
     assert!(printed.contains(start_over), "{printed}");
-    let printed = up_cli(&machine, &listener, &[&server, "--start-over"]);
+    let printed = up_cli(&machine, &listener, &["up", &server, "--start-over"]);
     assert!(
         !printed.contains(super::install::manual::HEADER),
         "{printed}"
