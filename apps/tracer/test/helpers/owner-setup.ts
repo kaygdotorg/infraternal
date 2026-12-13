@@ -79,6 +79,7 @@ export async function openInfraternalAfterSetup(page: Page, timeoutMs: number = 
       await button.click();
       presses += 1;
     }
+    // sleep: the setup line changes on the page's own retry timers, with no event a test can await; poll it every POLL_MS until the shell opens or the deadline passes.
     await page.waitForTimeout(POLL_MS);
   }
   const line = await page.locator("#setup-line").textContent().catch(() => null);
