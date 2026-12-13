@@ -3044,6 +3044,8 @@ mod order_tests;
 #[path = "node_state_restore_tests.rs"]
 mod restore_tests;
 
+/// Tests for the join link's fresh mesh key: the bind, reset and start-over exception to
+/// retiring unbound state (#801 L1, #265, #325).
 #[cfg(all(test, target_os = "linux"))]
 #[path = "node_state_fresh_key_tests.rs"]
 mod fresh_key_tests;

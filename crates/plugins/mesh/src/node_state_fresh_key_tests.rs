@@ -10,7 +10,6 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
 use crate::node::{LINK_MADE, Node, ensure_local_key, needs_start_over};
-use std::os::unix::fs::PermissionsExt as _;
 
 /// This machine's fingerprint; every bind here uses it.
 fn machine() -> Option<[u8; 32]> {
@@ -46,8 +45,9 @@ fn key_bytes(directory: &Path) -> Option<Vec<u8>> {
 
 /// The folder's entry names and contents, sorted, to prove a refusal changed nothing.
 fn snapshot(directory: &Path) -> Vec<(String, Vec<u8>)> {
-    let mut entries: Vec<(String, Vec<u8>)> = fs::read_dir(directory)
-        .map(|entries| {
+    let mut entries: Vec<(String, Vec<u8>)> = fs::read_dir(directory).map_or_else(
+        |_| Vec::new(),
+        |entries| {
             entries
                 .map(|entry| {
                     let entry = entry.unwrap();
@@ -55,8 +55,8 @@ fn snapshot(directory: &Path) -> Vec<(String, Vec<u8>)> {
                     (entry.file_name().to_string_lossy().into_owned(), bytes)
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        },
+    );
     entries.sort();
     entries
 }

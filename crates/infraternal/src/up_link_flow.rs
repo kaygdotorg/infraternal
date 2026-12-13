@@ -412,8 +412,9 @@ pub(super) struct Link {
 
 /// What starting the helper gave.
 pub(super) enum Begun {
-    /// The helper offered: run the link.
-    Offer(Link),
+    /// The helper offered: run the link. Boxed, since a link is far larger than the
+    /// other answer.
+    Offer(Box<Link>),
     /// `--rejoin --abort` finished in the helper; nothing more to do.
     Aborted,
 }
@@ -446,26 +447,23 @@ impl Link {
         let started = pipe
             .start(flags.rejoin, flags.abort, flags.start_over, name)
             .await;
-        let started = match started {
-            Ok(started) => started,
-            // The helper never answered: sudo refused, or the helper failed before its frame.
-            Err(_) => {
-                let status = child.wait().await.map_err(|_| Failure::Partial)?;
-                return Err(if status.code() == Some(1) {
-                    Failure::SudoDenied
-                } else {
-                    Failure::Partial
-                });
-            }
+        // The helper never answered: sudo refused, or the helper failed before its frame.
+        let Ok(started) = started else {
+            let status = child.wait().await.map_err(|_| Failure::Partial)?;
+            return Err(if status.code() == Some(1) {
+                Failure::SudoDenied
+            } else {
+                Failure::Partial
+            });
         };
         match started {
-            Started::Offer(offer) => Ok(Begun::Offer(Self {
+            Started::Offer(offer) => Ok(Begun::Offer(Box::new(Self {
                 pipe,
                 child,
                 offer,
                 tags: None,
                 terminal,
-            })),
+            }))),
             Started::Aborted => {
                 drop(pipe);
                 let _ = child.wait().await;
@@ -565,7 +563,10 @@ impl Link {
             crate::up_link_wait::LinkEnd::Ended | crate::up_link_wait::LinkEnd::Expired => {
                 Failure::LinkEnded
             }
-            crate::up_link_wait::LinkEnd::Holder(_) => Failure::Partial,
+            crate::up_link_wait::LinkEnd::Holder(error) => {
+                eprintln!("infraternal up: the join key holder stopped: {error}");
+                Failure::Partial
+            }
         })
     }
 
@@ -610,7 +611,7 @@ impl Link {
 /// commit is accepted it pins the new roster and the running agent reloads. This device keeps
 /// its enrollment, so nothing is installed and the approved request is not redeemed: the
 /// server issues a receipt only for a host row the approval itself created
-/// (`issue_approved_machine_join`, infraternal-server remote_http.rs), so a redeem here would
+/// (`issue_approved_machine_join`, infraternal-server `remote_http.rs`), so a redeem here would
 /// always be refused and, done before the pin, would leave the device re-joining with its
 /// commit already in the roster. `--rejoin --abort` only leaves the re-joining state.
 ///
@@ -628,7 +629,7 @@ pub(super) async fn rejoin(
     let terminal = open_terminal(flags)?;
     let hostname = super::local_hostname();
     let mut link = match Link::begin(sudo, flags, &hostname, terminal, json_output).await? {
-        Begun::Offer(link) => link,
+        Begun::Offer(link) => *link,
         Begun::Aborted => {
             return Ok(super::emit(
                 super::CommandResult::new(

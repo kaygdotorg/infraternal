@@ -114,16 +114,16 @@ fn frame_header(tag: [u8; 4], payload: &[u8]) -> io::Result<[u8; 8]> {
     Ok(header)
 }
 
+/// One frame as read: its tag and its payload, wiped on drop.
+pub(super) type Frame = ([u8; 4], Zeroizing<Vec<u8>>);
+
 /// Read one frame of at most `max` payload bytes, or `None` when the pipe closed cleanly
 /// before a frame began. The payload is wiped on drop: an install handoff carries the
 /// invitation and a private key.
 ///
 /// # Errors
 /// A frame larger than `max`, a frame cut short, or a pipe error.
-pub(super) fn read_frame(
-    input: &mut impl Read,
-    max: usize,
-) -> io::Result<Option<([u8; 4], Zeroizing<Vec<u8>>)>> {
+pub(super) fn read_frame(input: &mut impl Read, max: usize) -> io::Result<Option<Frame>> {
     let mut header = [0; 8];
     let mut filled = 0;
     while filled < header.len() {
@@ -133,14 +133,14 @@ pub(super) fn read_frame(
             read => filled += read,
         }
     }
-    let (tag, length) = parse_header(&header, max)?;
+    let (tag, length) = parse_header(header, max)?;
     let mut payload = Zeroizing::new(vec![0; length]);
     input.read_exact(&mut payload)?;
     Ok(Some((tag, payload)))
 }
 
 /// Split a frame header and check its length against `max` before anything is allocated.
-fn parse_header(header: &[u8; 8], max: usize) -> io::Result<([u8; 4], usize)> {
+fn parse_header(header: [u8; 8], max: usize) -> io::Result<([u8; 4], usize)> {
     let mut tag = [0; 4];
     tag.copy_from_slice(&header[..4]);
     let mut length = [0; 4];
@@ -212,6 +212,10 @@ pub(super) fn start_payload(rejoin: bool, abort: bool, start_over: bool, name: &
 
 /// The first frame's payload, read: what `up` asks the helper for.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "`start_over` is the `--start-over` flag's own name"
+)]
 pub(super) struct Start {
     /// `--rejoin`.
     pub(super) rejoin: bool,
@@ -513,7 +517,8 @@ impl Settle {
         }
     }
 
-    /// The installation ID the pending join's key belongs to.
+    /// The installation ID the pending join's key belongs to. Only the tests read it.
+    #[cfg(test)]
     pub(super) const fn installation(&self) -> uuid::Uuid {
         self.join.installation
     }
@@ -832,11 +837,11 @@ where
     }
 
     /// Read one answer frame; answers are small.
-    async fn receive(&mut self) -> io::Result<([u8; 4], Zeroizing<Vec<u8>>)> {
+    async fn receive(&mut self) -> io::Result<Frame> {
         use tokio::io::AsyncReadExt as _;
         let mut header = [0; 8];
         self.input.read_exact(&mut header).await?;
-        let (tag, length) = parse_header(&header, COMPOSITE_KEY_BYTES + 4096)?;
+        let (tag, length) = parse_header(header, COMPOSITE_KEY_BYTES + 4096)?;
         let mut payload = Zeroizing::new(vec![0; length]);
         self.input.read_exact(&mut payload).await?;
         Ok((tag, payload))

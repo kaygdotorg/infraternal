@@ -567,7 +567,7 @@ mod tests {
                 "--start-over",
             ])
             .expect("the start-over flag");
-        assert!(selected(&matches).matches.get_flag("start-over"));
+        assert!(super::selected(&matches).matches.get_flag("start-over"));
     }
 
     #[test]

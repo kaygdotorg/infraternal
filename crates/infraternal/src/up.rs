@@ -898,7 +898,7 @@ pub(crate) async fn run(
         .await
         .inspect_err(|_| eprintln!("{}", nothing_installed()))?
     {
-        link_flow::Begun::Offer(link) => link,
+        link_flow::Begun::Offer(link) => *link,
         link_flow::Begun::Aborted => return Ok(nothing_to_abort(json_output)),
     };
     #[cfg(target_os = "linux")]
@@ -1231,23 +1231,23 @@ fn install_handoff(
         .map_err(|_| Failure::Failed)?;
     // Authoritative for tools the ordinary account could not see (#713).
     #[cfg(target_os = "linux")]
-    require_system_tools(&machine)?;
+    require_system_tools(machine)?;
     let mut invitation = ApprovedInvitation(
         serde_json::from_slice(&handoff.invitation)
             .map_err(|_| Failure::Refused(JoinRefusalReason::HandoffInvalid))?,
         #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
         false,
     );
-    validate_invitation(&invitation.0, &origin, None, JoinMode::System)?;
+    validate_invitation(&invitation.0, origin, None, JoinMode::System)?;
     if crate::remote::key_digest_from_pkcs8(&handoff.key_pkcs8).ok() != Some(handoff.key_digest) {
         return Err(Failure::Refused(JoinRefusalReason::HandoffInvalid));
     }
     let host = invitation.0.host_id;
     invitation.wipe();
     #[cfg(target_os = "linux")]
-    let accepted = install_preflight(&machine)?;
+    let accepted = install_preflight(machine)?;
     #[cfg(target_os = "macos")]
-    install_preflight(&machine)?;
+    install_preflight(machine)?;
     let join_url = format!("{origin}/remote/join");
     let (result, signal) = termination::scope(|cancelled| async move {
         let result = async {

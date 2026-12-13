@@ -1090,7 +1090,14 @@ fn run_up(matches: &ArgMatches, json_output: bool) -> ExitCode {
             if !matches.get_flag("system") {
                 return up::macos_user::run(server, json_output, &cancelled).await;
             }
-            up::run(server, &host_firewall_allow, flags, json_output, &cancelled).await
+            Box::pin(up::run(
+                server,
+                &host_firewall_allow,
+                flags,
+                json_output,
+                &cancelled,
+            ))
+            .await
         },
         json_output,
     )
