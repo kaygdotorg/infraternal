@@ -2604,15 +2604,16 @@ fn printed_steps(failure: Failure, server: &str) -> Option<String> {
     }
 }
 
-/// [`fresh_copy_step`] on a Mac (#876, #901): the installer line
-/// (`macos::manual::REINSTALL`), which downloads a fresh copy, checks its signature and
+/// [`fresh_copy_step`] on a Mac (#876, #901): the installer
+/// commands (`macos::manual::REINSTALL_COMMANDS`), joined by `&&`, which save the installer to
+/// a new folder only the person can open, and run it; it checks the download's signature and
 /// notarization and runs `up` for this Mac's system mode itself. Nothing of the refused
-/// program is copied or named in a command. The words are the ones Linux prints.
+/// program is copied or named in a command. The framing is Linux's.
 #[cfg(target_os = "macos")]
 fn fresh_copy_step() -> String {
     format!(
-        "Get a fresh copy, which the installer checks:\n  {}\nThen it runs up for you.",
-        macos::manual::REINSTALL
+        "Get a fresh copy, which the installer checks, in a new folder only you can open. These commands stop at the first one that fails, and the last one runs up for you:\n{}",
+        macos::manual::chained(&macos::manual::REINSTALL_COMMANDS)
     )
 }
 

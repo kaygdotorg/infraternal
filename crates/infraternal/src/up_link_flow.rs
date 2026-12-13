@@ -394,7 +394,7 @@ fn refuse_with_steps(
     use crate::up_link::LinkRefusal;
     use infraternal_plugin_mesh::{macos_service, macos_user_mode};
     // Where the program running `up` is now, so the text sends the person to a fresh
-    // download when it moves (`macos::manual::REINSTALL`).
+    // download when it moves (`macos::manual::REINSTALL_COMMANDS`).
     let running = super::own_image()
         .and_then(super::macos::set_aside::held_path)
         .ok();

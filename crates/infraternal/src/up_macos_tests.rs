@@ -482,8 +482,10 @@ fn an_untrusted_program_is_replaced_from_the_installer() {
     assert_eq!(
         super::super::fresh_copy_step(),
         format!(
-            "Get a fresh copy, which the installer checks:\n  {}\nThen it runs up for you.",
-            super::manual::REINSTALL
+            "Get a fresh copy, which the installer checks, in a new folder only you can open. These commands stop at the first one that fails, and the last one runs up for you:\n  {} &&\n  {} &&\n  {}",
+            super::manual::REINSTALL_COMMANDS[0],
+            super::manual::REINSTALL_COMMANDS[1],
+            super::manual::REINSTALL_COMMANDS[2]
         )
     );
     assert!(!super::super::fresh_copy_step().contains("cp "));

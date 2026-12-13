@@ -126,13 +126,15 @@ impl Root {
         .unwrap()
     }
 
-    /// Run every printed step but the `launchctl` one and the installer line (it needs the
-    /// network) as printed, without `sudo` and with `~` as this root's `home`. Each must
+    /// Run every printed step but the `launchctl` one and the installer commands (they need
+    /// the network) as printed, without `sudo` and with `~` as this root's `home`. Each must
     /// succeed.
     fn follow(&self, text: &str) {
         let home = self.path("home");
-        for step in text.lines().skip(1).map(str::trim) {
-            if step.starts_with("sudo launchctl ") || step == super::REINSTALL {
+        for step in steps(text) {
+            if step.starts_with("sudo launchctl ")
+                || super::REINSTALL_COMMANDS.contains(&step.as_str())
+            {
                 continue;
             }
             let command = step.replace("sudo ", "");
@@ -165,11 +167,25 @@ fn quoted(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
 
-/// The printed steps of `text`, one per line after the first.
+/// The printed steps of `text`, one per line after the first. Every line but the last ends
+/// in ` &&`, so the list stops at the first step that fails; that is checked here and taken
+/// off.
 fn steps(text: &str) -> Vec<String> {
-    text.lines()
-        .skip(1)
-        .map(|step| step.trim().to_owned())
+    let lines: Vec<&str> = text.lines().skip(1).collect();
+    lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let line = line.trim();
+            if index + 1 == lines.len() {
+                assert!(!line.ends_with("&&"), "{text}");
+                line.to_owned()
+            } else {
+                line.strip_suffix(" &&")
+                    .unwrap_or_else(|| panic!("no && after {line}"))
+                    .to_owned()
+            }
+        })
         .collect()
 }
 
@@ -207,12 +223,14 @@ fn a_whole_install_gets_one_quoted_step_each_and_following_them_frees_it() {
                 quoted(&root.path("Library/Application Support/infraternal")),
                 d = into("Library/Application Support"),
             ),
-            super::REINSTALL.to_owned(),
+            super::REINSTALL_COMMANDS[0].to_owned(),
+            super::REINSTALL_COMMANDS[1].to_owned(),
+            super::REINSTALL_COMMANDS[2].to_owned(),
         ]
     );
     assert!(
         text.contains(
-            "and the last one runs up for you (this program moves too, so that command gets a fresh copy, which the installer checks):"
+            "and stop at the first one that fails, and the last one runs up for you (this program moves too, so the last commands get a fresh copy, which the installer checks):"
         ),
         "{text}"
     );
@@ -261,7 +279,7 @@ fn no_bootout_unless_loaded_and_the_next_kept_folder_is_free() {
         steps.iter().all(|step| !step.contains("launchctl")),
         "{text}"
     );
-    assert!(!text.contains(super::REINSTALL), "{text}");
+    assert!(!text.contains("install.sh"), "{text}");
     assert_eq!(
         steps[0],
         format!(
@@ -289,7 +307,7 @@ fn a_command_file_up_did_not_link_moves_and_the_installer_replaces_it() {
     };
     let steps = steps(&text);
     assert!(steps[0].starts_with("sudo mkdir -m 0700 "), "{text}");
-    assert_eq!(steps.last().map(String::as_str), Some(super::REINSTALL));
+    assert_eq!(steps[steps.len() - 3..], super::REINSTALL_COMMANDS);
     root.follow(&text);
     assert!(!Root::has(&command));
     assert!(!Root::has(&root.path("home/infraternal")));
@@ -463,30 +481,37 @@ fn a_folder_up_cannot_prove_is_named_with_no_command() {
     }
 }
 
-/// The installer line is a printed step, so it must be one the installer in this repository
-/// takes as printed (D545): the same address it documents, the piped `sh -s --` form, and
-/// `--join` with `--root`, which it documents and turns into `up --system` for the server.
+/// The installer commands are printed steps, so they must be ones the installer in this
+/// repository takes as printed (D545): the address it documents, saved to a file with
+/// `curl -f` (never piped into `sh`, which would exit 0 on a failed download, Astra #901 r18
+/// P1-a), and run as `sh install.sh --join <origin> --root`, which it documents and turns into
+/// `up --system` for the server.
 #[test]
 fn the_installer_line_is_one_the_installer_takes() {
     let script = include_str!("../../../scripts/release/install.sh");
-    let line = super::REINSTALL;
+    let [folder, download, run] = super::REINSTALL_COMMANDS;
+    assert_eq!(folder, r#"fresh=$(mktemp -d "$HOME/infraternal.XXXXXX")"#);
     assert!(
-        script.contains("#   curl -fsSL https://infraternal.com/install.sh | sh -s -- "),
-        "the installer no longer documents the piped form"
+        script.contains("#   curl -fsSL https://infraternal.com/install.sh | sh"),
+        "the installer no longer documents its address"
     );
-    assert!(line.starts_with("curl -fsSL https://infraternal.com/install.sh | sh -s -- "));
+    assert_eq!(
+        download,
+        r#"curl -fsSL https://infraternal.com/install.sh -o "$fresh/install.sh""#
+    );
     assert!(
         script.contains(
             "#   sh install.sh --join https://server.example [--channel stable|edge] [--root]"
         ),
         "the installer no longer documents --join with --root"
     );
-    assert!(
-        line.ends_with(" --join https://<your server> --root"),
-        "{line}"
+    assert_eq!(
+        run,
+        r#"sh "$fresh/install.sh" --join https://<your server> --root"#
     );
     assert!(script.contains(r#""$cli" up --system -- "$server""#));
     assert!(script.contains("default_origin=\"https://infraternal.com\""));
+    assert!(!super::chained(&super::REINSTALL_COMMANDS).contains('|'));
 }
 
 /// A join settle whose agent folder the commands move can only start over, so the rerun says

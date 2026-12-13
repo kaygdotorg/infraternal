@@ -29,13 +29,15 @@
 //!    the property list first, so launchd can't load the job again, then the command, then
 //!    the install folder. Every path keeps its place under `<kept>`.
 //!
-//! 4. When the program running `up` is in what moves, the installer line ([`REINSTALL`]),
+//! 4. When the program running `up` is in what moves, the installer commands
+//!    ([`REINSTALL_COMMANDS`]),
 //!    with no sudo: it downloads a fresh copy, checks it, and runs `up` with it. Nothing of
 //!    the program found on disk is copied or run again: it belongs to the install `up` didn't
-//!    make (Astra #901 r17 P1-1; Linux prints `FRESH_COPY_COMMAND` first instead, since its
+//!    make (Astra #901 r17 P1-1; Linux prints `FRESH_COPY_COMMANDS` first instead, since its
 //!    installer only saves the copy).
 //!
 //! Every path is one shell word, quoted when it needs it: the Mac's install paths hold a space.
+//! The steps are printed joined by `&&`, so they stop at the first one that fails.
 
 use std::{
     fs, io,
@@ -87,14 +89,35 @@ pub(in crate::up) struct Launchd<'a> {
     pub(in crate::up) owner: u32,
 }
 
-/// The installer line that adds this Mac again from a fresh, checked download: the installer
-/// verifies the publisher's signature and notarization before it runs `up` (`--root` is the
-/// system mode these steps are for, and the installer runs `up --system` for it). The person
-/// fills in their server's address, an HTTPS origin as `--join` takes it. Every word of it is
-/// one `scripts/release/install.sh` accepts and documents; a test reads the script to keep
-/// them the same (D545: a printed step must be one that runs).
-pub(in crate::up) const REINSTALL: &str =
-    "curl -fsSL https://infraternal.com/install.sh | sh -s -- --join https://<your server> --root";
+/// The commands that add this Mac again from a fresh, checked download, as the person, never
+/// with sudo, and always printed joined by `&&` ([`chained`]), so each runs only when the one
+/// before it worked (Astra #901 r18 P1-a, as on Linux's `FRESH_COPY_COMMANDS`):
+/// 1. a new folder only the person can open, under their home, with a name nobody chose
+///    before (`mktemp -d`);
+/// 2. the documented installer, saved to a file there; `curl -f` fails on any error, where
+///    `curl | sh` would hand `sh` nothing, which exits 0;
+/// 3. the installer, which verifies the publisher's signature and notarization and then runs
+///    `up --system` for this Mac itself (`--join <server> --root`). The person fills in their
+///    server's address, an HTTPS origin as `--join` takes it.
+///
+/// Every word is one `scripts/release/install.sh` accepts and documents; a test reads the
+/// script to keep them the same (D545: a printed step must be one that runs).
+pub(in crate::up) const REINSTALL_COMMANDS: [&str; 3] = [
+    r#"fresh=$(mktemp -d "$HOME/infraternal.XXXXXX")"#,
+    r#"curl -fsSL https://infraternal.com/install.sh -o "$fresh/install.sh""#,
+    r#"sh "$fresh/install.sh" --join https://<your server> --root"#,
+];
+
+/// `commands` as one shell command list a person can paste: one per line, joined by `&&`, so
+/// the list stops at the first command that fails. Each line starts with two spaces. A local
+/// copy of Linux's `up::chained` (Linux-only there) until the shared renderer lands.
+pub(in crate::up) fn chained<S: AsRef<str>>(commands: &[S]) -> String {
+    commands
+        .iter()
+        .map(|command| format!("  {}", command.as_ref()))
+        .collect::<Vec<_>>()
+        .join(" &&\n")
+}
 
 /// What to print for the install under `root` (see the module docs), or `None` when there is
 /// nothing of one. `running` is where the program running `up` is now
@@ -212,8 +235,8 @@ pub(in crate::up) fn manual(
     // for which command (JL1-UP r14 9a29999fe4).
     let (again, after) = if moves_running {
         (
-            "and the last one runs up for you (this program moves too, so that command gets a fresh copy, which the installer checks)",
-            vec![REINSTALL.to_owned()],
+            "and the last one runs up for you (this program moves too, so the last commands get a fresh copy, which the installer checks)",
+            REINSTALL_COMMANDS.map(str::to_owned).to_vec(),
         )
     } else {
         match rerun {
@@ -282,7 +305,7 @@ fn steps_text(
     again: &str,
 ) -> String {
     let mut text = format!(
-        "This device has an infraternal agent install that infraternal up didn't make, so up stops here and changes nothing. To keep its keys and any Secrets and go on, run these commands, which move it into {}, {again}:",
+        "This device has an infraternal agent install that infraternal up didn't make, so up stops here and changes nothing. To keep its keys and any Secrets and go on, run these commands, which move it into {} and stop at the first one that fails, {again}:",
         kept.display()
     );
     let made = format!("sudo mkdir -m 0700 {}", word(kept));
@@ -293,16 +316,15 @@ fn steps_text(
             from = word(from),
         )
     });
-    for step in before
+    let steps: Vec<String> = before
         .iter()
         .cloned()
         .chain(std::iter::once(made))
         .chain(moved)
         .chain(after.iter().cloned())
-    {
-        text.push_str("\n  ");
-        text.push_str(&step);
-    }
+        .collect();
+    text.push('\n');
+    text.push_str(&chained(&steps));
     text
 }
 
