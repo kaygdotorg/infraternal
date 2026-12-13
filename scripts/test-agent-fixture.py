@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import agent_fixture
 from agent_fixture import Binary, cleanup, fixture_state, visible_text
 
 
@@ -37,6 +38,33 @@ class BinaryPathTests(unittest.TestCase):
         with patch('agent_fixture.socket.socketpair', side_effect=AssertionError('opened socket')):
             with self.assertRaisesRegex(PermissionError, str(binary)):
                 Binary(binary, Path('unused-state'))
+
+    def test_a_build_without_the_browser_peer_switch_is_refused_with_its_fix(self):
+        """A rerun against a binary rebuilt without the switch names the fix, not a refusal (#1006)."""
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = Path(scratch) / 'infraternal'
+            # Larger than one read, so the marker search crosses chunk boundaries.
+            binary.write_bytes(b'\x7fELF' + bytes(3 << 20))
+            binary.chmod(0o700)
+            with patch('agent_fixture.socket.socketpair', side_effect=AssertionError('opened socket')):
+                with self.assertRaisesRegex(RuntimeError, 'built without test-only-fd-browser-peers'):
+                    Binary(binary, Path('unused-state'))
+
+    def test_a_switched_build_passes_even_with_the_marker_across_a_read_boundary(self):
+        """The marker check accepts a switched build and reads it once per build."""
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = Path(scratch) / 'infraternal'
+            # The marker straddles the first 1 MiB read.
+            start = (1 << 20) - len(agent_fixture.FD_BROWSER_PEER_MARKER) // 2
+            binary.write_bytes(bytes(start) + agent_fixture.FD_BROWSER_PEER_MARKER + bytes(4096))
+            binary.chmod(0o700)
+            for _ in range(2):
+                # Past the check, the fixture opens its sockets: the stand-in stops it there.
+                with patch('agent_fixture.socket.socketpair', side_effect=AssertionError('opened socket')):
+                    with self.assertRaisesRegex(AssertionError, 'opened socket'):
+                        Binary(binary, Path('unused-state'))
+                with patch('agent_fixture.open', side_effect=AssertionError('read again'), create=True):
+                    agent_fixture.require_browser_peer_build(binary)
 
 
 class FixtureStateTests(unittest.TestCase):
