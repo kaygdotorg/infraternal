@@ -22,7 +22,8 @@
 //! "ignores that proposal, and keeps waiting"). The wait ends when the server says so, or when
 //! the request's lifetime is over and ten minutes have passed since the last signature (step
 //! 6.2, `host_roster::link::LISTEN_AFTER_SIGNATURE`). An end after a signature is
-//! [`LinkEnd::CommitUnknown`], because the keeper may have committed the change anyway.
+//! [`LinkEnd::CommitUnknown`], because the keeper may have committed the change anyway; that
+//! holds when the key holder breaks after a signature too.
 //!
 //! No note, error or log line here carries `s`, the link, a tag or a signature.
 
@@ -102,8 +103,9 @@ pub(crate) trait KeyHolder {
 /// How the wait for a join answer ended without a join.
 ///
 /// Once this host has sent a possession proof, [`wait_for_join`] reports every end as
-/// [`LinkEnd::CommitUnknown`]: neither the listen window closing nor the server ending the
-/// request proves that the keeper did not commit the change (Astra r6 P2-6).
+/// [`LinkEnd::CommitUnknown`]: neither the listen window closing, nor the server ending the
+/// request, nor the key holder breaking proves that the keeper did not commit the change
+/// (Astra r6 P2-6, #901 r8).
 #[derive(Debug)]
 pub(crate) enum LinkEnd {
     /// The server ended the request before this host signed anything: it expired, was
@@ -112,10 +114,11 @@ pub(crate) enum LinkEnd {
     /// The request's lifetime is over and this host never signed.
     Expired,
     /// This host signed a possession proof, and the request ended without a commit it could
-    /// verify: the server ended it, or the ten minutes of listening after the last signature
-    /// ran out. The device may already be in the roster.
-    CommitUnknown,
-    /// The key holder can no longer answer.
+    /// verify: the server ended it, the ten minutes of listening after the last signature ran
+    /// out, or the key holder broke (its error is kept for the diagnostic). The device may
+    /// already be in the roster.
+    CommitUnknown(Option<std::io::Error>),
+    /// The key holder can no longer answer, and nothing was signed.
     Holder(std::io::Error),
 }
 
@@ -151,8 +154,8 @@ impl std::fmt::Display for Note {
 /// refusal and every signature.
 ///
 /// # Errors
-/// [`LinkEnd`] when the request ends without a join; after a signature, any end but a broken
-/// key holder is [`LinkEnd::CommitUnknown`].
+/// [`LinkEnd`] when the request ends without a join; after a signature, every end is
+/// [`LinkEnd::CommitUnknown`].
 pub(crate) async fn wait_for_join<S: LinkServer, H: KeyHolder>(
     tags: &LinkTags,
     server: &mut S,
@@ -166,11 +169,12 @@ pub(crate) async fn wait_for_join<S: LinkServer, H: KeyHolder>(
     joined.map_err(|end| after_signature(end, last_signed.is_some()))
 }
 
-/// `end` as the person must read it: once a possession proof went out, a server end or an
-/// expiry is [`LinkEnd::CommitUnknown`]. A broken key holder stays what it is.
+/// `end` as the person must read it: once a possession proof went out, a server end, an
+/// expiry or a broken key holder is [`LinkEnd::CommitUnknown`], keeping the holder's error.
 fn after_signature(end: LinkEnd, signed: bool) -> LinkEnd {
     match end {
-        LinkEnd::Ended | LinkEnd::Expired if signed => LinkEnd::CommitUnknown,
+        LinkEnd::Ended | LinkEnd::Expired if signed => LinkEnd::CommitUnknown(None),
+        LinkEnd::Holder(error) if signed => LinkEnd::CommitUnknown(Some(error)),
         end => end,
     }
 }

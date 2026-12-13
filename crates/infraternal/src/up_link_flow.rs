@@ -598,7 +598,12 @@ impl Link {
             match end {
                 LinkEnd::Ended => Failure::LinkEnded(LinkEndKind::Ended),
                 LinkEnd::Expired => Failure::LinkEnded(LinkEndKind::Expired),
-                LinkEnd::CommitUnknown => Failure::LinkEnded(LinkEndKind::CommitUnknown),
+                LinkEnd::CommitUnknown(holder) => {
+                    if let Some(error) = holder {
+                        eprintln!("infraternal up: the join key holder stopped: {error}");
+                    }
+                    Failure::LinkEnded(LinkEndKind::CommitUnknown)
+                }
                 LinkEnd::Holder(error) => {
                     eprintln!("infraternal up: the join key holder stopped: {error}");
                     Failure::Partial

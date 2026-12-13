@@ -351,6 +351,8 @@ struct InProcess {
     host: LinkHost,
     secret: infraternal_sig::SecretKey,
     signatures: Rc<Cell<u32>>,
+    /// Break, as a dying helper's pipe does, when asked to accept a committed change.
+    break_on_accept: bool,
 }
 
 #[expect(
@@ -398,6 +400,11 @@ impl KeyHolder for InProcess {
     }
 
     async fn accept(&mut self, change: &[u8]) -> Result<Accepted, HolderError> {
+        if self.break_on_accept {
+            return Err(HolderError::Broken(std::io::Error::from(
+                std::io::ErrorKind::BrokenPipe,
+            )));
+        }
         self.host
             .accept(&[change])
             .map_err(|refusal| HolderError::Refused(refusal.to_string()))
@@ -433,6 +440,7 @@ impl Run {
                 host: LinkHost::new(joiner.offer.clone()),
                 secret: joiner.secret,
                 signatures: Rc::clone(&signatures),
+                break_on_accept: false,
             },
             signatures,
             offer: joiner.offer,
@@ -671,10 +679,57 @@ async fn the_host_listens_ten_minutes_after_signing() {
         .wait_until(Duration::from_secs(60), Duration::from_secs(30))
         .await;
     assert!(
-        matches!(outcome, Err(LinkEnd::CommitUnknown)),
+        matches!(outcome, Err(LinkEnd::CommitUnknown(None))),
         "{outcome:?}"
     );
     assert_eq!(too_late.signatures.get(), 1);
+}
+
+/// The key holder breaks while it accepts the committed change, after this host sent its
+/// proof: the keeper did commit, so the end is "commit unknown" with the holder's error kept
+/// for the diagnostic, never a partial install (Astra #901 r8). Before any signature a broken
+/// holder stays what it is.
+#[tokio::test]
+async fn a_holder_that_breaks_after_a_signature_leaves_the_commit_unknown() {
+    let mut run = Run::new(Deployment::new(), vec![Answer::Propose]);
+    run.holder.break_on_accept = true;
+    let (outcome, notes) = run.wait().await;
+    let Err(LinkEnd::CommitUnknown(Some(error))) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    assert_eq!(run.signatures.get(), 1);
+    assert_eq!(notes, vec![Note::Signed(LinkSubjectReply::Committed)]);
+}
+
+/// The rule on its own: only a signature turns an end into "commit unknown"; before one, a
+/// broken holder, a server end and an expiry keep their kind.
+#[test]
+fn only_a_signature_makes_the_commit_unknown() {
+    use super::after_signature;
+    let broken = || LinkEnd::Holder(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+    assert!(matches!(
+        after_signature(broken(), false),
+        LinkEnd::Holder(_)
+    ));
+    assert!(matches!(
+        after_signature(LinkEnd::Ended, false),
+        LinkEnd::Ended
+    ));
+    assert!(matches!(
+        after_signature(LinkEnd::Expired, false),
+        LinkEnd::Expired
+    ));
+    assert!(matches!(
+        after_signature(broken(), true),
+        LinkEnd::CommitUnknown(Some(_))
+    ));
+    for end in [LinkEnd::Ended, LinkEnd::Expired] {
+        assert!(matches!(
+            after_signature(end, true),
+            LinkEnd::CommitUnknown(None)
+        ));
+    }
 }
 
 /// The server ends the request after this host signed (here the keeper refused the change as
@@ -686,7 +741,7 @@ async fn a_server_end_after_a_signature_is_commit_unknown() {
     run.fixture.move_head_once = true;
     let (outcome, notes) = run.wait().await;
     assert!(
-        matches!(outcome, Err(LinkEnd::CommitUnknown)),
+        matches!(outcome, Err(LinkEnd::CommitUnknown(None))),
         "{outcome:?}"
     );
     assert_eq!(run.signatures.get(), 1);
