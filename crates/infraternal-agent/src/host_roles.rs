@@ -144,6 +144,9 @@ impl<F: Fn(bool) + Send + Sync> RoleHandle for F {
 
 /// The host facts the checks read. Gathered once per check pass ([`HostFacts::probe`]); every
 /// check is a pure function of these and the host's own record.
+// Each flag is a separate fact a check reads on its own; folding them into a state enum
+// would hide which check refused.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostFacts {
     /// Roles this build can run from the signed roster (a handle is attached).
@@ -154,6 +157,9 @@ pub struct HostFacts {
     pub system_install: bool,
     /// The process may bind [`ROLE_PORT`] for TCP and UDP.
     pub low_ports: bool,
+    /// The server handed this process the relay's UDP socket, already bound by the service
+    /// manager (`agent --relay-fd`, D436, #892). Only the server's own host gets one.
+    pub relay_socket: bool,
     /// Free bytes on persistent storage under the data folder: `0` when the folder is on
     /// memory-backed storage (cleared at every boot), `None` when it could not be read.
     pub persistent_free: Option<u64>,
@@ -171,9 +177,22 @@ impl HostFacts {
             relay_off,
             system_install: root,
             low_ports: root || may_bind_low_ports(),
+            relay_socket: handed_relay_socket(),
             persistent_free: data.and_then(persistent_free),
         }
     }
+}
+
+/// Whether the server handed this process the relay's socket (see [`HostFacts::relay_socket`]).
+#[cfg(feature = "mesh")]
+fn handed_relay_socket() -> bool {
+    infraternal_plugin_mesh::node_actions::holds_relay_socket()
+}
+
+/// A build without the mesh runs no relay, so it never holds the relay's socket.
+#[cfg(not(feature = "mesh"))]
+const fn handed_relay_socket() -> bool {
+    false
 }
 
 /// Whether an unprivileged process may bind [`ROLE_PORT`]: it holds `CAP_NET_BIND_SERVICE`, or
@@ -237,10 +256,22 @@ fn mesh(record: &MachineRecord) -> Option<Reason> {
 
 /// relay: built in, a system install that may bind 443 TCP and UDP (D291), not turned off on
 /// this host (`--no-relay`), and in the mesh.
+///
+/// A relay socket the server handed in stands in for the port check (#801 L1 slice d). The
+/// server's own host runs its infraternal agent as the server's unprivileged service account
+/// (D436), which may not bind 443, so the service manager binds the relay's port and the
+/// server passes the socket on. Without this the Relay role the setup genesis gives that host
+/// would always be refused as `user-install`.
 #[must_use]
 pub fn check_relay(facts: &HostFacts, record: &MachineRecord) -> Option<Reason> {
     built_in(facts, HostRole::Relay)
-        .or_else(|| port(facts))
+        .or_else(|| {
+            if facts.relay_socket {
+                None
+            } else {
+                port(facts)
+            }
+        })
         .or_else(|| facts.relay_off.then_some(Reason::LocalPolicy))
         .or_else(|| mesh(record))
 }

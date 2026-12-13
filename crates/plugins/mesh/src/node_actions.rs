@@ -51,7 +51,7 @@ pub use infraternal_plugin_relay::stream::{
 };
 #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
 pub use relays::{
-    CredentialSource as RelayCredentialSource, HostLeaf as RelayHostLeaf,
+    CredentialSource as RelayCredentialSource, HostLeaf as RelayHostLeaf, holds_relay_socket,
     set_credentials as set_relay_credentials, set_relay_socket,
 };
 

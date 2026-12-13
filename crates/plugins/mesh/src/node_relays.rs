@@ -143,6 +143,14 @@ pub fn set_relay_socket(socket: std::os::fd::OwnedFd) -> io::Result<()> {
         .map_err(|_| io::ErrorKind::AlreadyExists.into())
 }
 
+/// Whether this process holds a relay socket the server handed it ([`set_relay_socket`]).
+/// The host's Relay role check reads it: a socket the service manager already bound on the
+/// relay's port is as good as being allowed to bind that port (#801 L1 slice d).
+#[must_use]
+pub fn holds_relay_socket() -> bool {
+    HANDED_SOCKET.get().is_some()
+}
+
 /// The variable the server's unit sets when it is socket-activated, inherited by the embedded
 /// infraternal agent. It must stay equal to `infraternal_shim::listen_fds::ACTIVATED_ENV`.
 const SOCKET_ACTIVATED_ENV: &str = "INFRATERNAL_SOCKET_ACTIVATED";
