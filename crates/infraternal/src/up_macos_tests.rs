@@ -443,3 +443,27 @@ fn system_refusals_on_a_mac_print_a_system_mode_command() {
         );
     }
 }
+
+/// The root helper installs only the file it runs (Astra #901 r15 P1-3 on the Mac): a file
+/// swapped in at the source path between the lookup and the copy (here, after its identity
+/// was taken) is refused, and the program itself is read through a handle checked to be it.
+#[test]
+fn a_source_swapped_between_the_lookup_and_the_copy_is_refused() {
+    let scratch = Join::new();
+    let source = scratch.0.join("infraternal");
+    fs::write(&source, b"this build").unwrap();
+    let held = fs::File::open(&source).unwrap();
+    let found = set_aside::held_path(&held).unwrap();
+    let metadata = held.metadata().unwrap();
+    let image = (metadata.dev(), metadata.ino());
+    let mut copy = Vec::new();
+    io::Read::read_to_end(&mut open_image(&found, image).unwrap(), &mut copy).unwrap();
+    assert_eq!(copy, b"this build");
+
+    let other = scratch.0.join("other");
+    fs::write(&other, b"someone else's").unwrap();
+    fs::rename(&other, &found).unwrap();
+    let error = open_image(&found, image).unwrap_err();
+    assert!(error.to_string().contains("changed"), "{error}");
+    assert!(set_aside::held_path(&held).is_err());
+}

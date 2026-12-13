@@ -7,13 +7,6 @@ mod install;
 /// Folders held open and moves that never follow a link, for setting an install aside on
 /// Linux and macOS (#801 L1, #901).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[cfg_attr(
-    target_os = "macos",
-    expect(
-        dead_code,
-        reason = "the macOS set aside (#876) is the first macOS caller; until then only Linux calls it"
-    )
-)]
 #[path = "up_pinned.rs"]
 mod pinned;
 
@@ -103,9 +96,8 @@ const INSTALL_CHECK_REQUEST: &[u8] = b"UPCHECK1";
 /// The root helper's request to reconcile a join settle before `up`'s preflight (#801 L1, #901).
 /// The last byte says whether `--start-over` was given.
 const SETTLE_CHECK_REQUEST: &[u8] = b"UPSETTL";
-/// The tag of the frame every private input to the Linux root helper starts with: the
-/// device and inode of the program `up` runs (`image_frame`, #901).
-#[cfg(target_os = "linux")]
+/// The tag of the frame every private input to the root helper starts with: the device and
+/// inode of the program `up` runs (`image_frame`, #901; a Mac's too, #876).
 const IMAGE_FRAME: &[u8; 4] = b"UPIM";
 /// The root helper's result line when the settle check found a committed install and only
 /// cleared its leftover marker: the device had already joined.
@@ -940,8 +932,7 @@ pub(crate) async fn run(
     // missing or replaceable one never wastes the owner's passkey approval.
     let executable = own_executable()?;
     // Only root may be able to change the program sudo runs as root, or anything on the way
-    // to it (#901).
-    #[cfg(target_os = "linux")]
+    // to it (#901; a Mac's too, #876).
     trusted_image(&machine, &executable, nix::unistd::getuid().as_raw())?;
     #[cfg(target_os = "macos")]
     if let Err(error) = macos::validate_desktop_source(&executable) {
@@ -949,6 +940,12 @@ pub(crate) async fn run(
         return Err(Failure::Refused(JoinRefusalReason::LocalExecutable));
     }
     let sudo = sudo_command(&machine, &executable, &origin, json_output)?;
+    // `--start-over` skips the settle check, the refresh and the preflight below: the root
+    // helper this run starts recovers, sets aside and runs the preflight itself, before it
+    // offers a link (Astra #901 r15 P1-3, P2-5). So nothing moves before the one sudo launch,
+    // and the program sudo starts is never one a set aside has moved. On a Mac this join's
+    // own install folder would otherwise read as an install to refresh (#876).
+    let helper_sets_aside = flags.start_over;
     // Contact the server before the system-mode refresh asks for administrator access (#802).
     #[cfg(target_os = "macos")]
     check_server(&server).await?;
@@ -975,7 +972,11 @@ pub(crate) async fn run(
         return link_flow::rejoin(&server, &origin, sudo, flags, json_output, cancelled).await;
     }
     #[cfg(target_os = "macos")]
-    match macos::system_install_exists() {
+    match if helper_sets_aside {
+        Ok(false)
+    } else {
+        macos::system_install_exists()
+    } {
         Ok(true) => {
             let refreshed = invoke_sudo(sudo, &[], json_output, cancelled).await;
             if cancelled.received().is_some() {
@@ -1027,12 +1028,7 @@ pub(crate) async fn run(
     // marked root is never refused by the preflight below or taken for an installed device
     // before it is recovered (#901). Only `--rejoin --abort` skips it, as in
     // the link helper.
-    //
-    // `--start-over` skips this check and the preflight below: the root helper this run
-    // starts recovers, sets aside and runs the preflight itself, before it offers a link
-    // (#901). So nothing moves before the one sudo launch.
-    #[cfg(target_os = "linux")]
-    let helper_sets_aside = flags.start_over;
+    // `--start-over` skips it (see `helper_sets_aside` above).
     #[cfg(target_os = "linux")]
     if settled_as_installed(
         &machine,
@@ -1055,12 +1051,9 @@ pub(crate) async fn run(
         check_server(&server).await?;
         return link_flow::rejoin(&server, &origin, sudo, flags, json_output, cancelled).await;
     }
-    #[cfg(target_os = "linux")]
     if !helper_sets_aside {
         install_preflight(&machine)?;
     }
-    #[cfg(not(target_os = "linux"))]
-    install_preflight(&machine)?;
     // The local refusals above need neither the network nor privileges, so they still come
     // first (#713). Everything below asks for administrator access or the server's approval,
     // so the server must answer before it (#802).
@@ -1246,9 +1239,9 @@ fn already_joined(origin: &str, json_output: bool) -> ExitCode {
 /// Mac, no install journal) can be there, for `--rejoin --abort`, and for `--start-over` and
 /// `--set-aside-foreign`, whose recovery and set aside the root helper the run starts does
 /// itself (Astra #901 r15 P1-3). Otherwise recovery runs as root: here when `up` already is
-/// root, else through the root helper's [`SETTLE_CHECK_REQUEST`]. Returns whether the install had committed, only its marker was
-/// left, and its enrollment names exactly this server (`link_flow::settle_check`, Astra #901
-/// r12 P2-3), so the device had already joined it.
+/// root, else through the root helper's [`SETTLE_CHECK_REQUEST`]. Returns whether the install
+/// had committed, only its marker was left, and its enrollment names exactly this server
+/// (`link_flow::settle_check`, Astra #901 r12 P2-3), so the device had already joined it.
 ///
 /// # Errors
 /// The recovery's [`Failure`], or the root helper's.
@@ -1401,7 +1394,6 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
         return Err(Failure::Refused(JoinRefusalReason::HelperNotRoot));
     }
     // Before anything is done as root: this must be the program `up` was started from.
-    #[cfg(target_os = "linux")]
     check_image(private_input)?;
     let server = server_url(server_input)?;
     let origin = server_origin(&server)?;
@@ -1613,7 +1605,15 @@ fn install_handoff(
                     settle.as_ref(),
                     Path::new(SERVICE_DATA),
                     &mut install,
-                    |install| env::current_exe().and_then(|image| install.activate(&image, host)),
+                    |install| {
+                        // The file this helper runs, which `check_image` matched to `up`'s
+                        // start frame, from wherever a set aside may have moved it (#876,
+                        // Astra #901 r15 P1-3).
+                        let image = own_image()?;
+                        let source = macos::set_aside::held_path(image)?;
+                        let metadata = image.metadata()?;
+                        install.activate(&source, (metadata.dev(), metadata.ino()), host)
+                    },
                     macos::Install::quiesce,
                 );
                 activation.map_err(|error| activation_failure(&error))
@@ -2297,7 +2297,53 @@ fn own_executable() -> Result<PathBuf, Failure> {
     if let Some(path) = TEST_EXECUTABLE.with_borrow(Clone::clone) {
         return Ok(path);
     }
-    env::current_exe().map_err(|_| Failure::Refused(JoinRefusalReason::LocalExecutable))
+    // A Mac names the program as it was started, which may be through a link such as the
+    // command in `/usr/local/bin`; the walk below and sudo need the file itself. Linux already
+    // names the file.
+    #[cfg(target_os = "macos")]
+    let executable = env::current_exe().and_then(fs::canonicalize);
+    #[cfg(not(target_os = "macos"))]
+    let executable = env::current_exe();
+    executable.map_err(|_| Failure::Refused(JoinRefusalReason::LocalExecutable))
+}
+
+/// The file this process runs, held open from its first use, on a Mac (#876).
+///
+/// A Mac has no `/proc/self/exe`, so the program is opened by the path it was started from
+/// the first time it is needed: in `up` by [`trusted_image`] right after it checked that path,
+/// and in the root helper by [`check_image`] before it does anything as root. From then on the
+/// handle names the same file wherever it moves. A set aside may move it, when `up` was
+/// started from the installed program, and the helper still installs this very file
+/// (`macos::set_aside::held_path`).
+///
+/// # Errors
+/// This process's own program cannot be opened.
+#[cfg(target_os = "macos")]
+fn own_image() -> io::Result<&'static fs::File> {
+    static IMAGE: std::sync::OnceLock<fs::File> = std::sync::OnceLock::new();
+    if let Some(image) = IMAGE.get() {
+        return Ok(image);
+    }
+    let image = fs::File::open(env::current_exe()?)?;
+    Ok(IMAGE.get_or_init(|| image))
+}
+
+/// The device, inode and kind of the file this process runs, on Linux: `/proc/self/exe`.
+///
+/// # Errors
+/// This process's own program cannot be read.
+#[cfg(target_os = "linux")]
+fn running_image() -> io::Result<fs::Metadata> {
+    fs::metadata("/proc/self/exe")
+}
+
+/// The device, inode and kind of the file this process runs, on a Mac: [`own_image`]'s handle.
+///
+/// # Errors
+/// This process's own program cannot be opened or read.
+#[cfg(target_os = "macos")]
+fn running_image() -> io::Result<fs::Metadata> {
+    own_image()?.metadata()
 }
 
 /// The commands that save a fresh, verified copy of infraternal for the person: the way out
@@ -2564,6 +2610,19 @@ fn printed_steps(failure: Failure, server: &str) -> Option<String> {
     }
 }
 
+/// [`copy_home_step`] on a Mac (#876): the whole folder `executable` came in is copied,
+/// because a signed Mac build needs its companions beside it (`macos::desktop_artifacts`).
+/// The copy is the person's, in a folder only they and root can change. The path is quoted as
+/// one shell word.
+#[cfg(target_os = "macos")]
+fn copy_home_step(executable: &Path) -> String {
+    let folder = executable.parent().unwrap_or_else(|| Path::new("/"));
+    format!(
+        "Copy its folder into your home folder and run it from there:\n  cp -R '{}' ~/infraternal\nThen run ~/infraternal/infraternal with the same options.",
+        folder.display().to_string().replace('\'', r"'\''")
+    )
+}
+
 /// Refuse to ask sudo to run `executable` as root unless only root or `person` (the account
 /// running `up`, which asks sudo) can change it or any folder on the way to it (#901).
 /// The walk starts at the machine's root and goes down one held folder at a
@@ -2581,8 +2640,12 @@ fn printed_steps(failure: Failure, server: &str) -> Option<String> {
 ///
 /// # Errors
 /// [`JoinRefusalReason::LocalExecutable`], with the path and the way out printed.
-#[cfg(target_os = "linux")]
 fn trusted_image(machine: &Machine, executable: &Path, person: u32) -> Result<(), Failure> {
+    // A Mac's install has no scratch root: its paths are the system's.
+    #[cfg(target_os = "linux")]
+    let machine_root = machine.root.as_path();
+    #[cfg(target_os = "macos")]
+    let machine_root = Path::new("/");
     let refuse = || {
         eprintln!(
             "infraternal up: {} can be changed by an account other than root or yours, so up won't ask for administrator access to run it. {}",
@@ -2592,7 +2655,7 @@ fn trusted_image(machine: &Machine, executable: &Path, person: u32) -> Result<()
         Failure::Refused(JoinRefusalReason::LocalExecutable)
     };
     let relative = executable
-        .strip_prefix(&machine.root)
+        .strip_prefix(machine_root)
         .map_err(|_| refuse())?;
     let (Some(name), Some(folders)) = (
         relative.file_name().and_then(std::ffi::OsStr::to_str),
@@ -2601,7 +2664,7 @@ fn trusted_image(machine: &Machine, executable: &Path, person: u32) -> Result<()
         return Err(refuse());
     };
     let owners = [machine.owner, person];
-    let root = pinned::open_root_owned(&machine.root, &owners).map_err(|_| refuse())?;
+    let root = pinned::open_root_owned(machine_root, &owners).map_err(|_| refuse())?;
     let folder = if folders.is_empty() {
         root
     } else {
@@ -2622,12 +2685,12 @@ fn trusted_image(machine: &Machine, executable: &Path, person: u32) -> Result<()
     }
     // The file checked must be the one this process runs, whose device and inode go to the
     // helper in `image_frame`; otherwise the path was changed since `up` started.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     let substituted = TEST_EXECUTABLE.with_borrow(Option::is_some);
-    #[cfg(not(test))]
+    #[cfg(not(all(test, target_os = "linux")))]
     let substituted = false;
     if !substituted {
-        let running = fs::metadata("/proc/self/exe").map_err(|_| refuse())?;
+        let running = running_image().map_err(|_| refuse())?;
         if (running.dev(), running.ino()) != pinned::identity(&program) {
             eprintln!(
                 "infraternal up: {} changed since infraternal up started. Nothing was changed. Run infraternal up again.",
@@ -2647,21 +2710,19 @@ fn trusted_image(machine: &Machine, executable: &Path, person: u32) -> Result<()
 ///
 /// # Errors
 /// This process's own program cannot be read.
-#[cfg(target_os = "linux")]
 fn image_frame() -> io::Result<Vec<u8>> {
-    let image = fs::metadata("/proc/self/exe")?;
+    let image = running_image()?;
     let mut frame = IMAGE_FRAME.to_vec();
     frame.extend_from_slice(&image.dev().to_be_bytes());
     frame.extend_from_slice(&image.ino().to_be_bytes());
     Ok(frame)
 }
 
-/// The root helper's first step on Linux: read [`image_frame`] from `input` and refuse unless
-/// it names the program this process runs.
+/// The root helper's first step: read [`image_frame`] from `input` and refuse unless it names
+/// the program this process runs.
 ///
 /// # Errors
 /// [`JoinRefusalReason::LocalExecutable`] for a missing or different frame.
-#[cfg(target_os = "linux")]
 fn check_image(input: &mut dyn Read) -> Result<(), Failure> {
     let refused = || Failure::Refused(JoinRefusalReason::LocalExecutable);
     let mut sent = [0; IMAGE_FRAME.len() + 16];
@@ -2744,7 +2805,6 @@ async fn run_sudo_helper(
     let mut stdin = child.stdin.take().ok_or(Failure::Runtime)?;
     let mut stdout = child.stdout.take().ok_or(Failure::Runtime)?;
     // The helper first checks that it is the program `up` runs (#901).
-    #[cfg(target_os = "linux")]
     let payload = &[
         image_frame()
             .map_err(|_| Failure::Refused(JoinRefusalReason::LocalExecutable))?

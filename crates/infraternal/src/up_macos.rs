@@ -369,20 +369,29 @@ impl Install {
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
     }
 
-    /// Copy the running image to the service binary path, verified and never over an existing file.
-    fn binary(&mut self, source: &Path) -> io::Result<()> {
-        self.publish(source, Path::new(MACHINE_BINARY))
+    /// Copy the running image, the file `source` names whose device and inode are `image`, to
+    /// the service binary path, verified and never over an existing file.
+    fn binary(&mut self, source: &Path, image: (u64, u64)) -> io::Result<()> {
+        let input = open_image(source, image)?;
+        self.publish_from(input, Path::new(MACHINE_BINARY))
     }
 
     /// Copy one executable to `destination`, verified and never over an existing file.
+    #[cfg(feature = "desktop")]
     fn publish(&mut self, source: &Path, destination: &Path) -> io::Result<()> {
-        let mut input = fs::File::open(source)?;
+        let input = fs::File::open(source)?;
         if !input.metadata()?.is_file() {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "The running image is not a regular file. Run infraternal up from the downloaded binary.",
             ));
         }
+        self.publish_from(input, destination)
+    }
+
+    /// Copy the open regular file `input` to `destination`, verified and never over an
+    /// existing file.
+    fn publish_from(&mut self, mut input: fs::File, destination: &Path) -> io::Result<()> {
         let staging =
             destination.with_file_name(format!(".infraternal-up-{}.pending", uuid::Uuid::new_v4()));
         self.intent(Kind::Staging, None, &staging)?;
@@ -495,11 +504,24 @@ impl Install {
     /// into the agent's folder. A join link's key does this (`up_link_helper::activate_settled`,
     /// #801 L1, #876); a consumed install would remove the folder, and the key in it, before
     /// the caller could act.
-    pub(super) fn activate(&mut self, source: &Path, host: uuid::Uuid) -> io::Result<()> {
+    ///
+    /// `source` names the program to install and `image` is its device and inode: the file the
+    /// root helper runs (`up::own_image`, checked against `up`'s start frame). The signed
+    /// companions are read beside `source`, then `source` must still name that file, and the
+    /// copy reads only from a handle whose device and inode are `image` ([`open_image`]). So a
+    /// file swapped in at `source` in between is refused, never installed (#876, Astra #901
+    /// r15 P1-3).
+    pub(super) fn activate(
+        &mut self,
+        source: &Path,
+        image: (u64, u64),
+        host: uuid::Uuid,
+    ) -> io::Result<()> {
         #[cfg(feature = "desktop")]
         let artifacts = desktop_artifacts(source)?;
+        drop(open_image(source, image)?);
         self.check_interruption()?;
-        self.binary(source)?;
+        self.binary(source, image)?;
         #[cfg(feature = "desktop")]
         if let Some(artifacts) = &artifacts {
             verify_signature(
@@ -759,6 +781,27 @@ fn run_tool(program: &str, arguments: &[&std::ffi::OsStr]) -> io::Result<()> {
             "{program} failed while installing"
         )))
     }
+}
+
+/// Open `source` for the copy only while it is still the program the root helper runs: a
+/// regular file whose device and inode are `image`. The handle is checked, not the path, so
+/// what the copy reads is that file whatever `source` names a moment later.
+///
+/// # Errors
+/// `source` can't be opened, or it now names another file than `image`.
+pub(super) fn open_image(source: &Path, image: (u64, u64)) -> io::Result<fs::File> {
+    let input = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(source)?;
+    let metadata = input.metadata()?;
+    if !metadata.is_file() || (metadata.dev(), metadata.ino()) != image {
+        return Err(io::Error::other(format!(
+            "{} changed while infraternal up was installing it, so nothing was installed from it. Run infraternal up again.",
+            source.display()
+        )));
+    }
+    Ok(input)
 }
 
 /// Fill the private staging file, check it, and link it to `destination` without replacing anything.

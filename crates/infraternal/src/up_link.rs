@@ -85,13 +85,6 @@ pub(crate) enum LinkRefusal {
 
 /// Every refusal, in the order of [`LinkRefusal::code`]: the root helper sends a refusal to
 /// `up` as its index in this list plus one (#901).
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(
-        dead_code,
-        reason = "only the Linux root helper sends refusals as bytes"
-    )
-)]
 const LINK_REFUSALS: [LinkRefusal; 9] = [
     LinkRefusal::NoTerminal,
     LinkRefusal::RelayedSession,
@@ -104,13 +97,6 @@ const LINK_REFUSALS: [LinkRefusal; 9] = [
     LinkRefusal::InstalledStartOver,
 ];
 
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(
-        dead_code,
-        reason = "only the Linux root helper sends refusals as bytes"
-    )
-)]
 impl LinkRefusal {
     /// The one byte the root helper sends for this refusal, so `up` names exactly it and its
     /// next step: the set aside runs in the helper, whose refusals `up` reports.
