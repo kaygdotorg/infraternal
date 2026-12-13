@@ -2297,8 +2297,26 @@ mod rollback_tests {
             json!({"server": "https://b.example", "joined": "https://a.example"})
         );
         assert!(super::joined_elsewhere(&paths, "https://a.example").is_none());
+        // Dotted against undotted, both ways: the typed server and the stored enrollment are
+        // each read in the canonical form, so neither is taken for another server (Astra #901
+        // r14 P2-5).
+        let dotted =
+            crate::up::server_origin(&super::server_url("https://a.example.").unwrap()).unwrap();
+        assert_eq!(dotted, "https://a.example");
+        assert!(super::joined_elsewhere(&paths, &dotted).is_none());
+        let stored = identity_with_origin(&identity, "https://a.example.");
+        fs::write(paths.data.join("identity.json"), stored.to_string()).unwrap();
+        assert!(super::joined_elsewhere(&paths, "https://a.example").is_none());
+        assert!(super::joined_elsewhere(&paths, &dotted).is_none());
         fs::write(paths.data.join("identity.json"), b"{not json").unwrap();
         assert!(super::joined_elsewhere(&paths, "https://b.example").is_none());
+    }
+
+    /// `identity` with its public origin replaced by `origin`.
+    fn identity_with_origin(identity: &serde_json::Value, origin: &str) -> serde_json::Value {
+        let mut identity = identity.clone();
+        identity["public_origin"] = json!(origin);
+        identity
     }
 
     /// A refresh that finished before Ctrl-C must not ask the user to rerun it.

@@ -417,9 +417,13 @@ fn saved_server(data: &Path, uid: u32) -> Option<String> {
         usize::try_from(ENROLMENT_BYTES).ok()? + 1,
     ));
     file.take(ENROLMENT_BYTES).read_to_end(&mut bytes).ok()?;
+    // In the canonical form `up` compares in, so an enrollment stored with a trailing dot is
+    // still this server (Astra #901 r14 P2-5); a value that does not parse is kept as it is
+    // and never matches a canonical one.
     serde_json::from_slice::<Enrolled>(&bytes)
         .ok()?
         .public_origin
+        .map(|stored| infraternal_roster::join_link::canonical_origin(&stored).unwrap_or(stored))
 }
 
 /// Ask the running agent one read-only question over its private local socket.
@@ -521,7 +525,7 @@ async fn check(server_input: &str) -> Result<Value, Stop> {
     Ok(json!({
         "event": "done",
         "result": "reachable",
-        "server": server.origin().ascii_serialization(),
+        "server": super::super::server_origin(&server)?,
     }))
 }
 
@@ -747,7 +751,7 @@ fn cleanup(uid: u32) -> Result<Value, Stop> {
 /// The pure rules; the install paths are exercised end to end on a test Mac.
 #[cfg(test)]
 mod tests {
-    use super::{Failure, Stop, acceptable_name, saved_server, stops_with_input};
+    use super::{Failure, Stop, acceptable_name, saved_server, server_url, stops_with_input};
     use std::{fs, os::unix::fs::PermissionsExt};
 
     /// Closing the input cancels setup and repair, which can roll back; a read goes on.
@@ -798,6 +802,21 @@ mod tests {
             Some("https://example.test")
         );
         assert_eq!(saved_server(&directory, uid + 1), None);
+        // Dotted against undotted: the stored origin and the typed server are both canonical
+        // (Astra #901 r14 P2-5).
+        fs::write(
+            &identity,
+            br#"{"public_origin":"https://example.test.","key_der":"secret"}"#,
+        )
+        .unwrap();
+        let typed =
+            super::super::super::server_origin(&server_url("https://example.test.").unwrap())
+                .unwrap();
+        assert_eq!(
+            saved_server(&directory, uid).as_deref(),
+            Some(typed.as_str())
+        );
+        assert_eq!(typed, "https://example.test");
         fs::remove_dir_all(&directory).unwrap();
     }
 }
