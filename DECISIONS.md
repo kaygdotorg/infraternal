@@ -8413,3 +8413,26 @@ access (#341 B19).
        extension shares nothing with that tab. The tab keeps working.
      - **Open.** How naming the hosting service looks to a person (asked
        back by kayg).
+
+529. **Devices keep working when the server is down; access goes to
+     people, grants never expire in the free product (owner, 2026-12-13
+     ~13:30 IST, #951; follows D235, D527):** asked about "devices check
+     every open" (#951), kayg said "yes please" to a device accepting an
+     open that its last signed access list allows while the server is
+     unreachable, and of the cost (a removal made during the outage reaches
+     that device only when it reconnects) "that's fine! our app should take
+     the direct path and should be extremely reliable". kayg said "sure,
+     agrede" to grants for people (not groups) first, and "agreed" to
+     grants that do not expire, noting that time-limited grants are already
+     enterprise (D235 Q11).
+     - **Server down, devices still work.** A device decides from the
+       signed access list it already holds. The direct path between devices
+       never waits on the server.
+     - **Removals during an outage.** They reach a device when it next hears
+       the signed list; until then it may still admit the removed person.
+     - **People first.** Access rules name people and devices. Groups come
+       later as another kind of rule subject; identity-provider group sync
+       stays enterprise (D235).
+     - **No expiry in the free product.** Grants last until an admin removes
+       them, so devices need no trusted clock. Time-limited grants stay
+       enterprise (D235 Q11) and must not depend on a server-supplied clock.
