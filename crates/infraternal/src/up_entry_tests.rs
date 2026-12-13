@@ -40,7 +40,7 @@ impl Substitute {
         // The root helper for `--start-over` runs: this test binary
         // again, as `link_helper_child`, on the same root. Its frames go to `up` on fd 3; the
         // test harness's own lines go to stderr.
-        crate::test_executable::write(&tools.join("helper-sudo"), &helper_sudo(&root, ""), 0o700);
+        crate::test_executable::write(&tools.join("helper-sudo"), helper_sudo(&root, ""), 0o700);
         // The program `up` asks sudo to run, in a folder only this user can change.
         crate::test_executable::write(&tools.join("infraternal"), "#!/bin/sh\n", 0o700);
         super::TEST_EXECUTABLE.set(Some(tools.join("infraternal")));
@@ -54,7 +54,7 @@ impl Substitute {
     fn helper_stops_after_holder(&self) {
         crate::test_executable::write(
             &self.0.join("tools/helper-sudo"),
-            &helper_sudo(&self.0, "UP_TEST_HELPER_AFTER_HOLDER=1 "),
+            helper_sudo(&self.0, "UP_TEST_HELPER_AFTER_HOLDER=1 "),
             0o700,
         );
     }
@@ -777,7 +777,7 @@ fn uninstall_then_up_joins_again_as_a_new_device() {
     let new = fresh.offer();
     assert_ne!(new.installation_id.0, old.installation_id.0);
     assert_ne!(new.installation_id.0, *host.as_bytes());
-    assert!(new.identity_key != old.identity_key);
+    assert_ne!(new.identity_key, old.identity_key);
     #[cfg(feature = "plugin-mesh")]
     {
         assert!(new.wireguard_key.is_some());
@@ -871,7 +871,7 @@ fn start_over_on_an_interrupted_device_offers_new_keys() {
             new.installation_id.0, old.installation_id.0,
             "{how:?}: {printed}"
         );
-        assert!(new.identity_key != old.identity_key, "{how:?}");
+        assert_ne!(new.identity_key, old.identity_key, "{how:?}");
         #[cfg(feature = "plugin-mesh")]
         {
             assert!(new.wireguard_key.is_some(), "{how:?}");
@@ -894,7 +894,7 @@ fn an_interrupted_join_left_alone_offers_the_same_keys() {
     let old = interrupted(&machine.0, Interrupted::Pending);
     let again = pending_offer(&machine.0.join("var/lib/infraternal/join"));
     assert_eq!(again.installation_id.0, old.installation_id.0);
-    assert!(again.identity_key == old.identity_key);
+    assert_eq!(again.identity_key, old.identity_key);
 }
 
 /// Run the commands `up` prints for an install it didn't make under `root` (D545), exactly as

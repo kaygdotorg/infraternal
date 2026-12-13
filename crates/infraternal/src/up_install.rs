@@ -2426,7 +2426,7 @@ mod tests {
         let systemctl = tools.join("systemctl");
         crate::test_executable::write(
             &systemctl,
-            &format!(
+            format!(
                 "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$1\" in stop|daemon-reload|restart) exit 0 ;; esac\nexit 1\n",
                 tools.join("calls").display()
             ),
@@ -2436,7 +2436,7 @@ mod tests {
         let busctl = tools.join("busctl");
         crate::test_executable::write(
             &busctl,
-            &format!(
+            format!(
                 r#"#!/bin/sh
 shift 5
 for name in "$@"; do
