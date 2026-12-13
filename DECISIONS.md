@@ -8628,3 +8628,22 @@ access (#341 B19).
      - **Rejected.** Q2 (b), keeping the server on the browser path; Q3 (b),
        no default Secrets host; Q4 (b), the server machine's agent taking
        the log summary by default; the server owning 443.
+
+538. **The server serves the app files itself, only from the signed bundle
+     it holds in memory (owner, 2026-12-13, #930; amends D436's separate
+     app file server, follows #980, D517 and D537):** asked whether to fold
+     the separate web-file service into the server, kayg said "agreed,
+     simplify please".
+     - The server process serves the app's files. It serves only the
+       release bundle whose signature it has checked and holds in memory
+       (#980). It never serves loose files from a folder.
+     - The separate `infraternal-web` account and service go away. The
+       server keeps its own unprivileged account (D436's least-privilege
+       amendment still holds).
+     - Like every other service, the server sits behind the edge (D537). It
+       never binds 443.
+     - **Why:** one fewer process and account. The web service's only job
+       was to keep a folder of files away from the server, and serving a
+       signed in-memory bundle removes that folder.
+     - **Rejected.** Keeping a separate web-file service; serving files from
+       disk in the server.
