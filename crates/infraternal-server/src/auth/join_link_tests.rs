@@ -772,6 +772,44 @@ async fn a_tap_racing_an_anchor_refusal_never_revives_the_request() {
     assert!(!f.auth.device_join_approved(&poll, NOW).await.unwrap());
 }
 
+/// An anchor refusal is on the row before its relay lock is free (#801). The refusal stops at
+/// the first moment a full table could evict its released relay; the relay is evicted and the
+/// person taps again then. The new relay must start ended: a refusal written only after the
+/// lock went would let that tap admit an approvable relay.
+#[tokio::test]
+async fn an_anchor_refusal_is_kept_before_its_relay_can_go() {
+    let (mut f, approver) = keeper_fixture().await;
+    let host = Host::new("build-01");
+    let (poll, code) = start(&f, &host, true).await;
+    tap(&mut f, &code).await.unwrap();
+
+    let pause = std::sync::Arc::new(crate::auth::RecoveryPause::default());
+    *f.auth.link_refuse_pause.lock().await = Some(pause.clone());
+    let refusing = {
+        let (auth, session) = (f.auth.clone(), f.session.clone());
+        let answer = anchor_answer(&approver, &host, &code);
+        tokio::spawn(async move { auth.link_propose(&session, answer, NOW).await })
+    };
+    pause.verified.notified().await;
+    f.auth.link_evict_for_test(&code).await;
+    tap(&mut f, &code).await.unwrap();
+    let read = f
+        .auth
+        .link_status(&f.session, &code, NOW, None)
+        .await
+        .unwrap();
+    assert_eq!(read["state"], "ended");
+    assert_eq!(read["reason"], "anchor_refused");
+    pause.resume.notify_one();
+    let refused = refusing.await.unwrap().unwrap();
+    assert_eq!(read, refused);
+    assert_eq!(
+        f.auth.link_wait(&poll, 0, NOW, None).await.unwrap(),
+        LinkWait::Ended
+    );
+    assert!(!f.auth.device_join_approved(&poll, NOW).await.unwrap());
+}
+
 /// The refusal kept on the row wins over any relay (#801): should a relay for a refused request
 /// ever be approvable again, its next answer is refused before any keeper work, the host's wait
 /// is over, no checkpoint is cached or served, and an approval asked for it is refused.

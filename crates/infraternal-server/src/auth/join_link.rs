@@ -572,6 +572,17 @@ fn with_way_out(mut value: Value, origin: &str) -> Value {
     value
 }
 
+/// Stop here once if a test set `slot`: say so, then wait until the test resumes. Lets a test
+/// land other work at exactly this point, with no timing assumption (#801).
+#[cfg(test)]
+async fn test_pause(slot: &tokio::sync::Mutex<Option<Arc<super::RecoveryPause>>>) {
+    let pause = slot.lock().await.take();
+    if let Some(pause) = pause {
+        pause.verified.notify_one();
+        pause.resume.notified().await;
+    }
+}
+
 #[allow(clippy::missing_errors_doc)]
 impl Auth {
     /// Put the answer numbered `seq` of the request `code` on [`Stage::Ordering`], as a first
@@ -670,10 +681,7 @@ impl Auth {
         }
         tx.commit().await?;
         #[cfg(test)]
-        if let Some(pause) = self.link_bind_pause.lock().await.take() {
-            pause.verified.notify_one();
-            pause.resume.notified().await;
-        }
+        test_pause(&self.link_bind_pause).await;
         let mut relays = self.link_relays.lock().await;
         relays.prune(now);
         // Another person cannot take over a request someone is already approving. The same
@@ -870,6 +878,8 @@ impl Auth {
                 // table may evict it as soon as the lock is free ([`Self::link_bind`]).
                 let kept = self.link_refuse(&code_hash).await;
                 drop(relays);
+                #[cfg(test)]
+                test_pause(&self.link_refuse_pause).await;
                 self.join_approval_changes.publish(&poll_hash, None);
                 self.join_approval_changes
                     .publish(&approver_key(&code_hash), None);

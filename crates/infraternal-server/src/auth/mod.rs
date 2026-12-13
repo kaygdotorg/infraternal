@@ -518,6 +518,10 @@ pub struct Auth {
     /// lock, so a test can land an anchor refusal in between (#801).
     #[cfg(all(test, feature = "remote"))]
     link_bind_pause: Arc<Mutex<Option<Arc<RecoveryPause>>>>,
+    /// Where an anchor refusal stops once its relay lock is free, so a test can tap the
+    /// request at the first moment a full table could evict its relay (#801).
+    #[cfg(all(test, feature = "remote"))]
+    link_refuse_pause: Arc<Mutex<Option<Arc<RecoveryPause>>>>,
     #[cfg(test)]
     authority_reads: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     /// How many times a session read took the writer (a slide or the
@@ -803,6 +807,8 @@ impl Auth {
             recovery_pause: Arc::default(),
             #[cfg(all(test, feature = "remote"))]
             link_bind_pause: Arc::default(),
+            #[cfg(all(test, feature = "remote"))]
+            link_refuse_pause: Arc::default(),
             #[cfg(test)]
             authority_reads: Arc::default(),
             #[cfg(test)]
