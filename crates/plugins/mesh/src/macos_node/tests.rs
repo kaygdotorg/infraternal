@@ -16,6 +16,8 @@ use machine_binding::bind_this_mac;
 mod retirement;
 /// Real-Mac proof that a roamed peer's confirmed endpoint reaches the admission guard.
 mod roamed_peer;
+/// The Mac node accepts only the peers its host's verified roster lists (#876, D531).
+mod roster_gate;
 /// Startup and journal writes sweep crash-left rotation journal temporaries.
 mod rotation_journal;
 /// Which peers use the second UDP socket, and what the Mac's socket factory binds (#260).
