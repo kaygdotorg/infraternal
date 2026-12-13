@@ -14,8 +14,8 @@
 //! The server's join-link routes are reached through [`HttpLinkServer`]. Its words for the
 //! person say "device", never "host" (D469).
 
-use super::install::manual::Rerun;
 use std::io::{self, Read};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
