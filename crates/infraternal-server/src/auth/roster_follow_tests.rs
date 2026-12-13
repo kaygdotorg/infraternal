@@ -389,7 +389,12 @@ async fn a_slow_host_catch_up_is_bounded_in_time() {
 /// keeper commits: the transport may still admit it on a legacy authority, but the signed
 /// chain names every machine and key (Astra P1 on slice d r1). Once it is listed, it is offered
 /// the head at once.
-#[tokio::test]
+///
+/// On the paused clock, each `settle` returns only once the follower has finished its round,
+/// its keeper read included (a blocking task holds the clock), and waits again. So the rounds
+/// at generations 0 and 1 run while the host is outside the roster: a follower that offered
+/// the chain to anyone would offer generation 0 first (Astra r2).
+#[tokio::test(start_paused = true)]
 async fn a_host_missing_from_the_roster_is_offered_nothing() {
     let (deployment, keeper) = Deployment::new(46);
     let slot = KeeperSlot::holding(JoinKeys::new(keeper));
@@ -408,18 +413,26 @@ async fn a_host_missing_from_the_roster_is_offered_nothing() {
             .await;
         }
     });
+    settle().await;
     deployment.join_host(slot.get().unwrap(), 7, [0x22; 32]);
+    settle().await;
     entry.send_replace(uuid::Uuid::new_v4());
-    deployment.join_host(slot.get().unwrap(), 9, [0x99; 32]);
-    let first = tokio::time::timeout(WAIT, seen.recv())
-        .await
-        .expect("the host was not offered the head once listed");
-    assert_eq!(
-        first,
-        Some(2),
+    settle().await;
+    assert!(
+        seen.try_recv().is_err(),
         "a host outside the roster was offered the chain"
     );
+
+    deployment.join_host(slot.get().unwrap(), 9, [0x99; 32]);
+    assert_eq!(offered(&mut seen).await, 2);
     follower.abort();
+}
+
+/// Let every task finish what it can, on the paused clock: the sleep ends only when no task
+/// can run and no blocking task is in flight.
+async fn settle() {
+    // sleep: on the paused clock, the point where every follower has gone idle (no real wait).
+    tokio::time::sleep(Duration::from_secs(1)).await;
 }
 
 /// The mesh catch-up before a configuration and a rotation offer nothing to a host the roster
