@@ -109,9 +109,12 @@ const AGENT_RUNNING_MARKER: &str = "UP_AGENT_RUNNING";
 /// The root helper's result line for `--start-over` refused over install files no journal
 /// records (`LinkRefusal::AgentInstalled`, Astra #901 r13).
 const AGENT_INSTALLED_MARKER: &str = "UP_AGENT_INSTALLED";
+/// The root helper's result line for a set aside refused over an agent unit `up` did not
+/// write (`LinkRefusal::UnknownAgentUnit`, Astra #901 r14).
+const UNKNOWN_AGENT_UNIT_MARKER: &str = "UP_UNKNOWN_AGENT_UNIT";
 /// The link refusals the root helper reports by a result line of their own, since an exit
 /// code alone reads as a refused permission (Astra #901 r8, r12, r13).
-const LINK_REFUSAL_MARKERS: [(crate::up_link::LinkRefusal, &str); 4] = [
+const LINK_REFUSAL_MARKERS: [(crate::up_link::LinkRefusal, &str); 5] = [
     (crate::up_link::LinkRefusal::StartOver, START_OVER_MARKER),
     (
         crate::up_link::LinkRefusal::ForeignAgentFolder,
@@ -124,6 +127,10 @@ const LINK_REFUSAL_MARKERS: [(crate::up_link::LinkRefusal, &str); 4] = [
     (
         crate::up_link::LinkRefusal::AgentInstalled,
         AGENT_INSTALLED_MARKER,
+    ),
+    (
+        crate::up_link::LinkRefusal::UnknownAgentUnit,
+        UNKNOWN_AGENT_UNIT_MARKER,
     ),
 ];
 /// What `up` says about an agent folder this join did not make: it names the folder, and it
@@ -475,6 +482,10 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
         LinkRefusal::AgentRunning => (
             "The infraternal agent service is still running, so its folder wasn't set aside.",
             "Stop it with sudo systemctl stop infraternal-agent.service, then run this again.",
+        ),
+        LinkRefusal::UnknownAgentUnit => (
+            "This device has an infraternal-agent.service unit in /etc/systemd/system that infraternal up didn't write, so up won't move it.",
+            "Stop and disable that service and remove its unit file, then run this again.",
         ),
         LinkRefusal::AgentInstalled => (
             "This device has infraternal agent service files that up didn't install, so its folder wasn't set aside.",

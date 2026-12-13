@@ -759,9 +759,9 @@ async fn an_undo_cut_off_after_the_move_back_is_finished_next_time() {
 
 /// A marker beside an agent folder that holds the identity but no install records (JU5's
 /// fixture; Astra #901 r12 P2-5). When the identity is this settle's own, it is orphaned:
-/// recovery moves nothing by itself, the fresh path is not taken, and only a start-over
-/// retires the whole folder into the pending join, where it is kept. When the identity is
-/// not this settle's, the folder is someone else's: an error that moves nothing.
+/// recovery moves nothing by itself and the fresh path is not taken; once the folder is set
+/// aside into the pending join, the join starts over and the retired folder is kept. When the
+/// identity is not this settle's, the folder is someone else's: an error that moves nothing.
 #[cfg(feature = "plugin-mesh")]
 #[tokio::test]
 async fn an_identity_in_an_unrecorded_agent_folder_is_retired_only_when_it_is_ours() {
@@ -784,14 +784,10 @@ async fn an_identity_in_an_unrecorded_agent_folder_is_retired_only_when_it_is_ou
     assert!(marked(&join));
 
     write_marker(&join, &ours);
-    // Only a folder no one else may change is set aside (Astra #901 r13 P1).
-    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o770)).unwrap();
-    assert!(retire_agent_folder(&join, &agent, &[]).is_err());
-    assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_ok());
-    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let retired = retire_agent_folder(&join, &agent, &[]).unwrap();
-    assert_eq!(retired, join.join("retired-1"));
-    assert!(std::fs::symlink_metadata(&agent).is_err());
+    // What `up::install::set_aside` leaves (its checks and moves are tested with `up`'s
+    // entry): the whole folder kept in the pending join as `retired-1/agent`.
+    std::fs::create_dir(join.join("retired-1")).unwrap();
+    std::fs::rename(&agent, join.join("retired-1/agent")).unwrap();
     assert!(std::fs::symlink_metadata(join.join("retired-1/agent").join(IDENTITY_FOLDER)).is_ok());
     assert_eq!(
         recovered(&join, &agent, InstallState::Absent).unwrap(),

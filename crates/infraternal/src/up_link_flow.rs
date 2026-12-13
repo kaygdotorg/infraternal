@@ -396,13 +396,17 @@ pub(super) fn recover_settle(
     let marker = join.join(SETTLING);
     let (recovered, install) = match std::fs::symlink_metadata(&marker) {
         Err(error) if error.kind() == io::ErrorKind::NotFound && set_aside => {
-            (Recovered::Nothing, set_aside_unmarked(machine, &join)?)
+            (Recovered::Nothing, set_aside_unmarked(machine)?)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => (
             Recovered::Nothing,
             super::install::install_state(&machine.root, machine.owner).map_err(local)?,
         ),
         _ => {
+            // The folders recovery reads and moves in are checked first, so none can be a
+            // link or another account's (Astra #901 r14 P1-2).
+            super::install::set_aside::trusted_folders(&machine.root, machine.owner)
+                .map_err(local)?;
             let systemctl = machine.tool(&machine.systemctl, Failure::NoSystemd)?;
             let (hold, install) =
                 super::install::hold_for_recovery(&machine.root, machine.owner, &systemctl)
@@ -410,13 +414,13 @@ pub(super) fn recover_settle(
             let agent = rooted(&machine.root, SERVICE_DATA);
             let recovered = match recover(&join, &agent, install) {
                 Ok(Recovered::Orphaned) if start_over || set_aside => {
-                    self::set_aside(machine, &systemctl, &join, &agent, set_aside)?;
+                    self::set_aside(machine, &systemctl, set_aside)?;
                     Recovered::StartOver
                 }
                 Ok(Recovered::Orphaned) => Recovered::StartOver,
                 Ok(recovered) => recovered,
                 Err(error) if pipe::foreign_agent_folder(&error) && set_aside => {
-                    self::set_aside(machine, &systemctl, &join, &agent, true)?;
+                    self::set_aside(machine, &systemctl, true)?;
                     Recovered::StartOver
                 }
                 Err(error) if pipe::foreign_agent_folder(&error) => {
@@ -445,75 +449,56 @@ pub(super) fn recover_settle(
 ///
 /// # Errors
 /// As [`set_aside`]; [`Failure::NoSystemd`] without a trusted service manager.
-fn set_aside_unmarked(machine: &Machine, join: &Path) -> Result<InstallState, Failure> {
+fn set_aside_unmarked(machine: &Machine) -> Result<InstallState, Failure> {
     let local = |error: io::Error| {
         eprintln!("infraternal up: {error}");
         Failure::LocalState
     };
+    super::install::set_aside::trusted_folders(&machine.root, machine.owner).map_err(local)?;
     let systemctl = machine.tool(&machine.systemctl, Failure::NoSystemd)?;
     let (hold, install) =
         super::install::hold_for_recovery(&machine.root, machine.owner, &systemctl)
             .map_err(local)?;
     if install == InstallState::Absent {
-        let agent = rooted(&machine.root, SERVICE_DATA);
-        let folder = match std::fs::symlink_metadata(&agent) {
-            Ok(_) => true,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(error) => return Err(local(error)),
-        };
-        let files = super::install::unrecorded_files(&machine.root).map_err(local)?;
-        if folder || !files.is_empty() {
-            set_aside(machine, &systemctl, join, &agent, true)?;
-        }
+        set_aside(machine, &systemctl, true)?;
     }
     drop(hold);
     Ok(install)
 }
 
-/// Set an agent folder no install journal records aside into the pending join `join` (Astra
-/// #901 r12 P2-5, r13), after the proofs that nothing is using it or installed around it:
-///
-/// - the service manager shows the infraternal agent service stopped (inactive or failed,
-///   no main process). It is never stopped here, since no record says `up` started it:
-///   [`LinkRefusal::AgentRunning`](crate::up_link::LinkRefusal::AgentRunning) otherwise;
-/// - the agent's install files no journal records (`install::unrecorded_files`) move with
-///   the folder only with `with_files` (`--set-aside-foreign`). Without it any of them
-///   refuses with [`LinkRefusal::AgentInstalled`](crate::up_link::LinkRefusal::AgentInstalled),
-///   whose next step is that flag.
-///
-/// The folder and files then go into a root-only `retired-<n>`
-/// ([`pipe::retire_agent_folder`], which checks the folder's owner, mode and type), the
-/// service manager reloads its units when files moved, and `up` says where, on standard error, which the person sees and which a JSON result never mixes
-/// with.
+/// Set aside the agent folder, and with `with_files` (`--set-aside-foreign`) the install
+/// files, that no install journal records, into a root-only `retired-<n>` in the pending
+/// join (Astra #901 r12 P2-5, r13, r14), with every proof `install::set_aside` makes first:
+/// trusted folders held open, files proven `up`'s own, no conflicting process or unit, the
+/// service shown stopped, its unit moved away before the last check so nothing restarts it.
+/// `up` then says where everything went, on standard error, which the person sees and which a
+/// JSON result never mixes with.
 ///
 /// # Errors
-/// As above, and [`Failure::LocalState`] when a check or a move fails.
-fn set_aside(
-    machine: &Machine,
-    systemctl: &Path,
-    join: &Path,
-    agent: &Path,
-    with_files: bool,
-) -> Result<(), Failure> {
+/// [`Failure::Link`] with
+/// [`AgentRunning`](crate::up_link::LinkRefusal::AgentRunning) (the service or an agent
+/// process runs, or started while the unit moved; what moved is put back),
+/// [`AgentInstalled`](crate::up_link::LinkRefusal::AgentInstalled) (install files and no
+/// `with_files`), or [`UnknownAgentUnit`](crate::up_link::LinkRefusal::UnknownAgentUnit) (a
+/// unit `up` didn't write, never moved); [`Failure::LocalState`] for anything else.
+fn set_aside(machine: &Machine, systemctl: &Path, with_files: bool) -> Result<(), Failure> {
+    use super::install::set_aside::Refused;
     use crate::up_link::LinkRefusal;
-    let local = |error: io::Error| {
-        eprintln!("infraternal up: {error}");
-        Failure::LocalState
-    };
-    if !super::install::agent_service_stopped(systemctl).map_err(local)? {
-        return Err(Failure::Link(LinkRefusal::AgentRunning));
+    match super::install::set_aside::set_aside(&machine.root, machine.owner, systemctl, with_files)
+    {
+        Ok(Some(done)) => {
+            eprintln!("{}", set_aside_text(&done.retired, done.folder, done.files));
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(Refused::Running) => Err(Failure::Link(LinkRefusal::AgentRunning)),
+        Err(Refused::Installed) => Err(Failure::Link(LinkRefusal::AgentInstalled)),
+        Err(Refused::UnknownUnit) => Err(Failure::Link(LinkRefusal::UnknownAgentUnit)),
+        Err(Refused::Failed(error)) => {
+            eprintln!("infraternal up: {error}");
+            Err(Failure::LocalState)
+        }
     }
-    let files = super::install::unrecorded_files(&machine.root).map_err(local)?;
-    if !files.is_empty() && !with_files {
-        return Err(Failure::Link(LinkRefusal::AgentInstalled));
-    }
-    let folder = std::fs::symlink_metadata(agent).is_ok();
-    let retired = pipe::retire_agent_folder(join, agent, &files).map_err(local)?;
-    if !files.is_empty() {
-        super::install::reload_units(systemctl).map_err(local)?;
-    }
-    eprintln!("{}", set_aside_text(&retired, folder, !files.is_empty()));
-    Ok(())
 }
 
 /// What `up` says after [`set_aside`]: where the folder went and that its keys and any

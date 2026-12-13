@@ -1146,8 +1146,10 @@ fn unit_mentions_install(root: &Path, unit: &OsStr) -> bool {
 }
 
 /// Resolve installed services through the manager, including custom unit and data paths.
+/// `owner` (root) is whom an agent unit in /etc must belong to for `up` to call it its own.
 pub(super) fn installed_services(
     root: &Path,
+    owner: u32,
     systemctl: &Path,
     recovery: &super::journal::Snapshot,
 ) -> io::Result<()> {
@@ -1169,12 +1171,19 @@ pub(super) fn installed_services(
                 continue;
             }
             if entry.file_name() == SERVICE_NAME {
-                // Only the unit in /etc is one `--set-aside-foreign` moves (JU5 on r10); one
-                // a package put elsewhere is the package's to remove.
-                return Err(refused(if relative == "etc/systemd/system" {
+                // Only an /etc unit `up` wrote is one `--set-aside-foreign` moves (JU5 on r10,
+                // Astra #901 r14 P1-1); another one there is named for its owner to remove, and
+                // one a package put elsewhere is the package's.
+                return Err(refused(if relative != "etc/systemd/system" {
+                    "An infraternal agent service is already installed. Manage that service instead of running infraternal up."
+                } else if super::set_aside::agent_unit_is_ours(root, owner)
+                    .ok()
+                    .flatten()
+                    == Some(true)
+                {
                     super::UNRECORDED_INSTALL
                 } else {
-                    "An infraternal agent service is already installed. Manage that service instead of running infraternal up."
+                    super::UNKNOWN_AGENT_UNIT
                 }));
             }
             if entry
@@ -1433,6 +1442,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
             );
             let result = installed_services(
                 &fixture.0,
+                nix::unistd::geteuid().as_raw(),
                 &manager,
                 &super::super::journal::Snapshot::default(),
             );
@@ -1776,6 +1786,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
         );
         let result = installed_services(
             &fixture.0,
+            nix::unistd::geteuid().as_raw(),
             &manager,
             &super::super::journal::Snapshot::default(),
         );
@@ -2053,6 +2064,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
             );
             let result = installed_services(
                 &fixture.0,
+                nix::unistd::geteuid().as_raw(),
                 &manager,
                 &super::super::journal::Snapshot::default(),
             );
@@ -2109,6 +2121,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
         );
         let result = installed_services(
             &fixture.0,
+            nix::unistd::geteuid().as_raw(),
             &manager,
             &super::super::journal::Snapshot::default(),
         );

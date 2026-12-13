@@ -872,7 +872,7 @@ pub(super) fn start_over(join: &Path) -> io::Result<()> {
 }
 
 /// The name a retired agent folder gets in the pending join, followed by its number
-/// (`recover_settle::retire_agent_folder`, Astra #901 r12 P2-5).
+/// (`up::install::set_aside`, Astra #901 r12 P2-5, r14).
 pub(super) const RETIRED_PREFIX: &str = "retired-";
 
 /// Remove the pending join folder `join` and everything in it, then make the removal durable;
@@ -1289,9 +1289,7 @@ where
 /// What the next `up` does with a settle a crash or a failed undo left behind.
 #[path = "up_link_recover.rs"]
 mod recover_settle;
-pub(super) use recover_settle::{
-    InstallState, Recovered, foreign_agent_folder, recover, retire_agent_folder,
-};
+pub(super) use recover_settle::{InstallState, Recovered, foreign_agent_folder, recover};
 
 /// The settle, the key holder and recovery, each on a private scratch root.
 #[cfg(test)]

@@ -40,6 +40,11 @@ fn existing(path: &Path) -> io::Result<Option<fs::Metadata>> {
 #[path = "up_inspect.rs"]
 mod inspect;
 
+/// Setting aside an install no journal records, with every proof first (#801 L1, Astra #901
+/// r14).
+#[path = "up_set_aside.rs"]
+pub(super) mod set_aside;
+
 /// Durable ownership records permit a later privileged run to recover an interrupted install.
 #[path = "up_journal.rs"]
 mod journal;
@@ -218,62 +223,6 @@ pub(super) fn service_still_running(error: &io::Error) -> bool {
         .is_some_and(|inner| inner.downcast_ref::<ServiceStillRunning>().is_some())
 }
 
-/// The infraternal agent's install files that `--set-aside-foreign` moves with an agent
-/// folder no install journal records (Astra #901 r13): the agent's program folder, its unit,
-/// the unit's enablement link and the `infraternal` command link. Each entry is the path under
-/// `root` and the name it gets inside the retired folder. Only files that exist are listed,
-/// and the command link only while it is a link to the agent's program, the one `up` itself
-/// makes: any other `/usr/local/bin/infraternal` is the preflight's to refuse, never moved.
-///
-/// The caller runs this only where no journal records the install, so every file listed is
-/// one `up` cannot account for: a plain `up` or `--start-over` refuses on any of them.
-///
-/// # Errors
-/// A path cannot be inspected.
-pub(super) fn unrecorded_files(root: &Path) -> io::Result<Vec<(PathBuf, &'static str)>> {
-    let mut files = Vec::new();
-    for (relative, name) in [
-        ("var/lib/infraternal/bin", "bin"),
-        ("etc/systemd/system/infraternal-agent.service", "unit"),
-        (
-            "etc/systemd/system/multi-user.target.wants/infraternal-agent.service",
-            "wants",
-        ),
-    ] {
-        let path = root.join(relative);
-        if existing(&path)?.is_some() {
-            files.push((path, name));
-        }
-    }
-    let link = root.join(PATH_BINARY.trim_start_matches('/'));
-    if existing(&link)?.is_some_and(|metadata| metadata.file_type().is_symlink())
-        && fs::read_link(&link)? == Path::new(SERVICE_BINARY)
-    {
-        files.push((link, "command"));
-    }
-    Ok(files)
-}
-
-/// Whether the infraternal agent service is shown stopped ([`service_stopped`]), for a set
-/// aside of an agent folder no journal records (Astra #901 r13 P1). Nothing is stopped here:
-/// a unit `up` did not write is never touched, so the person stops it.
-///
-/// # Errors
-/// As [`service_stopped`]: an answer that cannot be read is never taken for stopped.
-pub(super) fn agent_service_stopped(systemctl: &Path) -> io::Result<bool> {
-    service_stopped(systemctl)
-}
-
-/// Have the service manager reload its units after `--set-aside-foreign` moved the agent's
-/// unit and enablement link away (Astra #901 r13), so it forgets the stopped service and the
-/// preflight, which also asks the manager which units it knows, finds no agent service.
-///
-/// # Errors
-/// The reload fails.
-pub(super) fn reload_units(systemctl: &Path) -> io::Result<()> {
-    run_systemctl(systemctl, &["daemon-reload"], None)
-}
-
 /// Write a stand-in service manager to `path` for tests: `show` answers `shown` (for example
 /// `ActiveState=inactive\nMainPID=0\n`, the stopped proof), every other call succeeds
 /// silently. Shared by the `up` entry tests and the G2 `server init` tests (Astra #901 r13).
@@ -408,6 +357,15 @@ pub(super) fn cut_off_before_commit(root: &Path) {
     install.committed = true;
 }
 
+/// The install's shared data folder under the root.
+const BASE_DATA: &str = "var/lib/infraternal";
+
+/// The preflight's refusal of an `infraternal-agent.service` unit in /etc that `up` did not
+/// write (`set_aside::agent_unit_is_ours`): `--set-aside-foreign` never moves it, so the way
+/// out is the unit owner's own (Astra #901 r14 P1-1), the same text as
+/// `LinkRefusal::UnknownAgentUnit`.
+pub(super) const UNKNOWN_AGENT_UNIT: &str = "This device has an infraternal-agent.service unit in /etc/systemd/system that infraternal up didn't write, so up won't move it. Stop and disable that service and remove its unit file, then run infraternal up again.";
+
 /// The preflight's refusal of an agent folder or service file that no install journal
 /// records: the way out is the command that sets them aside, never deleted (Astra #901 r13,
 /// JU5 on r10), the same one `server init` names for this state.
@@ -458,7 +416,14 @@ fn check_preflight(
     if root == Path::new("/") && nix::unistd::geteuid().is_root() {
         inspect::running_install(recovery)?;
     }
-    inspect::installed_services(root, systemctl, recovery)?;
+    inspect::installed_services(root, owner, systemctl, recovery)?;
+    // What `--set-aside-foreign` moves out of the data folder is refused with that command,
+    // before the shared folder's own check would refuse it with a generic text (JU5 on r10).
+    for name in ["agent", "bin", "host-firewall-agent.json"] {
+        if remaining(&root.join(BASE_DATA).join(name), recovery)?.is_some() {
+            return Err(refused(UNRECORDED_INSTALL));
+        }
+    }
     let base = root.join("var/lib/infraternal");
     if let Some(metadata) = remaining(&base, recovery)? {
         check_directory(&metadata, owner)?;
@@ -1301,7 +1266,7 @@ impl Install {
         // Reload can expose a changed configuration or a unit written during enrollment.
         // Skip only the unit files that still match this transaction's journal.
         let recovery = self.journal.current_snapshot()?;
-        inspect::installed_services(&self.root, &self.systemctl, &recovery)?;
+        inspect::installed_services(&self.root, self.owner, &self.systemctl, &recovery)?;
         self.check_interruption()?;
         if let Some(proc) = proc {
             // The retained journal lock coordinates up, but a server or SSH

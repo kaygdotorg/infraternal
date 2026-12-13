@@ -790,6 +790,7 @@ fn j226_failed_stop_keeps_recovery_authority() {
 fn j245_real_host_manager_accepts_stock_units() {
     let result = inspect::installed_services(
         Path::new("/"),
+        nix::unistd::geteuid().as_raw(),
         Path::new("/usr/bin/systemctl"),
         &journal::Snapshot::default(),
     );

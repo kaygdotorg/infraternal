@@ -82,6 +82,9 @@ pub(crate) enum LinkRefusal {
     /// program folder or command link) with no install journal: they are not this join's, so
     /// only `--set-aside-foreign` moves them, with the folder (Astra #901 r13 P1).
     AgentInstalled,
+    /// The agent's unit in /etc, or its enablement link, is not one `up` writes: a set aside
+    /// never moves it, and its owner removes it (Astra #901 r14 P1-1).
+    UnknownAgentUnit,
 }
 
 /// What link mode needs to know about where `up` runs.
