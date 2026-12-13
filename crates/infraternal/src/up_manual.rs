@@ -100,7 +100,7 @@ pub(super) fn foreign_paths(
                 // with sudo. A name that isn't text can't be printed, and one with a control
                 // character (a line break, a carriage return, an escape sequence) could start
                 // or hide a second line inside the quoted path, so neither is ever printed.
-                // The refusal shows the name escaped (`Debug`), never as it is.
+                // The refusal shows the name escaped (`inspect::shown`), never as it is.
                 let Some(name) = name
                     .to_str()
                     .filter(|name| !name.chars().any(char::is_control))
@@ -108,8 +108,9 @@ pub(super) fn foreign_paths(
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
-                            "{} holds an entry named {name:?}, which can't be printed as a command. Move it out of that folder, then run infraternal up again.",
-                            base.display()
+                            "{} holds an entry named {}, which can't be printed as a command. Move it out of that folder, then run infraternal up again.",
+                            base.display(),
+                            super::inspect::shown(&name.to_string_lossy())
                         ),
                     ));
                 };
