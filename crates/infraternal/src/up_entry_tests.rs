@@ -1333,6 +1333,32 @@ fn a_program_another_account_can_change_is_not_run_as_root() {
     );
 }
 
+/// Astra #901 r16 P3: with no test substitute, the program `up` checks before it asks sudo
+/// must be the very file this process runs (same device and inode). This test binary, linked
+/// under a root-only path, passes; a byte-for-byte copy of it at that path is refused.
+#[test]
+fn the_program_checked_is_the_one_this_process_runs() {
+    let machine = Substitute::new(false);
+    super::TEST_EXECUTABLE.set(None);
+    let local_bin = machine.0.join("usr/local/bin");
+    folders(&local_bin);
+    let running = fs::read_link("/proc/self/exe").unwrap();
+    let program = local_bin.join("infraternal");
+    fs::hard_link(&running, &program).unwrap();
+    // The build may leave it group-writable; the check (rightly) refuses that.
+    let mode = fs::metadata(&program).unwrap().permissions().mode() & 0o7777;
+    fs::set_permissions(&program, fs::Permissions::from_mode(mode & !0o022)).unwrap();
+    let at = machine_at(&machine.0, false);
+    assert_eq!(super::trusted_image(&at, &program), Ok(()));
+    fs::remove_file(&program).unwrap();
+    fs::copy(&running, &program).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        super::trusted_image(&at, &program),
+        Err(Failure::Refused(JoinRefusalReason::LocalExecutable))
+    );
+}
+
 /// Astra #901 r15 P1-3: the root helper first checks that it is the very program `up` was
 /// started from (device and inode). Any other identity stops it before it does anything.
 #[test]
