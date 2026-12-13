@@ -798,6 +798,58 @@ async fn a_removal_is_looked_up_once() {
     assert_eq!(slot.removal_walks(), 1, "the removal was looked up again");
 }
 
+/// The kept removal heads are bounded: past the bound the head found longest ago is dropped,
+/// and a lookup of that host walks the keeper's changes again and still finds its own removal.
+/// Before, every removed host was kept for the life of the server.
+#[tokio::test]
+async fn kept_removal_heads_are_bounded_and_a_dropped_one_is_found_again() {
+    let (deployment, keeper) = Deployment::new(57);
+    let slot = KeeperSlot::holding(JoinKeys::new(keeper));
+    let feed = RosterFeed::over(Arc::clone(&slot));
+    slot.limit_removal_heads(2);
+    for host in [7, 8, 9] {
+        deployment.join_host(slot.get().unwrap(), host, [host; 32]);
+    }
+    for host in [7, 8, 9] {
+        deployment.remove_host(slot.get().unwrap(), host);
+    }
+    let mut heads = Vec::new();
+    for host in [7, 8, 9] {
+        heads.push(
+            feed.head_for_host(InstallationId([host; 16]))
+                .await
+                .unwrap(),
+        );
+    }
+    // Joins are generations 1 to 3, and each removal the next one.
+    let generations: Vec<u64> = heads.iter().map(|head| head.generation).collect();
+    assert_eq!(generations, [4, 5, 6]);
+    assert_eq!(slot.removal_walks(), 3);
+    assert_eq!(
+        slot.removal_heads_kept(),
+        2,
+        "more heads kept than the bound"
+    );
+
+    // 7 was dropped: it is walked again and still gets its own removal, never the head.
+    assert_eq!(
+        feed.head_for_host(InstallationId([7; 16])).await,
+        Some(heads[0])
+    );
+    assert_eq!(slot.removal_walks(), 4);
+    assert_eq!(
+        slot.removal_heads_kept(),
+        2,
+        "more heads kept than the bound"
+    );
+    // 9 is still kept.
+    assert_eq!(
+        feed.head_for_host(InstallationId([9; 16])).await,
+        Some(heads[2])
+    );
+    assert_eq!(slot.removal_walks(), 4, "a kept head was walked again");
+}
+
 /// A roster keeper for tests outside `auth`, and what keeps its folder alive.
 pub(crate) struct RemovedRoster {
     /// The feed over the keeper.

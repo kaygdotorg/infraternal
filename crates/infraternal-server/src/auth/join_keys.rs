@@ -827,9 +827,9 @@ pub(crate) struct KeeperSlot {
     /// waits for are dropped on the next lookup.
     turns: Mutex<HashMap<InstallationId, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     /// The head each removed host's own removal produced, once found ([`Self::removal_head`]).
-    /// A removal never changes and the keeper is set once, so an entry never goes stale; it
-    /// holds one entry per removed host that was offered the chain since the server started.
-    removals: Mutex<HashMap<InstallationId, infraternal_roster::HeadTuple>>,
+    /// A removal never changes and the keeper is set once, so an entry never goes stale. It
+    /// holds at most [`REMOVAL_HEADS`] hosts (ENGINEERING P1).
+    removals: Mutex<RemovalHeads>,
     /// How many times the keeper's changes were walked to find a removal (tests).
     #[cfg(test)]
     removal_walks: std::sync::atomic::AtomicUsize,
@@ -877,8 +877,8 @@ impl KeeperSlot {
             .removals
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(head) = removals.get(&host) {
-            return Some(*head);
+        if let Some(head) = removals.get(host) {
+            return Some(head);
         }
         #[cfg(test)]
         self.removal_walks
@@ -886,6 +886,25 @@ impl KeeperSlot {
         let head = removal_head(keeper, host)?;
         removals.insert(host, head);
         Some(head)
+    }
+
+    /// Hold at most `limit` removal heads from now on (tests: reach the bound with a few hosts).
+    #[cfg(test)]
+    pub(super) fn limit_removal_heads(&self, limit: usize) {
+        self.removals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .limit = limit;
+    }
+
+    /// How many removal heads are kept right now (tests).
+    #[cfg(test)]
+    pub(super) fn removal_heads_kept(&self) -> usize {
+        self.removals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .heads
+            .len()
     }
 
     /// How many times a removal was looked up by walking the keeper's changes (tests).
@@ -1061,6 +1080,54 @@ impl RosterFeed {
         .await
         .ok()
         .flatten()
+    }
+}
+
+/// Most removed hosts whose removal head [`KeeperSlot`] keeps. A removed host is looked up on
+/// each commit while its follower lives and again when its cleanup link connects, so the hosts
+/// worth keeping are the few removed recently; 256 heads are about 30 KB. A host past the
+/// bound is found again by walking the keeper's changes, which is correct, only slower.
+const REMOVAL_HEADS: usize = 256;
+
+/// The removal heads [`KeeperSlot::removal_head`] found, oldest first, at most `limit` of them.
+/// When full, the head found longest ago is dropped: a removal still being delivered is looked
+/// up again soon and comes back on its next walk.
+struct RemovalHeads {
+    /// Each kept host's removal head.
+    heads: HashMap<InstallationId, infraternal_roster::HeadTuple>,
+    /// The kept hosts in the order their heads were found, oldest first.
+    order: std::collections::VecDeque<InstallationId>,
+    /// How many heads are kept at most: [`REMOVAL_HEADS`], smaller in tests.
+    limit: usize,
+}
+
+impl Default for RemovalHeads {
+    fn default() -> Self {
+        Self {
+            heads: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            limit: REMOVAL_HEADS,
+        }
+    }
+}
+
+impl RemovalHeads {
+    /// The kept removal head of `host`, if it is still kept.
+    fn get(&self, host: InstallationId) -> Option<infraternal_roster::HeadTuple> {
+        self.heads.get(&host).copied()
+    }
+
+    /// Keep `head` for `host`, dropping the oldest kept heads to stay within the limit.
+    fn insert(&mut self, host: InstallationId, head: infraternal_roster::HeadTuple) {
+        if self.heads.insert(host, head).is_some() {
+            return;
+        }
+        self.order.push_back(host);
+        while self.order.len() > self.limit {
+            if let Some(oldest) = self.order.pop_front() {
+                self.heads.remove(&oldest);
+            }
+        }
     }
 }
 
