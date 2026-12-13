@@ -962,14 +962,11 @@ pub(super) fn settle_hold(
 }
 
 /// Whether the launchd property list is there and is the one this build writes: root's, a
-/// regular file with one link, never followed through a link.
+/// regular file with one link, never followed through a link and never waited on (a FIFO in
+/// its place reads as not ours).
 fn own_plist() -> io::Result<bool> {
     use std::io::Read as _;
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(PLIST)
-    {
+    let file = match mac_install::open_nonblocking(Path::new(PLIST)) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),

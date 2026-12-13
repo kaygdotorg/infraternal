@@ -404,3 +404,22 @@ fn hex_is_exact() {
     assert!(from_hex("AB").is_none());
     assert!(from_hex("zz").is_none());
 }
+
+/// A FIFO in the journal's place or at a recorded path never hangs recovery (Astra r12 P2-4
+/// on the Mac): the journal is unreadable, and a recorded path whose content must be proven
+/// is kept.
+#[test]
+fn a_fifo_never_hangs_the_journal_or_its_proofs() {
+    let scratch = Scratch::new();
+    let path = scratch.join().join(JOURNAL);
+    nix::unistd::mkfifo(&path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+    assert_eq!(
+        read(&scratch.join(), me()).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    fs::remove_file(&path).unwrap();
+    let fifo = scratch.0.join("fifo");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+    assert_eq!(read_small(&fifo), Err(()));
+    assert!(there(&fifo));
+}

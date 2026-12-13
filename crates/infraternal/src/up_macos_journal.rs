@@ -179,19 +179,23 @@ fn unreadable(path: &Path) -> io::Error {
 /// Read the journal in the pending join `join`, kept by the account `owner` (root in
 /// production). `Ok(None)`: there is none.
 ///
+/// The open never follows a link and never waits: a FIFO or a device put in the journal's
+/// place is opened without blocking and then refused by its type, so it can't hang the next
+/// `up` (Astra r12 P2-4 on the Mac).
+///
 /// # Errors
-/// The journal is not a private regular file of `owner` with one link, is too large, or does
-/// not parse ([`io::ErrorKind::InvalidData`]); or a filesystem error.
+/// The journal is a link, is not a private regular file of `owner` with one link, is too
+/// large, or does not parse ([`io::ErrorKind::InvalidData`]). Any other filesystem error is
+/// returned as it is, never taken for a damaged journal.
 pub(crate) fn read(join: &Path, owner: u32) -> io::Result<Option<Journal>> {
     let path = join.join(JOURNAL);
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(&path)
-    {
+    let file = match open_nonblocking(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(unreadable(&path)),
+        Err(error) if error.raw_os_error() == Some(nix::libc::ELOOP) => {
+            return Err(unreadable(&path));
+        }
+        Err(error) => return Err(error),
     };
     let metadata = file.metadata()?;
     if !metadata.is_file()
@@ -610,13 +614,24 @@ fn exists(path: &Path) -> Result<bool, ()> {
     }
 }
 
-/// A small file's bytes, never through a link.
-fn read_small(path: &Path) -> Result<Vec<u8>, ()> {
-    let file = OpenOptions::new()
+/// Open `path` to read, never through a link and never waiting on a FIFO or a device; the
+/// caller checks the type of what it opened.
+///
+/// # Errors
+/// The open failed (`ELOOP` for a link).
+pub(crate) fn open_nonblocking(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
         .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(path)
-        .map_err(|_| ())?;
+}
+
+/// A small regular file's bytes, never through a link and never from a FIFO or a device.
+fn read_small(path: &Path) -> Result<Vec<u8>, ()> {
+    let file = open_nonblocking(path).map_err(|_| ())?;
+    if !file.metadata().map_err(|_| ())?.is_file() {
+        return Err(());
+    }
     let mut bytes = Vec::new();
     file.take(MAX_BYTES)
         .read_to_end(&mut bytes)
