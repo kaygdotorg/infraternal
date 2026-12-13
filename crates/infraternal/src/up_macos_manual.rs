@@ -89,7 +89,8 @@ pub(in crate::up) fn manual(
     // Every name from disk goes into a printed line, a command the person runs with sudo or
     // a name the person reads. One with a control character (a line break, a carriage
     // return, an escape sequence) could start or hide a second line, so it is never printed:
-    // the refusal shows it escaped (`Debug`), as on Linux (`install::manual`, orch on r13f).
+    // the refusal shows it escaped, as on Linux (`install::manual`, orch on r13f). The Mac
+    // escapes with `str::escape_debug`, since `inspect::shown` is built on Linux only.
     if let Some(name) = names.iter().find(|name| has_control(name)) {
         return Err(unprintable(&daemons, name));
     }
@@ -99,8 +100,8 @@ pub(in crate::up) fn manual(
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "This program's path, {:?}, can't be printed as a command. Run infraternal up from a folder with a plain name.",
-                running.as_os_str()
+                "This program's path, \"{}\", can't be printed as a command. Run infraternal up from a folder with a plain name.",
+                running.to_string_lossy().escape_debug()
             ),
         ));
     }
@@ -239,8 +240,9 @@ fn unprintable(folder: &Path, name: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         format!(
-            "{} holds an entry named {name:?}, which can't be printed as a command. Move it out of that folder, then run infraternal up again.",
-            folder.display()
+            "{} holds an entry named \"{}\", which can't be printed as a command. Move it out of that folder, then run infraternal up again.",
+            folder.display(),
+            name.escape_debug()
         ),
     )
 }
