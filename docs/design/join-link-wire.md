@@ -200,11 +200,12 @@ server ends a request the approver answers with an anchor:
 - the approver reads `ended` with `reason` `anchor_refused` and a `message`
   with the way out, naming the server's own address: "This device is already
   in your roster, and it can't be trusted again from here. To join it again
-  as a new device, run sudo infraternal uninstall --system, then sudo
-  infraternal up <address> on it." `up --start-over` is refused on an
-  installed device, so the way out uninstalls it first. The new `up` gives it
-  a new installation ID and new keys, so it joins as a new device. The old
-  record stays, harmless, since its key is gone (its cleanup is #1008);
+  as a new device, run sudo infraternal up <address> --start-over on it." The
+  approver can't tell an interrupted join from an installed device, so this is
+  the one command that leads to a working path on both: on an interrupted
+  device it makes a new installation ID and new keys, and on an installed one
+  `up` refuses it and prints its next step (uninstall, then `up` again). The
+  old record stays, harmless, since its key is gone (its cleanup is #1008);
 - nothing is approved, so no redeem succeeds; `link-wait` answers `ended`, and
   no checkpoint is served;
 - the request holds none of its approver's 8 places.

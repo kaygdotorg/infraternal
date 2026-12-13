@@ -522,7 +522,7 @@ async fn assert_anchor_refused(
     assert_eq!(
         status["message"],
         format!(
-            "This device is already in your roster, and it can't be trusted again from here. To join it again as a new device, run sudo infraternal uninstall --system, then sudo infraternal up {ORIGIN} on it."
+            "This device is already in your roster, and it can't be trusted again from here. To join it again as a new device, run sudo infraternal up {ORIGIN} --start-over on it."
         ),
         "{case}"
     );
@@ -685,14 +685,17 @@ async fn redeem(f: &Fixture, poll: &str) -> bool {
         .is_ok()
 }
 
-/// The way out the refusal names works when followed (D545, #801), for an interrupted
-/// enrollment (no server row) and for a host enrolled before. `uninstall --system` removes the
-/// old install with its installation ID and keys, and `up` on the same computer makes new ones
-/// under the same name (slice a's uninstall-then-up test proves that side). That fresh offer's
-/// link join commits, is approved and redeems through the server's own redeem, which makes its
-/// server row. The old record stays in the roster, harmless, since its key went with the old
-/// install (its cleanup is #1008), and the old server row is left as it was. The fresh device is
-/// new to the server, so it never reads `rejoined`.
+/// The way out the refusal names works when followed (D545, #801), on both paths it leads to.
+/// Interrupted (no server row): `up <address> --start-over` retires the pending join and makes a
+/// new installation ID and new keys under the same name. Enrolled (a server row): `up` refuses
+/// `--start-over` on the installed device and prints its next step, uninstall then `up`, which
+/// makes the new ID and keys (slice a proves both device sides: its start-over tests and
+/// `start_over_on_an_installed_device_names_the_uninstall` with
+/// `uninstall_then_up_joins_again_as_a_new_device`). Either way the server then sees a fresh
+/// offer, whose link join commits, is approved and redeems through the server's own redeem,
+/// which makes its server row. The old record stays in the roster, harmless, since its key went
+/// with the old install (its cleanup is #1008), and the old server row is left as it was. The
+/// fresh device is new to the server, so it never reads `rejoined`.
 #[tokio::test]
 async fn the_way_out_of_a_refused_anchor_joins_the_device_again() {
     for enrolled in [false, true] {
@@ -717,8 +720,9 @@ async fn the_way_out_of_a_refused_anchor_joins_the_device_again() {
         assert_eq!(status["reason"], "anchor_refused", "enrolled {enrolled}");
         assert!(!f.auth.device_join_approved(&poll, NOW).await.unwrap());
 
-        // `uninstall --system`, then `up` on it: a new installation ID and new keys, under the
-        // same name.
+        // The printed step on the device: `up --start-over` when its join was interrupted, and
+        // on an enrolled one, the uninstall then `up` that `up --start-over` names there. Both
+        // end in a new installation ID and new keys, under the same name.
         let fresh = Host::new(&host.name);
         let (poll, code) = start(&f, &fresh, true).await;
         tap(&mut f, &code).await.unwrap();

@@ -32,8 +32,8 @@
 //! request, have it anchored and redeem a certificate for that host with an enrollment key of
 //! their own (#801). Until the host proves possession for the anchor too, the server ends such a
 //! request as refused ([`ANCHOR_REFUSED`]): nothing is approved, relayed or served, and the
-//! approver's place is freed. The device joins again as a new one after it is uninstalled and
-//! joined again with `up` ([`anchor_refused_text`]).
+//! approver's place is freed. The device joins again as a new one through `up --start-over`
+//! ([`anchor_refused_text`]).
 //!
 //! Relay state lives in memory only ([`LinkRelays`]): one entry per request a person has tapped
 //! to approve, at most [`MAX_LINK_RELAYS`] of them and at most [`MAX_RELAYS_PER_APPROVER`] for
@@ -102,15 +102,17 @@ const FINALIZE_GRACE: i64 = 60;
 const ANCHOR_REFUSED: &str = "anchor_refused";
 
 /// What the approver shows for [`ANCHOR_REFUSED`], with the server's own address in the
-/// command: the way out that needs no anchor and works today, on a device whose join was
-/// interrupted and on one that is installed and enrolled alike. `up --start-over` is refused
-/// on an installed device, so the way out is to uninstall it, which removes its installation
-/// ID and keys, and join again: `up` then makes a new ID and new keys, so it joins as a new
-/// device, and the old record, whose key is gone with the old install, is harmless (its
-/// cleanup is #1008). The web page shows this exact sentence.
+/// command: the way out that needs no anchor. The approver can't tell a device whose join was
+/// interrupted from one that is installed and enrolled, and no one command works on both, so
+/// the sentence names the one that leads to a working path on each. On an interrupted device
+/// `up <address> --start-over` retires the pending join and makes a new installation ID and new
+/// keys, so the device joins as a new one. On an installed device `up` refuses `--start-over`
+/// and prints, with the address, its own next step: uninstall, then `up` again, which makes
+/// the new ID and keys. Either way the old record, whose key is gone, is harmless (its cleanup
+/// is #1008). The web page shows this exact sentence.
 fn anchor_refused_text(origin: &str) -> String {
     format!(
-        "This device is already in your roster, and it can't be trusted again from here. To join it again as a new device, run sudo infraternal uninstall --system, then sudo infraternal up {origin} on it."
+        "This device is already in your roster, and it can't be trusted again from here. To join it again as a new device, run sudo infraternal up {origin} --start-over on it."
     )
 }
 

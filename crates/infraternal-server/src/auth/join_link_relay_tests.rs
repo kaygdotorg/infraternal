@@ -196,7 +196,7 @@ fn a_released_relay_frees_its_approvers_place() {
         assert_eq!(read["state"], "ended");
         assert_eq!(read["reason"], ANCHOR_REFUSED);
         assert!(read["message"].as_str().is_some_and(|text| {
-            text.ends_with("then sudo infraternal up https://example.org on it.")
+            text.ends_with("run sudo infraternal up https://example.org --start-over on it.")
         }));
     }
     relays.redeem("poll-0", 100);
