@@ -685,9 +685,10 @@ fn committed_with_leftover_join(
     offer
 }
 
-/// `--start-over` on a device with a finished install is its own refusal, whose next step
-/// is the uninstall and a fresh `up` with the server's address, word for word (#801 L1; the
-/// owner's text, orch 2026-12-14). Nothing is changed, and the person typed it at the real
+/// `--start-over` on a device with a finished install is its own refusal, whose way out is
+/// printed as commands to paste: a fresh copy, then the uninstall and a fresh `up` through
+/// that copy with the server's address (#801 L1). No command names `infraternal` on `PATH`,
+/// which the uninstall removes. Nothing is changed, and the person typed it at the real
 /// command line.
 #[test]
 fn start_over_on_an_installed_device_names_the_uninstall() {
@@ -704,18 +705,21 @@ fn start_over_on_an_installed_device_names_the_uninstall() {
         ))
     );
     let printed = up_cli(&machine, &listener, &["up", &server, "--start-over"]);
-    // The reason, then the next step with the address filled in, exactly the owner's
-    // sentence and nothing else about where to go. Long lines may wrap.
+    // The reason, the next step, and the way out it points at: the fresh copy, then the
+    // uninstall and the join through that copy, with the server's address filled in.
     let words = printed.split_whitespace().collect::<Vec<_>>().join(" ");
-    let reason = words
-        .find("This device already has an infraternal install.")
-        .unwrap_or_else(|| panic!("{printed}"));
-    let next = words
-        .find(&format!(
-            "To join it again as a new device, run sudo infraternal uninstall --system, then sudo infraternal up {server}."
-        ))
-        .unwrap_or_else(|| panic!("{printed}"));
-    assert!(reason < next, "{printed}");
+    let address = super::command_address(&server).unwrap();
+    for wanted in [
+        "This device already has an infraternal install.".to_owned(),
+        "To join it again as a new device, run the commands printed above.".to_owned(),
+        "They stop at the first one that fails:".to_owned(),
+        r#"test -s "$fresh/install.sh" &&"#.to_owned(),
+        r#"sudo "$fresh/infraternal" uninstall --system &&"#.to_owned(),
+        format!(r#"sudo "$fresh/infraternal" up {address}"#),
+    ] {
+        assert!(words.contains(&wanted), "{wanted}: {printed}");
+    }
+    assert!(!printed.contains("sudo infraternal "), "{printed}");
     assert!(!printed.contains("--rejoin"), "{printed}");
     assert!(!printed.contains("Devices"), "{printed}");
     let agent = machine.0.join("var/lib/infraternal/agent");

@@ -995,6 +995,65 @@ mod tests {
         }
     }
 
+    /// A `curl` stand-in whose installer saves `copy`, a script, as the fresh copy.
+    fn serving_copy(copy: &str) -> String {
+        let installer = format!(
+            "#!/bin/sh\n[ \"$1\" = --output ] && cat > \"$2\" <<'COPY' && chmod 0755 \"$2\"\n{copy}COPY\n"
+        );
+        format!("#!/bin/sh\n[ \"$3\" = -o ] && cat > \"$4\" <<'END'\n{installer}END\n")
+    }
+
+    /// The way out for `--start-over` on an installed device, pasted whole (#801 L1), with
+    /// the shell finding each program as it would on the device. The uninstall removes the
+    /// `infraternal` on `PATH`, so a later command that named it would find nothing to run.
+    /// Every command after the download runs the fresh copy by its path instead, so both the
+    /// uninstall and the join run, in that order. The way out that named `infraternal` stops
+    /// at the join.
+    #[test]
+    fn the_installed_way_out_runs_the_fresh_copy_after_the_uninstall() {
+        let root = scratch();
+        let home = root.join("home");
+        fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+        folders(&root, "tools");
+        let runs = root.join("runs");
+        let installed = root.join("tools/infraternal");
+        // A program that writes down each run; its uninstall removes the install's program.
+        let program = |name: &str| {
+            format!(
+                "#!/bin/sh\nprintf '{name} %s\\n' \"$*\" >> '{}'\n[ \"$1\" = uninstall ] && rm -f '{}'\nexit 0\n",
+                runs.display(),
+                installed.display()
+            )
+        };
+        let install_program = || {
+            fs::write(&installed, program("installed")).unwrap();
+            fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        install_program();
+        let fetch = serving_copy(&program("fresh"));
+        let text = super::super::super::installed_start_over_steps("https://infra.example.org");
+        let (ok, printed) = paste(&root, &home, &text, &fetch);
+        assert!(ok, "{text}");
+        assert_eq!(printed, "", "{text}");
+        assert_eq!(
+            fs::read_to_string(&runs).unwrap(),
+            "fresh uninstall --system\nfresh up https://infra.example.org\n",
+            "{text}"
+        );
+        assert!(fs::symlink_metadata(&installed).is_err(), "{text}");
+
+        install_program();
+        fs::remove_file(&runs).unwrap();
+        let named = "header\n  sudo infraternal uninstall --system &&\n  sudo infraternal up https://infra.example.org";
+        let (ok, _) = paste(&root, &home, named, &fetch);
+        assert!(!ok);
+        assert_eq!(
+            fs::read_to_string(&runs).unwrap(),
+            "installed uninstall --system\n"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// Nothing foreign, nothing printed; a server's entries are never named.
     #[test]
     fn a_server_alone_needs_no_steps() {

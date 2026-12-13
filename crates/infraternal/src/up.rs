@@ -515,7 +515,7 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
         ),
         LinkRefusal::InstalledStartOver => (
             "This device already has an infraternal install.",
-            "To join it again as a new device, run sudo infraternal uninstall --system, then sudo infraternal up <address>.",
+            "To join it again as a new device, run this again with the server's address as its join link shows it.",
         ),
     }
 }
@@ -2286,6 +2286,47 @@ fn fresh_copy_step() -> String {
     )
 }
 
+/// The next step after [`installed_start_over_steps`] printed the way out above the result.
+#[cfg(target_os = "linux")]
+const INSTALLED_STEPS_NEXT: &str =
+    "To join it again as a new device, run the commands printed above.";
+
+/// The way out for `--start-over` on a device that already has an install
+/// ([`LinkRefusal::InstalledStartOver`](crate::up_link::LinkRefusal::InstalledStartOver),
+/// #801 L1): one list a person pastes whole, which gets a fresh copy
+/// ([`FRESH_COPY_COMMANDS`]), uninstalls this install with that copy, then joins with it.
+/// `address` is the server as [`command_address`] prints it, one shell word.
+///
+/// The uninstall removes `/usr/local/bin/infraternal` and the program it points to, so after
+/// it no `infraternal` is left on `PATH` for a shell to find: both later commands run the
+/// fresh copy by its path. The commands are joined by `&&`, so a download that gives nothing
+/// to run stops the list before the uninstall, and a failed uninstall stops it before the
+/// join.
+#[cfg(target_os = "linux")]
+fn installed_start_over_steps(address: &str) -> String {
+    let mut commands = Vec::from(FRESH_COPY_COMMANDS.map(str::to_owned));
+    commands.push(r#"sudo "$fresh/infraternal" uninstall --system"#.to_owned());
+    commands.push(format!(r#"sudo "$fresh/infraternal" up {address}"#));
+    format!(
+        "These commands get a fresh copy, which the installer checks, in a new folder only you can open, uninstall this install with that copy, then join with it as a new device. They stop at the first one that fails:\n{}",
+        chained(&commands)
+    )
+}
+
+/// The commands `up` prints to standard error above the result for `failure` at `server`:
+/// [`installed_start_over_steps`] when an installed device asked to start over and the
+/// server's address can stand in a command ([`command_address`]). `None` for every other
+/// failure, and the result's next step says what to do instead.
+#[cfg(target_os = "linux")]
+fn printed_steps(failure: Failure, server: &str) -> Option<String> {
+    match failure {
+        Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver) => {
+            Some(installed_start_over_steps(&command_address(server)?))
+        }
+        _ => None,
+    }
+}
+
 /// Refuse to ask sudo to run `executable` as root unless only root or `person` (the account
 /// running `up`, which asks sudo) can change it or any folder on the way to it (#901).
 /// The walk starts at the machine's root and goes down one held folder at a
@@ -2752,6 +2793,10 @@ fn fail_for(json_output: bool, failure: Failure, server: Option<&str>) -> ExitCo
     let next = server
         .and_then(|server| named_next(failure, server))
         .unwrap_or_else(|| next.to_owned());
+    #[cfg(target_os = "linux")]
+    if let Some(steps) = server.and_then(|server| printed_steps(failure, server)) {
+        eprintln!("infraternal up: {steps}");
+    }
     let data = match failure {
         Failure::Refused(reason) => json!({ "reason": reason.as_str() }),
         _ => json!({}),
@@ -2785,20 +2830,20 @@ fn named_failure(failure: Failure, server: &str) -> Option<String> {
 }
 
 /// The next step for `failure` with the server's real address in the command, when the step
-/// is a command that needs it: starting over takes the address (#901), and so does
-/// the fresh `up` after an uninstall that joins an installed device again as a new one
-/// (#801 L1). `None` keeps the generic step, which names `<address>`, as it does when the
-/// address can't stand in a command ([`command_address`]).
+/// is a command that needs it: starting over takes the address (#901). On an installed
+/// device the step points at the commands [`printed_steps`] printed with the address in them
+/// (#801 L1). `None` keeps the generic step, which names `<address>` or asks for the
+/// address, as it does when the address can't stand in a command ([`command_address`]).
 fn named_next(failure: Failure, server: &str) -> Option<String> {
     match failure {
         Failure::Link(crate::up_link::LinkRefusal::StartOver) => Some(format!(
             "Remove it in Devices, then run sudo infraternal up {} --start-over.",
             command_address(server)?
         )),
-        Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver) => Some(format!(
-            "To join it again as a new device, run sudo infraternal uninstall --system, then sudo infraternal up {}.",
-            command_address(server)?
-        )),
+        #[cfg(target_os = "linux")]
+        Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver) => {
+            printed_steps(failure, server).map(|_| INSTALLED_STEPS_NEXT.to_owned())
+        }
         _ => None,
     }
 }
@@ -2995,21 +3040,51 @@ mod tests {
         );
     }
 
-    /// `--start-over` on an installed device reads as one sentence, the owner's, with the
-    /// server's address where the generic step names `<address>` (#801 L1).
+    /// `--start-over` on an installed device prints the way out as one list with the server's
+    /// address in it, and the next step points at it (#801 L1). An IPv6 address is one quoted
+    /// word; an address that can't stand in a command prints nothing and asks for the address.
     #[test]
-    fn start_over_on_an_installed_device_names_the_uninstall_and_the_address() {
+    fn start_over_on_an_installed_device_prints_the_way_out_with_the_address() {
         let installed = Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver);
         let (message, generic) = installed.text();
-        let next = super::named_next(installed, "https://infra.example.org/").unwrap();
+        assert_eq!(message, "This device already has an infraternal install.");
         assert_eq!(
-            format!("{message} {next}"),
-            "This device already has an infraternal install. To join it again as a new device, run sudo infraternal uninstall --system, then sudo infraternal up https://infra.example.org."
+            super::named_next(installed, "https://infra.example.org/").as_deref(),
+            Some("To join it again as a new device, run the commands printed above.")
         );
+        let fresh = super::chained(&super::FRESH_COPY_COMMANDS);
+        assert_eq!(
+            super::printed_steps(installed, "https://infra.example.org/").unwrap(),
+            format!(
+                "These commands get a fresh copy, which the installer checks, in a new folder only you can open, uninstall this install with that copy, then join with it as a new device. They stop at the first one that fails:\n{fresh} &&\n  sudo \"$fresh/infraternal\" uninstall --system &&\n  sudo \"$fresh/infraternal\" up https://infra.example.org"
+            )
+        );
+        assert!(
+            super::printed_steps(installed, "https://[2001:db8::1]:8443")
+                .unwrap()
+                .ends_with("\n  sudo \"$fresh/infraternal\" up 'https://[2001:db8::1]:8443'")
+        );
+        for unusable in ["https://under_score.example", "not an address"] {
+            assert_eq!(
+                super::printed_steps(installed, unusable),
+                None,
+                "{unusable}"
+            );
+            assert_eq!(super::named_next(installed, unusable), None, "{unusable}");
+        }
         assert_eq!(
             generic,
-            "To join it again as a new device, run sudo infraternal uninstall --system, then sudo infraternal up <address>."
+            "To join it again as a new device, run this again with the server's address as its join link shows it."
         );
+        for other in [
+            Failure::Link(crate::up_link::LinkRefusal::StartOver),
+            Failure::Unreachable,
+        ] {
+            assert_eq!(
+                super::printed_steps(other, "https://infra.example.org"),
+                None
+            );
+        }
     }
 
     /// Every way a join link ends is a refusal with the same D303 exit, and only the end
