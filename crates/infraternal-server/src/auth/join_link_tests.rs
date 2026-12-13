@@ -1399,6 +1399,54 @@ async fn a_second_proof_with_no_wait_place_free_reads_stale() {
     assert_eq!(reply.unwrap(), LinkSubjectReply::Stale);
 }
 
+/// A request that ends while the keeper orders its change (#801): the proof came in a second
+/// before the deadline, and the keeper answers past it. Until then the host's poll token still
+/// finds the request, so its wait reads `pending` and a retried proof is told to keep waiting,
+/// never refused. The host's long wait across the deadline then collects the commit the keeper
+/// recorded.
+#[tokio::test]
+async fn a_change_ordered_across_the_deadline_is_still_collected() {
+    let (mut f, approver) = keeper_fixture().await;
+    let deadline = NOW + 600;
+    let host = Host::new("build-01");
+    let (poll, code) = start(&f, &host, true).await;
+    tap(&mut f, &code).await.unwrap();
+    f.auth
+        .link_propose(&f.session, add_answer(&approver, &host, &code), NOW)
+        .await
+        .unwrap();
+    f.auth.link_hold_ordering_for_test(&code, 1).await;
+    let sig = subject_sig(&host, &approver);
+    let past = deadline + 5;
+    assert_eq!(
+        f.auth.link_wait(&poll, 1, past, None).await.unwrap(),
+        LinkWait::Pending
+    );
+    {
+        // With no wait place free the retry is answered at once: keep waiting.
+        let _all = f.auth.join_approval_waiters.try_acquire_many(128).unwrap();
+        assert_eq!(
+            f.auth.link_subject(&poll, 1, &sig, past).await.unwrap(),
+            LinkSubjectReply::Stale
+        );
+    }
+    let (waited, ordered) = tokio::join!(
+        f.auth
+            .link_wait(&poll, 1, past, Some(std::time::Duration::from_secs(5))),
+        f.auth
+            .link_finish_ordering_for_test(&code, 1, &sig, deadline - 1)
+    );
+    assert_eq!(ordered.unwrap(), LinkSubjectReply::Committed);
+    assert!(
+        matches!(waited, Ok(LinkWait::Committed { .. })),
+        "{waited:?}"
+    );
+    assert_eq!(
+        f.auth.link_subject(&poll, 1, &sig, past).await.unwrap(),
+        LinkSubjectReply::Committed
+    );
+}
+
 /// Once a request is decided its answer is let go: the checkpoint at its pin is no longer
 /// served, whether the change committed or the request ended after its last re-sign.
 #[tokio::test]

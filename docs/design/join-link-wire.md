@@ -149,6 +149,9 @@ Once every check of step 4 has passed, call `POST /auth/link-subject`:
 - If the request's 10 minutes end while the keeper orders the change, the
   server still records the outcome (it keeps the relay up to 60 seconds past
   the end for that), so a commit is served for its 600 seconds as below.
+  For those 60 seconds the host's poll token still works: `link-wait` answers
+  `pending` and a retried `link-subject` waits for the outcome (or reads
+  `stale`, keep waiting), never `401`.
 
 The reply has a `state`:
 

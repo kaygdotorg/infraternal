@@ -254,6 +254,18 @@ pub(super) struct Relay {
     outcomes: Vec<(u32, LinkSubjectReply)>,
 }
 
+impl Relay {
+    /// Whether the relay is still up at `now`: until its request ends, and a relay whose proof
+    /// is with the keeper ([`Stage::Ordering`]) up to [`FINALIZE_GRACE`] longer, so the keeper's
+    /// outcome is recorded and the host can still read it. The table keeps ([`LinkRelays::prune`])
+    /// and the host's poll token finds ([`Auth::link_request`]) exactly these relays.
+    fn live(&self, now: i64) -> bool {
+        self.expires > now
+            || (matches!(self.stage, Stage::Ordering(_))
+                && self.expires.saturating_add(FINALIZE_GRACE) > now)
+    }
+}
+
 /// Every live relay, keyed by the request's code hash.
 #[derive(Default)]
 pub(super) struct LinkRelays(HashMap<String, Relay>);
@@ -263,11 +275,7 @@ impl LinkRelays {
     /// ([`Stage::Ordering`]) stays up to [`FINALIZE_GRACE`] longer, so the keeper's outcome is
     /// recorded: a commit gets its grace and the host collects it.
     fn prune(&mut self, now: i64) {
-        self.0.retain(|_, relay| {
-            relay.expires > now
-                || (matches!(relay.stage, Stage::Ordering(_))
-                    && relay.expires.saturating_add(FINALIZE_GRACE) > now)
-        });
+        self.0.retain(|_, relay| relay.live(now));
     }
 
     /// Hold `relay` for the request `code_hash`, unless its approver already holds
@@ -470,6 +478,44 @@ impl Auth {
     pub(super) async fn link_hold_ordering_for_test(&self, code: &str, seq: u32) {
         let mut relays = self.link_relays.lock().await;
         relays.0.get_mut(&hash(code)).unwrap().stage = Stage::Ordering(seq);
+    }
+
+    /// Order the held answer numbered `seq` of the request `code` with the host's proof
+    /// `subject_sig`, as the first proof's own task does once the keeper answers, and record its
+    /// outcome as of `now`, the time that proof arrived. With
+    /// [`Self::link_hold_ordering_for_test`], a test decides when the keeper's answer comes.
+    #[cfg(test)]
+    pub(super) async fn link_finish_ordering_for_test(
+        &self,
+        code: &str,
+        seq: u32,
+        subject_sig: &str,
+        now: i64,
+    ) -> Result<LinkSubjectReply> {
+        let code_hash = hash(code);
+        let (poll_hash, proposal, offer) = {
+            let relays = self.link_relays.lock().await;
+            let relay = relays.0.get(&code_hash).ok_or(Error::Denied)?;
+            let Some((_, Answer::Proposal { proposal, .. })) = &relay.answer else {
+                return Err(Error::Invalid);
+            };
+            let proposal = Proposal::from_bytes(proposal).map_err(|_| Error::Invalid)?;
+            (relay.poll_hash.clone(), proposal, Arc::clone(&relay.offer))
+        };
+        let signature = decode_sized(subject_sig, SIGNATURE_BYTES, SIGNATURE_BYTES)?;
+        let mut boxed = Box::new([0; SIGNATURE_BYTES]);
+        boxed.copy_from_slice(&signature);
+        let adds = matches!(proposal.operation(), Operation::AddMachine(_));
+        let order = OrderedProof {
+            code_hash,
+            poll_hash,
+            seq,
+            proposal,
+            signature: RawSignature(boxed),
+            offer,
+            adds,
+        };
+        self.link_order_proof(order, now).await
     }
 
     /// Bind a tapped person to a host join request instead of approving it (§7 "Downgrade is
@@ -804,8 +850,10 @@ impl Auth {
 
     /// The code hash of the join-link request this poll token belongs to. A request that is
     /// pending, or approved and still live, answers; an untagged or unknown one is refused.
-    /// An expired request whose committed relay is still in its grace answers too: its code
-    /// hash comes from the relay.
+    /// An expired request whose relay is still up answers too, its code hash from the relay: a
+    /// committed one in its grace, and one whose proof is still with the keeper, up to
+    /// [`FINALIZE_GRACE`] past the end ([`Relay::live`]). So a host whose request ends while the
+    /// keeper orders its change keeps waiting and collects the commit, never a refusal (#801).
     async fn link_request(&self, poll_hash: &str, now: i64) -> Result<String> {
         let code_hash: Option<String> = sqlx::query_scalar(
             "SELECT code_hash FROM approvals WHERE token_hash=? AND expires>? \
@@ -822,7 +870,7 @@ impl Auth {
         relays
             .0
             .iter()
-            .find(|(_, relay)| relay.poll_hash == poll_hash && relay.expires > now)
+            .find(|(_, relay)| relay.poll_hash == poll_hash && relay.live(now))
             .map(|(code_hash, _)| code_hash.clone())
             .ok_or(Error::Denied)
     }
