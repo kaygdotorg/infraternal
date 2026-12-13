@@ -3,9 +3,10 @@
 //!
 //! A host that joins by link sends its offer, its raw identity key and `tag_machine` with its
 //! start request. The approver (the infraternal app, the CLI or the browser extension on one of
-//! the person's devices; never a web page, web never, kayg 2026-12-11 18:20) checks those
-//! against the secret in the link, which the server never sees, and answers with a signed
-//! proposal (or, for a host whose record is already live, an anchor). The host checks that answer, signs its possession proof and sends it back.
+//! the person's devices, or, for now, the web app signing with the admin key it holds from
+//! setup, D533) checks those against the secret in the link, which the server never sees, and
+//! answers with a signed proposal (or, for a host whose record is already live, an anchor). The
+//! host checks that answer, signs its possession proof and sends it back.
 //! The server's jobs here are small and none of them is trusted:
 //!
 //! 1. **Store** the three start fields unchanged ([`LinkFields`]) and hand them back unchanged
@@ -15,7 +16,10 @@
 //!    [`Auth::link_wait`]) and serve the checkpoint at the answer's pin
 //!    ([`Auth::link_checkpoint`]).
 //! 3. **Order**: attach the host's `subject_sig` to the proposal and hand the change to the
-//!    keeper ([`Auth::link_subject`]). The keeper orders it only on the proposal's parent.
+//!    keeper ([`Auth::link_subject`]), once per answer however many times the host sends its
+//!    proof. The keeper orders it only on the proposal's parent, and only when it carries this
+//!    request's offer exactly (the server relays what the approver chose, so it checks that much
+//!    itself).
 //!    When the head has moved the proposal is stale: the approver verifies the newer head itself
 //!    and signs again, at most [`MAX_RESIGNS`] times per request.
 //! 4. **Approve** the request row once the keeper committed the change (or the approver sent an
@@ -26,8 +30,11 @@
 //! to approve, at most [`MAX_LINK_RELAYS`] of them and at most [`MAX_RELAYS_PER_APPROVER`] for
 //! one person. An entry lives as long as its request, plus [`COMMITTED_GRACE`] once a change
 //! committed. When the host redeems, the entry keeps only its outcome, until the approver reads
-//! it or the grace ends, whichever comes first, and gives up its place to any new tap. An
-//! answer's bytes are let go once the request is decided. A restart forgets it all; the
+//! it or the grace ends, whichever comes first, and gives up its place to any new tap. A host
+//! the server already enrolled that asks only to trust the roster again never redeems (its
+//! certificate is the one it has), so its anchored entry ends as `rejoined` at once
+//! ([`Stage::Rejoined`]): it serves the anchor to the host for the grace and holds no place of
+//! its approver's, ever again. An answer's bytes are let go once the request is decided. A restart forgets it all; the
 //! approver then sees the request as not yet approved and the person taps again. Nothing
 //! here adds lasting state: the start fields go with the approval row (at most 10 minutes), and
 //! the cached checkpoints are a handful of entries keyed by pin ([`CHECKPOINT_CACHE`]).
@@ -77,9 +84,9 @@ const MAX_LINK_RELAYS: usize = 64;
 
 /// Most relays one person holds at once, so one account tapping Approve on many requests (and
 /// never answering) cannot fill [`MAX_LINK_RELAYS`] and lock everyone else out for the
-/// requests' 10 minutes. Eight lets a person set up several devices together; a redeemed relay
-/// does not count against it, since it gives up its place to a new tap.
-const MAX_RELAYS_PER_APPROVER: usize = 8;
+/// requests' 10 minutes. Eight lets a person set up several devices together; a redeemed or
+/// rejoined relay does not count against it, since its request is over.
+pub(super) const MAX_RELAYS_PER_APPROVER: usize = 8;
 
 /// Whether `fields`' offer parses (§5) and names the same host as the machine facts the
 /// server keeps: installation ID equal to the host ID, the same name, and the same mode and
@@ -150,16 +157,40 @@ enum Stage {
     Approved,
     /// A proposal waits for the host's possession proof.
     WaitingHost,
+    /// The host's proof for the answer numbered here reached the server and its change is
+    /// with the keeper. Reserved before the keeper is asked, so a second proof for the same
+    /// answer never orders it again: it waits for this one's outcome
+    /// ([`Auth::link_subject`]). The approver reads `waiting_host` meanwhile.
+    Ordering(u32),
     /// The roster moved before the keeper could order the proposal. The approver verifies the new
     /// head and signs again.
     Stale,
     /// The keeper committed the change; the host collects it.
     Committed(Vec<u8>),
+    /// The approver's anchor passed the keeper's check and the request row is being
+    /// approved. Neither the approver nor the host sees the anchor until that succeeds: the
+    /// approver reads `approved` and the host `pending`, so nobody acts on an anchor whose
+    /// approval then fails (Astra slice c r1 P2).
+    Settling,
     /// The approver sent an anchor; nothing is ordered.
     Anchored,
-    /// The host redeemed its certificate after the stage named here (`"committed"` or
-    /// `"anchored"`). Only the outcome is kept, for the approver's next status read; the
-    /// change itself is let go.
+    /// The approver sent an anchor for a host the server already enrolled. Such a host keeps
+    /// its certificate and never redeems: the redeem issues a receipt only for a row the
+    /// approval itself made (`remote_http.rs`, `issue_approved_machine_join`), so it would
+    /// always be refused. Its request is over here, so the approver reads `rejoined` (done) and
+    /// the relay holds none of the approver's places. The anchor (kept in the relay's answer,
+    /// as for [`Self::Anchored`]) stays for the host to collect until [`COMMITTED_GRACE`] after
+    /// this point.
+    ///
+    /// Only an anchor rejoins, never a committed change: the keeper's check proves the offer
+    /// equals the host's live record, keys included, and the server's own row for it must be
+    /// live ([`Auth::host_enrolled`]); together they are the existing enrollment. A change
+    /// always adds a record or gives the host new keys (a key in use is refused), so it never
+    /// proves the old enrollment, and its relay waits for a redeem like any other.
+    Rejoined,
+    /// The host redeemed its certificate after the stage named here (`"committed"`,
+    /// `"anchored"` or `"rejoined"`). Only the outcome is kept, for the approver's next status
+    /// read; the change itself is let go.
     Redeemed(&'static str),
     /// The request ended without a change. The code is what the approver shows.
     Ended(&'static str),
@@ -169,10 +200,11 @@ impl Stage {
     /// The word the approver reads.
     fn word(&self) -> &'static str {
         match *self {
-            Self::Approved => "approved",
-            Self::WaitingHost => "waiting_host",
+            Self::Approved | Self::Settling => "approved",
+            Self::WaitingHost | Self::Ordering(_) => "waiting_host",
             Self::Stale => "stale",
             Self::Committed(_) => "committed",
+            Self::Rejoined => "rejoined",
             Self::Anchored => "anchored",
             Self::Redeemed(word) => word,
             Self::Ended(_) => "ended",
@@ -202,6 +234,10 @@ pub(super) struct Relay {
     /// The newest answer and its number; numbers start at 1.
     answer: Option<(u32, Answer)>,
     stage: Stage,
+    /// Set once the request is over for its approver ([`Stage::Rejoined`]), and never
+    /// cleared: a later end of the same relay (its checkpoint evicted, say) must not count it
+    /// against the approver's cap again (Astra slice c r1 P2).
+    released: bool,
 }
 
 /// Every live relay, keyed by the request's code hash.
@@ -217,14 +253,17 @@ impl LinkRelays {
     /// Hold `relay` for the request `code_hash`, unless its approver already holds
     /// [`MAX_RELAYS_PER_APPROVER`] relays or the table holds [`MAX_LINK_RELAYS`]
     /// ([`Error::Throttled`] either way). Redeemed relays only wait for their approver's read,
-    /// so they are dropped first to make room and never refuse a tap. The caller prunes first,
-    /// so only live relays count.
+    /// so they are dropped first to make room and never refuse a tap. A released relay (a
+    /// rejoined request's) is over too, so it counts against no approver's cap, whatever it
+    /// became since; it still holds its anchor for the host, so it keeps its place in the table
+    /// until the grace ends. The caller prunes first, so only live relays count.
     fn admit(&mut self, code_hash: &str, relay: Relay) -> Result<()> {
         let unredeemed = |held: &Relay| !matches!(held.stage, Stage::Redeemed(_));
+        let open = |held: &Relay| !held.released && unredeemed(held);
         let mine = self
             .0
             .values()
-            .filter(|held| unredeemed(held) && held.approver == relay.approver)
+            .filter(|held| open(held) && held.approver == relay.approver)
             .count();
         if mine >= MAX_RELAYS_PER_APPROVER {
             return Err(Error::Throttled);
@@ -255,7 +294,9 @@ impl LinkRelays {
             }
             let word = match relay.stage {
                 Stage::Committed(_) => "committed",
-                Stage::Anchored => "anchored",
+                Stage::Rejoined => "rejoined",
+                // Approved already (no redeem comes before it), so the anchor stands.
+                Stage::Anchored | Stage::Settling => "anchored",
                 Stage::Redeemed(word) => word,
                 _ => return false,
             };
@@ -268,7 +309,9 @@ impl LinkRelays {
 
     /// The approver's status of the relay `code_hash`, for the person `user` in the session
     /// hashing to `session_hash` ([`Error::Denied`] for anyone else or for no relay). A
-    /// redeemed relay has told its outcome once read, so it is dropped here.
+    /// redeemed relay has told its outcome once read, so it is dropped here. A rejoined one is
+    /// kept, since its host may not have collected the anchor yet; it reads `rejoined` until
+    /// its grace ends.
     fn read_status(&mut self, code_hash: &str, user: &str, session_hash: &str) -> Result<Value> {
         let relay = self.0.get(code_hash).ok_or(Error::Denied)?;
         if relay.approver != user || relay.session_hash != session_hash {
@@ -326,6 +369,21 @@ fn may_answer(relay: &Relay, user: &str, session_hash: &str) -> Result<()> {
         return Err(Error::Invalid);
     }
     Ok(())
+}
+
+/// How long a second proof for an answer already with the keeper waits for that outcome.
+/// Ordering is one keeper write, well under a second; past this the proof is told to keep
+/// waiting on `link-wait` instead.
+const ORDERING_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What a host's proof reads about an answer that is not (or no longer) waiting for it: a
+/// committed change says committed, a stale answer stale, and anything else refused.
+fn subject_reply(stage: &Stage) -> LinkSubjectReply {
+    match stage {
+        Stage::Committed(_) | Stage::Redeemed("committed") => LinkSubjectReply::Committed,
+        Stage::Stale => LinkSubjectReply::Stale,
+        _ => LinkSubjectReply::Refused,
+    }
 }
 
 /// The status the approver reads.
@@ -424,6 +482,7 @@ impl Auth {
                 sent: 0,
                 answer: None,
                 stage: Stage::Approved,
+                released: false,
             },
         )
     }
@@ -499,7 +558,8 @@ impl Auth {
             return Err(Error::Denied);
         }
         // Cache the checkpoint now, while the pin is the head, so the host can fetch it even
-        // if the head moves before it asks.
+        // if the head moves before it asks. For an anchor this is also the check that the
+        // offer equals the host's live record, keys included.
         let check = keeper.checkpoint_at(&pin, anchored).await?;
         let mut relays = self.link_relays.lock().await;
         relays.prune(now);
@@ -527,36 +587,80 @@ impl Auth {
         let seq = relay.answer.as_ref().map_or(1, |(seq, _)| seq + 1);
         let anchored = matches!(answer, Answer::Anchor { .. });
         relay.answer = Some((seq, answer));
-        relay.stage = if anchored {
-            Stage::Anchored
-        } else {
-            Stage::WaitingHost
-        };
-        let value = status(relay);
-        let poll_hash = relay.poll_hash.clone();
-        let grant = anchored.then(|| LinkGrant::of(relay));
-        drop(relays);
-        if let Some(grant) = grant {
-            // Anchor only: the host's record is already live, so nothing is ordered. The
-            // request is approved now so the host can collect its certificate; the host still
-            // pins only after it checked `tag_anchor` and found its own record live (§7).
-            if let Err(error) = self.link_approve(&code_hash, &grant, now).await {
-                // The request went away meanwhile: the host must not see an anchor it can
-                // never redeem.
-                if let Some(relay) = self.link_relays.lock().await.0.get_mut(&code_hash) {
-                    relay.answer = None;
-                    relay.stage = Stage::Ended("expired");
-                }
-                self.join_approval_changes.publish(&poll_hash, None);
-                self.join_approval_changes
-                    .publish(&approver_key(&code_hash), None);
-                return Err(error);
-            }
+        if !anchored {
+            relay.stage = Stage::WaitingHost;
+            let value = status(relay);
+            let poll_hash = relay.poll_hash.clone();
+            drop(relays);
+            self.join_approval_changes.publish(&poll_hash, None);
+            self.join_approval_changes
+                .publish(&approver_key(&code_hash), None);
+            return Ok(value);
         }
+        // Anchor only: the host's record is already live, so nothing is ordered. The request is
+        // approved now so the host can collect its certificate; the host still pins only after
+        // it checked `tag_anchor` and found its own record live (§7). Until the approval
+        // succeeds the anchor is held back from both sides ([`Stage::Settling`]).
+        relay.stage = Stage::Settling;
+        let settle = AnchorSettle {
+            code_hash,
+            poll_hash: relay.poll_hash.clone(),
+            grant: LinkGrant::of(relay),
+            host: relay.offer.installation_id.0,
+        };
+        drop(relays);
+        // Settled in its own task: a caller that goes away (a closed connection drops this
+        // future) must never leave the relay settling, hiding an approved anchor for good.
+        let auth = self.clone();
+        tokio::spawn(async move { auth.link_settle_anchor(settle, now).await })
+            .await
+            .unwrap_or(Err(Error::RemoteUnavailable))
+    }
+
+    /// Approve the request of an anchor that passed the keeper's check, then show the anchor:
+    /// [`Stage::Rejoined`] for a host the server already enrolled, [`Stage::Anchored`] for any
+    /// other, or the request's end when its row went away meanwhile. Returns the approver's
+    /// status.
+    async fn link_settle_anchor(&self, settle: AnchorSettle, now: i64) -> Result<Value> {
+        let AnchorSettle {
+            code_hash,
+            poll_hash,
+            grant,
+            host,
+        } = settle;
+        // Read right before the approval: only this request's own redeem could make a row for
+        // this host, and it needs the approval first. A storage error reads as not enrolled,
+        // which only keeps the relay waiting for a redeem, as for any anchor.
+        let enrolled = self.host_enrolled(&host).await.unwrap_or(false);
+        let approved = self.link_approve(&code_hash, &grant, now).await;
+        let mut relays = self.link_relays.lock().await;
+        let value = relays.0.get_mut(&code_hash).map(|relay| {
+            if relay.stage == Stage::Settling {
+                let settled = match (&approved, enrolled) {
+                    // The request went away meanwhile: the host must not see an anchor it can
+                    // never redeem.
+                    (Err(_), _) => {
+                        relay.answer = None;
+                        Stage::Ended("expired")
+                    }
+                    // The host collects the anchor for the grace, and the approver is done.
+                    (Ok(()), true) => {
+                        relay.expires = now + COMMITTED_GRACE;
+                        relay.released = true;
+                        Stage::Rejoined
+                    }
+                    (Ok(()), false) => Stage::Anchored,
+                };
+                relay.stage = settled;
+            }
+            status(relay)
+        });
+        drop(relays);
         self.join_approval_changes.publish(&poll_hash, None);
         self.join_approval_changes
             .publish(&approver_key(&code_hash), None);
-        Ok(value)
+        approved?;
+        value.ok_or(Error::Denied)
     }
 
     /// Where the approver's request stands. With `wait`, answers when it changes or after at
@@ -582,7 +686,7 @@ impl Auth {
         };
         if matches!(
             first["state"].as_str(),
-            Some("committed" | "anchored" | "ended" | "stale")
+            Some("committed" | "rejoined" | "anchored" | "ended" | "stale")
         ) {
             return Ok(first);
         }
@@ -656,6 +760,8 @@ impl Auth {
             },
             // A host that redeemed has its certificate; nothing is left for it here.
             (Stage::Ended(_) | Stage::Redeemed(_), _) => LinkWait::Ended,
+            // An anchor whose approval is still being written is not shown yet.
+            (Stage::Settling, _) => LinkWait::Pending,
             (_, Some((seq, answer))) if *seq > after => match answer {
                 Answer::Proposal {
                     proposal,
@@ -750,7 +856,8 @@ impl Auth {
         if is_current(relay) {
             match relay.stage {
                 Stage::WaitingHost if relay.sent <= MAX_RESIGNS => relay.stage = Stage::Stale,
-                Stage::WaitingHost | Stage::Anchored => {
+                // A rejoined relay stays released ([`Relay::released`]) as it ends here.
+                Stage::WaitingHost | Stage::Anchored | Stage::Rejoined => {
                     relay.answer = None;
                     relay.stage = Stage::Ended("roster_kept_changing");
                 }
@@ -766,8 +873,16 @@ impl Auth {
     }
 
     /// Attach the host's possession proof to the proposal it answers and hand the change to
-    /// the keeper (§7 step 5). The keeper orders it only on the proposal's parent; a moved
-    /// head makes it stale, and the approver may sign again until the limit.
+    /// the keeper (§7 step 5). The keeper orders it only on the proposal's parent and only for
+    /// this request's offer ([`JoinKeys::order_link_change`]); a moved head makes it stale, and
+    /// the approver may sign again until the limit.
+    ///
+    /// One answer is ordered once. The first proof for it reserves it ([`Stage::Ordering`])
+    /// before the keeper is asked; a second proof for the same answer, sent while the first is
+    /// with the keeper, waits for that outcome and answers with it, so a committed change is
+    /// never reported stale or refused because of a retry (Astra slice c r1 P2).
+    ///
+    /// [`JoinKeys::order_link_change`]: super::join_keys::JoinKeys::order_link_change
     pub(crate) async fn link_subject(
         &self,
         token: &str,
@@ -779,40 +894,70 @@ impl Auth {
         let mut boxed = Box::new([0; SIGNATURE_BYTES]);
         boxed.copy_from_slice(&signature);
         let signature = RawSignature(boxed);
-        let code_hash = self.link_request(&hash(token), now).await?;
-        let keeper = self.join_keeper.get().ok_or(Error::RemoteUnavailable)?;
-        // Take the proposal out under the lock, order it without holding the lock, and record
-        // the outcome only if the relay still holds that same answer.
-        let proposal = {
-            let relays = self.link_relays.lock().await;
-            let relay = relays.0.get(&code_hash).ok_or(Error::Denied)?;
-            match (&relay.stage, &relay.answer) {
+        let poll_hash = hash(token);
+        // Subscribed before the first read, so an outcome recorded right after it still wakes
+        // a proof that waits for it.
+        let mut changes = self.join_approval_changes.subscribe(&poll_hash);
+        let code_hash = self.link_request(&poll_hash, now).await?;
+        // Without a keeper nothing can be ordered, so nothing is reserved.
+        self.join_keeper.get().ok_or(Error::RemoteUnavailable)?;
+        // Take the proposal out and reserve it under the lock, order it without holding the
+        // lock, and record the outcome only if the relay still holds that reservation.
+        let (proposal, offer) = {
+            let mut relays = self.link_relays.lock().await;
+            let relay = relays.0.get_mut(&code_hash).ok_or(Error::Denied)?;
+            let to_order = match (&relay.stage, &relay.answer) {
                 (Stage::WaitingHost, Some((current, Answer::Proposal { proposal, .. })))
                     if *current == seq =>
                 {
-                    proposal.clone()
+                    Some(Proposal::from_bytes(proposal).map_err(|_| Error::Invalid)?)
                 }
-                (Stage::Committed(_) | Stage::Redeemed("committed"), _) => {
-                    return Ok(LinkSubjectReply::Committed);
-                }
-                (Stage::Stale, _) => return Ok(LinkSubjectReply::Stale),
-                _ => return Ok(LinkSubjectReply::Refused),
-            }
+                (Stage::Ordering(current), _) if *current == seq => None,
+                (stage, _) => return Ok(subject_reply(stage)),
+            };
+            let Some(proposal) = to_order else {
+                drop(relays);
+                return self
+                    .link_subject_outcome(&code_hash, seq, &mut changes)
+                    .await;
+            };
+            relay.stage = Stage::Ordering(seq);
+            (proposal, Arc::clone(&relay.offer))
         };
-        let change = Proposal::from_bytes(&proposal)
-            .map_err(|_| Error::Invalid)?
-            .attach_possession(signature);
-        let outcome = keeper.order_link_change(change).await;
+        // Ordered and recorded in its own task: a caller that goes away (a closed connection
+        // drops this future) must never leave the answer reserved, or a change the keeper
+        // committed unrecorded.
+        let auth = self.clone();
+        let order = OrderedProof {
+            code_hash,
+            poll_hash,
+            seq,
+            proposal,
+            signature,
+            offer,
+        };
+        tokio::spawn(async move { auth.link_order_proof(order, now).await })
+            .await
+            .unwrap_or(Err(Error::RemoteUnavailable))
+    }
+
+    /// Order the reserved answer's change with the host's proof and record the outcome in the
+    /// relay, which still holds the reservation unless the request ended meanwhile.
+    async fn link_order_proof(&self, order: OrderedProof, now: i64) -> Result<LinkSubjectReply> {
+        let OrderedProof {
+            code_hash,
+            poll_hash,
+            seq,
+            proposal,
+            signature,
+            offer,
+        } = order;
+        let keeper = self.join_keeper.get().ok_or(Error::RemoteUnavailable)?;
+        let outcome = keeper.order_link_change(proposal, signature, offer).await;
         let mut relays = self.link_relays.lock().await;
         let relay = relays.0.get_mut(&code_hash).ok_or(Error::Denied)?;
-        if relay.stage != Stage::WaitingHost
-            || relay.answer.as_ref().map(|(current, _)| *current) != Some(seq)
-        {
-            return Ok(match relay.stage {
-                Stage::Committed(_) | Stage::Redeemed("committed") => LinkSubjectReply::Committed,
-                Stage::Stale => LinkSubjectReply::Stale,
-                _ => LinkSubjectReply::Refused,
-            });
+        if relay.stage != Stage::Ordering(seq) {
+            return Ok(subject_reply(&relay.stage));
         }
         let reply = match outcome {
             LinkOrder::Committed(change) => {
@@ -842,7 +987,6 @@ impl Auth {
         if reply != LinkSubjectReply::Stale {
             relay.answer = None;
         }
-        let poll_hash = relay.poll_hash.clone();
         let grant = (reply == LinkSubjectReply::Committed).then(|| LinkGrant::of(relay));
         drop(relays);
         // The roster took the change whatever happens to the request row, so both sides are
@@ -855,6 +999,52 @@ impl Auth {
         self.join_approval_changes
             .publish(&approver_key(&code_hash), None);
         approved.map(|()| reply)
+    }
+
+    /// The outcome of the answer numbered `seq` whose change another proof already took to the
+    /// keeper: read once that proof recorded it, waiting at most [`ORDERING_WAIT`]. A proof
+    /// still waiting then reads [`LinkSubjectReply::Stale`], which tells the host to keep
+    /// waiting on `link-wait` (where the commit arrives), never that its request is over.
+    async fn link_subject_outcome(
+        &self,
+        code_hash: &str,
+        seq: u32,
+        changes: &mut super::account_events::AccountSubscription,
+    ) -> Result<LinkSubjectReply> {
+        let settled = tokio::time::timeout(ORDERING_WAIT, async {
+            loop {
+                {
+                    let relays = self.link_relays.lock().await;
+                    let Some(relay) = relays.0.get(code_hash) else {
+                        return Err(Error::Denied);
+                    };
+                    if relay.stage != Stage::Ordering(seq) {
+                        return Ok(subject_reply(&relay.stage));
+                    }
+                }
+                if changes.changed().await.is_err() {
+                    return Ok(LinkSubjectReply::Stale);
+                }
+            }
+        })
+        .await;
+        settled.unwrap_or(Ok(LinkSubjectReply::Stale))
+    }
+
+    /// Whether the server already enrolled the host whose installation ID is `host`: a live
+    /// `remote_hosts` row with that ID. A revoked row never counts: that enrollment is over.
+    /// The ID is the requester's choice, so this alone proves nothing about who asks; it is
+    /// read only for an anchor that the keeper found equal to the host's live record, keys
+    /// included ([`Stage::Rejoined`]). Its redeem can then never succeed, since `ON CONFLICT
+    /// DO NOTHING` keeps the older row and the receipt is issued only for the row this approval
+    /// made, so the relay ends as rejoined at the anchor instead of waiting for a redeem.
+    async fn host_enrolled(&self, host: &[u8; 16]) -> Result<bool> {
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND revoked_at IS NULL)",
+        )
+        .bind(host.as_slice())
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     /// Approve the request row for the person who tapped, with the audit record, once the
@@ -919,6 +1109,25 @@ impl LinkGrant {
             via: relay.via,
         }
     }
+}
+
+/// An anchor being settled ([`Auth::link_settle_anchor`]): the request, the host's wake key,
+/// the approval facts and the host's installation ID.
+struct AnchorSettle {
+    code_hash: String,
+    poll_hash: String,
+    grant: LinkGrant,
+    host: [u8; 16],
+}
+
+/// A host's proof whose answer is reserved for ordering ([`Auth::link_order_proof`]).
+struct OrderedProof {
+    code_hash: String,
+    poll_hash: String,
+    seq: u32,
+    proposal: Proposal,
+    signature: RawSignature,
+    offer: Arc<HostOffer>,
 }
 
 /// Decode the approver's answer: a proposal with `tag_approver`, or `tag_anchor` alone, each

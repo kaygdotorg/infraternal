@@ -306,9 +306,53 @@ pub(super) enum LinkOrder {
 }
 
 impl JoinKeys {
-    /// Order one join-link change (D498 §7 step 5.2). The keeper checks its approver and
-    /// possession proof by its usual rules; a moved head is [`LinkOrder::Stale`].
-    pub(super) async fn order_link_change(&self, change: Delta) -> LinkOrder {
+    /// Order one join-link change (D498 §7 step 5.2): `proposal`, the approver's signed
+    /// proposal for the request whose host offered `offer`, with the host's possession proof
+    /// `subject_sig` attached here.
+    ///
+    /// The server relays a proposal the approver chose, so before ordering it checks, under the
+    /// keeper's lock and at the head the change would build on, that the proposal carries
+    /// exactly this request's offer ([`join_link::check_proposal_for_offer`], the host's own
+    /// step 4.4 check). Without it an approver who also holds a poll token could commit another
+    /// host's change on this request, and this request's row would be approved for it (Astra
+    /// slice c r1 P1). A proposal for any other host is [`LinkOrder::Refused`]. The keeper then
+    /// checks the approver and the possession proof by its usual rules; a moved head is
+    /// [`LinkOrder::Stale`].
+    ///
+    /// [`join_link::check_proposal_for_offer`]: infraternal_roster::join_link::check_proposal_for_offer
+    pub(super) async fn order_link_change(
+        &self,
+        proposal: infraternal_roster::join_link::Proposal,
+        subject_sig: RawSignature,
+        offer: Arc<HostOffer>,
+    ) -> LinkOrder {
+        self.order_with(move |keeper| {
+            let view = keeper.view();
+            // A moved head is stale before it is anything else: the proposal's rules are only
+            // checked on the state it builds on.
+            if proposal.delta().header.parent != view.head() {
+                return Err(LinkOrder::Stale);
+            }
+            infraternal_roster::join_link::check_proposal_for_offer(&view, &proposal, &offer)
+                .map_err(|_| LinkOrder::Refused)?;
+            Ok(proposal.attach_possession(subject_sig))
+        })
+        .await
+    }
+
+    /// Order a whole change with no offer to check, for test fixtures that set up the roster
+    /// (a host to anchor, a removal, new keys) through the same keeper.
+    #[cfg(test)]
+    pub(super) async fn order_fixture_change(&self, change: Delta) -> LinkOrder {
+        self.order_with(move |_| Ok(change)).await
+    }
+
+    /// Take the work permit and the keeper's lock, let `prepare` check what it must and build
+    /// the change (or answer at once), and order it if its parent is still the head.
+    async fn order_with(
+        &self,
+        prepare: impl FnOnce(&Keeper) -> std::result::Result<Delta, LinkOrder> + Send + 'static,
+    ) -> LinkOrder {
         let keeper = self.keeper.clone();
         let Ok(_work) = self.work.clone().try_acquire_owned() else {
             return LinkOrder::Refused;
@@ -316,6 +360,10 @@ impl JoinKeys {
         tokio::task::spawn_blocking(move || {
             let Ok(mut keeper) = keeper.lock() else {
                 return LinkOrder::Refused;
+            };
+            let change = match prepare(&keeper) {
+                Ok(change) => change,
+                Err(answer) => return answer,
             };
             if change.header.parent != keeper.view().head() {
                 return LinkOrder::Stale;

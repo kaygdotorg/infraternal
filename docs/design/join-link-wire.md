@@ -133,7 +133,13 @@ Once every check of step 4 has passed, call `POST /auth/link-subject`:
 - `seq` is the number of the proposal you signed.
 - The server attaches the signature to that proposal and hands the change to
   the keeper. The keeper orders it only while its head is still the proposal's
-  parent.
+  parent, and only when the proposal carries this request's offer exactly
+  (the check the host made in §7 step 4.4). A proposal for another host, or
+  for this installation ID with other keys, is `refused`.
+- One answer is ordered once. A second `link-subject` for the same `seq` while
+  the first is with the keeper waits for that outcome (up to 10 seconds) and
+  gets the same reply. If it is still waiting then, it gets `stale`: keep
+  waiting on `link-wait`, where the commit arrives.
 
 The reply has a `state`:
 
@@ -171,6 +177,34 @@ The relay lives in the server's memory. Once the host redeemed, it keeps only
 the outcome, for the approver's next `link-status` read, and `link-wait`
 answers `ended`. It goes at that read, 600 seconds after the redeem at the
 latest, or sooner when a new tap needs its place.
+
+A host the server already enrolled that asks only to trust the roster again
+re-joins without a redeem. The approver answers with an anchor, and the
+server's check at the keeper's head proves the offer equals the host's live
+record, keys included. The server's own row for that installation ID must be
+live too: a revoked enrollment is over. The redeem only issues a receipt for
+a row the approval itself made, so it would always be refused, and the host
+keeps the certificate it has. The request ends as `rejoined` once the anchor's
+approval is written.
+
+- `link-wait` answers `anchor`, and the checkpoint at its pin is served, for
+  the 600 seconds after the anchor, past the request's own 10 minutes if need
+  be. At 600 seconds it is `401`.
+- The approver reads `rejoined` on every `link-status` until then.
+- A rejoined request holds none of its approver's 8 places, even if it ends
+  sooner.
+- The 600 seconds are the longest the relay keeps the anchor, not a promise.
+  If the roster moves past the anchor's checkpoint before the host fetches it,
+  the request ends with `roster_kept_changing`, as any anchor does (§3).
+
+A change never rejoins. The installation ID is the requester's choice, and a
+change always adds a record or gives the host new keys, so it never proves
+the old enrollment. A change for an ID the server already knows reads
+`committed` and waits for a redeem like any other.
+
+Until an anchor's approval is written, neither side sees it: the approver
+reads `approved` and the host `pending`. If the approval fails (the request
+went away), the request ends instead.
 If the server restarts mid-join, `link-wait` answers `pending` until the
 approver taps again, or `401` once the request has expired. The host then
 starts a new request with a new `s`.
@@ -178,7 +212,8 @@ starts a new request with a new `s`.
 ## 6. After `committed` or `anchor`
 
 - Once the host has accepted a commit, or an anchor that passed §7 recovery
-  step 3, it calls today's `POST /auth/device-redeem` once. It may send
+  step 3, it calls today's `POST /auth/device-redeem` once. A host that is
+  already enrolled pins and stops instead (§5, `rejoined`). It may send
   `Prefer: wait=10` as it does today. The request row is approved by then, so
   the redeem returns the certificate exactly as before.
 - If the host refused the answer, it doesn't redeem. It keeps waiting, or it
@@ -189,22 +224,23 @@ starts a new request with a new `s`.
 
 The approver's calls need a signed-in session. A host never makes them.
 
-Who sends answers (web never, kayg 2026-12-11 18:20; it tightens B+C):
+Who sends answers (D533, which amends kayg's 2026-12-11 "web never" for this
+one action):
 
 - Every answer, a `proposal` (adds a host or gives it new keys) or an `anchor`
-  (a host already live asks to trust the roster again), comes only from the
+  (a host already live asks to trust the roster again), comes from the
   infraternal app, the CLI or the browser extension on one of the person's
-  devices.
-- The web page never answers. It opens the link, checks `tag_machine`, shows
-  the request ("Add", "New keys for" or "Reconnect" the host), says where to
-  approve it, and sends nothing. The host keeps waiting.
-- The calls below are the same for every approver; only native ones make them.
+  devices, or, for now, from the web app. The web app signs with the admin
+  key it already holds from setup, and checks the signed checkpoint itself
+  (`TabSigner.answer_join`, D534). The extension takes this over once it can
+  hold an admin key.
+- The calls below are the same for every approver.
 
 | Call | What it does |
 |---|---|
 | `device-approve-start` / `-finish` | The passkey tap. For a host it binds the person to the request. |
 | `link-propose` | The approver sends its answer. |
-| `link-status` | The approver follows the answer, with `Prefer: wait=10`. After the host redeemed, the first read still says `committed` (or `anchored`); the next is a `401`. |
+| `link-status` | The approver follows the answer, with `Prefer: wait=10`. After the host redeemed, the first read still says `committed` (or `anchored`); the next is a `401`. For an enrolled host's anchor it says `rejoined`, which is done: that host never redeems (§5). |
 
 The server holds at most 64 requests a person tapped at one time, and at most
 8 for one person. A tap past either cap gets `429`.
