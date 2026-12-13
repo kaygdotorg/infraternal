@@ -560,6 +560,8 @@ fn a_foreign_agent_folder_is_set_aside_only_by_its_own_command() {
     assert!(agent.join("node-identity").exists());
     assert!(!join.join("retired-1").exists());
     machine.service_stopped();
+    // A folder others may read but not change is accepted, and is made root-only once moved.
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o750)).unwrap();
     TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
     assert_eq!(
         up_with_flags(&listener, &server, setting_aside()),
@@ -567,6 +569,7 @@ fn a_foreign_agent_folder_is_set_aside_only_by_its_own_command() {
     );
     assert!(!agent.exists());
     assert!(root_only(&join.join("retired-1")));
+    assert!(root_only(&join.join("retired-1/agent")));
     assert!(join.join("retired-1/agent/node-identity").exists());
 }
 
