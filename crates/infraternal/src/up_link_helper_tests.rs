@@ -288,8 +288,16 @@ fn frames_are_bounded_and_exact() {
     trailing.push(0);
     assert!(split(&trailing, [1, 2]).is_err(), "trailing bytes");
     assert_eq!(
-        parse_start(&start_payload(true, "a")).unwrap(),
-        (true, "a".to_owned())
+        parse_start(&start_payload(true, true, "a")).unwrap(),
+        Start {
+            rejoin: true,
+            abort: true,
+            name: "a".to_owned(),
+        }
     );
-    assert!(parse_start(&[2, b'a']).is_err(), "an unknown flag");
+    assert!(
+        parse_start(&start_payload(false, true, "a")).is_err(),
+        "--abort without --rejoin"
+    );
+    assert!(parse_start(&[4, b'a']).is_err(), "an unknown flag");
 }
