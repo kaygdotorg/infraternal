@@ -392,7 +392,13 @@ impl Install {
     }
 
     /// Publish the binary and links, start the `LaunchDaemon`, and commit once launchd runs it.
-    pub(super) fn activate(mut self, source: &Path, host: uuid::Uuid) -> io::Result<()> {
+    ///
+    /// It borrows the install rather than consuming it: after a failed start the rollback runs
+    /// only when the caller drops the install, so the caller can first move back what it put
+    /// into the agent's folder. A join link's key does this (`up_link_helper::activate_settled`,
+    /// #801 L1, #876); a consumed install would remove the folder, and the key in it, before
+    /// the caller could act.
+    pub(super) fn activate(&mut self, source: &Path, host: uuid::Uuid) -> io::Result<()> {
         #[cfg(feature = "desktop")]
         let artifacts = desktop_artifacts(source)?;
         self.check_interruption()?;

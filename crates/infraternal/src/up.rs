@@ -1473,11 +1473,10 @@ fn install_handoff(
                     eprintln!("{error}");
                     Failure::HostFirewall
                 })?;
+            let mut install = install;
             // The Linux installer copies the binary while the server issues the
             // certificate: neither needs the other, and each takes a large part of
             // the time between the approval and the service start (#580).
-            #[cfg(target_os = "linux")]
-            let mut install = install;
             #[cfg(target_os = "linux")]
             let copy = {
                 let pending = install
