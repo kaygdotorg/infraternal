@@ -1712,7 +1712,18 @@ impl Install {
             }
         }
         if self.registered {
-            let _ = run_systemctl(&self.systemctl, &["daemon-reload"], None);
+            // The manager must read the files just put back before anything is restarted or
+            // the records go: a manager still holding `up`'s units would run them. So a
+            // failed reload keeps the journal and starts nothing, and the next `up` finishes
+            // this rollback from the journal (#801 L1).
+            if let Err(error) = run_systemctl(&self.systemctl, &["daemon-reload"], None) {
+                eprintln!(
+                    "infraternal up: up put the files it had written back as they were, but the service manager didn't reload them, so up kept its records and started nothing. Run sudo systemctl daemon-reload, then run the same infraternal up command again: it finishes putting things back, then goes on."
+                );
+                return Err(io::Error::other(format!(
+                    "The service manager didn't reload after the rollback: {error}"
+                )));
+            }
         }
         if self.registered && !self.replaced.is_empty() {
             // The restored unit runs as root: restart it only when the manager, just
@@ -2544,6 +2555,69 @@ done
         assert!(fixture.0.join(journal::NAME).exists(), "the journal went");
 
         fs::write(tools.join("drop-ins"), "as 0\n").unwrap();
+        drop(Install::begin(&fixture.0, owner, &systemctl).unwrap());
+        TEST_BUSCTL.set(None);
+        let calls = fs::read_to_string(tools.join("calls")).unwrap();
+        assert!(
+            calls.contains(&format!("restart {HOST_FIREWALL_SERVICE}")),
+            "{calls}"
+        );
+        assert_eq!(fs::read(&unit_path).unwrap(), HAND_UNIT);
+    }
+
+    /// A rollback whose service manager reload fails stops there (#801 L1): the journal
+    /// stays, the hand-written firewall unit that was put back isn't restarted, though every
+    /// other answer of the manager is fine and the unit would be proven. Once the reload
+    /// works, the next install's recovery reloads, restarts the unit and finishes.
+    #[cfg(feature = "plugin-mesh")]
+    #[test]
+    fn a_failed_reload_keeps_the_journal_and_restarts_nothing() {
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        let owner = nix::unistd::geteuid().as_raw();
+        let unit_path = fixture
+            .0
+            .join("etc/systemd/system/infraternal-firewall.service");
+        fs::create_dir_all(unit_path.parent().unwrap()).unwrap();
+        fs::write(&unit_path, HAND_UNIT).unwrap();
+        let tools = fixture.0.join("tools");
+        let (systemctl, busctl) = manager_stand_ins(&tools);
+        // The same stand-in, except that a reload fails while `tools/reload-fails` is there.
+        let failing = tools.join("reload-fails");
+        crate::test_executable::write(
+            &systemctl,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$1\" in daemon-reload) [ ! -e '{}' ] ;; stop|restart) exit 0 ;; *) exit 1 ;; esac\n",
+                tools.join("calls").display(),
+                failing.display()
+            ),
+            0o700,
+        );
+        TEST_BUSCTL.set(Some(busctl));
+        let policy = Policy {
+            admin_rules: vec!["wt0,10.69.69.0/24,tcp,22".parse().expect("valid SSH rule")],
+            ..Policy::default()
+        };
+        let mut install = Install::begin(&fixture.0, owner, &systemctl)
+            .unwrap()
+            .with_host_firewall_policy(policy)
+            .unwrap();
+        install.journal.register().unwrap();
+        install.registered = true;
+        install.install_host_firewall().unwrap();
+        fs::write(&failing, "").unwrap();
+        let refused = install.rollback().unwrap_err().to_string();
+        assert!(refused.contains("didn't reload"), "{refused}");
+        let calls = fs::read_to_string(tools.join("calls")).unwrap();
+        assert!(calls.contains("daemon-reload"), "{calls}");
+        assert!(!calls.contains("restart"), "{calls}");
+        assert_eq!(fs::read(&unit_path).unwrap(), HAND_UNIT);
+        assert!(fixture.0.join(journal::NAME).exists(), "the journal went");
+        drop(install);
+        let calls = fs::read_to_string(tools.join("calls")).unwrap();
+        assert!(!calls.contains("restart"), "{calls}");
+        assert!(fixture.0.join(journal::NAME).exists(), "the journal went");
+
+        fs::remove_file(&failing).unwrap();
         drop(Install::begin(&fixture.0, owner, &systemctl).unwrap());
         TEST_BUSCTL.set(None);
         let calls = fs::read_to_string(tools.join("calls")).unwrap();

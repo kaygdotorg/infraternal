@@ -3460,11 +3460,13 @@ mod tests {
             fs::write(&source, b"binary").unwrap();
             let systemctl = temporary.0.join("systemctl");
             let reached = temporary.0.join("activation-reached");
+            // Activation's reload fails once the alias is there; the rollback's reload after
+            // it works, as a rollback needs before it can finish (#801 L1).
             fs::write(
                 &systemctl,
                 format!(
-                    "#!/bin/sh\n[ \"$1\" != stop ] || exit 0\n[ -e '{}' ] || [ -L '{}' ] || exit 2\nprintf reached > '{}'\nexit 1\n",
-                    alias.display(), alias.display(), reached.display()
+                    "#!/bin/sh\n[ \"$1\" != stop ] || exit 0\nif [ \"$1\" = daemon-reload ] && [ -e '{}' ]; then exit 0; fi\n[ -e '{}' ] || [ -L '{}' ] || exit 2\nprintf reached > '{}'\nexit 1\n",
+                    reached.display(), alias.display(), alias.display(), reached.display()
                 ),
             )
             .unwrap();
