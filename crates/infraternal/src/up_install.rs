@@ -515,6 +515,10 @@ fn check_preflight(
             ));
         }
     }
+
+    if legacy_sessions(root, owner)? {
+        return Err(refused(LEGACY_SHELL));
+    }
     let link = root.join(PATH_BINARY.trim_start_matches('/'));
     if let Some(metadata) = remaining(&link, recovery)?
         && !known_path_link(root, &link, &metadata, owner)?
@@ -616,11 +620,120 @@ pub(super) fn place_release_image(root: &Path) {
     fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// Allow a shared base with protected server state and its separate firewall policy.
+/// What `up` says while an earlier install's shell still holds a socket in the runtime the
+/// agent is about to own.
+const LEGACY_SHELL: &str = "A shell from an earlier infraternal install is still running on this device; its socket is in /run/infraternal/sessions. End it first (see the release notes), then run this command again.";
+
+/// Whether `/run/infraternal/sessions` under `root` holds any entry.
+///
+/// A server from before #892 ran with `KillMode=process`, so stopping it leaves its shells, and
+/// their sockets, alive in the runtime this install's agent takes over
+/// (docs/design/server-own-device.md §4.2, §5.2 step 4). Any entry refuses; `up` never ends
+/// someone else's shell. The ordinary-user pass may be unable to list the folder; the
+/// privileged pass always can, and decides.
+fn legacy_sessions(root: &Path, owner: u32) -> io::Result<bool> {
+    match fs::read_dir(root.join("run/infraternal/sessions")) {
+        Ok(mut entries) => Ok(entries.next().transpose()?.is_some()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied
+                && nix::unistd::geteuid().as_raw() != owner =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The accounts that may own entries in the shared base: root, and the system server's account
+/// when it exists.
+#[derive(Clone, Copy, Debug)]
+struct BaseOwners {
+    /// The installing owner, root in production.
+    root: u32,
+    /// The `infraternal-server` account's `(uid, gid)`, or `None` when it does not exist.
+    server: Option<(u32, u32)>,
+}
+
+impl BaseOwners {
+    /// Look the server account up; it is never created here. A failed lookup counts as no
+    /// account, which refuses any entry that needs it.
+    fn lookup(root: u32) -> Self {
+        let server =
+            nix::unistd::User::from_name(infraternal_plugin_api::system_account::SERVER_ACCOUNT)
+                .ok()
+                .flatten()
+                .map(|user| (user.uid.as_raw(), user.gid.as_raw()));
+        Self { root, server }
+    }
+}
+
+/// What kind of filesystem entry a base entry is, read without following links.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryKind {
+    /// A real directory.
+    Directory,
+    /// A regular file.
+    File,
+    /// Anything else, a symlink included.
+    Other,
+}
+
+/// Whether one entry of `/var/lib/infraternal` may sit beside the agent's install.
+///
+/// The list is exactly what a system server and a pending join leave there
+/// (docs/operations/deploy.md "Folders and modes", docs/design/server-own-device.md §4.2):
+/// - `server/`: the server's data, a directory owned by root or the server account, with no
+///   group or other bits;
+/// - `releases/`: root's release folder, a root directory nobody else may write;
+/// - `tls/`: root's copies of the HTTPS files, a root directory in the server's group that the
+///   group may read and enter, nobody else;
+/// - `host-firewall-server.json`: the server's firewall policy, a private root file;
+/// - `join/`: a pending join link's key (`up_link_helper.rs`), a private root directory. The
+///   installer moves its identity in; it never fixes one.
+///
+/// Anything else, and any other owner, group or mode, refuses the install.
+fn base_entry_allowed(
+    name: &[u8],
+    kind: EntryKind,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    owners: BaseOwners,
+) -> bool {
+    // No group or other permission bits: the low six mode bits are all clear.
+    let private = mode.trailing_zeros() >= 6;
+    let root = uid == owners.root;
+    match (name, kind) {
+        (b"server", EntryKind::Directory) => {
+            private && (root || owners.server.is_some_and(|(server, _)| uid == server))
+        }
+        (b"join", EntryKind::Directory) | (b"host-firewall-server.json", EntryKind::File) => {
+            private && root
+        }
+        (b"releases", EntryKind::Directory) => root && mode & 0o022 == 0,
+        (b"tls", EntryKind::Directory) => {
+            root && mode & 0o027 == 0 && owners.server.is_some_and(|(_, group)| gid == group)
+        }
+        _ => false,
+    }
+}
+
+/// Allow a shared base that holds only a system server's entries and a pending join.
 fn shared_base(
     root: &Path,
     base: &Path,
     owner: u32,
+    recovery: &journal::Snapshot,
+) -> io::Result<bool> {
+    shared_base_with(root, base, BaseOwners::lookup(owner), recovery)
+}
+
+/// [`shared_base`] with the owners given, so tests can name a server account.
+fn shared_base_with(
+    root: &Path,
+    base: &Path,
+    owners: BaseOwners,
     recovery: &journal::Snapshot,
 ) -> io::Result<bool> {
     let entries = match fs::read_dir(base) {
@@ -629,7 +742,7 @@ fn shared_base(
         // must still enumerate it before making any changes.
         Err(error)
             if error.kind() == io::ErrorKind::PermissionDenied
-                && nix::unistd::geteuid().as_raw() != owner =>
+                && nix::unistd::geteuid().as_raw() != owners.root =>
         {
             return Ok(true);
         }
@@ -641,15 +754,21 @@ fn shared_base(
             continue;
         }
         let metadata = fs::symlink_metadata(entry.path())?;
-        // `join` is a pending join link's key, waiting for this install (up_link_helper.rs):
-        // a real folder (`symlink_metadata` never follows a link), private to the owner like
-        // the server's entries. The installer moves its identity in; it never fixes one.
-        let server_entry = match entry.file_name().as_encoded_bytes() {
-            b"server" | b"join" => metadata.is_dir(),
-            b"host-firewall-server.json" => metadata.is_file(),
-            _ => false,
+        let kind = if metadata.is_dir() {
+            EntryKind::Directory
+        } else if metadata.is_file() {
+            EntryKind::File
+        } else {
+            EntryKind::Other
         };
-        if !server_entry || metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
+        if !base_entry_allowed(
+            entry.file_name().as_encoded_bytes(),
+            kind,
+            metadata.uid(),
+            metadata.gid(),
+            metadata.mode(),
+            owners,
+        ) {
             return Ok(false);
         }
     }
@@ -700,6 +819,11 @@ fn preflight_accepts_protected_server_child_but_refuses_data_alias() {
     std::os::unix::fs::symlink(&server, shared.join("agent")).unwrap();
     assert!(preflight(&fixture.0, owner).is_err());
 }
+
+/// `up` beside a system server: the shared base entries and the release helper's CLI link.
+#[cfg(test)]
+#[path = "up_install_server_tests.rs"]
+mod server_tests;
 
 /// Hide only an exact pending inode from the hypothetical post-recovery filesystem.
 fn remaining(path: &Path, recovery: &journal::Snapshot) -> io::Result<Option<fs::Metadata>> {

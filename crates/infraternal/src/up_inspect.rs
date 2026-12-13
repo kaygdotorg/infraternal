@@ -397,16 +397,19 @@ fn running_conflict(process: &Path, arguments: &[u8]) -> io::Result<()> {
                     process_named(process)
                 )));
             }
-            if role == Some(b"agent")
-                && effective_uid(process)? == 0
-                && (option(&words[1..], b"--fd").is_none()
-                    || (option(&words[1..], b"--state").is_none()
-                        && shares_machine_runtime(process)?))
-            {
-                return Err(refused(format!(
-                    "A root infraternal agent is already running as {}. Only one can own this device's runtime state and mesh, so up can't install beside it. {OTHER_SOFTWARE}",
-                    process_named(process)
-                )));
+            if role == Some(b"agent") && effective_uid(process)? == 0 {
+                if option(&words[1..], b"--fd").is_none() {
+                    return Err(refused(format!(
+                        "A root infraternal agent is already running as {}. Only one can own this device's runtime state and mesh, so up can't install beside it. {OTHER_SOFTWARE}",
+                        process_named(process)
+                    )));
+                }
+                // `--fd` is a server's own node (K1). Running as root and sharing the machine
+                // runtime means a server from before #892: it is reinstalled fresh, never
+                // migrated (docs/design/server-own-device.md §4.3, §6.3).
+                if option(&words[1..], b"--state").is_none() && shares_machine_runtime(process)? {
+                    return Err(refused(ROOT_SERVER));
+                }
             }
             Ok(())
         }
@@ -971,11 +974,18 @@ fn check_product_service(
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
         format!(
-            "Server service {} may use the system runtime or host mesh. Run it under a non-root account or give it private runtime and network namespaces before retrying infraternal up.",
+            "Server service {} may use the system runtime or host mesh. {ROOT_SERVER}",
             shown(&unit.to_string_lossy())
         ),
     ))
 }
+
+/// What `up` says when it finds an infraternal server running, or installed to run, as root
+/// beside it (docs/design/server-own-device.md r6 §6.3). Such a server predates #892, which
+/// ships no migration, and this release supports only a fresh OS for it (§5). So the text
+/// points to the release steps, which save Secrets first, and names no command that moves or
+/// deletes data: a shortcut here would skip that step (Astra r5 P2-8).
+const ROOT_SERVER: &str = "This computer runs an older infraternal server as root. This version can't be installed beside it. Follow this version's release steps to save your data and set this computer up fresh.";
 
 /// The account a helper unit of the unprivileged system server runs as (D436, #892).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1725,13 +1735,10 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
         let embedded = proc.join("103");
         fs::write(embedded.join("status"), b"Uid:\t0\t0\t0\t0\n").unwrap();
         std::os::unix::fs::symlink("/", embedded.join("root")).unwrap();
-        // Named with its process, with no command (orch on r13c).
-        let text = processes(&proc, &recovery).unwrap_err().to_string();
-        assert!(
-            text.contains("A root infraternal agent is already running as process 103"),
-            "{text}"
+        assert_eq!(
+            processes(&proc, &recovery).unwrap_err().to_string(),
+            ROOT_SERVER
         );
-        assert_no_command(&text);
         fs::remove_file(embedded.join("root")).unwrap();
         let private = fixture.0.join("private-root");
         fs::create_dir_all(private.join("run/infraternal")).unwrap();
@@ -1849,6 +1856,49 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
             "{text}"
         );
         assert_no_command(&text);
+    }
+
+    /// The server's own node after #892 (`agent --fd` with its own `--state`, running as the
+    /// server account) is no reason to refuse `up` beside it; a root one is, with the fresh
+    /// install as the next step (docs/design/server-own-device.md §4.2, §6.3).
+    #[test]
+    fn an_unprivileged_server_node_allows_up_and_a_root_one_names_the_fresh_install() {
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        let proc = fixture.0.join("proc");
+        let process = proc.join("201");
+        fs::create_dir_all(&process).unwrap();
+        std::os::unix::fs::symlink("/proc/self/exe", process.join("exe")).unwrap();
+        std::os::unix::fs::symlink(&fixture.0, process.join("cwd")).unwrap();
+        std::os::unix::fs::symlink("/", process.join("root")).unwrap();
+        fs::write(
+            process.join("cmdline"),
+            b"infraternal\0agent\0--fd\x003\0--state\0/var/lib/infraternal/server/sessions\0",
+        )
+        .unwrap();
+        fs::write(
+            process.join("status"),
+            b"Uid:\t60514\t60514\t60514\t60514\n",
+        )
+        .unwrap();
+        let recovery = super::super::journal::Snapshot::default();
+        processes(&proc, &recovery).unwrap();
+
+        fs::write(process.join("cmdline"), b"infraternal\0agent\0--fd\x003\0").unwrap();
+        fs::write(process.join("status"), b"Uid:\t0\t0\t0\t0\n").unwrap();
+        assert_eq!(
+            processes(&proc, &recovery).unwrap_err().to_string(),
+            ROOT_SERVER
+        );
+    }
+
+    /// The root-server refusal points to the release steps and hands no command that moves,
+    /// deletes or reinstalls anything (own-device paper r6 §6.3, Astra r5 P2-8).
+    #[test]
+    fn the_root_server_refusal_names_no_destructive_command() {
+        assert!(ROOT_SERVER.contains("release steps"));
+        for word in ["sudo", " mv", " rm", "init", "move", "delete", "aside"] {
+            assert!(!ROOT_SERVER.contains(word), "{word}");
+        }
     }
 
     /// A live relative path can alias the system state through a symlink.
