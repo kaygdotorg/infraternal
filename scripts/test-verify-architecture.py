@@ -609,6 +609,8 @@ def test_row_pool():
             cwd=ROOT, capture_output=True, text=True, env=env, timeout=120,
         )
         assert result.returncode == 124, result.stdout + result.stderr
+        # Check for the section first, so a run without it shows the output it did print (#960).
+        assert "Slow tests with no result:" in result.stdout, result.stdout + result.stderr
         unfinished = result.stdout.split("Slow tests with no result:", 1)[1]
         assert "s::stuck" in unfinished and "s::done" not in unfinished, result.stdout
         assert "stopped by the test row's hang bound" in result.stdout, result.stdout
