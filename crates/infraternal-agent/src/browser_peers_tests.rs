@@ -337,6 +337,24 @@ fn identity_key_is_private_stable_and_refused_when_readable() {
     assert!(load_or_create_identity(&directory, installation).is_err());
 }
 
+/// A FIFO at the key's name is refused at once by both readers, the agent's load and `up`'s
+/// installation read, instead of blocking until something writes to it (Astra #901 r13).
+#[test]
+fn a_fifo_at_the_identity_key_is_refused_without_blocking() {
+    let scratch = Scratch::new();
+    let directory = scratch.0.join(IDENTITY_DIRECTORY);
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    nix::unistd::mkfifo(
+        &directory.join(IDENTITY_FILE),
+        nix::sys::stat::Mode::from_bits_truncate(0o600),
+    )
+    .unwrap();
+    assert!(load_or_create_identity(&directory, Uuid::new_v4()).is_err());
+    let error = stored_installation(&scratch.0).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+}
+
 /// The key survives what a reboot does to the agent: the process starts again and the runtime
 /// folder is emptied. It lives in the data folder, so the same key comes back (#801 U5).
 #[test]

@@ -1134,7 +1134,9 @@ pub fn stored_installation(data: &Path) -> io::Result<Option<Uuid>> {
     let path = data.join(IDENTITY_DIRECTORY).join(IDENTITY_FILE);
     let mut file = match OpenOptions::new()
         .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW)
+        // Nonblocking, so a FIFO at the name is opened, refused as not a key file, and never
+        // waited on (Astra #901 r13).
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(&path)
     {
         Ok(file) => file,
@@ -1211,7 +1213,9 @@ fn load_or_create_identity(directory: &Path, installation: Uuid) -> io::Result<S
     let path = directory.join(IDENTITY_FILE);
     match OpenOptions::new()
         .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW)
+        // Nonblocking, so a FIFO at the name is opened, refused as not a key file, and never
+        // waited on (Astra #901 r13).
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(&path)
     {
         Ok(mut file) => {

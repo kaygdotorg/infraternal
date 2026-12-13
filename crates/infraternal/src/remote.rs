@@ -548,7 +548,9 @@ fn read_pending_key(data: &Path) -> io::Result<Option<PKey<openssl::pkey::Privat
     };
     let file = match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW)
+        // Nonblocking, so a FIFO at the name is opened, refused as not a file, and never
+        // waited on (Astra #901 r13).
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(data.join(PENDING_JOIN_KEY))
     {
         Ok(file) => file,
@@ -1259,7 +1261,9 @@ fn load_snapshot(data: &Path) -> io::Result<(StoredIdentity, Snapshot)> {
     };
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW)
+        // Nonblocking, so a FIFO at the name is opened, refused as not a file, and never
+        // waited on (Astra #901 r13).
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(data.join("identity.json"))?;
     let metadata = file.metadata()?;
     if !metadata.is_file()
