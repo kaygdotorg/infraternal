@@ -8239,3 +8239,36 @@ access (#341 B19).
      - **Still open.** Whether a Mac without a Secure Enclave keeps the
        key in the Keychain (D506's A3) or in a file, and whether a file
        key gets an optional passphrase.
+
+522. **Removing a device that is online uninstalls its infraternal agent;
+     an offline device is just removed (owner, 2026-12-13 09:53 IST,
+     #965):** asked whether removing a device should also uninstall the
+     infraternal agent on it, kayg said "i mean if the device is online,
+     the agent should uninstall itself / if it isn't then the device just
+     gets removed, the agent stays".
+     - **Online.** The infraternal agent uninstalls itself once it sees
+       its own removal in the signed roster. Nothing else triggers it: an
+       unsigned server message never does.
+     - **Offline.** The device is removed and revoked; its infraternal
+       agent stays installed and can reach nothing.
+     - **Still open.** Whether a device removed while offline uninstalls
+       itself when it later comes back and sees its signed removal, and
+       whether the browser's roster signer may open for a removal (it is
+       limited to setup, adding a device and approvals today).
+
+523. **libcrux verifies ML-DSA everywhere, and our Rust crate signs on
+     the Mac and iPhone (owner, 2026-12-13 10:33 IST, #931; under
+     D434):** shown measured verify times on aarch64 (libcrux 41 µs and
+     +157 KiB, aws-lc-rs 19 µs and +4.5 KiB but not in the browser,
+     RustCrypto 23–54 µs, fips204 64–77 µs), kayg said "agreed" to
+     libcrux on the server and devices. Shown Mac sign times (the Rust
+     libcrux crate 191 µs, aws-lc 56 µs), kayg said "agreed" to keeping
+     the Rust crate as the Apple signer.
+     - **One verifier.** The server, every device and the browser verify
+       ML-DSA signatures with libcrux, so all of them accept exactly the
+       same signatures.
+     - **Apple signer.** The Mac and iPhone apps sign with the same Rust
+       crate. Whether the Secure Enclave holds the post-quantum half is a
+       separate open question.
+     - **Rejected.** aws-lc-rs on the server (faster, but a second
+       verifier that the browser cannot run); RustCrypto and fips204.
