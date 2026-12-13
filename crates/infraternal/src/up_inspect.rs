@@ -1725,12 +1725,13 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
         let embedded = proc.join("103");
         fs::write(embedded.join("status"), b"Uid:\t0\t0\t0\t0\n").unwrap();
         std::os::unix::fs::symlink("/", embedded.join("root")).unwrap();
+        // Named with its process, with no command (orch on r13c).
+        let text = processes(&proc, &recovery).unwrap_err().to_string();
         assert!(
-            processes(&proc, &recovery)
-                .unwrap_err()
-                .to_string()
-                .contains("host runtime")
+            text.contains("A root infraternal agent is already running as process 103"),
+            "{text}"
         );
+        assert_no_command(&text);
         fs::remove_file(embedded.join("root")).unwrap();
         let private = fixture.0.join("private-root");
         fs::create_dir_all(private.join("run/infraternal")).unwrap();
