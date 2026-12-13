@@ -629,6 +629,7 @@ fn check_admins_remain(state: &RosterState, removing: usize) -> Result<(), Roste
 }
 
 /// Check a machine about to be admitted, by an admin or a setup claim.
+/// Its mesh addresses, when it has any, must not be held by a live device.
 pub(crate) fn check_new_machine(
     state: &RosterState,
     record: &MachineRecord,
@@ -653,6 +654,11 @@ pub(crate) fn check_new_machine(
         && (state.by_wireguard.contains_key(wg) || state.retired_wireguard.contains(wg))
     {
         return Err(RosterError::Refused("WireGuard key is in use or retired"));
+    }
+    if state.mesh_address_in_use(record.mesh_v4.as_ref(), record.mesh_v6.as_ref()) {
+        return Err(RosterError::Refused(
+            "mesh address is held by another device",
+        ));
     }
     if state.machines.len() >= limits::MAX_MACHINES {
         return Err(RosterError::OverLimit("hosts"));
@@ -1179,6 +1185,61 @@ mod tests {
         ));
         retire_machine(&mut state, &record.installation_id);
         state.check_invariants().unwrap();
+    }
+
+    /// A mesh address is held by one live device at a time: an add that
+    /// repeats a live device's IPv4 or IPv6 address is refused, a fresh
+    /// address or none at all passes, a removed device's address is free
+    /// again, and a state with a shared address fails its invariants.
+    #[test]
+    fn a_live_mesh_address_is_never_given_twice() {
+        let (mut state, mut held) = state_with_machine();
+        Arc::make_mut(state.machines.get_mut(&held.installation_id).unwrap()).mesh_v4 =
+            Some([100, 64, 0, 2]);
+        Arc::make_mut(state.machines.get_mut(&held.installation_id).unwrap()).mesh_v6 =
+            Some([0xfd; 16]);
+        held = state.machine(&held.installation_id).unwrap().clone();
+        state.check_invariants().unwrap();
+
+        let with = |v4: Option<[u8; 4]>, v6: Option<[u8; 16]>| {
+            let mut record = machine(fresh_key());
+            record.mesh_v4 = v4;
+            record.mesh_v6 = v6;
+            Operation::AddMachine(record)
+        };
+        let refused = Err(RosterError::Refused(
+            "mesh address is held by another device",
+        ));
+        assert_eq!(
+            check_operation(&state, &with(held.mesh_v4, None), None),
+            refused
+        );
+        assert_eq!(
+            check_operation(&state, &with(None, held.mesh_v6), None),
+            refused
+        );
+        assert_eq!(
+            check_operation(&state, &with(Some([100, 64, 0, 3]), held.mesh_v6), None),
+            refused
+        );
+        assert!(
+            check_operation(&state, &with(Some([100, 64, 0, 3]), Some([0xfe; 16])), None).is_ok()
+        );
+        assert!(check_operation(&state, &with(None, None), None).is_ok());
+
+        let mut twin = machine(fresh_key());
+        twin.mesh_v4 = held.mesh_v4;
+        let mut shared = state.clone();
+        shared.insert_machine(twin);
+        assert_eq!(
+            shared.check_invariants(),
+            Err(RosterError::Refused(
+                "two live machines share a mesh address"
+            ))
+        );
+
+        retire_machine(&mut state, &held.installation_id);
+        assert!(check_operation(&state, &with(held.mesh_v4, held.mesh_v6), None).is_ok());
     }
 
     /// F8 for key replacements: the old keys take a retirement entry, so at

@@ -18,6 +18,8 @@
 //!   with `WireGuard` keys;
 //! - every `WireGuard` key belongs to at most one live machine, never to a
 //!   retired one or to a replaced host key;
+//! - every mesh IPv4 and IPv6 address belongs to at most one live machine
+//!   (a removed machine's address may be given out again);
 //! - no key is retired twice, and replaced keys name a live or retired host;
 //! - each person's approved host changes stay within
 //!   [`crate::limits::MAX_PERSON_HOST_CHANGES`];
@@ -315,6 +317,21 @@ impl RosterState {
             || self.admins.values().any(|a| shares(&a.key))
             || self.people.iter().any(|p| shares(&p.key))
             || self.delegations.values().any(|d| shares(&d.key))
+    }
+
+    /// True when a live machine already holds `v4` or `v6`. A `None` half
+    /// matches nothing. Mesh addresses must be unique among live machines,
+    /// or two devices would answer for one address and a peer could not
+    /// tell them apart. This is a scan over live machines, run only when a
+    /// machine is added: at the machine limit it compares about 16,000
+    /// short arrays, so it needs no index of its own.
+    pub(crate) fn mesh_address_in_use(&self, v4: Option<&[u8; 4]>, v6: Option<&[u8; 16]>) -> bool {
+        if v4.is_none() && v6.is_none() {
+            return false;
+        }
+        self.machines.values().any(|m| {
+            (v4.is_some() && m.mesh_v4.as_ref() == v4) || (v6.is_some() && m.mesh_v6.as_ref() == v6)
+        })
     }
 
     /// Move a removed admin, person or delegation key to the retired list, so
@@ -781,6 +798,17 @@ impl RosterState {
             return Err(RosterError::Refused(
                 "a live machine uses a retired WireGuard key",
             ));
+        }
+        let mut v4s = HashSet::new();
+        let mut v6s = HashSet::new();
+        for m in self.machines.values() {
+            if m.mesh_v4.is_some_and(|a| !v4s.insert(a))
+                || m.mesh_v6.is_some_and(|a| !v6s.insert(a))
+            {
+                return Err(RosterError::Refused(
+                    "two live machines share a mesh address",
+                ));
+            }
         }
         if self.admins.keys().any(|a| self.retired_admins.contains(a)) {
             return Err(RosterError::Refused("a live admin key is retired"));

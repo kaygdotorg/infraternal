@@ -54,6 +54,18 @@ impl Fixture {
     }
 }
 
+/// The next unused mesh IPv4 address for a fixture host. A live address is
+/// held by one device only, so every fixture host gets its own, counting up
+/// from 100.80.1.0; tests that pick an address by hand use 100.80.0.x and
+/// never meet one of these.
+pub fn next_mesh_v4() -> [u8; 4] {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x0100);
+    let [_, _, high, low] = NEXT
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .to_be_bytes();
+    [100, 80, high, low]
+}
+
 /// A fresh host record with random keys, owned by [`FIXTURE_OWNER`], and its
 /// secret.
 pub fn machine(tags: Vec<TagId>) -> (MachineRecord, infraternal_sig::SecretKey) {
@@ -68,7 +80,7 @@ pub fn machine(tags: Vec<TagId>) -> (MachineRecord, infraternal_sig::SecretKey) 
         kind: MachineKind::Host,
         mode: InstallMode::System,
         execution_uid: None,
-        mesh_v4: Some([100, 80, 0, 7]),
+        mesh_v4: Some(next_mesh_v4()),
         mesh_v6: None,
         tags,
     };

@@ -70,6 +70,15 @@ fn main() {
     println!("BENCH_EXIT=0");
 }
 
+/// The next unused mesh IPv4 address: a live address is held by one machine
+/// only, so each benchmark machine gets its own, counting through 100.64.0.0/10.
+fn next_mesh_v4() -> [u8; 4] {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let [_, b, c, d] = n.to_be_bytes();
+    [100, 64 | (b & 0x3f), c, d]
+}
+
 /// A fresh machine record and its secret.
 fn machine() -> (MachineRecord, infraternal_sig::SecretKey) {
     let secret = infraternal_sig::SecretKey::generate().unwrap();
@@ -83,7 +92,7 @@ fn machine() -> (MachineRecord, infraternal_sig::SecretKey) {
         kind: MachineKind::Host,
         mode: InstallMode::System,
         execution_uid: None,
-        mesh_v4: Some([100, 64, 0, 1]),
+        mesh_v4: Some(next_mesh_v4()),
         mesh_v6: None,
         tags: Vec::new(),
     };
