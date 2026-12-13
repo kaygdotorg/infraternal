@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * The server's own computer, once linked as an ordinary device (D512, #901 G3, #801 L1 slice g).
+ * The server's own computer, once linked as an ordinary device and chosen as such (D512, #901 G3, #801 L1 slice g,
+ * server-own-device.md §7.4 option (a)).
  *
- * Before it is linked, the Console lists a built-in row named like the server whose New terminal is dimmed: that
- * device can't serve private terminals yet. Once its infraternal agent joins by link, the inventory carries a device of
- * the same name. That device must be the server's one row, and its New terminal must open a terminal; the dimmed
- * built-in row must not stay beside it and take its name.
+ * Before the person says which device it is, the Console lists a built-in row named like the server whose New terminal
+ * is dimmed: that computer can't serve private terminals yet. A device carrying the server's name changes nothing on
+ * its own: any device can call itself that (Astra G3 P1). Once the person picks it under "Choose its device", that
+ * device is the server's one row, and an open by the server's built-in row reaches it by its installation ID.
  *
  * The double plays the linked device: it lists it in `remote.host.list` under the server's name (`test-host`) with the
  * device ID its private path serves (`test/private-path-double.ts`), so the terminal opens through the real roster
@@ -14,9 +15,6 @@
 import { expect, test, type Page } from "playwright/test";
 import { DOUBLE_HOSTNAME } from "./double-hostname";
 import { tracerEvidencePath } from "./evidence-path";
-
-/** The dimmed row's reason for the server's own device before it is linked. */
-const NOT_YET = "Can't open private terminals yet";
 
 /** Reset the double, list the server's computer as a linked device when `linked`, and open the Console; gives the device ID. */
 async function openConsole(page: Page, linked: boolean): Promise<string> {
@@ -30,31 +28,79 @@ async function openConsole(page: Page, linked: boolean): Promise<string> {
   return device;
 }
 
-test("the server's computer, linked as a device, is its one row and opens a terminal (D512, #901 G3)", async ({ page }) => {
+/** The page's shell. */
+const list = (page: Page) => page.locator(".sh-root");
+/** The Console's device list; each device is a group tagged with its ID (`data-group`). */
+const devices = (page: Page) => page.getByRole("listbox", { name: "Devices and sessions", exact: true });
+
+test("a device named like the server is not taken for it until the person chooses it (Astra G3 P1)", async ({ page }) => {
   const device = await openConsole(page, true);
-  const root = page.locator(".sh-root");
-  // The inventory arrives after the first paint: wait for the linked device's own New terminal row.
+  const root = list(page);
   await expect(root.locator(`[data-id="new:${device}"]`)).toBeVisible({ timeout: 30_000 });
-  // Then it is the one row for the server's name: no built-in row beside it, and nothing says it can't open terminals.
+  // Both rows stay: the built-in one and the same-named device, which is just a device.
+  await expect(devices(page).locator('[data-group="embedded"]')).toHaveCount(1);
+  await expect(devices(page).locator(`[data-group="${device}"]`)).toHaveCount(1);
+  await expect(root.locator('[data-id="own-device:choose"]')).toBeVisible();
+  await expect(root.locator('[data-id="own-device:change"]')).toHaveCount(0);
+});
+
+test("the person chooses the server's device; it becomes the one row, and the built-in route opens on its ID (D512, #901 G3)", async ({ page }) => {
+  const device = await openConsole(page, true);
+  const root = list(page);
+  await expect(root.locator(`[data-id="new:${device}"]`)).toBeVisible({ timeout: 30_000 });
+  await page.screenshot({ path: tracerEvidencePath("JSD1-WEB", "own-device-before-choice.png"), animations: "disabled" });
+  await root.locator('[data-id="own-device:choose"]').click();
+  // The chooser lists the device by its ID, under the server's name.
+  const chooser = root.getByRole("listbox", { name: "Devices", exact: true });
+  await expect(chooser).toBeVisible({ timeout: 10_000 });
+  await expect(chooser.getByText(`The device on ${DOUBLE_HOSTNAME}`)).toBeVisible();
+  await page.screenshot({ path: tracerEvidencePath("JSD1-WEB", "own-device-chooser.png"), animations: "disabled" });
+  await chooser.locator(`[data-id="${device}"]`).click();
+  await expect(chooser).toHaveCount(0);
+  // Now it is the one row for the server's name: no built-in row beside it, and it offers another choice.
   await expect(root.locator('[data-id="new:embedded"]')).toHaveCount(0);
-  await expect(root.locator('[data-id^="group:"]')).toHaveCount(1);
-  await expect(root.locator(`[data-id="group:${device}"]`)).toHaveCount(1);
-  const option = root.getByRole("option", { name: "New terminal", exact: true });
-  await expect(option).toHaveCount(1);
-  await expect(root.getByText(NOT_YET)).toHaveCount(0);
-  await expect(option).not.toHaveAttribute("aria-disabled", "true");
+  await expect(devices(page).locator("[data-group]")).toHaveCount(1);
+  await expect(devices(page).locator(`[data-group="${device}"]`)).toHaveCount(1);
+  await expect(root.locator('[data-id="own-device:change"]')).toBeVisible();
+  await page.screenshot({ path: tracerEvidencePath("JSD1-WEB", "own-device-chosen-console.png"), animations: "disabled" });
+  // The choice outlives a reload.
+  await page.reload();
+  await expect(root.locator(`[data-id="new:${device}"]`)).toBeVisible({ timeout: 30_000 });
+  await expect(devices(page).locator('[data-group="embedded"]')).toHaveCount(0);
+  // An open through the built-in row's own route (a window saved before the choice) reaches the chosen device: one
+  // lease, for its ID, and one relay.
   const relays: string[] = [];
   page.on("websocket", (socket) => { if (socket.url().includes("/__mock/private-relay")) relays.push(socket.url()); });
-  const leases: unknown[] = [];
-  page.on("request", (request) => { if (request.url().endsWith("/v1/mesh/browser-lease")) leases.push(request.postDataJSON()); });
-  const before = decodeURIComponent(new URL(page.url()).hash);
-  await option.click();
-  // A new window, on the linked device's ID rather than the built-in row's ("embedded"), through the private path:
-  // one lease and one relay for it, and it connects.
-  await expect.poll(() => decodeURIComponent(new URL(page.url()).hash), { timeout: 30_000 }).not.toBe(before);
-  expect(decodeURIComponent(new URL(page.url()).hash)).toMatch(new RegExp(`^#/console/terminal/${device}/`));
+  const leases: Array<{ target_host_id?: string }> = [];
+  page.on("request", (request) => { if (request.url().endsWith("/v1/mesh/browser-lease")) leases.push(request.postDataJSON() as { target_host_id?: string }); });
+  await page.goto(`/?mock=1&proto=product&theme=ink#/console/terminal/${encodeURIComponent(`embedded/${crypto.randomUUID()}`)}`);
+  await expect.poll(() => leases.length, { timeout: 30_000 }).toBe(1);
+  expect(leases[0]!.target_host_id).toBe(device);
   await expect.poll(() => relays.length, { timeout: 30_000 }).toBe(1);
-  expect(leases).toHaveLength(1);
-  await expect(root.getByRole("button", { name: `${DOUBLE_HOSTNAME}, shell, connected. Show details` }).last()).toBeVisible({ timeout: 30_000 });
-  await page.screenshot({ path: tracerEvidencePath("JSD1-WEB", "own-device-linked-console.png"), animations: "disabled" });
+});
+
+test("removing the chosen device brings the built-in row back, and choosing \"None of these\" does too", async ({ page }) => {
+  const device = await openConsole(page, true);
+  const root = list(page);
+  await expect(root.locator(`[data-id="new:${device}"]`)).toBeVisible({ timeout: 30_000 });
+  await root.locator('[data-id="own-device:choose"]').click();
+  await root.getByRole("listbox", { name: "Devices", exact: true }).locator(`[data-id="${device}"]`).click();
+  await expect(devices(page).locator('[data-group="embedded"]')).toHaveCount(0);
+  await root.locator('[data-id="own-device:change"]').click();
+  const chooser = root.getByRole("listbox", { name: "Devices", exact: true });
+  await expect(chooser.locator(`[data-id="${device}"]`)).toContainText("Chosen");
+  await chooser.locator('[data-id="own-device:none"]').click();
+  await expect(devices(page).locator('[data-group="embedded"]')).toHaveCount(1, { timeout: 10_000 });
+  // Chosen again, then removed from the server: the choice goes with it, and stays gone when the device returns.
+  await root.locator('[data-id="own-device:choose"]').click();
+  await root.getByRole("listbox", { name: "Devices", exact: true }).locator(`[data-id="${device}"]`).click();
+  await expect(devices(page).locator('[data-group="embedded"]')).toHaveCount(0);
+  const request = page.context().request;
+  expect((await request.post("/__mock/remote-hosts", { data: { hosts: [] } })).ok()).toBe(true);
+  await page.reload();
+  await expect(devices(page).locator('[data-group="embedded"]')).toHaveCount(1, { timeout: 30_000 });
+  expect((await request.post("/__mock/remote-hosts", { data: { hosts: [{ id: device, name: DOUBLE_HOSTNAME, online: true, user: "kayg", os: "Linux" }] } })).ok()).toBe(true);
+  await page.reload();
+  await expect(root.locator(`[data-id="new:${device}"]`)).toBeVisible({ timeout: 30_000 });
+  await expect(devices(page).locator('[data-group="embedded"]')).toHaveCount(1);
 });

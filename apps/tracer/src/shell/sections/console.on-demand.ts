@@ -19,6 +19,7 @@ import { suffixRoute } from "../route";
 import { consoleTarget, isConsoleHostId, newTerminalItem, newTerminalTarget, terminalIdentity, terminalRoute, terminalTarget } from "./console-targets";
 import { consoleHosts, mountTerminal, type TerminalServices } from "./console-terminal";
 import { registerDesktopWindows } from "./desktop-windows";
+import { mountOwnDeviceChooser, ownDeviceTarget, type OwnDeviceServices } from "./own-device-chooser";
 import type { HostSetupHandoffs } from "./add-host.on-demand";
 
 /** Signed-in services shared with the existing product, scoped to the account. */
@@ -28,6 +29,8 @@ export interface ConsoleServices extends TerminalServices {
   readonly setupHandoffs?: HostSetupHandoffs;
   /** The account manages hosts, so a rootless host is offered "Allow full access" (#824). Absent: never offered. */
   readonly canManageHosts?: () => boolean;
+  /** Which device is the server's computer (§7.4). Absent: the Console offers no choice. */
+  readonly ownDevice?: OwnDeviceServices;
 }
 
 /** Registers the inventory, existing sessions, and the pending window used while a host opens a new shell. */
@@ -54,6 +57,15 @@ export function registerConsole(registry: WindowRegistry, services: ConsoleServi
     persist: false,
     mount: (context) => mountTerminalWindow(context, services),
   });
+  const own = services.ownDevice;
+  if (own) {
+    registry.register({
+      ...ownDeviceTarget,
+      title: "Where your server runs", icon: ICONS.link,
+      persist: false,
+      mount: (context) => mountOwnDeviceChooser(context, services, own),
+    });
+  }
   if (services.appWindows) registerDesktopWindows(registry, services.sessions, services.appWindows);
   const canManageHosts = services.canManageHosts;
   if (canManageHosts) registerHostAccess(registry, { sessions: services.sessions, canManageHosts });
@@ -90,7 +102,7 @@ interface ConsoleRow {
 }
 
 /** Shows every admitted terminal host, with its real sessions and only the actions it supports. */
-function mountInventory(context: ViewContext, { sessions, inventory, authority, canManageHosts }: ConsoleServices): MountedView {
+function mountInventory(context: ViewContext, { sessions, inventory, authority, canManageHosts, ownDevice }: ConsoleServices): MountedView {
   const notice = document.createElement("p");
   notice.setAttribute("role", "status");
   let rows = new Map<string, ConsoleRow>();
@@ -127,6 +139,12 @@ function mountInventory(context: ViewContext, { sessions, inventory, authority, 
       // A rootless host can be raised to full access with a password (#824, D376); the window does the rest.
       if (canManageHosts && canRaise(host, canManageHosts())) {
         add({ item: { id: `access:${host.id}`, title: "Allow full access", icon: ICON_KEY }, run: () => context.open(hostAccessTarget(host.id), "beside") });
+      }
+      // The server's computer: the built-in row offers to pick its device, and the picked device offers another (§7.4).
+      if (ownDevice && host.id === "embedded") {
+        add({ item: { id: "own-device:choose", title: "Choose its device", detail: "If it's set up as a device, terminals open there", icon: ICONS.link }, run: () => context.open(ownDeviceTarget, "beside") });
+      } else if (ownDevice && host.id === ownDevice.get()) {
+        add({ item: { id: "own-device:change", title: "Choose another device", detail: `Opening ${ownDevice.name} opens this device`, icon: ICONS.link }, run: () => context.open(ownDeviceTarget, "beside") });
       }
       for (const session of records) {
         const target = terminalTarget(host.id, session.id);
