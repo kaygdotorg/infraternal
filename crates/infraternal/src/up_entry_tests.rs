@@ -573,6 +573,88 @@ fn a_foreign_agent_folder_is_set_aside_only_by_its_own_command() {
     assert!(join.join("retired-1/agent/node-identity").exists());
 }
 
+/// JU5 on r10: what another install left with no settle marker and no install journal, the
+/// state `server init` calls foreign, through the commands `up` prints. A plain `up` is the
+/// preflight's refusal, whose text names `--set-aside-foreign`; that command (once the
+/// service is shown stopped) sets the folder and its service files aside into a root-only
+/// `retired-1`, and the join goes on as a fresh one, past the preflight.
+#[test]
+fn an_unmarked_foreign_install_is_set_aside_by_its_command() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    installed(&machine.0);
+    let agent = machine.0.join("var/lib/infraternal/agent");
+    fs::create_dir(agent.join("node-identity")).unwrap();
+    let files = unrecorded_service_files(&machine.0);
+    let join = machine.0.join("var/lib/infraternal/join");
+    let (listener, server) = quiet_server();
+    assert_eq!(
+        up_without_contact_at(&listener, &server),
+        Err(Failure::InstallConflict)
+    );
+    assert!(
+        super::install::UNRECORDED_INSTALL
+            .contains("sudo infraternal up <address> --set-aside-foreign")
+    );
+    assert!(agent.join("node-identity").exists());
+    machine.service_running();
+    assert_eq!(
+        up_with_flags(&listener, &server, setting_aside()),
+        Err(Failure::Link(crate::up_link::LinkRefusal::AgentRunning))
+    );
+    assert!(agent.join("node-identity").exists());
+    assert!(files.iter().all(|file| fs::symlink_metadata(file).is_ok()));
+    machine.service_stopped();
+    TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
+    assert_eq!(
+        up_with_flags(&listener, &server, setting_aside()),
+        Err(Failure::Unreachable),
+        "the preflight still refused"
+    );
+    assert!(!agent.exists());
+    assert!(files.iter().all(|file| fs::symlink_metadata(file).is_err()));
+    assert!(root_only(&join.join("retired-1")));
+    assert!(root_only(&join.join("retired-1/agent")));
+    assert!(join.join("retired-1/agent/node-identity").exists());
+    assert!(fs::symlink_metadata(join.join("retired-1/unit")).is_ok());
+}
+
+/// JU5 on r10: with no marker, no journal and only a service file left (no agent folder),
+/// `--set-aside-foreign` sets the file aside; with nothing left at all it changes nothing
+/// and the join goes on.
+#[test]
+fn set_aside_foreign_with_only_service_files_or_nothing() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    let base = machine.0.join("var/lib/infraternal");
+    fs::create_dir_all(&base).unwrap();
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o711)).unwrap();
+    let join = base.join("join");
+    machine.service_stopped();
+    let (listener, server) = quiet_server();
+    TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
+    assert_eq!(
+        up_with_flags(&listener, &server, setting_aside()),
+        Err(Failure::Unreachable)
+    );
+    assert!(!join.join("retired-1").exists(), "nothing to set aside");
+    let files = unrecorded_service_files(&machine.0);
+    TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
+    assert_eq!(
+        up_with_flags(&listener, &server, setting_aside()),
+        Err(Failure::Unreachable)
+    );
+    assert!(files.iter().all(|file| fs::symlink_metadata(file).is_err()));
+    assert!(root_only(&join.join("retired-1")));
+    assert!(!join.join("retired-1/agent").exists());
+    assert_eq!(
+        fs::read(join.join("retired-1/unit")).unwrap(),
+        b"[Service]\n"
+    );
+}
+
 /// Astra #901 r13 P1: a set aside checks the agent folder itself first. One that others may
 /// change, or a link in its place, is refused, and nothing moves.
 #[test]

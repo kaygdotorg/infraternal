@@ -938,7 +938,9 @@ pub(crate) async fn run(
     // before it is recovered (Astra #901 r10 P1-1). Only `--rejoin --abort` skips it, as in
     // the link helper.
     #[cfg(target_os = "linux")]
-    if !flags.abort && link_flow::settle_marker_seen(&machine.root) {
+    // `--set-aside-foreign` always asks: with no marker it sets aside what another install left
+    // before the preflight would refuse it (JU5 on r10).
+    if !flags.abort && (flags.set_aside_foreign || link_flow::settle_marker_seen(&machine.root)) {
         let installed = if machine.is_root {
             link_flow::settle_check(&machine, &origin, flags.start_over, flags.set_aside_foreign)?
         } else {

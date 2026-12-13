@@ -408,6 +408,11 @@ pub(super) fn cut_off_before_commit(root: &Path) {
     install.committed = true;
 }
 
+/// The preflight's refusal of an agent folder or service file that no install journal
+/// records: the way out is the command that sets them aside, never deleted (Astra #901 r13,
+/// JU5 on r10), the same one `server init` names for this state.
+pub(super) const UNRECORDED_INSTALL: &str = "An infraternal agent install that infraternal up has no record of is already on this device. Stop its service, then run sudo infraternal up <address> --set-aside-foreign to set it aside; its keys and any Secrets are kept.";
+
 /// Check every installation destination and its ancestry before the first write.
 /// Existing shared bases must already be 0711: this command never repairs their modes.
 pub(super) fn preflight(root: &Path, owner: u32) -> io::Result<Accepted> {
@@ -471,9 +476,7 @@ fn check_preflight(
         "etc/systemd/system/multi-user.target.wants/infraternal-agent.service",
     ] {
         if remaining(&root.join(relative), recovery)?.is_some() {
-            return Err(refused(
-                "An infraternal agent installation already exists. Manage the existing service; inspect an obsolete installation before removing it and retrying infraternal up.",
-            ));
+            return Err(refused(UNRECORDED_INSTALL));
         }
     }
     let link = root.join(PATH_BINARY.trim_start_matches('/'));

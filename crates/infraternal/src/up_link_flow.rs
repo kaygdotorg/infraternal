@@ -395,6 +395,9 @@ pub(super) fn recover_settle(
     let join = rooted(&machine.root, JOIN_DATA);
     let marker = join.join(SETTLING);
     let (recovered, install) = match std::fs::symlink_metadata(&marker) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && set_aside => {
+            (Recovered::Nothing, set_aside_unmarked(machine, &join)?)
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => (
             Recovered::Nothing,
             super::install::install_state(&machine.root, machine.owner).map_err(local)?,
@@ -431,6 +434,40 @@ pub(super) fn recover_settle(
         return Err(Failure::Link(crate::up_link::LinkRefusal::StartOver));
     }
     Ok((recovered, install))
+}
+
+/// `--set-aside-foreign` with no settle marker (JU5 on r10): an agent folder or agent service
+/// files that another install left, with no install journal at all, the state `server init`
+/// calls foreign. Under the install journal's lock, and only when the journal records nothing
+/// ([`InstallState::Absent`]), whatever of the two is there is set aside ([`set_aside`], the
+/// same proofs). The join then goes on as a fresh one: there is no pending join to start over.
+/// An unfinished or committed install is left to its own recovery and refusals.
+///
+/// # Errors
+/// As [`set_aside`]; [`Failure::NoSystemd`] without a trusted service manager.
+fn set_aside_unmarked(machine: &Machine, join: &Path) -> Result<InstallState, Failure> {
+    let local = |error: io::Error| {
+        eprintln!("infraternal up: {error}");
+        Failure::LocalState
+    };
+    let systemctl = machine.tool(&machine.systemctl, Failure::NoSystemd)?;
+    let (hold, install) =
+        super::install::hold_for_recovery(&machine.root, machine.owner, &systemctl)
+            .map_err(local)?;
+    if install == InstallState::Absent {
+        let agent = rooted(&machine.root, SERVICE_DATA);
+        let folder = match std::fs::symlink_metadata(&agent) {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(local(error)),
+        };
+        let files = super::install::unrecorded_files(&machine.root).map_err(local)?;
+        if folder || !files.is_empty() {
+            set_aside(machine, &systemctl, join, &agent, true)?;
+        }
+    }
+    drop(hold);
+    Ok(install)
 }
 
 /// Set an agent folder no install journal records aside into the pending join `join` (Astra
@@ -470,22 +507,30 @@ fn set_aside(
     if !files.is_empty() && !with_files {
         return Err(Failure::Link(LinkRefusal::AgentInstalled));
     }
+    let folder = std::fs::symlink_metadata(agent).is_ok();
     let retired = pipe::retire_agent_folder(join, agent, &files).map_err(local)?;
     if !files.is_empty() {
         super::install::reload_units(systemctl).map_err(local)?;
     }
-    eprintln!("{}", set_aside_text(&retired, !files.is_empty()));
+    eprintln!("{}", set_aside_text(&retired, folder, !files.is_empty()));
     Ok(())
 }
 
-/// What `up` says after [`set_aside`]: where the folder went, that its keys and any Secrets
-/// stay there, and, when install files went too, that the old service no longer starts.
-pub(super) fn set_aside_text(retired: &Path, with_files: bool) -> String {
+/// What `up` says after [`set_aside`]: where the folder went and that its keys and any
+/// Secrets stay there, and, when install files went too, that the old service no longer
+/// starts. With only files (`folder` false) it names those.
+pub(super) fn set_aside_text(retired: &Path, folder: bool, files: bool) -> String {
+    if !folder {
+        return format!(
+            "infraternal up: Set aside the old agent service files at {}, so the old service doesn't start again.",
+            retired.display()
+        );
+    }
     let mut text = format!(
         "infraternal up: Set aside the old agent folder at {}. Its keys and any Secrets stay there.",
         retired.display()
     );
-    if with_files {
+    if files {
         text.push_str(" Its service files are there too, so the old service doesn't start again.");
     }
     text

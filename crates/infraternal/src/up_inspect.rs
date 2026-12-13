@@ -1169,9 +1169,13 @@ pub(super) fn installed_services(
                 continue;
             }
             if entry.file_name() == SERVICE_NAME {
-                return Err(refused(
-                    "An infraternal agent service is already installed. Manage that service instead of running infraternal up.",
-                ));
+                // Only the unit in /etc is one `--set-aside-foreign` moves (JU5 on r10); one
+                // a package put elsewhere is the package's to remove.
+                return Err(refused(if relative == "etc/systemd/system" {
+                    super::UNRECORDED_INSTALL
+                } else {
+                    "An infraternal agent service is already installed. Manage that service instead of running infraternal up."
+                }));
             }
             if entry
                 .path()

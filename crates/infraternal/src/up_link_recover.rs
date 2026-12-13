@@ -277,6 +277,8 @@ const MAX_RETIRED: u32 = 64;
 /// copied in (a link as a link, a file with its bytes) before its name is removed; anything
 /// else there is refused. Every folder touched is synced.
 ///
+/// With no agent folder, only `files` move (they must not be empty then).
+///
 /// # Errors
 /// The pending join or the agent folder breaks a rule, every `retired-<n>` is taken, or a
 /// filesystem error. What moved before the error stays in `retired-<n>`.
@@ -288,12 +290,18 @@ pub(crate) fn retire_agent_folder(
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
     open_join_folder(join)?;
     let me = nix::unistd::geteuid().as_raw();
-    let source = std::fs::symlink_metadata(agent)?;
+    let source = match std::fs::symlink_metadata(agent) {
+        Ok(source) => Some(source),
+        // Only service files are left (`up --set-aside-foreign` with no marker).
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !files.is_empty() => None,
+        Err(error) => return Err(error),
+    };
     let join_device = std::fs::symlink_metadata(join)?.dev();
-    if !source.file_type().is_dir()
-        || source.uid() != me
-        || source.mode() & 0o022 != 0
-        || source.dev() != join_device
+    if let Some(source) = &source
+        && (!source.file_type().is_dir()
+            || source.uid() != me
+            || source.mode() & 0o022 != 0
+            || source.dev() != join_device)
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -326,9 +334,11 @@ pub(crate) fn retire_agent_folder(
     for (path, name) in files {
         move_aside(path, &retired.join(name), join_device)?;
     }
-    let moved = retired.join("agent");
-    std::fs::rename(agent, &moved)?;
-    private_folder(&moved)?;
+    if source.is_some() {
+        let moved = retired.join("agent");
+        std::fs::rename(agent, &moved)?;
+        private_folder(&moved)?;
+    }
     sync(&retired)?;
     if let Some(parent) = agent.parent() {
         sync(parent)?;
