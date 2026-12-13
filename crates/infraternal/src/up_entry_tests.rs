@@ -287,4 +287,10 @@ fn a_marker_is_reconciled_only_under_the_journal_lock() {
         Err(Failure::LocalState)
     );
     drop(held);
+    // With the lock free, the failed probe still goes the locked way and fails on the
+    // pending join it cannot read, never "nothing to recover".
+    assert_eq!(
+        super::link_flow::recover_settle(&substitute, true),
+        Err(Failure::LocalState)
+    );
 }
