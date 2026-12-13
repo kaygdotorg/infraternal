@@ -8717,6 +8717,15 @@ access (#341 B19).
        takes the server machine's default Secrets role instead: "agreed".
        kayg asked how people without a spare machine then store their
        vaults; that follow-up is open.
+     - *Amended (owner, 2026-12-13 ~21:50 IST, #930):* kayg: "WTF how many
+       times do we have to go through with this? normies don't have an
+       always on device?". (b) never overrides D497 and D499 K5: on hosted
+       instances too, the server's host stores every vault as ciphertext
+       by default, so no person needs a device that stays online. The
+       hosting machine holds only that storage role in a customer's
+       deployment: it cannot open the vaults, open terminals or approve
+       anything. The "customer's first device takes the Secrets role"
+       part is withdrawn.
      - **(c) Each device signs its own relay's key,** the server's relay
        included, tied to the admin's grant. The certificate authority is
        not on the relay path. There is no extra admin pin on every relay
@@ -8733,3 +8742,26 @@ access (#341 B19).
        held for a strict review.
      - **The server serves the app itself (D538) is built right after L1**
        lands: "agreed". It does not take a lane from L1.
+
+543. **Add device needs no commands; relay caps; which address you open
+     (owner, 2026-12-13 ~21:50 IST, #801, #930 and #999; follows D18, D141,
+     D181, D291, D498 and D542):**
+     - **Add device stays a no-command flow.** Told that the orch had
+       described the fallback (run a command, approve the printed link) as
+       the flow, kayg said the add-host flow "was originally designed to
+       be a very fast way of adding hosts into the mesh without any
+       commands at all!". Asked to bring it back on top of join links,
+       kayg said "true". From the app, the server connects to the machine
+       over SSH with the person's own ssh setup (D181), installs
+       infraternal, runs `up`, and hands the join link straight to the
+       approve screen in the person's tab. The person authenticates once
+       (D504). The server seeing the link adds no exposure: it already has
+       SSH access to that machine and serves the approve page. It is built
+       right after L1, after a strict review. Typing `up` and approving its
+       link stays as the fallback.
+     - **No default bandwidth cap on a personal relay (D542 (d)):** "6d
+       agreed". The device's owner may set one, and the relay steps aside
+       by itself on metered connections such as a phone hotspot.
+     - **The app is always opened at the server's address (D542 (e)):**
+       "6e agreed". Relay names are used only behind the scenes by the tab
+       and are never typed or shown.
