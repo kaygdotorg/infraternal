@@ -75,7 +75,7 @@ const BODIES: &[(&str, Option<&str>, &str)] = &[
     (
         "link-propose",
         Some("remote"),
-        r#"{"code":"walk","pin":"walk"}"#,
+        r#"{"code":"walk","pin":"walk","genesis_digest":"walk"}"#,
     ),
     (
         "roster-joined-dismiss",
