@@ -353,3 +353,44 @@ fn a_path_is_one_shell_word() {
         assert_eq!(String::from_utf8(echoed.stdout).unwrap(), path);
     }
 }
+
+/// A launchd file name or a program path with a control character is never printed: it could
+/// start or hide a second line in what the person runs with sudo. The refusal shows it escaped
+/// (orch on r13f, as on Linux).
+#[test]
+fn a_name_with_a_control_character_is_refused_escaped() {
+    let root = Root::installed();
+    std::fs::write(
+        root.path("Library/LaunchDaemons/kayg.infraternal.x\nsudo rm.plist"),
+        b"",
+    )
+    .unwrap();
+    let error = manual(
+        &root.0,
+        &Launchd {
+            label: LABEL,
+            leave: &[HELPER],
+            ours,
+            loaded: false,
+        },
+        None,
+    )
+    .unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains(r"x\nsudo rm.plist"), "{text}");
+    assert!(!text.contains('\n'), "{text}");
+
+    let root = Root::installed();
+    let error = manual(
+        &root.0,
+        &Launchd {
+            label: LABEL,
+            leave: &[HELPER],
+            ours,
+            loaded: false,
+        },
+        Some(Path::new("/elsewhere/a\nb/infraternal")),
+    )
+    .unwrap_err();
+    assert!(!error.to_string().contains('\n'), "{error}");
+}

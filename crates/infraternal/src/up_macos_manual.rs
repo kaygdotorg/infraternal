@@ -72,7 +72,8 @@ pub(in crate::up) struct Launchd<'a> {
 /// (`macos::set_aside::held_path`), when that is known.
 ///
 /// # Errors
-/// A path can't be inspected or read.
+/// A path can't be inspected or read, or a name from disk or the program's path holds a
+/// control character (no printed line can carry it safely).
 pub(in crate::up) fn manual(
     root: &Path,
     job: &Launchd<'_>,
@@ -85,6 +86,24 @@ pub(in crate::up) fn manual(
         Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error),
     };
+    // Every name from disk goes into a printed line, a command the person runs with sudo or
+    // a name the person reads. One with a control character (a line break, a carriage
+    // return, an escape sequence) could start or hide a second line, so it is never printed:
+    // the refusal shows it escaped (`Debug`), as on Linux (`install::manual`, orch on r13f).
+    if let Some(name) = names.iter().find(|name| has_control(name)) {
+        return Err(unprintable(&daemons, name));
+    }
+    if let Some(running) = running
+        && has_control(&running.to_string_lossy())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "This program's path, {:?}, can't be printed as a command. Run infraternal up from a folder with a plain name.",
+                running.as_os_str()
+            ),
+        ));
+    }
     let mut paths = Vec::new();
     let mut other = Vec::new();
     for name in names {
@@ -207,6 +226,23 @@ fn steps_text(
         text.push_str(&step);
     }
     text
+}
+
+/// Whether `text` holds a control character, which no printed line may carry.
+fn has_control(text: &str) -> bool {
+    text.chars().any(char::is_control)
+}
+
+/// The refusal for an entry named `name` in `folder` that can't be printed: shown escaped,
+/// never as it is.
+fn unprintable(folder: &Path, name: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "{} holds an entry named {name:?}, which can't be printed as a command. Move it out of that folder, then run infraternal up again.",
+            folder.display()
+        ),
+    )
 }
 
 /// Whether anything is at `path`, without following a link.
