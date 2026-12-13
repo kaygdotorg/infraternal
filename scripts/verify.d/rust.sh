@@ -675,6 +675,25 @@ rust_check_server_features() {
         --features mesh-transport-proof,staging-trust,parser-checks
 }
 
+# The "server no-mesh clippy" row (#801, #784). The server's shipped feature set and
+# the workspace build both turn `mesh` on, so a server built without it was never
+# linted: code that only the mesh paths use (the browser mesh lease and relay, the
+# coordinator's terminal permit, the relay role) went dead there unseen, and 31 lib
+# errors piled up before anyone ran this set (JU5F land run, #801). The row keeps
+# every target of the server warning-free with remote, secrets, proxy, cli-plugin,
+# ssh, release and canvas on and `mesh` off; credential-proxy and
+# mesh-transport-proof turn `mesh` on, so they stay out by definition. Left unlinted
+# without mesh: desktop and native-streams (neither turns mesh on), staging-trust and
+# parser-checks. The row above lints those four only next to mesh-transport-proof,
+# so with mesh on. Widening this row to them waits on its own cost (#801). It only
+# lints. Running the server's lib tests under this set too would compile and run the
+# whole server suite a second time in this lane's own target, so that waits on a
+# measured cost (#801).
+rust_check_server_no_mesh() {
+    cargo clippy --locked -p infraternal-server --all-targets --no-default-features \
+        --features remote,secrets,proxy,cli-plugin,ssh,release,canvas -- -D warnings
+}
+
 # The shim's library tests under each shim feature set the product ships (#555).
 # Feature-only tests are compiled out of other builds, so a feature set that no
 # row runs can ship broken tests, and its `cfg(not(...))` tests never run at all.
@@ -1067,6 +1086,8 @@ rust_lane_cross() {
     # The Linux shim entry point is absent from the workspace build (#914).
     rust_run_gate "session payload" cargo check --locked --package infraternal --features session-payload --all-targets
     rust_run_gate "release feature sets" rust_check_release_feature_sets
+    # The server without `mesh`, which no shipped graph builds (#801).
+    rust_run_gate "server no-mesh clippy" rust_check_server_no_mesh
     rust_run_gate "test-only features absent" rust_check_test_only_features_absent
     # cfg(target_os = "macos") code, type-checked from Linux; SKIP on a Mac (#260).
     rust_run_gate_skippable "macOS compile" rust_check_macos_compile

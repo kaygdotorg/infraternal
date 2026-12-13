@@ -180,6 +180,8 @@ pub(crate) mod commit_probe {
     static ACTIVE: Mutex<Option<(String, watch::Sender<Option<Instant>>)>> = Mutex::new(None);
 
     /// Owns the probe for the lifetime of one measurement.
+    // Only the workspace socket test measures, and it needs the mesh too.
+    #[cfg_attr(not(feature = "mesh"), allow(dead_code))]
     pub(crate) struct Probe;
 
     impl Drop for Probe {
@@ -189,6 +191,8 @@ pub(crate) mod commit_probe {
     }
 
     /// Begin recording commit timestamps for this fixture account.
+    // Only the workspace socket test measures, and it needs the mesh too.
+    #[cfg_attr(not(feature = "mesh"), allow(dead_code))]
     pub(crate) fn start(account: &str) -> (Probe, watch::Receiver<Option<Instant>>) {
         let (sender, receiver) = watch::channel(None);
         assert!(
