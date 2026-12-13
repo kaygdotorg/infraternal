@@ -8498,3 +8498,20 @@ access (#341 B19).
        at high priority ("yes please"), the server granting itself access
        through its own leases and certificates (#949), admin re-keying
        (#976) and tab signing (D530) each run as their own lane.
+
+532. **No release until join links work end to end (owner, 2026-12-13
+     ~16:45 IST, #994, #801 L1):** told that first-time setup as written
+     would leave added devices with no signed device list, so devices
+     could not connect to each other (#994), and offered three ways
+     forward, kayg chose "Wait for join-link". Rejected: shipping setup
+     tonight with the device check switched off until later, and
+     releasing from dev without setup.
+     - **The next release ships setup, join links (L1) and the device
+       check together.** A device added after setup gets its anchor and
+       its place in the signed device list through the signed join flow,
+       and only then does the "admit only listed devices" rule apply.
+     - **Proof before release:** a real-browser test opens a terminal to
+       the server's own device and to a device added by join link, on a
+       production build. Green rows on the gate alone are not enough.
+     - Work keeps landing on `dev` meanwhile. A change that would stop
+       devices connecting on `dev` waits for L1.
