@@ -33,7 +33,8 @@
 //! their own (#801). Until the host proves possession for the anchor too, the server ends such a
 //! request as refused ([`ANCHOR_REFUSED`]): nothing is approved, relayed or served, and the
 //! approver's place is freed. The device joins again as a new one through `up --start-over`
-//! ([`anchor_refused_text`]).
+//! ([`anchor_refused_text`]). The refusal is final: it is kept on the request row too
+//! (`link_refused`), so a tap after the relay is gone reads it again ([`Auth::link_bind`]).
 //!
 //! Relay state lives in memory only ([`LinkRelays`]): one entry per request a person has tapped
 //! to approve, at most [`MAX_LINK_RELAYS`] of them and at most [`MAX_RELAYS_PER_APPROVER`] for
@@ -632,9 +633,9 @@ impl Auth {
         let mut tx = self.pool.begin().await?;
         super::require_live_session_tx(&mut tx, &hash(session_token), user, now).await?;
         let row = sqlx::query(
-            "SELECT token_hash,request_json,expires,link_offer,link_identity_key FROM approvals \
-             WHERE code_hash=? AND expires>? AND user_id IS NULL AND kind='join_machine' \
-             AND inspect_attempts>0",
+            "SELECT token_hash,request_json,expires,link_offer,link_identity_key,link_refused \
+             FROM approvals WHERE code_hash=? AND expires>? AND user_id IS NULL \
+             AND kind='join_machine' AND inspect_attempts>0",
         )
         .bind(code_hash)
         .bind(now)
@@ -664,6 +665,10 @@ impl Auth {
         {
             return Err(Error::Denied);
         }
+        // A request the server refused for good ([`Self::link_refuse`]) stays refused when its
+        // relay is gone: the new relay starts ended, so the tapping person reads the same
+        // refusal and nothing is relayed or served (Astra slice c r4).
+        let refused = row.get::<Option<&str>, _>("link_refused") == Some(ANCHOR_REFUSED);
         tx.commit().await?;
         let mut relays = self.link_relays.lock().await;
         relays.prune(now);
@@ -698,12 +703,40 @@ impl Auth {
                 expires: row.get("expires"),
                 sent: 0,
                 answer: None,
-                stage: Stage::Approved,
-                released: false,
+                stage: if refused {
+                    Stage::Ended(ANCHOR_REFUSED)
+                } else {
+                    Stage::Approved
+                },
+                // Over for its approver from the start, so it holds none of their places.
+                released: refused,
                 rejoined: false,
                 outcomes: Vec::new(),
             },
         )
+    }
+
+    /// Keep the anchor refusal of the request `code_hash` on its row, so it outlasts the
+    /// request's relay: the relay lives in memory, and a full table can evict it while the row
+    /// is still pending ([`Self::link_bind`] reads it back). Only a pending join row is marked;
+    /// the row's expiry removes the mark with it.
+    async fn link_refuse(&self, code_hash: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE approvals SET link_refused=? WHERE code_hash=? AND user_id IS NULL \
+             AND kind='join_machine'",
+        )
+        .bind(ANCHOR_REFUSED)
+        .bind(code_hash)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Drop the relay of the request `code`, as a full table's eviction does, so a test can
+    /// show what outlasts it.
+    #[cfg(test)]
+    pub(super) async fn link_evict_for_test(&self, code: &str) {
+        self.link_relays.lock().await.0.remove(&hash(code));
     }
 
     /// Mark the relay of the join request whose poll token is `token` redeemed, once its host
@@ -768,6 +801,15 @@ impl Auth {
             let mut relays = self.link_relays.lock().await;
             relays.prune(now);
             let relay = relays.0.get_mut(&code_hash).ok_or(Error::Denied)?;
+            // A refused request answers every later answer from the person who tapped with
+            // the same refusal and way out, whether this relay refused it or a new tap found
+            // the refusal on the row ([`Self::link_bind`]).
+            if relay.stage == Stage::Ended(ANCHOR_REFUSED)
+                && relay.approver == session.user_id
+                && relay.session_hash == session_hash
+            {
+                return Ok(with_way_out(status(relay), &self.origin()));
+            }
             may_answer(relay, &session.user_id, &session_hash)?;
             if matches!(answer, Answer::Anchor { .. }) {
                 // Refused without possession (module docs): the request ends here, nothing is
@@ -778,10 +820,11 @@ impl Auth {
                 let value = with_way_out(status(relay), &self.origin());
                 let poll_hash = relay.poll_hash.clone();
                 drop(relays);
+                let kept = self.link_refuse(&code_hash).await;
                 self.join_approval_changes.publish(&poll_hash, None);
                 self.join_approval_changes
                     .publish(&approver_key(&code_hash), None);
-                return Ok(value);
+                return kept.map(|()| value);
             }
         }
         if !self.link_request_pending(&code_hash, now).await? {

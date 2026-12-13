@@ -548,8 +548,9 @@ async fn assert_anchor_refused(
             .is_err(),
         "{case}: a checkpoint was served"
     );
-    assert!(
-        f.auth.link_propose(&f.session, answer, NOW).await.is_err(),
+    assert_eq!(
+        &f.auth.link_propose(&f.session, answer, NOW).await.unwrap(),
+        status,
         "{case}: the ended request took another answer"
     );
 }
@@ -618,6 +619,75 @@ async fn an_anchor_after_an_interrupted_enrollment_is_refused_and_frees_its_plac
         tap(&mut f, &last_code).await,
         Err(Error::Throttled)
     ));
+}
+
+/// An anchor refusal is final even when its relay is gone (Astra slice c r4): the relay table
+/// lives in memory and can evict it while the request row is still pending. A new tap then reads
+/// the refusal kept on the row: the approver's next answer, a proposal now, gets the same
+/// refusal and way out, the host's wait is over, no checkpoint is cached or served for the
+/// proposal's pin, and the request is never approved. A request that was never refused taps,
+/// answers and commits as before.
+#[tokio::test]
+async fn an_anchor_refusal_outlasts_its_relay() {
+    let (mut f, approver) = keeper_fixture().await;
+    let host = Host::new("build-01");
+    let (poll, code) = start(&f, &host, true).await;
+    tap(&mut f, &code).await.unwrap();
+    let refused = f
+        .auth
+        .link_propose(&f.session, anchor_answer(&approver, &host, &code), NOW)
+        .await
+        .unwrap();
+    assert_eq!(refused["reason"], "anchor_refused");
+
+    f.auth.link_evict_for_test(&code).await;
+    tap(&mut f, &code).await.unwrap();
+    let proposal = add_answer(&approver, &host, &code);
+    let pin = proposal.pin.clone();
+    let again = f
+        .auth
+        .link_propose(&f.session, proposal, NOW)
+        .await
+        .unwrap();
+    assert_eq!(again["state"], "ended");
+    assert_eq!(again["reason"], "anchor_refused");
+    assert_eq!(again["message"], refused["message"]);
+    assert_eq!(
+        f.auth
+            .link_status(&f.session, &code, NOW, None)
+            .await
+            .unwrap(),
+        again
+    );
+    assert_eq!(
+        f.auth.link_wait(&poll, 0, NOW, None).await.unwrap(),
+        LinkWait::Ended
+    );
+    let pin_bytes = B64.decode(&pin).unwrap();
+    let keeper = f.auth.join_keeper.get().unwrap();
+    assert!(
+        keeper
+            .cached_checkpoint(&Pin::from_bytes(&pin_bytes).unwrap())
+            .is_none()
+    );
+    assert!(f.auth.link_checkpoint(&poll, &pin, NOW).await.is_err());
+    assert!(!f.auth.device_join_approved(&poll, NOW).await.unwrap());
+
+    // Another request, never refused, is unaffected by the first one's mark.
+    let other = Host::new("build-02");
+    let (other_poll, other_code) = start(&f, &other, true).await;
+    tap(&mut f, &other_code).await.unwrap();
+    f.auth
+        .link_propose(&f.session, add_answer(&approver, &other, &other_code), NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.auth
+            .link_subject(&other_poll, 1, &subject_sig(&other, &approver), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Committed
+    );
 }
 
 /// Commit `op` on the server's keeper as the approver's admin, with `subject`'s possession
