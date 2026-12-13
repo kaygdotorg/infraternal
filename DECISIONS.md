@@ -8668,3 +8668,34 @@ access (#341 B19).
      - **No sealing.** There is no sealed state and no restore step.
      - **Rejected.** Sealing old files after a reset with a separate
        restore or delete step.
+
+540. **Services get their own user from systemd, built only after a
+     prototype is measured (owner, 2026-12-13, #930; answers the isolation
+     research):** asked whether real installs should give each service its
+     own user ID with systemd's `DynamicUser=yes`, kayg said "yes this is
+     way easier and simpler, has it been tested yet?".
+     - **Choice.** On Linux, each infraternal service (server, relay,
+       infraternal agent, issuer) runs under a user that systemd creates when
+       the service starts and releases when it stops. No permanent accounts
+       are added to `/etc/passwd`. State lives only in systemd-managed
+       `StateDirectory=` folders, so a recycled user ID can't reach another
+       service's files.
+     - **Not tested yet.** Nothing is built. A prototype on a test VM comes
+       first and must show: each service's writes stay in its own folder;
+       the mesh service works with only the network capability it needs;
+       upgrades and restarts keep state; and the start-up cost is measured.
+     - **Root.** Installing system services needs root once. The services
+       themselves don't run as root.
+     - **macOS** has no `DynamicUser=` and keeps its current model.
+     - **Rejected.** One shared user with a sandbox per process: it can't
+       stop an attack that lands before the sandbox switches on, or one
+       that edits what starts next time.
+
+541. **Vault moves and deleting the last copy (owner, 2026-12-13, #930,
+     follows D539):**
+     - **Moving vaults between devices is built after L1.** Asked "build
+       it after L1?", kayg said "sure". Until then, vaults on a device
+       still block its removal.
+     - **Deleting the last copy is CLI-only.** Asked about an escape that
+       deletes the last copy of vaults, where you type the number of vaults
+       to confirm and it is never in the app, kayg said "agreed".
