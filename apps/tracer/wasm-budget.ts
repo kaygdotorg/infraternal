@@ -55,7 +55,10 @@ export const WASM_BUDGETS: readonly WasmBudget[] = [
   },
   {
     // The browser mesh peer (#580): fetched only when the Developer switch turns the browser into a mesh peer
-    // (browser-peer.on-demand.ts). Measured 314,884 B gzip / 230,184 B Brotli (943,163 B as written).
+    // (browser-peer.on-demand.ts). With the first-anchor codec (FA2, #897) it measured 308,372 B gzip / 226,833 B
+    // Brotli (897,787 B as written), up 4,293 / 3,402 B on dev's 304,079 / 223,431. That growth is over the +4 KB gzip /
+    // +3 KB Brotli allowance FA2 was given; kayg accepted it on 2026-12-13 ("that's fine"). The row below still has
+    // 11,116 / 7,663 B of room, so it is unchanged.
     label: "browser peer",
     path: /^infraternal_browser_peer_bg-[0-9a-z]{8}\.wasm$/,
     loads: "on demand",
