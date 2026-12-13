@@ -240,10 +240,12 @@ pub(super) struct Relay {
     /// end of the same relay (its checkpoint evicted, say) must not count it against the
     /// approver's cap again (#801).
     released: bool,
-    /// What the keeper made of the answer numbered here, once a proof for it was ordered. Kept
-    /// after the approver re-signs, so a retried proof for the older answer still reads what
-    /// became of it (`stale`), never a refusal ([`reply_for`]).
-    outcome: Option<(u32, LinkSubjectReply)>,
+    /// What the keeper made of each answer, by number, once a proof for it was ordered. Every
+    /// decided answer keeps its own, not only the latest, so a retried proof for any older
+    /// answer still reads what became of it (`stale`), never another answer's outcome
+    /// ([`reply_for`]). Each answer is ordered at most once and a request has at most
+    /// [`max_answers`] of them, so this holds at most that many entries.
+    outcomes: Vec<(u32, LinkSubjectReply)>,
 }
 
 /// Every live relay, keyed by the request's code hash.
@@ -406,13 +408,30 @@ fn subject_reply(stage: &Stage) -> LinkSubjectReply {
 }
 
 /// What a host's proof for the answer numbered `seq` reads once that answer is no longer
-/// waiting for it: the keeper's outcome for that answer when one was recorded (a re-signed
-/// answer keeps it), else what the relay's stage says.
+/// waiting for it: the keeper's outcome for that answer when one was recorded (each answer
+/// keeps its own after re-signs), else what the relay's stage says.
 fn reply_for(relay: &Relay, seq: u32) -> LinkSubjectReply {
-    match relay.outcome {
-        Some((ordered, reply)) if ordered == seq => reply,
-        _ => subject_reply(&relay.stage),
+    relay
+        .outcomes
+        .iter()
+        .find(|(ordered, _)| *ordered == seq)
+        .map_or_else(|| subject_reply(&relay.stage), |(_, reply)| *reply)
+}
+
+/// Most answers one request has: the first plus [`MAX_RESIGNS`] re-signs. Bounds
+/// [`Relay::outcomes`].
+fn max_answers() -> usize {
+    usize::from(MAX_RESIGNS) + 1
+}
+
+/// Record the keeper's `reply` for the answer numbered `seq`. One answer is ordered once, so a
+/// number is never recorded twice; the oldest entry gives way past [`max_answers`], which only
+/// a broken caller could reach.
+fn record_outcome(relay: &mut Relay, seq: u32, reply: LinkSubjectReply) {
+    if relay.outcomes.len() >= max_answers() {
+        relay.outcomes.remove(0);
     }
+    relay.outcomes.push((seq, reply));
 }
 
 /// The status the approver reads.
@@ -530,7 +549,7 @@ impl Auth {
                 answer: None,
                 stage: Stage::Approved,
                 released: false,
-                outcome: None,
+                outcomes: Vec::new(),
             },
         )
     }
@@ -866,7 +885,7 @@ impl Auth {
     /// before the keeper is asked; a second proof for the same answer, sent while the first is
     /// with the keeper, waits for that outcome and answers with it, so a committed change is
     /// never reported stale or refused because of a retry (#801). The keeper's outcome is kept
-    /// by answer number ([`Relay::outcome`]), so a retry that comes after the approver re-signed
+    /// by answer number ([`Relay::outcomes`]), so a retry that comes after the approver re-signed
     /// still reads what became of its own answer.
     ///
     /// [`JoinKeys::order_link_change`]: super::join_keys::JoinKeys::order_link_change
@@ -988,7 +1007,7 @@ impl Auth {
         if reply != LinkSubjectReply::Stale {
             relay.answer = None;
         }
-        relay.outcome = Some((seq, reply));
+        record_outcome(relay, seq, reply);
         let grant = (reply == LinkSubjectReply::Committed).then(|| LinkGrant::of(relay));
         drop(relays);
         // The roster took the change whatever happens to the request row, so both sides are

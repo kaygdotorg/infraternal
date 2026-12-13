@@ -142,8 +142,10 @@ Once every check of step 4 has passed, call `POST /auth/link-subject`:
   place free for it, it gets `stale`: keep waiting on `link-wait`, where the
   commit arrives.
 - A later `link-subject` for a `seq` the keeper already decided gets that
-  outcome, even after the approver signed again: a retried stale proof reads
-  `stale`, never `refused`.
+  `seq`'s own outcome, even after the approver signed again, more than once:
+  the server keeps one outcome per decided `seq` (at most 4 per request), so a
+  retried stale proof reads `stale`, never `refused` and never another `seq`'s
+  outcome.
 - If the request's 10 minutes end while the keeper orders the change, the
   server still records the outcome (it keeps the relay up to 60 seconds past
   the end for that), so a commit is served for its 600 seconds as below.

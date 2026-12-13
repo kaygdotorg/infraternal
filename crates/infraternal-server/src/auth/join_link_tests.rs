@@ -1159,6 +1159,115 @@ async fn a_retried_proof_after_a_resign_reads_its_own_outcome() {
     );
 }
 
+/// Each decided answer keeps its own outcome, not only the latest (#801): answers 1 and 2 of
+/// one request both went stale at the keeper and answer 3 waits for the host. A late retry of
+/// proof 1 reads `stale`, never `refused` (what the waiting answer would say) or answer 2's
+/// outcome, and once answer 3 commits, the retries of proofs 1 and 2 still read `stale`, never
+/// the newer answer's `committed`.
+#[tokio::test]
+async fn every_decided_answer_keeps_its_own_outcome() {
+    let (mut f, mut approver) = keeper_fixture().await;
+    let first = Host::new("build-01");
+    let second = Host::new("build-02");
+    let third = Host::new("build-03");
+    let (first_poll, first_code) = start(&f, &first, true).await;
+    let (poll, code) = start(&f, &second, true).await;
+    let reply = f
+        .auth
+        .device_join_start(
+            &third.name,
+            third.request(),
+            Some(&third.link()),
+            std::net::IpAddr::from([10, 0, 3, 1]),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let (third_poll, third_code) = (
+        str_field(&reply, "poll_token").to_owned(),
+        str_field(&reply, "user_code").to_owned(),
+    );
+    for code in [&first_code, &code, &third_code] {
+        tap(&mut f, code).await.unwrap();
+    }
+    for (host, code) in [(&first, &first_code), (&second, &code)] {
+        f.auth
+            .link_propose(&f.session, add_answer(&approver, host, code), NOW)
+            .await
+            .unwrap();
+    }
+    let sig = subject_sig(&second, &approver);
+    // Answer 1: the first host's proposal went in with it, on the same head.
+    assert_eq!(
+        f.auth
+            .link_subject(&first_poll, 1, &subject_sig(&first, &approver), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Committed
+    );
+    let LinkWait::Committed { change } = f.auth.link_wait(&first_poll, 1, NOW, None).await.unwrap()
+    else {
+        panic!("the first host saw no commit");
+    };
+    approver.changes.push(B64.decode(change).unwrap());
+    assert_eq!(
+        f.auth.link_subject(&poll, 1, &sig, NOW).await.unwrap(),
+        LinkSubjectReply::Stale
+    );
+    // Answer 2, on the new head; the third host commits before its proof, moving the head.
+    let status = f
+        .auth
+        .link_propose(&f.session, add_answer(&approver, &second, &code), NOW)
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "waiting_host");
+    f.auth
+        .link_propose(&f.session, add_answer(&approver, &third, &third_code), NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.auth
+            .link_subject(&third_poll, 1, &subject_sig(&third, &approver), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Committed
+    );
+    let LinkWait::Committed { change } = f.auth.link_wait(&third_poll, 1, NOW, None).await.unwrap()
+    else {
+        panic!("the third host saw no commit");
+    };
+    approver.changes.push(B64.decode(change).unwrap());
+    assert_eq!(
+        f.auth.link_subject(&poll, 2, &sig, NOW).await.unwrap(),
+        LinkSubjectReply::Stale
+    );
+    // Answer 3 waits for the host; the late retries read their own outcomes.
+    let status = f
+        .auth
+        .link_propose(&f.session, add_answer(&approver, &second, &code), NOW)
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "waiting_host");
+    for seq in [1, 2] {
+        assert_eq!(
+            f.auth.link_subject(&poll, seq, &sig, NOW).await.unwrap(),
+            LinkSubjectReply::Stale,
+            "answer {seq} while answer 3 waits"
+        );
+    }
+    assert_eq!(
+        f.auth.link_subject(&poll, 3, &sig, NOW).await.unwrap(),
+        LinkSubjectReply::Committed
+    );
+    for seq in [1, 2] {
+        assert_eq!(
+            f.auth.link_subject(&poll, seq, &sig, NOW).await.unwrap(),
+            LinkSubjectReply::Stale,
+            "answer {seq} after answer 3 committed"
+        );
+    }
+}
+
 /// A second proof for an answer already with the keeper waits for its outcome in one of the
 /// long-poll places every wait shares (#801). With none free it is told `stale` at once, which
 /// sends the host back to `link-wait`, instead of waiting outside the cap. The bound below is
