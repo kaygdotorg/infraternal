@@ -184,13 +184,24 @@ pub(crate) fn link_qr(link: &str) -> Option<Zeroizing<String>> {
     Some(rendered)
 }
 
-/// Write the link, its QR code and the warning to `terminal`, which is the controlling
-/// terminal (`/dev/tty`) and never stdout or stderr (§4).
+/// The trusted-terminal warning (paper §6.1, Astra #901 r8). Both `up` and `server init`
+/// print it before any link, so the person checks the terminal path (the console, or SSH from
+/// their own device) before a secret is on the screen. One string for both, so the two
+/// prompts cannot drift.
+pub(crate) const TRUSTED_TERMINAL: &str = "This terminal will show a link that adds this computer as a device.\nUse it only in a terminal you trust: this computer's console, or SSH\nfrom your own device.";
+
+/// Write the trusted-terminal warning, then the link, its QR code and the closing warning to
+/// `terminal`, which is the controlling terminal (`/dev/tty`) and never stdout or stderr
+/// (§4). The warning comes first, before any byte of the link.
 ///
 /// # Errors
 /// The terminal could not be written.
 pub(crate) fn show_on_terminal(terminal: &mut impl Write, link: &str, qr: &str) -> io::Result<()> {
-    let mut shown = Zeroizing::new(String::with_capacity(link.len() + qr.len() + 160));
+    let mut shown = Zeroizing::new(String::with_capacity(
+        TRUSTED_TERMINAL.len() + link.len() + qr.len() + 160,
+    ));
+    shown.push_str(TRUSTED_TERMINAL);
+    shown.push_str("\n\n");
     shown.push_str("Open this link on your phone or computer to approve this device:\n\n");
     shown.push_str(link);
     shown.push_str("\n\n");

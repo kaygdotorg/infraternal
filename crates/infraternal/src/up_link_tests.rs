@@ -139,13 +139,19 @@ fn the_qr_code_is_byte_mode_at_level_m() {
     assert!(lines.iter().all(|line| line.chars().count() == width));
 }
 
-/// The terminal gets the link, the QR code and the warning; nothing else is written.
+/// The terminal gets the trusted-terminal warning first, exactly [`TRUSTED_TERMINAL`], and
+/// only then the link, the QR code and the closing warning (Astra #901 r8).
 #[test]
-fn the_terminal_shows_the_link_qr_and_warning() {
+fn the_terminal_shows_the_warning_before_the_link_and_qr() {
+    let link = "https://x.example/#join=a&k=b";
     let mut terminal = Vec::new();
-    show_on_terminal(&mut terminal, "https://x.example/#join=a&k=b", "QR\n").unwrap();
+    show_on_terminal(&mut terminal, link, "QR\n").unwrap();
     let shown = String::from_utf8(terminal).unwrap();
-    assert!(shown.contains("https://x.example/#join=a&k=b"));
-    assert!(shown.contains("QR\n"));
+    let (warning, rest) = shown.split_once("\n\n").unwrap();
+    assert_eq!(warning, TRUSTED_TERMINAL);
+    let link_at = shown.find(link).unwrap();
+    let qr_at = shown.find("QR\n").unwrap();
+    assert!(TRUSTED_TERMINAL.len() < link_at && link_at < qr_at);
+    assert!(rest.starts_with("Open this link"));
     assert!(shown.contains("Don't paste this link anywhere but your own device"));
 }
