@@ -8579,3 +8579,18 @@ access (#341 B19).
        "Run a relay here" switch sets the admin-signed Relay role. The plan
        is written now, and the build comes after join links (L1).
      - **Later:** the feedback plugin (#773) questions.
+
+536. **Native terminal drawing spike now; Mac app joins through the CLI
+     (owner, 2026-12-13 evening, D238, #876):**
+     - **libghostty stays current:** asked about the shared terminal
+       engine, kayg said "please keep it updated" (the 2026-11-21 standing
+       rule: libghostty-vt and ghostty-web follow upstream, each update in
+       its own job, never slower).
+     - **Spike now, on iOS and macOS:** "we should definitely do it on both
+       iOS and macos ... start the spike now". The D238 measurement starts
+       now and adds Ghostty's own Metal renderer as a candidate next to our
+       own Metal drawing over libghostty-vt and the web terminal in a web
+       view. The renderer is still chosen by kayg from the measured numbers.
+     - **The Mac app joins a device through the CLI:** "CLI yes". The app
+       never shows a join link itself (join-link §4: only a real terminal);
+       its join button opens Terminal running `infraternal up <server>`.
