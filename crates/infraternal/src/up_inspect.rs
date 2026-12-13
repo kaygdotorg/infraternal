@@ -253,6 +253,28 @@ fn process_data(process: &Path, value: &[u8]) -> io::Result<PathBuf> {
 /// (`up::install::manual`, D545).
 pub(in crate::up) const OTHER_SOFTWARE: &str = "infraternal up didn't make it, so whether to stop or remove it is your call; up won't touch it.";
 
+/// `text` as `up` may print it on the person's terminal: unchanged when it has no control
+/// character, else with each one escaped (`\n`, `\r`, `\u{1b}`), so text read from disk or
+/// from the service manager can never start a new line or move the cursor inside a refusal.
+/// Any account can run a program from a path it names, so a process's program path is such
+/// text; unit names and setting values come from root's configuration and are escaped too.
+pub(in crate::up) fn shown(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.chars().any(char::is_control) {
+        text.chars()
+            .map(|character| {
+                if character.is_control() {
+                    character.escape_default().collect()
+                } else {
+                    character.to_string()
+                }
+            })
+            .collect::<String>()
+            .into()
+    } else {
+        text.into()
+    }
+}
+
 /// A running process as the person can find it: its process ID and program,
 /// `process 4242 (/opt/x/infraternal)`. The program is left out when the kernel no longer
 /// shows it.
@@ -261,7 +283,7 @@ fn process_named(process: &Path) -> String {
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     match fs::read_link(process.join("exe")) {
-        Ok(program) => format!("process {id} ({})", program.display()),
+        Ok(program) => format!("process {id} ({})", shown(&program.to_string_lossy())),
         Err(_) => format!("process {id}"),
     }
 }
@@ -478,7 +500,7 @@ fn unresolved(unit: &OsStr) -> io::Error {
         io::ErrorKind::PermissionDenied,
         format!(
             "Could not resolve the command for service {} through systemd. Inspect that service or restore manager access before retrying infraternal up.",
-            unit.to_string_lossy()
+            shown(&unit.to_string_lossy())
         ),
     )
 }
@@ -627,7 +649,7 @@ fn installed(unit: &OsStr) -> io::Error {
         io::ErrorKind::PermissionDenied,
         format!(
             "Service {} invokes infraternal. Use its existing server or infraternal agent; inspect that service before retrying infraternal up on a fresh host.",
-            unit.to_string_lossy()
+            shown(&unit.to_string_lossy())
         ),
     )
 }
@@ -933,7 +955,7 @@ fn check_product_service(
             io::ErrorKind::PermissionDenied,
             format!(
                 "Server service {} has ambient capabilities or manages a protected infraternal directory. Inspect its settings before retrying infraternal up.",
-                unit.to_string_lossy()
+                shown(&unit.to_string_lossy())
             ),
         ));
     }
@@ -950,7 +972,7 @@ fn check_product_service(
         io::ErrorKind::PermissionDenied,
         format!(
             "Server service {} may use the system runtime or host mesh. Run it under a non-root account or give it private runtime and network namespaces before retrying infraternal up.",
-            unit.to_string_lossy()
+            shown(&unit.to_string_lossy())
         ),
     ))
 }
@@ -1772,6 +1794,31 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
             "{text}"
         );
         assert_no_command(&text);
+    }
+
+    /// Text from disk or the service manager is printed with its control characters escaped
+    /// (orch on r13f): any account can run a program from a path holding a line break, a
+    /// carriage return or an escape sequence, and a refusal naming that process must stay one
+    /// line that hides nothing. Plain text is printed as it is.
+    #[test]
+    fn a_name_from_disk_is_printed_escaped() {
+        assert!(matches!(
+            shown("/opt/x/infraternal"),
+            std::borrow::Cow::Borrowed("/opt/x/infraternal")
+        ));
+        assert_eq!(
+            shown("/opt/x\nsudo id\r\u{1b}[2K"),
+            r"/opt/x\nsudo id\r\u{1b}[2K"
+        );
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        let process = fixture.0.join("4242");
+        fs::create_dir(&process).unwrap();
+        std::os::unix::fs::symlink("/opt/x\nsudo id #", process.join("exe")).unwrap();
+        let text = running_conflict(&process, b"infra\0")
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains(r"process 4242 (/opt/x\nsudo id #)"), "{text}");
+        assert!(!text.chars().any(char::is_control), "{text:?}");
     }
 
     /// A mesh interface `up` didn't make is named, with no command (orch on r13c).

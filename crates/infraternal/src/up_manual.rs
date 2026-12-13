@@ -57,8 +57,8 @@ const MANAGER_FOLDERS: [&str; 4] = [
 /// agent's unit, then the data folder's entries other than a server's, sorted.
 ///
 /// # Errors
-/// A path can't be inspected, or the data folder holds a name that isn't text (no command
-/// could name it).
+/// A path can't be inspected, or the data folder holds a name that isn't text or holds a
+/// control character (no printed command can name it safely).
 pub(super) fn foreign_paths(
     root: &Path,
     owner: u32,
@@ -96,11 +96,19 @@ pub(super) fn foreign_paths(
                     continue;
                 }
                 let name = entry.file_name();
-                let Some(name) = name.to_str() else {
+                // Each name goes into a printed command, one per line, that the person runs
+                // with sudo. A name that isn't text can't be printed, and one with a control
+                // character (a line break, a carriage return, an escape sequence) could start
+                // or hide a second line inside the quoted path, so neither is ever printed.
+                // The refusal shows the name escaped (`Debug`), never as it is.
+                let Some(name) = name
+                    .to_str()
+                    .filter(|name| !name.chars().any(char::is_control))
+                else {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
-                            "{} holds an entry whose name isn't text. Move it out of that folder, then run infraternal up again.",
+                            "{} holds an entry named {name:?}, which can't be printed as a command. Move it out of that folder, then run infraternal up again.",
                             base.display()
                         ),
                     ));
@@ -429,5 +437,56 @@ mod tests {
         );
         assert_eq!(super::word(Path::new("/tmp/a b")), "'/tmp/a b'");
         assert_eq!(super::word(Path::new("/tmp/it's")), r"'/tmp/it'\''s'");
+    }
+
+    /// Names in the data folder go into commands the person runs with sudo, one per line
+    /// (orch on r13f). A space, a quote, `$` and a backtick are quoted into one shell word;
+    /// a line break, a carriage return or an escape character refuses instead, so no name
+    /// can start or hide a second command, and the refusal shows the name escaped.
+    #[test]
+    fn a_name_is_quoted_or_refused_never_split() {
+        let owner = nix::unistd::geteuid().as_raw();
+        let none = super::journal::Snapshot::default();
+        for (name, quoted) in [
+            ("a b", "'a b'"),
+            ("it's", r"'it'\''s'"),
+            ("$HOME", "'$HOME'"),
+            ("`id`", "'`id`'"),
+        ] {
+            let root =
+                std::env::temp_dir().join(format!("manual-{}", uuid::Uuid::new_v4().simple()));
+            let base = root.join("var/lib/infraternal");
+            fs::create_dir_all(&base).unwrap();
+            fs::write(base.join(name), "").unwrap();
+            let text = super::manual_steps(&root, owner, &none).unwrap().unwrap();
+            let line = text
+                .lines()
+                .find(|line| line.contains("sudo mv"))
+                .unwrap_or_else(|| panic!("{text}"));
+            // The whole path is one quoted word: the scratch folder's path is plain.
+            let expected = format!("'{}/{}", base.display(), &quoted[1..]);
+            assert_eq!(super::word(&base.join(name)), expected);
+            assert!(
+                line.contains(&format!("sudo mv {expected} ")),
+                "{name}: {line}"
+            );
+            fs::remove_dir_all(&root).unwrap();
+        }
+        for (name, escaped) in [
+            ("x\nsudo id #", r"x\nsudo id #"),
+            ("x\rsudo id #", r"x\rsudo id #"),
+            ("x\u{1b}[2Ky", r"x\u{1b}[2Ky"),
+        ] {
+            let root =
+                std::env::temp_dir().join(format!("manual-{}", uuid::Uuid::new_v4().simple()));
+            let base = root.join("var/lib/infraternal");
+            fs::create_dir_all(&base).unwrap();
+            fs::write(base.join(name), "").unwrap();
+            let error = super::manual_steps(&root, owner, &none).unwrap_err();
+            let text = error.to_string();
+            assert!(text.contains(escaped), "{text}");
+            assert!(!text.chars().any(char::is_control), "{text:?}");
+            fs::remove_dir_all(&root).unwrap();
+        }
     }
 }

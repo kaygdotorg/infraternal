@@ -106,6 +106,8 @@ impl Disagreement {
     /// that it affects every service on the device. Shared configuration belongs to whoever
     /// manages the device's services: it is named, never given a command (orch on r13c).
     pub(in crate::up) fn text(&self) -> String {
+        // The value is the manager's text; escaped so it can't break the line it is on.
+        let shown = super::inspect::shown;
         match self {
             Self::Unreadable(cause) => format!(
                 "Couldn't confirm what the service manager would run for {SERVICE_NAME} ({cause}), so up stops here."
@@ -115,7 +117,8 @@ impl Disagreement {
                 value,
                 shared,
             } if shared.is_empty() => format!(
-                "The service manager would run {SERVICE_NAME} with {name} set to {value}, which infraternal up didn't write, so up stops here."
+                "The service manager would run {SERVICE_NAME} with {name} set to {}, which infraternal up didn't write, so up stops here.",
+                shown(value)
             ),
             Self::Setting {
                 name,
@@ -125,14 +128,16 @@ impl Disagreement {
                 let files: Vec<String> = shared
                     .iter()
                     .map(|path| {
-                        super::inspect::package_of(path).map_or_else(
-                            || path.display().to_string(),
-                            |package| format!("{} (from the package {package})", path.display()),
-                        )
+                        let file = shown(&path.to_string_lossy()).into_owned();
+                        match super::inspect::package_of(path) {
+                            Some(package) => format!("{file} (from the package {package})"),
+                            None => file,
+                        }
                     })
                     .collect();
                 format!(
-                    "The service manager would run {SERVICE_NAME} with {name} set to {value}, which infraternal up didn't write, so up stops here. These drop-in files apply to it and to every other service on this device: {}. One of them sets {name}. They belong to whoever manages this device's services, so whether to change them is that person's call; infraternal up won't touch them.",
+                    "The service manager would run {SERVICE_NAME} with {name} set to {}, which infraternal up didn't write, so up stops here. These drop-in files apply to it and to every other service on this device: {}. One of them sets {name}. They belong to whoever manages this device's services, so whether to change them is that person's call; infraternal up won't touch them.",
+                    shown(value),
                     files.join(", ")
                 )
             }
