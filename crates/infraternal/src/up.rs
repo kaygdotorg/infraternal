@@ -89,6 +89,9 @@ const MAX_HANDOFF_BYTES: usize = 16 * 1024;
 const INSTALL_CHECK_REQUEST: &[u8] = b"UPCHECK1";
 /// The root helper's result line for a machine without `nft` (#713).
 const MISSING_NFT_MARKER: &str = "UP_MISSING_NFT";
+/// The root helper's result line for a join that must start over (#801 L1, Astra #901 r8):
+/// its exit code alone reads as a refused permission.
+const START_OVER_MARKER: &str = "UP_START_OVER";
 #[cfg(any(target_os = "macos", test))]
 /// User-mode Mac refresh message shared with a Linux regression test.
 const MACOS_USER_REFRESH_MESSAGE: &str = "this Mac already runs infraternal in user mode with another build; updating its CLI, mesh helper, infraternal-desktop-helper, InfraternalCaptureHelper.app, and infraternal agent to this one.";
@@ -426,7 +429,7 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
         ),
         LinkRefusal::StartOver => (
             "This device couldn't finish joining.",
-            "Remove it in Devices, then run infraternal up --start-over.",
+            "Remove it in Devices, then run sudo infraternal up <address> --start-over.",
         ),
     }
 }
@@ -1153,6 +1156,9 @@ pub(crate) fn run_helper(server_input: &str, _json_output: bool) -> ExitCode {
     if matches!(result, Err(Failure::MissingNft(_))) {
         println!("{MISSING_NFT_MARKER}");
     }
+    if result == Err(Failure::Link(crate::up_link::LinkRefusal::StartOver)) {
+        println!("{START_OVER_MARKER}");
+    }
     if let Err(Failure::Refused(reason)) = result {
         println!("UP_REASON={}", reason.as_str());
     }
@@ -1336,10 +1342,7 @@ fn install_handoff(
                 #[cfg(target_os = "macos")]
                 let activation =
                     env::current_exe().and_then(|image| install.activate(&image, host));
-                activation.map_err(|error| {
-                    eprintln!("{error}");
-                    Failure::Partial
-                })
+                activation.map_err(|error| activation_failure(&error))
             }
             .await;
             #[cfg(target_os = "linux")]
@@ -1363,6 +1366,18 @@ fn install_handoff(
         infraternal_shim::exit_by_signal(signal);
     }
     result
+}
+
+/// What a failed activation means for the person. A join that must start over is that typed
+/// refusal, whose words `up` prints with the server's address (Astra #901 r8); anything else
+/// is printed here and is a partial install.
+fn activation_failure(error: &io::Error) -> Failure {
+    #[cfg(target_os = "linux")]
+    if crate::up_link_helper::must_start_over(error) {
+        return Failure::Link(crate::up_link::LinkRefusal::StartOver);
+    }
+    eprintln!("{error}");
+    Failure::Partial
 }
 
 /// The server origin given to `up`: HTTPS only, with nothing after the host and port.
@@ -2062,6 +2077,12 @@ fn judge_helper(
     {
         return Err(Failure::MissingNft(Distribution::current()));
     }
+    if output
+        .split(|byte| *byte == b'\n')
+        .any(|line| line == START_OVER_MARKER.as_bytes())
+    {
+        return Err(Failure::Link(crate::up_link::LinkRefusal::StartOver));
+    }
     let installation_started = output
         .split(|byte| *byte == b'\n')
         .any(|line| line == b"UP_STAGE=installation");
@@ -2295,6 +2316,9 @@ fn fail(json_output: bool, failure: Failure) -> ExitCode {
 fn fail_for(json_output: bool, failure: Failure, server: Option<&str>) -> ExitCode {
     let (message, next) = failure.text();
     let named = server.and_then(|server| named_failure(failure, server));
+    let next = server
+        .and_then(|server| named_next(failure, server))
+        .unwrap_or_else(|| next.to_owned());
     let data = match failure {
         Failure::Refused(reason) => json!({ "reason": reason.as_str() }),
         _ => json!({}),
@@ -2307,7 +2331,7 @@ fn fail_for(json_output: bool, failure: Failure, server: Option<&str>) -> ExitCo
             data,
         )
         .with_text_message(named.as_deref().unwrap_or(message))
-        .with_text_next(vec![next.to_owned()]),
+        .with_text_next(vec![next]),
         json_output,
         failure.exit(),
     )
@@ -2327,6 +2351,19 @@ fn named_failure(failure: Failure, server: &str) -> Option<String> {
     }
 }
 
+/// The next step for `failure` with the server's real address in the command, when the step
+/// is a command that needs it: starting over takes the address (Astra #901 r7). `None` keeps
+/// the generic step, which names `<address>`.
+fn named_next(failure: Failure, server: &str) -> Option<String> {
+    let server = server.trim_end_matches('/');
+    match failure {
+        Failure::Link(crate::up_link::LinkRefusal::StartOver) => Some(format!(
+            "Remove it in Devices, then run sudo infraternal up {server} --start-over."
+        )),
+        _ => None,
+    }
+}
+
 /// The two `up` entry points over a private machine (#713, #714).
 #[cfg(all(test, target_os = "linux"))]
 #[path = "up_entry_tests.rs"]
@@ -2340,6 +2377,49 @@ mod tests {
         approval_qr, encode_handoff, install_system_service, invoke_sudo, machine_key_short,
         map_remote_failure, named_failure, read_handoff, sudo_command, trusted_program,
     };
+
+    /// A join that must start over reaches the person as that typed refusal, with the
+    /// server's real address in the command, both on the first failure (the failed start in
+    /// the root helper, carried back by its marker) and on the retry (Astra #901 r8). Only
+    /// without an address does the text name `<address>`.
+    #[test]
+    fn a_start_over_names_the_whole_command_on_the_first_failure_and_the_retry() {
+        use crate::up_link::LinkRefusal;
+        use std::os::unix::process::ExitStatusExt as _;
+        let start_over = Failure::Link(LinkRefusal::StartOver);
+        // First failure: the helper's failed start is the typed refusal, not a partial one.
+        let failed = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            crate::up_link_helper::MustStartOver,
+        );
+        assert_eq!(super::activation_failure(&failed), start_over);
+        assert_eq!(
+            super::activation_failure(&std::io::Error::other("the service did not start")),
+            Failure::Partial
+        );
+        let output = format!(
+            "UP_STAGE=installation\n{}\nUP_RESULT={}\n",
+            super::START_OVER_MARKER,
+            start_over.exit_code()
+        );
+        let status = std::process::ExitStatus::from_raw(i32::from(start_over.exit_code()) << 8);
+        assert_eq!(
+            super::judge_helper(output.as_bytes(), status, true),
+            Err(start_over)
+        );
+        // The retry ends the same way (`Started::StartOver`), and both print the command with
+        // the server's address.
+        let next = super::named_next(start_over, "https://infra.example.org/").unwrap();
+        assert!(
+            next.contains("sudo infraternal up https://infra.example.org --start-over"),
+            "{next}"
+        );
+        let (_, generic) = start_over.text();
+        assert!(
+            generic.contains("sudo infraternal up <address> --start-over"),
+            "{generic}"
+        );
+    }
 
     /// Every way a join link ends is a refusal with the same D303 exit, and only the end
     /// after a signature tells the person to check Devices instead of asking for a new link

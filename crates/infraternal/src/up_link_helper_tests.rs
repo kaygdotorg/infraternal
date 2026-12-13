@@ -399,7 +399,9 @@ async fn a_failed_start_that_made_a_link_is_refused_until_start_over() {
             .unwrap();
         Err(io::Error::other("the service did not start"))
     });
-    assert_eq!(result.unwrap_err().to_string(), START_OVER_TEXT);
+    let error = result.unwrap_err();
+    assert!(must_start_over(&error), "{error}");
+    assert_eq!(error.to_string(), START_OVER_TEXT);
     assert_eq!(
         infraternal_agent::browser_peers::stored_installation(&join).unwrap(),
         Some(settle.installation()),

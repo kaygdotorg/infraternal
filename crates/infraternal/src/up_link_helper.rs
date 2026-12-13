@@ -705,8 +705,30 @@ pub(super) enum Undone {
     StartOver,
 }
 
-/// What `up` says when a join must start over (D469: "device").
-pub(super) const START_OVER_TEXT: &str = "This device couldn't finish joining. Remove it in Devices, then run `infraternal up --start-over`.";
+/// What the helper says when a join must start over (D469: "device"). The helper does not
+/// know the server's address, so it names the argument; `up` itself prints the real one.
+pub(super) const START_OVER_TEXT: &str = "This device couldn't finish joining. Remove it in Devices, then run `sudo infraternal up <address> --start-over`.";
+
+/// The error a failed first start ends with when the join must start over: its words are
+/// [`START_OVER_TEXT`], and [`must_start_over`] finds it, so `up` reports the typed refusal
+/// with the server's address instead of a partial install (Astra #901 r8).
+#[derive(Debug)]
+pub(super) struct MustStartOver;
+
+impl std::fmt::Display for MustStartOver {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(START_OVER_TEXT)
+    }
+}
+
+impl std::error::Error for MustStartOver {}
+
+/// Whether `error` is [`activate_settled`]'s [`MustStartOver`].
+pub(super) fn must_start_over(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.downcast_ref::<MustStartOver>().is_some())
+}
 
 /// Run `activate` (the first start of the infraternal agent's service) with a join link's
 /// accepted roster settled into `agent` just before it ([`Settle::apply`]), and taken back
@@ -716,7 +738,7 @@ pub(super) const START_OVER_TEXT: &str = "This device couldn't finish joining. R
 ///
 /// # Errors
 /// Settling or activation failed; after a failed activation the identity is back in the
-/// pending join. When the join must start over, the error says so ([`START_OVER_TEXT`]).
+/// pending join. When the join must start over, the error is [`MustStartOver`].
 pub(super) fn activate_settled(
     settle: Option<&Settle>,
     agent: &Path,
@@ -740,7 +762,7 @@ pub(super) fn activate_settled(
             eprintln!("{failed}");
             Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                START_OVER_TEXT,
+                MustStartOver,
             ))
         }
         // The marker stays: the next `up` checks what is left before anything else and
