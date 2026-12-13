@@ -226,7 +226,7 @@ pub(in crate::up) fn changed(path: &Path) -> io::Error {
     ))
 }
 
-/// Move `name` in `from`, a `kind` with identity `identity`, to `to_name` in `to`; returns the
+/// Move `name` in `from`, a `kind` with identity `checked_as`, to `to_name` in `to`; returns the
 /// identity it has there. The entry must still be the one checked, before and after a rename;
 /// across filesystems a link is made again and a file copied (0600, synced), the destination
 /// folder synced, the source checked once more, and only then removed (Astra #901 r14 P2-4).
@@ -236,7 +236,7 @@ pub(in crate::up) fn move_entry(
     to: &Folder,
     to_name: &str,
     kind: Kind,
-    identity: (u64, u64),
+    checked_as: (u64, u64),
 ) -> io::Result<(u64, u64)> {
     let path = from.path.join(name);
     let still = |folder: &Folder, name: &str, expected: (u64, u64)| -> io::Result<()> {
@@ -245,13 +245,13 @@ pub(in crate::up) fn move_entry(
             _ => Err(changed(&path)),
         }
     };
-    still(from, name, identity)?;
+    still(from, name, checked_as)?;
     match renameat(&from.fd, name, &to.fd, to_name) {
         Ok(()) => {
             fsync(&to.fd)?;
             fsync(&from.fd)?;
-            still(to, to_name, identity)?;
-            return Ok(identity);
+            still(to, to_name, checked_as)?;
+            return Ok(checked_as);
         }
         Err(Errno::EXDEV) => {}
         Err(errno) => return Err(errno.into()),
@@ -269,7 +269,7 @@ pub(in crate::up) fn move_entry(
                 Mode::empty(),
             )?;
             let opened = fstat(&source)?;
-            if self::identity(&opened) != identity || !is(&opened, libc::S_IFREG) {
+            if identity(&opened) != checked_as || !is(&opened, libc::S_IFREG) {
                 return Err(changed(&path));
             }
             let copy = openat(
@@ -294,7 +294,7 @@ pub(in crate::up) fn move_entry(
         }
     }
     fsync(&to.fd)?;
-    still(from, name, identity)?;
+    still(from, name, checked_as)?;
     unlinkat(&from.fd, name, UnlinkatFlags::NoRemoveDir)?;
     fsync(&from.fd)?;
     let moved = stat_at(to, to_name)?.ok_or_else(|| changed(&path))?;
