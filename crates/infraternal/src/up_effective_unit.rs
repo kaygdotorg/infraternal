@@ -1,6 +1,9 @@
 //! What the service manager would really run for `up`'s two root units, the infraternal
 //! agent's and the host firewall loader's, checked against what `up` writes before either
-//! starts (#801 L1; Astra #901 r16 P1-3, P2-5; Astra r17 P1-3, P1-4, P2-8).
+//! starts (#801 L1; Astra #901 r16 P1-3, P2-5; Astra r17 P1-3, P1-4, P2-8). The firewall
+//! loader unit a person wrote by hand, which `up` takes over and a rollback puts back and
+//! restarts as root, gets the same proof against the one shape `up` accepts for it, before
+//! the takeover and before the restart (Astra r18 P1-b).
 //!
 //! The unit file's bytes are not enough: drop-ins can change what a service runs, or as
 //! whom, without touching the file. Drop-ins for every service (`service.d`, `-.service.d`)
@@ -63,7 +66,8 @@ const OLDEST: u32 = 232;
 /// manager applies to one of `up`'s units is that unit's own or every `infraternal-` unit's.
 const SHARED_DROP_INS: [&str; 2] = ["service.d", "-.service.d"];
 
-/// One of the two root units `up` publishes and starts.
+/// A root unit whose effective form `up` proves: one of the two it publishes and starts, or
+/// the hand-written firewall loader unit it takes over and may put back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::up) enum Unit {
     /// The infraternal agent's unit. `with_pre` for the units that run the `SELinux` label
@@ -74,6 +78,11 @@ pub(in crate::up) enum Unit {
     },
     /// The host firewall loader's unit, which runs as root before the network is up.
     Firewall,
+    /// The firewall loader unit a person wrote by hand, at the same path, that `up` takes
+    /// over and a rollback restores: it may only load `/etc/nftables/infraternal-host.nft`
+    /// with `nft`, after an optional `nft delete table inet infraternal_host` (the shape
+    /// `host_firewall::known_hand_firewall_unit` accepts in the file), and nothing else.
+    HandFirewall,
 }
 
 impl Unit {
@@ -81,7 +90,7 @@ impl Unit {
     pub(in crate::up) fn service(self) -> &'static str {
         match self {
             Self::Agent { .. } => SERVICE_NAME,
-            Self::Firewall => HOST_FIREWALL_SERVICE,
+            Self::Firewall | Self::HandFirewall => HOST_FIREWALL_SERVICE,
         }
     }
 
@@ -90,15 +99,28 @@ impl Unit {
     fn object(self) -> &'static str {
         match self {
             Self::Agent { .. } => "/org/freedesktop/systemd1/unit/infraternal_2dagent_2eservice",
-            Self::Firewall => "/org/freedesktop/systemd1/unit/infraternal_2dfirewall_2eservice",
+            Self::Firewall | Self::HandFirewall => {
+                "/org/freedesktop/systemd1/unit/infraternal_2dfirewall_2eservice"
+            }
         }
     }
 
-    /// The unit file `up` publishes for it.
+    /// The unit file `up` publishes for it (for the hand-written one, where it was).
     fn published(self) -> &'static str {
         match self {
             Self::Agent { .. } => "/etc/systemd/system/infraternal-agent.service",
-            Self::Firewall => "/etc/systemd/system/infraternal-firewall.service",
+            Self::Firewall | Self::HandFirewall => {
+                "/etc/systemd/system/infraternal-firewall.service"
+            }
+        }
+    }
+
+    /// Whether `listed`, the manager's command list `name`, is one this unit may run: exactly
+    /// [`Unit::expected_exec`] for `up`'s own units, [`hand_runs`] for the hand-written one.
+    fn runs(self, name: &str, listed: &[(String, Vec<String>, bool)]) -> bool {
+        match self {
+            Self::HandFirewall => hand_runs(name, listed),
+            _ => listed == self.expected_exec(name),
         }
     }
 
@@ -128,6 +150,32 @@ impl Unit {
             )],
             _ => Vec::new(),
         }
+    }
+}
+
+/// The rules file the hand-written firewall loader unit loads.
+const HAND_RULES: &str = "/etc/nftables/infraternal-host.nft";
+
+/// Whether the command list `name` of the hand-written firewall loader unit is one `up`
+/// accepts: `ExecStart` exactly one `nft -f /etc/nftables/infraternal-host.nft`;
+/// `ExecStartPre` none, or one `nft delete table inet infraternal_host`; every other list
+/// empty. `nft` is any absolute path whose file name is `nft`, run under its own path as
+/// its first argument; a failure may be ignored (`-`), as the file allows.
+fn hand_runs(name: &str, listed: &[(String, Vec<String>, bool)]) -> bool {
+    let nft = |(path, arguments, _): &(String, Vec<String>, bool), rest: &[&str]| {
+        let program = Path::new(path);
+        program.is_absolute()
+            && program.file_name().is_some_and(|file| file == "nft")
+            && arguments.first() == Some(path)
+            && arguments.get(1..).is_some_and(|tail| tail == rest)
+    };
+    match (name, listed) {
+        ("ExecStart", [command]) => nft(command, &["-f", HAND_RULES]),
+        ("ExecStartPre", [command]) => {
+            nft(command, &["delete", "table", "inet", "infraternal_host"])
+        }
+        ("ExecStart", _) => false,
+        (_, listed) => listed.is_empty(),
     }
 }
 
@@ -541,7 +589,7 @@ pub(in crate::up) fn disagreement(
         else {
             return unreadable(name);
         };
-        if listed != unit.expected_exec(name) {
+        if !unit.runs(name, &listed) {
             return setting(name, answer.map_or("", String::as_str));
         }
     }
@@ -771,6 +819,84 @@ mod tests {
             "{text}"
         );
         super::super::inspect::assert_no_command(&text);
+    }
+
+    /// The hand-written firewall loader unit, which a rollback restores and restarts as root,
+    /// gets the same proof against the one shape `up` accepts (Astra r18 P1-b): `nft` loading
+    /// the rules file, after an optional table delete, from the unit's own file, with no
+    /// drop-in of its own, as in `/usr/local/lib/systemd/system`, and nothing else set.
+    #[test]
+    fn the_hand_written_firewall_unit_gets_the_same_proof() {
+        let hand = |pre: bool, drop_ins: &[&str]| {
+            let (mut exec, settings, answers) = ours(Unit::Firewall, 257, drop_ins);
+            let nft = "/usr/sbin/nft";
+            let at = |name: &str| EXEC.iter().position(|(known, _)| *known == name).unwrap();
+            exec[at("ExecStart")] = format!(
+                "a(sasbttttuii) 1 \"{nft}\" 3 \"{nft}\" \"-f\" \"/etc/nftables/infraternal-host.nft\" false 0 0 0 0 0 0 0"
+            );
+            if pre {
+                exec[at("ExecStartPre")] = format!(
+                    "a(sasbttttuii) 1 \"{nft}\" 5 \"{nft}\" \"delete\" \"table\" \"inet\" \"infraternal_host\" true 0 0 0 0 0 0 0"
+                );
+            }
+            (exec, settings, answers)
+        };
+        for pre in [false, true] {
+            let (exec, settings, answers) =
+                hand(pre, &["/usr/lib/systemd/system/service.d/10-timeout.conf"]);
+            assert_eq!(
+                disagreement(Unit::HandFirewall, 257, &exec, &settings, &answers),
+                None,
+                "{pre}"
+            );
+        }
+        // `up`'s own firewall unit is not the hand-written one, nor the other way round.
+        let (exec, settings, answers) = ours(Unit::Firewall, 257, &[]);
+        assert!(disagreement(Unit::HandFirewall, 257, &exec, &settings, &answers).is_some());
+        let (exec, settings, answers) = hand(false, &[]);
+        assert!(disagreement(Unit::Firewall, 257, &exec, &settings, &answers).is_some());
+        // A drop-in of its own anywhere the manager reads one, a folder `up` never lists.
+        let own = "/usr/local/lib/systemd/system/infraternal-firewall.service.d/10-x.conf";
+        let (exec, settings, answers) = hand(true, &[own]);
+        let refused = disagreement(Unit::HandFirewall, 257, &exec, &settings, &answers).unwrap();
+        assert_eq!(refused, Disagreement::DropIn(own.into()));
+        let text = refused.text(Unit::HandFirewall);
+        assert!(text.contains(own), "{text}");
+        super::super::inspect::assert_no_command(&text);
+        // Another command, another rules file, or another setting.
+        let (mut exec, settings, answers) = hand(false, &[]);
+        let post = EXEC
+            .iter()
+            .position(|(name, _)| *name == "ExecStartPost")
+            .unwrap();
+        exec[post] =
+            "a(sasbttttuii) 1 \"/bin/sh\" 2 \"/bin/sh\" \"-c\" false 0 0 0 0 0 0 0".to_owned();
+        assert!(matches!(
+            disagreement(Unit::HandFirewall, 257, &exec, &settings, &answers),
+            Some(Disagreement::Setting {
+                name: "ExecStartPost",
+                ..
+            })
+        ));
+        let (mut exec, settings, answers) = hand(false, &[]);
+        let start = EXEC
+            .iter()
+            .position(|(name, _)| *name == "ExecStart")
+            .unwrap();
+        exec[start] = exec[start].replace("infraternal-host.nft", "other.nft");
+        assert!(matches!(
+            disagreement(Unit::HandFirewall, 257, &exec, &settings, &answers),
+            Some(Disagreement::Setting {
+                name: "ExecStart",
+                ..
+            })
+        ));
+        let (exec, mut settings, answers) = hand(false, &[]);
+        settings[at(257, "User")] = "s \"nobody\"".to_owned();
+        assert!(matches!(
+            disagreement(Unit::HandFirewall, 257, &exec, &settings, &answers),
+            Some(Disagreement::Setting { name: "User", .. })
+        ));
     }
 
     /// A drop-in for every `infraternal-` unit is shared with a server's units: it is

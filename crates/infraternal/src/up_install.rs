@@ -22,6 +22,14 @@ use std::{
     },
 };
 
+#[cfg(test)]
+thread_local! {
+    /// The `busctl` a test on this thread stands in for the service manager's, so the proof
+    /// of the hand-written firewall unit runs on a scratch root too ([`Install::busctl`]).
+    static TEST_BUSCTL: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Explain a local refusal without exposing enrollment input or command arguments. A text
 /// built at run time names only paths, process IDs, programs and packages.
 fn refused(message: impl Into<String>) -> io::Error {
@@ -1021,6 +1029,9 @@ impl Install {
                 "The host firewall unit does not match the supported nftables file loader. Inspect it before allowing infraternal up to take it over.",
             ));
         }
+        // A rollback puts this unit back and restarts it as root, so what the manager runs
+        // for it must be this file alone before anything is replaced (Astra r18 P1-b).
+        self.prove_hand_firewall()?;
 
         let (staging, mut output) = self.staging(destination)?;
         output.write_all(unit)?;
@@ -1066,6 +1077,39 @@ impl Install {
                 .ok_or_else(|| io::Error::other("missing host firewall unit parent"))?,
         )?
         .sync_all()
+    }
+
+    /// The `busctl` that proves what the service manager would run: the one beside the
+    /// trusted `systemctl` on the real root, a test's stand-in ([`TEST_BUSCTL`]), else none
+    /// (a scratch root has no manager to ask).
+    ///
+    /// # Errors
+    /// On the real root, no `busctl` only root can change ([`effective_unit::busctl_beside`]).
+    fn busctl(&self) -> io::Result<Option<PathBuf>> {
+        #[cfg(test)]
+        if let Some(busctl) = TEST_BUSCTL.with_borrow(Clone::clone) {
+            return Ok(Some(busctl));
+        }
+        if self.root == Path::new("/") {
+            effective_unit::busctl_beside(&self.systemctl).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Prove that the service manager would run the hand-written firewall loader unit at
+    /// `/etc/systemd/system/infraternal-firewall.service` as it is, and nothing more
+    /// ([`effective_unit::Unit::HandFirewall`]): no drop-in of its own, wherever the manager
+    /// finds one, and no setting that changes what runs or as whom. Checked before `up` takes
+    /// that unit over and again before a rollback restarts it (Astra r18 P1-b).
+    ///
+    /// # Errors
+    /// The disagreement, in words that name the file or setting and give no command.
+    fn prove_hand_firewall(&self) -> io::Result<()> {
+        match self.busctl()? {
+            Some(busctl) => effective_unit::verify_io(&busctl, effective_unit::Unit::HandFirewall),
+            None => Ok(()),
+        }
     }
 
     /// Observe cancellation between synchronous writes and manager operations, before commit.
@@ -1672,6 +1716,16 @@ impl Install {
             let _ = run_systemctl(&self.systemctl, &["daemon-reload"], None);
         }
         if self.registered && !self.replaced.is_empty() {
+            // The restored unit runs as root: restart it only when the manager, just
+            // reloaded, would run that file alone. Otherwise the journal stays and nothing
+            // starts; the next `up` checks again before it restarts anything (Astra r18 P1-b,
+            // D545: what to settle is named, with no command for a file `up` didn't write).
+            if let Err(error) = self.prove_hand_firewall() {
+                eprintln!(
+                    "infraternal up: {error} The firewall unit that was here before is back in place, and up didn't start it again. Once that is settled, run the same infraternal up command again: it starts that unit first, then goes on."
+                );
+                return Err(error);
+            }
             run_systemctl(&self.systemctl, &["restart", HOST_FIREWALL_SERVICE], None).map_err(
                 |error| {
                     io::Error::other(format!(
@@ -2355,6 +2409,151 @@ mod tests {
         drop(install);
         assert_eq!(fs::read(&unit_path).unwrap(), hand_unit);
         assert!(!policy_path.exists());
+    }
+
+    /// A hand-written firewall loader unit as `known_hand_firewall_unit` accepts it.
+    #[cfg(feature = "plugin-mesh")]
+    const HAND_UNIT: &[u8] =
+        b"[Service]\nExecStart=/nix/store/test-nftables/bin/nft -f /etc/nftables/infraternal-host.nft\n";
+
+    /// Stand-ins for the service manager in `tools`: a `systemctl` that records its
+    /// arguments in `tools/calls` and does only `stop`, `daemon-reload` and `restart`, and a
+    /// `busctl` that answers as systemd 257 would for [`HAND_UNIT`] with the drop-ins written
+    /// in `tools/drop-ins` (a `busctl` `as` value). Starts with none.
+    #[cfg(feature = "plugin-mesh")]
+    fn manager_stand_ins(tools: &Path) -> (PathBuf, PathBuf) {
+        fs::create_dir_all(tools).unwrap();
+        let systemctl = tools.join("systemctl");
+        crate::test_executable::write(
+            &systemctl,
+            &format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$1\" in stop|daemon-reload|restart) exit 0 ;; esac\nexit 1\n",
+                tools.join("calls").display()
+            ),
+            0o700,
+        );
+        fs::write(tools.join("drop-ins"), "as 0\n").unwrap();
+        let busctl = tools.join("busctl");
+        crate::test_executable::write(
+            &busctl,
+            &format!(
+                r#"#!/bin/sh
+shift 5
+for name in "$@"; do
+  case "$name" in
+    Version) echo 's "257"' ;;
+    ExecStart) echo 'a(sasbttttuii) 1 "/nix/store/test-nftables/bin/nft" 3 "/nix/store/test-nftables/bin/nft" "-f" "/etc/nftables/infraternal-host.nft" false 0 0 0 0 0 0 0' ;;
+    Exec*) echo 'a(sasbttttuii) 0' ;;
+    FragmentPath) echo 's "/etc/systemd/system/infraternal-firewall.service"' ;;
+    DropInPaths) cat '{}' ;;
+    User|Group|RootDirectory|RootImage|WorkingDirectory|PAMName|UserNamespacePath|NetworkNamespacePath|RootMStack) echo 's ""' ;;
+    DynamicUser) echo 'b false' ;;
+    SELinuxContext|AppArmorProfile|SmackProcessLabel) echo '(bs) false ""' ;;
+    *) echo 'as 0' ;;
+  esac
+done
+"#,
+                tools.join("drop-ins").display()
+            ),
+            0o700,
+        );
+        (systemctl, busctl)
+    }
+
+    /// A drop-in of the firewall unit's own in a folder `up` never lists.
+    #[cfg(feature = "plugin-mesh")]
+    const OTHER_DROP_IN: &str =
+        "/usr/local/lib/systemd/system/infraternal-firewall.service.d/10-x.conf";
+
+    /// Astra r18 P1-b: a hand-written firewall unit that a drop-in of its own changes, in a
+    /// folder `up` never lists, is never taken over: the proof runs before anything is
+    /// replaced, names the drop-in, and the unit stays as it was.
+    #[cfg(feature = "plugin-mesh")]
+    #[test]
+    fn a_hand_firewall_unit_a_drop_in_changes_is_never_taken_over() {
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        let owner = nix::unistd::geteuid().as_raw();
+        let unit_path = fixture
+            .0
+            .join("etc/systemd/system/infraternal-firewall.service");
+        fs::create_dir_all(unit_path.parent().unwrap()).unwrap();
+        fs::write(&unit_path, HAND_UNIT).unwrap();
+        let tools = fixture.0.join("tools");
+        let (systemctl, busctl) = manager_stand_ins(&tools);
+        fs::write(
+            tools.join("drop-ins"),
+            format!("as 1 \"{OTHER_DROP_IN}\"\n"),
+        )
+        .unwrap();
+        TEST_BUSCTL.set(Some(busctl));
+        let policy = Policy {
+            admin_rules: vec!["wt0,10.69.69.0/24,tcp,22".parse().expect("valid SSH rule")],
+            ..Policy::default()
+        };
+        let mut install = Install::begin(&fixture.0, owner, &systemctl)
+            .unwrap()
+            .with_host_firewall_policy(policy)
+            .unwrap();
+        let refused = install.install_host_firewall().unwrap_err().to_string();
+        assert!(refused.contains(OTHER_DROP_IN), "{refused}");
+        assert_eq!(fs::read(&unit_path).unwrap(), HAND_UNIT);
+        assert!(install.replaced.is_empty());
+        drop(install);
+        TEST_BUSCTL.set(None);
+        assert_eq!(fs::read(&unit_path).unwrap(), HAND_UNIT);
+    }
+
+    /// Astra r18 P1-b: a rollback that put the hand-written firewall unit back restarts it
+    /// only when the manager, reloaded, would run that file alone. A drop-in that turned up
+    /// after the takeover keeps the journal and starts nothing; once it is gone, the next
+    /// install's recovery restarts the unit and finishes.
+    #[cfg(feature = "plugin-mesh")]
+    #[test]
+    fn a_rollback_restarts_the_hand_firewall_unit_only_when_proven() {
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        let owner = nix::unistd::geteuid().as_raw();
+        let unit_path = fixture
+            .0
+            .join("etc/systemd/system/infraternal-firewall.service");
+        fs::create_dir_all(unit_path.parent().unwrap()).unwrap();
+        fs::write(&unit_path, HAND_UNIT).unwrap();
+        let tools = fixture.0.join("tools");
+        let (systemctl, busctl) = manager_stand_ins(&tools);
+        TEST_BUSCTL.set(Some(busctl));
+        let policy = Policy {
+            admin_rules: vec!["wt0,10.69.69.0/24,tcp,22".parse().expect("valid SSH rule")],
+            ..Policy::default()
+        };
+        let mut install = Install::begin(&fixture.0, owner, &systemctl)
+            .unwrap()
+            .with_host_firewall_policy(policy)
+            .unwrap();
+        // As activation does: registration first, then the takeover.
+        install.journal.register().unwrap();
+        install.registered = true;
+        install.install_host_firewall().unwrap();
+        assert_ne!(fs::read(&unit_path).unwrap(), HAND_UNIT);
+        fs::write(
+            tools.join("drop-ins"),
+            format!("as 1 \"{OTHER_DROP_IN}\"\n"),
+        )
+        .unwrap();
+        drop(install);
+        let calls = fs::read_to_string(tools.join("calls")).unwrap();
+        assert_eq!(fs::read(&unit_path).unwrap(), HAND_UNIT);
+        assert!(calls.contains("daemon-reload"), "{calls}");
+        assert!(!calls.contains("restart"), "{calls}");
+        assert!(fixture.0.join(journal::NAME).exists(), "the journal went");
+
+        fs::write(tools.join("drop-ins"), "as 0\n").unwrap();
+        drop(Install::begin(&fixture.0, owner, &systemctl).unwrap());
+        TEST_BUSCTL.set(None);
+        let calls = fs::read_to_string(tools.join("calls")).unwrap();
+        assert!(
+            calls.contains(&format!("restart {HOST_FIREWALL_SERVICE}")),
+            "{calls}"
+        );
+        assert_eq!(fs::read(&unit_path).unwrap(), HAND_UNIT);
     }
 }
 
