@@ -28,6 +28,7 @@ members = [
     "crates/infraternal-tunnel-ffi",
     "crates/infraternal-client-ffi",
     "crates/infraternal-browser-peer",
+    "crates/infraternal-browser-signer",
     "crates/plugins/ssh",
     "crates/plugins/relay",
     "crates/plugins/proxy",

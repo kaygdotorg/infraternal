@@ -286,7 +286,16 @@ async fn registration_session(behind_proxy: bool) {
         .next()
         .unwrap()
         .to_owned();
+    // The setup finishes with a roster genesis (D26 as amended on 2026-12-12); the test-only
+    // route stands in for it, so the session below is the owner's.
     let joined = format!("{ceremony}; {session}");
+    assert_eq!(
+        client
+            .post("test-finish-setup", json!({}), &[&joined], None)
+            .await
+            .0,
+        StatusCode::OK
+    );
     assert_eq!(
         client.post("session", json!({}), &[&joined], None).await.0,
         StatusCode::OK

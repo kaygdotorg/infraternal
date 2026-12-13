@@ -1833,7 +1833,8 @@ pub(crate) fn sync_embedded_roster(
     }
 }
 
-/// Admit and catch up an unanchored embedded host, or just sync its existing roster.
+/// Admit and catch up an unanchored embedded host, or just sync its existing roster. The admit
+/// is off until #801 L1 ([`SERVER_HOST_ANCHORS_AT_GENESIS`]).
 #[cfg(target_os = "linux")]
 async fn sync_embedded_once(
     actor: &crate::embedded::WeakEmbeddedAgent,
@@ -1854,13 +1855,27 @@ async fn sync_embedded_once(
     }
 }
 
-/// Offer only the keeper's signed generation zero over the server's inherited socket.
+/// Whether the server host takes its anchor from the setup genesis. Not until hosts can take an
+/// anchor through the join link (#801 L1, #994): anchored on the setup genesis, which lists only
+/// the server's own host, its peer gate would refuse every other host, and no other host can
+/// anchor yet. Unanchored, it admits every mesh peer like every other host (`host_roster.rs`).
+/// The cost: a role the genesis gives the server host (Relay) is not in force until L1, as on a
+/// server with no genesis at all. The L1 land sets this back to `true`.
+#[cfg(target_os = "linux")]
+const SERVER_HOST_ANCHORS_AT_GENESIS: bool = false;
+
+/// Offer only the keeper's signed generation zero over the server's inherited socket. While
+/// [`SERVER_HOST_ANCHORS_AT_GENESIS`] is off it offers nothing and returns `false`, for both
+/// callers: the setup finish (`genesis_inventory.rs`) and the follower in this file.
 #[cfg(target_os = "linux")]
 pub(crate) async fn admit_embedded_genesis(
     actor: &crate::embedded::WeakEmbeddedAgent,
     feed: &crate::auth::RosterFeed,
 ) -> bool {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
+    if !SERVER_HOST_ANCHORS_AT_GENESIS {
+        return false;
+    }
     let Some((pin, genesis)) = feed.genesis_for_admission().await else {
         return false;
     };

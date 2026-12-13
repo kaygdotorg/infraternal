@@ -21,7 +21,9 @@
 //! contains the letters "test" (`release_latest.rs`) is scanned.
 //!
 //! [`ALLOWED`] lists the only statements that may read stamped sessions by their address: the
-//! move's own stamping, unstamping, handoff (mint and redeem) and roster. [`ENDING`] lists the
+//! move's own stamping, unstamping, handoff (mint and redeem) and roster, and the setup stamp's
+//! own four (D26 as amended 2026-12-12: registration stamps a pending setup account's session,
+//! the setup caller and its cookie refresh read it, the setup finish unstamps it). [`ENDING`] lists the
 //! deletes that return the sessions they end (sign-out, Console revoke, host removal): they
 //! must end stamped sessions too, and use the rows only to close links. Every entry must still
 //! match exactly one statement, so neither list can outlive its code.
@@ -46,6 +48,26 @@ const ALLOWED: &[(&str, &str)] = &[
     ),
     // The owner's roster lists the browsers still on the old address.
     (MOVE, "SELECT u.username,s.device FROM sessions s"),
+    // The setup stamp (D26 as amended 2026-12-12, #801): a pending setup account's session is
+    // stamped `setup:pending` so that `primary_address!` refuses it everywhere. Only the setup
+    // module reads it by that stamp, for the setup ceremony's own routes, while its token lives.
+    // Registration stamps the pending account's new session.
+    (WEBAUTHN, "UPDATE sessions SET address=? WHERE token_hash=?"),
+    // The setup caller: the stamped session of the pending account whose token is live.
+    (
+        SETUP,
+        "JOIN setup_pending ON setup_pending.user_id=sessions.user_id",
+    ),
+    // The cookie refresh for that stamped session.
+    (
+        SETUP,
+        "SELECT login_sequence,expires FROM sessions WHERE token_hash=? AND address=?",
+    ),
+    // The setup finish unstamps the new owner's sessions, in its own transaction.
+    (
+        SETUP,
+        "UPDATE sessions SET address=NULL WHERE user_id=? AND address=?",
+    ),
 ];
 
 /// Deletes that end sessions on every address and return the deleted rows only to close their
@@ -71,8 +93,14 @@ const ENDING: &[(&str, &str)] = &[
     ),
 ];
 
-/// The move's own code, the only file allowed to name stamped sessions.
+/// The move's own code, which stamps and reads the old address's sessions.
 const MOVE: &str = "infraternal-server/src/auth/server_move.rs";
+
+/// The setup module, which reads the pending setup account's stamped session.
+const SETUP: &str = "infraternal-server/src/auth/setup.rs";
+
+/// Passkey registration, which stamps a pending setup account's first session.
+const WEBAUTHN: &str = "infraternal-server/src/auth/webauthn.rs";
 
 /// One piece of a source file: code (comments removed) or the contents of a string literal.
 #[derive(Debug, PartialEq)]
@@ -448,7 +476,7 @@ fn every_session_query_excludes_old_address_sessions() {
     assert!(
         missing.is_empty(),
         "these statements read or change `sessions` without one `primary_address!` per \
-         reference (D478, #784); add it, or, only for the move's own code, extend ALLOWED:\n{}",
+         reference (D478, #784); add it, or, only for the move's or the setup stamp's own code, extend ALLOWED:\n{}",
         missing.join("\n")
     );
     for ((path, piece), count) in ALLOWED.iter().chain(ENDING).zip(allowed) {

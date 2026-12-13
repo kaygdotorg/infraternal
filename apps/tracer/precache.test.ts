@@ -33,6 +33,20 @@ test("lists every shell file, keeps the page under /, and leaves out copies, boo
   expect(report.version).toMatch(/^[0-9a-f]{16}$/);
 });
 
+test("the roster signer WebAssembly is never kept offline, under any of its build names", async () => {
+  const dist = await bundle();
+  const before = await precacheFor(dist);
+  await writeFile(join(dist, "infraternal_browser_signer_bg-4swqeqke.wasm"), new Uint8Array(4096));
+  await writeFile(join(dist, "infraternal_browser_signer_bg.wasm"), new Uint8Array(4096));
+  await mkdir(join(dist, "wasm"), { recursive: true });
+  await writeFile(join(dist, "wasm", "infraternal_browser_signer_bg-0a1b2c3d.wasm"), new Uint8Array(4096));
+  // The mesh peer's module stays listed: only the signer is left out.
+  await writeFile(join(dist, "infraternal_browser_peer_bg-4swqeqke.wasm"), new Uint8Array(8));
+  const after = await precacheFor(dist);
+  expect(after.paths).toEqual([...before.paths, "/infraternal_browser_peer_bg-4swqeqke.wasm"].sort());
+  expect(after.totalBytes).toBe(before.totalBytes + 8);
+});
+
 test("the version changes when any listed file's bytes change, and only then", async () => {
   const dist = await bundle();
   const first = (await precacheFor(dist)).version;

@@ -200,6 +200,15 @@ let pendingTransaction: string | undefined;
 let setupToken = newToken();
 let pendingRegistration: { ceremony: string; userId: string; username: string; displayName: string; rpId: string; prfInput: string } | undefined;
 let pendingLogin: { ceremony: string } | undefined;
+/**
+ * The server's D26 setup, when a spec asks for it (`/__mock/reset` with `{ "setupPending": true }`; #801, D26 amended
+ * 2026-12-12). The owner's registration then answers that the setup is still pending, with the token's 30 minutes left,
+ * and the account stays pending until its genesis start. `roster-signer-save` keeps the account's signer wraps, one
+ * public key for all of them as the real server does; `roster-genesis-start` stands in for the finish: this double
+ * signs no roster, so it answers that the roster exists and the setup is done. `undefined` is the old path: the owner
+ * exists at once.
+ */
+let pendingSetup: { finished: boolean; signers: { key_id: string; sealed: string; signer_public: string }[] } | undefined;
 let dropNextAck = false;
 /** Closes each newly attached stream after a controlled delay for reconnect regressions. */
 let closeAfterAttachMs: number | undefined;
@@ -942,8 +951,13 @@ async function routeHttp(request: IncomingMessage, response: ServerResponse): Pr
   }
   if (request.method === "POST" && url.pathname === "/__mock/reset") {
     resetMockState();
-    docsStartupDemo = DOCS_DATASET && (await readJson(request))?.docsStartupDemo === true;
+    const options = await readJson(request);
+    docsStartupDemo = DOCS_DATASET && options?.docsStartupDemo === true;
+    pendingSetup = options?.setupPending === true ? { finished: false, signers: [] } : undefined;
     return sendJson(response, 200, { setup_token: setupToken });
+  }
+  if (request.method === "GET" && url.pathname === "/__mock/setup-state") {
+    return sendJson(response, 200, pendingSetup ?? {});
   }
   if (url.pathname.startsWith("/auth/")) {
     if (request.method !== "POST") return sendJson(response, 405, { error: "POST required" });
@@ -1082,8 +1096,28 @@ async function authAction(
       activeAuthCookie = newToken();
       previewSignedOut = false;
       setAuthCookie(response, activeAuthCookie);
+      if (pendingSetup) return sendJson(response, 200, { ok: true, setup_pending: true, setup_expires_in: 1800 });
       return sendJson(response, 200, { ok: true });
     }
+    case "roster-signer-save": {
+      if (!isAuthenticated(request) || !owner || !pendingSetup) return sendJson(response, 401, { error: "authorization failed" });
+      const { key_id: keyId, sealed, signer_public: signerPublic } = body;
+      if (keyId !== owner.credentialId || typeof sealed !== "string" || typeof signerPublic !== "string") {
+        return sendJson(response, 400, { error: "invalid request" });
+      }
+      if (pendingSetup.signers.some((wrap) => wrap.signer_public !== signerPublic)) {
+        return sendJson(response, 409, { error: "this account already has another roster signer", code: "signer_mismatch" });
+      }
+      const fresh = !pendingSetup.signers.some((wrap) => wrap.key_id === keyId);
+      if (fresh) pendingSetup.signers.push({ key_id: keyId, sealed, signer_public: signerPublic });
+      return sendJson(response, 200, { saved: fresh });
+    }
+    case "roster-genesis-start":
+      if (!isAuthenticated(request) || !owner || !pendingSetup) return sendJson(response, 401, { error: "authorization failed" });
+      // The real finish refuses an account with no saved signer wrap; this double does too, then counts the setup done.
+      if (!pendingSetup.signers.length) return sendJson(response, 401, { error: "authorization failed" });
+      pendingSetup.finished = true;
+      return sendJson(response, 200, { state: "exists" });
     case "login-start": {
       if (!owner || Object.keys(body).length !== 0) return sendJson(response, 401, { error: "authorization failed" });
       pendingLogin = { ceremony: newToken() };
@@ -1120,7 +1154,12 @@ async function authAction(
       return sendJson(response, 200, { ok: true });
     case "wraps":
       if (!isAuthenticated(request) || !owner) return sendJson(response, 401, { error: "authorization failed" });
-      return sendJson(response, 200, [{ kind: "passkey", key_id: owner.credentialId, wrap: owner.passkeyWrap, prf_input: owner.prfInput }]);
+      return sendJson(response, 200, [
+        { kind: "passkey", key_id: owner.credentialId, wrap: owner.passkeyWrap, prf_input: owner.prfInput },
+        ...(pendingSetup?.signers ?? []).map((wrap) => ({
+          kind: "roster_signer", key_id: wrap.key_id, wrap: { sealed: wrap.sealed, signer_public: wrap.signer_public },
+        })),
+      ]);
     case "logout":
       if (body.pending_transaction !== undefined && (!unlockPending || body.pending_transaction !== pendingTransaction)) return sendJson(response, 401, { error: "authorization failed" });
       if (!isAuthenticated(request)) return sendJson(response, 401, { error: "authorization failed" });

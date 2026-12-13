@@ -270,7 +270,7 @@ mod tests {
             crate::host_statement::contexts::ROLE_STATUS,
             crate::host_statement::contexts::SAVE_RECEIPT,
         ];
-        let domains: [&[u8]; 15] = [
+        let domains: [&[u8]; 16] = [
             domains::GENESIS,
             domains::DELTA,
             domains::CHECKPOINT,
@@ -286,6 +286,7 @@ mod tests {
             HOST_ROTATION_DOMAIN,
             ROLE_TAG_DOMAIN,
             crate::ceremony::SIGNER_WRAP_LABEL.as_bytes(),
+            crate::ceremony::SIGNER_PRF_LABEL.as_bytes(),
         ];
         let mut all: Vec<&[u8]> = contexts.iter().map(|label| label.as_bytes()).collect();
         all.extend(domains);

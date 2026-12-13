@@ -24,6 +24,12 @@ remote = ["infraternal-plugin-api/native-wire", "infraternal-plugin-api/tls-root
 # checks no shipped feature graph enables it, and the static gate refuses a server image holding
 # its marker (scripts/release/check-production-trust.py). Not in any default set; only the infraternal binary's feature of the same name turns it on.
 test-only-fd-browser-peers = ["remote"]
+# TEST ONLY, never in a shipped build (#801 U5). Builds the `roster_host_fixture` example, which
+# signs a stopped host's genesis record and keeps a test genesis in its folders, so proofs and
+# harnesses can anchor their real hosts in one roster before they start them. A build without
+# debug assertions refuses to compile with it (`lib.rs`), verify checks no shipped feature graph
+# enables it, and the static gate refuses its marker (scripts/release/check-production-trust.py).
+test-only-roster-genesis = ["remote", "mesh"]
 default = ["plugin-host-facts"]
 plugin-host-facts = ["dep:infraternal-plugin-host-facts"]
 
@@ -121,6 +127,10 @@ base64.workspace = true
 aws-lc-rs.workspace = true
 
 # Real-host proof of the root upgrade's host half (#399); never shipped.
+[[example]]
+name = "roster_host_fixture"
+required-features = ["test-only-roster-genesis"]
+
 [[example]]
 name = "privilege-elevate-proof"
 required-features = ["remote"]

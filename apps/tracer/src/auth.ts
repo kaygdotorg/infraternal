@@ -1,5 +1,10 @@
 /** Implements the same-origin passkey ceremonies and browser-only key wrapping contract. */
 import { onDemand } from "./on-demand";
+import {
+  collidesWithVaultInput, forgetSignerMarks, markRosterAnchorMissing, markSignerOnOtherPasskey, newSignerSalt, newSignerSeed,
+  openSignerSeed, sealSignerSeed, SIGNER_KIND, signerPrfInput, signerSaltOf,
+} from "./roster-signer";
+import type { SetupCeremony, SetupOutcome, SetupResult, SetupRun } from "./roster-setup";
 import { announceSignedInAgain, retractSignedInAgain, type SignedInAgain } from "./session-lifetime";
 
 const KEY_CONTEXT = "infraternal/keywrap/v1";
@@ -79,6 +84,11 @@ const PEOPLE_ERROR_MESSAGES = {
   people_last_ca_admin: "Another admin must set up server unlock before you can make this change.",
   people_full: "All six places are taken. Remove someone or cancel an invite to free one.",
   invite_signed_in: "You're already signed in.",
+  // The setup account of a setup that never finished (D26 amended 2026-12-12); `roster-setup.ts` SETUP_EXPIRED.
+  setup_unfinished: "Setup didn't finish. Run the setup command again at the server's console.",
+  // The roster genesis start's 503 while the server's own infraternal agent isn't answering (the K1 gate, #801):
+  // still a retry, but `failedAttempt` reports it so the setup line can say so; `roster-setup.ts` SETUP_HOST_SILENT.
+  server_host_silent: "The server's own device isn't answering yet.",
 } as const;
 
 /** Carries safe guidance, HTTP status, and a deadline or People code when available. */
@@ -560,6 +570,11 @@ export async function logout(): Promise<void> {
  * key. Never rejects; sign-out waits for it so a reload right after cannot cut the delete short.
  */
 function forgetRosterKey(): Promise<void> {
+  // The session's signer marks go too (no seed outlives its ceremony, #926 P2-1), and so does an
+  // unfinished setup, whose window's seed is wiped (loaded only when a setup line could be up, so a
+  // plain sign-out fetches nothing).
+  forgetSignerMarks();
+  setupLoaded?.then((setup) => { setup.endRosterSetup(); }).catch(() => undefined);
   rosterSignIn = rosterSignIn
     .then(() => onDemand(() => import("./roster-anchor.on-demand")))
     .then((roster) => roster.forgetRosterKey())
@@ -575,7 +590,7 @@ export async function registerOwner(
   showRecoveryWords: (words: string, finishRegistration: () => Promise<void>) => Promise<void>,
 ): Promise<string> {
   const start = await post<AuthStart>("setup-start", { token, username, display_name: displayName });
-  return registerNewAccount(start, showRecoveryWords);
+  return registerNewAccount(start, showRecoveryWords, true);
 }
 
 /** The account details a person can read by opening an unspent invite. */
@@ -597,13 +612,16 @@ export async function registerInvitedPerson(
   showRecoveryWords: (words: string, finishRegistration: () => Promise<void>) => Promise<void>,
 ): Promise<string> {
   const start = await post<AuthStart>("people-invite-start", { token, display_name: displayName });
-  return registerNewAccount(start, showRecoveryWords);
+  // Only an owner setup ceremony signs a roster genesis; an invited admin never does (review P2-3, narrowed).
+  return registerNewAccount(start, showRecoveryWords, false);
 }
 
 /** Register a new passkey and recovery key. Both secrets stay inside the browser. */
 async function registerNewAccount(
   start: AuthStart,
   showRecoveryWords: (words: string, finishRegistration: () => Promise<void>) => Promise<void>,
+  /** Whether the new account is the server's owner: only its setup ceremony makes the roster genesis. */
+  owner: boolean,
 ): Promise<string> {
   const userId = canonicalUuid(start.user_id, "new account id");
   const recoveryWords = await generateRecoveryWords();
@@ -611,6 +629,7 @@ async function registerNewAccount(
   const prfInput = prfInputFrom(publicKey);
   let prf: Uint8Array | undefined;
   let dek: Uint8Array | undefined;
+  let signer: CeremonySigner | undefined;
 
   try {
     const created = await navigator.credentials.create({ publicKey });
@@ -624,6 +643,19 @@ async function registerNewAccount(
     if (!prf) {
       prf = await credentialPrf(created, publicKey.rp.id, prfInput);
     }
+    const keyId = base64url(copyBytes(created.rawId, "rawId"));
+    const vaultInput = base64url(prfInput);
+    // The owner's account is made in a setup ceremony (orch Q1), so its roster signer seed is made
+    // here: the new passkey is asked once more, for the signer input bound to its credential ID
+    // (#926 P2-1), and the seed is wrapped under that answer. An invited account makes its seed at
+    // its first ceremony that needs one, so it is never asked twice here. A browser that wants a fresh
+    // press for that prompt gets "Continue" on the setup line once the account exists (r4 review P3-2).
+    let needsPress = false;
+    if (owner) {
+      const made = await newSignerForPasskey(userId, keyId, publicKey.rp.id, [prfInput]);
+      if (made === NEEDS_PRESS) needsPress = true;
+      else signer = made;
+    }
 
     // The recovery phrase is parsed before display so invalid server output cannot be wrapped.
     const recovery = await recoverySecrets(recoveryWords);
@@ -631,8 +663,11 @@ async function registerNewAccount(
 
       dek = crypto.getRandomValues(new Uint8Array(32));
       const passkeyWrap = await wrapDek(prf, dek, userId, "passkey");
+      const rosterBase = owner ? await rosterKeyBase(dek) : undefined;
       const recoveryWrap = await wrapDek(recovery.wrap, dek, userId, "recovery");
       let finishPromise: Promise<void> | undefined;
+      // Seconds the setup token has left when the server kept the owner pending (D26 amended 2026-12-12).
+      let setupLife: number | undefined;
       await showRecoveryWords(recoveryWords, () => {
         // Keep a single ceremony response if the confirmation button is activated twice.
         if (!finishPromise) {
@@ -642,7 +677,7 @@ async function registerNewAccount(
             passkey_wrap: passkeyWrap,
             recovery_wrap: recoveryWrap,
             recovery_verifier: recovery.verifier,
-          }).then(() => undefined).catch((error: unknown) => {
+          }).then((answer) => { setupLife = setupTokenLife(answer); }).catch((error: unknown) => {
             // A transient rejection can be retried with the same ceremony proof.
             finishPromise = undefined;
             throw error;
@@ -650,6 +685,22 @@ async function registerNewAccount(
         }
         return finishPromise;
       });
+      // The account and its session exist once the finish went through; the new owner's setup
+      // ceremony then makes the server's roster genesis (G6: no screen) with the seed made above,
+      // held only while its window runs.
+      // The new signer wrap is not listed here: only the server's confirmation of its save puts it in
+      // the ceremony's plan (startOwnerSetup; r4 review P2-1).
+      if (owner && finishPromise) {
+        const stored: StoredWrap[] = [{ kind: "passkey", key_id: keyId, wrap: {} as Wrap, prf_input: vaultInput }];
+        const result = startOwnerSetup(userId, signer, { base: rosterBase, rpId: publicKey.rp.id, stored }, needsPress, setupLife);
+        signer = undefined;
+        // A pending owner reaches nothing but the setup routes until the genesis finishes and the server spends the
+        // token (D26 amended 2026-12-12), so the setup card waits here, showing the setup line, and the app opens
+        // only once the setup is done. A token that ran out first leaves no account behind.
+        if (setupLife !== undefined && await result !== "done") {
+          throw new AuthError(PEOPLE_ERROR_MESSAGES.setup_unfinished, 409, undefined, "setup_unfinished");
+        }
+      }
       return userId;
     } finally {
       recovery.wrap.fill(0);
@@ -658,6 +709,7 @@ async function registerNewAccount(
     prf?.fill(0);
     dek?.fill(0);
     prfInput.fill(0);
+    signer?.seed.fill(0);
   }
 }
 
@@ -847,9 +899,17 @@ export async function addMovePasskey(userId?: string, device = "Browser"): Promi
   return addPasskeyAfterTap(userId, true, device);
 }
 
-/** The shared add-passkey flow: a `passkey.add` tap that unwraps the account key, then the new passkey wrapped with it. */
+/**
+ * The shared add-passkey flow: a `passkey.add` tap that unwraps the account key, then the new passkey wrapped with it.
+ * Adding a passkey is a ceremony that opens the roster signer seed (D504, #926 P2-1): the old passkey's tap also answers
+ * its signer input when this page is signed in (planned before the tap from the account's wraps), and the new passkey
+ * is asked once more for its own, which is bound to its new credential ID.
+ */
 async function addPasskeyAfterTap(expectedUser: string | undefined, previous: boolean, device = "Browser"): Promise<string> {
-  return unlockWithPasskey(device, expectedUser, async (dek) => {
+  const plan = expectedUser && !previous
+    ? await post<StoredWrap[]>("wraps", {}).then((stored) => signerPlan(expectedUser, Array.isArray(stored) ? stored : [])).catch(() => [])
+    : [];
+  return unlockWithPasskey(device, expectedUser, async (dek, signerSeed) => {
     const start = await post<AuthStart>("add-start", {});
     const startedFor = canonicalUuid(start.user_id, "passkey user id");
     if (expectedUser && startedFor !== expectedUser) throw new AuthError("Your signed-in account changed. Reload and try again.");
@@ -863,19 +923,28 @@ async function addPasskeyAfterTap(expectedUser: string | undefined, previous: bo
       prf = prfFrom(created) ?? await credentialPrf(created, publicKey.rp.id, input);
       const wrap = await wrapDek(prf, dek, startedFor, "passkey");
       await post("registration-finish", { ceremony: requiredString(start.ceremony, "registration ceremony"), proof: credentialProof(created), passkey_wrap: wrap });
+      // The new passkey wraps the same roster signer seed under its own signer input. The passkey is already added, so a
+      // failure here only costs this passkey its wrap.
+      if (signerSeed) {
+        await wrapSeedForPasskey(signerSeed, startedFor, base64url(copyBytes(created.rawId, "rawId")), publicKey.rp.id, [input])
+          .catch(() => console.warn("ROSTER_SIGNER_REWRAP_FAILED"));
+      }
     } finally { prf?.fill(0); input.fill(0); }
-  }, { kind: "passkey.add" }, finishUnlock, previous);
+  }, { kind: "passkey.add" }, finishUnlock, previous, plan);
 }
 
 /** Runs passkey sign-in and unwraps the account data-encryption key for the browser session or a bound action. */
 async function unlockWithPasskey(
   device: string,
   expectedUser?: string,
-  useKey?: (key: Uint8Array) => Promise<void>,
+  /** Runs after activation with the account key and, in a `passkey.add` ceremony, a copy of the roster signer seed. */
+  useKey?: (key: Uint8Array, signerSeed?: Uint8Array) => Promise<void>,
   action?: TapAction,
   completeUnlock = finishUnlock,
   /** Use a passkey made for the server's old address, through Related Origin Requests (D478). */
   previous = false,
+  /** A `passkey.add` ceremony's signer inputs, planned before the tap ({@link signerPlan}). */
+  plan: readonly SignerPlanEntry[] = [],
 ): Promise<string> {
   const start = await post<AuthStart>("login-start", {
     ...(expectedUser ? { user_id: expectedUser } : {}),
@@ -883,15 +952,25 @@ async function unlockWithPasskey(
     ...(previous ? { previous: true } : {}),
   });
   const publicKey = requestOptions(start.options.publicKey);
+  // Adding a passkey is a ceremony that opens the roster signer seed (D504, #926 P2-1). Every other sign-in asks the
+  // passkey only for the account key's input, so it can never open the seed.
+  const ceremony = action?.kind === "passkey.add";
+  const asked = ceremony ? askSignerInputs(publicKey, plan) : { options: publicKey, sent: [] };
   let prf: Uint8Array | undefined;
+  let signerPrf: Uint8Array | undefined;
   let userId: string;
   let unlockedKey: Uint8Array | undefined;
   let roster: { base: CryptoKey | undefined; sealed: string | undefined } | undefined;
+  let signer: CeremonySigner | undefined;
+  let stored: StoredWrap[] = [];
+  let admin = false;
+  let accountSealed: string | undefined;
 
   try {
-    const assertion = await navigator.credentials.get({ publicKey });
+    const assertion = await navigator.credentials.get({ publicKey: asked.options });
     if (!(assertion instanceof PublicKeyCredential)) throw new AuthError("Passkey login was cancelled.");
     prf = prfFrom(assertion);
+    if (ceremony) signerPrf = signerPrfFrom(assertion);
     const pending = await post<{ pending_transaction: string }>("login-finish", {
       ceremony: requiredString(start.ceremony, "login ceremony"),
       proof: credentialProof(assertion),
@@ -904,29 +983,41 @@ async function unlockWithPasskey(
     try {
       const session = await post<AuthSession>("unlock-session", { pending_transaction: transaction });
       userId = canonicalUuid(session?.user_id, "session user id");
+      admin = session.people_admin === true;
       if (expectedUser && userId !== expectedUser) throw new AuthError("Choose a passkey for the account you are adding to.");
       // Told before the new session is switched on, so a reconnect that lands in between already belongs to it (#706).
       if (session.session_incarnation) announceSignedInAgain(announced = { userId, incarnation: session.session_incarnation });
-      const stored = await post<StoredWrap[]>("wraps", {});
+      stored = await post<StoredWrap[]>("wraps", {});
       const keyId = base64url(copyBytes(assertion.rawId, "rawId"));
       const entry = stored.find((entry) => entry.kind === "passkey" && entry.key_id === keyId);
       const envelope = entry?.wrap;
       if (!envelope) throw new AuthError("Could not load your account. Try again.");
       const first = decodeBase64url(requiredString(entry?.prf_input, "passkey input"));
+      const requested = publicKey.extensions && (publicKey.extensions as CredentialOutputs).prf;
+      const sent = requested ? prfInputFrom(publicKey) : undefined;
       try {
+        // A server that asks this passkey for its signer input at sign-in would get the output that opens the seed:
+        // refuse the sign-in when the input sent, or the one stored, is this passkey's signer salt or input (#926 r3).
+        if (await signerInputAskedAtSignIn(stored, userId, keyId, [first, ...(sent ? [sent] : [])])) {
+          throw new AuthError("Couldn't open your account. Try your passkey again.");
+        }
         // Stored v1/v2 envelopes keep their input and require the local fallback.
-        const requested = publicKey.extensions && (publicKey.extensions as CredentialOutputs).prf;
-        const matches = requested && base64url(prfInputFrom(publicKey)) === entry?.prf_input;
+        const matches = sent !== undefined && base64url(sent) === entry?.prf_input;
         if (!prf || !matches) {
           prf?.fill(0);
           prf = await credentialPrf(assertion, publicKey.rpId, first);
         }
-      } finally { first.fill(0); }
+      } finally { first.fill(0); sent?.fill(0); }
       unlockedKey = await unwrapDek(prf, envelope, userId, "passkey");
       if (unlockedKey.byteLength !== 32) throw new AuthError("Couldn't open your account. Try your passkey again.");
       // Only the HKDF base leaves the unwrapped key, here; it is used after activation succeeds, below.
       // Every browser's terminals check device keys against the roster (#893), so every sign-in hands its key over.
       roster = { base: await rosterKeyBase(unlockedKey), sealed: sealedRosterAnchor(stored) };
+      if (ceremony) {
+        signer = await ceremonySignerAtTap(userId, keyId, stored, plan, asked.sent, signerPrf, publicKey.rpId);
+        signerPrf = undefined;
+      }
+      accountSealed = roster.sealed;
       if (!useKey) { unlockedKey.fill(0); unlockedKey = undefined; }
     } catch (error: unknown) {
       // Local unwrap failed before activation, so this page can retract immediately.
@@ -948,12 +1039,664 @@ async function unlockWithPasskey(
     }
     // The session is active now, so the roster pin may save to it; a sign-in that failed above kept nothing.
     if (roster?.base) keepRosterKey(roster.base, userId, roster.sealed);
-    if (useKey && unlockedKey) await useKey(unlockedKey);
+    // A new seed's wrap can be saved only now; the ceremony's seed goes to `useKey` and is wiped right after.
+    const ceremonySeed = signer ? await savedSigner(signer) : undefined;
+    signer = undefined;
+    checkRosterAnchor(userId, admin, accountSealed);
+    try {
+      if (useKey && unlockedKey) await useKey(unlockedKey, ceremonySeed);
+    } finally { ceremonySeed?.fill(0); }
     return userId;
   } finally {
     prf?.fill(0);
+    signerPrf?.fill(0);
     unlockedKey?.fill(0);
+    signer?.seed.fill(0);
   }
+}
+
+/**
+ * A roster signer seed a ceremony holds (#801 U5, Q5 (c)): opened from a passkey's wrap, or new,
+ * with the wrap to save, when the account has none yet.
+ */
+interface CeremonySigner {
+  /** The 64-byte seed; whoever takes this object wipes it. */
+  seed: Uint8Array;
+  /** The new seed's wrap for `roster-signer-save`; absent for a seed opened from a saved wrap. */
+  wrap?: SignerWrap;
+}
+
+/**
+ * One passkey a ceremony may ask for its signer PRF output (`roster-signer.ts`): its credential ID, the salt and
+ * derived input, and its sealed wrap when it has one (none: the ceremony makes the account's first seed under it).
+ */
+interface SignerPlanEntry {
+  keyId: string;
+  salt: Uint8Array;
+  input: Uint8Array;
+  sealed?: Uint8Array;
+}
+
+/** The account-key ("vault") PRF inputs `stored` keeps for passkey `keyId`: what a signer input must never equal. */
+function vaultInputsOf(stored: readonly StoredWrap[], keyId: string): Uint8Array[] {
+  const input = stored.find((entry) => entry.kind === "passkey" && entry.key_id === keyId)?.prf_input;
+  try { return typeof input === "string" ? [decodeBase64url(input)] : []; } catch { return []; }
+}
+
+/** The sealed bytes of one stored signer wrap, or `undefined` when it is malformed. */
+function sealedSignerOf(entry: StoredWrap): Uint8Array | undefined {
+  const sealed = (entry.wrap as { sealed?: unknown } | undefined)?.sealed;
+  try { return typeof sealed === "string" ? decodeBase64url(sealed) : undefined; } catch { return undefined; }
+}
+
+/**
+ * Which of `userId`'s passkeys a ceremony may ask, and with which signer input, from the account's `stored` wraps.
+ * With saved signer wraps, only their passkeys, each with its wrap's salt; a wrap whose salt or input equals that
+ * passkey's vault input is refused and left out (#926 r3). With none yet, every passkey, each with a fresh salt drawn
+ * here: whichever the person picks makes the account's first seed. Public values only; never throws.
+ */
+async function signerPlan(userId: string, stored: readonly StoredWrap[]): Promise<SignerPlanEntry[]> {
+  const wraps = stored.filter((entry) => entry.kind === SIGNER_KIND);
+  const candidates = wraps.length > 0
+    ? wraps.map((entry) => ({ keyId: entry.key_id, sealed: sealedSignerOf(entry) }))
+    : stored.filter((entry) => entry.kind === "passkey").map((entry) => ({ keyId: entry.key_id, sealed: undefined }));
+  const plan: SignerPlanEntry[] = [];
+  for (const candidate of candidates) {
+    try {
+      if (wraps.length > 0 && !candidate.sealed) continue;
+      const salt = candidate.sealed ? signerSaltOf(candidate.sealed) : newSignerSalt();
+      const input = await signerPrfInput(salt, userId, candidate.keyId);
+      if (collidesWithVaultInput(salt, input, vaultInputsOf(stored, candidate.keyId))) {
+        console.warn("ROSTER_SIGNER_WRAP_REFUSED");
+        continue;
+      }
+      plan.push({ keyId: candidate.keyId, salt, input, ...(candidate.sealed ? { sealed: candidate.sealed } : {}) });
+    } catch { /* A malformed wrap or credential ID is left out. */ }
+  }
+  return plan;
+}
+
+/**
+ * Whether a sign-in's account-key input (`vaultInputs`: the one sent and the one stored) is passkey `keyId`'s signer
+ * salt or signer input: a server swapping them would get the seed's PRF output at a routine sign-in (#926 r3).
+ */
+async function signerInputAskedAtSignIn(stored: readonly StoredWrap[], userId: string, keyId: string, vaultInputs: readonly Uint8Array[]): Promise<boolean> {
+  const wrap = stored.find((entry) => entry.kind === SIGNER_KIND && entry.key_id === keyId);
+  const sealed = wrap ? sealedSignerOf(wrap) : undefined;
+  if (!sealed) return false;
+  try {
+    const salt = signerSaltOf(sealed);
+    return collidesWithVaultInput(salt, await signerPrfInput(salt, userId, keyId), vaultInputs);
+  } catch { return false; }
+}
+
+/**
+ * `options` for a `passkey.add` tap with each planned passkey's signer input added beside the account key's input
+ * (`prf.evalByCredential`, `first` the server's input, `second` the signer's), for the planned passkeys the server
+ * allows. `sent` names the plan entries asked. Unchanged when the server asked for no PRF or allows none of them.
+ */
+function askSignerInputs(options: PublicKeyCredentialRequestOptions, plan: readonly SignerPlanEntry[]): { options: PublicKeyCredentialRequestOptions; sent: readonly SignerPlanEntry[] } {
+  const extensions = options.extensions as (AuthenticationExtensionsClientInputs & { prf?: { eval?: { first?: BufferSource } } }) | undefined;
+  const first = extensions?.prf?.eval?.first;
+  const allowed = new Set((options.allowCredentials ?? []).map((credential) => base64url(copyBytes(credential.id, "credential id"))));
+  const sent = plan.filter((entry) => allowed.has(entry.keyId));
+  if (!extensions || !first || sent.length === 0) return { options, sent: [] };
+  const evalByCredential = Object.fromEntries(sent.map((entry) => [entry.keyId, { first, second: toArrayBuffer(entry.input) }]));
+  return { options: { ...options, extensions: { ...extensions, prf: { ...extensions.prf, evalByCredential } } as AuthenticationExtensionsClientInputs }, sent };
+}
+
+/**
+ * A `passkey.add` tap's signer seed, once the account's wraps are known: the planned input is used when it still
+ * matches what the account holds for this passkey; otherwise the passkey is asked once more. `undefined` when another
+ * passkey holds the seed and this one has no wrap (marked for the "use your other passkey" message), or when it fails.
+ * Takes and wipes `signerPrf`. Saves nothing: a new seed's wrap is saved after activation. Never throws.
+ */
+async function ceremonySignerAtTap(
+  userId: string, keyId: string, stored: readonly StoredWrap[], planned: readonly SignerPlanEntry[],
+  sent: readonly SignerPlanEntry[], signerPrf: Uint8Array | undefined, rpId: string | undefined,
+): Promise<CeremonySigner | undefined> {
+  let prf = signerPrf;
+  try {
+    const hasWraps = stored.some((entry) => entry.kind === SIGNER_KIND);
+    const mine = stored.some((entry) => entry.kind === SIGNER_KIND && entry.key_id === keyId);
+    if (hasWraps && !mine) { markSignerOnOtherPasskey(userId); return undefined; }
+    const now = (await signerPlan(userId, stored)).find((entry) => entry.keyId === keyId);
+    if (!now) return undefined;
+    // The tap answered the planned input; it counts only when the plan still names this wrap (or still no wrap at all).
+    const asked = sent.find((entry) => entry.keyId === keyId && (planned.includes(entry)));
+    const stillSame = asked !== undefined && (asked.sealed && now.sealed ? base64url(asked.sealed) === base64url(now.sealed) : !asked.sealed && !now.sealed);
+    let entry = now;
+    if (prf && asked && stillSame) entry = asked;
+    else {
+      prf?.fill(0);
+      prf = (await askPlannedPrf([now], rpId))?.prf;
+    }
+    return prf ? await openOrMakeSigner(userId, entry, prf) : undefined;
+  } catch {
+    console.warn("ROSTER_SIGNER_UNAVAILABLE");
+    return undefined;
+  } finally {
+    prf?.fill(0);
+  }
+}
+
+/**
+ * Ask the person to authenticate with one of the `plan`'s passkeys, for its signer PRF output (`evalByCredential`).
+ * Calls the passkey before any await, so a click's activation reaches the prompt. Resolves with the passkey picked and
+ * its output (the caller wipes it), or `undefined` when cancelled, unplanned or without an output.
+ */
+function askPlannedPrf(
+  plan: readonly Pick<SignerPlanEntry, "keyId" | "input">[], rpId: string | undefined, signal?: AbortSignal, timeout?: number,
+): Promise<{ keyId: string; prf: Uint8Array } | undefined> {
+  if (plan.length === 0) return Promise.resolve(undefined);
+  return navigator.credentials.get({
+    ...(signal ? { signal } : {}),
+    publicKey: {
+      ...(timeout ? { timeout } : {}),
+      challenge: toArrayBuffer(crypto.getRandomValues(new Uint8Array(32))),
+      ...(rpId ? { rpId } : {}),
+      allowCredentials: plan.map((entry) => ({ type: "public-key" as const, id: toArrayBuffer(decodeBase64url(entry.keyId)) })),
+      userVerification: "required",
+      extensions: { prf: { evalByCredential: Object.fromEntries(plan.map((entry) => [entry.keyId, { first: toArrayBuffer(entry.input) }])) } } as AuthenticationExtensionsClientInputs,
+    },
+  }).then((result) => {
+    if (!(result instanceof PublicKeyCredential)) return undefined;
+    const keyId = base64url(copyBytes(result.rawId, "rawId"));
+    const prf = prfFrom(result);
+    if (!prf) return undefined;
+    if (!plan.some((entry) => entry.keyId === keyId)) { prf.fill(0); return undefined; }
+    return { keyId, prf };
+  });
+}
+
+/**
+ * How long the passkey prompt right after making a passkey may take to settle before the page asks for one more press
+ * instead, in milliseconds: 10 s. A browser that wants a fresh press for a prompt so soon after the last one may leave
+ * it hanging rather than refuse it (iOS; orch 2026-12-12, r4 review P3-2). A person who sees the prompt answers it well
+ * within this; one who never saw it gets "Continue" instead of a page that waits for good.
+ */
+export const RIGHT_AFTER_CREATE_LIMIT_MS = 10_000;
+
+/** What {@link askRightAfterCreate} answers when the prompt needs a fresh press: refused, or still open at the limit. */
+const NEEDS_PRESS = "needs-press";
+
+/**
+ * {@link askPlannedPrf} right after a passkey was made, with no fresh press of its own. The prompt is the first try; it
+ * comes to {@link NEEDS_PRESS} when the browser refuses it (`NotAllowedError`) or it has not settled
+ * {@link RIGHT_AFTER_CREATE_LIMIT_MS} after it started, which aborts it. An answer that arrives after that is wiped
+ * unread, so the press that follows is the only one that opens anything. Any other failure is `undefined`.
+ */
+function askRightAfterCreate(
+  plan: readonly Pick<SignerPlanEntry, "keyId" | "input">[], rpId: string | undefined,
+): Promise<{ keyId: string; prf: Uint8Array } | undefined | typeof NEEDS_PRESS> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const hung = new Promise<typeof NEEDS_PRESS>((done) => {
+    timer = setTimeout(() => { controller.abort(); done(NEEDS_PRESS); }, RIGHT_AFTER_CREATE_LIMIT_MS);
+  });
+  const asked = askPlannedPrf(plan, rpId, controller.signal).catch((error: unknown) =>
+    error instanceof Error && error.name === "NotAllowedError" && !controller.signal.aborted ? NEEDS_PRESS : undefined);
+  return Promise.race([asked, hung]).then((result) => {
+    // Too late: the person is offered the press instead, so this answer opens nothing.
+    if (result === NEEDS_PRESS) void asked.then((late) => { if (late && late !== NEEDS_PRESS) late.prf.fill(0); });
+    return result;
+  }).finally(() => { clearTimeout(timer); });
+}
+
+/**
+ * A new signer wrap as `roster-signer-save` takes it: the passkey, the sealed seed, and the seed's public key
+ * (base64url). The server refuses a wrap whose key differs from the account's stored one (JSIGNER r6 review P3-E).
+ */
+interface SignerWrap {
+  key_id: string;
+  sealed: string;
+  signer_public: string;
+}
+
+/** The seed's public key, from the signer WASM; tests swap in a stand-in ({@link useSignerPublicKey}). */
+let publicKeyOf = async (seed: Uint8Array): Promise<Uint8Array> =>
+  (await onDemand(() => import("./roster-genesis.on-demand"))).signerPublicKey(seed);
+
+/** Tests only (the unit suite has no signer WASM): derive the public key with `derive`; without one, the WASM again. */
+export function useSignerPublicKey(derive?: (seed: Uint8Array) => Promise<Uint8Array>): void {
+  publicKeyOf = derive ?? (async (seed) => (await onDemand(() => import("./roster-genesis.on-demand"))).signerPublicKey(seed));
+}
+
+/** Seal `seed` for passkey `keyId` under `prf` and return the wrap to save, with the seed's public key. */
+async function signerWrapFor(prf: Uint8Array, seed: Uint8Array, userId: string, keyId: string, salt: Uint8Array): Promise<SignerWrap> {
+  const sealed = base64url(await sealSignerSeed(prf, seed, userId, keyId, salt));
+  return { key_id: keyId, sealed, signer_public: base64url(await publicKeyOf(seed)) };
+}
+
+/** Open `entry`'s wrap with its signer PRF output `prf`, or make the account's first seed under it. Never throws. */
+async function openOrMakeSigner(userId: string, entry: SignerPlanEntry, prf: Uint8Array): Promise<CeremonySigner | undefined> {
+  try {
+    if (entry.sealed) return { seed: await openSignerSeed(prf, entry.sealed, userId, entry.keyId) };
+    const seed = newSignerSeed();
+    try {
+      return { seed, wrap: await signerWrapFor(prf, seed, userId, entry.keyId, entry.salt) };
+    } catch (error: unknown) {
+      seed.fill(0);
+      throw error;
+    }
+  } catch {
+    console.warn("ROSTER_SIGNER_UNAVAILABLE");
+    return undefined;
+  }
+}
+
+/**
+ * The seed of `signer` once its new wrap, if any, is saved; `undefined` (and wiped) when the save failed or another
+ * device saved this passkey's wrap first (that seed is the person's, not this one). Needs an active session. Never throws.
+ */
+async function savedSigner(signer: CeremonySigner): Promise<Uint8Array | undefined> {
+  if (!signer.wrap) return signer.seed;
+  let saved = false;
+  try {
+    saved = (await post<{ saved?: unknown }>("roster-signer-save", signer.wrap))?.saved === true;
+  } catch {
+    console.warn("ROSTER_SIGNER_UNAVAILABLE");
+  }
+  if (saved) return signer.seed;
+  signer.seed.fill(0);
+  return undefined;
+}
+
+/**
+ * Wrap `seed` for `userId`'s new passkey `keyId` under its own signer input, asking it once (its input is bound to its
+ * credential ID, so it cannot be asked before it exists), and save the wrap. Rejects when it could not.
+ */
+async function wrapSeedForPasskey(seed: Uint8Array, userId: string, keyId: string, rpId: string | undefined, vaultInputs: readonly Uint8Array[]): Promise<void> {
+  const salt = newSignerSalt();
+  const input = await signerPrfInput(salt, userId, keyId);
+  if (collidesWithVaultInput(salt, input, vaultInputs)) throw new Error("signer input collides");
+  const answer = await askRightAfterCreate([{ keyId, input }], rpId);
+  if (answer === NEEDS_PRESS) {
+    // The browser wants a fresh press (r4 review P3-2): a copy of the seed waits for "Continue", at most
+    // SETUP_CONTINUE_HOLD_MS, and is wiped however that ends; the caller wipes its own copy as before.
+    const held = seed.slice();
+    const setup = await rosterSetup();
+    setup.offerContinueStep(
+      (signal) => askPlannedPrf([{ keyId, input }], rpId, signal, setup.SETUP_CONTINUE_PROMPT_MS).then(async (pressed) => {
+        if (!pressed) return;
+        // A step aborted meanwhile (time up, sign-out, page hide) has had `held` wiped: never seal it, and never post
+        // a save that could land under another session (r5 re-check P3-C).
+        if (signal.aborted) { pressed.prf.fill(0); return; }
+        await sealAndSaveSigner(held, pressed.prf, userId, keyId, salt, signal);
+      }),
+      () => { held.fill(0); },
+    );
+    return;
+  }
+  if (!answer) throw new Error("no signer output");
+  await sealAndSaveSigner(seed, answer.prf, userId, keyId, salt);
+}
+
+/**
+ * Seal `seed` for passkey `keyId` under its signer PRF output `prf` (wiped here) and save the wrap. Rejects when it
+ * could not, or when `signal` aborted before the save left.
+ */
+async function sealAndSaveSigner(seed: Uint8Array, prf: Uint8Array, userId: string, keyId: string, salt: Uint8Array, signal?: AbortSignal): Promise<void> {
+  try {
+    const wrap = await signerWrapFor(prf, seed, userId, keyId, salt);
+    // Checked again after the sealing await: a step aborted meanwhile saves nothing.
+    signal?.throwIfAborted();
+    await post("roster-signer-save", wrap, {}, signal);
+  } finally {
+    prf.fill(0);
+  }
+}
+
+/**
+ * Make the account's first seed in the owner's setup ceremony, wrapped for its new passkey `keyId` under that
+ * passkey's signer input (asked once; bound to its credential ID, so not askable before it exists). The wrap is
+ * saved later, once the account exists. `undefined` when the passkey gave no signer output; {@link NEEDS_PRESS} when
+ * the browser wants a fresh press for the prompt (the setup line then offers "Continue"). Never throws.
+ */
+async function newSignerForPasskey(
+  userId: string, keyId: string, rpId: string | undefined, vaultInputs: readonly Uint8Array[],
+): Promise<CeremonySigner | undefined | typeof NEEDS_PRESS> {
+  try {
+    const salt = newSignerSalt();
+    const input = await signerPrfInput(salt, userId, keyId);
+    if (collidesWithVaultInput(salt, input, vaultInputs)) return undefined;
+    const answer = await askRightAfterCreate([{ keyId, input }], rpId);
+    if (answer === NEEDS_PRESS || !answer) return answer;
+    try {
+      return await openOrMakeSigner(userId, { keyId, salt, input }, answer.prf);
+    } finally {
+      answer.prf.fill(0);
+    }
+  } catch {
+    console.warn("ROSTER_SIGNER_UNAVAILABLE");
+    return undefined;
+  }
+}
+
+/** What an owner setup ceremony needs to ask again later (orch Q1, Q2): the account's wraps, its RP ID and anchor key. */
+interface OwnerSetup {
+  /** The HKDF base of the account key, so the new anchor can be sealed for the account. */
+  base: CryptoKey | undefined;
+  /** The RP ID the passkeys belong to; absent for the page's own. */
+  rpId: string | undefined;
+  /**
+   * The account's wraps, for the plan of passkeys and signer inputs. Only wraps the server holds: fetched from it
+   * (`wraps`) or confirmed by its answer to `roster-signer-save`. A wrap made on this page whose save failed is never
+   * listed, so no ceremony opens a seed the server does not store and signs a genesis with it (r4 review P2-1).
+   */
+  stored: readonly StoredWrap[];
+  /**
+   * Whether `stored` was just fetched from the server (`wraps`). When it was not and lists no signer wrap (the owner's
+   * new account, whose first save failed or whose prompt needed a press), the ceremony asks the server first: a save
+   * the server kept but whose answer was lost is then opened, not replaced (r5 re-check P3-A).
+   */
+  fromServer?: boolean;
+}
+
+/** The account's wraps as the server holds them now, or `undefined` when it could not say. Needs a session. */
+async function serverWraps(): Promise<StoredWrap[] | undefined> {
+  try {
+    const stored = await post<unknown>("wraps", {});
+    return Array.isArray(stored) ? stored as StoredWrap[] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** `wrap` as the account's stored signer wrap, once the server confirmed saving it. */
+function confirmedSignerWrap(wrap: SignerWrap): StoredWrap {
+  return { kind: SIGNER_KIND, key_id: wrap.key_id, wrap: { sealed: wrap.sealed, signer_public: wrap.signer_public } as unknown as Wrap };
+}
+
+/**
+ * Build the owner's setup ceremony (orch Q1, Q2; `roster-setup.ts`): its passkeys and signer inputs are planned now,
+ * so the ceremony asks the passkey straight from the click. The ceremony opens the seed (or makes the first one and
+ * saves its wrap), and returns the signing window, which holds the seed until the window ends. A new seed signs only
+ * once the server confirmed its wrap (`savedSigner`); the confirmed wrap then replaces the plan, so a later "Finish
+ * setup" opens that seed instead of making another (r4 review P2-1).
+ *
+ * The account has one seed, whichever passkey made it (r5 re-check P3-A, P3-B). A save the server kept but whose answer
+ * was lost would otherwise leave the plan stale: every press would make a seed the server refuses (one passkey), or a
+ * press with another passkey would save a second seed and bind the genesis to it (two). So the plan is drawn from the
+ * server's own `wraps` whenever it may be stale: when the ceremony is built from wraps the server was not just asked
+ * for, before a press makes a new seed, and after any save that did not go through. A press that finds the server now
+ * holds a signer wrap makes nothing; the plan then names that wrap, and the next press opens it. The prompt answers only
+ * the input planned before the press, so the stored wrap cannot be opened in the same press.
+ */
+async function setupCeremony(userId: string, owner: OwnerSetup): Promise<SetupCeremony> {
+  const setup = await rosterSetup();
+  let stored = owner.stored;
+  const hasSignerWrap = (wraps: readonly StoredWrap[]) => wraps.some((wrap) => wrap.kind === SIGNER_KIND);
+  if (!owner.fromServer && !hasSignerWrap(stored)) stored = (await serverWraps()) ?? stored;
+  let plan = await signerPlan(userId, stored);
+  /** Draw the plan again from the server's wraps; keeps the old plan when the server cannot say. */
+  const replan = async (): Promise<readonly StoredWrap[] | undefined> => {
+    const fresh = await serverWraps();
+    if (fresh) { stored = fresh; plan = await signerPlan(userId, stored); }
+    return fresh;
+  };
+  return () => askPlannedPrf(plan, owner.rpId).then(async (answer) => {
+    if (!answer) return undefined;
+    try {
+      const entry = plan.find((planned) => planned.keyId === answer.keyId);
+      if (entry && !entry.sealed) {
+        // About to make the account's seed: only when the server confirms it holds none yet.
+        const fresh = await replan();
+        // Each cause is said on the line and logged on its own line, with the reason only (r6 P3-F).
+        if (!fresh) {
+          console.info("ROSTER_SETUP_WRAPS_UNREACHABLE");
+          setup.noteSetupPress(setup.SETUP_UNREACHABLE);
+          return undefined;
+        }
+        if (hasSignerWrap(fresh)) {
+          console.info("ROSTER_SETUP_SEED_ALREADY_SAVED");
+          setup.noteSetupPress(setup.SETUP_PRESS_AGAIN);
+          return undefined;
+        }
+      }
+      const signer = entry ? await openOrMakeSigner(userId, entry, answer.prf) : undefined;
+      const made = signer?.wrap;
+      const seed = signer ? await savedSigner(signer) : undefined;
+      if (!seed) {
+        // The save failed or was refused: the server may hold a wrap after all; the next press plans from what it holds.
+        if (made) await replan();
+        return undefined;
+      }
+      if (made) {
+        stored = [...stored, confirmedSignerWrap(made)];
+        plan = await signerPlan(userId, stored);
+      }
+      return genesisRun(userId, seed, owner.base, setup.genesisOutcome);
+    } finally {
+      answer.prf.fill(0);
+    }
+  }).catch(() => {
+    console.warn("ROSTER_SETUP_CEREMONY_FAILED");
+    return undefined;
+  });
+}
+
+/**
+ * One setup window's signing (`roster-setup.ts` `SetupRun`): each attempt signs the genesis with a fresh copy of
+ * `opened` and wipes the copy; `release` wipes `opened` itself, after which every attempt answers `stop`. Takes
+ * ownership of `opened`.
+ */
+function genesisRun(userId: string, opened: Uint8Array, base: CryptoKey | undefined, outcome: (result: string) => SetupOutcome): SetupRun {
+  let seed: Uint8Array | undefined = opened;
+  return {
+    async attempt(signal: AbortSignal): Promise<SetupOutcome> {
+      if (!seed) return "stop";
+      const copy = seed.slice();
+      // The window ending aborts the attempt; its copy goes at once, not when the attempt's requests settle (r4 P3-1).
+      const wipe = (): void => { copy.fill(0); };
+      signal.addEventListener("abort", wipe, { once: true });
+      try {
+        const genesis = await onDemand(() => import("./roster-genesis.on-demand"));
+        const result = await genesis.makeRosterGenesis({ userId, seed: copy, base, ordered: orderedWithSignIn, signal });
+        console.info("ROSTER_GENESIS", result);
+        return outcome(result);
+      } catch (error: unknown) {
+        return failedAttempt(userId, error);
+      } finally {
+        signal.removeEventListener("abort", wipe);
+        copy.fill(0);
+      }
+    },
+    release(): void {
+      seed?.fill(0);
+      seed = undefined;
+    },
+  };
+}
+
+/**
+ * What a failed genesis attempt comes to (review P3-3). Only what a later attempt can get past is retried: the
+ * server or network unreachable (including a module or WebAssembly fetch that failed, a `TypeError`), a 5xx (the
+ * server or its host still starting, K1) and 429. The K1 gate's own 503 (`server_host_silent`: the server's own
+ * infraternal agent isn't answering yet) is retried too, as `silent`, so the setup line can say what it waits for
+ * after a few of them in a row (`roster-setup.ts` SETUP_HOST_SILENT). A server that finished another roster than the
+ * one signed is a security answer, not a hiccup: it flags the D498 question for the session and stops. Anything else
+ * (signed out, refused, an offer the signer refuses) stops too. Exported for its unit test.
+ */
+export function failedAttempt(userId: string, error: unknown): SetupOutcome {
+  if (error instanceof Error && error.name === "RosterMismatchError") {
+    console.warn("ROSTER_GENESIS_MISMATCH");
+    markRosterAnchorMissing(userId);
+    return "stop";
+  }
+  const status = error instanceof AuthError ? error.status : undefined;
+  console.warn("ROSTER_GENESIS_FAILED", status ?? "");
+  if (error instanceof UnreachableError || error instanceof TypeError) return "retry";
+  if (status !== undefined && status >= 500 && error instanceof AuthError && error.code === "server_host_silent") return "silent";
+  if (status !== undefined && (status >= 500 || status === 429)) return "retry";
+  return "stop";
+}
+
+/**
+ * Run `step` in order with the roster hand-over and resolve with its result: a roster check that
+ * starts later waits for it. The genesis orders only its final adoption of the anchor this way,
+ * so the hand-over never waits on a server round trip, a retry wait or WebAssembly (review P2-5).
+ */
+function orderedWithSignIn<T>(step: () => Promise<T>): Promise<T> {
+  const run = rosterSignIn.then(step);
+  rosterSignIn = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+/** The owner's setup started on this page ({@link startOwnerSetup}); settled when there is none. */
+let ownerGenesis: Promise<void> = Promise.resolve();
+
+/** Settles once the owner's setup started on this page has finished, given up or failed (tests wait on it). */
+export function ownerGenesisSettled(): Promise<void> {
+  return ownerGenesis;
+}
+
+/**
+ * The owner's new account page: save the seed made in this setup ceremony and start the setup window with it
+ * (`roster-setup.ts`: capped backoff, the line on screen, "Finish setup" once it gives up; orch Q1). Only an owner
+ * setup ceremony signs a genesis (review P2-3, narrowed; D501 18:41 amendment). Without a seed (the passkey gave no
+ * signer output, or its wrap was not saved), the line offers "Finish setup" at once; when the prompt for it needed a
+ * fresh press (`needsPress`), "Continue" (r4 review P3-2). Takes ownership of `signer`.
+ *
+ * `tokenLife` is the seconds the setup token had left when the server kept the owner pending (D26 amended 2026-12-12):
+ * the window is then bound to the token (`bindSetupToken`) and the result says how the setup ended, `done` or
+ * `expired`. Without it (no pending setup) the result is `undefined` at once. Never rejects; a setup module that could
+ * not load counts as `expired`, since nothing could finish the setup.
+ */
+function startOwnerSetup(
+  userId: string,
+  signer: CeremonySigner | undefined,
+  owner: OwnerSetup,
+  needsPress = false,
+  tokenLife?: number,
+): Promise<SetupResult | undefined> {
+  // The result travels boxed: a bare promise would be adopted, holding the hand-over chain until the setup ends, while
+  // the genesis orders its own adoption behind that chain (orderedWithSignIn).
+  const bound = rosterSignIn.then(async (): Promise<{ result?: Promise<SetupResult> }> => {
+    const made = signer?.wrap;
+    let seed = signer ? await savedSigner(signer) : undefined;
+    // The ceremony's plan lists the new wrap only once the server confirmed it (r4 review P2-1): after a failed save,
+    // "Finish setup" makes and saves a fresh seed before it signs anything.
+    const confirmed: OwnerSetup = seed && made ? { ...owner, stored: [...owner.stored, confirmedSignerWrap(made)] } : owner;
+    try {
+      const setup = await rosterSetup();
+      // The page's deadline starts here, a save round trip after the server's, so it ends a little late; a press in that
+      // gap is refused by the server (Denied ends the setup as expired), so it fails closed (JSETUP review P3-4).
+      const result = tokenLife === undefined ? undefined : setup.bindSetupToken(tokenLife * 1000);
+      ownerGenesis = (async () => {
+        try {
+          const ceremony = await setupCeremony(userId, confirmed);
+          if (!seed && needsPress) { setup.offerSetupContinue(ceremony); return; }
+          if (!seed) { setup.offerSetupFinish(ceremony); return; }
+          const run = genesisRun(userId, seed, owner.base, setup.genesisOutcome);
+          seed = undefined;
+          await setup.finishRosterSetup(run, ceremony);
+        } finally {
+          seed?.fill(0);
+        }
+      })().catch(() => undefined);
+      return result ? { result } : {};
+    } catch (error: unknown) {
+      seed?.fill(0);
+      throw error;
+    }
+  });
+  rosterSignIn = bound.then(() => undefined, () => undefined);
+  const unbound = tokenLife === undefined ? undefined : "expired";
+  return bound.then(({ result }) => result ?? unbound, () => unbound);
+}
+
+/**
+ * The seconds the setup token has left, from the registration's answer, when the server kept the new owner pending
+ * (`setup_pending`; D26 amended 2026-12-12); `undefined` when the setup was not left pending. Exported for its unit test.
+ */
+export function setupTokenLife(answer: unknown): number | undefined {
+  if (typeof answer !== "object" || answer === null) return undefined;
+  const { setup_pending: pending, setup_expires_in: left } = answer as Record<string, unknown>;
+  if (pending !== true) return undefined;
+  return typeof left === "number" && Number.isFinite(left) && left > 0 ? left : 0;
+}
+
+/**
+ * The unfinished-setup state (`roster-setup.ts`), loaded on first use: only the owner's new account
+ * page and a sign-in that finds no anchor need it, so it stays out of the sign-in path.
+ */
+let setupLoaded: Promise<typeof import("./roster-setup")> | undefined;
+
+/** The setup module once loaded, so a click can run its ceremony without an await first ({@link pressOwnerSetup}). */
+let setupModule: typeof import("./roster-setup") | undefined;
+
+/** Load {@link setupLoaded} once. */
+function rosterSetup(): Promise<typeof import("./roster-setup")> {
+  return setupLoaded ??= onDemand(() => import("./roster-setup")).then((loaded) => { setupModule = loaded; return loaded; });
+}
+
+/**
+ * Follow the owner's setup line from the setup card while it waits for the genesis (D26 amended 2026-12-12): `listener`
+ * gets the line's words and its action label (`undefined` for no line) now and on every change. Returns the call that
+ * stops it. The card draws the line in place of the toast, since the signed-in page cannot open before the setup ends.
+ */
+export async function watchOwnerSetup(listener: (line: { message: string; action?: string } | undefined) => void): Promise<() => void> {
+  const setup = await rosterSetup();
+  return setup.watchRosterSetup((phase) => { listener(setup.setupLine(phase)); });
+}
+
+/**
+ * The setup card's press of the line's action ("Finish setup" or "Continue"). Runs the ceremony from the click itself,
+ * so its passkey prompt keeps the person's activation; does nothing until the setup module has loaded (it has, once a
+ * line with an action is on screen).
+ */
+export function pressOwnerSetup(): void {
+  void setupModule?.runSetupCeremony();
+}
+
+/** Whether the server has a roster at all: one roster page answers `available` (read only). */
+async function serverHasRoster(): Promise<boolean> {
+  const page = await post<{ available?: unknown }>("roster", {});
+  return page?.available === true;
+}
+
+/**
+ * After an active sign-in, once the account's sealed anchor is handed over: settle a genesis this
+ * browser signed but never heard back about (beside the hand-over; its adoption is ordered), or,
+ * for an admin whose browser and account trust no roster at all, flag the D498 question. A resume
+ * that drops its pending anchor leaves the same admin with no anchor, so it flags too (review
+ * P3-F). Signs nothing and never starts a genesis: only the setup ceremony signs one (orch ruling
+ * 2026-12-12). Never rejects.
+ */
+function checkRosterAnchor(userId: string, admin: boolean, sealed: string | undefined): void {
+  rosterSignIn = rosterSignIn
+    .then(async () => {
+      const roster = await onDemand(() => import("./roster-anchor.on-demand"));
+      if (await roster.localAnchor()) return;
+      if (await roster.pendingGenesis()) {
+        void onDemand(() => import("./roster-genesis.on-demand"))
+          .then((genesis) => genesis.resumePendingGenesis({ ordered: orderedWithSignIn }))
+          .then((result) => {
+            console.info("ROSTER_GENESIS_RESUMED", result);
+            if (result === "dropped" && admin && !sealed) anchorMissing(userId);
+          })
+          .catch(() => { console.warn("ROSTER_GENESIS_RESUME_FAILED"); });
+        return;
+      }
+      if (admin && !sealed) anchorMissing(userId);
+    })
+    .catch(() => undefined);
+}
+
+/**
+ * Flag the D498 question for `userId`'s session (`markRosterAnchorMissing`) and, when the server
+ * has no roster at all, show the unfinished-setup line (`roster-setup.ts`). A setup now finishes
+ * only with its genesis (D26 amended 2026-12-12), so this is a server whose roster was reset. This
+ * sign-in signs nothing, and the line offers no action, the owner's included: only the setup
+ * ceremony signs a genesis (orch ruling 2026-12-12).
+ */
+function anchorMissing(userId: string): void {
+  markRosterAnchorMissing(userId);
+  void (async () => {
+    const setup = await rosterSetup();
+    await setup.noteUnfinishedSetup(serverHasRoster);
+  })().catch(() => undefined);
 }
 
 /**
@@ -1055,7 +1798,8 @@ export async function post<Result = unknown>(action: string, body: unknown, head
     throw new UnreachableError();
   }
   if (!response.ok) {
-    if (action.startsWith("people-") || action === "registration-finish" || action === "login-start") {
+    if (action.startsWith("people-") || action === "registration-finish" || action === "login-start" || action === "login-finish"
+      || action === "roster-genesis-start") {
       const answer = await response.json().catch(() => undefined) as { code?: unknown } | undefined;
       if (typeof answer?.code === "string" && Object.hasOwn(PEOPLE_ERROR_MESSAGES, answer.code)) {
         const code = answer.code as keyof typeof PEOPLE_ERROR_MESSAGES;
@@ -1154,8 +1898,24 @@ async function credentialPrf(
   return prf;
 }
 
+/** The client extension results of a passkey answer (its PRF outputs among them). */
 function credentialOutputs(credential: PublicKeyCredential): CredentialOutputs {
   return credential.getClientExtensionResults() as CredentialOutputs;
+}
+
+/**
+ * The 32-byte signer PRF output (`results.second`) of a `passkey.add` tap that asked for it, or `undefined`. A
+ * wrong-length output is wiped and counts as none; the bytes are never logged. Callers zero it.
+ */
+function signerPrfFrom(credential: PublicKeyCredential): Uint8Array | undefined {
+  const second = credentialOutputs(credential).prf?.results?.second;
+  if (second === undefined) return undefined;
+  let bytes: Uint8Array;
+  try { bytes = copyBytes(second, "prf.second"); } catch { binaryDiagnostic(second, "prf.second"); return undefined; }
+  if (bytes.byteLength === 32) return bytes;
+  bytes.fill(0);
+  binaryDiagnostic(second, "prf.second");
+  return undefined;
 }
 
 /** The 32-byte PRF output of a passkey answer, or `undefined` when it gave none. A wrong-length output is zeroed and reported as a sign-in error; the bytes are never logged. Callers zero it. */

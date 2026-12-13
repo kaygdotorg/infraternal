@@ -107,6 +107,8 @@ class LongSoakPlanTests(unittest.TestCase):
             kit=Path("/kit"),
             coordinator=Path("/coordinator"),
             binary=Path("/infraternal"),
+            roster_host_fixture=Path("/helpers/roster_host_fixture"),
+            roster_genesis_fixture=Path("/helpers/roster_genesis_fixture"),
             underlay_rate_mbit=800,
         )
 
@@ -124,6 +126,10 @@ class LongSoakPlanTests(unittest.TestCase):
                 "/coordinator",
                 "--kit-dir",
                 "/kit",
+                "--roster-host-fixture",
+                "/helpers/roster_host_fixture",
+                "--roster-genesis-fixture",
+                "/helpers/roster_genesis_fixture",
                 "--output",
                 "/evidence/continuous-soak",
                 "--duration-seconds",

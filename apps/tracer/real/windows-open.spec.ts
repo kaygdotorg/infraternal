@@ -18,6 +18,7 @@ import { expect, test, type Page } from "playwright/test";
 import { tracerEvidencePath } from "../test/evidence-path";
 import { personName, startRealServer, type RealServer } from "./server";
 import { knownRedUntilFirstAnchor } from "./known-red";
+import { openInfraternalAfterSetup } from "../test/helpers/owner-setup";
 
 // Terminals need the private path and a first roster anchor (#897); see known-red.ts.
 knownRedUntilFirstAnchor();
@@ -36,8 +37,7 @@ async function enrol(page: Page, server: RealServer): Promise<void> {
   await page.getByRole("button", { name: "Create passkey" }).click();
   await page.getByRole("heading", { name: "Save your recovery key" }).waitFor();
   await page.locator(".auth-check").click();
-  await page.getByRole("button", { name: "Open infraternal" }).click();
-  await page.locator(".sh-root").waitFor({ timeout: 60_000 });
+  await openInfraternalAfterSetup(page);
 }
 
 /** Everything the live terminals have printed so far, for waits and the transcript. */

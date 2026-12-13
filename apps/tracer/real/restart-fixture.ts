@@ -8,6 +8,7 @@ import { once } from "node:events";
 import { encodeMuxedFrame, WebSocketFrameDecoder } from "../../../packages/protocol/src/codec";
 import { startRealServer } from "./server";
 import { personName, type RealServer } from "./server";
+import { openInfraternalAfterSetup } from "../test/helpers/owner-setup";
 
 /** Adds private PTYs; optional attached scale uses the production per-socket cap and answers real probes. */
 async function populate(server: RealServer, count: number): Promise<() => void> {
@@ -115,7 +116,7 @@ export async function exerciseRestart(browser: Browser, unlock: boolean, retainB
     await page.getByRole("button", { name: "Create passkey" }).click();
     await page.getByRole("heading", { name: "Save your recovery key" }).waitFor();
     await page.locator(".auth-check").click();
-    await page.getByRole("button", { name: "Open infraternal" }).click();
+    await openInfraternalAfterSetup(page);
     await page.locator(".cl-viewport").waitFor();
     console.log("restart fixture: signed in");
     const authority = () => page.evaluate(async () => {

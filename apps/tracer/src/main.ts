@@ -810,6 +810,10 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   const previewStorePromise = __CLUSTERS_PREVIEW__ && useShell && productTestMode && query.get("layout") !== "server"
     ? import("./canvas/model/store") : undefined;
   previewSourcesPromise?.catch(() => undefined);
+  // Preview build only: `&setup=finishing|host-silent|stopped|unfinished|finish` shows the unfinished-setup line in that phase (#801 U5, P2-B, P3-2).
+  if (__CLUSTERS_PREVIEW__ && productTestMode && query.has("setup")) {
+    void import("./roster-setup").then((setup) => setup.previewRosterSetup(query.get("setup"))).catch(() => undefined);
+  }
   previewStorePromise?.catch(() => undefined);
   // The single terminal screen shows a terminal at once, so its engine compiles alongside the rest. The shell often opens on
   // a screen with no terminal (Settings, Mesh); there the first terminal loads the engine itself (TerminalClient.prepareResources),

@@ -22,7 +22,7 @@ if __package__ in {None, ""}:
 
 import mesh_nat_censorship_proof as proof
 from gotatun_break_it.app_fixture import ServerProcessFixture
-from mesh_agent_fixture import BinaryNode, CoordinatorFixture
+from mesh_agent_fixture import BinaryNode, CoordinatorFixture, HostFixtures
 
 MEMBERS = ("S", "A", "B", "C")
 CLIENTS = ("A", "B", "C")
@@ -117,9 +117,14 @@ def start_node(
     scratch: str,
     namespace_pid: int,
     state_path: str | None = None,
+    identity: tuple[Path, Any] | None = None,
 ) -> BinaryNode:
-    """Start one real node in its private namespace and keep its process-owned state."""
-    return BinaryNode(binary, scratch, namespace_pid, state_path=state_path)
+    """Start one real node in its private namespace and keep its process-owned state.
+
+    `identity` is the node's `(identity folder, installation)`; with it the node loads the
+    roster `proof.anchored_homes` kept for it (#801 U5).
+    """
+    return BinaryNode(binary, scratch, namespace_pid, state_path=state_path, identity=identity)
 
 
 def public_endpoint(target: str, topology: ThreeNodeTopology, ports: dict[str, int]) -> str:
@@ -355,6 +360,7 @@ def restart_node(
         scratch,
         topology.node_pid[member],
         state_path=old_state,
+        identity=(old.identity, old.installation),
     )
     nodes[member] = restarted
     observer.nodes = [nodes[name] for name in MEMBERS]
@@ -481,6 +487,7 @@ def run_proof(
     scratch: str,
     restart_only: bool = False,
     quiet_mover: bool = False,
+    roster_fixtures: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run four real mesh processes, restart checks and optional address roaming."""
     topology = ThreeNodeTopology()
@@ -499,11 +506,18 @@ def run_proof(
     try:
         topology.create()
         topology.add_server()
+        # Each node admits only peers its own roster lists (D491, #801 U5): anchor all four.
+        if roster_fixtures is None:
+            raise ValueError("the proof needs the test genesis helpers")
+        homes = proof.anchored_homes(binary, scratch, topology, MEMBERS, HostFixtures(*roster_fixtures))
         for member in MEMBERS:
+            identity, state = homes[member]
             nodes[member] = start_node(
                 binary,
                 scratch,
                 topology.node_pid[member],
+                state_path=str(state),
+                identity=identity,
             )
             identities[member] = json.loads(nodes[member].stdout.readline())
         ports = {member: int(identities[member]["port"]) for member in MEMBERS}
@@ -793,7 +807,8 @@ def inner(args: argparse.Namespace) -> int:
     proof.run("mount", "-t", "tmpfs", "-o", "mode=0700", "tmpfs", "/run")
     Path("/run/netns").mkdir(parents=True, exist_ok=True)
     try:
-        row = run_proof(args.binary, args.coordinator, args.scratch, args.restart_only, args.quiet_mover)
+        row = run_proof(args.binary, args.coordinator, args.scratch, args.restart_only, args.quiet_mover,
+                        (args.roster_host_fixture, args.roster_genesis_fixture))
     except Exception as error:
         row = {"scenario": "three-node-candidate-walk-restarts", "outcome": "FAIL",
                "error": f"{type(error).__name__}: {error}"}
@@ -818,7 +833,9 @@ def outer(args: argparse.Namespace) -> int:
     run_scratch = Path(tempfile.mkdtemp(prefix="run-", dir=scratch))
     command = ["unshare", "-m", "--propagation", "private", sys.executable,
                str(Path(__file__).resolve()), "--inner", "--binary", args.binary,
-               "--coordinator", args.coordinator, "--scratch", str(run_scratch)]
+               "--coordinator", args.coordinator, "--scratch", str(run_scratch),
+               "--roster-host-fixture", args.roster_host_fixture,
+               "--roster-genesis-fixture", args.roster_genesis_fixture]
     if args.restart_only:
         command.append("--restart-only")
     if args.quiet_mover:
@@ -855,6 +872,10 @@ def main() -> None:
     parser.add_argument("--coordinator", required=True, help="absolute coordinator_fixture path")
     parser.add_argument("--scratch", required=True, help="absolute private scratch directory")
     parser.add_argument("--report", help="optional absolute JSON receipt path")
+    parser.add_argument("--roster-host-fixture", required=True,
+                        help="absolute infraternal-agent roster_host_fixture path (test-only-roster-genesis)")
+    parser.add_argument("--roster-genesis-fixture", required=True,
+                        help="absolute infraternal-roster roster_genesis_fixture path (test-only-roster-genesis)")
     parser.add_argument(
         "--restart-only",
         action="store_true",
@@ -867,7 +888,7 @@ def main() -> None:
     )
     parser.add_argument("--inner", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    for name in ("binary", "coordinator", "scratch"):
+    for name in ("binary", "coordinator", "scratch", "roster_host_fixture", "roster_genesis_fixture"):
         value = Path(getattr(args, name))
         if not value.is_absolute():
             parser.error(f"--{name} must be absolute")

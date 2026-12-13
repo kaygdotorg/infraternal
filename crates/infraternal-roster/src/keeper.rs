@@ -473,6 +473,35 @@ impl Keeper {
         Ok(keeper)
     }
 
+    /// Move the keeper folder `dir` to `aside`, holding its lock while it
+    /// moves, and say whether there was a folder to move.
+    ///
+    /// For a server that knows from its own records that no genesis was
+    /// ever committed for this folder: a crash between writing the folder
+    /// and committing the genesis, or a `create` that failed part way,
+    /// leaves one that would refuse every later genesis. Nothing is
+    /// deleted; the folder keeps its name under `aside` for a person to
+    /// inspect. A keeper this or another process holds open is never moved.
+    ///
+    /// # Errors
+    ///
+    /// [`KeeperError::Busy`] while a keeper holds the folder, a file error,
+    /// or [`KeeperError::Key`] when `aside` already exists.
+    pub fn set_aside(dir: &Path, aside: &Path) -> Result<bool, KeeperError> {
+        if !dir.try_exists()? {
+            return Ok(false);
+        }
+        let _lock = lock_dir(dir)?;
+        if aside.try_exists()? {
+            return Err(KeeperError::Key("the place to move the keeper to is taken"));
+        }
+        fs::rename(dir, aside)?;
+        if let Some(parent) = aside.parent() {
+            sync_dir(parent)?;
+        }
+        Ok(true)
+    }
+
     /// Open an existing keeper, replay its chain and check continuity.
     ///
     /// With machines in the roster the keeper opens

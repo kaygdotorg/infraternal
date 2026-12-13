@@ -17,6 +17,7 @@ import { chromium, expect, firefox, test, webkit, type Browser, type Page } from
 import { tracerEvidencePath } from "../test/evidence-path";
 import { personName, startRealServer, type RealServer } from "./server";
 import { knownRedUntilFirstAnchor } from "./known-red";
+import { openInfraternalAfterSetup } from "../test/helpers/owner-setup";
 
 // Terminals need the private path and a first roster anchor (#897); see known-red.ts.
 knownRedUntilFirstAnchor();
@@ -73,8 +74,7 @@ async function enrol(page: Page, name: string): Promise<void> {
   await page.getByRole("button", { name: "Create passkey" }).click();
   await page.getByRole("heading", { name: "Save your recovery key" }).waitFor();
   await page.locator(".auth-check").click();
-  await page.getByRole("button", { name: "Open infraternal" }).click();
-  await page.locator(".sh-root").waitFor({ timeout: 60_000 });
+  await openInfraternalAfterSetup(page);
 }
 
 /** One line of the walk's log: what was opened and what was measured. */

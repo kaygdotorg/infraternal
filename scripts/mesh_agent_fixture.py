@@ -39,8 +39,9 @@ class BinaryNode:
 
         With `identity=True`, the daemon also gets a new durable identity folder and installation
         ID, the way the server starts its own host (U5, #801, D436), so it can sign its genesis
-        record and keep a verified roster; see `admit_genesis`. Pass an earlier node's
-        `(identity, installation)` instead to restart that host with its identity key and roster.
+        record and keep a verified roster; see `HostFixtures` and `first_start`. Pass an earlier
+        node's `(identity, installation)` instead to restart that host with its identity key and
+        roster.
         Its mesh folder is its state folder, so the record names the `WireGuard` key the node
         really uses.
         """
@@ -78,28 +79,6 @@ class BinaryNode:
         identity = self.call("mesh.identity", {})
         assert identity is not None
         self.stdout = io.StringIO(json.dumps(identity) + "\n")
-
-    def admit_genesis(self, genesis_fixture, roles):
-        """Give this node a verified roster whose genesis tags it with `roles` (U5, #801, D491).
-
-        The same three steps the server takes for its own host: the node signs its own record
-        for a fresh deployment (`roster.genesis_proof`), the `roster_genesis_fixture` example
-        adds the role tags and signs the genesis with throwaway admin and keeper keys, and the
-        node verifies and pins it (`roster.genesis_admit`). The node then signs `applied` for
-        each role it can hold, on its own, a moment later; callers wait for the role they need.
-        Needs `identity=True` at start.
-        """
-        assert self.identity is not None, "admit_genesis needs a node started with identity=True"
-        deployment = base64.b64encode(os.urandom(32)).decode()
-        owner = base64.b64encode(os.urandom(16)).decode()
-        proof = self.call("roster.genesis_proof", {"deployment": deployment, "owner": owner})
-        lines = "\n".join([deployment, owner, proof["record"], proof["proof"], ",".join(roles)]) + "\n"
-        signed = subprocess.run([str(genesis_fixture)], input=lines, capture_output=True, text=True,
-                                timeout=60, check=False)
-        if signed.returncode:
-            raise RuntimeError(f"roster_genesis_fixture failed: {signed.stderr.strip()[:256]}")
-        head, genesis = signed.stdout.split()
-        self.call("roster.genesis_admit", {"head": head, "genesis": genesis})
 
     def until_accepted(self, action, value, timeout):
         """Repeat `action` until its reply says `accepted`, for at most `timeout` seconds.
@@ -183,6 +162,66 @@ class BinaryNode:
                 self.wait(timeout=5)
         self.log.close()
         shutil.rmtree(self.state, ignore_errors=True)
+
+
+class HostFixtures:
+    """The two test genesis helpers (#801 U5): `roster_host_fixture` and `roster_genesis_fixture`.
+
+    A host admits a mesh peer only when its own roster lists that peer, and serves a role only
+    while that roster tags it (D491). These two debug-only examples (feature
+    `test-only-roster-genesis`) give real hosts one shared roster: each stopped host signs its
+    record, one genesis lists them all, and each host keeps it, so its next normal start loads
+    it from disk. Nothing goes over the infraternal agent's inherited socket.
+    """
+
+    def __init__(self, host_fixture, genesis_fixture):
+        """Name both helper binaries by absolute path."""
+        self.host_fixture = str(host_fixture)
+        self.genesis_fixture = str(genesis_fixture)
+
+    def host_step(self, step, home, stdin):
+        """Run one `roster_host_fixture` step for a stopped host; returns its standard output."""
+        (identity, installation), mesh = home
+        done = subprocess.run([self.host_fixture, step, str(identity), str(installation), str(mesh)],
+                              input=stdin, capture_output=True, text=True, timeout=120, check=False)
+        if done.returncode:
+            raise RuntimeError(f"roster_host_fixture {step} failed: {done.stderr.strip()[:256]}")
+        return done.stdout
+
+    def anchor(self, homes, roles=None, stand_ins=()):
+        """Put stopped hosts in one fresh roster and keep it in each host's folders.
+
+        `homes` maps a name to `((identity, installation), mesh_state)` of a host whose
+        infraternal agent is stopped and has made its `WireGuard` key (`mesh.up` ran once).
+        `roles` maps a name to the role names its genesis entry gets. `stand_ins` are 32-byte
+        `WireGuard` keys of peers that are not real processes; each gets a throwaway record.
+        """
+        roles = roles or {}
+        deployment = base64.b64encode(os.urandom(32)).decode()
+        owner = base64.b64encode(os.urandom(16)).decode()
+        lines = [deployment, owner]
+        for name, home in homes.items():
+            record, proof = self.host_step("record", home, f"{deployment}\n{owner}\n").split()
+            lines += [record, proof, ",".join(roles.get(name, ()))]
+        lines += ["wireguard " + base64.b64encode(key).decode() for key in stand_ins]
+        signed = subprocess.run([self.genesis_fixture], input="\n".join(lines) + "\n", capture_output=True,
+                                text=True, timeout=600, check=False)
+        if signed.returncode:
+            raise RuntimeError(f"roster_genesis_fixture failed: {signed.stderr.strip()[:256]}")
+        for home in homes.values():
+            self.host_step("admit", home, signed.stdout)
+
+
+def first_start(binary, scratch, namespace_pid=None):
+    """Start a new host with an identity once so it makes its `WireGuard` key, then stop it.
+
+    Returns its home, `((identity, installation), state)`, for `HostFixtures.anchor` and for
+    the real start afterwards (`BinaryNode(..., state_path=state, identity=(identity,
+    installation))`), which then loads the roster from disk.
+    """
+    node = BinaryNode(binary, scratch, namespace_pid, identity=True)
+    node.crash()
+    return (node.identity, node.installation), node.state
 
 
 class CoordinatorFixture:

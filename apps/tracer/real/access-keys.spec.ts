@@ -12,6 +12,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import { expect, test } from "playwright/test";
 import { tracerEvidencePath } from "../test/evidence-path";
 import { personName, startRealServer } from "./server";
+import { openInfraternalAfterSetup } from "../test/helpers/owner-setup";
 
 /** Where the screenshots go. */
 const captures = process.env.JKEYS_EVIDENCE ?? tracerEvidencePath("access-keys");
@@ -50,8 +51,7 @@ for (const form of forms) {
       await page.getByRole("button", { name: "Create passkey" }).click();
       await page.getByRole("heading", { name: "Save your recovery key" }).waitFor();
       await page.locator(".auth-check").click();
-      await page.getByRole("button", { name: "Open infraternal" }).click();
-      await page.locator(".sh-root").waitFor({ timeout: 60_000 });
+      await openInfraternalAfterSetup(page);
 
       const listed = page.waitForResponse((response) => new URL(response.url()).pathname === "/auth/api-list");
       await page.evaluate(() => { location.hash = "#/settings/access"; });

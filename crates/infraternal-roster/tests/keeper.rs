@@ -809,6 +809,71 @@ fn create_refuses_reuse_and_wrong_key() {
     ));
 }
 
+/// The keeper refuses a second genesis in its folder even for its own key and a genesis that
+/// verifies, and the first genesis is what the folder keeps (#801, D26 as amended on
+/// 2026-12-12: only the explicit `roster regenesis`, which moves the folder aside, starts over).
+#[test]
+fn create_refuses_a_second_genesis_for_its_own_key() {
+    let (fx, keeper, dir) = keeper();
+    let first = keeper.genesis().unwrap();
+    drop(keeper);
+    let same_key = infraternal_roster::RoleKey {
+        delegation_id: fx.keeper.delegation_id,
+        secret: infraternal_sig::SecretKey::from_seed_bytes(zeroize::Zeroizing::new(
+            *fx.keeper.secret.seed_bytes(),
+        )),
+    };
+    assert!(matches!(
+        Keeper::create(dir.path().join("k"), &fx.genesis, &fx.pin, same_key),
+        Err(KeeperError::Key(_))
+    ));
+    let reopened = Keeper::open(dir.path().join("k")).unwrap();
+    assert_eq!(reopened.genesis().unwrap(), first);
+    assert_eq!(reopened.genesis_pin().unwrap(), fx.pin);
+}
+
+/// `set_aside` moves a keeper folder whole, even one a `create` cut short, never while a
+/// keeper holds it, and never onto a taken name; afterwards a fresh `create` takes the old
+/// place (#801, D26 as amended on 2026-12-12; JSETUP review P2-1).
+#[test]
+fn set_aside_moves_only_a_folder_no_keeper_holds() {
+    let (fx, keeper, dir) = keeper();
+    let folder = dir.path().join("k");
+    let aside = dir.path().join("k.unfinished-1");
+    assert!(matches!(
+        Keeper::set_aside(&folder, &aside),
+        Err(KeeperError::Busy)
+    ));
+    drop(keeper);
+    std::fs::create_dir(&aside).unwrap();
+    assert!(matches!(
+        Keeper::set_aside(&folder, &aside),
+        Err(KeeperError::Key(_))
+    ));
+    std::fs::remove_dir(&aside).unwrap();
+
+    // A folder cut short after the key file moves too.
+    for name in ["keeper.db", "keeper.db-wal", "keeper.db-shm", "keeper.head"] {
+        let _ = std::fs::remove_file(folder.join(name));
+    }
+    assert!(Keeper::set_aside(&folder, &aside).unwrap());
+    assert!(aside.join("keeper.key").exists(), "nothing is deleted");
+    assert!(!folder.exists());
+    assert!(
+        !Keeper::set_aside(&folder, &aside).unwrap(),
+        "no folder, nothing to move"
+    );
+
+    let key = infraternal_roster::RoleKey {
+        delegation_id: fx.keeper.delegation_id,
+        secret: infraternal_sig::SecretKey::from_seed_bytes(zeroize::Zeroizing::new(
+            *fx.keeper.secret.seed_bytes(),
+        )),
+    };
+    let fresh = Keeper::create(&folder, &fx.genesis, &fx.pin, key).unwrap();
+    assert_eq!(fresh.genesis_pin().unwrap(), fx.pin);
+}
+
 /// A peer with only the genesis pin (a fresh browser, #580) catches up through the keeper's
 /// genesis and its changes, one page at a time; a short page means the head.
 #[test]

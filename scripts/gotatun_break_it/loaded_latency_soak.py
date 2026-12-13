@@ -292,6 +292,10 @@ def main() -> None:
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--coordinator", required=True, type=Path)
     parser.add_argument("--kit-dir", required=True, type=Path)
+    parser.add_argument("--roster-host-fixture", required=True, type=Path,
+                        help="the infraternal-agent roster_host_fixture example (test-only-roster-genesis)")
+    parser.add_argument("--roster-genesis-fixture", required=True, type=Path,
+                        help="the infraternal-roster roster_genesis_fixture example (test-only-roster-genesis)")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--duration-seconds", type=int, default=780)
     parser.add_argument("--probe-interval-ms", type=int, default=10)
@@ -318,9 +322,11 @@ def main() -> None:
     for executable in (arguments.binary, arguments.coordinator, arguments.kit_dir / "bin/h2h"):
         if not executable.is_file() or not os.access(executable, os.X_OK):
             parser.error(f"required executable is missing or not executable: {executable}")
-    kit_lib = arguments.kit_dir / "lib"
-    if not (kit_lib / "mesh_agent_fixture.py").is_file():
-        parser.error(f"J88c mesh fixture is missing: {kit_lib / 'mesh_agent_fixture.py'}")
+    # Both agents must share one roster before they admit each other (#801 U5); the sampler
+    # anchors them with these two debug-only helpers.
+    for fixture in (arguments.roster_host_fixture, arguments.roster_genesis_fixture):
+        if not fixture.is_absolute() or not fixture.is_file() or not os.access(fixture, os.X_OK):
+            parser.error(f"roster helper must be an absolute executable path: {fixture}")
 
     arguments.output.mkdir(parents=True, exist_ok=True)
     counter_path = arguments.output / "counters.jsonl"
@@ -404,8 +410,10 @@ def main() -> None:
                 sys.executable,
                 "-I",
                 str(Path(__file__).with_name("mesh_ix_soak.py")),
-                "--kit-lib",
-                str(kit_lib),
+                "--roster-host-fixture",
+                str(arguments.roster_host_fixture),
+                "--roster-genesis-fixture",
+                str(arguments.roster_genesis_fixture),
                 "--binary",
                 str(arguments.binary),
                 "--coordinator",

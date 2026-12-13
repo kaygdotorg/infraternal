@@ -5,8 +5,11 @@
 //!
 //! - asks only the server host's own infraternal agent (D436), on its inherited local socket,
 //!   for its genesis record and possession proof (`roster.genesis_proof`, built by lane (b)).
-//!   The record names the account that set the server up, which owns the server's host. The
-//!   server cannot change the returned record: the proof covers all of it;
+//!   The record names the account the genesis start binds the server's host to
+//!   (`roster_genesis_start` chooses it: the pending setup account itself during the setup,
+//!   which that genesis' finish makes the owner, or else the server's owner). This source
+//!   looks no account up itself. The server cannot change the returned record: the proof
+//!   covers all of it;
 //! - asks no remote host at all. Join link §9 (owner answer (b)): every host that predates the
 //!   roster re-joins by link (`infraternal up --rejoin`), and remote hosts refuse
 //!   `roster.genesis_proof` on every remote link anyway;
@@ -30,8 +33,6 @@ use infraternal_roster::{
     object::RawSignature,
 };
 use serde::Deserialize;
-use sqlx::SqlitePool;
-use uuid::Uuid;
 
 use crate::auth::{CollectFuture, Collected, GenesisInventory};
 use crate::embedded::EmbeddedAgent;
@@ -58,8 +59,6 @@ struct ProofAnswer {
 
 /// The real inventory source, installed when the server starts.
 pub(crate) struct HostInventory {
-    /// The server database: the server's owner account.
-    pub pool: SqlitePool,
     /// The server host's own infraternal agent (D436).
     pub server_host: EmbeddedAgent,
     /// Whether the server host runs the relay role (not `--no-relay`).
@@ -74,8 +73,13 @@ impl HostInventory {
 }
 
 impl GenesisInventory for HostInventory {
-    fn collect(&self, deployment: DeploymentId, reset_server_host: bool) -> CollectFuture<'_> {
-        Box::pin(async move { self.gather(deployment, reset_server_host).await })
+    fn collect(
+        &self,
+        deployment: DeploymentId,
+        host_owner: AccountId,
+        reset_server_host: bool,
+    ) -> CollectFuture<'_> {
+        Box::pin(async move { self.gather(deployment, host_owner, reset_server_host).await })
     }
 
     #[cfg(target_os = "linux")]
@@ -93,7 +97,12 @@ impl GenesisInventory for HostInventory {
 
 impl HostInventory {
     /// See the module docs.
-    async fn gather(&self, deployment: DeploymentId, reset_server_host: bool) -> Collected {
+    async fn gather(
+        &self,
+        deployment: DeploymentId,
+        host_owner: AccountId,
+        reset_server_host: bool,
+    ) -> Collected {
         // A deliberate re-genesis first lets the server host drop its old anchor and roster,
         // so it signs for the new deployment; through the weak handle, as for every
         // other lane call to the embedded agent.
@@ -101,18 +110,13 @@ impl HostInventory {
         if reset_server_host && !server_host_reset {
             return Collected::default();
         }
-        let server_entry = match self.server_owner().await {
-            Some(owner) => {
-                let actor = self.server_host.clone();
-                ask(
-                    |input| actor.call(PROOF_ACTION.to_owned(), input),
-                    deployment,
-                    owner,
-                )
-                .await
-            }
-            None => None,
-        };
+        let actor = self.server_host.clone();
+        let server_entry = ask(
+            |input| actor.call(PROOF_ACTION.to_owned(), input),
+            deployment,
+            host_owner,
+        )
+        .await;
         let server_host = server_entry
             .as_ref()
             .map(|entry| entry.record.installation_id);
@@ -133,19 +137,6 @@ impl HostInventory {
             tokio::time::timeout(PROOF_CALL, agent.call(RESET_ACTION, b"{}".to_vec())).await,
             Ok(Ok(_))
         )
-    }
-
-    /// The account that set the server up owns the server's host (as login access says).
-    async fn server_owner(&self) -> Option<AccountId> {
-        let owner: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM users WHERE owner=1 AND removed_at IS NULL ORDER BY rowid LIMIT 1",
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten();
-        let owner = Uuid::parse_str(&owner?).ok()?;
-        Some(AccountId(*owner.as_bytes()))
     }
 }
 

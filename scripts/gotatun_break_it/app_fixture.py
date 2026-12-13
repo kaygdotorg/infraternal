@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from typing import Any, Mapping
 
 
@@ -95,8 +96,13 @@ class MeshNode:
         namespace_pid: int | None = None,
         environment: Mapping[str, str] | None = None,
         log_root: Path | None = None,
+        identity: bool = False,
     ) -> None:
-        """Start one agent with short private state and optional retained stderr evidence."""
+        """Start one agent with short private state and optional retained stderr evidence.
+
+        With `identity=True` the agent also gets a durable identity folder and installation ID,
+        so the test genesis helpers can anchor it in a roster (`anchor_nodes`, #801 U5).
+        """
         if not label or any(character not in "abcdefghijklmnopqrstuvwxyz0123456789-_" for character in label):
             raise ValueError("agent labels may use lowercase letters, digits, dash and underscore")
         if namespace_pid is not None and namespace_pid < 1:
@@ -118,6 +124,12 @@ class MeshNode:
         self.log: Any = None
         self._call_id = 0
         self.identity: dict[str, Any] = {}
+        self.identity_home: tuple[Path, uuid.UUID] | None = None
+        if identity:
+            self.identity_home = (
+                Path(tempfile.mkdtemp(prefix=f"{label}-id-", dir=self.state_root)),
+                uuid.uuid4(),
+            )
         self._start_process()
 
     @property
@@ -198,6 +210,10 @@ class MeshNode:
         finally:
             self._stop_process()
             shutil.rmtree(self.state, ignore_errors=True)
+            # Read defensively: cleanup must work on a node whose start never finished.
+            identity_home = getattr(self, "identity_home", None)
+            if identity_home is not None:
+                shutil.rmtree(identity_home[0], ignore_errors=True)
 
     def _start_process(self) -> None:
         """Spawn the agent and complete its authenticated local channel handshake."""
@@ -229,6 +245,15 @@ class MeshNode:
             "--state",
             str(self.state),
         ]
+        if getattr(self, "identity_home", None) is not None:
+            command += [
+                "--identity-data",
+                str(self.identity_home[0]),
+                "--installation",
+                str(self.identity_home[1]),
+                "--mesh-state",
+                str(self.state),
+            ]
         self.log = self.log_path.open("ab")
         try:
             self.process = subprocess.Popen(
@@ -285,6 +310,31 @@ class MeshNode:
         if self.log is not None:
             self.log.close()
             self.log = None
+
+
+def anchor_nodes(nodes: list[MeshNode], host_fixture: Path, genesis_fixture: Path) -> None:
+    """Put running nodes in one fresh roster and restart them on it (#801 U5, D491).
+
+    A node admits only the mesh peers its own roster lists. Every node must have been started
+    with `identity=True` (so `mesh.up` made its `WireGuard` key). Each node stops, the debug-only
+    test genesis helpers (feature `test-only-roster-genesis`) list all of them in one genesis
+    and keep it in each node's folders, and each node starts again, loading it from disk on the
+    infraternal agent's normal start path.
+    """
+    scripts = str(Path(__file__).resolve().parent.parent)
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    from mesh_agent_fixture import HostFixtures
+
+    homes = {}
+    for node in nodes:
+        if node.identity_home is None:
+            raise ValueError("anchor_nodes needs nodes started with identity=True")
+        node._stop_process()
+        homes[node.label] = (node.identity_home, node.state)
+    HostFixtures(host_fixture, genesis_fixture).anchor(homes)
+    for node in nodes:
+        node._start_process()
 
 
 class CoordinatorFixture:
@@ -617,4 +667,4 @@ class ServerProcessFixture:
             self.stderr = None
 
 
-__all__ = ["CoordinatorFixture", "MeshNode", "ServerProcessFixture"]
+__all__ = ["CoordinatorFixture", "MeshNode", "ServerProcessFixture", "anchor_nodes"]

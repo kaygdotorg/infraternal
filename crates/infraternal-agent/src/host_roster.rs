@@ -12,8 +12,17 @@
 //!
 //! Other code reads [`verified`] or follows [`watch`]; both change only after a newer generation
 //! is verified and stored. A host with no anchor yet has no verified roster (`None`). Exception
-//! dated 2026-12-12: until a fresh install can get a genesis (D-M4), such a host admits every
-//! mesh peer ([`Published::admits`]). The genesis land removes this exception.
+//! dated 2026-12-12, extended 2026-12-13 (#994): such a host admits every mesh peer
+//! ([`Published::admits`]) until hosts can take an anchor through the join link (#801 L1). The
+//! setup genesis alone does not end it: no host but the server's own can anchor from it, so
+//! refusing unanchored peers now would cut every host off from every other. Until L1 the server
+//! does not offer its own host that genesis either (`remote_runtime.rs`,
+//! `SERVER_HOST_ANCHORS_AT_GENESIS`), so the server's host admits other hosts too. The L1 land
+//! removes this exception.
+//!
+//! The roster check is Linux-only today: this module, and the mesh peer gate that asks it
+//! (`plugins.rs`, `roster_peer_gate`), compile only for Linux builds with `remote` and `mesh`.
+//! A macOS host has no host roster yet and does not run this check.
 //!
 //! # Sync on reconnect (`roster.sync`)
 //!
@@ -40,8 +49,9 @@
 //! The one exception is the server's own host (D436): the server's deliberate re-genesis
 //! clears its lock with [`genesis_reset`], accepted only on the socketpair the server started
 //! this infraternal agent on. After the keeper installs the new genesis, the same socket
-//! offers the generation-zero head and signed genesis to [`genesis_admit`]. The host verifies
-//! its own record before pinning the roster and uses `roster.sync` for later changes. Every
+//! offers the generation-zero head and signed genesis to [`genesis_admit`] (switched off on the
+//! server side until #801 L1, #994). The host verifies its own record before pinning the roster
+//! and uses `roster.sync` for later changes. Every
 //! other host comes back by link re-pair.
 
 use std::io;
@@ -77,8 +87,9 @@ struct Held {
 /// The verified roster and the admission policy in effect at the same instant.
 #[derive(Clone)]
 pub enum Published {
-    /// No anchor has been installed yet. Exception dated 2026-12-12: it admits every mesh peer
-    /// only until a fresh install can get a genesis (D-M4); the genesis land removes that.
+    /// No anchor has been installed yet. Exception dated 2026-12-12, extended 2026-12-13 (#994):
+    /// it admits every mesh peer until a host can take an anchor through the join link (#801
+    /// L1); the L1 land removes it. (Linux only, like this whole module; see the module docs.)
     Unanchored,
     /// The holder verified and stored this roster.
     Verified(Arc<PinnedView>),
@@ -98,9 +109,9 @@ impl Published {
         }
     }
 
-    /// Read admission at this published position. [`Self::Unanchored`] admits every key only
-    /// until a fresh install can get a genesis (D-M4; exception dated 2026-12-12, removed by
-    /// the genesis land).
+    /// Read admission at this published position. [`Self::Unanchored`] admits every key until
+    /// hosts can take an anchor through the join link (exception dated 2026-12-12, extended
+    /// 2026-12-13, #994; removed by the #801 L1 land).
     pub(crate) fn admits(&self, key: &[u8; 32]) -> bool {
         match self {
             Self::Unanchored => true,

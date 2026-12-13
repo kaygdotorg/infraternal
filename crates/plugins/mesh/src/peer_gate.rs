@@ -13,8 +13,8 @@
 //! - names staged for a dropped peer are dropped with it.
 //!
 //! The gate answers per key from the roster view it reads at that moment; the agent swaps
-//! nothing here. With no verified roster (no anchor yet, which is every host until the
-//! production genesis), the agent sets no gate and nothing changes.
+//! nothing here. With no verified roster (no anchor yet), the agent's gate admits every key: an
+//! exception that lasts until hosts can take an anchor through the join link (#801 L1, #994).
 
 use std::sync::Arc;
 

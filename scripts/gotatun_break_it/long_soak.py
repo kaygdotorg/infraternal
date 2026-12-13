@@ -36,9 +36,15 @@ def build_compute_window_command(
     kit: Path,
     coordinator: Path,
     binary: Path,
+    roster_host_fixture: Path,
+    roster_genesis_fixture: Path,
     underlay_rate_mbit: int = 800,
 ) -> list[str]:
-    """Build one rootless app soak with queue and scheduler counters on compute01."""
+    """Build one rootless app soak with queue and scheduler counters on compute01.
+
+    The two roster helpers anchor both agents in one roster before they start for real, since
+    an agent admits only the peers its roster lists (#801 U5).
+    """
     if not MIN_SOAK_SECONDS <= duration_seconds <= MAX_SOAK_SECONDS:
         raise ValueError("the continuous soak must run for 3600–7200 seconds")
     if type(underlay_rate_mbit) is not int or not 100 <= underlay_rate_mbit <= 10_000:
@@ -55,6 +61,10 @@ def build_compute_window_command(
         str(coordinator),
         "--kit-dir",
         str(kit),
+        "--roster-host-fixture",
+        str(roster_host_fixture),
+        "--roster-genesis-fixture",
+        str(roster_genesis_fixture),
         "--output",
         str(window_output),
         "--duration-seconds",
@@ -91,6 +101,10 @@ def main() -> None:
     parser.add_argument("coordinator", type=Path)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--underlay-rate-mbit", type=int, default=800)
+    parser.add_argument("--roster-host-fixture", required=True, type=Path,
+                        help="the infraternal-agent roster_host_fixture example (test-only-roster-genesis)")
+    parser.add_argument("--roster-genesis-fixture", required=True, type=Path,
+                        help="the infraternal-roster roster_genesis_fixture example (test-only-roster-genesis)")
     arguments = parser.parse_args()
     try:
         durations = plan_soak_windows(arguments.total_seconds)
@@ -104,7 +118,8 @@ def main() -> None:
     soak_runner = Path(__file__).with_name("loaded_latency_soak.py")
     if not soak_runner.is_file():
         parser.error(f"loaded-latency runner is missing: {soak_runner}")
-    for executable in (arguments.kit / "bin/h2h", arguments.coordinator, arguments.binary):
+    for executable in (arguments.kit / "bin/h2h", arguments.coordinator, arguments.binary,
+                       arguments.roster_host_fixture, arguments.roster_genesis_fixture):
         if not executable.is_file() or not os.access(executable, os.X_OK):
             parser.error(f"required executable is missing or not executable: {executable}")
     if arguments.output.exists():
@@ -138,6 +153,8 @@ def main() -> None:
             kit=arguments.kit,
             coordinator=arguments.coordinator,
             binary=arguments.binary,
+            roster_host_fixture=arguments.roster_host_fixture.resolve(),
+            roster_genesis_fixture=arguments.roster_genesis_fixture.resolve(),
             underlay_rate_mbit=arguments.underlay_rate_mbit,
         )
         result = subprocess.run(command, check=False)

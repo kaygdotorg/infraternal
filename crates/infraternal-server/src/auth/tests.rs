@@ -305,6 +305,9 @@ async fn fixture_with_auth(auth: Auth, token: String) -> Fixture {
         )
         .await
         .unwrap();
+    // The setup finishes with a roster genesis (D26 as amended on 2026-12-12); these tests
+    // start from the owner it makes.
+    auth.finish_setup_for_test(&user, NOW).await.unwrap();
     assert!(auth.legacy_setup(&token, "attacker", NOW).await.is_err());
     Fixture {
         auth,
@@ -533,7 +536,9 @@ async fn rejected_origin_uv_challenge_signature_prf_and_expired_ceremonies() {
     );
 }
 
-/// Reissue during enrollment, then verify exactly one of two concurrent claims commits.
+/// Reissue during enrollment, then two registrations with the same token: both commit, the
+/// later replaces the earlier pending account (D26 as amended by kayg on 2026-12-12), and only
+/// the setup's finish makes one owner.
 #[tokio::test]
 async fn setup_reissue_expiry_and_concurrent_redemption() {
     let (auth, old_token) = empty().await;
@@ -565,10 +570,21 @@ async fn setup_reissue_expiry_and_concurrent_redemption() {
     };
     assert!(matches!(finish(&stale).await, Err(Error::Denied)));
     let (first, second) = tokio::join!(finish(&a), finish(&b));
-    assert!(matches!(
-        (first, second),
-        (Ok(_), Err(Error::Denied)) | (Err(Error::Denied), Ok(_))
-    ));
+    assert!(first.is_ok() && second.is_ok());
+    // Exactly one pending account is left, and nobody is the owner yet.
+    let pending: Vec<String> = sqlx::query_scalar("SELECT user_id FROM setup_pending")
+        .fetch_all(&auth.pool)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0] == str_field(&a, "user_id") || pending[0] == str_field(&b, "user_id"));
+    let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&auth.pool)
+        .await
+        .unwrap();
+    assert_eq!(users, 1, "the replaced pending account is gone");
+    assert!(auth.setup_required().await.unwrap());
+    auth.finish_setup_for_test(&pending[0], NOW).await.unwrap();
     assert!(matches!(
         auth.issue_setup_token(NOW).await,
         Err(Error::SetupClosed)
@@ -1442,7 +1458,8 @@ async fn http_csrf_cookie_flags_body_limit_and_latency_evidence() {
     );
 }
 
-/// Concurrent owner and optional passkey enrollment fail closed.
+/// Concurrent owner and optional passkey enrollment fail closed: two setup registrations leave
+/// one pending account and no owner, and two added passkeys never pass the cap.
 #[tokio::test]
 async fn concurrent_owner_and_optional_passkey_enrollment_fail_closed() {
     let (auth, token) = empty().await;
@@ -1476,8 +1493,16 @@ async fn concurrent_owner_and_optional_passkey_enrollment_fail_closed() {
             .await
         }
     };
+    // Both setup registrations commit; the later replaces the earlier pending account, so one
+    // account is left and nobody is the owner until the setup finishes (D26 as amended).
     let (first, second) = tokio::join!(finish(a, one), finish(b, two));
-    assert_ne!(first.is_ok(), second.is_ok());
+    assert!(first.is_ok() && second.is_ok());
+    let accounts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&auth.pool)
+        .await
+        .unwrap();
+    assert_eq!(accounts, 1);
+    assert!(auth.setup_required().await.unwrap());
     let f = fixture().await;
     // Each enrollment has its own tap (D336), so race two tapped sessions.
     let (first_session, second_session) = (
@@ -1724,6 +1749,18 @@ async fn review_invalid_device_polling_exhausts_browser_budget() {
 
 /// Complete the HTTP registration fixture with a full-strength 24-word recovery phrase.
 pub(crate) async fn register_over_http(app: &axum::Router, setup_token: &str) -> (String, String) {
+    let (user_id, cookie) = register_pending_over_http(app, setup_token).await;
+    // The setup finishes with a roster genesis (D26 as amended on 2026-12-12); the test-only
+    // route stands in for it, so callers start from the owner.
+    let (status, _, _) =
+        http_post_json_with_cookie(app, "test-finish-setup", json!({}), &cookie).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    (user_id, cookie)
+}
+
+/// Make the setup registration over HTTP and stop there: the account is the pending setup
+/// account and the cookie its enrollment session (`setup.rs`). Returns the account ID and cookie.
+async fn register_pending_over_http(app: &axum::Router, setup_token: &str) -> (String, String) {
     let (status, start_headers, start) = http_post_json(
         app,
         "setup-start",
@@ -1751,7 +1788,7 @@ pub(crate) async fn register_over_http(app: &axum::Router, setup_token: &str) ->
         .split(';')
         .next()
         .unwrap();
-    let (status, headers, _) = http_post_json_with_cookie(
+    let (status, headers, finished) = http_post_json_with_cookie(
         app,
         "registration-finish",
         json!({
@@ -1765,6 +1802,15 @@ pub(crate) async fn register_over_http(app: &axum::Router, setup_token: &str) ->
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
+    // The answer says the setup is pending and how long its token has left, so the owner page
+    // bounds its genesis retries by the token (D26 amended 2026-12-12).
+    assert_eq!(finished["setup_pending"], true);
+    assert!(
+        finished["setup_expires_in"]
+            .as_i64()
+            .is_some_and(|left| left > 0),
+        "setup_expires_in: {finished}"
+    );
     let cookie = headers
         .get(axum::http::header::SET_COOKIE)
         .expect("registered session cookie")
@@ -2367,6 +2413,12 @@ async fn setup_start_accepts_username_and_display_name() {
         .next()
         .unwrap()
         .to_owned();
+    // Until the setup finishes the session reaches nothing but the setup's own routes.
+    let (status, _, _) = http_post_json_with_cookie(&app, "session", json!({}), &cookie).await;
+    assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+    let (status, _, _) =
+        http_post_json_with_cookie(&app, "test-finish-setup", json!({}), &cookie).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
     let (status, _, session) =
         http_post_json_with_cookie(&app, "session", json!({}), &cookie).await;
     assert_eq!(status, axum::http::StatusCode::OK);
@@ -3114,6 +3166,11 @@ mod socket_tests;
 #[path = "review3_tests.rs"]
 mod review3_tests;
 
+/// The pending setup account: the setup token is spent only when setup finishes (D26 as
+/// amended by kayg on 2026-12-12).
+#[path = "setup_pending_tests.rs"]
+mod setup_pending_tests;
+
 /// Registration AAGUID survives none attestation and binds session provider.
 #[tokio::test]
 async fn registration_aaguid_survives_none_attestation_and_binds_session_provider() {
@@ -3138,6 +3195,7 @@ async fn registration_aaguid_survives_none_attestation_and_binds_session_provide
         )
         .await
         .unwrap();
+    auth.finish_setup_for_test(user, NOW).await.unwrap();
     let aaguid: Option<String> = sqlx::query_scalar("SELECT aaguid FROM passkeys WHERE user_id=?")
         .bind(user)
         .fetch_one(&auth.pool)
@@ -4268,6 +4326,7 @@ async fn a_parent_pin_from_an_earlier_build_keeps_signing_in_and_refuses_sibling
     )
     .await
     .unwrap();
+    auth.finish_setup_for_test(&user, NOW).await.unwrap();
     sqlx::query("UPDATE server_settings SET passkey_rp_id='example.test' WHERE id=1")
         .execute(&pool)
         .await
@@ -4327,7 +4386,8 @@ async fn unsettled_setup(origin: &str) -> (Auth, SqlitePool, Value) {
     (auth, pool, start)
 }
 
-/// Finish the owner's registration from `start` with `software`, wrapping a fresh key.
+/// Finish the owner's registration from `start` with `software`, wrapping a fresh key, and
+/// finish the setup without a genesis so the account is the owner.
 async fn finish_owner(
     auth: &Auth,
     start: &Value,
@@ -4338,14 +4398,18 @@ async fn finish_owner(
     let user = str_field(start, "user_id").to_owned();
     let words = str_field(start, "recovery_words").to_owned();
     let dek = rand::random::<[u8; 32]>();
-    auth.registration_finish(
-        str_field(start, "ceremony"),
-        software.registration(ceremony, origin, true),
-        browser_wrap(&software.prf(ceremony), &dek, &user, "passkey"),
-        Some(browser_wrap(&recovery_ikm(&words), &dek, &user, "recovery")),
-        NOW,
-    )
-    .await
+    let session = auth
+        .registration_finish(
+            str_field(start, "ceremony"),
+            software.registration(ceremony, origin, true),
+            browser_wrap(&software.prf(ceremony), &dek, &user, "passkey"),
+            Some(browser_wrap(&recovery_ikm(&words), &dek, &user, "recovery")),
+            NOW,
+        )
+        .await?;
+    // The owner exists once the setup finishes (D26 as amended on 2026-12-12).
+    auth.finish_setup_for_test(&user, NOW).await?;
+    Ok(session)
 }
 
 /// Read the stored passkey domain pin.
@@ -4354,6 +4418,49 @@ async fn stored_pin(pool: &SqlitePool) -> Option<String> {
         .fetch_one(pool)
         .await
         .unwrap()
+}
+
+/// A setup that never finished leaves no passkey domain pin (JSETUP review P3-2): the pending
+/// account's passkey pins it, but a restart at another address starts anyway (its start-up
+/// purge then clears the pin), and a new token that removes a later pending account clears the
+/// pin it made. The next registration pins the address the server answers on.
+#[tokio::test]
+async fn an_unfinished_setup_leaves_no_passkey_domain_pin() {
+    const FIRST: &str = "https://ssh.example.test";
+    const SECOND: &str = "https://new.example.org";
+    let register = async |auth: &Auth, start: &Value, origin: &str, host: &'static str| {
+        let user = str_field(start, "user_id").to_owned();
+        let words = str_field(start, "recovery_words").to_owned();
+        let dek = rand::random::<[u8; 32]>();
+        let mut software = Software::new();
+        software.rp_id = host;
+        auth.registration_finish(
+            str_field(start, "ceremony"),
+            software.registration(start, origin, true),
+            browser_wrap(&software.prf(start), &dek, &user, "passkey"),
+            Some(browser_wrap(&recovery_ikm(&words), &dek, &user, "recovery")),
+            NOW,
+        )
+        .await
+        .unwrap();
+    };
+    let (auth, pool, start) = unsettled_setup(FIRST).await;
+    register(&auth, &start, FIRST, "ssh.example.test").await;
+    assert_eq!(stored_pin(&pool).await.as_deref(), Some("ssh.example.test"));
+    drop(auth);
+
+    let auth = Auth::for_server(pool.clone(), SECOND, None).await.unwrap();
+    *auth.key_prune.anchor.lock().unwrap() = (NOW, Instant::now());
+    assert_eq!(auth.passkey_domain(), "new.example.org");
+    auth.reset_setup_on_start().await.unwrap();
+    assert_eq!(stored_pin(&pool).await, None);
+
+    let token = auth.issue_setup_token(NOW).await.unwrap().to_string();
+    let start = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
+    register(&auth, &start, SECOND, "new.example.org").await;
+    assert_eq!(stored_pin(&pool).await.as_deref(), Some("new.example.org"));
+    auth.issue_setup_token(NOW + 1).await.unwrap();
+    assert_eq!(stored_pin(&pool).await, None);
 }
 
 /// A fresh server registers its first passkey for its own address and nothing else (kayg

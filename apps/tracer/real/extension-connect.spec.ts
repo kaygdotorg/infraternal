@@ -38,6 +38,7 @@ import { fileURLToPath } from "node:url";
 import { personName, startRealServer } from "./server";
 import { tracerEvidencePath } from "../test/evidence-path";
 import { EXTENSION_CHANNEL } from "../../browser-extension/src/channel";
+import { logSetupConsole, openInfraternalAfterSetup } from "../test/helpers/owner-setup";
 
 /** How long the signed-in shell may take to appear. A loaded build host needs far more than a person's machine. */
 const SHELL_MS = 180_000;
@@ -170,6 +171,8 @@ test("the extension end to end: setup, no-reload detection, connect, reload, pau
     // The worker's and the page's own errors go to the test log, so a refused step says why.
     worker.on("console", (message) => { if (message.type() === "error" || message.type() === "warning") console.log(`worker ${message.type()}: ${message.text()}`); });
     const page = context.pages()[0] ?? await context.newPage();
+    // The page's own roster and setup lines go to the test log too, so a setup that never finishes says why.
+    logSetupConsole(page);
     const version = await page.evaluate(() => navigator.userAgent.match(/Chrome\/([\d.]+)/)?.[1]);
     console.log(`Chromium ${version}, extension ${extensionId}`);
     const cdp = await context.newCDPSession(page);
@@ -187,8 +190,7 @@ test("the extension end to end: setup, no-reload detection, connect, reload, pau
     await page.getByRole("button", { name: "Create passkey" }).click();
     await page.getByRole("heading", { name: "Save your recovery key" }).waitFor();
     await page.locator(".auth-check").click();
-    await page.getByRole("button", { name: "Open infraternal" }).click();
-    await page.locator(".sh-root").waitFor({ timeout: SHELL_MS });
+    await openInfraternalAfterSetup(page, SHELL_MS);
 
     // 1. Installed, no server chosen: the page cannot see it.
     const window = await openWindow(page);

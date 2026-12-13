@@ -5,6 +5,7 @@ import { access, mkdir, readFile, readlink, stat, writeFile } from "node:fs/prom
 import { join } from "node:path";
 import { expect, test, type BrowserContext, type Page } from "playwright/test";
 import { startRealServer, type RealServer } from "./server";
+import { openInfraternalAfterSetup } from "../test/helpers/owner-setup";
 
 const MACHINE = "up-e2e-node";
 /** Read the four public key groups from the terminal's approval panel. */
@@ -320,6 +321,7 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
   await expect(access(join(userData, "join-key.pk8"))).rejects.toThrow();
 });
 
+/** Enrols the first owner on the real setup card with a virtual passkey, then waits for the app's remote terminal. */
 async function enrolOwner(target: Page): Promise<void> {
   const cdp = await target.context().newCDPSession(target);
   await cdp.send("WebAuthn.enable");
@@ -342,7 +344,7 @@ async function enrolOwner(target: Page): Promise<void> {
   await target.getByRole("button", { name: "Create passkey" }).click();
   await expect(target.getByRole("heading", { name: "Save your recovery key" })).toBeVisible();
   await target.locator(".auth-check").click();
-  await target.getByRole("button", { name: "Open infraternal" }).click();
+  await openInfraternalAfterSetup(target);
   await expect(target.getByRole("application", { name: "Remote terminal" })).toBeVisible({ timeout: 15_000 });
 }
 

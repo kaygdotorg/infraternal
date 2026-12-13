@@ -697,6 +697,15 @@ impl KeeperSlot {
         Arc::new(slot)
     }
 
+    /// A slot that names `directory` and holds no keeper, whatever the folder holds (tests: a
+    /// server that failed to open its keeper).
+    #[cfg(test)]
+    pub(super) fn naming(directory: PathBuf) -> Arc<Self> {
+        let slot = Self::default();
+        let _ = slot.dir.set(directory);
+        Arc::new(slot)
+    }
+
     /// A slot holding `keys` with no folder (tests).
     #[cfg(test)]
     pub(super) fn holding(keys: JoinKeys) -> Arc<Self> {
@@ -853,11 +862,26 @@ impl Auth {
     /// Name the keeper folder and attach the existing keeper, if any, when the full server
     /// starts.
     ///
+    /// A folder found while no account is the owner is moved aside first, unopened: a setup
+    /// stopped between writing it and its commit (`Auth::set_aside_unowned_keeper`).
+    ///
     /// With a keeper, any deployment ID and keeper key the genesis ceremony kept for its
     /// retries, and any re-genesis marker, are dropped: that genesis finished, and a server that
     /// stopped between creating the keeper and dropping them must not hand them to a later,
     /// deliberate re-genesis (owner R1 (a)).
     pub(crate) async fn with_join_keeper(mut self, directory: PathBuf) -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+            });
+        if self
+            .set_aside_unowned_keeper(&directory, now)
+            .await
+            .is_err()
+        {
+            tracing::warn!("Could not check the roster keeper folder against the owner");
+        }
         self.join_keeper = KeeperSlot::opened(directory).await;
         if self.join_keeper.get().is_some() {
             let cleared = async {

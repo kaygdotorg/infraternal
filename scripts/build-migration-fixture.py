@@ -827,6 +827,14 @@ def seed_synthetic_data(conn: sqlite3.Connection) -> None:
             "keeper_seed, chosen_at) VALUES (1, ?, ?, ?, ?)",
             (blob32(960), bytes([961 & 0xFF]) * 16, blob32(962) * 2, T0 + 890),
         )
+    if "setup_pending" in table_names(conn):
+        # An unfinished owner setup's account (D26 as amended on 2026-12-12), bound to the
+        # synthetic setup token above. A real server never has it beside an owner; the fixture
+        # only needs every table to carry a row.
+        conn.execute(
+            "INSERT INTO setup_pending(singleton, user_id, token_hash) VALUES (1, ?, ?)",
+            ("u-bob", "synthetic-setup-token-hash"),
+        )
     if "roster_joined" in table_names(conn):
         # One "<host> joined" note from a roster genesis (#801 U5), dismissed by the owner.
         conn.execute(

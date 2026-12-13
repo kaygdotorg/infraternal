@@ -255,6 +255,15 @@ pub enum Error {
     InviteSignedIn,
     #[error("owner setup is no longer available")]
     SetupClosed,
+    /// The account was made by a setup that never finished (D26 as amended by kayg on
+    /// 2026-12-12): it cannot sign in or prove anything until the setup command is run again and
+    /// the setup finishes. Also the answer when its setup token went away before the finish.
+    #[error("setup didn't finish")]
+    SetupUnfinished,
+    /// A roster signer wrap for another seed than the one the account already holds (JSIGNER
+    /// r6 review P3-E): every signer wrap of one account carries the same public key.
+    #[error("this account already has another roster signer")]
+    SignerMismatch,
     #[error("storage unavailable")]
     Storage(#[from] sqlx::Error),
     /// A statement on the D379 pool failed (see [`Auth::new`]). Same meaning
@@ -278,6 +287,11 @@ pub enum Error {
     Throttled,
     #[error("enrollment unavailable")]
     RemoteUnavailable,
+    /// The roster genesis start found no record from the server's own infraternal agent (the
+    /// K1 gate, #801): its default Secrets host isn't answering yet. Still a 503, so the
+    /// owner page keeps retrying, but with its own code so the page can say why it waits.
+    #[error("the server's own device isn't answering")]
+    ServerHostSilent,
     /// A machine join cannot be approved while host connections (the CA) are
     /// locked: nothing could sign its certificate (#799). The request stays
     /// open, so the same link works after an unlock.

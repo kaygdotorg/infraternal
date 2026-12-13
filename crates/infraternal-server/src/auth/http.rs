@@ -573,6 +573,13 @@ async fn refresh_session_cookie(
         // While unwrap is pending, keep the previous cookie. A failed confirmation
         // or an expired pending cookie clears only the cookie that was selected.
         Ok(Some(_)) => {}
+        // The pending setup account's session is off the primary address until the setup
+        // finishes (`setup.rs`); its cookie must survive the setup's own calls.
+        Ok(None)
+            if matches!(
+                auth.setup_cookie_state(cookie.token, now).await,
+                Ok(Some(_))
+            ) => {}
         Ok(None) => retire_observed(&mut response, vec![cookie.name]),
         Err(error) => {
             tracing::warn!(error = %error, "session cookie deadline refresh failed");
@@ -731,6 +738,19 @@ async fn dispatch(
         Err(Error::SetupClosed) => {
             (StatusCode::NOT_FOUND, Json(json!({"error":"not found"}))).into_response()
         }
+        // 409 with its own code: the page says "Setup didn't finish. Run the setup command again
+        // at the server's console." (D26 as amended by kayg on 2026-12-12).
+        Err(Error::SetupUnfinished) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"setup didn't finish","code":"setup_unfinished"})),
+        )
+            .into_response(),
+        // 409 with its own code: the page drops the seed it made and opens the stored one.
+        Err(Error::SignerMismatch) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"this account already has another roster signer","code":"signer_mismatch"})),
+        )
+            .into_response(),
         Err(Error::Invalid | Error::Json) => (
             StatusCode::BAD_REQUEST,
             Json(json!({"error":"invalid request"})),
@@ -790,6 +810,7 @@ async fn dispatch(
             Json(json!({"error":"enrollment unavailable"})),
         )
             .into_response(),
+        Err(Error::ServerHostSilent) => server_host_silent(),
         // 409: the request exists but carries no join link; the page shows how to approve it.
         Err(Error::LinkRequired) => (
             StatusCode::CONFLICT,
@@ -809,6 +830,20 @@ async fn dispatch(
             .into_response(),
     };
     refresh_session_cookie(&state.auth, &action, &headers, response).await
+}
+
+/// The answer when the roster genesis start waits for the server's own infraternal agent (the
+/// K1 gate, #801). It stays a 503 so the owner page keeps retrying as for any outage, and its
+/// `server_host_silent` code lets the page say "The server's own device isn't answering yet"
+/// instead of an endless "Finishing server setup…".
+fn server_host_silent() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(
+            json!({"error":"the server's own device isn't answering","code":"server_host_silent"}),
+        ),
+    )
+        .into_response()
 }
 
 /// A `Prefer: wait=10` header asks a join-link read to wait up to 10 seconds for a change,
@@ -1245,7 +1280,36 @@ async fn execute(
                     || current_time(auth),
                 )
                 .await?;
+            // A setup registration's session belongs to the pending setup account and is not on
+            // the primary address until the setup finishes (`setup.rs`), so its cookie comes from
+            // that row. `setup_expires_in` (seconds) bounds the owner page's genesis retries.
+            if let Some(state) = auth.setup_cookie_state(&token, now).await? {
+                let left = auth.setup_token_left(now).await?;
+                let mut response = Json(json!({
+                    "ok": true,
+                    "setup_pending": true,
+                    "setup_expires_in": left,
+                }))
+                .into_response();
+                response.headers_mut().append(
+                    header::SET_COOKIE,
+                    session_cookie(&token, state.login_sequence, state.expires)?,
+                );
+                return Ok(response);
+            }
             return session_response(auth, &token, now).await;
+        }
+        // Tests only, never in a server: finish the caller's pending setup without a roster
+        // genesis, so HTTP tests of everything after setup start from an owner (`setup.rs`).
+        #[cfg(test)]
+        "test-finish-setup" => {
+            let _: Empty = body(value)?;
+            let caller = auth.setup_caller(cookie(headers)?, now).await?;
+            if !caller.pending {
+                return Err(Error::Denied);
+            }
+            auth.finish_setup_for_test(&caller.user_id, now).await?;
+            json!({"ok": true})
         }
         "login-start" => login_start(auth, headers, source, value, now).await?,
         "login-finish" => {
@@ -2093,6 +2157,15 @@ pub(super) struct Ingress {
     people: std::collections::HashMap<String, crate::runtime::SourceBucket>,
 }
 
+#[cfg(test)]
+impl Ingress {
+    /// Forget every budget, so a test that walks every action is not throttled part way.
+    pub(super) fn clear_for_test(&mut self) {
+        self.networks.clear();
+        self.people.clear();
+    }
+}
+
 /// Keep the unauthenticated response limited to first-run state and its local command.
 async fn public_status(auth: &Auth, origin: Option<&str>, value: Value) -> super::Result<Value> {
     let _: Empty = body(value)?;
@@ -2172,5 +2245,18 @@ mod tests {
         ingress(&auth, "login-start", &headers, source, now + 60, false)
             .await
             .unwrap();
+    }
+
+    /// The K1 gate's refusal stays a 503 (the owner page keeps retrying) and carries the
+    /// `server_host_silent` code the page reads to say why setup waits (#801).
+    #[tokio::test]
+    async fn a_silent_server_host_is_a_503_with_its_own_code() {
+        let response = server_host_silent();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "server_host_silent");
     }
 }

@@ -1,9 +1,10 @@
 //! The production genesis ceremony (#801 U5, D449, D491): the server offers,
 //! the admin's device signs, the server's keeper countersigns.
 //!
-//! A deployment gets its roster once, the first time an admin signs in with
-//! no roster in place (a new account right after its passkey is made, or an
-//! existing account on its next admin sign-in; owner G6: no review screen).
+//! A deployment gets its roster once, in the owner's setup: the new account
+//! signs it right after its passkey is made, and the setup finishes only
+//! with it (D26 as amended by kayg on 2026-12-12; owner G6: no review
+//! screen). A deliberate re-genesis (owner R1 (a)) runs the same steps.
 //! The work is split so the server never signs for the admin:
 //!
 //! 1. **Offer, on the server.** [`GenesisOffer`] carries the new deployment
@@ -65,11 +66,19 @@ use crate::state::RosterState;
 use infraternal_sig::SIGNATURE_BYTES;
 
 /// The label of a person's roster signer seed wrap (Q5 (c)): the HKDF-SHA-256 info and the
-/// AES-256-GCM additional data that seal the 64-byte seed under one passkey's PRF output, each
-/// followed by `|<user ID>|<credential ID>`. The wrap is made and opened on the person's device
-/// (`apps/tracer/src/roster-signer.ts`); the server stores it and cannot open it. In the U5 label
-/// registry (`roles::tests::every_label_is_unique`).
-pub const SIGNER_WRAP_LABEL: &str = "infraternal/roster/signer-wrap/v1";
+/// AES-256-GCM additional data that seal the 64-byte seed under one passkey's PRF output for
+/// [`SIGNER_PRF_LABEL`]'s input, each followed by `|<user ID>|<credential ID>`. The wrap is made and
+/// opened on the person's device (`apps/tracer/src/roster-signer.ts`); the server stores it and
+/// cannot open it. v2: sealed under the signer's own PRF input, never the sign-in input that opens
+/// the account key (#926 P2-1). In the U5 label registry (`roles::tests::every_label_is_unique`).
+pub const SIGNER_WRAP_LABEL: &str = "infraternal/roster/signer-wrap/v2";
+
+/// The domain label that starts a roster signer PRF input:
+/// `SHA-256(label | 0x00 | salt [32] | account [16] | credential ID)`, the salt being the wrap's own,
+/// drawn by the device when it first seals (#926 P2-1 and the orch's salt separation). Only a
+/// ceremony asks a passkey for it, never a routine sign-in (`apps/tracer/src/roster-signer.ts`). In
+/// the U5 label registry (`roles::tests::every_label_is_unique`).
+pub const SIGNER_PRF_LABEL: &str = "infraternal/roster/signer-prf/v1";
 
 /// The marker that starts an encoded [`GenesisOffer`].
 const OFFER_MARKER: &[u8; 4] = b"IGO1";

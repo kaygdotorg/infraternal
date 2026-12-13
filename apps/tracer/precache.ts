@@ -24,7 +24,9 @@
  * of the app another.
  *
  * Never listed: the compressed copies (`.br`, `.gz`, which the server picks by itself), the build's own bookkeeping
- * (`chunks.json`, `precache.json`) and the worker itself. Account data never comes from a file, so nothing here can
+ * (`chunks.json`, `precache.json`), the worker itself, and the roster signer WebAssembly ({@link SIGNER_WASM}). The
+ * signer is used once per deployment, by the page that makes the owner's account, to sign the roster genesis
+ * (#801 U5); every device keeping it offline would download it for nothing, and that page is online by definition. Account data never comes from a file, so nothing here can
  * hold any (`/auth`, `/v1` and `/remote` are requests, not files in `dist/`).
  */
 import { createHash } from "node:crypto";
@@ -65,9 +67,16 @@ export interface PrecacheReport extends Precache {
   totalBytes: number;
 }
 
-/** Files under `dist/` that are never part of the shell: compressed copies, build bookkeeping, and the worker itself. */
+/**
+ * The roster signer WebAssembly as the build names it, plain or content-hashed (`infraternal_browser_signer_bg.wasm`,
+ * `infraternal_browser_signer_bg-<hash>.wasm`), in any folder. Left out of the shell (module docs).
+ */
+export const SIGNER_WASM = /(?:^|\/)infraternal_browser_signer_bg(?:-[0-9a-z]+)?\.wasm$/;
+
+/** Files under `dist/` that are never part of the shell: compressed copies, build bookkeeping, the worker itself, and the signer. */
 function excluded(relativePath: string): boolean {
-  return /\.(?:br|gz)$/.test(relativePath) || relativePath === "chunks.json" || relativePath === "precache.json" || relativePath === WORKER_FILE;
+  return /\.(?:br|gz)$/.test(relativePath) || relativePath === "chunks.json" || relativePath === "precache.json" ||
+    relativePath === WORKER_FILE || SIGNER_WASM.test(relativePath);
 }
 
 /** Every file under `dir`, as `/`-separated paths relative to `root`. */

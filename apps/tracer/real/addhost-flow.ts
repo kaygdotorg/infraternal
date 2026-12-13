@@ -5,6 +5,7 @@
  */
 import { expect, type BrowserContext, type CDPSession, type Page } from "playwright/test";
 import { personName, type RealServer } from "./server";
+import { openInfraternalAfterSetup } from "../test/helpers/owner-setup";
 
 /** The page's virtual authenticator: the DevTools session that made it and its id, to read the passkeys it holds. */
 export interface VirtualAuthenticator { cdp: CDPSession; authenticatorId: string }
@@ -29,8 +30,7 @@ export async function enrolOwner(context: BrowserContext, page: Page, server: Re
   await page.getByRole("button", { name: "Create passkey" }).click();
   await page.getByRole("heading", { name: "Save your recovery key" }).waitFor();
   await page.locator(".auth-check").click();
-  await page.getByRole("button", { name: "Open infraternal" }).click();
-  await page.locator(".sh-root").waitFor();
+  await openInfraternalAfterSetup(page);
   return { cdp, authenticatorId };
 }
 

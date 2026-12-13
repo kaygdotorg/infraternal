@@ -13,6 +13,12 @@
 compile_error!(
     "the test-only-fd-browser-peers feature is for debug test builds only and must never ship"
 );
+// `test-only-roster-genesis` builds a helper that keeps a test genesis in a stopped host's
+// folders (#801 U5). Like the switch above, it exists only for debug test builds.
+#[cfg(all(feature = "test-only-roster-genesis", not(debug_assertions)))]
+compile_error!(
+    "the test-only-roster-genesis feature is for debug test builds only and must never ship"
+);
 /// Node-side browser mesh tunnel UDP segment framing and `BrowserSessionAuthority` contract (#580).
 pub mod browser_session;
 pub mod channel;

@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Build crates/infraternal-browser-signer (the tab's roster signer, #801 U5) to WebAssembly, then
+# write the web loader and optimized WASM into packages/browser-signer/vendor/. The same toolchain
+# rules and wasm-bindgen and wasm-opt flags as scripts/build-browser-peer-wasm, so the two modules
+# compare like for like and folding the signer into the peer (crate docs) changes nothing else.
+set -euo pipefail
+umask 022
+
+repo_root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+out_dir="$repo_root/packages/browser-signer/vendor"
+
+: "${CARGO_TARGET_DIR:?set a private CARGO_TARGET_DIR before building}"
+
+temp_dir=$(mktemp -d "${TMPDIR:-$HOME/.t}/bsw.XXXX")
+trap 'rm -rf -- "$temp_dir"' EXIT
+
+# Pure Rust only (owner, 2026-12-05: remove ring everywhere): `false` as the wasm32 C compiler and
+# archiver makes any dependency that tries to compile C for the browser fail loudly here.
+export CC_wasm32_unknown_unknown=false
+export AR_wasm32_unknown_unknown=false
+
+export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS='--cfg getrandom_backend="wasm_js"'
+export CARGO_INCREMENTAL=0
+
+# The manifest declares only an rlib, so native builds never link a dynamic library; this build
+# alone asks for the cdylib that becomes the module. The roster crate is built for size here, as
+# in the peer's build (measured there, #801 JU5-WASMBENCH), and only here.
+cargo rustc \
+  --manifest-path "$repo_root/Cargo.toml" \
+  --package infraternal-browser-signer \
+  --lib \
+  --crate-type cdylib \
+  --release \
+  --target wasm32-unknown-unknown \
+  --locked \
+  -j 3 \
+  --config 'profile.release.package.infraternal-roster.opt-level="s"'
+
+# Stage all wasm-bindgen and wasm-opt outputs in temp_dir before publishing atomically to out_dir.
+stage_dir="$temp_dir/stage"
+mkdir -p "$stage_dir"
+wasm-bindgen \
+  --target web \
+  --out-dir "$stage_dir" \
+  "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/infraternal_browser_signer.wasm"
+
+mv "$stage_dir/infraternal_browser_signer_bg.wasm" "$temp_dir/unoptimized.wasm"
+wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int "$temp_dir/unoptimized.wasm" -o "$stage_dir/infraternal_browser_signer_bg.wasm"
+rm -f "$stage_dir/.gitignore" "$stage_dir/infraternal_browser_signer_bg.wasm.d.ts"
+
+mkdir -p "$out_dir"
+for artifact in infraternal_browser_signer.js infraternal_browser_signer.d.ts infraternal_browser_signer_bg.wasm; do
+  if [ -f "$stage_dir/$artifact" ]; then
+    tmp_dest="$out_dir/.$artifact.tmp.$$"
+    cp "$stage_dir/$artifact" "$tmp_dest"
+    mv -f "$tmp_dest" "$out_dir/$artifact"
+  fi
+done
+
+wc -c "$out_dir/infraternal_browser_signer.js" "$out_dir/infraternal_browser_signer_bg.wasm" "$temp_dir/unoptimized.wasm"

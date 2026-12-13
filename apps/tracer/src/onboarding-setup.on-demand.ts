@@ -1,10 +1,15 @@
 /**
  * The first-run setup wizard (token, name, passkey, recovery key). It is shown once per server, so it loads on demand:
  * the sign-in card that every later visit needs stays in the first-screen chunk (D188, #247).
+ *
+ * The setup finishes only with the server's roster genesis (D26 amended 2026-12-12): until then the new account can
+ * reach nothing but the setup routes, so after the recovery key the card stays up and its button carries the setup
+ * line ("Finishing server setup…"; "Finish setup" once the quiet retries gave up, while the token is live). When the
+ * token runs out first, the server keeps no account, and the card goes back to the token step and says so.
  */
 import { recoveryWords } from "./recovery-words";
 import { swapCard } from "./auth-motion";
-import { AuthError, checkSetupToken, registerOwner } from "./auth";
+import { AuthError, checkSetupToken, pressOwnerSetup, registerOwner, watchOwnerSetup } from "./auth";
 import { safeAuthMessage, deviceName, validUsername } from "./onboarding";
 import { createCopyCommand } from "../../../packages/ui/src/copy-command";
 import { loading, type Loading } from "../../../packages/ui/src/countup";
@@ -38,6 +43,10 @@ interface SetupState {
   completeRecovery?: () => void;
   /** Carries the final button's activation source across the awaited recovery callback. */
   instantCompletion?: boolean;
+  /** The setup line while the card waits for the server's setup to finish (`watchOwnerSetup`); absent before and after. */
+  setupLine?: { message: string; action?: string };
+  /** Stops following the setup line. */
+  stopSetupLine?: () => void;
 }
 
 /**
@@ -65,6 +74,7 @@ export function mountSetup(
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
       <ol class="auth-steps" id="setup-steps" aria-label="Setup progress"></ol>
       <div class="auth-viewport" id="setup-viewport"></div>
+      <p class="auth-error-line" id="setup-line" role="alert" hidden></p>
       <div class="auth-footer" id="setup-footer"></div>
       <div class="auth-note"><div><p class="auth-message" id="auth-error" role="alert"></p></div></div>
     </section>
@@ -143,14 +153,20 @@ export function mountSetup(
 
   function renderFooter(): void {
     const footer = host.querySelector<HTMLElement>("#setup-footer")!;
-    const nextText = index === 2 ? "Create passkey" : index === 3 ? "Open infraternal" : "Continue";
-    const busyLabel = state.busy && index === 2 ? "Creating passkey" : nextText;
+    // While the server's setup finishes, the button is the setup line: busy with its words, or its action.
+    const line = index === 3 ? state.setupLine : undefined;
+    const waiting = state.busy && !line?.action;
+    const nextText = line?.action ?? (index === 2 ? "Create passkey" : index === 3 ? "Open infraternal" : "Continue");
+    const busyLabel = line && !line.action ? line.message : state.busy && index === 2 ? "Creating passkey" : nextText;
     footer.innerHTML = `<button class="auth-back" id="setup-back" ${index === 0 || state.busy ? "hidden" : ""}>← back</button>
-      <button class="auth-primary" id="setup-next" ${ready() && !state.busy ? "" : "disabled"}>${index === 2 ? KEY_MARK : ""}<span>${busyLabel}</span>${state.busy ? '<span class="busy-count" hidden aria-live="off"></span>' : ""}</button>`;
+      <button class="auth-primary" id="setup-next" ${(line?.action || ready()) && !waiting ? "" : "disabled"}>${index === 2 ? KEY_MARK : ""}<span></span>${waiting ? '<span class="busy-count" hidden aria-live="off"></span>' : ""}</button>`;
+    footer.querySelector<HTMLElement>("#setup-next > span:not(.busy-count)")!.textContent = busyLabel;
     footer.querySelector<HTMLButtonElement>("#setup-back")!.addEventListener("click", (event) => moveTo(index - 1, event.detail === 0));
     footer.querySelector<HTMLButtonElement>("#setup-next")!.addEventListener("click", (event) => {
       const instant = event.detail === 0;
       markMotion(instant);
+      // The line's action runs the setup ceremony from this click, so its passkey prompt keeps the activation.
+      if (line?.action) { pressOwnerSetup(); return; }
       if (state.busy || !ready()) return;
       if (index === 0) void validateSetupToken(instant);
       else if (index === 1) moveTo(2, instant);
@@ -172,6 +188,7 @@ export function mountSetup(
     index = next;
     state.error = "";
     host.querySelector<HTMLElement>("#auth-error")!.textContent = "";
+    showSetupLine("");
     renderSteps(instant);
     renderPane(instant ? "none" : direction);
     renderFooter();
@@ -185,7 +202,7 @@ export function mountSetup(
       <label class="auth-label" for="setup-token">2. Paste the token</label>
       <input id="setup-token" class="auth-input auth-mono" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="paste token" />
       <p class="auth-error-line" id="setup-token-error" role="alert" hidden></p>
-      <p class="auth-hint" id="setup-expiry-hint">The token expires after 24 hours.</p>`;
+      <p class="auth-hint" id="setup-expiry-hint">The token lasts 30 minutes.</p>`;
     const token = body.querySelector<HTMLInputElement>("#setup-token")!;
     const tokenError = body.querySelector<HTMLElement>("#setup-token-error")!;
     const row = createCopyCommand(setupTokenCommand, {
@@ -322,6 +339,7 @@ export function mountSetup(
         renderFooter();
         await new Promise<void>((resolve) => { state.completeRecovery = resolve; });
       });
+      endSetupLine();
       // The app host survives authentication; listeners must not retain setup secrets
       // or address its removed card when terminal controls receive focus/touches.
       events.abort();
@@ -332,13 +350,80 @@ export function mountSetup(
       delete state.completeRecovery;
       onAuthenticated(userId, true, displayName, state.instantCompletion);
     } catch (error: unknown) {
+      endSetupLine();
       waiting.done();
       state.busy = false;
+      if (error instanceof AuthError && error.code === "setup_unfinished") { restartAfterExpiry(error.message); return; }
       state.error = safeAuthMessage(error);
       host.querySelector<HTMLElement>("#auth-error")!.textContent = "";
       renderPane("none");
       renderFooter();
     }
+  }
+
+  /** Follow the setup line on the card's button and message line while the server's setup finishes. */
+  function followSetupLine(): void {
+    let stopped = false;
+    state.stopSetupLine = () => { stopped = true; };
+    void watchOwnerSetup((line) => {
+      if (stopped) return;
+      if (line) state.setupLine = line; else delete state.setupLine;
+      // A line with an action needs the person: its words sit right above the button that carries its action.
+      showSetupLine(line?.action ? line.message : "");
+      renderFooter();
+      revealSetupLine();
+    }).then((stop) => {
+      if (stopped) stop(); else state.stopSetupLine = () => { stopped = true; stop(); };
+    }).catch(() => undefined);
+  }
+
+  /** Stop following the setup line and clear it from the card. */
+  function endSetupLine(): void {
+    state.stopSetupLine?.();
+    delete state.stopSetupLine;
+    delete state.setupLine;
+    showSetupLine("");
+  }
+
+  /**
+   * Put `message` on the line right above the card's button, or take the line away for `""`. The setup line's words sit
+   * by the action they explain, inside the card, so a phone shows them with the button (JSETUP review P3-5).
+   */
+  function showSetupLine(message: string): void {
+    const line = host.querySelector<HTMLElement>("#setup-line")!;
+    line.textContent = message;
+    line.hidden = !message;
+  }
+
+  /**
+   * Scroll the card's button, and so the line above it, into view when the line shows. On a phone the recovery words
+   * fill the screen and the button sits below them; a line the person cannot see explains nothing (JSETUP review P3-5).
+   * "nearest" leaves a page that already shows both where it is.
+   */
+  function revealSetupLine(): void {
+    if (host.querySelector<HTMLElement>("#setup-line")!.hidden) return;
+    host.querySelector<HTMLElement>("#setup-footer")!.scrollIntoView({ block: "nearest" });
+  }
+
+  /**
+   * The setup token ran out before the setup finished (D26 amended 2026-12-12): the server kept no account, so the
+   * card starts again at the token step, empty, and says why. The person runs the setup command for a new token.
+   */
+  function restartAfterExpiry(message: string): void {
+    state.token = "";
+    state.saved = false;
+    state.recoveryWords = [];
+    state.error = "";
+    delete state.finishRegistration;
+    delete state.completeRecovery;
+    completedStep = -1;
+    index = 0;
+    markMotion(true);
+    renderSteps(true);
+    renderPane("none");
+    renderFooter();
+    showSetupLine(message);
+    revealSetupLine();
   }
 
   async function finishSetup(instant: boolean): Promise<void> {
@@ -352,6 +437,8 @@ export function mountSetup(
       await state.finishRegistration();
       waiting.done();
       state.instantCompletion = instant;
+      // The account is pending until the server's setup finishes; the card shows the line until then.
+      followSetupLine();
       state.completeRecovery?.();
     } catch (error: unknown) {
       waiting.done();

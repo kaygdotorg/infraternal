@@ -101,8 +101,27 @@ verify_mesh_carriers() (
     cargo build --locked -p infraternal --no-default-features --features mesh-transport-proof || return
     cargo build --locked -p infraternal-plugin-mesh --features relay,test-support \
         --example coordinator_fixture --example relay_fixture || return
-    # The relay node serves only with a signed relay tag in its own roster (D491, #801).
-    cargo build --locked -p infraternal-roster --example roster_genesis_fixture || return
+    # Every node admits only peers its own roster lists, and the relay node serves only with a
+    # signed relay tag there (D491, #801 U5): the test genesis helpers anchor all three nodes
+    # in one roster before they start. Examples with unmet required features are skipped by
+    # the workspace clippy row, so these two are linted here.
+    cargo clippy --locked -p infraternal-roster --features test-only-roster-genesis \
+        --example roster_genesis_fixture -- -D warnings || return
+    cargo clippy --locked -p infraternal-agent --features test-only-roster-genesis \
+        --example roster_host_fixture -- -D warnings || return
+    cargo build --locked -p infraternal-roster --features test-only-roster-genesis \
+        --example roster_genesis_fixture || return
+    cargo build --locked -p infraternal-agent --features test-only-roster-genesis \
+        --example roster_host_fixture || return
+    # Both helpers carry the marker the static release gate refuses: proof that it survives
+    # linking, so a shipped image holding either would be caught.
+    local helper
+    for helper in roster_genesis_fixture roster_host_fixture; do
+        if ! grep -Fqa 'infraternal-test-only-roster-genesis-v1' "$CARGO_TARGET_DIR/debug/examples/$helper"; then
+            printf 'the test-only-roster-genesis marker is missing from %s\n' "$helper" >&2
+            return 1
+        fi
+    done
     # GotaTun is the only mesh engine (#260).
     for case in restart-linked-handoff restart-dead-saved-relay candidate-idle \
         successful-handoff unproved-handoff stalled-relay one-way-dead-address; do
@@ -112,7 +131,8 @@ verify_mesh_carriers() (
             --binary "$CARGO_TARGET_DIR/debug/infraternal" \
             --coordinator "$CARGO_TARGET_DIR/debug/examples/coordinator_fixture" \
             --relay-fixture "$CARGO_TARGET_DIR/debug/examples/relay_fixture" \
-            --roster-genesis-fixture "$CARGO_TARGET_DIR/debug/examples/roster_genesis_fixture" || return
+            --roster-genesis-fixture "$CARGO_TARGET_DIR/debug/examples/roster_genesis_fixture" \
+            --roster-host-fixture "$CARGO_TARGET_DIR/debug/examples/roster_host_fixture" || return
     done
 )
 
@@ -310,8 +330,10 @@ rust_check_release_feature_sets() {
 
 # The "test-only features absent" row (#893, D422 as amended, D491). The real-binary
 # oracles reach terminals through a stand-in browser that only a debug build with the
-# `test-only-fd-browser-peers` feature serves. That build refuses to compile when
-# built without debug assertions; this row proves no shipped feature graph turns the feature on and that the
+# `test-only-fd-browser-peers` feature serves, and proofs anchor their hosts with the
+# test genesis helpers that only `test-only-roster-genesis` builds (#801 U5). Both
+# refuse to compile when built without debug assertions; this row proves no shipped
+# feature graph turns either on and that the
 # stand-in (infraternal-test-support) stays out of every shipped dependency graph. Every
 # set is checked even after a failure, so one log shows them all.
 rust_check_test_only_features_absent() {
@@ -338,6 +360,11 @@ rust_check_test_only_features_absent() {
             printf '%s: a shipped feature graph enables test-only-fd-browser-peers\n' "$name" >&2
             failed=1
         fi
+        # The test genesis helpers (#801 U5): throwaway roster signers for proofs only.
+        if grep -Fq 'test-only-roster-genesis' <<<"$tree"; then
+            printf '%s: a shipped feature graph enables test-only-roster-genesis\n' "$name" >&2
+            failed=1
+        fi
         if grep -Fq 'infraternal-test-support v' <<<"$tree"; then
             printf '%s: infraternal-test-support is in a shipped dependency graph\n' "$name" >&2
             failed=1
@@ -346,7 +373,7 @@ rust_check_test_only_features_absent() {
     if ((failed)); then
         return 1
     fi
-    printf 'test-only features: absent from every shipped feature and dependency graph\n'
+    printf 'test-only features (browser peer switch, roster genesis helpers): absent from every shipped feature and dependency graph\n'
 }
 
 # The real-binary oracles over the stand-in browser (#893). They need the debug-only
@@ -570,9 +597,10 @@ rust_check_ring_dependency_guard() {
         x86_64-pc-windows-msvc aarch64-pc-windows-msvc x86_64-pc-windows-gnu; do
         rust_require_no_ring "$target" --target "$target" --workspace || failed=1
     done
-    # Every package we ship as WebAssembly: the web app's Secrets core and mesh browser peer, and
-    # the browser extension's signer (scripts/build-extension-signature-wasm).
-    for package in infraternal-secrets-wasm infraternal-browser-peer infraternal-sig-wasm; do
+    # Every package we ship as WebAssembly: the web app's Secrets core, mesh browser peer and
+    # roster signer (scripts/build-browser-signer-wasm), and the browser extension's signer
+    # (scripts/build-extension-signature-wasm).
+    for package in infraternal-secrets-wasm infraternal-browser-peer infraternal-browser-signer infraternal-sig-wasm; do
         rust_require_no_ring "$package (wasm32)" --target wasm32-unknown-unknown --package "$package" || failed=1
     done
     for manifest in fuzz/Cargo.toml crates/infraternal-mesh/fuzz/Cargo.toml crates/plugins/mesh/fuzz/Cargo.toml; do
@@ -593,6 +621,22 @@ rust_require_no_ring() {
         return 1
     fi
     printf 'ring absent: %s\n' "$graph"
+}
+
+# The "browser wasm32 clippy" row (#801 U5, review P3). The browser mesh peer and the
+# roster signer ship only as WebAssembly, and their `wasm` binding modules compile only
+# for wasm32, so the workspace clippy row (native) never lints them. Both are linted for
+# wasm32 here with their build scripts' settings (no C compiler, the Web Crypto random
+# backend). Both packages are checked even after a failure, so one log shows both.
+rust_check_browser_wasm_clippy() {
+    local package failed=0
+    for package in infraternal-browser-peer infraternal-browser-signer; do
+        CC_wasm32_unknown_unknown=false AR_wasm32_unknown_unknown=false \
+            CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS='--cfg getrandom_backend="wasm_js"' \
+            cargo clippy --locked --target wasm32-unknown-unknown --package "$package" --lib \
+            -- -D warnings || failed=1
+    done
+    return "$failed"
 }
 
 # The "browser core" row (#609). Lints and builds the Secrets unlock core for
@@ -1027,6 +1071,8 @@ rust_lane_cross() {
     rust_run_gate_skippable "Windows compile" rust_check_windows_compile
     # The Secrets core as the web app runs it (#609).
     rust_run_gate "browser core" rust_check_browser_core
+    # The browser peer and roster signer, linted as the WebAssembly they ship as.
+    rust_run_gate "browser wasm32 clippy" rust_check_browser_wasm_clippy
     if [[ "$mode" == final ]]; then
         rust_run_gate "probe release exclusion" python3 scripts/test-runtime-probe-gating.py
         rust_run_gate "static builds" rust_static_build_check

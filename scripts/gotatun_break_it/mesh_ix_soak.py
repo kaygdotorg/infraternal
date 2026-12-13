@@ -1,4 +1,4 @@
-"""Run the J88c app mesh fixture and sample its live GotaTun counters."""
+"""Run two anchored production app nodes (#801 U5) and sample their live GotaTun counters."""
 
 from __future__ import annotations
 
@@ -373,8 +373,11 @@ class PipelineQueueAggregator:
 def main() -> None:
     """Start two production app nodes, publish readiness and sample until `quit`."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kit-lib", required=True, type=Path)
     parser.add_argument("--binary", required=True, type=Path)
+    parser.add_argument("--roster-host-fixture", required=True, type=Path,
+                        help="the infraternal-agent roster_host_fixture example (test-only-roster-genesis)")
+    parser.add_argument("--roster-genesis-fixture", required=True, type=Path,
+                        help="the infraternal-roster roster_genesis_fixture example (test-only-roster-genesis)")
     parser.add_argument("--coordinator", required=True, type=Path)
     parser.add_argument("--scratch", required=True, type=Path)
     parser.add_argument("--pid-b", required=True, type=int)
@@ -387,8 +390,13 @@ def main() -> None:
     arguments = parser.parse_args()
     if arguments.counter_interval_ms < 100:
         parser.error("counter interval must be at least 100 ms")
-    sys.path.insert(0, str(arguments.kit_lib))
-    from mesh_agent_fixture import BinaryNode, CoordinatorFixture
+    for fixture in (arguments.roster_host_fixture, arguments.roster_genesis_fixture):
+        if not fixture.is_absolute() or not fixture.is_file() or not os.access(fixture, os.X_OK):
+            parser.error(f"roster helper must be an absolute executable path: {fixture}")
+    # The repository's own fixture, not a pinned kit copy: only it can anchor both hosts in one
+    # roster, and an unanchored host admits no peer (#801 U5).
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from mesh_agent_fixture import BinaryNode, CoordinatorFixture, HostFixtures, first_start
 
     arguments.counter_output.parent.mkdir(parents=True, exist_ok=True)
     arguments.pipeline_counters.parent.mkdir(parents=True, exist_ok=True)
@@ -408,8 +416,14 @@ def main() -> None:
         coordinator = CoordinatorFixture(
             str(arguments.coordinator), int(os.environ.get("H2H_IX_EXTRA_MEMBERS", "0"))
         )
-        left = BinaryNode(str(arguments.binary), str(arguments.scratch))
-        right = BinaryNode(str(arguments.binary), str(arguments.scratch), arguments.pid_b)
+        # Each host starts once to make its WireGuard key, one genesis lists both, and the real
+        # start loads that roster from disk, so the pair admits each other (#801 U5).
+        binary, scratch = str(arguments.binary), str(arguments.scratch)
+        homes = {"left": first_start(binary, scratch), "right": first_start(binary, scratch, arguments.pid_b)}
+        HostFixtures(arguments.roster_host_fixture, arguments.roster_genesis_fixture).anchor(homes)
+        left = BinaryNode(binary, scratch, state_path=homes["left"][1], identity=homes["left"][0])
+        right = BinaryNode(binary, scratch, arguments.pid_b, state_path=homes["right"][1],
+                           identity=homes["right"][0])
         if arguments.pipeline_diagnostics:
             for side, node in (("a", left), ("b", right)):
                 log = getattr(node, "log", None)
