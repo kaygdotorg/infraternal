@@ -104,10 +104,12 @@ pub(crate) fn registry_at(
 }
 
 /// The mesh peer gate of an installed host: no `WireGuard` key is accepted while the host
-/// re-joins a roster (#801 L1) or before it holds an anchor; otherwise a key is accepted only
-/// when its verified roster lists the key for a live host. Each check
-/// is one map lookup on the view published last (no signature check, no lock held across the
-/// node's apply), and roster publications also remove any installed peers that have lost admission.
+/// re-joins a roster (#801 L1); otherwise a key is accepted when this host holds no verified
+/// roster yet (an exception dated 2026-12-12, extended 2026-12-13 until hosts can take an
+/// anchor through the join link, #801 L1, #994), or when its verified roster lists the key for
+/// a live host. Each check is one map lookup on the view published last (no signature check,
+/// no lock held across the node's apply), and roster publications also remove any installed
+/// peers that have lost admission.
 #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
 fn roster_peer_gate() -> infraternal_plugin_mesh::peer_gate::PeerGate {
     infraternal_plugin_mesh::peer_gate::PeerGate::new(crate::host_roster::admits_peer)
@@ -227,8 +229,9 @@ pub(crate) fn registry_at_with_mesh_state(
         };
         // A host accepts only the peers its own verified roster lists (U5 S3, #801, D491). That
         // holds for the server's own host too (D436): it keeps a roster like any other host.
-        // Before it holds an anchor the gate admits nothing: the first admin's device signs
-        // the deployment's genesis (#801 U5), and hosts take their anchor from it.
+        // Before it holds an anchor the gate admits everything: an exception dated 2026-12-12,
+        // extended 2026-12-13 (#994) until hosts can take an anchor through the join link
+        // (#801 L1); the L1 land removes it.
         #[cfg(feature = "remote")]
         let plugin = if gates_peers(mode) {
             protect_mesh_roles(

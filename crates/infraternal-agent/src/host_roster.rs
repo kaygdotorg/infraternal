@@ -11,12 +11,14 @@
 //! - `<data>/node-identity/roster/`: the [`HostPin`] store (checkpoint, change log, pin).
 //!
 //! Other code reads [`verified`] or follows [`watch`]; both change only after a newer generation
-//! is verified and stored. A host with no anchor yet has no verified roster (`None`) and admits
-//! no mesh peer at all ([`Published::admits`]): every peer key, a browser peer's included, must
-//! be listed by a roster this host verified. A fresh deployment gets that roster from its first
-//! admin's device, which signs the genesis (`infraternal-browser-signer`, #801 U5).
+//! is verified and stored. A host with no anchor yet has no verified roster (`None`). Exception
+//! dated 2026-12-12, extended 2026-12-13 (#994): such a host admits every mesh peer
+//! ([`Published::admits`]) until hosts can take an anchor through the join link (#801 L1). The
+//! setup genesis alone does not end it: no host but the server's own can anchor from it, so
+//! refusing unanchored peers now would cut every host off from every other. The L1 land removes
+//! this exception.
 //!
-//! This refusal is Linux-only today: this module, and the mesh peer gate that asks it
+//! The roster check is Linux-only today: this module, and the mesh peer gate that asks it
 //! (`plugins.rs`, `roster_peer_gate`), compile only for Linux builds with `remote` and `mesh`.
 //! A macOS host has no host roster yet and does not run this check.
 //!
@@ -82,8 +84,9 @@ struct Held {
 /// The verified roster and the admission policy in effect at the same instant.
 #[derive(Clone)]
 pub enum Published {
-    /// No anchor has been installed yet. Admits no peer: with no verified roster there is no
-    /// key this host can trust. (Linux only, like this whole module; see the module docs.)
+    /// No anchor has been installed yet. Exception dated 2026-12-12, extended 2026-12-13 (#994):
+    /// it admits every mesh peer until a host can take an anchor through the join link (#801
+    /// L1); the L1 land removes it. (Linux only, like this whole module; see the module docs.)
     Unanchored,
     /// The holder verified and stored this roster.
     Verified(Arc<PinnedView>),
@@ -103,12 +106,14 @@ impl Published {
         }
     }
 
-    /// Read admission at this published position: only a key the verified roster lists for a
-    /// live host. Every other position, [`Self::Unanchored`] included, admits nothing.
+    /// Read admission at this published position. [`Self::Unanchored`] admits every key until
+    /// hosts can take an anchor through the join link (exception dated 2026-12-12, extended
+    /// 2026-12-13, #994; removed by the #801 L1 land).
     pub(crate) fn admits(&self, key: &[u8; 32]) -> bool {
         match self {
+            Self::Unanchored => true,
             Self::Verified(view) => view.peer_by_wireguard(key).is_some(),
-            Self::Unanchored | Self::Rejoining | Self::Closed => false,
+            Self::Rejoining | Self::Closed => false,
         }
     }
 }
@@ -163,8 +168,8 @@ fn held_from_disk(home: Option<&IdentityHome>) -> Held {
 }
 
 /// Whether this host's mesh node may keep a peer with `WireGuard` key `key`: never while it
-/// re-joins (#801 L1) or before it holds an anchor, else only a peer its verified roster lists
-/// (U5 S3).
+/// re-joins (#801 L1), else only a peer its verified roster lists, and every peer before it
+/// holds an anchor (U5 S3).
 #[must_use]
 pub fn admits_peer(key: &[u8; 32]) -> bool {
     admits_peer_in(held(), key)
