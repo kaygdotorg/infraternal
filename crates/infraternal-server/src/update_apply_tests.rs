@@ -554,6 +554,21 @@ async fn sockets_wait_while_the_new_release_is_on_trial() {
         .unwrap();
 }
 
+/// #892 VM proof run 9: a server that started as the trial asked the app file server for the `trial` slot even after
+/// root's helper committed it, so every page answered 503. Once committed, the slot follows root's record again; with
+/// no trial recorded for this binary (here there is no record at all) that is `current`.
+#[cfg(feature = "web-forward")]
+#[test]
+fn a_committed_trial_serves_the_current_web_build() {
+    use std::sync::atomic::Ordering;
+    crate::web_assets::SERVED_SLOT.store(true, Ordering::Relaxed);
+    serve_the_committed_web_build();
+    assert!(
+        !crate::web_assets::SERVED_SLOT.load(Ordering::Relaxed),
+        "the committed release asks for the current slot"
+    );
+}
+
 /// Owner decision 2026-11-21 (J1085 F4): the trial waits until the new release lists
 /// every recorded session whose shim is still alive. A recorded session whose shim
 /// has gone (exited during the trial) is not required. Before this check a release
@@ -894,4 +909,232 @@ async fn default_quiet_window_applies_at_five_minutes() {
     assert_eq!(rx.try_recv().ok(), Some(QUIET));
     task.abort();
     let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Root's release folder and the server's `updates/` for the helper tests, in a scratch
+/// folder this account owns; the test's own uid stands in for root (D436, #892).
+struct HelperFixture {
+    /// Owns the scratch folder.
+    _scratch: infraternal_test_support::SocketTempDir,
+    /// The helper client under test.
+    helper: Helper,
+    /// `<data>/updates`.
+    updates: PathBuf,
+}
+
+impl HelperFixture {
+    /// A seeded root folder (0755) recording `edge-20261101T000000Z` as current, and a
+    /// private `updates/` (0700).
+    fn new() -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+        let scratch = infraternal_test_support::SocketTempDir::new("h").unwrap();
+        let releases = scratch.path().join("releases");
+        let updates = scratch.path().join("data/updates");
+        std::fs::DirBuilder::new()
+            .mode(0o755)
+            .create(&releases)
+            .unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&updates)
+            .unwrap();
+        let installed = infraternal_plugin_release::installed::Installed {
+            current: "edge-20261101T000000Z".to_owned(),
+            previous: None,
+            trial: None,
+            channel: "edge".to_owned(),
+        };
+        infraternal_plugin_release::installed::write_json(
+            &std::fs::File::open(&releases).unwrap(),
+            infraternal_plugin_release::installed::INSTALLED_FILE,
+            &installed,
+        )
+        .unwrap();
+        let helper = Helper::new(releases, updates.clone(), nix::unistd::geteuid().as_raw());
+        Self {
+            _scratch: scratch,
+            helper,
+            updates,
+        }
+    }
+
+    /// Write `answer` as root's `result.json`, the way the helper does (a new file
+    /// renamed over the old one).
+    fn write_answer(&self, answer: &infraternal_plugin_release::installed::Answer) {
+        infraternal_plugin_release::installed::write_json(
+            &std::fs::File::open(self.helper.releases()).unwrap(),
+            infraternal_plugin_release::installed::RESULT_FILE,
+            answer,
+        )
+        .unwrap();
+    }
+
+    /// A stand-in for root's helper: once the next request lands, remove it and answer
+    /// `outcome` with `error`, copying the request's id when `echo_id` is set and leaving
+    /// the id empty otherwise. The watch is in place before this returns; the thread then
+    /// waits on inotify, never on a clock.
+    fn answer_next(
+        &self,
+        outcome: infraternal_plugin_release::installed::Verdict,
+        error: Option<&str>,
+        echo_id: bool,
+    ) -> std::thread::JoinHandle<infraternal_plugin_release::installed::Request> {
+        use infraternal_plugin_release::installed::{
+            Answer, REQUEST_FILE, RESULT_FILE, Request, write_json,
+        };
+        use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
+        let inotify = Inotify::init(InitFlags::IN_CLOEXEC).unwrap();
+        inotify
+            .add_watch(self.updates.as_path(), AddWatchFlags::IN_MOVED_TO)
+            .unwrap();
+        let request = self.updates.join(REQUEST_FILE);
+        let releases = self.helper.releases().to_owned();
+        let error = error.map(str::to_owned);
+        std::thread::spawn(move || {
+            while !request.exists() {
+                // Blocks until the next rename into `updates/`.
+                inotify.read_events().unwrap();
+            }
+            let parsed = Request::parse(&std::fs::read(&request).unwrap()).unwrap();
+            std::fs::remove_file(&request).unwrap();
+            let answer = Answer {
+                id: if echo_id {
+                    parsed.id.clone()
+                } else {
+                    String::new()
+                },
+                outcome,
+                error,
+            };
+            write_json(
+                &std::fs::File::open(&releases).unwrap(),
+                RESULT_FILE,
+                &answer,
+            )
+            .unwrap();
+            parsed
+        })
+    }
+}
+
+/// The server writes one well-formed request, renamed into place, and returns as soon
+/// as root's helper answers it with the same id (plan r4 G1, r5 H5).
+#[test]
+fn helper_request_returns_when_its_own_answer_arrives() {
+    use infraternal_plugin_release::installed::Verdict;
+    let fixture = HelperFixture::new();
+    let fake = fixture.answer_next(Verdict::Done, None, true);
+    fixture
+        .helper
+        .request(Op::Stage, "edge-20261201T000000Z", ANSWER_LIMIT)
+        .unwrap();
+    let request = fake.join().unwrap();
+    assert_eq!(request.op, Op::Stage);
+    assert_eq!(request.version, "edge-20261201T000000Z");
+    assert!(!fixture.updates.join("request.tmp").exists());
+}
+
+/// A refusal comes back with root's own reason for the log and a fixed sentence for the
+/// update state.
+#[test]
+fn helper_refusal_carries_the_reason_and_a_fixed_sentence() {
+    use infraternal_plugin_release::{helper::HelperError, installed::Verdict};
+    let fixture = HelperFixture::new();
+    let fake = fixture.answer_next(Verdict::Refused, Some("older than current"), true);
+    let refused = fixture
+        .helper
+        .request(Op::Stage, "edge-20261201T000000Z", ANSWER_LIMIT)
+        .unwrap_err();
+    fake.join().unwrap();
+    assert_eq!(
+        refused,
+        HelperError::Refused("older than current".to_owned())
+    );
+    assert_eq!(refused.public(), "the release helper refused the release");
+    assert_eq!(refused.detail(), Some("older than current"));
+}
+
+/// An answer with an empty id (a request the helper could not read) counts as ours only
+/// when it is a new file: an old one already in place is ignored, so a stale "done"
+/// never answers a new request.
+#[test]
+fn helper_empty_id_answer_counts_only_when_it_is_new() {
+    use infraternal_plugin_release::{
+        helper::HelperError,
+        installed::{Answer, Verdict},
+    };
+    let fixture = HelperFixture::new();
+    fixture.write_answer(&Answer {
+        id: String::new(),
+        outcome: Verdict::Done,
+        error: None,
+    });
+    let fake = fixture.answer_next(Verdict::Refused, Some("the request is malformed"), false);
+    let refused = fixture
+        .helper
+        .request(Op::Commit, "edge-20261201T000000Z", ANSWER_LIMIT)
+        .unwrap_err();
+    fake.join().unwrap();
+    assert_eq!(
+        refused,
+        HelperError::Refused("the request is malformed".to_owned())
+    );
+}
+
+/// With no helper running the wait ends at its deadline (an inotify poll bounded by the
+/// limit, not a sleep), and the request this call wrote is withdrawn so a late helper
+/// run cannot act on it.
+#[test]
+fn helper_without_an_answer_times_out_and_withdraws_its_request() {
+    use infraternal_plugin_release::helper::HelperError;
+    let fixture = HelperFixture::new();
+    let timed_out = fixture.helper.request(
+        Op::Abort,
+        "edge-20261201T000000Z",
+        Duration::from_millis(50),
+    );
+    assert_eq!(timed_out, Err(HelperError::TimedOut));
+    assert!(!fixture.updates.join("request").exists());
+}
+
+/// The helper is ready only once root seeded its record in a folder no one else can
+/// write; then the unprivileged system server updates without being root.
+#[test]
+fn helper_ready_needs_a_seeded_root_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = HelperFixture::new();
+    assert!(fixture.helper.ready());
+    let releases = fixture.helper.releases();
+    std::fs::set_permissions(releases, std::fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(
+        !fixture.helper.ready(),
+        "a group-writable folder is refused"
+    );
+    std::fs::set_permissions(releases, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::remove_file(releases.join("installed.json")).unwrap();
+    assert!(!fixture.helper.ready(), "an unseeded folder is not ready");
+}
+
+/// The unprivileged system server's trial reads shim sockets where its embedded
+/// infraternal agent keeps them, `<data>/sessions/sessions` (plan r2 N2, N9); other
+/// servers keep the agent's default folder.
+#[test]
+fn helper_scope_trial_reads_sessions_under_the_data_folder() {
+    let data = Path::new("/var/lib/infraternal/server");
+    assert_eq!(
+        trial_sessions_folder_in(data, true),
+        Some(data.join("sessions").join("sessions"))
+    );
+    assert_eq!(
+        trial_sessions_folder_in(data, false),
+        infraternal_agent::sessions::state_path(None)
+            .ok()
+            .map(|state| state.join("sessions"))
+    );
+    // A test folder is never the system scope, so its releases are its own.
+    assert_eq!(
+        releases_for(Path::new("/tmp/not-the-system")),
+        Releases::Own
+    );
 }

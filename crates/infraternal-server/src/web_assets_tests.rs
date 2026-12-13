@@ -705,3 +705,371 @@ async fn fingerprinted_files_are_immutable_and_look_alikes_are_not() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// The forwarder to the app file server (D436, #892): what passes each way, the slot, the failures, connection reuse,
+/// and that a forwarded answer equals the in-process one.
+#[cfg(feature = "web-forward")]
+mod forward_tests {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderName, Method};
+    use std::{
+        sync::{Mutex, atomic::AtomicBool},
+        time::Duration,
+    };
+    use tokio::{net::UnixListener, sync::oneshot, task::JoinHandle};
+
+    /// A slot choice that always says `current`.
+    static CURRENT: AtomicBool = AtomicBool::new(false);
+    /// A slot choice that always says `trial`.
+    static TRIAL: AtomicBool = AtomicBool::new(true);
+
+    /// A scratch folder for sockets, removed when dropped; short, because a socket path holds at most 108 bytes.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        /// Makes an empty folder under the temporary folder.
+        fn new() -> Self {
+            let name = uuid::Uuid::new_v4().simple().to_string();
+            let path = std::env::temp_dir().join(format!("wa-{}", &name[..12]));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        /// The file server's socket path inside the folder.
+        fn socket(&self) -> PathBuf {
+            self.0.join("http.sock")
+        }
+    }
+
+    impl Drop for Scratch {
+        /// Removes the folder and the sockets in it.
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Serves `app` on a Unix socket at `socket` until the returned sender is used or dropped.
+    fn upstream(socket: &Path, app: Router) -> (oneshot::Sender<()>, JoinHandle<()>) {
+        let listener = UnixListener::bind(socket).unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+        });
+        (stop, task)
+    }
+
+    /// Sends `method path` with `headers` through `app` and returns the status, headers and whole body.
+    async fn call(
+        app: &Router,
+        method: Method,
+        path: &str,
+        headers: &[(HeaderName, &str)],
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut request = Request::builder().method(method).uri(path);
+        for (name, value) in headers {
+            request = request.header(name, *value);
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, body.to_vec())
+    }
+
+    /// The requests an upstream from [`recorder`] saw: each one's target and headers, in order.
+    type Seen = Arc<Mutex<Vec<(String, HeaderMap)>>>;
+
+    /// An upstream that records each request's target and headers and answers `ok`.
+    fn recorder() -> (Router, Seen) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let app = Router::new().fallback(move |request: Request<Body>| {
+            let record = Arc::clone(&record);
+            async move {
+                record
+                    .lock()
+                    .unwrap()
+                    .push((request.uri().to_string(), request.headers().clone()));
+                "ok"
+            }
+        });
+        (app, seen)
+    }
+
+    /// Only the four headers that change the answer pass, plus the slot this server set itself and a fixed `Host`;
+    /// a cookie, credentials, a forged slot and the query string never reach the file server.
+    #[tokio::test]
+    async fn forward_passes_only_allowed_request_headers_and_sets_the_slot() {
+        let scratch = Scratch::new();
+        let (app, seen) = recorder();
+        let (_stop, _task) = upstream(&scratch.socket(), app);
+        let forward = Forward::new(scratch.socket(), &CURRENT).router();
+        let (status, _, body) = call(
+            &forward,
+            Method::GET,
+            "/main.js?token=secret",
+            &[
+                (header::COOKIE, "session=secret"),
+                (header::AUTHORIZATION, "Bearer secret"),
+                (HeaderName::from_static(SLOT_HEADER), "trial"),
+                (HeaderName::from_static("x-forwarded-for"), "203.0.113.9"),
+                (header::ACCEPT_ENCODING, "br, gzip"),
+                (header::IF_NONE_MATCH, "\"tag\""),
+                (header::RANGE, "bytes=0-1"),
+                (header::IF_RANGE, "\"tag\""),
+            ],
+        )
+        .await;
+        assert_eq!(
+            (status, body.as_slice()),
+            (StatusCode::OK, b"ok".as_slice())
+        );
+        let seen = seen.lock().unwrap();
+        let (target, headers) = &seen[0];
+        assert_eq!(target, "/main.js");
+        assert_eq!(headers[SLOT_HEADER], "current");
+        assert_eq!(headers[header::HOST], "localhost");
+        assert_eq!(headers[header::ACCEPT_ENCODING], "br, gzip");
+        assert_eq!(headers[header::IF_NONE_MATCH], "\"tag\"");
+        assert_eq!(headers[header::RANGE], "bytes=0-1");
+        assert_eq!(headers[header::IF_RANGE], "\"tag\"");
+        assert_eq!(headers.get_all(SLOT_HEADER).iter().count(), 1);
+        for absent in ["cookie", "authorization", "x-forwarded-for"] {
+            assert!(
+                headers.get(absent).is_none(),
+                "{absent} reached the file server"
+            );
+        }
+    }
+
+    /// A server running the release under trial asks for the trial slot.
+    #[tokio::test]
+    async fn forward_asks_for_the_trial_slot_when_selected() {
+        let scratch = Scratch::new();
+        let (app, seen) = recorder();
+        let (_stop, _task) = upstream(&scratch.socket(), app);
+        let forward = Forward::new(scratch.socket(), &TRIAL).router();
+        let (status, _, _) = call(&forward, Method::HEAD, "/", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(seen.lock().unwrap()[0].1[SLOT_HEADER], "trial");
+    }
+
+    /// Only listed answer headers come back: no `Set-Cookie`, nothing private, and the security headers are set
+    /// even when the file server left them out.
+    #[tokio::test]
+    async fn forward_passes_only_allowed_response_headers() {
+        let scratch = Scratch::new();
+        let app = Router::new().fallback(|| async {
+            (
+                [
+                    (header::SET_COOKIE, "session=planted"),
+                    (HeaderName::from_static("x-private"), "1"),
+                    (header::CONTENT_TYPE, "text/javascript"),
+                    (header::ETAG, "\"e\""),
+                    (header::CACHE_CONTROL, "no-cache"),
+                ],
+                "body",
+            )
+        });
+        let (_stop, _task) = upstream(&scratch.socket(), app);
+        let forward = Forward::new(scratch.socket(), &CURRENT).router();
+        let (status, headers, body) = call(&forward, Method::GET, "/main.js", &[]).await;
+        assert_eq!(
+            (status, body.as_slice()),
+            (StatusCode::OK, b"body".as_slice())
+        );
+        assert!(headers.get(header::SET_COOKIE).is_none());
+        assert!(headers.get("x-private").is_none());
+        assert_eq!(headers[header::CONTENT_TYPE], "text/javascript");
+        assert_eq!(headers[header::ETAG], "\"e\"");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+        assert_eq!(
+            headers[header::CONTENT_SECURITY_POLICY],
+            "frame-ancestors 'none'"
+        );
+        assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+
+    /// Methods other than `GET` and `HEAD` are answered here with `405` and never reach the file server.
+    #[tokio::test]
+    async fn forward_refuses_other_methods() {
+        let scratch = Scratch::new();
+        // No file server listens: a forwarded request would be a 502.
+        let forward = Forward::new(scratch.socket(), &CURRENT).router();
+        for method in [Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS] {
+            let (status, headers, _) = call(&forward, method.clone(), "/main.js", &[]).await;
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+            assert_eq!(headers[header::ALLOW], "GET, HEAD");
+            assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        }
+    }
+
+    /// No file server is a `502` that no cache keeps, with the security headers.
+    #[tokio::test]
+    async fn forward_fails_closed_with_502_without_a_file_server() {
+        let scratch = Scratch::new();
+        let forward = Forward::new(scratch.socket(), &CURRENT).router();
+        let (status, headers, body) = call(&forward, Method::GET, "/main.js", &[]).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body, Vec::<u8>::new());
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+    }
+
+    /// A file server that never starts its answer is a `504` once the response deadline passes. The deadline is the
+    /// behaviour under test, shortened so the test stays quick; nothing here sleeps.
+    #[tokio::test]
+    async fn forward_fails_closed_with_504_when_the_answer_never_starts() {
+        let scratch = Scratch::new();
+        let app = Router::new().fallback(|| async {
+            std::future::pending::<()>().await;
+            "never"
+        });
+        let (_stop, _task) = upstream(&scratch.socket(), app);
+        let forward = Forward::with_timeouts(
+            scratch.socket(),
+            &CURRENT,
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+        )
+        .router();
+        let (status, headers, _) = call(&forward, Method::GET, "/main.js", &[]).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    }
+
+    /// A connection is kept after an answer, and a kept connection the file server closed (a restart) costs the
+    /// request nothing: it is sent again on a new connection.
+    #[tokio::test]
+    async fn forward_keeps_connections_and_survives_a_file_server_restart() {
+        let scratch = Scratch::new();
+        let first = Router::new().fallback(|| async { "first" });
+        let (stop, task) = upstream(&scratch.socket(), first);
+        let forward = Forward::new(scratch.socket(), &CURRENT);
+        let app = forward.clone().router();
+        let (status, _, body) = call(&app, Method::GET, "/a.js", &[]).await;
+        assert_eq!(
+            (status, body.as_slice()),
+            (StatusCode::OK, b"first".as_slice())
+        );
+        assert_eq!(forward.kept(), 1);
+
+        // The file server restarts: the old one closes its idle connections and exits, a new one binds the path.
+        stop.send(()).unwrap();
+        task.await.unwrap();
+        std::fs::remove_file(scratch.socket()).unwrap();
+        let second = Router::new().fallback(|| async { "second" });
+        let (_stop, _task) = upstream(&scratch.socket(), second);
+        let (status, _, body) = call(&app, Method::GET, "/a.js", &[]).await;
+        assert_eq!(
+            (status, body.as_slice()),
+            (StatusCode::OK, b"second".as_slice())
+        );
+        assert!(forward.kept() <= forward::POOL_LIMIT);
+    }
+
+    /// The slot follows root's record: `trial` only while the running version is the recorded trial.
+    #[cfg(feature = "release")]
+    #[test]
+    fn forward_slot_follows_the_record() {
+        use infraternal_plugin_release::installed::Installed;
+        let record = Installed {
+            current: "edge-20261201T000000Z".to_owned(),
+            previous: None,
+            trial: Some("edge-20261202T000000Z".to_owned()),
+            channel: "edge".to_owned(),
+        };
+        assert_eq!(
+            slot_for(Some(&record), "edge-20261202T000000Z"),
+            Slot::Trial
+        );
+        assert_eq!(
+            slot_for(Some(&record), "edge-20261201T000000Z"),
+            Slot::Current
+        );
+        assert_eq!(slot_for(Some(&record), "dev"), Slot::Current);
+        assert_eq!(slot_for(None, "edge-20261202T000000Z"), Slot::Current);
+    }
+
+    /// Through the real file server, every answer (status, body, encoding, caching and validator) is the one the
+    /// in-process service gives for the same bundle, and a revalidation still ends in `304`.
+    #[cfg(all(feature = "release", target_os = "linux"))]
+    #[tokio::test]
+    async fn forward_answers_match_in_process() {
+        use crate::web_files::{Files, Source};
+        let (root, local) = fixture();
+        // The file server refuses a root folder others can write; the fixture's mode follows the umask.
+        let mode = <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755);
+        std::fs::set_permissions(&root, mode).unwrap();
+        let owner = nix::unistd::geteuid().as_raw();
+        let files = Files::new(Source::Fixed {
+            root: root.clone(),
+            owner,
+        })
+        .unwrap();
+        let scratch = Scratch::new();
+        let (_stop, _task) = upstream(&scratch.socket(), Files::app(Arc::new(files)));
+        let forwarded = Forward::new(scratch.socket(), &CURRENT).router();
+        let compared = [
+            header::CONTENT_TYPE,
+            header::CONTENT_ENCODING,
+            header::CACHE_CONTROL,
+            header::ETAG,
+            header::VARY,
+            header::CONTENT_DISPOSITION,
+        ];
+        for path in [
+            "/",
+            "/main.js",
+            "/chunk-1234abcd.js",
+            "/ghostty-vt-1234abcd.wasm",
+            "/main.0123456789.js",
+            "/settings/devices",
+            "/missing.js",
+            "/docs/reference/keys/",
+            "/docs/nowhere/",
+            "/downloads/infraternal-browser-extension-chromium.zip",
+        ] {
+            let encoding = [(header::ACCEPT_ENCODING, "br")];
+            let near = call(&local, Method::GET, path, &encoding).await;
+            let far = call(&forwarded, Method::GET, path, &encoding).await;
+            assert_eq!(far.0, near.0, "{path}");
+            assert_eq!(far.2, near.2, "{path}");
+            for name in &compared {
+                assert_eq!(far.1.get(name), near.1.get(name), "{path} {name}");
+            }
+        }
+        let (_, headers, _) = call(&forwarded, Method::GET, "/main.js", &[]).await;
+        let tag = headers[header::ETAG].to_str().unwrap().to_owned();
+        let (status, _, body) = call(
+            &forwarded,
+            Method::GET,
+            "/main.js",
+            &[(header::IF_NONE_MATCH, tag.as_str())],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert_eq!(body, Vec::<u8>::new());
+        let (status, headers, body) = call(
+            &forwarded,
+            Method::GET,
+            "/main.js",
+            &[(header::RANGE, "bytes=0-6")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body, b"mutable");
+        assert!(headers.get(header::CONTENT_RANGE).is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

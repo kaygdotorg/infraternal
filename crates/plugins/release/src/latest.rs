@@ -173,9 +173,10 @@ impl VerifiedLookup {
 /// Download a channel's pointer and the release's signed metadata into `directory`
 /// and authenticate the announced version.
 ///
-/// `directory` must be a private folder the caller owns; this writes `pointer.json`,
+/// `directory` must be a private folder the caller owns; this writes [`POINTER`],
 /// `SHA256SUMS`, `SHA256SUMS.csig` and `VERSION` into it and leaves them there, so the
-/// updater can keep the same verified files beside the image it stages. Returns
+/// updater can keep the same verified files beside the image it stages (it removes the
+/// pointer before it publishes the folder). Returns
 /// `Ok(None)` when the channel has published nothing yet, otherwise the version whose
 /// signed `VERSION` matches the pointer.
 /// # Errors
@@ -198,7 +199,7 @@ async fn fetch_channel_metadata(
     channel: &str,
     mac: bool,
 ) -> Result<Option<String>, &'static str> {
-    let pointer = directory.join("pointer.json");
+    let pointer = directory.join(POINTER);
     let address = format!("{origin}/releases/channels/{channel}.json");
     let result = if mac {
         engine.download_channel(&address, &pointer, 65536).await
@@ -237,6 +238,10 @@ async fn fetch_channel_metadata(
     }
     Ok(Some(version))
 }
+
+/// The file [`fetch_metadata`] saves the channel's pointer to. The updater removes it before
+/// it publishes a staged release, because it is not one of the release's own files.
+pub(crate) const POINTER: &str = "pointer.json";
 
 /// The first Edge version accepted by the public installer.
 const EDGE_INSTALL_FLOOR: &str = "edge-20261129T000000Z";

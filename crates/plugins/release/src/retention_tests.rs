@@ -498,6 +498,95 @@ fn missing_and_unsafe_directories_are_handled_safely() {
     assert_eq!(list_names(&real_target).len(), 5);
 }
 
+/// Create the folder `path` and give it exactly `mode` (an explicit chmod, so the umask
+/// does not matter), for the root release folder checks below.
+fn folder_with_mode(path: &Path, mode: u32) {
+    std::fs::create_dir(path).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// The root release folder check accepts a 0755 (and 0700, 0750) folder owned by the
+/// expected owner, and reports a missing one as missing (D436, #892). The test's own uid
+/// stands in for root so it runs without root.
+#[test]
+fn root_release_dir_accepts_owner_folder_closed_to_writes() {
+    let data = TempData::new();
+    let me = nix::unistd::geteuid().as_raw();
+    let releases = data.0.join("releases");
+    for mode in [0o755, 0o750, 0o700, 0o555] {
+        folder_with_mode(&releases, mode);
+        assert_eq!(
+            verify_root_release_dir(&releases, me),
+            DirCheck::Ok,
+            "{mode:o}"
+        );
+        std::fs::set_permissions(&releases, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir(&releases).unwrap();
+    }
+    assert_eq!(verify_root_release_dir(&releases, me), DirCheck::Missing);
+    assert_eq!(ROOT_RELEASE_OWNER, 0);
+}
+
+/// The root release folder check refuses a group or world writable folder, a folder
+/// owned by anyone but the expected owner, a symlink to a good folder, and a plain file
+/// (D436, #892; plan r3 F12).
+#[test]
+fn root_release_dir_refuses_writable_foreign_linked_or_file() {
+    let data = TempData::new();
+    let me = nix::unistd::geteuid().as_raw();
+    let releases = data.0.join("releases");
+    for mode in [0o775, 0o757, 0o777, 0o1777, 0o770, 0o722] {
+        folder_with_mode(&releases, mode);
+        assert!(
+            matches!(verify_root_release_dir(&releases, me), DirCheck::Unsafe(_)),
+            "{mode:o}"
+        );
+        std::fs::set_permissions(&releases, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir(&releases).unwrap();
+    }
+
+    folder_with_mode(&releases, 0o755);
+    // Another owner: this folder belongs to the test's uid, so any other uid must fail.
+    assert!(matches!(
+        verify_root_release_dir(&releases, me.wrapping_add(1)),
+        DirCheck::Unsafe(_)
+    ));
+    if me != ROOT_RELEASE_OWNER {
+        assert!(matches!(
+            verify_root_release_dir(&releases, ROOT_RELEASE_OWNER),
+            DirCheck::Unsafe(_)
+        ));
+    }
+
+    let link = data.0.join("linked");
+    std::os::unix::fs::symlink(&releases, &link).unwrap();
+    assert!(matches!(
+        verify_root_release_dir(&link, me),
+        DirCheck::Unsafe(_)
+    ));
+
+    let file = data.0.join("file");
+    std::fs::write(&file, b"").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(
+        verify_root_release_dir(&file, me),
+        DirCheck::Unsafe(_)
+    ));
+}
+
+/// The server's own pruning keeps its private check: a 0755 releases folder that the root
+/// check accepts is still skipped by [`prune_directory`] (D436, #892).
+#[test]
+fn root_release_dir_rule_does_not_loosen_server_pruning() {
+    let data = TempData::new();
+    let releases = data.payload_releases();
+    folder_with_mode(&releases, 0o755);
+    let me = nix::unistd::geteuid().as_raw();
+    assert_eq!(verify_root_release_dir(&releases, me), DirCheck::Ok);
+    let report = prune_directory(&releases, KEEP_RELEASES, &Protected::default());
+    assert_eq!(report.failed, vec!["releases".to_owned()]);
+}
+
 /// Measure one pruning pass over 28 realistic 100 MB releases (2.8 GB total, 25 removed; #580).
 #[test]
 #[ignore = "manual 2.8 GB timing measurement; run with --release -- --ignored --nocapture"]

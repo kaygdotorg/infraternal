@@ -178,36 +178,71 @@ impl TlsPart {
     }
 }
 
+/// The largest certificate, key or CA file the server reads, in bytes.
+///
+/// It is the one limit for every reader of these files: the server's own
+/// private-file check, and the root copy that hands the operator's HTTPS
+/// certificate and key to an unprivileged server (`infraternal
+/// __server-tls-sync`, D436). Raising it raises it for both, so the copy never
+/// accepts a renewed file that the server would then refuse.
+pub const PRIVATE_FILE_LIMIT: usize = 8192;
+
+/// Check that a PEM certificate file and a PEM private key file belong together.
+///
+/// `certificate` may be a whole chain (a `fullchain.pem`); only its first
+/// block, the leaf, is compared, and the rest is not looked at. `private_key`
+/// must hold an unencrypted PEM private key whose public half is the leaf's
+/// public key. The error names the part that failed: a certificate that does
+/// not parse, a key that does not load, or a key that belongs to another
+/// certificate ([`TlsFault::KeyMismatch`]).
+///
+/// The server explains a failed HTTPS start with it, and the root copy for an
+/// unprivileged server (D436) uses it to wait while a renewal has replaced
+/// only one of the two files, so both read the files the same way.
+///
+/// # Errors
+///
+/// Returns the [`TlsProblem`] for the first part that cannot be used.
+pub fn check_pem_pair(certificate: &[u8], private_key: &[u8]) -> Result<(), TlsProblem> {
+    let problem = |part, fault| TlsProblem { part, fault };
+    let Ok(certificate) = openssl::x509::X509::from_pem(certificate) else {
+        return Err(problem(TlsPart::Certificate, TlsFault::NotCertificate));
+    };
+    // An empty passphrase makes an encrypted key fail here instead of making
+    // OpenSSL ask for one on the terminal.
+    let Ok(key) = openssl::pkey::PKey::private_key_from_pem_passphrase(private_key, b"") else {
+        return Err(problem(TlsPart::PrivateKey, TlsFault::NotPrivateKey));
+    };
+    if certificate
+        .public_key()
+        .is_ok_and(|public| public.public_eq(&key))
+    {
+        Ok(())
+    } else {
+        Err(problem(TlsPart::CertificateAndKey, TlsFault::KeyMismatch))
+    }
+}
+
 /// Find out why the standalone HTTPS listener could not load its two files.
 ///
 /// The TLS library reports one opaque error for both, so this reads them again,
 /// only after that failure, and names the first one that cannot be used. This
 /// listener follows symbolic links and accepts any file mode, so those rules are
-/// not repeated here.
+/// not repeated here. Both files are read before either is parsed; the parsing
+/// is [`check_pem_pair`]'s. When the pair is fine after all, the load failed for
+/// a reason that is not safe to show ([`TlsFault::Failed`]).
 pub(crate) fn explain_load(certificate: &Path, private_key: &Path) -> TlsProblem {
     let problem = |part, fault| TlsProblem { part, fault };
     let certificate = match std::fs::read(certificate) {
         Ok(bytes) => bytes,
         Err(error) => return problem(TlsPart::Certificate, TlsFault::from_io(&error)),
     };
-    let Ok(certificate) = openssl::x509::X509::from_pem(&certificate) else {
-        return problem(TlsPart::Certificate, TlsFault::NotCertificate);
-    };
     let key = match std::fs::read(private_key) {
         Ok(bytes) => zeroize::Zeroizing::new(bytes),
         Err(error) => return problem(TlsPart::PrivateKey, TlsFault::from_io(&error)),
     };
-    // An empty passphrase makes an encrypted key fail here instead of making
-    // OpenSSL ask for one on the terminal.
-    let Ok(key) = openssl::pkey::PKey::private_key_from_pem_passphrase(&key, b"") else {
-        return problem(TlsPart::PrivateKey, TlsFault::NotPrivateKey);
-    };
-    if certificate
-        .public_key()
-        .is_ok_and(|public| public.public_eq(&key))
-    {
-        problem(TlsPart::CertificateAndKey, TlsFault::Failed)
-    } else {
-        problem(TlsPart::CertificateAndKey, TlsFault::KeyMismatch)
+    match check_pem_pair(&certificate, &key) {
+        Ok(()) => problem(TlsPart::CertificateAndKey, TlsFault::Failed),
+        Err(found) => found,
     }
 }

@@ -526,26 +526,43 @@ impl EmbeddedAgent {
     /// Start the on-demand agent supervisor for the server's own executable.
     #[cfg(test)]
     pub fn spawn(executable: PathBuf) -> Self {
-        Self::spawn_inner(executable, None, None, None)
+        Self::spawn_inner(executable, None, None, None, None, ChildGrants::default())
     }
 
     /// Give the embedded node its coordinator hostname before it restores DNS, and its host
     /// identity folder so it is a roster host like any other (U5, #801, D436).
+    ///
+    /// `session_state` is the folder the child keeps its sessions in (its `--state`). The
+    /// unprivileged system server passes `<data>/sessions`, because it has no root runtime
+    /// folder (D436, #892); `None` keeps the child's default. `grants` is what every child
+    /// this supervisor starts is handed besides (see [`ChildGrants`]).
     pub(crate) fn spawn_for_server(
         executable: PathBuf,
         mesh_state: Option<PathBuf>,
         identity: Option<crate::server_host::ServerHost>,
+        session_state: Option<PathBuf>,
         mesh_server_host: String,
+        grants: ChildGrants,
     ) -> Self {
-        Self::spawn_inner(executable, mesh_state, identity, Some(mesh_server_host))
+        Self::spawn_inner(
+            executable,
+            mesh_state,
+            identity,
+            session_state,
+            Some(mesh_server_host),
+            grants,
+        )
     }
 
-    /// Build the on-demand supervisor with its optional Mesh-only state path and host identity.
+    /// Build the on-demand supervisor with its optional Mesh-only state path, host identity and
+    /// session state path.
     fn spawn_inner(
         executable: PathBuf,
         mesh_state: Option<PathBuf>,
         identity: Option<crate::server_host::ServerHost>,
+        session_state: Option<PathBuf>,
         mesh_server_host: Option<String>,
+        grants: ChildGrants,
     ) -> Self {
         let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
         #[cfg(feature = "remote")]
@@ -564,7 +581,9 @@ impl EmbeddedAgent {
                 executable,
                 mesh_state,
                 identity,
+                session_state,
                 mesh_server_host,
+                grants,
                 initial: None,
                 slot: child_slot(),
             },
@@ -1128,7 +1147,9 @@ impl EmbeddedAgent {
                 executable: PathBuf::new(),
                 mesh_state: None,
                 identity: None,
+                session_state: None,
                 mesh_server_host: None,
+                grants: ChildGrants::default(),
                 initial: Some(stream),
                 slot: child_slot(),
             },
@@ -1302,8 +1323,12 @@ enum Source {
         mesh_state: Option<PathBuf>,
         /// The server host's identity folder and installation ID (U5, #801).
         identity: Option<crate::server_host::ServerHost>,
+        /// The child's `--state` session folder; `None` keeps its default (D436, #892).
+        session_state: Option<PathBuf>,
         /// Coordinator hostname from the validated public origin.
         mesh_server_host: Option<String>,
+        /// What each child is handed besides; a respawn hands it again (D436, #892).
+        grants: ChildGrants,
         initial: Option<UnixStream>,
         /// One permit: the embedded child that may run now (#562). See [`child_slot`].
         slot: Arc<Semaphore>,
@@ -1340,7 +1365,9 @@ impl Source {
                 executable,
                 mesh_state,
                 identity,
+                session_state,
                 mesh_server_host,
+                grants,
                 initial,
                 slot,
             } => {
@@ -1349,7 +1376,9 @@ impl Source {
                     initial.take(),
                     mesh_state.as_deref(),
                     identity.as_ref(),
+                    session_state.as_deref(),
                     mesh_server_host.as_deref(),
+                    grants,
                     slot,
                 )
                 .await
@@ -2273,7 +2302,9 @@ async fn connect_agent(
     initial: Option<UnixStream>,
     mesh_state: Option<&Path>,
     identity: Option<&crate::server_host::ServerHost>,
+    session_state: Option<&Path>,
     mesh_server_host: Option<&str>,
+    grants: &ChildGrants,
     slot: &Arc<Semaphore>,
 ) -> Result<AgentConnection, AgentError> {
     let child_slot = Arc::clone(slot)
@@ -2283,8 +2314,15 @@ async fn connect_agent(
     let (mut socket, pid) = if let Some(socket) = initial {
         (socket, None)
     } else {
-        spawn_socketpair_agent_with_mesh_state(executable, mesh_state, identity, mesh_server_host)
-            .map_err(|_| AgentError::Unavailable)?
+        spawn_socketpair_agent_with_paths(
+            executable,
+            mesh_state,
+            identity,
+            session_state,
+            mesh_server_host,
+            grants,
+        )
+        .map_err(|_| AgentError::Unavailable)?
     };
     let setup = async {
         let mut encode = Vec::with_capacity(128);
@@ -4250,12 +4288,55 @@ fn spawn_socketpair_agent(
 /// their existing runtime location.
 /// # Errors
 /// Returns unavailable when socket, argument, spawn or stream setup fails.
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn spawn_socketpair_agent_with_mesh_state(
     executable: &std::path::Path,
     mesh_state: Option<&std::path::Path>,
     identity: Option<&crate::server_host::ServerHost>,
     mesh_server_host: Option<&str>,
+) -> Result<(UnixStream, Option<nix::unistd::Pid>), AgentError> {
+    spawn_socketpair_agent_with_paths(
+        executable,
+        mesh_state,
+        identity,
+        None,
+        mesh_server_host,
+        &ChildGrants::default(),
+    )
+}
+
+/// What the server hands each embedded infraternal agent it starts, besides its control
+/// socket and paths (D436, #892). The default hands nothing extra.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ChildGrants {
+    /// The relay's UDP socket from the `relay-udp` socket unit (plan r8). The server never
+    /// uses it; it keeps this close-on-exec copy and gives each child its own duplicate as
+    /// `--relay-fd <n>`, so the socket outlives every child restart.
+    #[cfg(unix)]
+    pub(crate) relay_socket: Option<Arc<std::os::fd::OwnedFd>>,
+    /// Tell the child to refuse logins and shells as its own account
+    /// (`--refuse-own-account`). Only the unprivileged system server sets it: its child runs
+    /// as `infraternal-server`, and a shell there could read the server's data (D422).
+    pub(crate) refuse_own_account: bool,
+}
+
+/// Spawn the embedded child with its optional private Mesh state and session folder.
+///
+/// `session_state`, when given, becomes the child's `--state`: its sessions and non-Mesh
+/// plugin files live there instead of the default runtime folder. The unprivileged system
+/// server uses `<data>/sessions`, since `/run/infraternal` is root's (D436, #892). `grants`
+/// adds the relay socket (`--relay-fd`) when the server holds one. `identity` names the server
+/// host's identity folder and installation ID, never key material (U5, #801, D436).
+/// # Errors
+/// Returns unavailable when socket, argument, spawn or stream setup fails.
+#[cfg(unix)]
+fn spawn_socketpair_agent_with_paths(
+    executable: &std::path::Path,
+    mesh_state: Option<&std::path::Path>,
+    identity: Option<&crate::server_host::ServerHost>,
+    session_state: Option<&std::path::Path>,
+    mesh_server_host: Option<&str>,
+    grants: &ChildGrants,
 ) -> Result<(UnixStream, Option<nix::unistd::Pid>), AgentError> {
     use std::{
         os::unix::net::UnixStream as StdUnixStream,
@@ -4275,6 +4356,20 @@ fn spawn_socketpair_agent_with_mesh_state(
     let control = infraternal_shim::inherit_child_descriptor(&mut command, &child)
         .map_err(|_| AgentError::Unavailable)?;
     command.arg("agent").arg("--fd").arg(control.to_string());
+    if let Some(relay) = grants.relay_socket.as_deref() {
+        // The same mechanism as the control socket: a close-on-exec duplicate in this process
+        // whose flag is cleared only in the child, so no other program the server starts
+        // inherits the relay's port (plan r10: two calls on one command are fine).
+        let relay = infraternal_shim::inherit_child_descriptor(&mut command, relay)
+            .map_err(|_| AgentError::Unavailable)?;
+        command.arg("--relay-fd").arg(relay.to_string());
+    }
+    if grants.refuse_own_account {
+        command.arg("--refuse-own-account");
+    }
+    if let Some(session_state) = session_state {
+        command.arg("--state").arg(session_state);
+    }
     if let Some(mesh_state) = mesh_state {
         command.arg("--mesh-state").arg(mesh_state);
     }
@@ -4305,15 +4400,17 @@ fn spawn_socketpair_agent_with_mesh_state(
     Ok((stream, Some(pid)))
 }
 
-/// Spawn the embedded child with an optional private Mesh path on Unix platforms.
+/// Spawn the embedded child with its state paths on Unix platforms only.
 /// # Errors
 /// Returns unavailable on platforms without inherited Unix socketpairs.
 #[cfg(not(unix))]
-fn spawn_socketpair_agent_with_mesh_state(
+fn spawn_socketpair_agent_with_paths(
     _executable: &std::path::Path,
     _mesh_state: Option<&std::path::Path>,
     _identity: Option<&crate::server_host::ServerHost>,
+    _session_state: Option<&std::path::Path>,
     _mesh_server_host: Option<&str>,
+    _grants: &ChildGrants,
 ) -> Result<(UnixStream, Option<nix::unistd::Pid>), AgentError> {
     Err(AgentError::Unavailable)
 }

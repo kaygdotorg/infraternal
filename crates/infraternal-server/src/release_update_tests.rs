@@ -156,13 +156,9 @@ async fn a_newer_release_is_verified_and_staged_privately() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     files.sort();
-    let mut expected = vec![
-        "SHA256SUMS",
-        "SHA256SUMS.csig",
-        "VERSION",
-        "pointer.json",
-        artifact(),
-    ];
+    // Only the release's own files: root's release helper refuses anything else in `staged/`,
+    // the channel pointer included (#892 VM proof run 6).
+    let mut expected = vec!["SHA256SUMS", "SHA256SUMS.csig", "VERSION", artifact()];
     expected.sort_unstable();
     assert_eq!(files, expected);
     assert_eq!(
@@ -1374,10 +1370,17 @@ async fn the_local_control_socket_updates_without_a_passkey_and_refuses_other_ac
             ),
         ]
     );
-    // Only update actions are served here; bad input is refused plainly.
+    // Only update and channel actions are served here; bad input is refused plainly.
+    assert_eq!(
+        call(data, "release.latest.cancel", &json!({})).await,
+        Err(CallError::Refused("not an update action".into()))
+    );
+    // A channel change runs on the local path (D436, #892), with the same edge rule.
     assert_eq!(
         call(data, "release.channel.set", &json!({"channel": "edge"})).await,
-        Err(CallError::Refused("not an update action".into()))
+        Err(CallError::Refused(
+            infraternal_plugin_release::descriptor::EDGE_WARNING.into()
+        ))
     );
     assert_eq!(
         call(

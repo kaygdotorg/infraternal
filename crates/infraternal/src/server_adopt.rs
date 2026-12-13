@@ -19,8 +19,9 @@
 //! 3. **Rewrite the unit**: back it up into `<data>/unit-backups/`, then change only the
 //!    `ExecStart` line: the program becomes `<data>/updates/current/<image>` and every
 //!    flag stays, except `--web-root` when the release carries its own web build (the
-//!    release serves that, see `infraternal_plugin_release::web`). `systemctl
-//!    daemon-reload`.
+//!    release serves that, see `infraternal_plugin_release::web`). The root-server guard's
+//!    exit line `RestartPreventExitStatus=3` (#901 §5.4) is added to `[Service]` when it is
+//!    missing. `systemctl daemon-reload`.
 //! 4. **Restart warm** into the release, the same request as `infraternal server restart
 //!    --binary <data>/updates/releases/<version>/<image>`: same PID, the terminal
 //!    sessions keep running in their shims, and the unlocked CA is handed over (D217).
@@ -30,7 +31,8 @@
 //!
 //! `--dry-run` runs step 1 and prints exactly what steps 2 to 4 would change (the files,
 //! the old and new `ExecStart` lines, the commands), changing nothing. A second run on an
-//! adopted server changes nothing.
+//! adopted server changes nothing, except that a unit an older build adopted gets the
+//! guard's exit line (backed up and reloaded, no restart).
 use crate::cli::output::{CommandResult, CommandState, Exit, emit};
 use infraternal_plugin_release::{adopt, cli_link, update};
 use serde_json::{Value, json};
@@ -150,6 +152,8 @@ struct UnitFile {
     exec_start: String,
     /// The `ExecStart` words.
     words: Vec<String>,
+    /// The unit's last `User=` value, or `None` when it runs as root by default.
+    user: Option<String>,
 }
 
 /// Steps 1 to 5 of the module docs (only step 1 and the plan for `dry_run`).
@@ -185,8 +189,19 @@ async fn adopt_server(
     })?;
     let unit = read_unit(&data, unit_name)?;
     let service = format!("{unit_name}.service");
-    let pid = active_root_service(&service)?;
+    let owner = data_owner(&data)?;
+    let unprivileged = infraternal_server::system_scope::unprivileged_system(owner, &data);
+    let account = service_account(&unit, unprivileged, owner, |name| {
+        nix::unistd::User::from_name(name)
+            .ok()
+            .flatten()
+            .map(|user| user.uid.as_raw())
+    })?;
+    let pid = active_service(&service, account)?;
     let running = running_version(&data).await?;
+    if unprivileged {
+        return adopt_unprivileged(&unit, &running, pid, dry_run);
+    }
     let verify = |version: &std::fs::File,
                   file: &std::fs::File,
                   name: &str,
@@ -209,7 +224,19 @@ async fn adopt_server(
         )
     })?;
     let points_here = plan.current.as_deref() == Some(&Path::new("releases").join(&plan.version));
+    // The unit text this run would write: the new `ExecStart`, the root-server guard's exit
+    // line, or both. `None` when the unit on disk already is that text.
+    let new_unit = adopted_unit_text(&unit, &target_exec);
     if unit.exec_start == target_exec && points_here && running == plan.version {
+        if let Some(text) = new_unit.as_deref() {
+            // Adopted by an older build, before the guard existed: the unit starts the boot
+            // pointer but lacks the guard's exit line. Add only that line; the server keeps
+            // running as it is, because the line matters only to its next exit.
+            let backup = data
+                .join("unit-backups")
+                .join(format!("{service}.{}", utc_stamp()));
+            return add_guard_line(&unit, text, &backup, &running, dry_run);
+        }
         return Ok(Report {
             message: format!(
                 "This server already starts the boot pointer and runs {running}; nothing changed."
@@ -271,7 +298,15 @@ async fn adopt_server(
         backup: &backup,
         image: &image,
     };
-    let lines = plan_lines(&plan, &unit, &target_exec, &places, pid, selinux.as_ref());
+    let lines = plan_lines(
+        &plan,
+        &unit,
+        &target_exec,
+        new_unit.is_some(),
+        &places,
+        pid,
+        selinux.as_ref(),
+    );
     let details = json!({
         "version": plan.version,
         "previous_version": running,
@@ -311,28 +346,9 @@ async fn adopt_server(
     let ca_before = crate::restart::query_ca_status(&data)
         .ok()
         .and_then(|status| status.locked);
-    let rewritten = unit.exec_start != target_exec;
-    if rewritten {
-        write_backup(&unit, &backup).map_err(|reason| {
-            Refusal::failed(
-                reason,
-                "Nothing in the unit changed; fix the cause and run it again.",
-            )
-        })?;
-        let text = replace_exec(&unit.text, &target_exec);
-        crate::install::write_atomic(&unit.path, text.as_bytes()).map_err(|_| {
-            Refusal::failed(
-                "The unit could not be rewritten.",
-                format!("The unit is unchanged; its backup is {}.", backup.display()),
-            )
-        })?;
-        if !daemon_reload() {
-            restore(&unit);
-            return Err(Refusal::failed(
-                "systemctl daemon-reload failed, so the old unit was put back.",
-                "Check systemctl, then run it again.",
-            ));
-        }
+    let rewritten = new_unit.is_some();
+    if let Some(text) = new_unit.as_deref() {
+        write_unit(&unit, text, &backup)?;
     }
     // Step 4: the warm restart into the installed release.
     let requested = tokio::time::timeout(
@@ -383,7 +399,7 @@ async fn adopt_server(
     let ca_after = crate::restart::query_ca_status(&data)
         .ok()
         .and_then(|status| status.locked);
-    let pid_after = active_root_service(&service).ok();
+    let pid_after = active_service(&service, 0).ok();
     Ok(Report {
         message: format!(
             "Moved the server from {running} onto {} and the boot pointer{}.",
@@ -422,10 +438,13 @@ struct Places<'a> {
 }
 
 /// The plan, one line per change, as the dry run prints it.
+///
+/// `unit_changes` says whether [`adopted_unit_text`] found anything to write in the unit.
 fn plan_lines(
     plan: &adopt::Plan,
     unit: &UnitFile,
     target_exec: &str,
+    unit_changes: bool,
     places: &Places<'_>,
     pid: u32,
     selinux: Option<&crate::selinux::LabelPlan>,
@@ -468,25 +487,7 @@ fn plan_lines(
             lines.push(format!("Would run {command}"));
         }
     }
-    if unit.exec_start == target_exec {
-        lines.push(format!(
-            "Would leave {} as it is (it already starts the boot pointer)",
-            unit.path.display()
-        ));
-    } else {
-        lines.push(format!(
-            "Would back up {} to {}",
-            unit.path.display(),
-            backup.display()
-        ));
-        lines.push(format!(
-            "Would change ExecStart in {}:",
-            unit.path.display()
-        ));
-        lines.push(format!("  - ExecStart={}", unit.exec_start));
-        lines.push(format!("  + ExecStart={target_exec}"));
-        lines.push("Would run systemctl daemon-reload".to_owned());
-    }
+    lines.extend(unit_plan_lines(unit, target_exec, unit_changes, backup));
     lines.push(format!(
         "Would restart the running server (PID {pid}) warm into {} (as infraternal server restart --binary does)",
         image.display()
@@ -573,25 +574,24 @@ fn read_unit(data: &Path, name: &str) -> Result<UnitFile, Refusal> {
             "Pass --data with the folder the unit's --data names.",
         ));
     }
-    if text.lines().any(|line| {
-        line.trim_start()
-            .strip_prefix("User=")
-            .is_some_and(|user| !matches!(user.trim(), "" | "root" | "0"))
-    }) {
-        return Err(Refusal::refused(
-            format!(
-                "{} runs the server as another account; only a root server updates itself.",
-                path.display()
-            ),
-            "Run the server as root (D251), then run it again.",
-        ));
-    }
+    let user = unit_user(&text);
     Ok(UnitFile {
         path,
         text,
         exec_start,
         words,
+        user,
     })
+}
+
+/// The account a unit's `User=` names, or `None` for root. systemd uses the last
+/// assignment, and an empty one resets it to the default, root.
+fn unit_user(text: &str) -> Option<String> {
+    text.lines()
+        .filter_map(|line| line.trim_start().strip_prefix("User="))
+        .next_back()
+        .map(|user| user.trim().to_owned())
+        .filter(|user| !user.is_empty())
 }
 
 /// The one `ExecStart=` value of `text`. Prefixes (`-`, `@`, `+`, `!`, `:`), several lines,
@@ -678,6 +678,132 @@ fn replace_exec(text: &str, exec: &str) -> String {
     out
 }
 
+/// The unit text adoption leaves on disk for a root server, or `None` when `unit` already is
+/// that text and nothing must be written.
+///
+/// Two things can change: the `ExecStart` line becomes `target_exec`, and the root-server
+/// guard's exit line ([`crate::install::ROOT_GUARD_UNIT_LINE`], #901 §5.4) is added to
+/// `[Service]` when it is missing. The guard line is checked on every run, not only when
+/// `ExecStart` changes: a unit adopted by an older build already starts the boot pointer
+/// but lacks the line, and without it a start the guard refuses (the machine-wide
+/// infraternal agent installed later) is retried until systemd's start limit. Both changes
+/// are idempotent, so a second run returns `None`.
+fn adopted_unit_text(unit: &UnitFile, target_exec: &str) -> Option<String> {
+    let started = if unit.exec_start == target_exec {
+        unit.text.clone()
+    } else {
+        replace_exec(&unit.text, target_exec)
+    };
+    let text = crate::install::with_root_guard_exit(&started);
+    (text != unit.text).then_some(text)
+}
+
+/// The plan lines for the unit file alone: what [`write_unit`] would do, or that the unit
+/// stays as it is when `changes` is false.
+///
+/// The `ExecStart` diff is shown only when that line changes; a missing guard line is named
+/// on its own line.
+fn unit_plan_lines(
+    unit: &UnitFile,
+    target_exec: &str,
+    changes: bool,
+    backup: &Path,
+) -> Vec<String> {
+    let path = unit.path.display();
+    if !changes {
+        return vec![format!(
+            "Would leave {path} as it is (it already starts the boot pointer)"
+        )];
+    }
+    let mut lines = vec![format!("Would back up {path} to {}", backup.display())];
+    if unit.exec_start != target_exec {
+        lines.push(format!("Would change ExecStart in {path}:"));
+        lines.push(format!("  - ExecStart={}", unit.exec_start));
+        lines.push(format!("  + ExecStart={target_exec}"));
+    }
+    if !unit
+        .text
+        .lines()
+        .any(|line| line.trim() == crate::install::ROOT_GUARD_UNIT_LINE)
+    {
+        lines.push(format!(
+            "Would add {} to [Service] in {path}, so a start the root-server guard refuses is not retried",
+            crate::install::ROOT_GUARD_UNIT_LINE
+        ));
+    }
+    lines.push("Would run systemctl daemon-reload".to_owned());
+    lines
+}
+
+/// Back the unit up to `backup`, write `text` in its place and reload systemd.
+///
+/// When the reload fails the old text is put back, so systemd never runs a unit this command
+/// half wrote.
+fn write_unit(unit: &UnitFile, text: &str, backup: &Path) -> Result<(), Refusal> {
+    write_backup(unit, backup).map_err(|reason| {
+        Refusal::failed(
+            reason,
+            "Nothing in the unit changed; fix the cause and run it again.",
+        )
+    })?;
+    crate::install::write_atomic(&unit.path, text.as_bytes()).map_err(|_| {
+        Refusal::failed(
+            "The unit could not be rewritten.",
+            format!("The unit is unchanged; its backup is {}.", backup.display()),
+        )
+    })?;
+    if !daemon_reload() {
+        restore(unit);
+        return Err(Refusal::failed(
+            "systemctl daemon-reload failed, so the old unit was put back.",
+            "Check systemctl, then run it again.",
+        ));
+    }
+    Ok(())
+}
+
+/// Finish an adoption that is already done except for the root-server guard's exit line:
+/// write `text` (the unit with the line added) and reload systemd, or with `dry_run` only say
+/// so.
+///
+/// The running server is not restarted: `RestartPreventExitStatus=` is read when the server
+/// exits, and after the reload systemd already knows it.
+fn add_guard_line(
+    unit: &UnitFile,
+    text: &str,
+    backup: &Path,
+    running: &str,
+    dry_run: bool,
+) -> Result<Report, Refusal> {
+    let lines = unit_plan_lines(unit, &unit.exec_start, true, backup);
+    let details = json!({
+        "version": running,
+        "unit": unit.path,
+        "exec_start": unit.exec_start,
+        "guard_line": crate::install::ROOT_GUARD_UNIT_LINE,
+        "backup": backup,
+    });
+    if dry_run {
+        return Ok(Report {
+            message: format!(
+                "Dry run: this server already starts the boot pointer and runs {running}; this would only add the root-server guard's exit line to its unit. Nothing changed."
+            ),
+            body: lines.join("\n"),
+            next: "Run the same command without --dry-run to do it.",
+            data: json!({"changed": false, "dry_run": true, "plan": details}),
+        });
+    }
+    write_unit(unit, text, backup)?;
+    Ok(Report {
+        message: format!(
+            "This server already starts the boot pointer and runs {running}; its unit now has the root-server guard's exit line."
+        ),
+        body: lines.join("\n").replace("Would ", ""),
+        next: "infraternal server update status",
+        data: json!({"changed": true, "unit_rewritten": true, "plan": details}),
+    })
+}
+
 /// Copy the unit to `backup` (0600, in a 0700 folder) before it changes.
 fn write_backup(unit: &UnitFile, backup: &Path) -> Result<(), String> {
     use std::io::Write;
@@ -749,8 +875,9 @@ fn show(service: &str, properties: &[&str]) -> Result<impl Fn(&str) -> String, R
     })
 }
 
-/// The unit's main PID, if it is active and its process runs as root.
-fn active_root_service(service: &str) -> Result<u32, Refusal> {
+/// The unit's main PID, if it is active and its process runs as `account` (root, or the
+/// unprivileged system server's own account, D436).
+fn active_service(service: &str, account: u32) -> Result<u32, Refusal> {
     let value = show(service, &["ActiveState", "MainPID"])?;
     let pid: u32 = value("MainPID").parse().unwrap_or(0);
     if value("ActiveState") != "active" || pid == 0 {
@@ -760,18 +887,267 @@ fn active_root_service(service: &str) -> Result<u32, Refusal> {
         ));
     }
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-    let euid = status
-        .lines()
-        .find_map(|line| line.strip_prefix("Uid:"))
-        .and_then(|uids| uids.split_whitespace().nth(1))
-        .unwrap_or("");
-    if euid != "0" {
+    if effective_uid(&status) != Some(account) {
         return Err(Refusal::refused(
-            format!("{service} does not run as root; only a root server updates itself."),
-            "Run the server as root (D251), then run it again.",
+            format!("{service} does not run as the account its unit and data folder name."),
+            "Restart it with systemctl restart, then run it again.",
         ));
     }
     Ok(pid)
+}
+
+/// The effective uid in a `/proc/<pid>/status` text (the second number of `Uid:`).
+fn effective_uid(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|uids| uids.split_whitespace().nth(1))
+        .and_then(|uid| uid.parse().ok())
+}
+
+/// Who owns the data folder (the folder itself, never a link to it).
+fn data_owner(data: &Path) -> Result<u32, Refusal> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(data)
+        .map(|metadata| metadata.uid())
+        .map_err(|_| {
+            Refusal::refused(
+                format!("The data folder {} cannot be inspected.", data.display()),
+                "Run it as root.",
+            )
+        })
+}
+
+/// The account the server unit must run as for adoption, as a uid.
+///
+/// A root server (no `User=`, or root) is adopted as before (D251). The unprivileged
+/// system server (D436, plan r4 G10) is adopted only when its unit's `User=` is the account
+/// that owns the data folder: `owner`, found by name with `lookup` or given as a number.
+/// Any other pairing is refused, so this root command never acts for an account that does
+/// not own the server's data.
+fn service_account(
+    unit: &UnitFile,
+    unprivileged: bool,
+    owner: u32,
+    lookup: impl Fn(&str) -> Option<u32>,
+) -> Result<u32, Refusal> {
+    let user = unit
+        .user
+        .as_deref()
+        .filter(|user| !matches!(*user, "root" | "0"));
+    match (user, unprivileged) {
+        (None, false) => Ok(0),
+        (None, true) => Err(Refusal::refused(
+            format!(
+                "{} runs the server as root, but its data folder belongs to another account.",
+                unit.path.display()
+            ),
+            "Run sudo infraternal server init --system to write the unprivileged server's \
+             units, then run it again.",
+        )),
+        (Some(_), false) => Err(Refusal::refused(
+            format!(
+                "{} runs the server as another account; only a root server or the system \
+                 server on its own account updates itself.",
+                unit.path.display()
+            ),
+            "Run the server as root (D251), or install it with sudo infraternal server init \
+             --system, then run it again.",
+        )),
+        (Some(name), true) => {
+            let uid = name.parse::<u32>().ok().or_else(|| lookup(name));
+            if uid == Some(owner) {
+                Ok(owner)
+            } else {
+                Err(Refusal::refused(
+                    format!(
+                        "{} runs the server as {name}, but its data folder belongs to account \
+                         {owner}.",
+                        unit.path.display()
+                    ),
+                    "Run sudo infraternal server init --system, then run it again.",
+                ))
+            }
+        }
+    }
+}
+
+/// What root's release record says next to the running server, for an unprivileged system
+/// server (D436, #892).
+#[derive(Debug, PartialEq, Eq)]
+enum RootState {
+    /// The unit starts root's `current` release and both name the running version.
+    Adopted,
+    /// A root rollback moved the `current` link to the running version but was stopped
+    /// before it rewrote `installed.json` (plan r7 J4); reconciling finishes it.
+    HalfFlipped,
+    /// The unit starts some other binary (a dev or unsigned build, or an older unit).
+    OtherProgram,
+    /// Root's record names another `current` than the running version.
+    OtherVersion(String),
+}
+
+/// Decide [`RootState`] from the unit's program, the running version, the `current` link's
+/// target and the recorded `current`.
+fn root_state(
+    program: Option<&str>,
+    running: &str,
+    linked: Option<&str>,
+    recorded: &str,
+) -> RootState {
+    let half = linked == Some(running) && recorded != running;
+    if program != Some(crate::install::units::ROOT_IMAGE) {
+        return RootState::OtherProgram;
+    }
+    if half {
+        RootState::HalfFlipped
+    } else if recorded == running {
+        RootState::Adopted
+    } else {
+        RootState::OtherVersion(recorded.to_owned())
+    }
+}
+
+/// `server update adopt` for the unprivileged system server (D436, #892).
+///
+/// Its releases are root's: the release helper installs them into
+/// `/var/lib/infraternal/releases` and the unit starts `releases/current/infraternal`, so
+/// there is no boot pointer in the data folder to move onto and the release folder given on
+/// the command line is not used. What is left for this root command, under `releases/.lock`:
+/// - finish a root rollback that was stopped between its two renames (plan r7 J4), which is
+///   the only change it makes;
+/// - say whether the server is on root's `current` release, and what to run when it is not.
+///
+/// Seeding root's release folder from a release folder is not part of this build: an
+/// unseeded folder is refused with the reason.
+fn adopt_unprivileged(
+    unit: &UnitFile,
+    running: &str,
+    pid: u32,
+    dry_run: bool,
+) -> Result<Report, Refusal> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let layout = crate::release_install::Layout::system().map_err(|reason| {
+        Refusal::refused(
+            format!("The root release folder cannot be used: {reason}."),
+            "Run sudo infraternal server init --system, then run it again.",
+        )
+    })?;
+    let releases = crate::release_install::Releases::open_locked(&layout).map_err(|reason| {
+        Refusal::refused(
+            format!("The root release folder cannot be used: {reason}."),
+            "Check that /var/lib/infraternal/releases belongs to root and only root can write \
+             it, then run it again.",
+        )
+    })?;
+    let folder = Path::new(crate::selinux::ROOT_RELEASES_DIR);
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(folder)
+        .map_err(|_| {
+            Refusal::refused(
+                format!("{} cannot be opened.", folder.display()),
+                "Run it as root.",
+            )
+        })?;
+    let recorded = infraternal_plugin_release::installed::read_installed(&directory, 0)
+        .map_err(|error| {
+            Refusal::refused(
+                format!("Root's release record cannot be read: {error}."),
+                "Inspect /var/lib/infraternal/releases/installed.json, then run it again.",
+            )
+        })?
+        .ok_or_else(|| {
+            Refusal::refused(
+                "Root's release folder was never seeded, so this server has no release to \
+                 adopt; seeding it from a release folder is not part of this build.",
+                "Keep the server on its current build; its updates stay off until the release \
+                 folder is seeded.",
+            )
+        })?;
+    let linked = std::fs::read_link(folder.join("current"))
+        .ok()
+        .and_then(|target| {
+            target
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        });
+    let state = root_state(
+        unit.words.first().map(String::as_str),
+        running,
+        linked.as_deref(),
+        &recorded.current,
+    );
+    match state {
+        RootState::OtherProgram => Err(Refusal::refused(
+            format!(
+                "{} does not start root's current release ({}).",
+                unit.path.display(),
+                crate::install::units::ROOT_IMAGE
+            ),
+            "Run sudo infraternal server init --system to rewrite the unit set, then run it \
+             again.",
+        )),
+        RootState::OtherVersion(current) => Err(Refusal::refused(
+            format!(
+                "Root's release record names {current} as current, but the server runs \
+                 {running}."
+            ),
+            "Let the running update finish, or roll back with sudo infraternal server update \
+             rollback, then run it again.",
+        )),
+        RootState::Adopted => Ok(Report {
+            message: format!(
+                "This server already starts root's current release and runs {running}; nothing \
+                 changed."
+            ),
+            body: format!(
+                "Unit: {}\nExecStart={}",
+                unit.path.display(),
+                unit.exec_start
+            ),
+            next: "infraternal server update status",
+            data: json!({"changed": false, "version": running, "unit": unit.path, "pid": pid}),
+        }),
+        RootState::HalfFlipped if dry_run => Ok(Report {
+            message: format!(
+                "Dry run: a stopped rollback left root's release record behind the current \
+                 link; this would record {running} as current. Nothing changed."
+            ),
+            body: format!(
+                "Would rewrite {} with current = {running}",
+                folder.join("installed.json").display()
+            ),
+            next: "Run the same command without --dry-run to do it.",
+            data: json!({"changed": false, "dry_run": true, "version": running}),
+        }),
+        RootState::HalfFlipped => {
+            let changed = crate::release_install::reconcile_half_flip(&releases, running).map_err(
+                |error| {
+                    Refusal::failed(
+                        format!("Root's release record could not be rewritten: {error}."),
+                        "Fix the cause and run it again; the current link is already right.",
+                    )
+                },
+            )?;
+            Ok(Report {
+                message: format!(
+                    "Finished a stopped rollback: root's release record now names {running} as \
+                     current."
+                ),
+                body: format!("Rewrote {}", folder.join("installed.json").display()),
+                next: "infraternal server update status",
+                data: json!({
+                    "changed": changed,
+                    "version": running,
+                    "unit": unit.path,
+                    "pid": pid,
+                }),
+            })
+        }
+    }
 }
 
 /// The running server's version, from `release.update.status` on its control socket.

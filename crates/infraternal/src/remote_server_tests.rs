@@ -385,6 +385,7 @@ async fn missing_ca_refuses_before_database_or_listener_creation() {
         }),
         behind_proxy: false,
         trusted_proxies: vec![],
+        inherited: infraternal_server::InheritedListeners::default(),
     };
     assert!(
         Box::pin(serve(
@@ -459,6 +460,7 @@ fn failed_cold_configuration_still_disposes_handoff_stdin() {
             }),
             behind_proxy: false,
             trusted_proxies: vec![],
+            inherited: infraternal_server::InheritedListeners::default(),
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
         assert!(

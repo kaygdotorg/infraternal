@@ -374,14 +374,48 @@ pub const OFF_NOT_ROOT: &str =
 /// # Errors
 /// [`OFF_PLATFORM`], [`OFF_DEVELOPMENT`] or [`OFF_NOT_ROOT`], in that order.
 pub fn availability(release_build: bool) -> Result<&'static str, &'static str> {
+    availability_with(release_build, Installer::Itself)
+}
+
+/// Why updates are off on the unprivileged system server when root's release helper is
+/// not set up: a dev or unsigned `--system` install, or a seed that never ran (D436).
+pub const OFF_NO_HELPER: &str = "the server runs as its own account and the root release helper \
+     is not set up; run sudo infraternal server init --system";
+
+/// Who installs a new release on this server (D436, #892).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Installer {
+    /// The server replaces its own binary, so it must run as root (every server before
+    /// D436, and today's root and per-user servers).
+    Itself,
+    /// The unprivileged system server: root's release helper installs releases.
+    /// `ready` says whether the helper is set up ([`crate::helper::Helper::ready`]).
+    Helper {
+        /// Root's release folder is safe and root seeded its record.
+        ready: bool,
+    },
+}
+
+/// [`availability`] for a server whose releases `installer` installs.
+///
+/// The platform and release-build rules are the same for both. Then a server that
+/// installs [`Installer::Itself`] must be root, and the unprivileged system server needs
+/// a ready helper instead ([`OFF_NO_HELPER`]); it never needs root itself.
+/// # Errors
+/// [`OFF_PLATFORM`], [`OFF_DEVELOPMENT`], then [`OFF_NOT_ROOT`] or [`OFF_NO_HELPER`].
+pub fn availability_with(
+    release_build: bool,
+    installer: Installer,
+) -> Result<&'static str, &'static str> {
     let artifact = server_image().ok_or(OFF_PLATFORM)?;
     if !release_build {
         return Err(OFF_DEVELOPMENT);
     }
-    if !nix::unistd::geteuid().is_root() {
-        return Err(OFF_NOT_ROOT);
+    match installer {
+        Installer::Itself if !nix::unistd::geteuid().is_root() => Err(OFF_NOT_ROOT),
+        Installer::Helper { ready: false } => Err(OFF_NO_HELPER),
+        Installer::Itself | Installer::Helper { ready: true } => Ok(artifact),
     }
-    Ok(artifact)
 }
 
 /// Reads the `release` plugin's switch and channel, the same way the plugin's actions do.
@@ -744,6 +778,17 @@ impl Updater {
             return Err(Stop::Fault(
                 "the signed release version does not match the requested one",
             ));
+        }
+        // The channel pointer only chose the version; it is not part of the release. Root's
+        // release helper takes `staged/` as published and refuses any file outside the
+        // release's own (#892 VM proof run 6), so the pointer never goes along.
+        match std::fs::remove_file(download.path.join(crate::latest::POINTER)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(Stop::Fault(
+                    "the release download folder could not be tidied",
+                ));
+            }
+            _ => {}
         }
         *publication = StageChange::Publish(download);
         state.staged = Some(version.clone());

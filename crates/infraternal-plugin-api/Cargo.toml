@@ -53,6 +53,11 @@ sqlx = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 unicode-width = "0.2"
 
+# The system account helper (`system_account`) looks accounts up through the C library and
+# exists only on the systems whose services run as their own accounts.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+nix.workspace = true
+
 [lints]
 workspace = true
 

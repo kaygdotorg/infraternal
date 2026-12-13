@@ -1,9 +1,25 @@
 //! Publishes the first machine issuer, remote TLS identity and wrapped administrator copy as one durable private directory [151][168], #78.
+//!
+//! On a first run the remote listener cannot start with the server: it needs
+//! the CA that this module creates. [`BootstrapRuntime`] holds the listener's
+//! configuration until then and starts it in [`BootstrapRuntime::activate`].
+//!
+//! Socket activation (D436, #892): when the service manager bound the
+//! `remote-tcp` and `remote-udp` sockets, the server claims them at startup
+//! like any other listener and parks them here
+//! ([`BootstrapRuntime::with_adopted`]). Activation then serves on exactly
+//! those sockets and never binds, so an unprivileged server can use a port it
+//! could not bind itself, and the port stays held from boot on. The listener
+//! started here keeps serving for the rest of the process. The next start (a
+//! restart, or a warm exec that passes the same sockets on) finds the CA and
+//! claims the sockets in the normal startup path instead, so the hand-over
+//! never re-binds and leaves no moment when nothing holds the port.
 use crate::{
     ca::{CaError, CaMaterial, wrapping::WrappedCa},
     ca_copies::CaCopies,
     ca_memory::MemoryCaSource,
     enrollment::EnrollmentStore,
+    inherited_listeners::InheritedRemote,
     remote_runtime::{RemoteHosts, RemoteListeners},
     remote_startup::{private_directory, private_file},
 };
@@ -49,8 +65,22 @@ pub(crate) struct BootstrapRuntime {
     pub(crate) store: EnrollmentStore,
     /// The CA signer; the listeners' leaf rotation signs with it while unlocked (#559).
     source: Arc<MemoryCaSource>,
-    /// Listeners to start on activation; `None` once taken or when remote is off.
-    listeners: Mutex<Option<RemoteListeners>>,
+    /// What activation starts and what it starts on; the lock also makes
+    /// concurrent activations run one at a time.
+    state: Mutex<Deferred>,
+}
+/// The deferred listener's state inside a [`BootstrapRuntime`].
+#[derive(Default)]
+struct Deferred {
+    /// The running listeners; `None` until activation succeeds.
+    listeners: Option<RemoteListeners>,
+    /// The service manager's `remote-tcp` and `remote-udp` sockets (D436),
+    /// already checked against the configured address. `None` means
+    /// activation binds the address itself, which happens only when the
+    /// server is not socket-activated (startup refuses a socket-activated
+    /// server whose sockets are missing). Kept until a start on them
+    /// succeeds, so a failed activation can be retried on the same sockets.
+    adopted: Option<InheritedRemote>,
 }
 impl BootstrapRuntime {
     /// Construct inactive plugin listener ownership; no work starts here.
@@ -66,18 +96,33 @@ impl BootstrapRuntime {
             hosts,
             store,
             source,
-            listeners: Mutex::new(None),
+            state: Mutex::new(Deferred::default()),
         }
     }
+    /// Start the deferred listener on `adopted`, the sockets the service
+    /// manager passed for [`BootstrapConfig::address`] (D436), instead of
+    /// binding it. `None` keeps the bind. Startup claims the sockets (and
+    /// checks them) before it builds this runtime.
+    #[must_use]
+    pub(crate) fn with_adopted(mut self, adopted: Option<InheritedRemote>) -> Self {
+        self.state.get_mut().adopted = adopted;
+        self
+    }
     /// Activate configured listeners after durable machine trust exists.
+    ///
+    /// With adopted sockets ([`Self::with_adopted`]) the listener serves on
+    /// them and nothing is bound. It starts on a second handle to the same
+    /// sockets and drops the original only once the start succeeded, so a
+    /// failed activation leaves the sockets for the next one. Activating
+    /// again after a success does nothing.
     /// # Errors
     /// Refuses invalid retained trust or unavailable configured ports.
     pub(crate) async fn activate(&self) -> Result<(), CaError> {
         if !self.config.deferred {
             return Ok(());
         }
-        let mut listeners = self.listeners.lock().await;
-        if listeners.is_some() {
+        let mut state = self.state.lock().await;
+        if state.listeners.is_some() {
             return Ok(());
         }
         let directory = self.config.directory.join("active");
@@ -85,15 +130,28 @@ impl BootstrapRuntime {
         let (identity, issuer) = tokio::task::spawn_blocking(move || retained_identity(&retained))
             .await
             .map_err(|_| CaError)??;
-        let mut started = RemoteListeners::start(
+        let adopted = match &state.adopted {
+            Some(sockets) => {
+                tracing::info!(
+                    listen = %self.config.address,
+                    "starting the remote listener on the sockets passed by the service manager"
+                );
+                Some(sockets.try_clone().map_err(|_| CaError)?)
+            }
+            None => None,
+        };
+        let mut started = RemoteListeners::start_adopted(
             self.config.address,
             &identity,
             std::slice::from_ref(&issuer),
             self.store.clone(),
             self.hosts.clone(),
+            adopted,
         )
         .await
         .map_err(|_| CaError)?;
+        // The listener holds its own handles now; close ours.
+        state.adopted = None;
         let rotation = crate::server_leaf::Rotation {
             source: self.source.clone(),
             directory,
@@ -120,7 +178,7 @@ impl BootstrapRuntime {
             started.keep_task(task);
         }
         started.rotate_server_leaf(rotation, identity.certificate);
-        *listeners = Some(started);
+        state.listeners = Some(started);
         Ok(())
     }
 }
@@ -337,5 +395,183 @@ mod tests {
             })
             .unwrap();
         assert!(verified);
+    }
+
+    /// How many ports [`passed_pair`] tries before it gives up.
+    const PAIR_ATTEMPTS: usize = 32;
+
+    /// A fresh private CA directory (mode 0700) holding the `pending` marker
+    /// a first run writes before its CA exists.
+    fn fresh_directory() -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("ca-bootstrap-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        std::fs::File::create(directory.join("pending")).unwrap();
+        directory
+    }
+
+    /// Bind a listening TCP socket and a UDP socket on one loopback port, the
+    /// way the service manager binds `remote-tcp` and `remote-udp`.
+    ///
+    /// Port 0 only promises a TCP port that is free; another socket may hold
+    /// the same UDP port. Then this drops the TCP socket and tries a fresh
+    /// port, at most [`PAIR_ATTEMPTS`] times.
+    fn passed_pair() -> (SocketAddr, std::net::TcpListener, std::net::UdpSocket) {
+        for _ in 0..PAIR_ATTEMPTS {
+            let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = tcp.local_addr().unwrap();
+            match std::net::UdpSocket::bind(address) {
+                Ok(udp) => return (address, tcp, udp),
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+                Err(error) => panic!("binding UDP on {address} failed: {error}"),
+            }
+        }
+        panic!("{PAIR_ATTEMPTS} loopback ports were all held for UDP");
+    }
+
+    /// Hand `tcp` and `udp` in the way `main` does (`ListenFds::from_fds`)
+    /// and claim them the way server startup does, for `expected`.
+    /// `activated` is whether the unit set `INFRATERNAL_SOCKET_ACTIVATED=1`.
+    fn adopted(
+        tcp: std::net::TcpListener,
+        udp: std::net::UdpSocket,
+        expected: SocketAddr,
+        activated: bool,
+    ) -> InheritedRemote {
+        use infraternal_shim::listen_fds::{ListenFds, Name};
+        use std::os::fd::OwnedFd;
+        let set = ListenFds::from_fds(
+            [
+                (Name::RemoteTcp, OwnedFd::from(tcp)),
+                (Name::RemoteUdp, OwnedFd::from(udp)),
+            ],
+            activated,
+        )
+        .unwrap();
+        crate::InheritedListeners::new(set)
+            .remote(expected)
+            .expect("the passed sockets match")
+            .expect("both sockets were passed")
+    }
+
+    /// A first-run bootstrap for `directory` whose remote listener waits for
+    /// activation on `address`.
+    async fn first_run(directory: &Path, address: SocketAddr) -> BootstrapRuntime {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        BootstrapRuntime::new(
+            BootstrapConfig {
+                directory: directory.to_owned(),
+                name: "localhost".into(),
+                address,
+                deferred: true,
+            },
+            RemoteHosts::default(),
+            EnrollmentStore::new(pool),
+            Arc::new(MemoryCaSource::unprovisioned(None)),
+        )
+    }
+
+    /// Create the CA the way the first administrator's unlock does, so the
+    /// `active` directory activation reads exists.
+    fn publish(runtime: &BootstrapRuntime) {
+        let now = crate::runtime::unix_seconds().unwrap();
+        publish_first(&runtime.config, "test-owner", 1, &[0; 32], &[7; 32], now).unwrap();
+    }
+
+    /// The address the running listener serves on, and whether the runtime
+    /// still holds its own handles on adopted sockets.
+    async fn served(runtime: &BootstrapRuntime) -> (SocketAddr, bool) {
+        let state = runtime.state.lock().await;
+        let listeners = state.listeners.as_ref().expect("the listener runs");
+        (listeners.local_addr().unwrap(), state.adopted.is_some())
+    }
+
+    /// First-run activation serves on the sockets the service manager passed
+    /// (D436, #892) and binds nothing.
+    ///
+    /// Why this proves there was no bind: the runtime keeps its own handles
+    /// on the passed sockets until the listener has started, so a bind of
+    /// the same address would fail with "address in use" and activation
+    /// would fail. Instead it succeeds on that exact address, and the TCP
+    /// socket still accepts once the runtime closed its handles: the
+    /// listener holds the passed socket itself.
+    #[tokio::test]
+    async fn activate_uses_adopted_sockets_without_binding() {
+        let directory = fresh_directory();
+        let (address, tcp, udp) = passed_pair();
+        let runtime = first_run(&directory, address)
+            .await
+            .with_adopted(Some(adopted(tcp, udp, address, true)));
+        publish(&runtime);
+        runtime
+            .activate()
+            .await
+            .expect("activation on the passed sockets");
+        assert_eq!(served(&runtime).await, (address, false));
+        tokio::net::TcpStream::connect(address)
+            .await
+            .expect("the passed TCP socket still listens");
+        // A second activation keeps the running listener.
+        runtime.activate().await.unwrap();
+        assert_eq!(served(&runtime).await, (address, false));
+        drop(runtime);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A failed activation keeps the passed sockets, and the next activation
+    /// starts on them: an activation before the CA exists fails, and must not
+    /// leave a socket-activated server with nothing to listen on (it may not
+    /// bind instead).
+    #[tokio::test]
+    async fn activate_uses_adopted_sockets_after_a_failed_try() {
+        let directory = fresh_directory();
+        let (address, tcp, udp) = passed_pair();
+        let runtime = first_run(&directory, address)
+            .await
+            .with_adopted(Some(adopted(tcp, udp, address, true)));
+        assert!(runtime.activate().await.is_err(), "activated without a CA");
+        {
+            let state = runtime.state.lock().await;
+            assert!(state.listeners.is_none());
+            assert!(state.adopted.is_some(), "a failed try closed the sockets");
+        }
+        publish(&runtime);
+        runtime
+            .activate()
+            .await
+            .expect("activation on the kept sockets");
+        assert_eq!(served(&runtime).await, (address, false));
+        drop(runtime);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Without passed sockets the listener binds its address itself, as in
+    /// development and the user-scope server. A socket-activated server never
+    /// reaches that bind: claiming the missing pair at startup fails closed.
+    #[tokio::test]
+    async fn activate_uses_adopted_sockets_or_binds_only_when_not_activated() {
+        use infraternal_shim::listen_fds::{Error, ListenFds, Name};
+        let address: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let activated = crate::InheritedListeners::new(ListenFds::from_fds([], true).unwrap());
+        assert!(matches!(
+            activated.remote(address),
+            Err(Error::Missing(Name::RemoteTcp))
+        ));
+        let plain = crate::InheritedListeners::new(ListenFds::from_fds([], false).unwrap());
+        assert!(plain.remote(address).unwrap().is_none());
+
+        let directory = fresh_directory();
+        let runtime = first_run(&directory, address).await.with_adopted(None);
+        publish(&runtime);
+        runtime.activate().await.expect("activation with a bind");
+        let (bound, kept) = served(&runtime).await;
+        assert_eq!(bound.ip(), address.ip());
+        assert_ne!(bound.port(), 0);
+        assert!(!kept);
+        drop(runtime);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

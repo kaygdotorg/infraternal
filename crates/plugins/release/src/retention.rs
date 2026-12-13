@@ -434,14 +434,62 @@ fn is_pruning_name(name: &str) -> bool {
     })
 }
 
-/// Result of verifying that a releases directory is a safe private directory owned by us.
-enum DirCheck {
+/// Result of checking that a releases directory is safe to read from and prune.
+///
+/// [`verify_root_release_dir`] returns it for the root release folder; the server's own
+/// pruning uses the private check behind [`prune_directory`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirCheck {
     /// The directory does not exist yet (nothing to prune).
     Missing,
-    /// The path is a symlink, not a directory, owned by another user, or group/world-accessible.
+    /// The path is a symlink, not a directory, owned by another user, or more open than the
+    /// check allows; the text says which rule failed.
     Unsafe(&'static str),
     /// The directory is safe to prune.
     Ok,
+}
+
+/// The owner every root release folder must have: root (D436, #892).
+///
+/// Pass this to [`verify_root_release_dir`] in real use; tests pass their own uid so the
+/// rule can be checked without root.
+pub const ROOT_RELEASE_OWNER: u32 = 0;
+
+/// Whether `metadata` is a real folder (never a link) owned by `expected_uid` that neither
+/// its group nor anyone else can write (`mode & 0o022 == 0`).
+///
+/// This is the rule for the root release folder `/var/lib/infraternal/releases` and its
+/// release folders (D436, #892; plan r3 F12). They are 0755 on purpose so the
+/// unprivileged server and app file server accounts can read them, so unlike the
+/// server's private check (owner only, `mode & 0o077 == 0`) read and search bits for
+/// others are allowed; only write bits for others are refused.
+#[must_use]
+pub fn root_release_directory_owned_by(metadata: &std::fs::Metadata, expected_uid: u32) -> bool {
+    metadata.is_dir() && metadata.uid() == expected_uid && metadata.mode() & 0o022 == 0
+}
+
+/// Check without following symlinks that `path` is a root release folder: a real folder
+/// owned by `expected_uid` (always [`ROOT_RELEASE_OWNER`] outside tests) and not group or
+/// world writable, see [`root_release_directory_owned_by`].
+///
+/// The root release helper (D436) calls this before it prunes or reads
+/// `/var/lib/infraternal/releases`. A folder that fails it may have been planted or
+/// loosened by someone other than root, so the caller must leave it alone. The server's
+/// own pruning of `<data>/releases` and `<data>/updates/releases` keeps its private
+/// check and does not use this.
+#[must_use]
+pub fn verify_root_release_dir(path: &Path, expected_uid: u32) -> DirCheck {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return DirCheck::Missing,
+        Err(_) => return DirCheck::Unsafe("could not stat releases directory"),
+    };
+    if !root_release_directory_owned_by(&metadata, expected_uid) {
+        return DirCheck::Unsafe(
+            "releases directory is not a root-owned directory closed to writes by others",
+        );
+    }
+    DirCheck::Ok
 }
 
 /// Check without following symlinks that `path` is a private (0700) directory owned by

@@ -234,7 +234,7 @@ async fn private_control_endpoint_accepts_a_read_only_status_request_frame() {
     let (mut client, mut server) = tokio::net::UnixStream::pair().unwrap();
     client.write_u16(0).await.unwrap();
     client.write_u8(1).await.unwrap();
-    assert!(read_request(&mut server).await.is_ok());
+    assert!(read_request(&mut server, Path::new("/")).await.is_ok());
 }
 
 /// Carry an explicit rollback request to the server that owns its replacement image.
@@ -255,7 +255,7 @@ async fn rollback_request_sets_the_mesh_handoff_control_bit() {
             binary,
             reload,
             rollback,
-        } = read_request(&mut peer).await.unwrap()
+        } = read_request(&mut peer, Path::new("/")).await.unwrap()
         else {
             panic!("rollback request decoded as a read-only query");
         };
@@ -564,7 +564,7 @@ fn reload_reopens_install_path_when_the_running_inode_was_replaced() {
                 .as_bytes()
                 .ends_with(b" (deleted)")
         );
-        assert_eq!(current_binary().unwrap(), installed);
+        assert_eq!(current_binary(Path::new("/")).unwrap(), installed);
         return;
     }
     let directory = Directory::new();
@@ -1008,4 +1008,113 @@ fn mesh_status_without_a_server_says_why_in_words() {
             "{message} {details}"
         );
     }
+}
+
+/// The kernel's name for the open file behind descriptor `fd` of this process, such as
+/// `socket:[123]`, or `closed`. Reading the link opens nothing.
+#[cfg(target_os = "linux")]
+fn descriptor_target(fd: i32) -> String {
+    std::fs::read_link(format!("/proc/self/fd/{fd}")).map_or_else(
+        |_| "closed".to_owned(),
+        |target| target.display().to_string(),
+    )
+}
+
+/// A warm restart of a socket-activated server keeps its listening sockets (D436, #892).
+///
+/// The child binds a UDP and then a TCP socket, so the UDP socket sits below the slot its
+/// name gets, prints both socket identities and runs the real restart exec
+/// (`execute_image`) into a sealed copy of itself with the two as `https` and `remote-udp`.
+/// The new image, the same process, prints what it received. The very same sockets must
+/// be on descriptors 3 and 4 in name order, `LISTEN_*` must describe them for this process,
+/// and no third descriptor may hold a socket: every copy made for the hand-over was
+/// close-on-exec.
+#[cfg(target_os = "linux")]
+#[test]
+fn warm_exec_keeps_listener_inodes() {
+    use infraternal_shim::listen_fds::Name;
+    const NAME: &str = "restart::tests::warm_exec_keeps_listener_inodes";
+    const STAGE: &str = "INFRATERNAL_RESTART_LISTENER_TEST";
+    if std::env::var_os(STAGE).is_some() {
+        if let Some(pid) = std::env::var_os("LISTEN_PID") {
+            // The new image: report what the exec handed over.
+            let sockets = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
+                .filter(|fd| descriptor_target(*fd).starts_with("socket:"))
+                .count();
+            println!(
+                "after pid {} listen_pid {} fds {} names {} fd3 {} fd4 {} sockets {sockets}",
+                std::process::id(),
+                pid.to_string_lossy(),
+                std::env::var("LISTEN_FDS").unwrap_or_default(),
+                std::env::var("LISTEN_FDNAMES").unwrap_or_default(),
+                descriptor_target(3),
+                descriptor_target(4),
+            );
+            return;
+        }
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        println!(
+            "before https {} remote-udp {}",
+            descriptor_target(tcp.as_raw_fd()),
+            descriptor_target(udp.as_raw_fd())
+        );
+        std::io::stdout().flush().unwrap();
+        let listeners = vec![
+            (Name::RemoteUdp, std::os::fd::OwnedFd::from(udp)),
+            (Name::Https, std::os::fd::OwnedFd::from(tcp)),
+        ];
+        let running = std::fs::File::open("/proc/self/exe").unwrap();
+        let opened = crate::restart_binary::Opened {
+            image: crate::restart_image::Image::copy_limit(
+                &running,
+                Path::new("/"),
+                crate::restart_binary::RUNNING_IMAGE_LIMIT,
+            )
+            .unwrap(),
+            path: std::env::current_exe().unwrap(),
+            warm: false,
+        };
+        let error = execute_image(&opened, None, &listeners);
+        panic!("listener exec failed: {}", error.kind());
+    }
+    let source = stripped_test_image(&std::env::current_exe().unwrap());
+    let child = std::process::Command::new(source)
+        .args(["--exact", NAME, "--nocapture"])
+        .env(STAGE, "1")
+        .env_remove("LISTEN_PID")
+        .env_remove("LISTEN_FDS")
+        .env_remove("LISTEN_FDNAMES")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let output = bounded_output(child, HANG_BOUND, NAME);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    let line = |prefix: &str| {
+        stdout
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .unwrap_or_else(|| panic!("no `{prefix}` line in {stdout}"))
+            .to_owned()
+    };
+    let before = line("before https ");
+    let (https, udp) = before.split_once(" remote-udp ").unwrap();
+    assert!(
+        https.starts_with("socket:") && udp.starts_with("socket:"),
+        "{before}"
+    );
+    assert_eq!(
+        line("after "),
+        format!(
+            "pid {pid} listen_pid {pid} fds 2 names https:remote-udp fd3 {https} fd4 {udp} \
+             sockets 2"
+        )
+    );
 }

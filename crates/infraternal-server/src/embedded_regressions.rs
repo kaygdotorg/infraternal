@@ -1384,6 +1384,163 @@ async fn child_spawn_hands_off_the_server_host_identity() {
     ]));
 }
 
+/// The relay's socket reaches every embedded child as `--relay-fd <n>`, the very same socket
+/// (same inode) on a number that is open in the child, and again on a respawn; the server's
+/// own copy stays open and close-on-exec (D436, #892 plan r8).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn relay_fd_passed_to_every_child_spawn() {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+
+    let folder = std::env::temp_dir().join(format!("embedded-relay-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&folder)
+        .unwrap();
+    let child = folder.join("agent");
+    // The child prints its arguments, then the inode of the descriptor after `--relay-fd` as
+    // its own `/proc` entry shows it, or `closed`.
+    std::fs::write(
+        &child,
+        b"#!/bin/bash\n\
+          out=$3\n\
+          printf '%s\\n' \"$@\" >&\"$out\"\n\
+          while [ $# -gt 0 ]; do\n\
+            if [ \"$1\" = --relay-fd ]; then\n\
+              stat -L -c 'relay %i' \"/proc/$$/fd/$2\" >&\"$out\" 2>/dev/null || echo 'relay closed' >&\"$out\"\n\
+            fi\n\
+            shift\n\
+          done\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let relay = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let inode = std::fs::metadata(format!("/proc/self/fd/{}", relay.as_raw_fd()))
+        .unwrap()
+        .ino();
+    let grants = ChildGrants {
+        relay_socket: Some(Arc::new(std::os::fd::OwnedFd::from(relay))),
+        refuse_own_account: false,
+    };
+    let mut outputs = Vec::new();
+    // Twice: a respawn hands the kept socket again.
+    for _ in 0..2 {
+        let (mut channel, pid) =
+            spawn_socketpair_agent_with_paths(&child, None, None, None, None, &grants).unwrap();
+        let mut observed = String::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::io::AsyncReadExt::read_to_string(&mut channel, &mut observed),
+        )
+        .await;
+        stop_child(pid.unwrap()).await;
+        result.unwrap().unwrap();
+        outputs.push(observed);
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+
+    let kept = grants.relay_socket.as_deref().unwrap();
+    let flags = nix::fcntl::fcntl(kept, nix::fcntl::FcntlArg::F_GETFD).unwrap();
+    assert_ne!(
+        flags & nix::libc::FD_CLOEXEC,
+        0,
+        "the server's copy stays close-on-exec"
+    );
+    for observed in outputs {
+        let lines = observed.lines().collect::<Vec<_>>();
+        let at = lines
+            .iter()
+            .position(|line| *line == "--relay-fd")
+            .unwrap_or_else(|| panic!("no --relay-fd in {lines:?}"));
+        let number: i32 = lines[at + 1].parse().unwrap();
+        assert!(number >= 3, "{lines:?}");
+        assert_eq!(lines[..2], ["agent", "--fd"], "{lines:?}");
+        assert_ne!(
+            lines[2],
+            lines[at + 1],
+            "its own descriptor, not the control socket"
+        );
+        assert!(
+            lines.contains(&format!("relay {inode}").as_str()),
+            "the child holds the server's relay socket: {lines:?}"
+        );
+    }
+}
+
+/// Without a relay socket the child gets no `--relay-fd` at all, as before #892.
+#[cfg(unix)]
+#[tokio::test]
+async fn relay_fd_passed_only_when_the_server_holds_one() {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    let folder = std::env::temp_dir().join(format!("embedded-norelay-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&folder)
+        .unwrap();
+    let child = folder.join("agent");
+    std::fs::write(&child, b"#!/bin/bash\nprintf '%s\\n' \"$@\" >&\"$3\"\n").unwrap();
+    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (mut channel, pid) =
+        spawn_socketpair_agent_with_paths(&child, None, None, None, None, &ChildGrants::default())
+            .unwrap();
+    let mut observed = String::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::io::AsyncReadExt::read_to_string(&mut channel, &mut observed),
+    )
+    .await;
+    stop_child(pid.unwrap()).await;
+    std::fs::remove_dir_all(&folder).unwrap();
+    result.unwrap().unwrap();
+    assert!(
+        !observed.lines().any(|line| line == "--relay-fd"),
+        "{observed}"
+    );
+    assert!(
+        !observed.lines().any(|line| line == "--refuse-own-account"),
+        "{observed}"
+    );
+}
+
+/// The unprivileged system server's child is told to refuse shells as its own account
+/// (D422, #892); the flag rides on the same spawn as the control socket.
+#[cfg(unix)]
+#[tokio::test]
+async fn own_account_refusal_passed_when_granted() {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    let folder = std::env::temp_dir().join(format!("embedded-ownacct-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&folder)
+        .unwrap();
+    let child = folder.join("agent");
+    std::fs::write(&child, b"#!/bin/bash\nprintf '%s\\n' \"$@\" >&\"$3\"\n").unwrap();
+    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let grants = ChildGrants {
+        refuse_own_account: true,
+        ..ChildGrants::default()
+    };
+    let (mut channel, pid) =
+        spawn_socketpair_agent_with_paths(&child, None, None, None, None, &grants).unwrap();
+    let mut observed = String::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::io::AsyncReadExt::read_to_string(&mut channel, &mut observed),
+    )
+    .await;
+    stop_child(pid.unwrap()).await;
+    std::fs::remove_dir_all(&folder).unwrap();
+    result.unwrap().unwrap();
+    assert!(
+        observed.lines().any(|line| line == "--refuse-own-account"),
+        "{observed}"
+    );
+}
+
 /// The embedded child gets its control socket and fresh stdin, with no extra handle.
 #[test]
 fn child_spawn_disposes_inherited_stdin() {

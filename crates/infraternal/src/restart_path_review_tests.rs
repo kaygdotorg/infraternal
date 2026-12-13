@@ -2,7 +2,7 @@
 use std::{
     ffi::CString,
     os::unix::{ffi::OsStrExt, process::CommandExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -17,7 +17,7 @@ fn late_recovery_from_path_invocation_keeps_install_target() {
         if std::env::var_os("REVIEW_RECOVERY_PATH_STAGE").is_some() {
             let expected = std::fs::read_to_string(state.join("installed-path")).unwrap();
             assert_eq!(
-                super::super::current_binary().unwrap(),
+                super::super::current_binary(Path::new("/")).unwrap(),
                 PathBuf::from(expected),
                 "recovery must retain the installation target for subsequent reloads"
             );

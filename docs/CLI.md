@@ -109,9 +109,11 @@ the server process. `--relay-port <port>` moves it to another UDP port and
 `--no-relay` turns it off. A relay port equal to the `--remote-listen` port is
 refused at start. When the port is taken or not allowed, the server keeps
 running without a relay and logs an error with the cause that names both
-flags. The relay needs the server to run as root, because it runs in the
-host's mesh node; a server without root logs a warning at start and runs no
-relay. On Linux, nodes
+flags. A Linux system server installed with `server init --system` runs
+without root and gets the port from systemd's
+`infraternal-server-relay-udp.socket`; without that socket it runs no relay
+and says to run `sudo infraternal server init --system`. A foreground server
+without root can still run the relay on a port above 1023. On Linux, nodes
 that cannot reach the relay's UDP socket can connect through
 `/remote/mesh-relay` on the server's existing public HTTPS origin.
 `infraternal server init --system` writes the persistent host-firewall rule
@@ -142,11 +144,9 @@ changes nothing, even with `--force`. `--system` also reuses the data folder
 an installed system server records under another name, as before. The
 server's data folder is
 `$XDG_STATE_HOME/infraternal` (else `~/.local/state/infraternal`) per user on
-Linux, `/var/lib/infraternal` system-wide on Linux (D229), and
-`~/Library/Application Support/infraternal` or
-`/Library/Application Support/infraternal` on macOS. When the Linux system
-install shares its base with an infraternal agent, the default is
-`/var/lib/infraternal/server`, mode 0700 and owned by the server account.
+Linux, `/var/lib/infraternal/server` system-wide on Linux (D436), owned by
+the server account, and `~/Library/Application Support/infraternal` or
+`/Library/Application Support/infraternal` on macOS.
 The shared base keeps its traversal permissions, and the infraternal agent
 keeps its paths and the existing system command link. An empty or relative
 `XDG_STATE_HOME` is ignored, as the XDG specification says. Without
@@ -220,6 +220,54 @@ the service is stopped; `server restart --binary` keeps the service running
 and never moves the folder. On macOS, `server init` does not install a
 launchd service yet, so there is no macOS server install to move; the move
 itself works there the same way.
+
+## The system server on its own account (D436)
+
+On Linux, `sudo infraternal server init --system` installs the server to run
+as its own account, `infraternal-server`, without root. The data folder is
+always `/var/lib/infraternal/server`. A `--data` somewhere else, or a
+`--remote-ca-dir` outside the data folder, is refused. The accounts, folders,
+units and hardening are described in
+[deploying a server](operations/deploy.md#the-system-server-on-its-own-account-d436).
+
+**Fresh installs only.** The command installs the server fresh. A data
+folder left by a server that ran as root is refused: move it aside first.
+Running the command again on an installed server keeps its data and rewrites
+only the units that changed.
+
+**Rolling back an update.** On this server only root rolls back an update
+that was already accepted:
+
+```sh
+sudo infraternal server update rollback
+```
+
+The server must be running, because it restores its own copy of the database.
+A stopped server is refused with "start it, then roll back". The command takes
+the release folder's lock, asks the server to get ready, then points `current`
+at the previous release and tells the server to switch. All of this has
+10 seconds. If anything fails before the switch, nothing changes and the server
+keeps running the newer release. After the switch the newer release's folder
+is removed, so it can be installed again later. There is only one step back:
+the previous release is forgotten once it runs. The web app and the API refuse
+a rollback on this server and name this command. During the check right after
+an update, the server still goes back by itself when the new version fails.
+
+**Release channel.** `infraternal server channel` prints the channel and
+`infraternal server release latest` the newest verified release. Both ask the
+running server, so they also work as the account the server runs as. Changing
+the channel is root's alone on this server:
+
+```sh
+sudo infraternal server channel edge
+```
+
+The server saves the channel first, then root's release record follows, so the
+release helper accepts releases from the new channel. If the second part fails,
+the command says so and exits 1; running it again finishes it. `edge` asks for
+confirmation as usual. When the server is stopped, root does not open its
+database (root-owned database files would lock the server out); start the
+server first.
 
 ## Adding a Mac: user mode and root mode (#146, D203 C2 as amended 2026-11-20)
 

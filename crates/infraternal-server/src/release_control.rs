@@ -28,6 +28,13 @@
 //! connection; the reply can therefore be lost. Callers treat a closed connection after such a
 //! request as "the switch started" and read the outcome from `release.update.status`.
 //!
+//! **Release channel (D436, #892, plan r4 G4, r5 H7).** The same request kind also runs
+//! [`CHANNEL_ACTIONS`]: read the channel, change it, and read the newest release. They run
+//! without a host, on the local path the stopped-server CLI uses, so a change is saved with no
+//! signed-in authority. Reads admit root and the server's own account. When the server is the
+//! unprivileged system server, a change admits root alone ([`channel_admitted`]), because that
+//! choice is root's (owner question 3 default); the web and the API refuse it with the command.
+//!
 //! **Mesh administration (D400, #580, #640).** The same request kind routes the subnet
 //! and publish node commands in [`MESH_ACTIONS`] to the running server's mesh service. Assignment
 //! writes share the local operator's peer-credential check with subnet approvals.
@@ -36,7 +43,10 @@ use infraternal_plugin_api::{
     Operation, SocketHost,
     authority::{ActionCall, Admission, Refusal, Surface},
 };
-use infraternal_plugin_release::{descriptor::UPDATE_ACTIONS, service::ReleaseService};
+use infraternal_plugin_release::{
+    descriptor::{CHANNEL_GET, CHANNEL_SET, LATEST, UPDATE_ACTIONS},
+    service::ReleaseService,
+};
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use std::{
@@ -64,13 +74,61 @@ pub const MAX_REPLY: usize = 256 * 1024;
 const IO_LIMIT: Duration = Duration::from_secs(5);
 
 /// Whether this socket runs `action` as an update action: one of [`UPDATE_ACTIONS`]. Channel
-/// changes keep their own `server channel` command, which works on a stopped server too.
+/// actions are [`CHANNEL_ACTIONS`], with their own peer rule.
 #[must_use]
 pub fn is_update_action(action: &str) -> Option<&'static str> {
     UPDATE_ACTIONS
         .iter()
         .map(|update| update.id)
         .find(|id| *id == action)
+}
+
+/// The release channel actions this socket runs for `infraternal server channel` and
+/// `infraternal server release latest` while the server runs (D436, #892).
+pub const CHANNEL_ACTIONS: [&str; 3] = [CHANNEL_GET.id, CHANNEL_SET.id, LATEST.id];
+
+/// Whether a peer with kernel uid `peer` may run the channel action `action` on a server
+/// running as `server`. `root_only_change` is true for the unprivileged system server
+/// ([`crate::system_scope::unprivileged_system`]).
+///
+/// Reads, and changes on any other server, admit root and the server's own account, as every
+/// local operator action does (D400). A change on the unprivileged system server admits root
+/// alone (plan r4 G4): the server's own account must not be able to pick its channel.
+#[must_use]
+pub fn channel_admitted(action: &str, peer: u32, server: u32, root_only_change: bool) -> bool {
+    if action == CHANNEL_SET.id && root_only_change {
+        return peer == 0;
+    }
+    CHANNEL_ACTIONS.contains(&action) && caller_allowed(peer, server)
+}
+
+/// Run one channel action for the local operator on `stream`: check the peer with
+/// [`channel_admitted`], then call the release service without a host. The reply carries the
+/// service's own fixed sentence on refusal.
+async fn channel_reply(
+    stream: &UnixStream,
+    release: Option<LocalRelease>,
+    data: &Path,
+    action: &str,
+    input: &Value,
+) -> Value {
+    let Some(release) = release else {
+        return json!({"ok":false,"error":"release unavailable"});
+    };
+    let server = nix::unistd::geteuid().as_raw();
+    let root_only_change = crate::system_scope::unprivileged_system(server, data);
+    let admitted = stream
+        .peer_cred()
+        .is_ok_and(|peer| channel_admitted(action, peer.uid(), server, root_only_change));
+    if !admitted {
+        return json!({"ok":false,"error":"not permitted"});
+    }
+    let input = serde_json::to_vec(input).unwrap_or_default();
+    match tokio::time::timeout(ACTION_LIMIT, release.service.call(action, &input, None)).await {
+        Ok(Ok(value)) => json!({"ok":true,"value":value}),
+        Ok(Err(error)) => json!({"ok":false,"error":error}),
+        Err(_) => json!({"ok":false,"error":"the server did not finish in time"}),
+    }
 }
 
 /// Local mesh actions for subnet routes (D197 M3) and Publish role assignments (#640). The
@@ -283,7 +341,7 @@ pub use crate::action_authority::caller_allowed;
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
-    /// One of [`UPDATE_ACTIONS`] or [`MESH_ACTIONS`].
+    /// One of [`UPDATE_ACTIONS`], [`CHANNEL_ACTIONS`] or [`MESH_ACTIONS`].
     action: String,
     /// The action's JSON input object.
     input: Value,
@@ -327,7 +385,18 @@ pub async fn answer(
         );
         return write_reply(stream, &reply).await;
     }
-    let _ = data;
+    if let Ok(request) = &request
+        && let Some(action) = CHANNEL_ACTIONS.iter().find(|id| **id == request.action)
+    {
+        let reply = channel_reply(stream, release, data, action, &request.input).await;
+        // Only the fixed action id and the outcome are logged, never the input or the answer.
+        tracing::info!(
+            action = *action,
+            ok = reply["ok"].as_bool().unwrap_or(false),
+            "server_channel_control"
+        );
+        return write_reply(stream, &reply).await;
+    }
     let action = request
         .as_ref()
         .ok()
@@ -484,8 +553,9 @@ pub async fn call(data: &Path, action: &str, input: &Value) -> Result<Value, Cal
 
 #[cfg(test)]
 mod tests {
-    //! The caller rule on its own; the socket round trip is proved in `release_update_tests`.
-    use super::caller_allowed;
+    //! The caller rules on their own; the socket round trip is proved in `release_update_tests`.
+    use super::{CHANNEL_ACTIONS, caller_allowed, channel_admitted};
+    use infraternal_plugin_release::descriptor::{CHANNEL_GET, CHANNEL_SET, LATEST};
 
     /// Root and the server's own account may update; every other account may not (D400).
     #[test]
@@ -496,5 +566,45 @@ mod tests {
         assert!(!caller_allowed(1000, 0));
         assert!(!caller_allowed(1000, 991));
         assert!(!caller_allowed(65534, 0));
+    }
+
+    /// Unprivileged system server account in these tests.
+    const SERVER: u32 = 60_600;
+
+    /// Reading the channel or the newest release admits root and the server's account, on
+    /// every server, and nobody else.
+    #[test]
+    fn channel_reads_admit_root_and_the_server_account() {
+        for action in [CHANNEL_GET.id, LATEST.id] {
+            for root_only_change in [false, true] {
+                assert!(channel_admitted(action, 0, SERVER, root_only_change));
+                assert!(channel_admitted(action, SERVER, SERVER, root_only_change));
+                assert!(!channel_admitted(action, 1000, SERVER, root_only_change));
+            }
+        }
+    }
+
+    /// On the unprivileged system server only root changes the channel (plan r4 G4).
+    #[test]
+    fn channel_set_is_root_only_on_the_unprivileged_system_server() {
+        assert!(channel_admitted(CHANNEL_SET.id, 0, SERVER, true));
+        assert!(!channel_admitted(CHANNEL_SET.id, SERVER, SERVER, true));
+        assert!(!channel_admitted(CHANNEL_SET.id, 1000, SERVER, true));
+    }
+
+    /// Elsewhere the server's own account may change its channel, as before.
+    #[test]
+    fn channel_set_elsewhere_admits_root_and_the_server_account() {
+        assert!(channel_admitted(CHANNEL_SET.id, 0, 1000, false));
+        assert!(channel_admitted(CHANNEL_SET.id, 1000, 1000, false));
+        assert!(!channel_admitted(CHANNEL_SET.id, 1001, 1000, false));
+    }
+
+    /// Only the three channel actions take this path; an update action never does.
+    #[test]
+    fn channel_actions_are_only_the_channel_reads_and_change() {
+        assert!(!channel_admitted("release.update.rollback", 0, 0, false));
+        assert!(!channel_admitted("release.channel.other", 0, 0, false));
+        assert_eq!(CHANNEL_ACTIONS, [CHANNEL_GET.id, CHANNEL_SET.id, LATEST.id]);
     }
 }

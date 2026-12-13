@@ -29,6 +29,8 @@ fn inherited_flags_keep_public_parser_validation_and_values() {
             mesh_server_host: None,
             identity_data: None,
             installation: None,
+            relay_fd: None,
+            refuse_own_account: false,
         };
         let inherited = Inherited::try_parse_from(
             std::iter::once("infraternal agent").chain(flags.iter().copied()),
@@ -150,4 +152,37 @@ fn dispatch_keeps_public_help_operator_modes_and_foreign_commands() {
         ));
     }
     assert!(Inherited::try_parse_from(["infraternal agent", "--fd=3", "join"]).is_err());
+}
+
+/// The server hands the relay's socket only to the inherited-fd child, so `--relay-fd`
+/// needs `--fd` and a descriptor number (D436, #892 plan r8).
+#[test]
+fn inherited_agent_accepts_a_relay_fd_only_with_fd() {
+    let parsed = Inherited::try_parse_from(["infraternal agent", "--fd=3", "--relay-fd=9"])
+        .expect("parse the relay socket");
+    assert_eq!(parsed.options.relay_fd, Some(9));
+    assert_eq!(
+        Inherited::try_parse_from(["infraternal agent", "--fd=3"])
+            .unwrap()
+            .options
+            .relay_fd,
+        None
+    );
+    assert!(Inherited::try_parse_from(["infraternal agent", "--relay-fd=9"]).is_err());
+    assert!(Inherited::try_parse_from(["infraternal agent", "--fd=3", "--relay-fd=x"]).is_err());
+}
+
+/// Only the server's inherited-fd child can be told to refuse its own account's shells.
+#[test]
+fn inherited_agent_accepts_refuse_own_account_only_with_fd() {
+    let parsed = Inherited::try_parse_from(["infraternal agent", "--fd=3", "--refuse-own-account"])
+        .expect("parse the own-account switch");
+    assert!(parsed.options.refuse_own_account);
+    assert!(
+        !Inherited::try_parse_from(["infraternal agent", "--fd=3"])
+            .unwrap()
+            .options
+            .refuse_own_account
+    );
+    assert!(Inherited::try_parse_from(["infraternal agent", "--refuse-own-account"]).is_err());
 }

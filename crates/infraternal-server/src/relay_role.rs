@@ -39,6 +39,13 @@ pub(crate) fn enabled() -> bool {
     PORT.get().is_some()
 }
 
+/// The UDP port the embedded agent's relay serves on, or `None` when the relay is off. The
+/// server claims the `relay-udp` socket for `0.0.0.0:<port>` (D436, #892 plan r8).
+#[cfg(target_os = "linux")]
+pub(crate) fn port() -> Option<u16> {
+    PORT.get().copied()
+}
+
 /// The relay leaf the node is handed now, as the PEM text the node parses.
 struct Current {
     name: String,

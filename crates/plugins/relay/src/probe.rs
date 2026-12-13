@@ -103,7 +103,9 @@ impl ProbeKey {
         Ok(key)
     }
 
-    fn from_material(material: &[u8; 40]) -> Self {
+    /// Derive from 40 bytes of exporter material: the first 8 are the session number, the
+    /// rest the HMAC key. The crate's tests use it to give a relay a known key.
+    pub(crate) fn from_material(material: &[u8; 40]) -> Self {
         let mut session = [0; 8];
         session.copy_from_slice(&material[..8]);
         Self {

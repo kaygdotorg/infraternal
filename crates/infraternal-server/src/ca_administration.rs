@@ -54,23 +54,29 @@ impl CaAdministrationConfig {
     }
 
     /// Create the runtime authority with the listener registry and store that
-    /// first-run bootstrap activation needs.
+    /// first-run bootstrap activation needs. `adopted` holds the remote
+    /// listener's sockets from the service manager (D436) for the bootstrap
+    /// to start on; without a bootstrap configuration they are closed.
     pub(crate) fn with_runtime(
         &self,
         auth: Auth,
         pool: SqlitePool,
         hosts: crate::remote_runtime::RemoteHosts,
         store: crate::enrollment::EnrollmentStore,
+        adopted: Option<crate::inherited_listeners::InheritedRemote>,
     ) -> Result<Arc<CaAdministration>, CaError> {
         let copies = Arc::new(CaCopies::new(&self.directory)?);
         let mut authority = CaAdministration::new(auth, pool, self.source.clone(), copies);
         authority.bootstrap = self.bootstrap.clone().map(|config| {
-            Arc::new(crate::ca_bootstrap::BootstrapRuntime::new(
-                config,
-                hosts,
-                store,
-                self.source.clone(),
-            ))
+            Arc::new(
+                crate::ca_bootstrap::BootstrapRuntime::new(
+                    config,
+                    hosts,
+                    store,
+                    self.source.clone(),
+                )
+                .with_adopted(adopted),
+            )
         });
         let authority = Arc::new(authority);
         authority.attach_people_retirement()?;

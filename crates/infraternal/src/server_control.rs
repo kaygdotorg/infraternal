@@ -1,4 +1,10 @@
 //! Private server control socket shared by the restart and database checks.
+//!
+//! **Who may talk to whom (D436, #892).** The server admits requests from its own account
+//! and from root ([`peer_uid_admitted`]). A client trusts the process on the other end only
+//! when it runs as the client's own account, or, for a root client, as the account that owns
+//! the data folder ([`peer_uid_is_server`]). The second rule is how `sudo infraternal
+//! server …` reaches the unprivileged system server, which runs as `infraternal-server`.
 
 use std::{
     io,
@@ -7,7 +13,8 @@ use std::{
 };
 use tokio::net::UnixListener;
 
-/// Same-account control listener and its owned filesystem entry.
+/// The server's control listener and its owned filesystem entry. It admits the server's own
+/// account and root ([`admitted`]).
 pub(crate) struct Socket {
     /// Accepts local, credential-checked control requests.
     pub(crate) listener: UnixListener,
@@ -67,9 +74,50 @@ impl Drop for Socket {
     }
 }
 
-/// Check that the caller runs as the account that owns the server.
-pub(crate) fn same_account(peer: &tokio::net::unix::UCred) -> bool {
-    peer.uid() == nix::unistd::Uid::effective().as_raw()
+/// Whether the server admits a control request from the socket peer `peer`: its own
+/// account or root ([`peer_uid_admitted`] with this process's effective uid).
+pub(crate) fn admitted(peer: &tokio::net::unix::UCred) -> bool {
+    peer_uid_admitted(peer.uid(), nix::unistd::Uid::effective().as_raw())
+}
+
+/// Whether a server running as `server` admits a control request from kernel uid `peer`:
+/// its own account, or root (plan r2 slice 2, D436, #892).
+///
+/// Root must be admitted because the unprivileged system server runs as
+/// `infraternal-server` while its operator runs `sudo infraternal server …`. Root can already
+/// replace the server's binary and data, so admitting it protects nothing less. Every other
+/// account is refused, exactly as the release socket does (`release_control::call`).
+#[must_use]
+pub(crate) fn peer_uid_admitted(peer: u32, server: u32) -> bool {
+    peer == server || peer == 0
+}
+
+/// Whether a client running as `me` may trust the process behind a data folder's control
+/// socket, which runs as `peer`, when the data folder is owned by `owner`.
+///
+/// The process must run as the client's own account. Root may also talk to the account that
+/// owns the data folder, which is how `sudo infraternal server …` reaches the unprivileged
+/// system server (D436, #892). Anything else could be an impostor bound to the path.
+#[must_use]
+pub(crate) fn peer_uid_is_server(me: u32, peer: u32, owner: Option<u32>) -> bool {
+    peer == me || (me == 0 && owner == Some(peer))
+}
+
+/// The account a client should expect the server of a data folder to run as: the client
+/// itself, or, for root, the folder's owner (when it can be read). `server mesh status` uses
+/// it, which builds only with the restart control.
+#[cfg(any(feature = "remote", test))]
+#[must_use]
+pub(crate) fn server_account(me: u32, owner: Option<u32>) -> u32 {
+    if me == 0 { owner.unwrap_or(0) } else { me }
+}
+
+/// The uid that owns the data folder `data`, without following a link; `None` when it
+/// cannot be read.
+pub(crate) fn data_owner(data: &Path) -> Option<u32> {
+    std::fs::symlink_metadata(data)
+        .ok()
+        .map(|metadata| metadata.uid())
 }
 
 /// Add a Linux database request to the existing zero-length control framing.
@@ -178,7 +226,8 @@ pub(crate) async fn send_database(
     .await?
 }
 
-/// Query only the socket peer that shares the service UID and owns its `MainPID`.
+/// Query only the socket peer that runs as the server's account ([`peer_uid_is_server`]) and
+/// owns its `MainPID`.
 #[cfg(target_os = "linux")]
 pub(crate) fn query_database(
     data: &Path,
@@ -193,7 +242,8 @@ pub(crate) fn query_database(
 
     let mut socket = UnixStream::connect(data.join("restart/control.sock"))?;
     let peer = nix::sys::socket::getsockopt(&socket, nix::sys::socket::sockopt::PeerCredentials)?;
-    if peer.uid() != nix::unistd::Uid::effective().as_raw()
+    let me = nix::unistd::Uid::effective().as_raw();
+    if !peer_uid_is_server(me, peer.uid(), data_owner(data))
         || u32::try_from(peer.pid()) != Ok(main_pid)
     {
         return Err(io::Error::new(
@@ -223,7 +273,7 @@ pub(crate) async fn serve_database(socket: Socket, data: &Path) -> io::Result<()
 
     loop {
         let (mut stream, _) = socket.listener.accept().await?;
-        if !stream.peer_cred().is_ok_and(|peer| same_account(&peer)) {
+        if !stream.peer_cred().is_ok_and(|peer| admitted(&peer)) {
             continue;
         }
         let mut request = [0; DATABASE_REQUEST.len()];
@@ -237,5 +287,48 @@ pub(crate) async fn serve_database(socket: Socket, data: &Path) -> io::Result<()
         {
             let _ = send_database(&mut stream, data).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The peer-UID rules on their own, with every uid passed as a value, so they run as an
+    //! ordinary account. The socket round trips are proved in the restart and move tests.
+    use super::{peer_uid_admitted, peer_uid_is_server, server_account};
+
+    /// Unprivileged system server account in these tests.
+    const SERVER: u32 = 60_600;
+
+    /// The server admits its own account and root, and nobody else.
+    #[test]
+    fn peer_uid_server_admits_itself_and_root_only() {
+        assert!(peer_uid_admitted(SERVER, SERVER));
+        assert!(peer_uid_admitted(0, SERVER));
+        assert!(peer_uid_admitted(0, 0));
+        assert!(!peer_uid_admitted(1000, SERVER));
+        assert!(!peer_uid_admitted(65_534, SERVER));
+        assert!(!peer_uid_admitted(SERVER, 0));
+    }
+
+    /// A client trusts its own account, and root also trusts the data folder's owner.
+    #[test]
+    fn peer_uid_client_trusts_own_account_or_owner_for_root() {
+        assert!(peer_uid_is_server(1000, 1000, Some(1000)));
+        assert!(peer_uid_is_server(0, 0, Some(0)));
+        assert!(peer_uid_is_server(0, SERVER, Some(SERVER)));
+        // Root never trusts another account than the folder's owner.
+        assert!(!peer_uid_is_server(0, 1000, Some(SERVER)));
+        assert!(!peer_uid_is_server(0, SERVER, None));
+        // An ordinary account never trusts a process of another account, even the owner.
+        assert!(!peer_uid_is_server(1000, SERVER, Some(SERVER)));
+        assert!(!peer_uid_is_server(SERVER, 0, Some(0)));
+    }
+
+    /// Root expects the folder's owner; everyone else expects themselves.
+    #[test]
+    fn peer_uid_expected_server_account() {
+        assert_eq!(server_account(0, Some(SERVER)), SERVER);
+        assert_eq!(server_account(0, None), 0);
+        assert_eq!(server_account(1000, Some(SERVER)), 1000);
     }
 }

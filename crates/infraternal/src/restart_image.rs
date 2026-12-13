@@ -106,13 +106,49 @@ impl Image {
         Ok(())
     }
 
+    /// Replace this process with the image, passing `argv` and `environment`.
+    /// Only returns when the kernel refused the exec.
+    ///
+    /// Only tests call it: the server goes through [`Image::execute_with_listeners`], which
+    /// also hands over socket-activated listeners (D436, #892).
+    #[cfg(test)]
     pub(crate) fn execute(
         &self,
         argv: &[std::ffi::CString],
         environment: &[std::ffi::CString],
     ) -> io::Result<()> {
+        self.execute_with_listeners(argv, environment, &[])
+    }
+
+    /// Replace this process with the image, for a socket-activated server: `listeners` are its
+    /// listening sockets, which the new image receives on descriptors 3 and
+    /// up with `LISTEN_*` set, exactly as the service manager passed them at
+    /// start, so a warm restart never rebinds or drops a waiting connection
+    /// (D436, #892, `listen_fds::exec_with_listeners`). Empty `listeners` is a
+    /// plain exec.
+    ///
+    /// Only Linux has socket activation; elsewhere `listeners` is always
+    /// empty, because nothing adopts sockets there.
+    pub(crate) fn execute_with_listeners(
+        &self,
+        argv: &[std::ffi::CString],
+        environment: &[std::ffi::CString],
+        listeners: &[(
+            infraternal_shim::listen_fds::Name,
+            std::os::fd::BorrowedFd<'_>,
+        )],
+    ) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
+            use std::os::fd::AsFd as _;
+            if !listeners.is_empty() {
+                return Err(infraternal_shim::listen_fds::exec_with_listeners(
+                    self.file.as_fd(),
+                    argv,
+                    environment,
+                    listeners,
+                ));
+            }
             nix::unistd::fexecve(&self.file, argv, environment)
                 .map(|_| ())
                 .map_err(Into::into)
@@ -120,6 +156,7 @@ impl Image {
         #[cfg(not(target_os = "linux"))]
         {
             use std::os::unix::ffi::OsStrExt;
+            let _ = listeners;
             let path = std::ffi::CString::new(self.directory.join("image").as_os_str().as_bytes())
                 .map_err(|_| io::ErrorKind::InvalidInput)?;
             nix::unistd::execve(&path, argv, environment)

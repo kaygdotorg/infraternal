@@ -453,6 +453,7 @@ async fn expired_host_leaf_is_rejected_by_mtls_and_recovers_with_registered_key_
         hosts.clone(),
         source,
         clock.clone(),
+        None,
     )
     .await
     .unwrap();
@@ -1322,4 +1323,27 @@ async fn promotion_waits_for_an_admitted_terminal_open_to_finish() {
     assert!(hosts.admit_terminal_open(host).is_err());
     drop(promotion);
     assert!(hosts.admit_terminal_open(host).is_ok());
+}
+
+/// A server that is not root refuses to lease a remote listener port below
+/// 1024 on a mesh address, with `PermissionDenied` and a message naming the
+/// port, instead of trying a bind that cannot succeed (D436, #892). Root may
+/// lease any port, and every port from 1024 up (the default 7443 included)
+/// is allowed either way. The check takes "is root" as a value, so this runs
+/// as a normal user.
+#[test]
+fn lease_port_below_1024_refused_unless_root() {
+    for port in [1, 80, 443, 1023] {
+        let error = super::lease_port_allowed(port, false).expect_err("low port allowed");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            error.to_string().contains(&port.to_string()),
+            "message does not name the port: {error}"
+        );
+        super::lease_port_allowed(port, true).expect("root may lease a low port");
+    }
+    for port in [1024, 7443, u16::MAX] {
+        super::lease_port_allowed(port, false).expect("unprivileged port refused");
+        super::lease_port_allowed(port, true).expect("unprivileged port refused for root");
+    }
 }

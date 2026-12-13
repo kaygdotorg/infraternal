@@ -14,6 +14,7 @@ async fn explicit_catalog_startup_remains_public_and_validates_before_storage() 
         tls: None,
         behind_proxy: false,
         trusted_proxies: Vec::new(),
+        inherited: infraternal_server::InheritedListeners::default(),
     };
     assert!(matches!(
         serve_with_plugin_descriptors(config, &[]).await,

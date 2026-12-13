@@ -6,8 +6,11 @@
  */
 import { ActionRefused } from "./connection";
 
-/** What a server without root says when it can only open shells as its own user, and what helps. */
-const ROOTLESS = "This server runs without root, so it can only open shells as its own user. Add a device to work elsewhere.";
+/**
+ * The server's own device refused a shell as another account: the server runs without root, and so does the infraternal
+ * agent it starts. That is by design (D436, #892), so the help is the device's own infraternal agent, not root.
+ */
+const ROOTLESS = "This server runs without root, so it can't open shells as other accounts. Install the infraternal agent on this device, or add another device.";
 
 /**
  * The one action that helps after a refusal: ask again, add another host, open the host's sessions (to close one), add a

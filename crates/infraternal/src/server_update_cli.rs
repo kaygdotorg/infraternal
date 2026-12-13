@@ -31,6 +31,120 @@ use infraternal_server::release_control::CallError;
 use serde_json::{Value, json};
 use std::{io::IsTerminal, process::ExitCode, time::Duration};
 
+/// Whether a local `rollback` targets the unprivileged system server: its data folder is the
+/// system server's and is owned by an account other than root (D436, #892).
+fn root_rollback_scope(data: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(data).is_ok_and(|folder| {
+        infraternal_server::system_scope::unprivileged_system(folder.uid(), data)
+    })
+}
+
+/// The root roll back of the unprivileged system server (plan r5 H3, r6 I2, r7 J1/J2/J4).
+///
+/// Root takes `releases/.lock` first (the server never waits on it, plan r7 J2), then
+/// runs the exchange with the running server over a root-only control opcode
+/// ([`crate::release_install::rollback_running`], `infraternal_server::root_rollback`):
+/// it finishes a roll back left half way, names A, and once the server is ready flips
+/// `releases/current` and then `installed.json` and says `GO`, within
+/// [`ROLLBACK_LIMIT`](crate::release_install::ROLLBACK_LIMIT). The server then execs A,
+/// which restores the database copy taken when A was left.
+///
+/// A stopped server is refused: its database copy must be restored by the server's own
+/// account, which only a running server does. Start it, then roll back.
+#[cfg(target_os = "linux")]
+fn root_rollback(data: &std::path::Path) -> Result<Report, Failure> {
+    use crate::release_install::{
+        Hooks, Layout, ROLLBACK_LIMIT, Releases, RolledBack, rollback_running,
+    };
+    use std::io::Write;
+    if !nix::unistd::geteuid().is_root() {
+        return Err(Failure {
+            message: "Only root can roll back this server.".into(),
+            next: "Run it with sudo: sudo infraternal server update rollback",
+            exit: Exit::NotAllowed,
+        });
+    }
+    let unusable = |reason: String| Failure {
+        message: format!("The release folder could not be used: {reason}."),
+        next: "Set the server up again with sudo infraternal server init --system, then run \
+               this again.",
+        exit: Exit::Failed,
+    };
+    let layout = Layout::system().map_err(unusable)?;
+    let releases = Releases::open_locked(&layout).map_err(unusable)?;
+    let deadline = std::time::Instant::now() + ROLLBACK_LIMIT;
+    let mut stream = connect_root_rollback(data, layout.server_uid)?;
+    if stream
+        .write_all(&infraternal_server::root_rollback::REQUEST)
+        .is_err()
+    {
+        return Err(Failure::from_call(&CallError::Closed));
+    }
+    let ended = rollback_running(&releases, &Hooks::production(), &mut stream, deadline).map_err(
+        |reason| Failure {
+            message: format!("Nothing was rolled back: {reason}."),
+            next: "Read the update state with infraternal server update status.",
+            exit: Exit::Failed,
+        },
+    )?;
+    drop(releases);
+    let (from, to, closed) = match ended {
+        RolledBack::Restarting { from, to } => (from, to, false),
+        RolledBack::Closed { from, to } => (from, to, true),
+        RolledBack::ExecRefused { from, to } => {
+            return Err(Failure {
+                message: format!(
+                    "This device now starts {to}, but the running server could not switch from \
+                     {from}."
+                ),
+                next: "Restart the server: sudo systemctl restart infraternal-server",
+                exit: Exit::Failed,
+            });
+        }
+    };
+    let message = if closed {
+        format!("Rolled back from {from} to {to}; the server closed the connection to restart.")
+    } else {
+        format!("Rolled back from {from} to {to}; the server is restarting on it.")
+    };
+    let mut report = Report::done(message, json!({"from": from, "to": to}));
+    report.next = vec!["infraternal server update status".to_owned()];
+    Ok(report)
+}
+
+/// Connect to the running server's control socket for root's roll back, and check that
+/// the process answering runs as the server account `server_uid`.
+#[cfg(target_os = "linux")]
+fn connect_root_rollback(
+    data: &std::path::Path,
+    server_uid: u32,
+) -> Result<std::os::unix::net::UnixStream, Failure> {
+    let stream = std::os::unix::net::UnixStream::connect(data.join("restart/control.sock"))
+        .map_err(|_| Failure {
+            message: "The server is not running, so nothing was rolled back.".into(),
+            next: "Start it with sudo systemctl start infraternal-server, then run this again.",
+            exit: Exit::Unreachable,
+        })?;
+    let peer = nix::sys::socket::getsockopt(&stream, nix::sys::socket::sockopt::PeerCredentials)
+        .map_err(|_| Failure::from_call(&CallError::Broken))?;
+    if peer.uid() != server_uid {
+        return Err(Failure::from_call(&CallError::NotAllowed));
+    }
+    Ok(stream)
+}
+
+/// Elsewhere there is no root release folder, so there is nothing to roll back through.
+#[cfg(not(target_os = "linux"))]
+fn root_rollback(data: &std::path::Path) -> Result<Report, Failure> {
+    let _ = data;
+    Err(Failure {
+        message: "Root's roll back runs only on Linux.".into(),
+        next: "infraternal server update status",
+        exit: Exit::Failed,
+    })
+}
+
 /// Run one `infraternal server update <name>` command selected by `definition`.
 ///
 /// `matches` carries `--data` and the command's own inputs (`VERSION`, `--no-wait`,
@@ -66,6 +180,22 @@ pub(crate) fn run(
         Ok(channel) => channel,
         Err(explained) => return failure(&command, json_output, &Failure::explained(explained)),
     };
+    // The unprivileged system server refuses `release.update.rollback` from every surface
+    // (D436, #892): its roll back is root's own handshake, never the server's action.
+    let local = match &channel {
+        ServerChannel::Local(data) => Some(data.as_path()),
+        #[cfg(feature = "remote")]
+        ServerChannel::Remote(_) => None,
+    };
+    if name == "rollback"
+        && let Some(data) = local
+        && root_rollback_scope(data)
+    {
+        return match root_rollback(data) {
+            Ok(report) => print(&command, json_output, report),
+            Err(refused) => failure(&command, json_output, &refused),
+        };
+    }
     // Waiting for a switch reads the status, which a key needs its own scope for.
     if !no_wait
         && matches!(name.as_str(), "apply" | "rollback")
@@ -118,21 +248,24 @@ pub(crate) fn run(
     });
     drop(progress);
     match report {
-        Ok(report) => {
-            let mut result = CommandResult::new(
-                &command,
-                report.state,
-                report.message,
-                json!({"update": report.data}),
-            )
-            .with_body(report.body);
-            for next in report.next {
-                result = result.with_next_step(next);
-            }
-            emit(result, json_output, report.exit)
-        }
+        Ok(report) => print(&command, json_output, report),
         Err(refused) => failure(&command, json_output, &refused),
     }
+}
+
+/// Print a finished command's report and return its exit code.
+fn print(command: &str, json_output: bool, report: Report) -> ExitCode {
+    let mut result = CommandResult::new(
+        command,
+        report.state,
+        report.message,
+        json!({"update": report.data}),
+    )
+    .with_body(report.body);
+    for next in report.next {
+        result = result.with_next_step(next);
+    }
+    emit(result, json_output, report.exit)
 }
 
 /// A finished command, ready to print.

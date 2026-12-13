@@ -129,7 +129,8 @@ fn origin() -> String {
 /// It runs only where an update could ever be applied: a pipeline release build
 /// (`INFRATERNAL_RELEASE_BUILD=1`, so the version is a real signed identity), running
 /// as root (the D295 switch replaces a root-owned binary, and the staging folder must
-/// be root-only), on a platform with a published server image. Everywhere else it
+/// be root-only) or as the unprivileged system server once root's release helper is set
+/// up (D436, #892), on a platform with a published server image. Everywhere else it
 /// returns `None` and starts nothing. The check task sleeps between checks and is
 /// stopped by aborting it. The apply task ([`crate::update_apply`]) waits for a staged
 /// release and a quiet window, and runs this process's trial if it is one. `listen` is
@@ -142,7 +143,7 @@ pub(crate) fn start_updates(
     listen: std::net::SocketAddr,
     executable: std::path::PathBuf,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    let artifact = infraternal_plugin_release::update::availability(release_build()).ok()?;
+    let artifact = crate::update_apply::availability(data).ok()?;
     let storage = crate::release_store::storage(pool.clone(), database);
     let timing = crate::update_apply::Timing::from_environment();
     let mut updater = infraternal_plugin_release::update::Updater::new(
@@ -205,7 +206,7 @@ pub async fn local_release_latest(
 
 /// Bind declared release actions to an existing private state directory; never initialize a server.
 ///
-/// Where updates can run (see [`infraternal_plugin_release::update::availability`]) the service also gets
+/// Where updates can run (see [`crate::update_apply::availability`]) the service also gets
 /// an updater for the owner controls (#211 S5): check now, stage a version, apply, cancel. It shares
 /// nothing with the timer's updater but the folder and its lock, so one check runs at a time. Apply and
 /// rollback refuse until S4's applier is plugged in with `with_applier`.
@@ -224,7 +225,7 @@ fn release_service_with_storage(
     storage: Arc<dyn ReleaseStorage>,
     state: &Path,
 ) -> ReleaseService {
-    let availability = infraternal_plugin_release::update::availability(release_build());
+    let availability = crate::update_apply::availability(state);
     let engine = || {
         Arc::new(Engine {
             #[cfg(test)]
@@ -245,7 +246,10 @@ fn release_service_with_storage(
             infraternal_plugin_release::service::settings_reader(storage.clone()),
         )));
     }
-    let service = ReleaseService::new(pool.clone(), storage, Arc::new(lookup));
+    // The unprivileged system server leaves rolling back and channel changes to root's shell
+    // (D436, #892, owner question 3 default).
+    let service = ReleaseService::new(pool.clone(), storage, Arc::new(lookup))
+        .with_root_cli_only(crate::system_scope::this_process(state));
     // S4 does the switching and the undo; the owner controls only decide who may ask for them (#211 S5).
     match availability {
         Ok(artifact) => service.with_applier(Arc::new(crate::update_apply::ServerApplier::new(
