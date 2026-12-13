@@ -311,7 +311,7 @@ fn steps_text(
         kept.display()
     );
     let made = format!("sudo mkdir -m 0700 {}", word(kept));
-    let moved = moves.iter().map(|(from, into)| {
+    let move_lines = moves.iter().map(|(from, into)| {
         format!(
             "sudo mkdir -p {into} && sudo mv {from} {into}/",
             into = word(into),
@@ -322,7 +322,7 @@ fn steps_text(
         .iter()
         .cloned()
         .chain(std::iter::once(made))
-        .chain(moved)
+        .chain(move_lines)
         .chain(after.iter().cloned())
         .collect();
     text.push('\n');

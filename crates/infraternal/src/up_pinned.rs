@@ -198,8 +198,22 @@ pub(in crate::up) enum Kind {
     /// A folder: renamed only, on the same filesystem.
     Folder,
     /// A regular file: renamed, or copied with its bytes.
+    #[cfg_attr(
+        target_os = "macos",
+        expect(
+            dead_code,
+            reason = "a Mac sets aside only folders (up::macos::set_aside); files and links move on Linux"
+        )
+    )]
     File,
     /// A link: renamed, or made again with the same target.
+    #[cfg_attr(
+        target_os = "macos",
+        expect(
+            dead_code,
+            reason = "a Mac sets aside only folders (up::macos::set_aside); files and links move on Linux"
+        )
+    )]
     Link,
 }
 
@@ -213,6 +227,13 @@ pub(in crate::up) fn stat_at(folder: &Folder, name: &str) -> io::Result<Option<F
 }
 
 /// Whether the link `name` in `folder` points at one of `targets`.
+#[cfg_attr(
+    target_os = "macos",
+    expect(
+        dead_code,
+        reason = "only Linux's set aside proves a unit's enablement links (up::install::set_aside)"
+    )
+)]
 pub(in crate::up) fn link_points_at(
     folder: &Folder,
     name: &str,

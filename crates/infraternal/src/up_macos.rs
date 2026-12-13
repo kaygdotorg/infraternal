@@ -945,7 +945,12 @@ fn shown_stopped(status: &macos_service::Status) -> io::Result<()> {
 /// the pending join says (#876, #801 L1). Drop it once the recovery is done, before an install
 /// takes the lock again.
 pub(super) struct RecoveryHold {
-    /// Held so no install or uninstall changes anything during the recovery.
+    /// Held so no install or uninstall changes anything during the recovery. Only its drop
+    /// matters: the lock is released when the hold goes.
+    #[expect(
+        dead_code,
+        reason = "held for its drop, which releases the lifecycle lock"
+    )]
     lock: macos_service::MachineLock,
     /// The readable journal, if there is one.
     journal: Option<Journal>,

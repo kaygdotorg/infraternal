@@ -84,8 +84,16 @@ pub(in crate::up) enum Refused {
     /// Install files are there besides the agent's data (`LinkRefusal::AgentInstalled`).
     Installed,
     /// A launchd property list for infraternal that `up` didn't write, named by its path
-    /// (`LinkRefusal::UnknownAgentUnit`).
-    UnknownJob(PathBuf),
+    /// (`LinkRefusal::UnknownAgentUnit`). `up` prints the name from its own scan of the
+    /// folders (`up::macos::manual`), so only the tests read the path here, to prove the
+    /// refusal named the right file.
+    UnknownJob(
+        #[cfg_attr(
+            not(test),
+            expect(dead_code, reason = "up names the job from its manual-steps scan")
+        )]
+        PathBuf,
+    ),
     /// Anything else, with what went wrong.
     Failed(io::Error),
 }

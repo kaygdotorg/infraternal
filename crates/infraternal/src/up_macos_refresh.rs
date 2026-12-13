@@ -386,10 +386,9 @@ fn wait_until_running() -> io::Result<()> {
     }
 }
 
-/// The refresh's ownership gate, tested without root.
 #[cfg(test)]
 mod tests {
-    //! The refresh's ownership gate (#876, D545), without root or launchd.
+    //! The refresh's ownership gate (#876, D545), tested without root or launchd.
     #![allow(
         clippy::unwrap_used,
         reason = "a test fails loudly on an unexpected result"

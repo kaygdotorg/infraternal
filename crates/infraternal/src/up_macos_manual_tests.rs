@@ -423,7 +423,9 @@ fn a_name_with_a_control_character_is_refused_escaped() {
 /// runs it (Astra #901 r17 P1-2).
 #[test]
 fn a_folder_up_cannot_prove_is_named_with_no_command() {
-    let links: [(&str, fn(&Root)); 2] = [
+    /// A folder's path under the root, and how the test makes it one `up` can't prove.
+    type Unproven = (&'static str, fn(&Root));
+    let links: [Unproven; 2] = [
         ("Library/LaunchDaemons", |root| {
             let elsewhere = root.path("elsewhere");
             std::fs::create_dir(&elsewhere).unwrap();
