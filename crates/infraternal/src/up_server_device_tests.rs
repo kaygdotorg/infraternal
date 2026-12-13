@@ -1,0 +1,632 @@
+//! Tests for the server's own computer as a device (#901 G2, own-device paper r6 §10.2).
+
+#![allow(clippy::unwrap_used, reason = "a test fails loudly on any setup error")]
+
+use super::{
+    Ended, Facts, Person, Skip, State, classify, device_origin, drive, read_end, read_facts, settle,
+};
+use crate::up_link::LinkEndKind;
+use std::io;
+
+/// Only an explicit, usable HTTPS origin reaches `up`, in the roster's canonical form; an
+/// unspecified address or a missing origin skips the device (paper r6 §4.4, P3-9).
+#[test]
+fn only_an_explicit_canonical_origin_reaches_up() {
+    // Missing: the listener's origin is never a fallback.
+    assert_eq!(device_origin(None), Err(Skip::NoOrigin));
+    // Valid: canonical form, the port kept because it isn't 443.
+    assert_eq!(
+        device_origin(Some("https://Example.ORG:8443/")),
+        Ok("https://example.org:8443".to_owned())
+    );
+    assert_eq!(
+        device_origin(Some("https://example.org:443")),
+        Ok("https://example.org".to_owned())
+    );
+    // Unspecified addresses name no computer.
+    assert_eq!(device_origin(Some("https://0.0.0.0")), Err(Skip::NoOrigin));
+    assert_eq!(device_origin(Some("https://[::]")), Err(Skip::NoOrigin));
+    assert_eq!(
+        device_origin(Some("https://0.0.0.0:8443")),
+        Err(Skip::NoOrigin)
+    );
+    // Not HTTPS, or not an origin.
+    assert_eq!(
+        device_origin(Some("http://example.org")),
+        Err(Skip::NoOrigin)
+    );
+    assert_eq!(
+        device_origin(Some("https://example.org/app")),
+        Err(Skip::NoOrigin)
+    );
+    assert_eq!(device_origin(Some("")), Err(Skip::NoOrigin));
+}
+
+/// Each install state maps to what a re-run does (paper r6 §4.6 "Install states").
+#[test]
+fn install_states_follow_the_journal_and_the_service() {
+    let healthy = Facts {
+        settling: false,
+        journal: true,
+        committed: true,
+        installed: true,
+        enrolled: true,
+        elsewhere: false,
+        foreign: false,
+        packaged: false,
+        active: true,
+    };
+    assert_eq!(classify(healthy), Some(State::Joined));
+    assert_eq!(
+        classify(Facts {
+            active: false,
+            ..healthy
+        }),
+        Some(State::Unhealthy)
+    );
+    assert_eq!(
+        classify(Facts {
+            enrolled: false,
+            ..healthy
+        }),
+        Some(State::Unhealthy)
+    );
+    // An unfinished install, or nothing at all: `up` runs and settles it.
+    assert_eq!(
+        classify(Facts {
+            committed: false,
+            ..healthy
+        }),
+        None
+    );
+    assert_eq!(classify(Facts::default()), None);
+    // Enrolled with another server: never joined, whatever the service says (r12 P2-3).
+    assert_eq!(
+        classify(Facts {
+            enrolled: false,
+            elsewhere: true,
+            ..healthy
+        }),
+        Some(State::OtherServer)
+    );
+    assert_eq!(State::OtherServer.code(), "other_server");
+    assert!(
+        !State::OtherServer
+            .text("a.example", "d")
+            .contains("is a device:")
+    );
+    // Without a journal, in `up`'s preflight order (D545): an install `up` would print
+    // commands for comes before a packaged unit, which comes after those commands ran.
+    let unrecorded = Facts {
+        installed: true,
+        ..Facts::default()
+    };
+    assert_eq!(
+        classify(Facts {
+            packaged: true,
+            foreign: true,
+            ..unrecorded
+        }),
+        Some(State::Foreign)
+    );
+    assert_eq!(
+        classify(Facts {
+            packaged: true,
+            ..unrecorded
+        }),
+        Some(State::PackagedAgent)
+    );
+    assert_eq!(State::Foreign.code(), "foreign");
+    assert_eq!(State::PackagedAgent.code(), "packaged_agent");
+    // Installed with nothing `up` would print commands for is `up`'s to judge, not foreign.
+    assert_eq!(classify(unrecorded), None);
+}
+
+/// A settle marker sends every state to `up`'s root recovery, even one that would otherwise
+/// read as joined, unhealthy or foreign (paper r8 §4.6, Astra r8 P1-2).
+#[test]
+fn a_settle_marker_always_goes_to_up() {
+    let marked = Facts {
+        settling: true,
+        ..Facts::default()
+    };
+    // No journal, identity in the agent folder, and `up` would print commands for it: a
+    // cut-off install, which the marker sends to `up` before it can read as foreign.
+    let cut_off = Facts {
+        installed: true,
+        enrolled: true,
+        foreign: true,
+        ..marked
+    };
+    assert_eq!(classify(cut_off), None);
+    assert_eq!(
+        classify(Facts {
+            settling: false,
+            ..cut_off
+        }),
+        Some(State::Foreign)
+    );
+    let committed = Facts {
+        journal: true,
+        committed: true,
+        active: true,
+        ..cut_off
+    };
+    assert_eq!(classify(committed), None);
+    assert_eq!(classify(marked), None);
+}
+
+/// Write slice a's settle marker as slice a does: the 32-byte digest of the keys it bound.
+fn mark_settling(root: &std::path::Path) {
+    use crate::up_link_helper::{JOIN_DATA, SETTLING};
+    let join = root.join(JOIN_DATA.trim_start_matches('/'));
+    std::fs::create_dir_all(&join).unwrap();
+    crate::up_link_helper::write_marker(&join, &[7_u8; 32]);
+    assert!(join.join(SETTLING).exists());
+}
+
+/// The no-journal fixture on disk: a marker and an identity in the agent folder read as
+/// "run up", never as foreign. The marker is read first, so nothing else is looked at.
+#[test]
+fn a_marked_root_with_an_installed_identity_runs_up() {
+    let root = PrivateRoot::new();
+    std::fs::create_dir_all(root.0.join("var/lib/infraternal/agent/node-identity")).unwrap();
+    mark_settling(&root.0);
+    let facts = read_facts(&root.0, ORIGIN, || {
+        panic!("a marked root asks nothing else")
+    })
+    .unwrap();
+    assert!(facts.settling);
+    assert_eq!(settle(&Ok(facts)), None);
+}
+
+/// A journal that can't be read (here: not root's, so invalid) is its own state, never
+/// foreign; with the marker beside it, the marker wins and `up` runs (Astra r9 P1-2).
+#[test]
+fn an_unreadable_journal_is_never_foreign_and_a_marker_still_wins() {
+    let root = PrivateRoot::new();
+    std::fs::create_dir_all(root.0.join("var/lib/infraternal/agent/node-identity")).unwrap();
+    std::fs::write(root.0.join(".infraternal-up.journal"), b"not a journal").unwrap();
+    let unread = read_facts(&root.0, ORIGIN, || true);
+    assert!(unread.is_err());
+    assert_eq!(settle(&unread), Some(State::Unreadable));
+    assert_eq!(State::Unreadable.code(), "unreadable");
+    assert!(
+        !State::Unreadable
+            .text("a.example", "d")
+            .contains("uninstall")
+    );
+    mark_settling(&root.0);
+    assert_eq!(settle(&read_facts(&root.0, ORIGIN, || true)), None);
+}
+
+/// Makes one wrong kind of journal at the given path.
+type MakeJournal = fn(&std::path::Path);
+
+/// A journal path of the wrong kind is unreadable, never "no records": a directory, a
+/// symlink (even to a real file), and a file that isn't root's private regular file, empty
+/// or not, beside an installed agent folder (Astra r10 P2-4). Tests run as an ordinary
+/// account, so every file they make fails the root-owner check the way a planted one would.
+#[test]
+fn a_journal_of_the_wrong_kind_is_unreadable_never_foreign() {
+    let cases: [(&str, MakeJournal); 4] = [
+        ("directory", |journal| std::fs::create_dir(journal).unwrap()),
+        ("symlink", |journal| {
+            let target = journal.with_extension("target");
+            std::fs::write(&target, b"").unwrap();
+            std::os::unix::fs::symlink(&target, journal).unwrap();
+        }),
+        ("empty file", |journal| {
+            std::fs::write(journal, b"").unwrap();
+        }),
+        ("file", |journal| std::fs::write(journal, b"{}\n").unwrap()),
+    ];
+    for (kind, make) in cases {
+        let root = PrivateRoot::new();
+        std::fs::create_dir_all(root.0.join("var/lib/infraternal/agent/node-identity")).unwrap();
+        make(&root.0.join(".infraternal-up.journal"));
+        assert_eq!(
+            settle(&read_facts(&root.0, ORIGIN, || true)),
+            Some(State::Unreadable),
+            "{kind}"
+        );
+    }
+}
+
+/// A name in the agent's base that holds a control character can't be printed as a command
+/// (`up` refuses it and shows it escaped, orch on r13f). `server init` prints nothing read from
+/// disk for it: the facts are unreadable, and its line names only the server's address, so
+/// `up` is the one that shows the name, escaped.
+#[test]
+fn a_name_with_a_control_character_is_unreadable_and_never_printed() {
+    for name in ["x\nsudo id #", "x\rsudo id #", "x\u{1b}[2Ky"] {
+        let root = PrivateRoot::new();
+        let base = root.0.join("var/lib/infraternal");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join(name), "").unwrap();
+        let state = settle(&read_facts(&root.0, ORIGIN, || true));
+        assert_eq!(state, Some(State::Unreadable), "{name:?}");
+        let text = State::Unreadable.text(ORIGIN, "box");
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+    }
+}
+
+/// The canonical origin these tests read facts for.
+const ORIGIN: &str = "https://server.example.org";
+
+/// Facts come from the files `up` writes; a fresh root has none of them.
+#[test]
+fn facts_on_a_fresh_root_say_nothing_is_installed() {
+    let root = PrivateRoot::new();
+    let facts = read_facts(&root.0, ORIGIN, || {
+        panic!("nothing installed, nothing to ask")
+    })
+    .unwrap();
+    assert_eq!(facts, Facts::default());
+    std::fs::create_dir_all(root.0.join("var/lib/infraternal/agent/node-identity")).unwrap();
+    let facts = read_facts(&root.0, ORIGIN, || true).unwrap();
+    // Without a committed install the enrollment is never read.
+    assert!(facts.installed && !facts.enrolled && facts.active && !facts.journal);
+    assert_eq!(classify(facts), Some(State::Foreign));
+}
+
+/// A private filesystem root for one test, removed when it ends.
+struct PrivateRoot(std::path::PathBuf);
+
+impl PrivateRoot {
+    /// Make a new 0700 folder under the temporary folder.
+    fn new() -> Self {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let root = std::env::temp_dir().join(format!("g2-device-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        Self(root)
+    }
+}
+
+impl Drop for PrivateRoot {
+    /// Leave nothing behind.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `up --json`'s result says how the run ended; only its codes are read.
+#[test]
+fn a_child_up_result_is_read_by_its_codes() {
+    assert_eq!(read_end(true, br#"{"ok":true,"data":{}}"#), Ended::Joined);
+    for (code, kind) in [
+        ("expired", LinkEndKind::Expired),
+        ("commit_unknown", LinkEndKind::CommitUnknown),
+        ("ended", LinkEndKind::Ended),
+    ] {
+        let result = format!(r#"{{"ok":false,"message":"m","data":{{"link":"{code}"}}}}"#);
+        assert_eq!(read_end(false, result.as_bytes()), Ended::Link(kind));
+    }
+    assert_eq!(
+        read_end(
+            false,
+            br#"{"ok":false,"message":"m","data":{"link":"start_over"}}"#
+        ),
+        Ended::StartOver
+    );
+    let foreign = format!(
+        r#"{{"ok":false,"message":"m","data":{{"link":"{}"}}}}"#,
+        crate::up_link::LinkRefusal::ForeignAgentFolder.as_str()
+    );
+    assert_eq!(read_end(false, foreign.as_bytes()), Ended::ForeignAgent);
+    // Every refusal for which `up` printed the commands for an install it didn't make is
+    // foreign too (D545).
+    for refusal in [
+        crate::up_link::LinkRefusal::AgentInstalled,
+        crate::up_link::LinkRefusal::UnknownAgentUnit,
+    ] {
+        let result = format!(
+            r#"{{"ok":false,"message":"m","data":{{"link":"{}"}}}}"#,
+            refusal.as_str()
+        );
+        assert_eq!(read_end(false, result.as_bytes()), Ended::ForeignAgent);
+    }
+    // A running service is `up`'s to explain: its message carries the stop.
+    let running = format!(
+        r#"{{"ok":false,"message":"m","data":{{"link":"{}"}}}}"#,
+        crate::up_link::LinkRefusal::AgentRunning.as_str()
+    );
+    assert_eq!(
+        read_end(false, running.as_bytes()),
+        Ended::Other("m".to_owned())
+    );
+    assert_eq!(
+        read_end(
+            false,
+            br#"{"ok":false,"message":"Could not reach the server.","data":{}}"#
+        ),
+        Ended::Other("Could not reach the server.".to_owned())
+    );
+    // A success status with an unreadable result is not a join.
+    assert!(matches!(read_end(true, b"not json"), Ended::Other(_)));
+}
+
+/// A person who presses Enter a given number of times, and what they were shown.
+struct Script {
+    enters: usize,
+    shown: Vec<String>,
+}
+
+impl Person for Script {
+    fn enter(&mut self, line: &str) -> bool {
+        self.shown.push(line.to_owned());
+        if self.enters == 0 {
+            return false;
+        }
+        self.enters -= 1;
+        true
+    }
+
+    fn say(&mut self, line: &str) {
+        self.shown.push(line.to_owned());
+    }
+}
+
+/// No request is made before Enter; a closed terminal leaves the device pending.
+#[test]
+fn no_request_starts_before_enter() {
+    let mut person = Script {
+        enters: 0,
+        shown: Vec::new(),
+    };
+    let state = drive(
+        &mut person,
+        || panic!("no up before Enter"),
+        || Ok(Facts::default()),
+    );
+    assert_eq!(state, State::Pending);
+    assert_eq!(
+        person.shown,
+        ["When setup asks for this computer, press Enter here."]
+    );
+}
+
+/// An ended request asks for Enter again, and the next Enter runs a new `up`.
+#[test]
+fn an_expired_link_asks_for_enter_and_runs_up_again() {
+    let mut person = Script {
+        enters: 2,
+        shown: Vec::new(),
+    };
+    let mut runs = vec![Ended::Joined, Ended::Link(LinkEndKind::Expired)];
+    let joined = Facts {
+        settling: false,
+        journal: true,
+        committed: true,
+        installed: true,
+        enrolled: true,
+        elsewhere: false,
+        foreign: false,
+        packaged: false,
+        active: true,
+    };
+    let state = drive(&mut person, || Ok(runs.pop().unwrap()), || Ok(joined));
+    assert_eq!(state, State::Joined);
+    assert!(runs.is_empty(), "two Enters, two up runs");
+    assert_eq!(
+        person.shown[1],
+        "This link expired. Press Enter for a new one."
+    );
+}
+
+/// After a signature the person hears the approval may already have gone through, before
+/// any new request (paper r7 §4.6, slice a's `CommitUnknown`).
+#[test]
+fn a_signed_link_says_the_approval_may_have_gone_through() {
+    let mut person = Script {
+        enters: 1,
+        shown: Vec::new(),
+    };
+    let state = drive(
+        &mut person,
+        || Ok(Ended::Link(LinkEndKind::CommitUnknown)),
+        || Ok(Facts::default()),
+    );
+    assert_eq!(state, State::Pending);
+    assert_eq!(
+        person.shown[1..],
+        [
+            "This device's approval may already have gone through. Check Devices on the server before you approve it again.",
+            "Press Enter to try again.",
+        ]
+    );
+}
+
+/// A start-over is reported, never done: no second `up` runs.
+#[test]
+fn a_start_over_is_reported_and_never_run() {
+    let mut person = Script {
+        enters: 5,
+        shown: Vec::new(),
+    };
+    let mut runs = 0;
+    let state = drive(
+        &mut person,
+        || {
+            runs += 1;
+            Ok(Ended::StartOver)
+        },
+        || Ok(Facts::default()),
+    );
+    assert_eq!(state, State::StartOver);
+    assert_eq!(runs, 1);
+}
+
+/// An install `up` refused to change ends as foreign, whose line says to run the commands `up`
+/// printed above, then `up`; nothing runs `up` again (Astra #901 r12 P2-5, D545). With the
+/// marker kept, the facts alone would only say "run up".
+#[test]
+fn a_refused_agent_folder_is_foreign_and_never_moved_or_retried() {
+    let mut person = Script {
+        enters: 5,
+        shown: Vec::new(),
+    };
+    let mut runs = 0;
+    let state = drive(
+        &mut person,
+        || {
+            runs += 1;
+            Ok(Ended::ForeignAgent)
+        },
+        || {
+            Ok(Facts {
+                settling: true,
+                ..Facts::default()
+            })
+        },
+    );
+    assert_eq!(state, State::Foreign);
+    assert_eq!(runs, 1);
+    let text = State::Foreign.text("https://example.org", "box");
+    assert!(
+        text.ends_with("Run the commands above, which keep its keys and any Secrets, then run sudo infraternal up https://example.org."),
+        "{text}"
+    );
+    // No flag `up` doesn't take, and no step of its own: the commands are `up`'s.
+    for word in ["--", "uninstall", "rm ", "Remove", "sudo mv", "systemctl"] {
+        assert!(!text.contains(word), "{text}");
+    }
+}
+
+/// A join `up` reports while the service isn't active is not "joined" (paper r6 P2-8).
+#[test]
+fn a_join_without_an_active_service_is_unhealthy() {
+    let mut person = Script {
+        enters: 1,
+        shown: Vec::new(),
+    };
+    let committed = Facts {
+        settling: false,
+        journal: true,
+        committed: true,
+        installed: true,
+        enrolled: true,
+        elsewhere: false,
+        foreign: false,
+        packaged: false,
+        active: false,
+    };
+    let state = drive(&mut person, || Ok(Ended::Joined), || Ok(committed));
+    assert_eq!(state, State::Unhealthy);
+    let mut person = Script {
+        enters: 1,
+        shown: Vec::new(),
+    };
+    // Facts that can't be read after a join are unreadable, never joined (Astra r9 P1-2).
+    let state = drive(
+        &mut person,
+        || Ok(Ended::Joined),
+        || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+    );
+    assert_eq!(state, State::Unreadable);
+}
+
+/// Any other end shows `up`'s message and reports what is on disk.
+#[test]
+fn another_end_shows_ups_message_and_reads_the_state() {
+    let mut person = Script {
+        enters: 1,
+        shown: Vec::new(),
+    };
+    let state = drive(
+        &mut person,
+        || Ok(Ended::Other("Could not reach the server.".to_owned())),
+        || Ok(Facts::default()),
+    );
+    assert_eq!(state, State::Pending);
+    assert_eq!(person.shown[1], "Could not reach the server.");
+}
+
+/// JSON carries the state and a skip's reason, nothing else.
+#[test]
+fn json_carries_state_codes_only() {
+    use serde_json::json;
+    assert_eq!(State::Joined.json(), json!({ "state": "joined" }));
+    assert_eq!(State::StartOver.json(), json!({ "state": "start_over" }));
+    assert_eq!(
+        State::Skipped(Skip::Relayed).json(),
+        json!({ "state": "skipped", "reason": "relayed" })
+    );
+    assert_eq!(
+        State::Skipped(Skip::NoOrigin).json(),
+        json!({ "state": "skipped", "reason": "no_origin" })
+    );
+}
+
+/// Every line a person reads says "device" or "computer", never host or machine, has no
+/// middle dot, and each skip names its own `up <address>` path (TASTE, D469, P3-10).
+#[test]
+fn copy_says_device_and_names_the_next_command() {
+    let address = "https://example.org";
+    let skips = [
+        Skip::PerUser,
+        Skip::NoOrigin,
+        Skip::NoTerminal,
+        Skip::Relayed,
+    ];
+    for skip in skips {
+        let text = skip.text(address);
+        assert!(
+            text.contains("sudo infraternal up https://example.org"),
+            "{text}"
+        );
+    }
+    // A start-over names the address, as `up` takes it (Astra r7 P2-7).
+    let start_over = State::StartOver.text(address, "box");
+    assert!(
+        start_over.contains("sudo infraternal up https://example.org --start-over"),
+        "{start_over}"
+    );
+    // The trusted-terminal lines are part of the prompt before Enter (Astra r7 P2-3).
+    // `up` and `server init` print one shared text, slice a's (paper r10 §6.1).
+    assert!(crate::up_link::TRUSTED_TERMINAL.contains("a terminal you trust"));
+    let states = [
+        State::Joined,
+        State::Pending,
+        State::StartOver,
+        State::Unhealthy,
+        State::OtherServer,
+        State::Foreign,
+        State::PackagedAgent,
+        State::Unreadable,
+    ];
+    // Another tool's unit is the person's call: no command (orch on r13c).
+    super::super::install::assert_no_command(&State::PackagedAgent.text(address, "box"));
+    let lines = states
+        .iter()
+        .map(|state| state.text(address, "box"))
+        .chain(skips.iter().map(|skip| skip.text(address)));
+    for line in lines {
+        let lower = line.to_lowercase();
+        assert!(
+            !lower.contains("host") && !lower.contains("machine"),
+            "{line}"
+        );
+        let middle_dot = char::from_u32(0xB7).unwrap();
+        assert!(!line.contains(middle_dot), "{line}");
+    }
+}
+
+/// Setup runs the published `/usr/local/bin/infraternal` as `up` when it is there, the program
+/// `sudo infraternal up` finds, and its own executable only when it isn't (JL1-UP r13).
+#[test]
+fn setup_runs_the_published_program_as_up() {
+    let folder = std::env::temp_dir().join(format!("up-program-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir(&folder).unwrap();
+    let published = folder.join("infraternal");
+    assert_eq!(
+        super::up_program(&published).unwrap(),
+        std::env::current_exe().unwrap()
+    );
+    std::os::unix::fs::symlink("/usr/local/lib/infraternal/infraternal", &published).unwrap();
+    assert_eq!(super::up_program(&published).unwrap(), published);
+    std::fs::remove_dir_all(&folder).unwrap();
+}

@@ -2641,6 +2641,26 @@ fn install_server(
                 }
                 None => (String::new(), plan),
             };
+            // The server's own computer as a device (#901 G2, D512): only after the
+            // server's install finished, never in a dry run. Under --json the result waits
+            // for it and carries its state; for a person the server's result shows first.
+            #[cfg(all(machine_up, target_os = "linux"))]
+            let device = (!install_args.dry_run).then(|| ServerDevice::new(args, install_args));
+            #[cfg(all(machine_up, target_os = "linux"))]
+            let plan = if install_args.dry_run && install_args.system {
+                format!("{plan}\nWould set up this computer as a device with infraternal up.\n")
+            } else {
+                plan
+            };
+            #[cfg(all(machine_up, target_os = "linux"))]
+            let device = match device {
+                Some(device) if json_output => {
+                    let state = device.set_up();
+                    data["device"] = state.json();
+                    None
+                }
+                other => other,
+            };
             if install_args.dry_run {
                 data["plan"] = json!(plan);
             }
@@ -2675,6 +2695,15 @@ fn install_server(
                 }
             }
             print_result(&result, json_output, false);
+            // A failure in the device's part never fails or undoes the server's install.
+            #[cfg(all(machine_up, target_os = "linux"))]
+            if let Some(device) = device {
+                let state = device.set_up();
+                println!(
+                    "\n{}",
+                    state.text(&device.address, &up::server_device::device_name())
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(error) => report_failure(
@@ -2683,6 +2712,44 @@ fn install_server(
             error.to_string(),
             json_output,
         ),
+    }
+}
+
+/// The last part of `server init`: the server's own computer as a device (#901 G2, D512).
+#[cfg(all(feature = "plugin-server", machine_up, target_os = "linux"))]
+struct ServerDevice {
+    /// `--system`: only a machine-wide server sets up a machine-wide device.
+    system: bool,
+    /// The operator's `--public-origin`, as typed; the device module canonicalises it.
+    public_origin: Option<String>,
+    /// The address a person types into `infraternal up` later.
+    address: String,
+}
+
+#[cfg(all(feature = "plugin-server", machine_up, target_os = "linux"))]
+impl ServerDevice {
+    /// Take what the device needs from the server's arguments. Nothing derived from the
+    /// listener is kept: without `--public-origin` the device is skipped.
+    fn new(args: &ServerArgs, install_args: &InstallArgs) -> Self {
+        let public_origin = args.public_origin.clone();
+        let address = public_origin
+            .as_deref()
+            .and_then(|origin| up::server_device::device_origin(Some(origin)).ok())
+            .unwrap_or_else(|| "<address>".to_owned());
+        Self {
+            system: install_args.system,
+            public_origin,
+            address,
+        }
+    }
+
+    /// Set the device up, or say why not. A per-user server sets up nothing.
+    fn set_up(&self) -> up::server_device::State {
+        use up::server_device::{Skip, State, set_up};
+        if !self.system {
+            return State::Skipped(Skip::PerUser);
+        }
+        set_up(self.public_origin.as_deref())
     }
 }
 

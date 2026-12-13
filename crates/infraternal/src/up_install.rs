@@ -117,6 +117,36 @@ pub(super) fn manual_steps_now(root: &Path, owner: u32) -> io::Result<Option<Str
     manual::manual_steps(root, owner, &recovery, manual::Rerun::Same)
 }
 
+/// What `server init` reads about the install under `root` before it runs `up` (#901 G2,
+/// `server_device`): the install's state, and, only when no journal records an install, the
+/// commands for one `up` didn't make ([`manual::manual_steps`], D545), worked out from that
+/// same read of the journal.
+///
+/// One read serves both, so a journal that can't be read (a directory, a symlink, a file
+/// that isn't root's private regular file) is an error here and never an absent journal
+/// that would make an agent folder look foreign (#901).
+///
+/// It opens the journal, so nothing that holds a [`RecoveryHold`] or the journal's lock may
+/// call it: the read would be refused as `WouldBlock`, and a foreign install would read as a
+/// local error. `server init` runs `up` as a child and holds no lock itself.
+///
+/// # Errors
+/// The install journal or a path can't be read.
+pub(super) fn state_and_manual_steps(
+    root: &Path,
+    owner: u32,
+) -> io::Result<(crate::up_link_helper::InstallState, Option<String>)> {
+    let records = journal::inspect(root, owner)?;
+    let state = state_of(&records);
+    let steps = if state == crate::up_link_helper::InstallState::Absent {
+        // `server init` is run again as it was, so the steps end with the same command.
+        manual::manual_steps(root, owner, &records, manual::Rerun::Same)?
+    } else {
+        None
+    };
+    Ok((state, steps))
+}
+
 /// Print the commands for an install `up` didn't make ([`RecoveryHold::manual_steps`]) to
 /// standard error, where the person reads them, `rerun` saying how to run `up` after. Whether
 /// there was anything to print. Only a join settle's recovery prints them, and it holds the

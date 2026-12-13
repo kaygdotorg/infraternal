@@ -2644,3 +2644,474 @@ fn real_program_rows() {
         other => panic!("UP_PROGRAM_ROW={other}"),
     }
 }
+
+/// What `server init` for the server at `origin` concludes about the device at `root`, read
+/// the way G2 reads it, with the journal owned by this test's account (the real installer
+/// wrote it).
+fn server_init_state(root: &Path, origin: &str) -> Option<super::server_device::State> {
+    let owner = nix::unistd::geteuid().as_raw();
+    super::server_device::settle(&super::server_device::read_facts_owned(
+        root,
+        owner,
+        origin,
+        || true,
+    ))
+}
+
+/// How `server init` reads the end of `up <server> --json` that failed with `failure`: the
+/// result `up`'s `fail_for` prints, rendered as JSON, without the `ok` and `error` fields
+/// that `emit` stamps from the exit code (G2 reads neither on a failure). The process
+/// itself is covered by `tests/up_json_for_server_init.rs`, for the no-terminal result.
+fn server_init_reads(failure: Failure, server: &str) -> super::server_device::Ended {
+    let stdout =
+        crate::cli::output::render_json(&super::failure_result(failure, Some(server))).unwrap();
+    super::server_device::read_end(false, stdout.as_bytes())
+}
+
+/// Astra #901 r10/r12 P2-5, case a, through the production dispatch: `server init` hands a
+/// marked root (this join's own identity left in an agent folder no journal owns) to `up`
+/// instead of calling it foreign; the real `up` recovers before its preflight and ends in
+/// start over; `server init` reads that as start over, and the marker stays, so a re-run does
+/// the same. Then the second command `server init` names, `up --start-over`, retires the
+/// folder and gets past the preflight (the stubbed server check is the next step).
+#[test]
+fn server_init_and_up_take_a_marked_root_to_start_over() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    let join = orphaned(&machine.0);
+    let (listener, server) = quiet_server();
+    assert_eq!(
+        server_init_state(&machine.0, &server),
+        None,
+        "server init must run up"
+    );
+    let failure = up_without_contact_at(&listener, &server).unwrap_err();
+    assert_eq!(
+        failure,
+        Failure::Link(crate::up_link::LinkRefusal::StartOver)
+    );
+    assert_eq!(
+        server_init_reads(failure, &server),
+        super::server_device::Ended::StartOver
+    );
+    assert!(join.join("settling").exists());
+    assert_eq!(
+        server_init_state(&machine.0, &server),
+        None,
+        "a re-run runs up again"
+    );
+    // The second command needs proof the old service has stopped (Astra r13 P1).
+    machine.service_stopped();
+    TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
+    assert_eq!(
+        up_with_flags(&listener, &server, starting_over()),
+        Err(Failure::Unreachable),
+        "start over stopped before the server check"
+    );
+    assert!(!machine.0.join("var/lib/infraternal/agent").exists());
+    assert!(root_only(&join.join("retired-1/agent")));
+    assert!(join.join("retired-1/agent/node-identity").exists());
+    // As root, the ordinary runs ask no one; `--start-over` hands its join to the root helper
+    // once, as `up` always does for it (`up_with_flags` puts that helper in `sudo`'s place).
+    let runs = machine.sudo_runs();
+    assert_eq!(runs.lines().count(), 1, "{runs}");
+    assert!(runs.contains("__up-system"), "{runs}");
+}
+
+/// Astra #901 r10 P2-5, case b, through the production dispatch: a committed install (written
+/// by the real installer) whose settle marker was left behind. `server init` hands it to
+/// `up`; the real `up` ends calmly with success, not the existing-install refusal; and
+/// `server init` then reads the device as joined.
+#[test]
+fn server_init_and_up_take_a_committed_leftover_marker_to_joined() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    let (listener, server) = quiet_server();
+    super::install::committed_install(&machine.0, Some(&server));
+    fs::create_dir_all(machine.0.join("var/lib/infraternal/agent/node-identity")).unwrap();
+    let join = leftover_marker(&machine.0);
+    assert_eq!(
+        server_init_state(&machine.0, &server),
+        None,
+        "server init must run up"
+    );
+    assert_eq!(up_without_contact_at(&listener, &server), Ok(()));
+    assert!(!join.exists(), "the leftover marker stayed");
+    assert_eq!(
+        server_init_state(&machine.0, &server),
+        Some(super::server_device::State::Joined)
+    );
+    assert_eq!(machine.sudo_runs(), "");
+}
+
+/// Astra #901 r12 P2-3, G2 side: a committed install is joined only to the server its
+/// enrollment names, read through `up`'s own reader. Another server's enrollment is
+/// `other_server` and no enrollment is unhealthy, never joined.
+#[test]
+fn server_init_says_joined_only_for_the_enrolled_server() {
+    let here = "https://server.example.org";
+    let cases = [
+        (Some(here), super::server_device::State::Joined),
+        // The roster's canonical form drops a trailing dot, on both sides (Astra r13).
+        (
+            Some("https://Server.example.org.:443"),
+            super::server_device::State::Joined,
+        ),
+        (
+            Some("https://other.example.org"),
+            super::server_device::State::OtherServer,
+        ),
+        (None, super::server_device::State::Unhealthy),
+    ];
+    for (enrolled, expected) in cases {
+        let machine = Substitute::new(true);
+        super::install::committed_install(&machine.0, enrolled);
+        fs::create_dir_all(machine.0.join("var/lib/infraternal/agent/node-identity")).unwrap();
+        assert_eq!(
+            server_init_state(&machine.0, here),
+            Some(expected),
+            "{enrolled:?}"
+        );
+    }
+}
+
+/// The commands `server init` prints above its foreign line, and the line itself: `up`'s own
+/// commands for what is there now, so the two never disagree, then `up` with no flag (D545).
+/// Returns the commands' text.
+fn printed_foreign_steps(root: &Path, server: &str) -> String {
+    let steps = super::install::manual_steps_now(root, nix::unistd::geteuid().as_raw())
+        .unwrap()
+        .expect("setup prints up's commands above its foreign line");
+    let line = super::server_device::State::Foreign.text(server, "box");
+    assert!(
+        line.ends_with(&format!("then run sudo infraternal up {server}.")),
+        "{line}"
+    );
+    assert!(!line.contains("--"), "{line}");
+    steps
+}
+
+/// Astra #901 r12 P2-5 and r13 P2, D545, through the production dispatch: a marked root whose
+/// agent folder this join didn't make goes from `server init` to `up`, whose root recovery
+/// refuses, moves nothing and prints its commands, even with `--start-over`; `server init`
+/// reads that as foreign, whose line says to run those commands, then `up`. Run as printed,
+/// they move the folder, whole, into a root-only kept folder.
+#[test]
+fn server_init_and_up_take_a_foreign_agent_folder_through_the_printed_steps() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    let join = marked(&machine.0);
+    let (listener, server) = quiet_server();
+    assert_eq!(server_init_state(&machine.0, &server), None);
+    machine.service_stopped();
+    for flags in [super::LinkFlags::default(), starting_over()] {
+        let failure = up_with_flags(&listener, &server, flags).unwrap_err();
+        assert_eq!(
+            failure,
+            Failure::Link(crate::up_link::LinkRefusal::ForeignAgentFolder)
+        );
+        assert_eq!(
+            server_init_reads(failure, &server),
+            super::server_device::Ended::ForeignAgent
+        );
+    }
+    let agent = machine.0.join("var/lib/infraternal/agent");
+    assert!(agent.join("node-identity").exists());
+    assert!(join.join("settling").exists());
+    let steps = printed_foreign_steps(&machine.0, &server);
+    assert!(steps.contains(&agent.display().to_string()), "{steps}");
+    follow_manual_steps(&machine.0);
+    assert!(!agent.exists());
+    let kept = kept_folder(&machine.0);
+    assert!(root_only(&kept));
+    assert!(
+        kept.join("var/lib/infraternal/agent/node-identity")
+            .exists()
+    );
+    assert_eq!(machine.sudo_runs(), "");
+}
+
+/// Orch on JL1-UP r11, D545: what another install left with no marker and no journal, `up`'s
+/// own unit included, is foreign to `server init`, which prints `up`'s commands for it and
+/// then `up`. Run exactly as printed, the commands move the folder and the service files into
+/// a root-only kept folder, setup then hands the computer to `up`, and that `up` goes on
+/// past the preflight.
+#[test]
+fn server_init_and_up_take_an_unmarked_foreign_install_through_the_printed_steps() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    installed(&machine.0);
+    let agent = machine.0.join("var/lib/infraternal/agent");
+    fs::create_dir(agent.join("node-identity")).unwrap();
+    let files = unrecorded_service_files(&machine.0);
+    let (listener, server) = quiet_server();
+    assert_eq!(
+        server_init_state(&machine.0, &server),
+        Some(super::server_device::State::Foreign)
+    );
+    let steps = printed_foreign_steps(&machine.0, &server);
+    assert!(
+        steps.contains("sudo systemctl stop infraternal-agent.service"),
+        "{steps}"
+    );
+    machine.service_stopped();
+    follow_manual_steps(&machine.0);
+    assert_eq!(
+        server_init_state(&machine.0, &server),
+        None,
+        "setup runs up"
+    );
+    TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
+    assert_eq!(
+        up_without_contact_at(&listener, &server),
+        Err(Failure::Unreachable),
+        "the preflight still refused"
+    );
+    TEST_SERVER_CHECK.set(None);
+    assert!(!agent.exists());
+    assert!(
+        files[..2]
+            .iter()
+            .all(|file| fs::symlink_metadata(file).is_err())
+    );
+    let kept = kept_folder(&machine.0);
+    assert!(root_only(&kept));
+    assert!(
+        kept.join("var/lib/infraternal/agent/node-identity")
+            .exists()
+    );
+}
+
+/// Orch on JL1-UP r12, D545: an /etc unit `up` didn't write is foreign like the rest; `up`'s
+/// commands name it with everything else, and `server init` prints them. Run as printed, they
+/// keep its bytes unchanged in the kept folder, and `up` goes on.
+#[test]
+fn server_init_and_up_take_a_foreign_unit_through_the_printed_steps() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    installed(&machine.0);
+    let agent = machine.0.join("var/lib/infraternal/agent");
+    fs::create_dir(agent.join("node-identity")).unwrap();
+    let files = unrecorded_service_files(&machine.0);
+    let theirs = "[Service]\nExecStart=/opt/other/agent\n";
+    fs::write(&files[0], theirs).unwrap();
+    let (listener, server) = quiet_server();
+    assert_eq!(
+        server_init_state(&machine.0, &server),
+        Some(super::server_device::State::Foreign)
+    );
+    let steps = printed_foreign_steps(&machine.0, &server);
+    assert!(steps.contains(&files[0].display().to_string()), "{steps}");
+    machine.service_stopped();
+    follow_manual_steps(&machine.0);
+    assert_eq!(server_init_state(&machine.0, &server), None);
+    TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
+    assert_eq!(
+        up_without_contact_at(&listener, &server),
+        Err(Failure::Unreachable),
+        "the preflight still refused"
+    );
+    TEST_SERVER_CHECK.set(None);
+    let kept = kept_folder(&machine.0);
+    assert_eq!(
+        fs::read_to_string(kept.join("etc/systemd/system/infraternal-agent.service")).unwrap(),
+        theirs
+    );
+}
+
+/// Orch on JL1-UP r12 and r13, D545: a drop-in for the agent's unit makes the install foreign
+/// and is moved by `up`'s commands with it. A drop-in for every service (`service.d`) that only
+/// sets `TimeoutStopFailureMode`, as some distributions ship, is never named or moved: the
+/// commands leave it where it is and `up` goes on. (Under a scratch root `up` reads the files
+/// only; what the service manager itself would run is asked on a real root, in slice a's
+/// device rows.)
+#[test]
+fn server_init_moves_a_drop_in_and_leaves_a_shared_one() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    installed(&machine.0);
+    let agent = machine.0.join("var/lib/infraternal/agent");
+    fs::create_dir(agent.join("node-identity")).unwrap();
+    unrecorded_service_files(&machine.0);
+    let drop_in = machine
+        .0
+        .join("etc/systemd/system/infraternal-agent.service.d");
+    folders(&drop_in);
+    fs::write(
+        drop_in.join("override.conf"),
+        "[Service]\nExecStart=\nExecStart=/opt/other/agent\n",
+    )
+    .unwrap();
+    let every_service = machine.0.join("etc/systemd/system/service.d");
+    folders(&every_service);
+    let shared = every_service.join("10-timeout-abort.conf");
+    fs::write(&shared, "[Service]\nTimeoutStopFailureMode=abort\n").unwrap();
+    let (listener, server) = quiet_server();
+    assert_eq!(
+        server_init_state(&machine.0, &server),
+        Some(super::server_device::State::Foreign)
+    );
+    let steps = printed_foreign_steps(&machine.0, &server);
+    assert!(steps.contains(&drop_in.display().to_string()), "{steps}");
+    assert!(!steps.contains("service.d/"), "{steps}");
+    assert!(
+        !steps.contains(&every_service.display().to_string()),
+        "{steps}"
+    );
+    machine.service_stopped();
+    follow_manual_steps(&machine.0);
+    assert_eq!(server_init_state(&machine.0, &server), None);
+    TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
+    assert_eq!(
+        up_without_contact_at(&listener, &server),
+        Err(Failure::Unreachable),
+        "the preflight still refused"
+    );
+    TEST_SERVER_CHECK.set(None);
+    let kept = kept_folder(&machine.0);
+    assert!(
+        kept.join("etc/systemd/system/infraternal-agent.service.d/override.conf")
+            .exists()
+    );
+    assert!(
+        shared.exists(),
+        "a drop-in for every service is never moved"
+    );
+}
+
+/// Astra #901 r16 P1-3, D545: a drop-in for the agent's unit with no unit file beside it is
+/// foreign on its own. `server init` prints `up`'s command for it, never "run up" alone (which
+/// would only refuse again); run as printed, it is kept and `up` goes on.
+#[test]
+fn server_init_and_up_take_a_lone_drop_in_through_the_printed_steps() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    let drop_in = machine
+        .0
+        .join("etc/systemd/system/infraternal-agent.service.d");
+    folders(&drop_in);
+    fs::write(drop_in.join("override.conf"), "[Service]\nUser=nobody\n").unwrap();
+    // Every system has /var/lib; the printed commands make the kept folder inside it.
+    folders(&machine.0.join("var/lib"));
+    let (listener, server) = quiet_server();
+    assert_eq!(
+        server_init_state(&machine.0, &server),
+        Some(super::server_device::State::Foreign)
+    );
+    machine.service_stopped();
+    assert_eq!(
+        up_without_contact_at(&listener, &server),
+        Err(Failure::InstallConflict)
+    );
+    let steps = printed_foreign_steps(&machine.0, &server);
+    assert!(steps.contains(&drop_in.display().to_string()), "{steps}");
+    follow_manual_steps(&machine.0);
+    assert_eq!(server_init_state(&machine.0, &server), None);
+    TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
+    assert_eq!(
+        up_without_contact_at(&listener, &server),
+        Err(Failure::Unreachable),
+        "the preflight still refused"
+    );
+    TEST_SERVER_CHECK.set(None);
+    assert!(
+        kept_folder(&machine.0)
+            .join("etc/systemd/system/infraternal-agent.service.d/override.conf")
+            .exists()
+    );
+}
+
+/// Orch on JL1-UP r11 and r13c: an agent unit a package put in /usr/lib is the package's.
+/// With nothing for `up`'s commands to move, `server init` names it with no command, `up`
+/// refuses it, and once the package's tool has removed it `server init` hands the computer to
+/// `up`, which goes past the preflight.
+#[test]
+fn server_init_and_up_leave_a_packaged_agent_to_its_tool() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    let units = machine.0.join("usr/lib/systemd/system");
+    folders(&units);
+    let packaged = units.join("infraternal-agent.service");
+    fs::write(
+        &packaged,
+        "[Service]\nExecStart=/usr/bin/infraternal agent run\n",
+    )
+    .unwrap();
+    let (listener, server) = quiet_server();
+    let state = super::server_device::State::PackagedAgent;
+    assert_eq!(server_init_state(&machine.0, &server), Some(state));
+    super::install::assert_no_command(&state.text(&server, "box"));
+    machine.service_stopped();
+    assert_eq!(
+        up_without_contact_at(&listener, &server),
+        Err(Failure::InstallConflict)
+    );
+    assert!(packaged.exists());
+    // The package's tool removes its unit; then the printed command runs.
+    fs::remove_file(&packaged).unwrap();
+    assert_eq!(server_init_state(&machine.0, &server), None);
+    TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
+    assert_eq!(
+        up_with_flags(&listener, &server, super::LinkFlags::default()),
+        Err(Failure::Unreachable),
+        "the preflight still refused"
+    );
+}
+
+/// Orch + JL1-UP on r13e, G2 side: on the computer a system server runs on, the server's data
+/// sits in the shared base and `/usr/local/bin/infraternal` is its published CLI, a root link
+/// to a proven `RELEASE_CLI_IMAGE`. `server init` sees nothing foreign there and hands the
+/// computer to `up`; `up` prints no command, gets past its preflight (the stubbed server check
+/// is the next step) and leaves the link exactly as it was.
+#[test]
+fn server_init_and_up_keep_the_servers_published_command() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    let base = machine.0.join("var/lib/infraternal");
+    folders(&base);
+    // A system server's shared base is 0711 (docs/operations/deploy.md); `up` never repairs it.
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o711)).unwrap();
+    fs::create_dir(base.join("server")).unwrap();
+    fs::set_permissions(base.join("server"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(base.join("host-firewall-server.json"), b"{}").unwrap();
+    fs::set_permissions(
+        base.join("host-firewall-server.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    folders(&machine.0.join("usr/local/bin"));
+    super::install::place_release_image(&machine.0);
+    let local = machine.0.join("usr/local/bin/infraternal");
+    std::os::unix::fs::symlink(super::RELEASE_CLI_IMAGE, &local).unwrap();
+    let before = fs::symlink_metadata(&local).unwrap();
+    machine.service_stopped();
+    let (listener, server) = quiet_server();
+    assert_eq!(server_init_state(&machine.0, &server), None);
+    assert_eq!(
+        super::install::manual_steps_now(&machine.0, nix::unistd::geteuid().as_raw()).unwrap(),
+        None
+    );
+    TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
+    assert_eq!(
+        up_without_contact_at(&listener, &server),
+        Err(Failure::Unreachable),
+        "the preflight refused the server's command or base"
+    );
+    TEST_SERVER_CHECK.set(None);
+    let after = fs::symlink_metadata(&local).unwrap();
+    assert_eq!(
+        fs::read_link(&local).unwrap(),
+        Path::new(super::RELEASE_CLI_IMAGE)
+    );
+    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+    assert!(base.join("server").is_dir());
+}
