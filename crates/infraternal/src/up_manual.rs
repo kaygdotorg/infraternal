@@ -26,8 +26,7 @@
 //! `host-firewall-server.json`).
 
 use super::{
-    BASE_DATA, PATH_BINARY, SERVICE_BINARY, SERVICE_NAME, existing, journal, owns_recovery_path,
-    remaining,
+    BASE_DATA, PATH_BINARY, SERVICE_NAME, existing, journal, owns_recovery_path, remaining,
 };
 use std::{fs, io, os::unix::fs::MetadataExt, path::Path};
 
@@ -71,12 +70,11 @@ pub(in crate::up) fn foreign_paths(
             paths.push(relative.to_owned());
         }
     }
-    // The command on the PATH, unless it is `up`'s own link to the installed program.
+    // The command on the PATH, unless it is one `up` keeps (its own link, or a server's
+    // published CLI; `known_path_link`).
     let local = PATH_BINARY.trim_start_matches('/');
     if let Some(metadata) = remaining(&root.join(local), recovery)?
-        && !(metadata.file_type().is_symlink()
-            && metadata.uid() == owner
-            && fs::read_link(root.join(local))? == Path::new(SERVICE_BINARY))
+        && !super::known_path_link(&root.join(local), &metadata, owner)?
     {
         paths.push(local.to_owned());
     }
@@ -329,8 +327,25 @@ mod tests {
         let local = root.join("usr/local/bin/infraternal");
         let owner = nix::unistd::geteuid().as_raw();
         let none = super::journal::Snapshot::default();
-        std::os::unix::fs::symlink(super::SERVICE_BINARY, &local).unwrap();
-        assert_eq!(super::manual_steps(&root, owner, &none).unwrap(), None);
+        // up's own link and a server's published CLI are kept; any other target is named.
+        for kept in [
+            super::super::super::SERVICE_BINARY,
+            super::super::super::RELEASE_CLI_IMAGE,
+        ] {
+            std::os::unix::fs::symlink(kept, &local).unwrap();
+            assert_eq!(
+                super::manual_steps(&root, owner, &none).unwrap(),
+                None,
+                "{kept}"
+            );
+            fs::remove_file(&local).unwrap();
+        }
+        std::os::unix::fs::symlink("/usr/local/lib/infraternal/other", &local).unwrap();
+        assert!(
+            super::foreign_paths(&root, owner, &none)
+                .unwrap()
+                .contains(&"usr/local/bin/infraternal".to_owned())
+        );
         fs::remove_file(&local).unwrap();
         fs::write(&local, "#!/bin/sh\n").unwrap();
         let r = root.display();

@@ -181,6 +181,11 @@ const SERVICE_DATA: &str = "/var/lib/infraternal/agent";
 #[cfg(target_os = "macos")]
 use macos::{SERVICE_DATA, SERVICE_NAME};
 const PATH_BINARY: &str = "/usr/local/bin/infraternal";
+/// The CLI image a system server install publishes and links from [`PATH_BINARY`]
+/// (`infraternal_plugin_release::cli_link`, D532 server device): on a server device the command
+/// on the PATH is the server's, and `up` keeps it as it is (orch + JU5 on r13d).
+#[cfg(target_os = "linux")]
+const RELEASE_CLI_IMAGE: &str = "/usr/local/lib/infraternal/infraternal";
 /// The image this process is running. Root installs this, never the file the
 /// invoking user's path names: that file may be the user's to replace between
 /// sudo starting the helper and the copy (#263, J134 P3-4).
@@ -3288,6 +3293,43 @@ mod tests {
             "installed binary is not the running test binary"
         );
         assert_eq!(super::RUNNING_IMAGE, "/proc/self/exe");
+    }
+
+    /// On a server device the command on the PATH is the server's published CLI (a root link
+    /// to [`RELEASE_CLI_IMAGE`]): the install goes on and leaves that link as it is (orch +
+    /// JU5 on r13d).
+    #[test]
+    fn system_install_keeps_a_servers_published_command() {
+        let temporary = TemporaryDirectory::new();
+        let source = temporary.0.join("running-infraternal");
+        let systemctl = temporary.0.join("systemctl");
+        fs::write(&source, b"running version bytes").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::write(
+            &systemctl,
+            "#!/bin/sh\n[ \"$1\" != is-active ] || echo active\n",
+            0o755,
+        );
+        let bin_dir = temporary.0.join("usr/local/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let link = bin_dir.join("infraternal");
+        std::os::unix::fs::symlink(super::RELEASE_CLI_IMAGE, &link).unwrap();
+
+        install_system_service(
+            &temporary.0,
+            &source,
+            &systemctl,
+            nix::unistd::geteuid().as_raw(),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            Path::new(super::RELEASE_CLI_IMAGE)
+        );
+        assert_eq!(
+            fs::read(temporary.0.join("var/lib/infraternal/bin/infraternal")).unwrap(),
+            b"running version bytes"
+        );
     }
 
     #[test]

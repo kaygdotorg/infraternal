@@ -471,9 +471,7 @@ fn check_preflight(
     }
     let link = root.join(PATH_BINARY.trim_start_matches('/'));
     if let Some(metadata) = remaining(&link, recovery)?
-        && (!metadata.file_type().is_symlink()
-            || metadata.uid() != owner
-            || fs::read_link(&link)? != Path::new(SERVICE_BINARY))
+        && !known_path_link(&link, &metadata, owner)?
     {
         return Err(refused(
             "A different /usr/local/bin/infraternal already exists. Keep using it or move it aside yourself before retrying infraternal up.",
@@ -495,6 +493,28 @@ fn check_preflight(
         }
     }
     Ok(())
+}
+
+/// Whether `link`, the command on the PATH (`metadata` from lstat, never followed), is one
+/// `up` keeps as it is: a symlink the installing owner (root) owns whose target is exactly
+/// [`SERVICE_BINARY`] (`up`'s own link) or [`RELEASE_CLI_IMAGE`] (the one a system server
+/// install publishes, orch + JU5 on r13d). Anything else, a file, another owner or another
+/// or relative target, is an install `up` didn't make (`manual`, D545). The one rule the
+/// preflight, the printed commands and the install all use. The target itself is proven
+/// when it runs, by the program check `up` makes before asking sudo.
+///
+/// # Errors
+/// The link can't be read.
+pub(super) fn known_path_link(
+    link: &Path,
+    metadata: &fs::Metadata,
+    owner: u32,
+) -> io::Result<bool> {
+    if !metadata.file_type().is_symlink() || metadata.uid() != owner {
+        return Ok(false);
+    }
+    let target = fs::read_link(link)?;
+    Ok(target == Path::new(SERVICE_BINARY) || target == Path::new(super::RELEASE_CLI_IMAGE))
 }
 
 /// Allow a shared base with protected server state and its separate firewall policy.
@@ -1258,11 +1278,9 @@ impl Install {
         if existing(&path)?.is_none() {
             self.link(Path::new(SERVICE_BINARY), &path)?;
         } else {
+            // `up`'s own link, or a server's published CLI, which stays as it is.
             let metadata = fs::symlink_metadata(&path)?;
-            if !metadata.file_type().is_symlink()
-                || metadata.uid() != self.owner
-                || fs::read_link(&path)? != Path::new(SERVICE_BINARY)
-            {
+            if !known_path_link(&path, &metadata, self.owner)? {
                 return Err(refused(
                     "The CLI pathname changed during installation. Inspect it before retrying infraternal up.",
                 ));

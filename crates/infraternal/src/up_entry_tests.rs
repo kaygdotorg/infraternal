@@ -751,6 +751,37 @@ fn a_command_on_the_path_up_didnt_link_moves_aside_by_its_commands() {
     assert!(kept.join("usr/local/bin/infraternal").exists());
 }
 
+/// Orch + JU5 on r13d: on a server device `/usr/local/bin/infraternal` is the server's
+/// published CLI, a root link to `RELEASE_CLI_IMAGE`. `up` neither refuses nor moves it: no
+/// commands are printed and the preflight passes.
+#[test]
+fn a_servers_published_command_is_kept() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    folders(&machine.0.join("var/lib"));
+    folders(&machine.0.join("usr/local/bin"));
+    let local = machine.0.join("usr/local/bin/infraternal");
+    std::os::unix::fs::symlink(super::RELEASE_CLI_IMAGE, &local).unwrap();
+    machine.service_stopped();
+    assert_eq!(
+        super::install::manual_steps_now(&machine.0, nix::unistd::geteuid().as_raw()).unwrap(),
+        None
+    );
+    let (listener, server) = quiet_server();
+    TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
+    assert_eq!(
+        up_without_contact_at(&listener, &server),
+        Err(Failure::Unreachable),
+        "the preflight refused the server's command"
+    );
+    TEST_SERVER_CHECK.set(None);
+    assert_eq!(
+        fs::read_link(&local).unwrap(),
+        Path::new(super::RELEASE_CLI_IMAGE)
+    );
+}
+
 /// Astra #901 r13 P1: a set aside checks the agent folder itself first. One that others may
 /// change, or a link in its place, is refused, and nothing moves.
 #[test]
