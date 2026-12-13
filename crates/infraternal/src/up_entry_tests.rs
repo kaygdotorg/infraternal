@@ -1254,7 +1254,7 @@ fn a_program_another_account_can_change_is_not_run_as_root() {
 fn the_helper_stops_when_it_is_not_the_program_up_ran() {
     let machine = Substitute::new(true);
     let join = marked(&machine.0);
-    let mut frame = super::image_frame().unwrap().to_vec();
+    let mut frame = super::image_frame().unwrap();
     let last = frame.len() - 1;
     frame[last] ^= 1;
     frame.extend_from_slice(b"UPSETTL\x01");

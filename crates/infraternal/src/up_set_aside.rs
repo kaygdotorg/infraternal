@@ -612,28 +612,27 @@ pub(in crate::up) fn set_aside(
         None => None,
     };
     let local_bin = walk(&root_folder, LOCAL_BIN, owner)?;
-    let base = match walk(&root_folder, BASE, owner)? {
-        Some(base) => base,
-        None => {
-            // Only install files outside the data folder are left (Astra #901 r15 P2-4). They
-            // are checked first; then the data folder is made, as an install makes it, to
-            // hold the pending join they are set aside into.
-            let outside = outside_entries(
-                root,
-                units.as_ref(),
-                wants.as_ref(),
-                local_bin.as_ref(),
-                owner,
-                systemctl,
-            )?;
-            if outside.is_empty() {
-                return Ok(None);
-            }
-            if !with_files {
-                return Err(Refused::Installed);
-            }
-            make_base(&root_folder, owner)?
+    let base = if let Some(base) = walk(&root_folder, BASE, owner)? {
+        base
+    } else {
+        // Only install files outside the data folder are left (Astra #901 r15 P2-4). They
+        // are checked first; then the data folder is made, as an install makes it, to
+        // hold the pending join they are set aside into.
+        let outside = outside_entries(
+            root,
+            units.as_ref(),
+            wants.as_ref(),
+            local_bin.as_ref(),
+            owner,
+            systemctl,
+        )?;
+        if outside.is_empty() {
+            return Ok(None);
         }
+        if !with_files {
+            return Err(Refused::Installed);
+        }
+        make_base(&root_folder, owner)?
     };
     let join =
         open_join(&base, JOIN, owner, true)?.ok_or_else(|| untrusted(&base.path.join(JOIN)))?;
