@@ -938,6 +938,8 @@ struct BusyHost {
     refused: u64,
     /// Answers the server stopped waiting for.
     dropped: u64,
+    /// The changes it started to verify, by generation, in order.
+    taken: Vec<u64>,
 }
 
 impl BusyHost {
@@ -1010,6 +1012,7 @@ fn busy_host(
             Some(generation) if generation == state.at + 1 => {
                 let done = now + slow;
                 state.working = Some((generation, done));
+                state.taken.push(generation);
                 let host = Arc::clone(&host);
                 Box::pin(async move {
                     let mut pending = Pending(Some(Arc::clone(&host)));
@@ -1184,4 +1187,20 @@ async fn a_forgotten_host_is_not_caught_up_any_further() {
         "a forgotten host was caught up further"
     );
     assert!(follower.is_finished(), "the follower outlived its host");
+}
+
+/// A change the host asks for just as the minute bound cuts the exchange, fetched but not yet
+/// sent, is sent by the continuation. At 9.9 s per change the host asks for change 8 at
+/// 59.4 s, and a call no longer fits. Before, that ask already raised the continuation's floor,
+/// so when the host asked for change 8 again it read as no progress and the revocation
+/// committed last was never sent.
+#[tokio::test(start_paused = true)]
+async fn a_change_asked_for_as_the_bound_cuts_is_sent_by_the_continuation() {
+    let host = follow_a_busy_host(62, Duration::from_millis(9_900)).await;
+    assert_eq!(
+        host.taken,
+        [2, 3, 4, 5, 6, 7, 8],
+        "each change once, up to the revocation"
+    );
+    assert_eq!(host.at, 8, "the revocation was never sent");
 }

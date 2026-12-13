@@ -1664,7 +1664,7 @@ pub(crate) async fn roster_call(
 
 /// Catch `host` up through as many exchanges as it needs, while it keeps moving forward or
 /// is only busy (#801 L1 d). [`CatchUp`] decides after each exchange, and each exchange after
-/// the first starts from the newest change the host asked for ([`CatchUp::floor`]).
+/// the first starts from the newest change the host was sent ([`CatchUp::floor`]).
 ///
 /// `entry` is the follower's registry entry for the host ([`follow_roster`]): its turn
 /// ([`crate::auth::RosterFeed::host_turn`]) is taken for each exchange and released between
@@ -1729,23 +1729,28 @@ pub(crate) enum Resume {
 /// The state one catch-up keeps across its exchanges with one host (#801 L1 d).
 #[derive(Debug, Default)]
 pub(crate) struct CatchUp {
-    /// The newest change the host asked for in any exchange so far, its high-water mark: it
-    /// moved forward when an exchange asks past it.
-    asked: Option<u64>,
+    /// The newest `after` whose change the host was sent in any exchange so far, its
+    /// high-water mark: it moved forward when an exchange sends past it.
+    sent: Option<u64>,
     /// Waits for a busy host since it last moved forward ([`ROSTER_BUSY_WAITS`]).
     waits: u32,
 }
 
 impl CatchUp {
-    /// Where the next exchange starts: the host must ask past the newest change it already
-    /// asked for, or the exchange ends at its first answer.
+    /// Where the next exchange starts: the host must ask past the newest `after` whose change
+    /// it was already sent, or the exchange ends at its first answer.
     ///
     /// Without it each exchange started over, so a host that asked for the same growing prefix
     /// again every minute looked like one still moving, and the chain never ended. With it, a
     /// continuation always needs progress past every earlier exchange, so the chain is at most
     /// one exchange per change up to the offered head.
+    ///
+    /// The floor counts what was sent, not what was asked for: an exchange the bound cuts
+    /// right after the host asked for a change, before that change went out, leaves the host
+    /// asking for it again, and the continuation must send it. A floor on the ask refused that
+    /// repeat and the change (a revocation committed last) was never delivered.
     pub(crate) fn floor(&self) -> Option<u64> {
-        self.asked
+        self.sent
     }
 
     /// Decide what follows `exchange`.
@@ -1756,8 +1761,8 @@ impl CatchUp {
     /// [`ROSTER_SYNC_CALL`] and try again. Before, the busy refusal read as a stall and the host
     /// waited for the next commit, which may never come, with a revocation unread.
     pub(crate) fn next(&mut self, exchange: &Exchange) -> Resume {
-        if exchange.asked > self.asked {
-            self.asked = exchange.asked;
+        if exchange.sent > self.sent {
+            self.sent = exchange.sent;
             self.waits = 0;
         }
         // Started from the floor, an exchange is only moving if the host asked past it.
@@ -1888,8 +1893,8 @@ pub(crate) async fn admit_embedded_genesis(
 }
 
 /// Offer `host` the part of the chain it may read, and catch it up to that head (#801 L1 d).
-/// `floor` is the newest change the host asked for in an earlier exchange of the same
-/// catch-up ([`CatchUp::floor`]), or `None` for a first exchange.
+/// `floor` is the newest `after` whose change the host was sent in an earlier exchange of the
+/// same catch-up ([`CatchUp::floor`]), or `None` for a first exchange.
 ///
 /// The rule is [`crate::auth::RosterFeed::head_for_host`]: a live member is offered the
 /// keeper's head; a removed host the head its own removal produced, so it can verify its
@@ -1939,8 +1944,10 @@ pub(crate) struct Exchange {
     /// still taking changes. The follower then runs another exchange at once instead of
     /// waiting for the next commit ([`follow_roster`]).
     pub(crate) cut_while_moving: bool,
-    /// The newest change the host asked for (its `after`), if it asked for any.
-    pub(crate) asked: Option<u64>,
+    /// The newest `after` whose change was sent to the host (the floor it started from, if no
+    /// change went out in this exchange). A change fetched for the host's last ask but cut by a
+    /// bound before it was sent does not count.
+    pub(crate) sent: Option<u64>,
     /// The last call ran past [`ROSTER_SYNC_CALL`] and the server stopped waiting for it. The
     /// host may still be working on it ([`CatchUp::next`]).
     pub(crate) cancelled: bool,
@@ -1973,7 +1980,8 @@ where
 }
 
 /// [`sync_roster_position`] for a later exchange of one catch-up: the host must ask past
-/// `floor`, the newest change it asked for before ([`CatchUp::floor`]), from its first answer.
+/// `floor`, the newest `after` whose change it was sent before ([`CatchUp::floor`]), from its
+/// first answer.
 async fn exchange_from<F, Fut>(
     feed: &crate::auth::RosterFeed,
     head: infraternal_roster::HeadTuple,
@@ -1991,18 +1999,20 @@ where
     let deadline = tokio::time::Instant::now() + ROSTER_CATCH_UP;
     let mut change: Option<Vec<u8>> = None;
     let mut last_after: Option<u64> = floor;
+    // The `after` of the newest change that actually went out: what a continuation starts from.
+    let mut sent: Option<u64> = floor;
     let mut calls = 0;
     // Set once the host took a change in this exchange: it asked for one past an earlier ask.
     let mut moving = false;
-    let ended = |calls, cut_while_moving, asked| Exchange {
+    let ended = |calls, cut_while_moving, sent| Exchange {
         calls,
         cut_while_moving,
-        asked,
+        sent,
         ..Exchange::default()
     };
     loop {
         if calls == ROSTER_SYNC_STEPS || tokio::time::Instant::now() + ROSTER_SYNC_CALL > deadline {
-            return ended(calls, moving, last_after);
+            return ended(calls, moving, sent);
         }
         let mut input = serde_json::json!({
             "head": head,
@@ -2014,19 +2024,22 @@ where
         let Ok(input) = serde_json::to_vec(&input) else {
             break;
         };
+        if change.is_some() {
+            sent = last_after;
+        }
         calls += 1;
         let reply = match tokio::time::timeout(ROSTER_SYNC_CALL, call(input)).await {
             Ok(Some(reply)) => reply,
             Ok(None) => {
                 return Exchange {
                     refused: true,
-                    ..ended(calls, false, last_after)
+                    ..ended(calls, false, sent)
                 };
             }
             Err(_) => {
                 return Exchange {
                     cancelled: true,
-                    ..ended(calls, false, last_after)
+                    ..ended(calls, false, sent)
                 };
             }
         };
@@ -2037,7 +2050,7 @@ where
             return Exchange {
                 calls,
                 reply: Some(reply),
-                asked: last_after,
+                sent,
                 ..Exchange::default()
             };
         };
@@ -2056,13 +2069,13 @@ where
         last_after = Some(after);
         change = match tokio::time::timeout_at(deadline, feed.change_after(after)).await {
             Ok(change) => change,
-            Err(_) => return ended(calls, moving, last_after),
+            Err(_) => return ended(calls, moving, sent),
         };
         if change.is_none() {
             break;
         }
     }
-    ended(calls, false, last_after)
+    ended(calls, false, sent)
 }
 
 /// Tell connected infraternal agents where the server lives after a move starts or ends (D478,
