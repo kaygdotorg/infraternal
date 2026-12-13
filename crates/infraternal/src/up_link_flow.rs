@@ -31,7 +31,7 @@ use zeroize::Zeroizing;
 
 use super::{Failure, JoinRefusalReason, LinkFlags, Machine, SERVICE_DATA};
 use crate::up_link_helper::{
-    self as pipe, InstallState, JOIN_DATA, Recovered, Served, Started, recover, serve,
+    self as pipe, InstallState, JOIN_DATA, Recovered, SETTLING, Served, Started, recover, serve,
     write_started,
 };
 use crate::up_link_wait::{LinkServer, WireFailure};
@@ -226,7 +226,19 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
     // A settle a crash or a failed undo left behind is reconciled before anything else, so a
     // half-finished install is never taken for a joined device and `--start-over` never
     // discards keys this could recover (Astra #901 r7; `up_link_helper::recover`).
-    let install = super::install::install_state(&machine.root, machine.owner).map_err(|error| {
+    // With a marker, the install journal stays locked while the settle is recovered, and a
+    // service the unfinished install left running is stopped first (Astra #901 r8).
+    let marked = std::fs::symlink_metadata(Path::new(JOIN_DATA).join(SETTLING)).is_ok();
+    let (hold, install) = if marked {
+        let systemctl = machine
+            .tool(&machine.systemctl, Failure::NoSystemd)
+            .map_err(|failure| tell(&mut output, failure))?;
+        super::install::hold_for_recovery(&machine.root, machine.owner, &systemctl)
+            .map(|(hold, install)| (Some(hold), install))
+    } else {
+        super::install::install_state(&machine.root, machine.owner).map(|install| (None, install))
+    }
+    .map_err(|error| {
         eprintln!("infraternal up: {error}");
         tell(&mut output, Failure::LocalState)
     })?;
@@ -235,6 +247,7 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
             eprintln!("infraternal up: {error}");
             tell(&mut output, Failure::LocalState)
         })?;
+    drop(hold);
     if recovered == Recovered::StartOver && !start_over {
         let _ = write_started(&mut output, &Started::StartOver);
         return Err(Failure::Link(crate::up_link::LinkRefusal::StartOver));

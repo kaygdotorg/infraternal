@@ -78,7 +78,8 @@ pub(super) fn has_install_records(root: &Path) -> io::Result<bool> {
 
 /// The state of the install under `root` as a join settle's recovery needs it (#801 L1,
 /// `up_link_helper::recover`): committed, unfinished (records without a commit, which the
-/// next install's rollback removes), or absent. Only root can read the records.
+/// next install's rollback removes), or absent. Only root can read the records. This only
+/// reads; [`hold_for_recovery`] is the variant that locks.
 ///
 /// # Errors
 /// The journal cannot be read or is malformed.
@@ -86,15 +87,57 @@ pub(super) fn install_state(
     root: &Path,
     owner: u32,
 ) -> io::Result<crate::up_link_helper::InstallState> {
+    Ok(state_of(&journal::inspect(root, owner)?))
+}
+
+/// The join settle's view of one journal snapshot.
+fn state_of(recovery: &journal::Snapshot) -> crate::up_link_helper::InstallState {
     use crate::up_link_helper::InstallState;
-    let recovery = journal::inspect(root, owner)?;
-    Ok(if recovery.committed {
+    if recovery.committed {
         InstallState::Committed
     } else if recovery.registered || !recovery.created.is_empty() || !recovery.replaced.is_empty() {
         InstallState::Unfinished
     } else {
         InstallState::Absent
-    })
+    }
+}
+
+/// The install journal's lock, held while a join settle is recovered, so no other `up` or
+/// uninstall changes the install meanwhile. Dropping it lets go.
+pub(super) struct RecoveryHold {
+    /// The locked journal; nothing is written to it here.
+    _journal: journal::Journal,
+}
+
+/// Lock the install journal under `root` for a join settle's recovery and say what state the
+/// install is in. When an unfinished install registered its service, that service may still
+/// be running from a first start whose helper died (Astra #901 r8): it is stopped through
+/// `systemctl` first, exactly as the rollback would, so recovery never moves keys under a
+/// running infraternal agent. Only the service this install's own unit file names is
+/// stopped, never one it did not create.
+///
+/// # Errors
+/// The journal is locked by another run, cannot be read, or the stop failed. The caller then
+/// keeps the settle marker and changes nothing.
+pub(super) fn hold_for_recovery(
+    root: &Path,
+    owner: u32,
+    systemctl: &Path,
+) -> io::Result<(RecoveryHold, crate::up_link_helper::InstallState)> {
+    let (journal, recovery) = journal::Journal::open(root, owner)?;
+    let state = state_of(&recovery);
+    let unit = root.join("etc/systemd/system/infraternal-agent.service");
+    let own_unit = recovery.created.iter().any(|entry| {
+        entry.path == unit
+            && existing(&unit)
+                .ok()
+                .flatten()
+                .is_some_and(|metadata| entry.identity == (metadata.dev(), metadata.ino()))
+    });
+    if state == crate::up_link_helper::InstallState::Unfinished && recovery.registered && own_unit {
+        run_systemctl(systemctl, &["stop", SERVICE_NAME], None)?;
+    }
+    Ok((RecoveryHold { _journal: journal }, state))
 }
 
 /// Leave the install under the private `root` as an abrupt stop before its commit does.
@@ -1552,6 +1595,44 @@ mod tests {
         );
         assert!(records(), "an unfinished install is checked by root");
         super::preflight(&fixture.0, owner).unwrap();
+    }
+
+    /// A join settle's recovery after the root helper died once the service had started
+    /// (Astra #901 r8): the unfinished install's own service may still be running, so it is
+    /// stopped under the journal's lock before any key moves; while the hold lasts no other
+    /// run can open the journal; and a stop that fails is an error, so the caller keeps its
+    /// marker and changes nothing.
+    #[test]
+    fn recovery_stops_a_surviving_service_under_the_journal_lock() {
+        use crate::up_link_helper::InstallState;
+        let fixture = super::j218_review::Fixture::new();
+        let owner = nix::unistd::geteuid().as_raw();
+        super::cut_off_before_commit(&fixture.0);
+        let calls = fixture.0.join("calls");
+        let manager = fixture.0.join("recovery-systemctl");
+        crate::test_executable::write(
+            &manager,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+                calls.display()
+            ),
+            0o700,
+        );
+        let (hold, state) = super::hold_for_recovery(&fixture.0, owner, &manager).unwrap();
+        assert_eq!(state, InstallState::Unfinished);
+        assert_eq!(
+            fs::read_to_string(&calls).unwrap(),
+            format!("stop {SERVICE_NAME}\n")
+        );
+        assert!(
+            super::journal::Journal::open(&fixture.0, owner).is_err(),
+            "another run opened the journal during recovery"
+        );
+        drop(hold);
+
+        let failing = fixture.0.join("failing-systemctl");
+        crate::test_executable::write(&failing, "#!/bin/sh\nexit 1\n", 0o700);
+        assert!(super::hold_for_recovery(&fixture.0, owner, &failing).is_err());
     }
 
     /// #713: a service that does not start is reported with the unit's result and log, not
