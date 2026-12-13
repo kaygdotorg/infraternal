@@ -8771,3 +8771,17 @@ access (#341 B19).
      - **The app is always opened at the server's address (D542 (e)):**
        "6e agreed". Relay names are used only behind the scenes by the tab
        and are never typed or shown.
+
+544. **Mac join links follow in the next release (owner, 2026-12-13
+     ~22:30 IST, #801 and #876; narrows D532 for the Mac):**
+     - Asked whether the release waits for Mac join links, with the orch
+       recommending that this release ships Linux join links and the Mac
+       follows in the next release a few days later, kayg said "agreed".
+     - The Mac app says plainly that it can't join yet in this release.
+       D532's end-to-end proof (a real browser, terminals to the server's
+       own device and to a device joined by link) is met on Linux.
+     - JMAC keeps building Mac link mode (r8) on the final slice a head;
+       it lands in the next release after its own strict review.
+     - **Std time for the macOS terminal timing:** "sure you can, you need
+       to collaborate with calternal though". Quiet windows on std are
+       agreed with the calternal orch through the Maintainer.
