@@ -105,7 +105,7 @@ async fn a_user_mode_join_keeps_the_key_on_a_thread_and_pins_before_the_first_st
         Some(&settle),
         &agent,
         &mut (),
-        |_| {
+        |&mut ()| {
             started = true;
             assert!(
                 host_roster::holds_anchor(&settled).unwrap(),
@@ -118,7 +118,7 @@ async fn a_user_mode_join_keeps_the_key_on_a_thread_and_pins_before_the_first_st
             );
             Ok(())
         },
-        |_| Ok(()),
+        |&mut ()| Ok(()),
     )
     .unwrap();
     assert!(started);

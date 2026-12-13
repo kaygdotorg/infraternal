@@ -2363,11 +2363,11 @@ async fn a_macs_failed_start_keeps_its_key_and_starts_over_only_on_request() {
         Some(&settle),
         &agent,
         &mut (),
-        |_| {
+        |&mut ()| {
             std::fs::write(state.join("mesh-public.json"), b"{}").unwrap();
             Err(io::Error::other("the service did not start"))
         },
-        |_| Ok(()),
+        |&mut ()| Ok(()),
     );
     assert_eq!(result.unwrap_err().to_string(), "the service did not start");
     assert!(mesh_key_back_in_join(&root.0, &join));
@@ -2542,8 +2542,8 @@ async fn a_macs_failed_undo_makes_the_next_run_start_over() {
         Some(&settle),
         &agent,
         &mut (),
-        |_| Err(io::Error::other("the service did not start")),
-        |_| Ok(()),
+        |&mut ()| Err(io::Error::other("the service did not start")),
+        |&mut ()| Ok(()),
     );
     assert_eq!(result.unwrap_err().to_string(), "the service did not start");
     assert!(marked(&join));
@@ -2570,8 +2570,8 @@ async fn a_macs_undo_cut_off_after_the_move_back_is_finished_next_time() {
         Some(&settle),
         &agent,
         &mut (),
-        |_| Err(io::Error::other("the service did not start")),
-        |_| Ok(()),
+        |&mut ()| Err(io::Error::other("the service did not start")),
+        |&mut ()| Ok(()),
     )
     .unwrap_err();
     assert!(marked(&join));
@@ -2580,7 +2580,7 @@ async fn a_macs_undo_cut_off_after_the_move_back_is_finished_next_time() {
     std::fs::remove_dir_all(&agent).unwrap();
     for _ in 0..2 {
         host_roster::pin_link_join(&settle.join, &settle.accepted).ok();
-        std::fs::write(join.join(SETTLING), settle.offer).unwrap();
+        write_marker(&join, &settle.offer);
         let (outcome, _) = recovered_mac(&root.0, &join, &agent, InstallState::Absent, None);
         assert_eq!(outcome.unwrap(), Recovered::Fresh);
     }
@@ -2590,28 +2590,43 @@ async fn a_macs_undo_cut_off_after_the_move_back_is_finished_next_time() {
     assert_eq!(again.offer(), &offer);
 }
 
-/// A Mac marker beside an agent folder no unfinished install owns: the key goes back beside
-/// the identity, which is not recovered from there; the device starts over.
+/// A Mac marker beside an agent folder no unfinished install owns (Astra #901 r12 P2-5 on the
+/// Mac). This settle's own identity is orphaned: recovery moves nothing, the key stays in the
+/// node's state folder, and only a start-over retires the agent folder whole into the pending
+/// join, with the key back beside the identity. An identity that is not this settle's is a
+/// foreign agent folder: an error that moves nothing.
 #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
 #[tokio::test]
-async fn a_macs_identity_in_an_unrecorded_agent_folder_starts_over() {
+async fn a_macs_unrecorded_agent_folder_is_retired_only_when_it_is_ours() {
     let root = Scratch::new();
     let (join, _, settle, agent) = settled_join(&root).await;
     settle.apply(&agent).unwrap();
     let (outcome, removals) = recovered_mac(&root.0, &join, &agent, InstallState::Absent, None);
-    assert_eq!(outcome.unwrap(), Recovered::StartOver);
+    assert_eq!(outcome.unwrap(), Recovered::Orphaned);
     assert_eq!(removals, 0);
     assert!(marked(&join));
     assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_ok());
+    assert!(key_in_state(&root.0), "the key moved before the start-over");
+
+    write_marker(&join, &[7; 32]);
+    let (outcome, _) = recovered_mac(&root.0, &join, &agent, InstallState::Absent, None);
+    assert!(super::foreign_agent_folder(&outcome.unwrap_err()));
+    assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_ok());
+    assert!(key_in_state(&root.0), "a foreign folder's key moved");
+    write_marker(&join, &settle.offer);
+
+    super::retire_mac_agent_folder(&join, &agent, &mac_mesh_state(&root.0)).unwrap();
+    assert!(std::fs::symlink_metadata(&agent).is_err());
     assert!(!key_in_state(&root.0));
+    let retired = join.join(format!("{}1", super::RETIRED_PREFIX));
     assert!(
-        agent
+        retired
             .join(IDENTITY_FOLDER)
             .join(MESH_FOLDER)
             .join(MAC_KEY_FILE)
-            .exists()
+            .exists(),
+        "the key was not kept with the retired identity"
     );
-    assert!(fresh_holder(&join, "build-01".to_owned(), false).is_err());
 }
 
 /// An identity in both folders changes nothing, the key included; an identity whose keys are
@@ -2638,7 +2653,7 @@ async fn a_macs_identity_in_both_folders_or_with_other_keys_is_not_taken_back() 
     assert!(key_in_state(&root.0), "the key moved");
 
     std::fs::remove_dir(join.join(IDENTITY_FOLDER)).unwrap();
-    std::fs::write(join.join(SETTLING), [7; 32]).unwrap();
+    write_marker(&join, &[7; 32]);
     let (outcome, removals) = recovered_mac(
         &root.0,
         &join,
