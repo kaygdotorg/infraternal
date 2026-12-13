@@ -300,6 +300,7 @@ impl GenesisInventory for OneHost {
     fn collect(
         &self,
         deployment: infraternal_roster::DeploymentId,
+        _host_owner: AccountId,
         reset_server_host: bool,
     ) -> CollectFuture<'_> {
         Box::pin(async move {
@@ -585,6 +586,7 @@ impl GenesisInventory for NoServerHost {
     fn collect(
         &self,
         _deployment: infraternal_roster::DeploymentId,
+        _host_owner: AccountId,
         _reset_server_host: bool,
     ) -> CollectFuture<'_> {
         Box::pin(async { Collected::default() })
@@ -620,11 +622,12 @@ impl GenesisInventory for LockingHost {
     fn collect(
         &self,
         deployment: infraternal_roster::DeploymentId,
+        host_owner: AccountId,
         reset_server_host: bool,
     ) -> CollectFuture<'_> {
         let first = *self.locked.lock().unwrap().get_or_insert(deployment);
         if first == deployment {
-            self.host.collect(deployment, reset_server_host)
+            self.host.collect(deployment, host_owner, reset_server_host)
         } else {
             Box::pin(async { Collected::default() })
         }
@@ -779,6 +782,7 @@ impl GenesisInventory for ResetRecorder {
     fn collect(
         &self,
         deployment: infraternal_roster::DeploymentId,
+        host_owner: AccountId,
         reset_server_host: bool,
     ) -> CollectFuture<'_> {
         self.asked.lock().unwrap().push(reset_server_host);
@@ -787,7 +791,10 @@ impl GenesisInventory for ResetRecorder {
                 .fail_next
                 .swap(false, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
-            let mut collected = self.host.collect(deployment, reset_server_host).await;
+            let mut collected = self
+                .host
+                .collect(deployment, host_owner, reset_server_host)
+                .await;
             collected.server_host_reset = reset_server_host && !failed;
             collected
         })
@@ -879,6 +886,20 @@ const SETUP_TOKEN: &str = "setup-token-for-the-genesis-tests-000000000";
 /// host names as its owner), signed in with a session stamped for the setup, holding a live
 /// setup token and, with `wrapped`, a roster signer wrap. It has a keeper folder and one host.
 async fn pending_setup(wrapped: bool) -> (Auth, infraternal_test_support::SocketTempDir) {
+    pending_setup_with(
+        wrapped,
+        Arc::new(OneHost {
+            secret: infraternal_sig::SecretKey::generate().unwrap(),
+        }),
+    )
+    .await
+}
+
+/// [`pending_setup`] with `inventory` standing in for the server's host.
+async fn pending_setup_with(
+    wrapped: bool,
+    inventory: Arc<dyn GenesisInventory>,
+) -> (Auth, infraternal_test_support::SocketTempDir) {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -896,10 +917,89 @@ async fn pending_setup(wrapped: bool) -> (Auth, infraternal_test_support::Socket
     let storage = infraternal_test_support::SocketTempDir::new("setup-genesis").unwrap();
     auth.join_keeper =
         super::super::join_keys::KeeperSlot::opened(storage.path().join("keeper")).await;
-    auth.set_genesis_inventory(Arc::new(OneHost {
-        secret: infraternal_sig::SecretKey::generate().unwrap(),
-    }));
+    auth.set_genesis_inventory(inventory);
     (auth, storage)
+}
+
+/// A stand-in for the server's host that records the account each collect binds the host to,
+/// and otherwise answers as [`OneHost`].
+struct AskedFor {
+    /// The answering host.
+    host: OneHost,
+    /// `host_owner` of every collect, in order.
+    asked: std::sync::Mutex<Vec<AccountId>>,
+}
+
+impl AskedFor {
+    /// A recorder in front of a fresh [`OneHost`].
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            host: OneHost {
+                secret: infraternal_sig::SecretKey::generate().unwrap(),
+            },
+            asked: std::sync::Mutex::default(),
+        })
+    }
+
+    /// The accounts asked for so far.
+    fn asked(&self) -> Vec<AccountId> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl GenesisInventory for AskedFor {
+    fn collect(
+        &self,
+        deployment: infraternal_roster::DeploymentId,
+        host_owner: AccountId,
+        reset_server_host: bool,
+    ) -> CollectFuture<'_> {
+        self.asked.lock().unwrap().push(host_owner);
+        self.host.collect(deployment, host_owner, reset_server_host)
+    }
+}
+
+/// The setup's genesis binds the server's host to the calling pending account (jsetup8y,
+/// #801): with no owner yet, the start still asks the host, for the caller's own account, and
+/// answers an offer. Before, the host was asked only for an owner, never during the setup, and
+/// every start answered 503.
+#[tokio::test]
+async fn a_pending_setup_start_asks_the_host_for_the_calling_account() {
+    let inventory = AskedFor::new();
+    let (auth, _storage) = pending_setup_with(true, inventory.clone()).await;
+    let owners: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE owner=1")
+        .fetch_one(&auth.pool)
+        .await
+        .unwrap();
+    assert_eq!(owners, 0, "the setup has no owner yet");
+    let started = auth
+        .roster_genesis_start(&token(ADMIN), NOW)
+        .await
+        .expect("the pending setup's start gets an offer, not a refusal");
+    assert_eq!(started["state"], "needed");
+    assert_eq!(
+        inventory.asked(),
+        vec![account(ADMIN)],
+        "the host was asked for the calling pending account"
+    );
+}
+
+/// A signed-in admin who is not the owner may start a genesis, but the server's host stays
+/// bound to the owner, never to the admin who called.
+#[tokio::test]
+async fn a_signed_in_start_binds_the_host_to_the_owner_not_the_caller() {
+    let mut auth = fixture().await;
+    let storage = infraternal_test_support::SocketTempDir::new("genesis").unwrap();
+    auth.join_keeper =
+        super::super::join_keys::KeeperSlot::opened(storage.path().join("keeper")).await;
+    let inventory = AskedFor::new();
+    auth.set_genesis_inventory(inventory.clone());
+    start(&auth, OTHER_ADMIN).await;
+    assert_eq!(
+        inventory.asked(),
+        vec![account(ADMIN)],
+        "the host was bound to the owner"
+    );
 }
 
 /// The database half of [`pending_setup`]: the live token, the pending account, its stamped

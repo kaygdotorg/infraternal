@@ -119,10 +119,18 @@ pub(crate) trait GenesisInventory: Send + Sync {
     /// its record and possession proof for `deployment`, and read its role assignments today.
     /// Without an answer in time the start is refused (K1).
     ///
+    /// `host_owner` is the account the record binds the server's host to, as the start chose it
+    /// ([`Auth::genesis_host_owner`]). The source passes it on and looks no account up itself.
+    ///
     /// With `reset_server_host`, the server host's own infraternal agent is first told to drop
     /// its anchor and roster (`roster.genesis_reset`): only for a deliberate re-genesis
     /// (owner R1 (a), `infraternal server roster regenesis`), never for a retry.
-    fn collect(&self, deployment: DeploymentId, reset_server_host: bool) -> CollectFuture<'_>;
+    fn collect(
+        &self,
+        deployment: DeploymentId,
+        host_owner: AccountId,
+        reset_server_host: bool,
+    ) -> CollectFuture<'_>;
 
     /// Offer the committed genesis to the server host over its inherited socket.
     #[cfg(target_os = "linux")]
@@ -284,7 +292,7 @@ impl Auth {
         if !session.may_sign_genesis {
             return Err(Error::Denied);
         }
-        account_of(&session.user_id)?;
+        let caller = account_of(&session.user_id)?;
         let mut pending = self.genesis.pending.lock().await;
         if matches!(*pending, Slot::Finishing) {
             return Ok(json!({ "state": "busy", "retry_after": 1 }));
@@ -307,8 +315,9 @@ impl Auth {
             self.set_aside_unowned_keeper(dir, now).await?;
         }
         let (deployment, keeper, reset) = self.genesis_identity(now).await?;
+        let host_owner = self.genesis_host_owner(session.pending, caller).await?;
         let collected = match self.genesis.inventory.get() {
-            Some(inventory) => inventory.collect(deployment, reset).await,
+            Some(inventory) => inventory.collect(deployment, host_owner, reset).await,
             None => Collected::default(),
         };
         if reset && collected.server_host_reset {
@@ -342,6 +351,34 @@ impl Auth {
             expires: now.saturating_add(PENDING_LIFETIME),
         }));
         Ok(json!({ "state": "needed", "offer": offer }))
+    }
+
+    /// The account a genesis start binds the server's host to (its record's owner, which the
+    /// host's own proof covers). During the setup it is the calling pending setup account itself:
+    /// no owner exists yet (D26 as amended on 2026-12-12), and that genesis' finish makes this
+    /// very account the owner in the same transaction. A second pending session, or any other,
+    /// can only name itself here, never another account. A signed-in caller binds it to the
+    /// server's owner, as before the pending setup: an admin who is not the owner may start a
+    /// genesis, but the server's host stays the owner's. With no owner (a signed-in start on a
+    /// server whose owner is gone) the start is refused.
+    ///
+    /// jsetup8y (#801, evidence `JSETUP/evidence-r8ext-900e35c770`) found the setup stuck at
+    /// "Finishing server setup…": the inventory looked the owner up itself, found none while the
+    /// setup was pending, never asked the host, and every start answered 503.
+    pub(super) async fn genesis_host_owner(
+        &self,
+        pending: bool,
+        caller: AccountId,
+    ) -> Result<AccountId> {
+        if pending {
+            return Ok(caller);
+        }
+        let owner: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM users WHERE owner=1 AND removed_at IS NULL ORDER BY rowid LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        account_of(&owner.ok_or(Error::Denied)?)
     }
 
     /// Finish the caller's started genesis (module docs, step 3) and install its keeper.

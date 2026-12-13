@@ -935,7 +935,6 @@ async fn build_router_core(
     // join link §9 (b)).
     #[cfg(feature = "remote")]
     crate::genesis_inventory::HostInventory {
-        pool: pool.clone(),
         server_host: agent.clone(),
         // The embedded agent runs the relay only on Linux (`relay_role::enabled`).
         #[cfg(all(feature = "mesh", target_os = "linux"))]
