@@ -32,7 +32,7 @@ use super::{
     ANCHOR_FILE, GENESIS_DEPLOYMENT_FILE, Held, Published, STORE_DIRECTORY, is_rejoining,
     publication, refused, write_anchor,
 };
-use crate::browser_peers::{IDENTITY_DIRECTORY, IdentityHome, private_directory};
+use crate::node_identity::{IDENTITY_DIRECTORY, IdentityHome, private_directory};
 
 /// File inside [`IDENTITY_DIRECTORY`] whose presence means "re-joining".
 pub(crate) const REJOINING_FILE: &str = "roster-rejoining";
@@ -138,7 +138,7 @@ pub(super) fn finish_in(
     }
     // 2. One rename switches the pointer: the old set or the new one, never a mix.
     let previous = current_set(&identity)?;
-    let temporary = crate::browser_peers::pid_temporary(&identity.join(CURRENT_LINK));
+    let temporary = crate::node_identity::pid_temporary(&identity.join(CURRENT_LINK));
     let _ = std::fs::remove_file(&temporary);
     std::os::unix::fs::symlink(&name, &temporary)?;
     std::fs::rename(&temporary, identity.join(CURRENT_LINK))?;

@@ -23,7 +23,7 @@
 //!
 //! # Signed answers
 //!
-//! The host signs with its durable node identity key ([`crate::browser_peers::durable_identity`],
+//! The host signs with its durable node identity key ([`crate::node_identity::durable_identity`],
 //! U5 slice 1), the key its roster record pins. It never makes another key.
 //!
 //! - [`HostRoles::report`] answers the device's preflight with a capability report (`IHC1`): one
@@ -397,16 +397,16 @@ impl HostRoles {
     }
 
     /// The roles of this process's installation: the durable identity key and the data folder
-    /// from [`crate::browser_peers::set_identity_home`], and facts from [`HostFacts::probe`].
+    /// from [`crate::node_identity::set_identity_home`], and facts from [`HostFacts::probe`].
     /// `relay_off` is the host's own `--no-relay`.
     #[must_use]
     pub fn for_this_host(roster: Arc<dyn VerifiedRoster>, relay_off: bool) -> Option<Self> {
-        let home = crate::browser_peers::identity_home()?;
+        let home = crate::node_identity::identity_home()?;
         let host = InstallationId(home.installation.into_bytes());
         Some(Self::new(
             host,
             roster,
-            || crate::browser_peers::durable_identity().ok(),
+            || crate::node_identity::durable_identity().ok(),
             move |built_in| HostFacts::probe(Some(role_data_folder(home)), built_in, relay_off),
         ))
     }
@@ -752,7 +752,7 @@ pub fn serve_secrets(
 /// `applied` for a folder it does not store in. It is never the runtime folder, which the OS
 /// empties at boot.
 #[must_use]
-pub fn role_data_folder(home: &crate::browser_peers::IdentityHome) -> &Path {
+pub fn role_data_folder(home: &crate::node_identity::IdentityHome) -> &Path {
     &home.data
 }
 
@@ -775,7 +775,7 @@ pub fn role_data_folder(home: &crate::browser_peers::IdentityHome) -> &Path {
 pub fn persistent_secrets(
     roles: &Arc<HostRoles>,
 ) -> Option<infraternal_plugin_secrets::SecretsAgentPlugin> {
-    let home = crate::browser_peers::identity_home()?;
+    let home = crate::node_identity::identity_home()?;
     match secrets_plugin_in(home) {
         Ok(plugin) => Some(serve_secrets(roles, plugin)),
         Err(error) => {
@@ -799,11 +799,11 @@ pub fn persistent_secrets(
 /// ([`std::io::ErrorKind::WouldBlock`]), or the authority key cannot be read or created.
 #[cfg(feature = "secrets")]
 pub(crate) fn secrets_plugin_in(
-    home: &crate::browser_peers::IdentityHome,
+    home: &crate::node_identity::IdentityHome,
 ) -> std::io::Result<infraternal_plugin_secrets::SecretsAgentPlugin> {
     let root = role_data_folder(home);
     let folder = root.join(infraternal_plugin_secrets::node_state::SECRETS_DIR);
-    crate::browser_peers::private_directory(&folder)?;
+    crate::node_identity::private_directory(&folder)?;
     lock_secrets_folder(&folder)?;
     infraternal_plugin_secrets::SecretsAgentPlugin::for_node(root)
 }

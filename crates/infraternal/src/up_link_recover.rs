@@ -45,8 +45,8 @@
 use std::io;
 use std::path::Path;
 
-use infraternal_agent::browser_peers::IdentityHome;
 use infraternal_agent::host_roster;
+use infraternal_agent::node_identity::IdentityHome;
 
 use super::{IDENTITY_FOLDER, SETTLING, clear_pending_join, left_lines, open_join_folder, unmark};
 
@@ -233,7 +233,7 @@ pub(crate) fn proven_settle_marker(join: &Path, agent: &Path) -> io::Result<Mark
     let proven = || -> io::Result<Option<super::FileId>> {
         let (contents, id) = marker_file(&marker)?;
         let proven = if let Some(installation) = marker_installation(&contents) {
-            infraternal_agent::browser_peers::stored_installation(agent)? == Some(installation)
+            infraternal_agent::node_identity::stored_installation(agent)? == Some(installation)
         } else {
             let recorded = marker_digest(&contents);
             recorded.is_some() && recorded == identity_digest(agent)?
@@ -357,7 +357,7 @@ fn settled_offer(
     // The installation's key is read first, and a failure there is no different from one
     // building the offer: the same fixed text, never the system's (#801 L1). No key at all
     // stays "no identity here".
-    let Some(installation) = infraternal_agent::browser_peers::stored_installation(data)
+    let Some(installation) = infraternal_agent::node_identity::stored_installation(data)
         .map_err(|error| unreadable_identity(&error))?
     else {
         return Ok(None);

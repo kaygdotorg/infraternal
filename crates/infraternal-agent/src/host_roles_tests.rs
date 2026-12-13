@@ -938,7 +938,7 @@ fn secrets_keeps_its_files_in_the_folder_the_role_check_probes() {
     use std::os::unix::fs::MetadataExt as _;
 
     let data = SecretsState::new();
-    let home = crate::browser_peers::IdentityHome {
+    let home = crate::node_identity::IdentityHome {
         data: data.0.clone(),
         installation: uuid::Uuid::new_v4(),
     };
@@ -974,7 +974,7 @@ fn secrets_refuses_a_shared_folder() {
         .join(infraternal_plugin_secrets::node_state::SECRETS_DIR);
     std::fs::create_dir(&folder).unwrap();
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o750)).unwrap();
-    let home = crate::browser_peers::IdentityHome {
+    let home = crate::node_identity::IdentityHome {
         data: data.0.clone(),
         installation: uuid::Uuid::new_v4(),
     };
@@ -985,8 +985,8 @@ fn secrets_refuses_a_shared_folder() {
 
 /// An identity home on a fresh private scratch data folder, for the Secrets folder tests.
 #[cfg(feature = "secrets")]
-fn secrets_home(data: &SecretsState) -> crate::browser_peers::IdentityHome {
-    crate::browser_peers::IdentityHome {
+fn secrets_home(data: &SecretsState) -> crate::node_identity::IdentityHome {
+    crate::node_identity::IdentityHome {
         data: data.0.clone(),
         installation: uuid::Uuid::new_v4(),
     }
@@ -1033,7 +1033,7 @@ fn second_process_on_same_data_is_refused() {
     // Another process holds the folder: this one is refused before it reads or sweeps it.
     let second = SecretsState::new();
     let folder = second.0.join(SECRETS_DIR);
-    crate::browser_peers::private_directory(&folder).unwrap();
+    crate::node_identity::private_directory(&folder).unwrap();
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         std::fs::OpenOptions::new()
@@ -1059,7 +1059,7 @@ fn a_shared_lock_file_is_refused() {
     let folder = data
         .0
         .join(infraternal_plugin_secrets::node_state::SECRETS_DIR);
-    crate::browser_peers::private_directory(&folder).unwrap();
+    crate::node_identity::private_directory(&folder).unwrap();
     let lock = folder.join(SECRETS_LOCK_FILE);
     std::fs::write(&lock, b"").unwrap();
     std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();

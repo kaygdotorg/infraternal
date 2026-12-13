@@ -82,6 +82,9 @@ mod native_dispatch;
 /// Host network-change watcher (Linux netlink and macOS routing socket) (#580).
 #[cfg(feature = "remote")]
 mod network_watch;
+/// This host's durable identity home, node identity key and private folders (#801 U5, #876).
+#[cfg(all(feature = "remote", target_os = "linux"))]
+pub mod node_identity;
 /// Recent logs over the common authenticated node service (D260, D416).
 #[cfg(all(feature = "logs", feature = "remote", target_os = "linux"))]
 mod node_logs;

@@ -40,11 +40,11 @@ use serde::Deserialize;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::browser_peers::{self, IDENTITY_DIRECTORY, IdentityHome};
+use crate::node_identity::{self, IDENTITY_DIRECTORY, IdentityHome};
 
 /// Fixed-size journal containing exactly one prepared rotation. Its name is kept with the
-/// identity folder's other names ([`browser_peers::IDENTITY_ENTRIES`]).
-const PENDING_FILE: &str = browser_peers::ROTATION_PENDING_FILE;
+/// identity folder's other names ([`node_identity::IDENTITY_ENTRIES`]).
+const PENDING_FILE: &str = node_identity::ROTATION_PENDING_FILE;
 /// Identifies this version of the journal format.
 const MARKER: [u8; 4] = *b"IRR1";
 /// Fixed size prevents an oversized file from entering memory.
@@ -112,7 +112,7 @@ impl Pending {
     /// Refuse a malformed or foreign journal and read at most one fixed-size record.
     fn read(home: &IdentityHome) -> io::Result<Option<Self>> {
         let directory = home.data.join(IDENTITY_DIRECTORY);
-        browser_peers::private_directory(&directory)?;
+        node_identity::private_directory(&directory)?;
         let mut file = match OpenOptions::new()
             .read(true)
             .custom_flags(nix::libc::O_NOFOLLOW)
@@ -181,7 +181,7 @@ impl Pending {
         bytes.extend_from_slice(&self.previous_at.to_be_bytes());
         bytes.extend_from_slice(self.key.seed_bytes());
         let directory = home.data.join(IDENTITY_DIRECTORY);
-        browser_peers::write_identity_file(
+        node_identity::write_identity_file(
             &directory,
             &directory.join(PENDING_FILE),
             PENDING_FILE,
@@ -301,7 +301,7 @@ fn ready(home: &IdentityHome, view: &PinnedView, candidate: [u8; 32]) -> io::Res
         return Err(io::ErrorKind::WouldBlock.into());
     }
     reconcile(home, view)?;
-    let key = browser_peers::identity(Some(home))?;
+    let key = node_identity::identity(Some(home))?;
     if !view
         .own_record()
         .is_some_and(|record| record.identity_key == CompositeKey::from_public(key.public_key()))
@@ -328,11 +328,11 @@ pub(crate) fn reconcile(home: &IdentityHome, view: &PinnedView) -> io::Result<()
     let Some(pending) = Pending::read(home)?.filter(|entry| entry.accepted(view)) else {
         return Ok(());
     };
-    let current = browser_peers::identity(Some(home))?;
+    let current = node_identity::identity(Some(home))?;
     if CompositeKey::from_public(current.public_key())
         != CompositeKey::from_public(pending.key.public_key())
     {
-        browser_peers::install_rotated_identity(home, pending.key)?;
+        node_identity::install_rotated_identity(home, pending.key)?;
     }
     // Retain the receipt's upper time bound for the next rotation. Both
     // private files now hold the same key; staging the next pair replaces
@@ -377,7 +377,7 @@ pub(crate) fn propose(
     else {
         return Ok(None);
     };
-    let identity = browser_peers::identity(Some(home))?;
+    let identity = node_identity::identity(Some(home))?;
     if record.identity_key != CompositeKey::from_public(identity.public_key()) {
         return Ok(None);
     }

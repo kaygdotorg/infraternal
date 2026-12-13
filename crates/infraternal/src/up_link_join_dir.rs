@@ -69,7 +69,7 @@ use std::path::Path;
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
-use infraternal_agent::browser_peers::{EntryKind, IDENTITY_ENTRIES};
+use infraternal_agent::node_identity::{EntryKind, IDENTITY_ENTRIES};
 
 use super::{Cleared, IDENTITY_FOLDER, MarkerProof, RETIRED_PREFIX, SETTLING};
 

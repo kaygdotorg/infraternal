@@ -62,7 +62,7 @@ impl TestRoster {
             verifier,
             changes: Vec::new(),
         };
-        let secret = crate::browser_peers::identity(Some(home)).unwrap();
+        let secret = crate::node_identity::identity(Some(home)).unwrap();
         let record = MachineRecord {
             installation_id: InstallationId(home.installation.into_bytes()),
             owner: AccountId([7; 16]),
@@ -375,7 +375,7 @@ fn genesis_proof_signs_this_hosts_own_record() {
     let mut reader = Reader::new(&record_bytes);
     let record = MachineRecord::read(&mut reader).unwrap();
     reader.finish().unwrap();
-    let secret = crate::browser_peers::identity(Some(&home)).unwrap();
+    let secret = crate::node_identity::identity(Some(&home)).unwrap();
     assert_eq!(
         record.installation_id,
         InstallationId(home.installation.into_bytes())
@@ -494,7 +494,7 @@ fn the_server_hosts_genesis_record_is_a_host_and_survives_a_restart() {
 
     // Restart: drop the cached key by loading another host's, then read ours from disk.
     let other = Scratch::new();
-    crate::browser_peers::identity(Some(&self::home(&other))).unwrap();
+    crate::node_identity::identity(Some(&self::home(&other))).unwrap();
     let again = start();
     assert_eq!(again.installation_id, first.installation_id);
     assert_eq!(again.identity_key, first.identity_key);
@@ -643,7 +643,7 @@ fn admit_into<'a>(
     deployment: &'a TestRoster,
 ) -> impl FnOnce(PathBuf) -> Result<HostPin, HostPinError> + 'a {
     move |store| {
-        let secret = crate::browser_peers::identity(Some(home)).unwrap();
+        let secret = crate::node_identity::identity(Some(home)).unwrap();
         let changes: Vec<&[u8]> = deployment.changes.iter().map(Vec::as_slice).collect();
         HostPin::admit(
             store,
@@ -960,7 +960,7 @@ fn the_local_rejoin_calls_enter_and_abort() {
 /// The offer the host of `home` sends: its own installation, identity key and the `WireGuard`
 /// key [`TestRoster::admitting`] records for it.
 fn own_offer(home: &IdentityHome) -> infraternal_roster::join_link::HostOffer {
-    let secret = crate::browser_peers::identity(Some(home)).unwrap();
+    let secret = crate::node_identity::identity(Some(home)).unwrap();
     infraternal_roster::join_link::HostOffer::new(
         InstallationId(home.installation.into_bytes()),
         CompositeKey::from_public(secret.public_key()),
@@ -1050,7 +1050,7 @@ fn the_link_offer_is_this_hosts_own() {
     let data = Scratch::new();
     let home = home(&data);
     let offer = super::own_offer(&home, "host-1".to_owned()).unwrap();
-    let secret = crate::browser_peers::identity(Some(&home)).unwrap();
+    let secret = crate::node_identity::identity(Some(&home)).unwrap();
     assert_eq!(
         offer.installation_id,
         InstallationId(home.installation.into_bytes())
@@ -1318,7 +1318,7 @@ fn the_link_undo_never_follows_a_link_to_a_set_outside_the_identity() {
         let home = home(&data);
         let old = TestRoster::admitting(&home);
         drop(admitted_host(&home, &old));
-        let identity = home.data.join(crate::browser_peers::IDENTITY_DIRECTORY);
+        let identity = home.data.join(crate::node_identity::IDENTITY_DIRECTORY);
         let outside = data.0.join("outside");
         let theirs = outside.join(SET);
         std::fs::create_dir_all(theirs.join(STORE_DIRECTORY)).unwrap();
@@ -1387,13 +1387,13 @@ fn link_mode_reads_the_installation_and_takes_back_only_its_own_pin() {
     let data = Scratch::new();
     let home = home(&data);
     assert_eq!(
-        crate::browser_peers::stored_installation(&home.data).unwrap(),
+        crate::node_identity::stored_installation(&home.data).unwrap(),
         None
     );
     assert!(!holds_anchor(&home).unwrap());
     let old = TestRoster::admitting(&home);
     assert_eq!(
-        crate::browser_peers::stored_installation(&home.data).unwrap(),
+        crate::node_identity::stored_installation(&home.data).unwrap(),
         Some(home.installation)
     );
     let held = admitted_host(&home, &old);
@@ -1404,7 +1404,7 @@ fn link_mode_reads_the_installation_and_takes_back_only_its_own_pin() {
     assert!(!holds_anchor(&home).unwrap());
     assert!(load(&home).unwrap().is_none());
     assert_eq!(
-        crate::browser_peers::stored_installation(&home.data).unwrap(),
+        crate::node_identity::stored_installation(&home.data).unwrap(),
         Some(home.installation),
         "the key went with the pin"
     );

@@ -57,7 +57,7 @@ impl Fixture {
             data: root.clone(),
             installation: Uuid::new_v4(),
         };
-        let secret = browser_peers::identity(Some(&home)).unwrap();
+        let secret = node_identity::identity(Some(&home)).unwrap();
         let admin = LocalAdminKey::generate(AccountId([7; 16])).unwrap();
         let role = RoleKey::generate().unwrap();
         let record = MachineRecord {
@@ -228,7 +228,7 @@ fn host_rotation_daily_limit_holds_at_host_and_keeper() {
         .unwrap()
         .is_none()
     );
-    let current = browser_peers::identity(Some(&fx.home)).unwrap();
+    let current = node_identity::identity(Some(&fx.home)).unwrap();
     let forced = propose_rotation(
         &view.state,
         HostKeyRotation {

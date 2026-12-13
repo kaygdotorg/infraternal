@@ -348,7 +348,7 @@ fn fd_test_identity(
     state: &std::path::Path,
 ) -> crate::browser_peers::Host {
     if embedded {
-        host.with_identity_home(crate::browser_peers::IdentityHome {
+        host.with_identity_home(crate::node_identity::IdentityHome {
             data: state.to_path_buf(),
             installation: FD_TEST_INSTALLATION,
         })

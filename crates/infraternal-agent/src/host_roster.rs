@@ -66,7 +66,7 @@ use infraternal_roster::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch as channel;
 
-use crate::browser_peers::{IDENTITY_DIRECTORY, IdentityHome, MESH_DIRECTORY, private_directory};
+use crate::node_identity::{IDENTITY_DIRECTORY, IdentityHome, MESH_DIRECTORY, private_directory};
 
 /// File inside [`IDENTITY_DIRECTORY`] holding the anchor.
 pub(crate) const ANCHOR_FILE: &str = "roster-anchor";
@@ -137,7 +137,7 @@ pub(crate) use rejoin::{CURRENT_LINK, REJOINING_FILE, SETS_DIRECTORY};
 /// The one roster of this process, loaded from the identity home on first use.
 fn held() -> &'static Held {
     static HELD: OnceLock<Held> = OnceLock::new();
-    HELD.get_or_init(|| held_from_disk(crate::browser_peers::identity_home()))
+    HELD.get_or_init(|| held_from_disk(crate::node_identity::identity_home()))
 }
 
 /// A holder as a starting process finds it on disk: re-joining (no pin), the pin of the set in
@@ -201,7 +201,7 @@ fn is_rejoining(held: &Held) -> bool {
 /// # Errors
 /// No identity home, or the state could not be written.
 pub fn enter_rejoin() -> io::Result<()> {
-    let home = crate::browser_peers::identity_home()
+    let home = crate::node_identity::identity_home()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no identity home"))?;
     rejoin::enter_in(held(), home)
 }
@@ -211,7 +211,7 @@ pub fn enter_rejoin() -> io::Result<()> {
 /// # Errors
 /// No identity home, or the state could not be removed.
 pub fn abort_rejoin() -> io::Result<Option<Arc<PinnedView>>> {
-    let home = crate::browser_peers::identity_home()
+    let home = crate::node_identity::identity_home()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no identity home"))?;
     rejoin::abort_in(held(), home)
 }
@@ -226,7 +226,7 @@ pub fn abort_rejoin() -> io::Result<Option<Arc<PinnedView>>> {
 /// # Errors
 /// An unknown step, a malformed input, no identity home, or the state change failed.
 pub fn local_rejoin(step: &str, input: &[u8]) -> io::Result<Vec<u8>> {
-    let home = crate::browser_peers::identity_home()
+    let home = crate::node_identity::identity_home()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no identity home"))?;
     local_rejoin_in(held(), home, step, input)
 }
@@ -285,7 +285,7 @@ fn reload_in(held: &Held, home: &IdentityHome) -> io::Result<()> {
     let rejoining = rejoin::on_disk(home)?;
     let pin = if rejoining { None } else { load(home)? };
     if let Some(pin) = &pin {
-        let identity = crate::browser_peers::identity(Some(home))?;
+        let identity = crate::node_identity::identity(Some(home))?;
         let identity = CompositeKey::from_public(identity.public_key());
         let view = pin.view();
         if !view
@@ -327,7 +327,7 @@ pub fn verified() -> Option<Arc<PinnedView>> {
 /// Read the rotation authority without treating a refused anchor as an unanchored host.
 #[cfg(feature = "mesh")]
 pub(crate) fn rotation_view() -> io::Result<Option<(&'static IdentityHome, Arc<PinnedView>)>> {
-    let home = crate::browser_peers::identity_home();
+    let home = crate::node_identity::identity_home();
     rotation_view_in(held(), home)
 }
 
@@ -416,7 +416,7 @@ pub fn admit(
     execution_uid: Option<u32>,
 ) -> io::Result<Arc<PinnedView>> {
     only_the_server(execution_uid)?;
-    let home = crate::browser_peers::identity_home()
+    let home = crate::node_identity::identity_home()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no identity home"))?;
     admit_in(held(), home, anchor, genesis, changes)
 }
@@ -451,7 +451,7 @@ fn admit_in(
             "this device already has a device list",
         ));
     }
-    let identity = crate::browser_peers::identity(Some(home))?;
+    let identity = crate::node_identity::identity(Some(home))?;
     let identity = CompositeKey::from_public(identity.public_key());
     let pin = HostPin::admit(
         store,
@@ -525,7 +525,7 @@ pub fn own_offer(
     name: String,
 ) -> io::Result<infraternal_roster::join_link::HostOffer> {
     let wireguard = own_wireguard_key(home)?;
-    let secret = crate::browser_peers::identity(Some(home))?;
+    let secret = crate::node_identity::identity(Some(home))?;
     let (mode, execution_uid) = install_mode();
     infraternal_roster::join_link::HostOffer::new(
         InstallationId(home.installation.into_bytes()),
@@ -551,7 +551,7 @@ pub fn link_signer(
         &infraternal_roster::Operation,
     ) -> Result<infraternal_roster::object::RawSignature, infraternal_roster::RosterError>,
 > {
-    let secret = crate::browser_peers::identity(Some(home))?;
+    let secret = crate::node_identity::identity(Some(home))?;
     Ok(
         move |deployment: &infraternal_roster::DeploymentId, op: &infraternal_roster::Operation| {
             infraternal_roster::prove_possession(deployment, op, &secret)
@@ -823,7 +823,7 @@ fn pin_link_join_in(
     accepted: &link::Accepted,
 ) -> io::Result<Arc<PinnedView>> {
     let installation = InstallationId(home.installation.into_bytes());
-    let identity = crate::browser_peers::identity(Some(home))?;
+    let identity = crate::node_identity::identity(Some(home))?;
     let identity = CompositeKey::from_public(identity.public_key());
     if !accepted.roster.view().authorizes(&installation, &identity) {
         return Err(refused(HostPinError::NotAMember));
@@ -935,7 +935,7 @@ fn sync_in(held: &Held, input: &[u8]) -> io::Result<Vec<u8>> {
     {
         let view = pin.view();
         #[cfg(feature = "mesh")]
-        if let Some(home) = crate::browser_peers::identity_home()
+        if let Some(home) = crate::node_identity::identity_home()
             && let Err(error) = crate::host_rotation::reconcile(home, &view)
         {
             // A local key error can stall this host's switch. It must not
@@ -951,7 +951,7 @@ fn sync_in(held: &Held, input: &[u8]) -> io::Result<Vec<u8>> {
         #[cfg(feature = "mesh")]
         proposal: match (
             request.rotation.as_ref(),
-            crate::browser_peers::identity_home(),
+            crate::node_identity::identity_home(),
         ) {
             (Some(window), Some(home)) if local == remote => crate::host_rotation::propose(
                 home,
@@ -1004,7 +1004,7 @@ struct GenesisProofReply {
 /// that cannot be read.
 pub fn genesis_proof(input: &[u8], execution_uid: Option<u32>) -> io::Result<Vec<u8>> {
     only_the_server(execution_uid)?;
-    let home = crate::browser_peers::identity_home()
+    let home = crate::node_identity::identity_home()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no identity home"))?;
     let wireguard = own_wireguard_key(home)?;
     genesis_proof_in(held(), home, wireguard, input)
@@ -1111,7 +1111,7 @@ fn genesis_proof_in(
             "this host already keeps a roster",
         ));
     }
-    let secret = crate::browser_peers::identity(Some(home))?;
+    let secret = crate::node_identity::identity(Some(home))?;
     commit_to_deployment(
         &home
             .data
@@ -1177,7 +1177,7 @@ struct GenesisResetRequest {}
 /// no identity home, or a filesystem error.
 pub fn genesis_reset(input: &[u8], execution_uid: Option<u32>) -> io::Result<Vec<u8>> {
     only_the_server(execution_uid)?;
-    let home = crate::browser_peers::identity_home()
+    let home = crate::node_identity::identity_home()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no identity home"))?;
     genesis_reset_in(held(), home, input)
 }
@@ -1256,7 +1256,7 @@ fn commit_to_deployment(path: &Path, deployment: &[u8; 32]) -> io::Result<()> {
         let folder = path
             .parent()
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        let temporary = crate::browser_peers::uuid_temporary(path);
+        let temporary = crate::node_identity::uuid_temporary(path);
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1345,7 +1345,7 @@ fn write_anchor(path: &Path, anchor: &Anchor) -> io::Result<()> {
     let folder = path
         .parent()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let temporary = crate::browser_peers::uuid_temporary(path);
+    let temporary = crate::node_identity::uuid_temporary(path);
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)

@@ -1785,8 +1785,8 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
     // end only on Linux hosts, where the infraternal agent builds them. The home is set once per
     // process and still precedes the first link.
     #[cfg(target_os = "linux")]
-    if !infraternal_agent::browser_peers::set_identity_home(
-        infraternal_agent::browser_peers::IdentityHome {
+    if !infraternal_agent::node_identity::set_identity_home(
+        infraternal_agent::node_identity::IdentityHome {
             data: data.to_owned(),
             installation: stored.host_id,
         },

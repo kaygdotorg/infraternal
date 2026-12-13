@@ -1075,7 +1075,7 @@ fn files_in_the_pending_join_survive_the_uninstall_and_the_next_joins() {
     kept(&join);
     kept(&agent.join("node-identity"));
     assert_eq!(
-        infraternal_agent::browser_peers::stored_installation(&agent).unwrap(),
+        infraternal_agent::node_identity::stored_installation(&agent).unwrap(),
         Some(installation)
     );
     assert!(join.join("retired-1/agent").is_dir());
@@ -1131,10 +1131,10 @@ fn persisted_offer(join: &Path) -> infraternal_roster::join_link::HostOffer {
     let identity = join.join("node-identity");
     let before = files_under(&identity);
     assert!(!before.is_empty(), "no keys in {}", join.display());
-    let installation = infraternal_agent::browser_peers::stored_installation(join)
+    let installation = infraternal_agent::node_identity::stored_installation(join)
         .unwrap()
         .unwrap_or_else(|| panic!("no installation ID in {}", join.display()));
-    let home = infraternal_agent::browser_peers::IdentityHome {
+    let home = infraternal_agent::node_identity::IdentityHome {
         data: join.to_owned(),
         installation,
     };
@@ -2138,7 +2138,7 @@ fn leftover_marker(root: &Path) -> PathBuf {
     let join = root.join("var/lib/infraternal/join");
     let agent = root.join("var/lib/infraternal/agent");
     let installation = if let Some(installation) =
-        infraternal_agent::browser_peers::stored_installation(&agent).unwrap()
+        infraternal_agent::node_identity::stored_installation(&agent).unwrap()
     {
         installation
     } else {

@@ -48,11 +48,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use infraternal_agent::browser_peers::IdentityHome;
 use infraternal_agent::host_roster::{
     self,
     link::{Accepted, LinkHost},
 };
+use infraternal_agent::node_identity::IdentityHome;
 use infraternal_roster::join_link::{HostOffer, Proposal};
 use infraternal_roster::limits::{MAX_DELTA_BYTES, MAX_SNAPSHOT_BYTES};
 use infraternal_roster::object::RawSignature;
@@ -1047,7 +1047,7 @@ pub(super) fn start_over(join: &Path) -> io::Result<()> {
     };
     let identity = dir.identity(|| {
         matches!(
-            infraternal_agent::browser_peers::stored_installation(join),
+            infraternal_agent::node_identity::stored_installation(join),
             Ok(Some(_))
         )
     })?;
@@ -1316,7 +1316,7 @@ pub(super) fn open_join_folder(join: &Path) -> io::Result<()> {
 pub(super) fn join_home(join: &Path) -> io::Result<IdentityHome> {
     open_join_folder(join)?;
     join_dir::check_identity_at(join)?;
-    let installation = infraternal_agent::browser_peers::stored_installation(join)?
+    let installation = infraternal_agent::node_identity::stored_installation(join)?
         .unwrap_or_else(uuid::Uuid::new_v4);
     Ok(IdentityHome {
         data: join.to_owned(),

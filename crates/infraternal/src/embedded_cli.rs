@@ -97,8 +97,8 @@ pub(crate) fn run_if_requested() -> Option<ExitCode> {
     #[cfg(all(feature = "remote", target_os = "linux"))]
     if let (Some(data), Some(installation)) = (options.identity_data.clone(), options.installation)
     {
-        let home = infraternal_agent::browser_peers::IdentityHome { data, installation };
-        if !infraternal_agent::browser_peers::set_identity_home(home) {
+        let home = infraternal_agent::node_identity::IdentityHome { data, installation };
+        if !infraternal_agent::node_identity::set_identity_home(home) {
             eprintln!("infraternal agent identity folder conflicts with an earlier one");
             return Some(ExitCode::FAILURE);
         }

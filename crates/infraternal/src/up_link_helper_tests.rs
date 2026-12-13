@@ -161,7 +161,7 @@ async fn a_fresh_join_settles_into_the_agent_folder() {
         join_through_helper(&join, vec![Answer::Propose]).await;
     outcome.unwrap();
     assert_eq!(notes, vec![Note::Signed(LinkSubjectReply::Committed)]);
-    let installation = infraternal_agent::browser_peers::stored_installation(&join)
+    let installation = infraternal_agent::node_identity::stored_installation(&join)
         .unwrap()
         .unwrap();
     assert_eq!(offer.installation_id.0, installation.into_bytes());
@@ -219,7 +219,7 @@ async fn a_fresh_join_settles_into_the_agent_folder() {
     };
     assert!(host_roster::holds_anchor(&settled).unwrap());
     assert_eq!(
-        infraternal_agent::browser_peers::stored_installation(&agent).unwrap(),
+        infraternal_agent::node_identity::stored_installation(&agent).unwrap(),
         Some(installation)
     );
 }
@@ -313,7 +313,7 @@ async fn the_first_start_sees_the_anchor_and_a_failed_one_keeps_the_key() {
             #[cfg(feature = "plugin-mesh")]
             assert!(std::fs::symlink_metadata(mesh_binding(&join)).is_err());
             assert_eq!(
-                infraternal_agent::browser_peers::stored_installation(&join).unwrap(),
+                infraternal_agent::node_identity::stored_installation(&join).unwrap(),
                 Some(settle.installation())
             );
         } else {
@@ -467,7 +467,7 @@ async fn a_failed_start_that_made_a_link_is_refused_until_start_over() {
     assert!(must_start_over(&error), "{error}");
     assert_eq!(error.to_string(), START_OVER_TEXT);
     assert_eq!(
-        infraternal_agent::browser_peers::stored_installation(&join).unwrap(),
+        infraternal_agent::node_identity::stored_installation(&join).unwrap(),
         Some(settle.installation()),
         "the identity went back to the pending join"
     );
@@ -609,7 +609,7 @@ async fn an_install_cut_off_after_the_first_start_recovers_or_starts_over() {
             }
         );
         assert_eq!(
-            infraternal_agent::browser_peers::stored_installation(&join).unwrap(),
+            infraternal_agent::node_identity::stored_installation(&join).unwrap(),
             Some(settle.installation()),
             "the identity came back to the pending join"
         );
@@ -787,7 +787,7 @@ async fn files_up_did_not_make_survive_every_clear_of_the_pending_join() {
     kept(&identity);
     assert!(!marked(&join));
     assert_eq!(
-        infraternal_agent::browser_peers::stored_installation(&join).unwrap(),
+        infraternal_agent::node_identity::stored_installation(&join).unwrap(),
         Some(uuid::Uuid::from_bytes(holder.offer().installation_id.0))
     );
     assert!(identity.join("mesh").is_dir());
@@ -859,7 +859,7 @@ async fn files_up_did_not_make_survive_every_clear_of_the_pending_join() {
     expected.sort();
     assert_eq!(left, expected);
     assert_eq!(
-        infraternal_agent::browser_peers::stored_installation(&join).unwrap(),
+        infraternal_agent::node_identity::stored_installation(&join).unwrap(),
         None
     );
 
@@ -2267,7 +2267,7 @@ async fn starting_over_with_nothing_pending_joins_fresh() {
     assert!(std::fs::symlink_metadata(&join).is_err());
     let holder = fresh_holder(&join, "build-01".to_owned(), true).unwrap();
     assert_eq!(
-        infraternal_agent::browser_peers::stored_installation(&join).unwrap(),
+        infraternal_agent::node_identity::stored_installation(&join).unwrap(),
         Some(uuid::Uuid::from_bytes(holder.offer().installation_id.0))
     );
 }

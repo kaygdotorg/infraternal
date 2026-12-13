@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use infraternal_agent::browser_peers::IdentityHome;
 use infraternal_agent::host_roster;
+use infraternal_agent::node_identity::IdentityHome;
 use infraternal_sign_in::join_link::{
     LinkCheckpoint, LinkCheckpointRequest, LinkSubjectReply, LinkSubjectRequest, LinkWait,
     LinkWaitRequest,
@@ -648,7 +648,7 @@ fn installed_home(machine: &Machine) -> io::Result<Option<IdentityHome>> {
 /// # Errors
 /// The state could not be written, or the running agent refused it.
 fn enter_rejoin(home: &IdentityHome) -> io::Result<()> {
-    if !infraternal_agent::browser_peers::set_identity_home(home.clone()) {
+    if !infraternal_agent::node_identity::set_identity_home(home.clone()) {
         return Err(io::Error::other("another identity home is set"));
     }
     host_roster::enter_rejoin()?;
@@ -661,7 +661,7 @@ fn enter_rejoin(home: &IdentityHome) -> io::Result<()> {
 /// # Errors
 /// The state could not be removed, or the running agent refused.
 fn abort_rejoin(home: &IdentityHome) -> io::Result<()> {
-    if !infraternal_agent::browser_peers::set_identity_home(home.clone()) {
+    if !infraternal_agent::node_identity::set_identity_home(home.clone()) {
         return Err(io::Error::other("another identity home is set"));
     }
     host_roster::abort_rejoin()?;

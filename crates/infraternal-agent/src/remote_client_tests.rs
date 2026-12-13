@@ -876,7 +876,7 @@ impl TestHome {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(
                 state.to_path_buf(),
-                crate::browser_peers::IdentityHome {
+                crate::node_identity::IdentityHome {
                     data: state.to_path_buf(),
                     installation: uuid::Uuid::new_v4(),
                 },
