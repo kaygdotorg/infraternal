@@ -437,7 +437,7 @@ async fn the_helper_checks_the_offer_and_never_installs_unaccepted() {
     assert_eq!(
         notes,
         vec![Note::Refused(
-            "the proposal does not carry this host's offer".to_owned()
+            "the answer is not for this device's request".to_owned()
         )]
     );
     drop(pipe.finish(INSTALL, b"handoff").await.unwrap());

@@ -309,7 +309,7 @@ fn refuse_while_rejoining(held: &Held) -> io::Result<()> {
     if is_rejoining(held) {
         Err(io::Error::new(
             io::ErrorKind::WouldBlock,
-            "this host is re-joining a roster",
+            "this device is re-joining",
         ))
     } else {
         Ok(())
@@ -441,13 +441,13 @@ fn admit_in(
         }
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "this host already holds an anchor",
+            "this device has already joined",
         ));
     }
     if held_pin.is_some() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "this host already holds a roster",
+            "this device already has a device list",
         ));
     }
     let identity = crate::browser_peers::identity(Some(home))?;
@@ -594,7 +594,7 @@ pub fn unpin_link_join(home: &IdentityHome) -> io::Result<()> {
     if rejoin::on_disk(home)? {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
-            "this host is re-joining a roster",
+            "this device is re-joining",
         ));
     }
     let (anchor, store) = paths(home)?;
@@ -656,7 +656,7 @@ fn pin_link_join_in(
     if held_pin.is_some() || read_anchor(&anchor_path)?.is_some() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "this host is already in a roster: run `up --rejoin` to join again",
+            "this device has already joined: run `infraternal up --rejoin` to join again",
         ));
     }
     let pin = store_into(store).map_err(refused)?;

@@ -551,7 +551,7 @@ async fn an_anchor_answer_pins_only_a_live_record() {
     assert_eq!(
         notes,
         vec![Note::Refused(
-            "this host's record is not live in the approver's roster".to_owned()
+            "this device is no longer in the approver's device list".to_owned()
         )]
     );
 }

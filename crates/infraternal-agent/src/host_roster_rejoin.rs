@@ -114,7 +114,7 @@ pub(super) fn finish_in(
     if !is_rejoining(held) || !on_disk(home)? {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "this host is not re-joining a roster",
+            "this device is not re-joining",
         ));
     }
     // 1. The new set, beside the old one; nothing points to it yet.

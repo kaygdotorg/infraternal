@@ -103,8 +103,8 @@ impl std::fmt::Display for ApprovalRefusal {
             Self::TooManyProposals => f.write_str("too many proposals for one request"),
             Self::Checkpoint => f.write_str("the checkpoint at the pin does not verify"),
             Self::Proposal(inner) => write!(f, "the proposal breaks a roster rule: {inner}"),
-            Self::NotThisOffer => f.write_str("the proposal does not carry this host's offer"),
-            Self::NotLive => f.write_str("this host's record is not live in the approver's roster"),
+            Self::NotThisOffer => f.write_str("the answer is not for this device's request"),
+            Self::NotLive => f.write_str("this device is no longer in the approver's device list"),
             Self::Signing => f.write_str("the possession proof could not be signed"),
         }
     }

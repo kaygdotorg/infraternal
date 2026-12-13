@@ -1507,7 +1507,7 @@ fn needs_terminal(origin: &str, json_output: bool) -> ExitCode {
         CommandResult::new(
             "up",
             CommandState::Pending,
-            "Approving this host needs a terminal; no join was started.",
+            "Approving this device needs a terminal; no join was started.",
             json!({ "server": origin }),
         )
         .with_next_step(format!(

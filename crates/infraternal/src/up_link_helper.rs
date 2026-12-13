@@ -767,7 +767,7 @@ pub(super) fn fresh_holder(
     if host_roster::holds_anchor(&home)? {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "the pending join already holds a roster anchor",
+            "the pending join has already joined",
         ));
     }
     // The offer names the WireGuard key the device's mesh will use, so make it first; a re-run
