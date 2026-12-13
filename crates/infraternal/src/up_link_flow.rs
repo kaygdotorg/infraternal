@@ -492,7 +492,8 @@ fn set_aside_unmarked(machine: &Machine) -> Result<InstallState, Failure> {
 /// # Errors
 /// [`Failure::Link`] with
 /// [`AgentRunning`](crate::up_link::LinkRefusal::AgentRunning) (the service or an agent
-/// process runs, or started while the unit moved; what moved is put back),
+/// process runs; nothing moved), [`AgentStarted`](crate::up_link::LinkRefusal::AgentStarted)
+/// (it started after the unit moved; the unit stays set aside, the rest waits for a rerun),
 /// [`AgentInstalled`](crate::up_link::LinkRefusal::AgentInstalled) (install files and no
 /// `with_files`), or [`UnknownAgentUnit`](crate::up_link::LinkRefusal::UnknownAgentUnit) (a
 /// unit `up` didn't write, never moved); [`Failure::LocalState`] for anything else.
@@ -503,10 +504,20 @@ fn set_aside(machine: &Machine, systemctl: &Path, with_files: bool) -> Result<()
     {
         Ok(Some(done)) => {
             eprintln!("{}", set_aside_text(&done.retired, done.folder, done.files));
+            if let Some(text) = kept_text(&done.kept, &done.retired) {
+                eprintln!("{text}");
+            }
             Ok(())
         }
         Ok(None) => Ok(()),
         Err(Refused::Running) => Err(Failure::Link(LinkRefusal::AgentRunning)),
+        Err(Refused::Started(retired)) => {
+            eprintln!(
+                "infraternal up: The old agent service files are set aside at {}.",
+                retired.display()
+            );
+            Err(Failure::Link(LinkRefusal::AgentStarted))
+        }
         Err(Refused::Installed) => Err(Failure::Link(LinkRefusal::AgentInstalled)),
         Err(Refused::UnknownUnit(path)) => {
             // The exact file, so the person keeps or moves that one and nothing else (Astra
@@ -542,6 +553,23 @@ pub(super) fn set_aside_text(retired: &Path, folder: bool, files: bool) -> Strin
         text.push_str(" Its service files are there too, so the old service doesn't start again.");
     }
     text
+}
+
+/// The line `up` adds after [`set_aside_text`] when the pending join keeps set-aside files in
+/// more places than `retired` (an earlier run stopped part way, Astra #901 r15 P1-2): every
+/// one of them, so nothing set aside is lost from view. `None` when `retired` is the only one.
+pub(super) fn kept_text(kept: &[std::path::PathBuf], retired: &Path) -> Option<String> {
+    if kept.iter().all(|place| place == retired) {
+        return None;
+    }
+    let places: Vec<String> = kept
+        .iter()
+        .map(|place| place.display().to_string())
+        .collect();
+    Some(format!(
+        "infraternal up: Everything set aside on this device is kept in {}.",
+        places.join(", ")
+    ))
 }
 
 /// The canonical server origin the device under `root` is enrolled to, or `None` when it has

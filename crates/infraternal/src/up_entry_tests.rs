@@ -64,32 +64,6 @@ impl Substitute {
         );
     }
 
-    /// The substitute service manager shows the service stopped until the first reload, and
-    /// running from then on: a start that races a set aside (Astra #901 r14 P1-1).
-    fn service_starts_on_reload(&self) {
-        let tools = self.0.join("tools");
-        let answer = tools.join("systemctl.shown");
-        fs::write(&answer, "ActiveState=inactive\nMainPID=0\n").unwrap();
-        crate::test_executable::write(
-            &tools.join("systemctl"),
-            format!(
-                "#!/bin/sh\ncase \"$1\" in\nshow) cat '{answer}' ;;\ndaemon-reload)\n  echo >> '{reloads}'\n  printf 'ActiveState=active\\nMainPID=4242\\n' > '{answer}' ;;\nesac\nexit 0\n",
-                answer = answer.display(),
-                reloads = self.0.join("reloads").display()
-            ),
-            0o700,
-        );
-    }
-
-    /// How often the substitute service manager of [`Self::service_starts_on_reload`]
-    /// reloaded.
-    fn reloads(&self) -> usize {
-        fs::read_to_string(self.0.join("reloads"))
-            .unwrap_or_default()
-            .lines()
-            .count()
-    }
-
     /// Everything `sudo` was asked to run.
     fn sudo_runs(&self) -> String {
         fs::read_to_string(self.0.join("sudo-ran")).unwrap_or_default()
@@ -806,52 +780,6 @@ fn a_set_aside_refuses_an_agent_folder_it_cannot_vouch_for() {
     );
 }
 
-/// Astra #901 r14 P1-1: a service that starts while a set aside is under way (the service
-/// manager shows it stopped, then running once the unit has moved) stops the set aside: the
-/// unit and its enablement link go back as they were, the service manager reloads again, and
-/// nothing else moves.
-#[test]
-fn a_start_racing_the_set_aside_puts_the_unit_back_and_moves_nothing() {
-    let machine = Substitute::new(true);
-    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
-    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
-    installed(&machine.0);
-    let agent = machine.0.join("var/lib/infraternal/agent");
-    fs::create_dir(agent.join("node-identity")).unwrap();
-    let files = unrecorded_service_files(&machine.0);
-    let identities = |files: &[PathBuf]| -> Vec<u64> {
-        files
-            .iter()
-            .map(|file| fs::symlink_metadata(file).unwrap().ino())
-            .collect()
-    };
-    let before = identities(&files);
-    machine.service_starts_on_reload();
-    let (listener, server) = quiet_server();
-    assert_eq!(
-        up_with_flags(&listener, &server, setting_aside()),
-        Err(Failure::Link(crate::up_link::LinkRefusal::AgentRunning))
-    );
-    assert_eq!(identities(&files), before, "the same files are back");
-    assert_eq!(fs::read(&files[0]).unwrap(), own_unit().as_bytes());
-    assert_eq!(
-        fs::read_link(&files[1]).unwrap(),
-        Path::new("/etc/systemd/system/infraternal-agent.service")
-    );
-    assert!(agent.join("node-identity").exists());
-    assert_eq!(
-        machine.reloads(),
-        2,
-        "after the move and after putting it back"
-    );
-    assert!(
-        !machine
-            .0
-            .join("var/lib/infraternal/join/retired-1")
-            .exists()
-    );
-}
-
 /// Astra #901 r14 P1-1 and r15 P2-6: a unit at the agent's name that `up` did not write is
 /// never moved, and the step `up` prints for it works as printed: once that service is
 /// disabled (its enablement link goes) and its file is moved to a folder the person keeps,
@@ -907,6 +835,116 @@ fn a_unit_up_did_not_write_is_never_moved_and_its_way_out_works() {
     assert_eq!(
         fs::read_to_string(kept.join("infraternal-agent.service")).unwrap(),
         "[Service]\nExecStart=/opt/other/agent\n"
+    );
+}
+
+/// Astra #901 r15 P1-2, forward only: the service starts after the set aside moved its unit
+/// away. Nothing goes back: the unit and its link stay set aside, so the service won't start
+/// at boot, and the refusal says it keeps running until stopped. The test runs exactly the
+/// stop the refusal prints, then the same command again, which finishes the set aside.
+#[test]
+fn a_service_that_starts_during_the_set_aside_is_stopped_then_the_rerun_finishes() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    installed(&machine.0);
+    let agent = machine.0.join("var/lib/infraternal/agent");
+    fs::create_dir(agent.join("node-identity")).unwrap();
+    let files = unrecorded_service_files(&machine.0);
+    // A service manager whose service starts on the reload after the unit moves, and stops
+    // when asked.
+    let tools = machine.0.join("tools");
+    fs::write(tools.join("stopped"), "ActiveState=inactive\nMainPID=0\n").unwrap();
+    fs::write(tools.join("running"), "ActiveState=active\nMainPID=4242\n").unwrap();
+    fs::copy(tools.join("stopped"), tools.join("state")).unwrap();
+    crate::test_executable::write(
+        &tools.join("systemctl"),
+        format!(
+            "#!/bin/sh\ncd '{}'\ncase \"$1\" in\nshow) cat state ;;\ndaemon-reload) cp running state ;;\nstop) [ \"$2\" = infraternal-agent.service ] && cp stopped state ;;\nesac\nexit 0\n",
+            tools.display()
+        ),
+        0o700,
+    );
+    let (listener, server) = quiet_server();
+    let started = Failure::Link(crate::up_link::LinkRefusal::AgentStarted);
+    assert_eq!(
+        up_with_flags(&listener, &server, setting_aside()),
+        Err(started)
+    );
+    let join = machine.0.join("var/lib/infraternal/join");
+    assert!(join.join("retired-1/unit").exists());
+    assert!(fs::symlink_metadata(join.join("retired-1/wants")).is_ok());
+    assert!(fs::symlink_metadata(&files[0]).is_err());
+    assert!(fs::symlink_metadata(&files[1]).is_err());
+    assert!(agent.join("node-identity").exists(), "nothing else moved");
+    let (text, next) = started.text();
+    assert!(text.contains("won't start again at boot"), "{text}");
+    assert!(text.contains("keeps running until it is stopped"), "{text}");
+    // Exactly the printed stop.
+    let stop = next
+        .strip_prefix("Stop it with sudo systemctl ")
+        .and_then(|rest| rest.split_once(','))
+        .map(|(command, _)| command)
+        .unwrap();
+    let status = std::process::Command::new(tools.join("systemctl"))
+        .args(stop.split_whitespace())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(
+        up_with_flags(&listener, &server, setting_aside()),
+        Err(Failure::Unreachable),
+        "the set aside finished and the helper went on past the preflight"
+    );
+    assert!(!agent.exists());
+    assert!(join.join("retired-1/unit").exists());
+    assert!(join.join("retired-2/agent/node-identity").exists());
+    assert!(fs::symlink_metadata(join.join("retired-2/command")).is_ok());
+    assert!(fs::symlink_metadata(&files[2]).is_err());
+}
+
+/// Astra #901 r15 P1-2: a run killed between moves (here, right after the unit and its link
+/// moved) leaves those in `retired-1`; the next run sets the rest aside in `retired-2`, and
+/// what it reports names both places.
+#[test]
+fn a_set_aside_stopped_part_way_finishes_and_names_every_place() {
+    let machine = Substitute::new(true);
+    installed(&machine.0);
+    let agent = machine.0.join("var/lib/infraternal/agent");
+    fs::create_dir(agent.join("node-identity")).unwrap();
+    let files = unrecorded_service_files(&machine.0);
+    machine.service_stopped();
+    let owner = nix::unistd::geteuid().as_raw();
+    let systemctl = machine.0.join("tools/systemctl");
+    super::install::set_aside::TEST_STOP_AFTER_UNITS.set(true);
+    let first = super::install::set_aside::set_aside(&machine.0, owner, &systemctl, true);
+    super::install::set_aside::TEST_STOP_AFTER_UNITS.set(false);
+    assert!(
+        matches!(first, Err(super::install::set_aside::Refused::Failed(_))),
+        "{first:?}"
+    );
+    let join = machine.0.join("var/lib/infraternal/join");
+    assert!(join.join("retired-1/unit").exists());
+    assert!(agent.join("node-identity").exists());
+    let done = super::install::set_aside::set_aside(&machine.0, owner, &systemctl, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.retired, join.join("retired-2"));
+    assert_eq!(done.kept, [join.join("retired-1"), join.join("retired-2")]);
+    assert!(join.join("retired-2/agent/node-identity").exists());
+    assert!(fs::symlink_metadata(&files[2]).is_err());
+    let text = super::link_flow::kept_text(&done.kept, &done.retired).unwrap();
+    assert!(
+        text.contains(&join.join("retired-1").display().to_string()),
+        "{text}"
+    );
+    assert!(
+        text.contains(&join.join("retired-2").display().to_string()),
+        "{text}"
+    );
+    assert_eq!(
+        super::link_flow::kept_text(&done.kept[1..], &done.retired),
+        None
     );
 }
 

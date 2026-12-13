@@ -85,6 +85,11 @@ pub(crate) enum LinkRefusal {
     /// The agent's unit in /etc, or its enablement link, is not one `up` writes: a set aside
     /// never moves it, and its owner removes it (Astra #901 r14 P1-1).
     UnknownAgentUnit,
+    /// The infraternal agent service started while a set aside was moving its unit away: the
+    /// unit and its enablement link are already set aside, so it won't start again at boot,
+    /// but it keeps running until the person stops it. The rerun after that stop finishes the
+    /// set aside (Astra #901 r15 P1-2; a set aside only goes forward, never back).
+    AgentStarted,
 }
 
 /// Every refusal, in the order of [`LinkRefusal::code`]: the root helper sends a refusal to
@@ -96,7 +101,7 @@ pub(crate) enum LinkRefusal {
         reason = "only the Linux root helper sends refusals as bytes"
     )
 )]
-const LINK_REFUSALS: [LinkRefusal; 8] = [
+const LINK_REFUSALS: [LinkRefusal; 9] = [
     LinkRefusal::NoTerminal,
     LinkRefusal::RelayedSession,
     LinkRefusal::AlreadyInRoster,
@@ -105,6 +110,7 @@ const LINK_REFUSALS: [LinkRefusal; 8] = [
     LinkRefusal::AgentRunning,
     LinkRefusal::AgentInstalled,
     LinkRefusal::UnknownAgentUnit,
+    LinkRefusal::AgentStarted,
 ];
 
 #[cfg_attr(

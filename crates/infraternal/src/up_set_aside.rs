@@ -27,11 +27,19 @@
 //!    service manager must show the agent service inactive or failed with no main process.
 //! 4. **Nothing starts again.** The unit and its enablement link move first and the service
 //!    manager reloads, so it no longer knows a unit to start. Then the service is shown
-//!    stopped again and the process check runs again; if anything started in between, both
-//!    files go back where they were and nothing else moves.
+//!    stopped again and the process check runs again. If anything started in between, the
+//!    set aside stops there ([`Refused::Started`]): the unit stays set aside, so the service
+//!    won't start at boot, and the person stops what runs and runs `up` again, which sets
+//!    the rest aside into a new `retired-<n>`.
 //!
 //! Only then do the program folder, the agent's firewall policy, the command link and,
-//! last, the agent folder move. Each move checks that the entry is still the one checked in
+//! last, the agent folder move.
+//!
+//! A set aside only goes forward (Astra #901 r15 P1-2). Putting moved files back after a
+//! failure was rejected: the way back can fail too, and a half-restored install is worse
+//! than a half-retired one. What moved stays in its `retired-<n>`, nothing is deleted, and a
+//! rerun moves what is left into the next one. When it finishes, `up` names every
+//! `retired-<n>` in the pending join ([`SetAside::kept`]), so split parts are never lost. Each move checks that the entry is still the one checked in
 //! step 2 (device and inode), before and after. A file on another filesystem than the pending
 //! join (`/etc` or `/usr` apart from `/var`) is copied in (a link as a link), the copy and its
 //! folder are synced, the original is checked again, and only then is its name removed.
@@ -47,7 +55,7 @@ use nix::errno::Errno;
 use nix::fcntl::{OFlag, openat};
 use nix::libc;
 use nix::sys::stat::{FileStat, Mode, fchmod, fstat, mkdirat};
-use nix::unistd::{UnlinkatFlags, fchown, fsync, unlinkat};
+use nix::unistd::{fchown, fsync};
 
 use super::{SERVICE_BINARY, SERVICE_NAME};
 use crate::up::pinned::{
@@ -109,19 +117,25 @@ const KNOWN_UNITS: [(&str, &str); 3] = [
 pub(in crate::up) struct SetAside {
     /// The new `retired-<n>` folder in the pending join.
     pub(in crate::up) retired: PathBuf,
+    /// Every `retired-<n>` folder in the pending join, this one too, in order: an earlier
+    /// run stopped part way may have kept some files in another one.
+    pub(in crate::up) kept: Vec<PathBuf>,
     /// Whether the agent folder moved (it holds the keys and any Secrets).
     pub(in crate::up) folder: bool,
     /// Whether any install file moved (the unit, its link, the program, the command link).
     pub(in crate::up) files: bool,
 }
 
-/// Why a set aside did not happen. Except for [`Refused::Failed`], nothing moved, or what
-/// moved was put back.
+/// Why a set aside did not happen. Except for [`Refused::Started`] and [`Refused::Failed`],
+/// nothing moved; with those, what moved stays in its `retired-<n>` (never put back).
 #[derive(Debug)]
 pub(in crate::up) enum Refused {
-    /// The agent service, or another infraternal agent process, is running, or started while
-    /// the unit was being moved (`LinkRefusal::AgentRunning`).
+    /// The agent service, or another infraternal agent process, is running
+    /// (`LinkRefusal::AgentRunning`). Nothing moved.
     Running,
+    /// Something started after the unit and its enablement link moved into the `retired-<n>`
+    /// named here (`LinkRefusal::AgentStarted`). They stay there; nothing else moved.
+    Started(PathBuf),
     /// Install files are there and only the agent folder may move (`--start-over`;
     /// `LinkRefusal::AgentInstalled`).
     Installed,
@@ -514,42 +528,39 @@ fn quiet(
     match no_conflicts(root, owner, systemctl, folders, entries) {
         Ok(()) => Ok(true),
         Err(Refused::Failed(error)) => Err(error),
-        Err(Refused::Running | Refused::Installed | Refused::UnknownUnit(_)) => Ok(false),
+        Err(
+            Refused::Running | Refused::Started(_) | Refused::Installed | Refused::UnknownUnit(_),
+        ) => Ok(false),
     }
 }
 
-/// Step 4 of the module docs: move the agent's unit and its enablement link (`first`) into
-/// `retired`, recording each in `moved`, reload the service manager, and show everything
-/// quiet again. Any refusal leaves in `moved` what the caller must put back.
-fn take_units<'a>(
-    root: &Path,
-    owner: u32,
-    systemctl: &Path,
-    folders: &Folders,
-    entries: &[Entry],
-    first: &[&'a Entry],
-    retired: &Folder,
-    moved: &mut Vec<(&'a Entry, (u64, u64))>,
-) -> Result<(), Refused> {
-    for entry in first {
-        let identity = move_entry(
-            folders.at(entry.place)?,
-            entry.name,
-            retired,
-            entry.kept_as,
-            entry.kind,
-            entry.identity,
-        )?;
-        moved.push((*entry, identity));
+#[cfg(test)]
+thread_local! {
+    /// Set by a test to stop a set aside right after the unit and its link moved, as a run
+    /// that was killed there would.
+    pub(in crate::up) static TEST_STOP_AFTER_UNITS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Every `retired-<n>` folder in the pending join that holds anything, in order of `n` (one a
+/// failed run made but put nothing in keeps nothing, so it isn't named).
+fn kept(join: &Folder) -> io::Result<Vec<PathBuf>> {
+    let mut kept = Vec::new();
+    for entry in std::fs::read_dir(&join.path)? {
+        let name = entry?.file_name();
+        let number = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(crate::up::pinned::RETIRED_PREFIX))
+            .and_then(|number| number.parse::<u32>().ok());
+        let path = join.path.join(name);
+        if let Some(number) = number
+            && std::fs::read_dir(&path)?.next().is_some()
+        {
+            kept.push((number, path));
+        }
     }
-    if !moved.is_empty() {
-        super::run_systemctl(systemctl, &["daemon-reload"], None)?;
-    }
-    if quiet(root, owner, systemctl, folders, entries)? {
-        Ok(())
-    } else {
-        Err(Refused::Running)
-    }
+    kept.sort();
+    Ok(kept.into_iter().map(|(_, path)| path).collect())
 }
 
 /// Set aside what no install journal records under `root` (see the module docs), with the
@@ -600,32 +611,28 @@ pub(in crate::up) fn set_aside(
     let (first, mut rest): (Vec<&Entry>, Vec<&Entry>) = entries
         .iter()
         .partition(|entry| matches!(entry.place, Place::Units | Place::Wants));
-    let mut moved = Vec::new();
-    let held = take_units(
-        root, owner, systemctl, &folders, &entries, &first, &retired, &mut moved,
-    );
-    if let Err(refused) = held {
-        // Something started in between, or a step failed: the unit and its link go back
-        // where they were, and nothing else moves.
-        for (entry, identity) in moved.iter().rev() {
-            move_entry(
-                &retired,
-                entry.kept_as,
-                folders.at(entry.place)?,
-                entry.name,
-                entry.kind,
-                *identity,
-            )?;
-        }
-        if !moved.is_empty() {
-            super::run_systemctl(systemctl, &["daemon-reload"], None)?;
-        }
-        // The retired folder is empty again; removing it only ever removes an empty folder.
-        if let Some(name) = retired.path.file_name() {
-            unlinkat(&folders.join.fd, name, UnlinkatFlags::RemoveDir)?;
-            fsync(&folders.join.fd)?;
-        }
-        return Err(refused);
+    for entry in &first {
+        move_entry(
+            folders.at(entry.place)?,
+            entry.name,
+            &retired,
+            entry.kept_as,
+            entry.kind,
+            entry.identity,
+        )?;
+    }
+    if !first.is_empty() {
+        fsync(&retired.fd)?;
+        super::run_systemctl(systemctl, &["daemon-reload"], None)?;
+    }
+    #[cfg(test)]
+    if TEST_STOP_AFTER_UNITS.get() {
+        return Err(io::Error::other("stopped after the unit moved").into());
+    }
+    if !quiet(root, owner, systemctl, &folders, &entries)? {
+        // Only forward (see the module docs): the unit stays set aside, so the service won't
+        // start at boot; the rerun after it is stopped sets the rest aside.
+        return Err(Refused::Started(retired.path));
     }
     // The agent folder, with the keys and any Secrets, goes last.
     rest.sort_by_key(|entry| entry.kept_as == "agent");
@@ -656,6 +663,7 @@ pub(in crate::up) fn set_aside(
     fsync(&folders.join.fd)?;
     fsync(&folders.base.fd)?;
     Ok(Some(SetAside {
+        kept: kept(&folders.join)?,
         retired: retired.path,
         folder,
         files: entries.iter().any(|entry| entry.kept_as != "agent"),

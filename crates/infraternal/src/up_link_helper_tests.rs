@@ -1099,6 +1099,7 @@ fn a_refusal_reaches_up_by_name() {
         LinkRefusal::AgentRunning,
         LinkRefusal::AgentInstalled,
         LinkRefusal::UnknownAgentUnit,
+        LinkRefusal::AgentStarted,
     ] {
         let code = refusal.code();
         assert_ne!(code, 0);

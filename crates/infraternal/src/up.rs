@@ -128,9 +128,12 @@ const AGENT_INSTALLED_MARKER: &str = "UP_AGENT_INSTALLED";
 /// The root helper's result line for a set aside refused over an agent unit `up` did not
 /// write (`LinkRefusal::UnknownAgentUnit`, Astra #901 r14).
 const UNKNOWN_AGENT_UNIT_MARKER: &str = "UP_UNKNOWN_AGENT_UNIT";
+/// The root helper's result line for a set aside that found the service started after its
+/// unit moved (`LinkRefusal::AgentStarted`, Astra #901 r15 P1-2).
+const AGENT_STARTED_MARKER: &str = "UP_AGENT_STARTED";
 /// The link refusals the root helper reports by a result line of their own, since an exit
 /// code alone reads as a refused permission (Astra #901 r8, r12, r13).
-const LINK_REFUSAL_MARKERS: [(crate::up_link::LinkRefusal, &str); 5] = [
+const LINK_REFUSAL_MARKERS: [(crate::up_link::LinkRefusal, &str); 6] = [
     (crate::up_link::LinkRefusal::StartOver, START_OVER_MARKER),
     (
         crate::up_link::LinkRefusal::ForeignAgentFolder,
@@ -147,6 +150,10 @@ const LINK_REFUSAL_MARKERS: [(crate::up_link::LinkRefusal, &str); 5] = [
     (
         crate::up_link::LinkRefusal::UnknownAgentUnit,
         UNKNOWN_AGENT_UNIT_MARKER,
+    ),
+    (
+        crate::up_link::LinkRefusal::AgentStarted,
+        AGENT_STARTED_MARKER,
     ),
 ];
 /// What `up` says about an agent folder this join did not make: it names the folder, and it
@@ -502,6 +509,10 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
         LinkRefusal::UnknownAgentUnit => (
             "This device has an infraternal-agent.service file that infraternal up didn't write, so up won't move it. The file is named above.",
             "Keep that file. If its service is no longer needed, run sudo systemctl disable --now infraternal-agent.service and move the file to a folder you keep, then run this again.",
+        ),
+        LinkRefusal::AgentStarted => (
+            "The infraternal agent service started while up was setting it aside. Its service files are already set aside (named above), so it won't start again at boot, but it keeps running until it is stopped.",
+            "Stop it with sudo systemctl stop infraternal-agent.service, then run this again to finish.",
         ),
         LinkRefusal::AgentInstalled => (
             "This device has infraternal agent service files that up didn't install, so its folder wasn't set aside.",
