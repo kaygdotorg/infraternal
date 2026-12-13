@@ -354,7 +354,9 @@ pub enum Approver {
     Person(AccountId),
     /// A live host, signing with the identity key its record holds in the
     /// parent state (role byte [`crate::roles::HOST_APPROVER`]). It approves
-    /// exactly one thing: [`Operation::RotateHostKey`] for its own ID.
+    /// exactly one thing: [`Operation::RotateHostKey`] for its own ID. The
+    /// record must be of kind [`crate::record::MachineKind::Host`]; a device
+    /// record named here is refused, because a device's key approves nothing.
     Host(InstallationId),
 }
 
