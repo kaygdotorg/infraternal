@@ -259,8 +259,7 @@ pub(in crate::up) const OTHER_SOFTWARE: &str = "infraternal up didn't make it, s
 fn process_named(process: &Path) -> String {
     let id = process
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     match fs::read_link(process.join("exe")) {
         Ok(program) => format!("process {id} ({})", program.display()),
         Err(_) => format!("process {id}"),

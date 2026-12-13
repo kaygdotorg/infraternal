@@ -1498,9 +1498,10 @@ fn the_settle_check_says_joined_only_for_the_enrolled_server() {
 /// 2. `up`'s own unit with a drop-in that overrides its command: the drop-in is named; the
 ///    commands move both; preflight passes. Without the drop-in, systemd's own answers pass
 ///    the proof.
-/// 2b. A drop-in for every service: one that only sets how a stop failure ends passes; one
-///    that preloads a library is named as shared (affects every service), never as a file to
-///    move.
+///
+///    Row 2b, a drop-in for every service: one that only sets how a stop failure ends passes;
+///    one that preloads a library is named as shared (affects every service), never as a file
+///    to move.
 /// 3. `up`'s own install with its service running: refused as install files, nothing moved;
 ///    its commands stop the service and move it all; preflight passes.
 /// 4. This join's own agent folder with the service running (a transient unit): refused as
@@ -1546,8 +1547,9 @@ fn real_service_manager_rows() {
     }
     /// Every `/var/lib/infraternal-kept-<n>` folder.
     fn kept_folders() -> Vec<PathBuf> {
-        fs::read_dir("/var/lib")
-            .map(|entries| {
+        fs::read_dir("/var/lib").map_or_else(
+            |_| Vec::new(),
+            |entries| {
                 entries
                     .filter_map(Result::ok)
                     .map(|entry| entry.path())
@@ -1557,8 +1559,8 @@ fn real_service_manager_rows() {
                             .is_some_and(|name| name.starts_with("infraternal-kept-"))
                     })
                     .collect()
-            })
-            .unwrap_or_default()
+            },
+        )
     }
     if std::env::var_os("UP_REAL_SYSTEMD").is_none() {
         return;

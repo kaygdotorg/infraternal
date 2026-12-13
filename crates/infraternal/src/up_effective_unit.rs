@@ -140,7 +140,7 @@ impl Disagreement {
     }
 }
 
-/// The command lists `up`'s unit has: `with_pre` for the units that run the SELinux label
+/// The command lists `up`'s unit has: `with_pre` for the units that run the `SELinux` label
 /// step first (every one but the oldest). Each is (path, arguments, failure ignored).
 fn expected_exec(name: &str, with_pre: bool) -> Vec<(String, Vec<String>, bool)> {
     match name {
@@ -218,10 +218,10 @@ fn command_list(words: &[String]) -> Option<Vec<(String, Vec<String>, bool)>> {
     let mut commands = Vec::with_capacity(count.min(16));
     for _ in 0..count {
         let path = plain(words.next()?)?.to_owned();
-        let argc: usize = words.next()?.parse().ok()?;
-        let mut argv = Vec::with_capacity(argc.min(16));
-        for _ in 0..argc {
-            argv.push(plain(words.next()?)?.to_owned());
+        let count_of_arguments: usize = words.next()?.parse().ok()?;
+        let mut arguments = Vec::with_capacity(count_of_arguments.min(16));
+        for _ in 0..count_of_arguments {
+            arguments.push(plain(words.next()?)?.to_owned());
         }
         let ignore = match words.next()?.as_str() {
             "true" => true,
@@ -232,7 +232,7 @@ fn command_list(words: &[String]) -> Option<Vec<(String, Vec<String>, bool)>> {
         for _ in 0..7 {
             words.next()?.parse::<i64>().ok()?;
         }
-        commands.push((path, argv, ignore));
+        commands.push((path, arguments, ignore));
     }
     words.next().is_none().then_some(commands)
 }

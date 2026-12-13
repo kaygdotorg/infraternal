@@ -59,7 +59,7 @@ const MANAGER_FOLDERS: [&str; 4] = [
 /// # Errors
 /// A path can't be inspected, or the data folder holds a name that isn't text (no command
 /// could name it).
-pub(in crate::up) fn foreign_paths(
+pub(super) fn foreign_paths(
     root: &Path,
     owner: u32,
     recovery: &journal::Snapshot,
@@ -134,7 +134,7 @@ pub(in crate::up) fn foreign_paths(
 ///
 /// # Errors
 /// As [`foreign_paths`].
-pub(in crate::up) fn manual_steps(
+pub(super) fn manual_steps(
     root: &Path,
     owner: u32,
     recovery: &journal::Snapshot,
