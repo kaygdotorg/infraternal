@@ -51,7 +51,11 @@ async fn join_through_helper(
     std::thread::JoinHandle<io::Result<Served>>,
 ) {
     let (mut pipe, thread) = helper(join.to_owned());
-    let Started::Offer(offer) = pipe.start(false, false, false, "build-01").await.unwrap() else {
+    let Started::Offer(offer) = pipe
+        .start(false, false, false, false, "build-01")
+        .await
+        .unwrap()
+    else {
         panic!("a fresh pending join offers");
     };
     let tags = LinkTags::new(JoinSecret::random().unwrap(), &offer, ORIGIN);
@@ -780,15 +784,21 @@ async fn an_identity_in_an_unrecorded_agent_folder_is_retired_only_when_it_is_ou
     assert!(marked(&join));
 
     write_marker(&join, &ours);
-    retire_agent_folder(&join, &agent).unwrap();
+    // Only a folder no one else may change is set aside (Astra #901 r13 P1).
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(retire_agent_folder(&join, &agent, &[]).is_err());
+    assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_ok());
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let retired = retire_agent_folder(&join, &agent, &[]).unwrap();
+    assert_eq!(retired, join.join("retired-1"));
     assert!(std::fs::symlink_metadata(&agent).is_err());
-    assert!(std::fs::symlink_metadata(join.join("retired-1").join(IDENTITY_FOLDER)).is_ok());
+    assert!(std::fs::symlink_metadata(join.join("retired-1/agent").join(IDENTITY_FOLDER)).is_ok());
     assert_eq!(
         recovered(&join, &agent, InstallState::Absent).unwrap(),
         Recovered::StartOver
     );
     let fresh = fresh_holder(&join, "build-01".to_owned(), true).unwrap();
-    assert!(std::fs::symlink_metadata(join.join("retired-1").join(IDENTITY_FOLDER)).is_ok());
+    assert!(std::fs::symlink_metadata(join.join("retired-1/agent").join(IDENTITY_FOLDER)).is_ok());
     assert_ne!(
         fresh.offer().installation_id.0,
         settle.installation().into_bytes(),
@@ -1042,26 +1052,38 @@ fn frames_are_bounded_and_exact() {
     trailing.push(0);
     assert!(split(&trailing, [1, 2]).is_err(), "trailing bytes");
     assert_eq!(
-        parse_start(&start_payload(true, true, false, "a")).unwrap(),
+        parse_start(&start_payload(true, true, false, false, "a")).unwrap(),
         Start {
             rejoin: true,
             abort: true,
             start_over: false,
+            set_aside: false,
             name: "a".to_owned(),
         }
     );
     assert!(
-        parse_start(&start_payload(false, false, true, "a"))
+        parse_start(&start_payload(false, false, true, false, "a"))
             .unwrap()
             .start_over
     );
+    // `--set-aside-foreign` is a start-over that may also set aside (Astra #901 r13).
+    let set_aside = parse_start(&start_payload(false, false, false, true, "a")).unwrap();
+    assert!(set_aside.start_over && set_aside.set_aside);
     assert!(
-        parse_start(&start_payload(false, true, false, "a")).is_err(),
+        parse_start(&[8, b'a']).is_err(),
+        "set aside without start over"
+    );
+    assert!(
+        parse_start(&[1 | 4 | 8, b'a']).is_err(),
+        "set aside with --rejoin"
+    );
+    assert!(
+        parse_start(&start_payload(false, true, false, false, "a")).is_err(),
         "--abort without --rejoin"
     );
     assert!(
-        parse_start(&start_payload(true, false, true, "a")).is_err(),
+        parse_start(&start_payload(true, false, true, false, "a")).is_err(),
         "--start-over with --rejoin"
     );
-    assert!(parse_start(&[8, b'a']).is_err(), "an unknown flag");
+    assert!(parse_start(&[16, b'a']).is_err(), "an unknown flag");
 }

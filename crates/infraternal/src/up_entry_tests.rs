@@ -5,7 +5,7 @@ use super::{Failure, INSTALL_CHECK_REQUEST, Machine, TEST_MACHINE, TEST_SERVER_C
 use std::{
     fs, io,
     net::TcpListener,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -42,6 +42,23 @@ impl Substitute {
             nix_store: root.join("nix/store"),
         }));
         Self(root)
+    }
+
+    /// The substitute service manager shows the infraternal agent service stopped, the proof
+    /// a set aside needs (Astra #901 r13).
+    fn service_stopped(&self) {
+        super::install::service_manager_stub(
+            &self.0.join("tools/systemctl"),
+            "ActiveState=inactive\nMainPID=0\n",
+        );
+    }
+
+    /// The substitute service manager shows the infraternal agent service running.
+    fn service_running(&self) {
+        super::install::service_manager_stub(
+            &self.0.join("tools/systemctl"),
+            "ActiveState=active\nMainPID=4242\n",
+        );
     }
 
     /// Everything `sudo` was asked to run.
@@ -121,6 +138,7 @@ fn installed(root: &Path) {
     let base = root.join("var/lib/infraternal");
     fs::create_dir_all(base.join("agent")).unwrap();
     fs::set_permissions(&base, fs::Permissions::from_mode(0o711)).unwrap();
+    fs::set_permissions(base.join("agent"), fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 /// #713: a machine without `nft` is refused before `sudo` or the server.
@@ -255,11 +273,13 @@ fn an_ordinary_account_asks_root_to_recover_before_the_preflight() {
 
 /// The root helper's settle check: without `--start-over` a join that must start over is a
 /// typed refusal, with it the check passes and leaves the retiring to the join itself. An
-/// agent folder this join did not make is refused either way (r12 P2-5).
+/// agent folder this join did not make is refused with either (r12 P2-5), and set aside only
+/// by `--set-aside-foreign`'s request, once the service is shown stopped (r13).
 #[test]
 fn the_root_helper_answers_the_settle_check() {
     let machine = Substitute::new(true);
     let join = marked(&machine.0);
+    let agent = machine.0.join("var/lib/infraternal/agent");
     for request in [b"UPSETTL\0", b"UPSETTL\x01"] {
         assert_eq!(
             helper(request),
@@ -269,7 +289,16 @@ fn the_root_helper_answers_the_settle_check() {
         );
     }
     assert!(join.join("settling").exists());
-    fs::remove_dir_all(machine.0.join("var/lib/infraternal/agent")).unwrap();
+    machine.service_running();
+    assert_eq!(
+        helper(b"UPSETTL\x02"),
+        Err(Failure::Link(crate::up_link::LinkRefusal::AgentRunning))
+    );
+    assert!(agent.join("node-identity").exists());
+    machine.service_stopped();
+    assert_eq!(helper(b"UPSETTL\x02"), Ok(()));
+    assert!(!agent.exists());
+    assert!(join.join("retired-1/agent/node-identity").exists());
     assert_eq!(
         helper(b"UPSETTL\0"),
         Err(Failure::Link(crate::up_link::LinkRefusal::StartOver))
@@ -278,7 +307,7 @@ fn the_root_helper_answers_the_settle_check() {
     assert!(join.join("settling").exists());
     // Anything else after the request name is no settle check.
     assert_ne!(
-        helper(b"UPSETTL\x02"),
+        helper(b"UPSETTL\x03"),
         Err(Failure::Link(crate::up_link::LinkRefusal::StartOver))
     );
 }
@@ -298,7 +327,7 @@ fn a_marker_is_reconciled_only_under_the_journal_lock() {
             .unwrap();
     let lock = crate::up_link_helper::lock_join(&machine.0).unwrap();
     assert_eq!(
-        super::link_flow::recover_settle(&substitute, true, &lock),
+        super::link_flow::recover_settle(&substitute, true, false, &lock),
         Err(Failure::LocalState)
     );
     assert!(join.join("settling").exists());
@@ -313,14 +342,14 @@ fn a_marker_is_reconciled_only_under_the_journal_lock() {
     fs::write(&join, b"not a folder").unwrap();
     assert!(super::link_flow::settle_marker_seen(&machine.0));
     assert_eq!(
-        super::link_flow::recover_settle(&substitute, true, &lock),
+        super::link_flow::recover_settle(&substitute, true, false, &lock),
         Err(Failure::LocalState)
     );
     drop(held);
     // With the lock free, the failed probe still goes the locked way and fails on the
     // pending join it cannot read, never "nothing to recover".
     assert_eq!(
-        super::link_flow::recover_settle(&substitute, true, &lock),
+        super::link_flow::recover_settle(&substitute, true, false, &lock),
         Err(Failure::LocalState)
     );
 }
@@ -352,10 +381,52 @@ fn starting_over() -> super::LinkFlags {
     }
 }
 
-/// Astra #901 r12 P2-5, this join's own identity in an agent folder with no install records,
-/// through two commands. Without `--start-over` it is the start-over refusal and nothing
-/// moves; with it, the whole agent folder is retired into the pending join (kept, never
-/// deleted) and `up` goes past the preflight to the server check.
+/// `--set-aside-foreign` options.
+fn setting_aside() -> super::LinkFlags {
+    super::LinkFlags {
+        set_aside_foreign: true,
+        ..super::LinkFlags::default()
+    }
+}
+
+/// The folder at `path` is a real folder of this user's with mode 0700.
+fn root_only(path: &Path) -> bool {
+    let metadata = fs::symlink_metadata(path).unwrap();
+    metadata.is_dir()
+        && metadata.uid() == nix::unistd::geteuid().as_raw()
+        && metadata.mode() & 0o7777 == 0o700
+}
+
+/// The infraternal agent's install files `up` did not record: a unit, its enablement link
+/// and the command link, as another install would leave them.
+fn unrecorded_service_files(root: &Path) -> [PathBuf; 3] {
+    let units = root.join("etc/systemd/system");
+    let wants = units.join("multi-user.target.wants");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(&wants)
+        .unwrap();
+    let bin = root.join("usr/local/bin");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(&bin)
+        .unwrap();
+    let unit = units.join("infraternal-agent.service");
+    fs::write(&unit, b"[Service]\n").unwrap();
+    let enabled = wants.join("infraternal-agent.service");
+    std::os::unix::fs::symlink("/etc/systemd/system/infraternal-agent.service", &enabled).unwrap();
+    let command = bin.join("infraternal");
+    std::os::unix::fs::symlink(super::SERVICE_BINARY, &command).unwrap();
+    [unit, enabled, command]
+}
+
+/// Astra #901 r12 P2-5 and r13 P1, this join's own identity in an agent folder with no install
+/// records, through each command `up` names. Without `--start-over` it is the start-over
+/// refusal; with it while the service runs, the service refusal; once it is shown stopped,
+/// the whole agent folder is set aside into a root-only `retired-1` (kept, never deleted)
+/// and `up` goes past the preflight to the server check.
 #[test]
 fn an_orphaned_agent_folder_is_retired_by_start_over() {
     let machine = Substitute::new(true);
@@ -370,6 +441,14 @@ fn an_orphaned_agent_folder_is_retired_by_start_over() {
     );
     assert!(agent.join("node-identity").exists());
     assert!(join.join("settling").exists());
+    machine.service_running();
+    assert_eq!(
+        up_with_flags(&listener, &server, starting_over()),
+        Err(Failure::Link(crate::up_link::LinkRefusal::AgentRunning))
+    );
+    assert!(agent.join("node-identity").exists());
+    assert!(!join.join("retired-1").exists());
+    machine.service_stopped();
     TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
     assert_eq!(
         up_with_flags(&listener, &server, starting_over()),
@@ -377,42 +456,157 @@ fn an_orphaned_agent_folder_is_retired_by_start_over() {
         "the preflight still refused"
     );
     assert!(!agent.exists());
-    assert!(join.join("retired-1/node-identity").exists());
+    assert!(join.join("retired-1/agent/node-identity").exists());
+    assert!(root_only(&join.join("retired-1")));
+    assert!(root_only(&join.join("retired-1/agent")));
     // Removing the pending join keeps the retired folder.
     crate::up_link_helper::start_over(&join).unwrap();
-    assert!(join.join("retired-1/node-identity").exists());
+    assert!(join.join("retired-1/agent/node-identity").exists());
     assert!(!join.join("settling").exists());
 }
 
-/// Astra #901 r12 P2-5, an identity this join did not make, through the commands the refusal
-/// names: `--start-over` is refused and moves nothing; once `uninstall --system` removed the
-/// folder (the test removes it), `up --start-over` goes past the preflight.
+/// Astra #901 r13 P1: `--start-over` never moves an agent folder that sits beside install
+/// files `up` did not record, and it names the one command that does; that command sets the
+/// files aside with the folder, so the old service no longer starts, and `up` goes on.
 #[test]
-fn a_foreign_agent_folder_is_never_moved() {
+fn unrecorded_service_files_are_set_aside_only_by_set_aside_foreign() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    let join = orphaned(&machine.0);
+    let agent = machine.0.join("var/lib/infraternal/agent");
+    let files = unrecorded_service_files(&machine.0);
+    machine.service_stopped();
+    let (listener, server) = quiet_server();
+    let refused = Failure::Link(crate::up_link::LinkRefusal::AgentInstalled);
+    assert_eq!(
+        up_with_flags(&listener, &server, starting_over()),
+        Err(refused)
+    );
+    assert!(agent.join("node-identity").exists());
+    assert!(files.iter().all(|file| fs::symlink_metadata(file).is_ok()));
+    assert!(!join.join("retired-1").exists());
+    let next = super::named_next(refused, &server).unwrap();
+    assert!(
+        next.contains(&format!("sudo infraternal up {server} --set-aside-foreign")),
+        "{next}"
+    );
+    TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
+    assert_eq!(
+        up_with_flags(&listener, &server, setting_aside()),
+        Err(Failure::Unreachable)
+    );
+    assert!(!agent.exists());
+    assert!(files.iter().all(|file| fs::symlink_metadata(file).is_err()));
+    let retired = join.join("retired-1");
+    assert!(root_only(&retired));
+    assert!(retired.join("agent/node-identity").exists());
+    assert_eq!(
+        fs::read(retired.join("unit")).unwrap(),
+        b"[Service]\n",
+        "the unit was kept"
+    );
+    assert_eq!(
+        fs::read_link(retired.join("wants")).unwrap(),
+        Path::new("/etc/systemd/system/infraternal-agent.service")
+    );
+    assert_eq!(
+        fs::read_link(retired.join("command")).unwrap(),
+        Path::new(super::SERVICE_BINARY)
+    );
+}
+
+/// Astra #901 r12 P2-5 and r13 P2, an identity this join did not make, through the exact
+/// commands `up` prints: `--start-over` is refused, moves nothing, and names
+/// `--set-aside-foreign`; that command, while the service runs, is refused and names how to
+/// stop it; once it is shown stopped, the folder is set aside whole into a root-only
+/// `retired-1` and `up` goes past the preflight.
+#[test]
+fn a_foreign_agent_folder_is_set_aside_only_by_its_own_command() {
     let machine = Substitute::new(true);
     #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
     crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
     let join = marked(&machine.0);
     let agent = machine.0.join("var/lib/infraternal/agent");
     let (listener, server) = quiet_server();
+    let foreign = Failure::Link(crate::up_link::LinkRefusal::ForeignAgentFolder);
     assert_eq!(
         up_with_flags(&listener, &server, starting_over()),
-        Err(Failure::Link(
-            crate::up_link::LinkRefusal::ForeignAgentFolder
-        ))
+        Err(foreign)
     );
     assert!(agent.join("node-identity").exists());
-    assert!(join.join("settling").exists());
     assert_eq!(
         fs::read_dir(&join).unwrap().count(),
         1,
         "something was retired"
     );
-    fs::remove_dir_all(&agent).unwrap();
+    let next = super::named_next(foreign, &server).unwrap();
+    assert_eq!(
+        next,
+        format!(
+            "Its keys and any Secrets stay in a folder up sets aside, never deleted. Run sudo infraternal up {server} --set-aside-foreign."
+        )
+    );
+    machine.service_running();
+    let running = Failure::Link(crate::up_link::LinkRefusal::AgentRunning);
+    assert_eq!(
+        up_with_flags(&listener, &server, setting_aside()),
+        Err(running)
+    );
+    assert_eq!(
+        running.text().1,
+        "Stop it with sudo systemctl stop infraternal-agent.service, then run this again."
+    );
+    assert!(agent.join("node-identity").exists());
+    assert!(!join.join("retired-1").exists());
+    machine.service_stopped();
     TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
     assert_eq!(
-        up_with_flags(&listener, &server, starting_over()),
+        up_with_flags(&listener, &server, setting_aside()),
         Err(Failure::Unreachable)
+    );
+    assert!(!agent.exists());
+    assert!(root_only(&join.join("retired-1")));
+    assert!(join.join("retired-1/agent/node-identity").exists());
+}
+
+/// Astra #901 r13 P1: a set aside checks the agent folder itself first. One that others may
+/// change, or a link in its place, is refused, and nothing moves.
+#[test]
+fn a_set_aside_refuses_an_agent_folder_it_cannot_vouch_for() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    let join = marked(&machine.0);
+    let agent = machine.0.join("var/lib/infraternal/agent");
+    machine.service_stopped();
+    let (listener, server) = quiet_server();
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(
+        up_with_flags(&listener, &server, setting_aside()),
+        Err(Failure::LocalState)
+    );
+    assert!(agent.join("node-identity").exists());
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o700)).unwrap();
+    let elsewhere = machine.0.join("elsewhere");
+    fs::rename(&agent, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &agent).unwrap();
+    assert_eq!(
+        up_with_flags(&listener, &server, setting_aside()),
+        Err(Failure::LocalState)
+    );
+    assert!(elsewhere.join("node-identity").exists());
+    assert!(
+        fs::symlink_metadata(&agent)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        fs::read_dir(&join)
+            .unwrap()
+            .all(|entry| !entry.unwrap().path().join("agent").exists()),
+        "nothing was moved into a retired folder"
     );
 }
 
@@ -429,7 +623,12 @@ fn only_one_run_at_a_time_owns_the_pending_join() {
     assert_eq!(second.kind(), io::ErrorKind::WouldBlock);
     for start_over in [false, true] {
         assert_eq!(
-            super::link_flow::settle_check(&substitute, "https://mesh.example.org", start_over),
+            super::link_flow::settle_check(
+                &substitute,
+                "https://mesh.example.org",
+                start_over,
+                false
+            ),
             Err(Failure::LocalState)
         );
     }
@@ -533,7 +732,7 @@ fn a_trailing_dot_is_the_same_enrolled_server() {
     for typed in ["https://infra.example.org", "https://infra.example.org."] {
         leftover_marker(&machine.0);
         assert_eq!(
-            super::link_flow::settle_check(&substitute, typed, false),
+            super::link_flow::settle_check(&substitute, typed, false, false),
             Ok(true),
             "{typed}"
         );
@@ -585,13 +784,13 @@ fn the_settle_check_says_joined_only_for_the_enrolled_server() {
     super::install::committed_install(&machine.0, Some("https://mesh.example.org"));
     let join = leftover_marker(&machine.0);
     assert_eq!(
-        super::link_flow::settle_check(&substitute, "https://other.example.org", false),
+        super::link_flow::settle_check(&substitute, "https://other.example.org", false, false),
         Ok(false)
     );
     assert!(!join.exists());
     leftover_marker(&machine.0);
     assert_eq!(
-        super::link_flow::settle_check(&substitute, "https://mesh.example.org", false),
+        super::link_flow::settle_check(&substitute, "https://mesh.example.org", false, false),
         Ok(true)
     );
 }

@@ -568,6 +568,19 @@ mod tests {
             ])
             .expect("the start-over flag");
         assert!(super::selected(&matches).matches.get_flag("start-over"));
+        let matches = build(&registry)
+            .try_get_matches_from([
+                "infraternal",
+                "up",
+                "https://mesh.example.org",
+                "--set-aside-foreign",
+            ])
+            .expect("the set-aside flag");
+        assert!(
+            super::selected(&matches)
+                .matches
+                .get_flag("set-aside-foreign")
+        );
     }
 
     #[test]

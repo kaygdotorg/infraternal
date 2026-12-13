@@ -203,6 +203,7 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
         rejoin,
         abort,
         start_over,
+        set_aside,
         name,
     } = pipe::parse_start(&payload).map_err(|_| invalid())?;
     let mut output = io::stdout();
@@ -233,7 +234,7 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
     // A settle a crash or a failed undo left behind is reconciled before anything else, so a
     // half-finished install is never taken for a joined device and `--start-over` never
     // discards keys this could recover (Astra #901 r7; `up_link_helper::recover`).
-    let (recovered, install) = match recover_settle(machine, start_over, &lock) {
+    let (recovered, install) = match recover_settle(machine, start_over, set_aside, &lock) {
         Ok(found) => found,
         Err(Failure::Link(crate::up_link::LinkRefusal::StartOver)) => {
             let _ = write_started(&mut output, &Started::StartOver);
@@ -369,20 +370,22 @@ pub(super) fn settle_marker_seen(root: &Path) -> bool {
 ///
 /// Paths are under `machine.root`, so tests run this on a scratch root.
 ///
-/// This join's own identity in an agent folder no install records ([`Recovered::Orphaned`],
-/// Astra #901 r12 P2-5) is retired whole into the pending join under both locks when
-/// `start_over` is set, and the result is then `StartOver`: the install begins again on an
-/// empty agent folder. An identity there that this join did not make is someone else's and is
-/// never moved.
+/// An agent folder no install journal records is set aside whole into the pending join under
+/// both locks ([`set_aside`], Astra #901 r12 P2-5, r13): this join's own identity there
+/// ([`Recovered::Orphaned`]) with `start_over`, and an identity this join did not make
+/// (`ForeignAgentFolder`) only with `set_aside` (`--set-aside-foreign`, which is a start-over
+/// too). The result is then `StartOver`: the install begins again on an empty agent folder.
 ///
 /// # Errors
 /// [`Failure::Link`] with `StartOver` when the join must start over and `start_over` is not
-/// set, or with `ForeignAgentFolder` for an agent folder this join did not make;
-/// [`Failure::NoSystemd`] without a trusted service manager; [`Failure::LocalState`] for any
-/// other error, the marker kept.
+/// set; with `ForeignAgentFolder` for an agent folder this join did not make, without
+/// `set_aside`; with `AgentRunning` or `AgentInstalled` when a set aside is refused
+/// ([`set_aside`]). [`Failure::NoSystemd`] without a trusted service manager;
+/// [`Failure::LocalState`] for any other error, the marker kept.
 pub(super) fn recover_settle(
     machine: &Machine,
     start_over: bool,
+    set_aside: bool,
     _lock: &pipe::JoinLock,
 ) -> Result<(Recovered, InstallState), Failure> {
     let local = |error: io::Error| {
@@ -403,12 +406,16 @@ pub(super) fn recover_settle(
                     .map_err(local)?;
             let agent = rooted(&machine.root, SERVICE_DATA);
             let recovered = match recover(&join, &agent, install) {
-                Ok(Recovered::Orphaned) if start_over => {
-                    pipe::retire_agent_folder(&join, &agent).map_err(local)?;
+                Ok(Recovered::Orphaned) if start_over || set_aside => {
+                    self::set_aside(machine, &systemctl, &join, &agent, set_aside)?;
                     Recovered::StartOver
                 }
                 Ok(Recovered::Orphaned) => Recovered::StartOver,
                 Ok(recovered) => recovered,
+                Err(error) if pipe::foreign_agent_folder(&error) && set_aside => {
+                    self::set_aside(machine, &systemctl, &join, &agent, true)?;
+                    Recovered::StartOver
+                }
                 Err(error) if pipe::foreign_agent_folder(&error) => {
                     return Err(Failure::Link(
                         crate::up_link::LinkRefusal::ForeignAgentFolder,
@@ -420,10 +427,68 @@ pub(super) fn recover_settle(
             (recovered, install)
         }
     };
-    if recovered == Recovered::StartOver && !start_over {
+    if recovered == Recovered::StartOver && !(start_over || set_aside) {
         return Err(Failure::Link(crate::up_link::LinkRefusal::StartOver));
     }
     Ok((recovered, install))
+}
+
+/// Set an agent folder no install journal records aside into the pending join `join` (Astra
+/// #901 r12 P2-5, r13), after the proofs that nothing is using it or installed around it:
+///
+/// - the service manager shows the infraternal agent service stopped (inactive or failed,
+///   no main process). It is never stopped here, since no record says `up` started it:
+///   [`LinkRefusal::AgentRunning`](crate::up_link::LinkRefusal::AgentRunning) otherwise;
+/// - the agent's install files no journal records (`install::unrecorded_files`) move with
+///   the folder only with `with_files` (`--set-aside-foreign`). Without it any of them
+///   refuses with [`LinkRefusal::AgentInstalled`](crate::up_link::LinkRefusal::AgentInstalled),
+///   whose next step is that flag.
+///
+/// The folder and files then go into a root-only `retired-<n>`
+/// ([`pipe::retire_agent_folder`], which checks the folder's owner, mode and type), the
+/// service manager reloads its units when files moved, and `up` says where, on standard error, which the person sees and which a JSON result never mixes
+/// with.
+///
+/// # Errors
+/// As above, and [`Failure::LocalState`] when a check or a move fails.
+fn set_aside(
+    machine: &Machine,
+    systemctl: &Path,
+    join: &Path,
+    agent: &Path,
+    with_files: bool,
+) -> Result<(), Failure> {
+    use crate::up_link::LinkRefusal;
+    let local = |error: io::Error| {
+        eprintln!("infraternal up: {error}");
+        Failure::LocalState
+    };
+    if !super::install::agent_service_stopped(systemctl).map_err(local)? {
+        return Err(Failure::Link(LinkRefusal::AgentRunning));
+    }
+    let files = super::install::unrecorded_files(&machine.root).map_err(local)?;
+    if !files.is_empty() && !with_files {
+        return Err(Failure::Link(LinkRefusal::AgentInstalled));
+    }
+    let retired = pipe::retire_agent_folder(join, agent, &files).map_err(local)?;
+    if !files.is_empty() {
+        super::install::reload_units(systemctl).map_err(local)?;
+    }
+    eprintln!("{}", set_aside_text(&retired, !files.is_empty()));
+    Ok(())
+}
+
+/// What `up` says after [`set_aside`]: where the folder went, that its keys and any Secrets
+/// stay there, and, when install files went too, that the old service no longer starts.
+pub(super) fn set_aside_text(retired: &Path, with_files: bool) -> String {
+    let mut text = format!(
+        "infraternal up: Set aside the old agent folder at {}. Its keys and any Secrets stay there.",
+        retired.display()
+    );
+    if with_files {
+        text.push_str(" Its service files are there too, so the old service doesn't start again.");
+    }
+    text
 }
 
 /// The canonical server origin the device under `root` is enrolled to, or `None` when it has
@@ -449,12 +514,13 @@ pub(super) fn settle_check(
     machine: &Machine,
     origin: &str,
     start_over: bool,
+    set_aside: bool,
 ) -> Result<bool, Failure> {
     let lock = pipe::lock_join(&machine.root).map_err(|error| {
         eprintln!("infraternal up: {error}");
         Failure::LocalState
     })?;
-    if recover_settle(machine, start_over, &lock)?.0 != Recovered::Installed {
+    if recover_settle(machine, start_over, set_aside, &lock)?.0 != Recovered::Installed {
         return Ok(false);
     }
     let enrolled = enrolled_origin(&machine.root).map_err(|error| {
@@ -621,7 +687,13 @@ impl Link {
         let output = child.stdin.take().ok_or(Failure::Runtime)?;
         let mut pipe = pipe::PipeHolder::new(input, output);
         let started = pipe
-            .start(flags.rejoin, flags.abort, flags.start_over, name)
+            .start(
+                flags.rejoin,
+                flags.abort,
+                flags.start_over,
+                flags.set_aside_foreign,
+                name,
+            )
             .await;
         // The helper never answered: sudo refused, or the helper failed before its frame.
         let Ok(started) = started else {

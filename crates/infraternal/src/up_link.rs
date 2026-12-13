@@ -70,9 +70,18 @@ pub(crate) enum LinkRefusal {
     /// remove the device in Devices, then `up --start-over` (#801 L1).
     StartOver,
     /// The agent's folder holds keys this join did not make, with no install records: it
-    /// may hold Secrets, so `up` never changes it. Save Secrets, `uninstall --system`, then
-    /// `up --start-over` (Astra #901 r12 P2-5).
+    /// may hold Secrets, so a plain `up` or `--start-over` never changes it. `up
+    /// --set-aside-foreign` moves it, whole, into a root-only folder and keeps it there
+    /// (Astra #901 r12 P2-5, r13).
     ForeignAgentFolder,
+    /// An agent folder no install journal records is to be set aside, and the infraternal
+    /// agent service is not shown stopped: nothing moves until the person stops it (Astra
+    /// #901 r13 P1).
+    AgentRunning,
+    /// `--start-over` found the infraternal agent's install files (its unit, enablement link,
+    /// program folder or command link) with no install journal: they are not this join's, so
+    /// only `--set-aside-foreign` moves them, with the folder (Astra #901 r13 P1).
+    AgentInstalled,
 }
 
 /// What link mode needs to know about where `up` runs.

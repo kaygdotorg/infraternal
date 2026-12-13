@@ -218,6 +218,79 @@ pub(super) fn service_still_running(error: &io::Error) -> bool {
         .is_some_and(|inner| inner.downcast_ref::<ServiceStillRunning>().is_some())
 }
 
+/// The infraternal agent's install files that `--set-aside-foreign` moves with an agent
+/// folder no install journal records (Astra #901 r13): the agent's program folder, its unit,
+/// the unit's enablement link and the `infraternal` command link. Each entry is the path under
+/// `root` and the name it gets inside the retired folder. Only files that exist are listed,
+/// and the command link only while it is a link to the agent's program, the one `up` itself
+/// makes: any other `/usr/local/bin/infraternal` is the preflight's to refuse, never moved.
+///
+/// The caller runs this only where no journal records the install, so every file listed is
+/// one `up` cannot account for: a plain `up` or `--start-over` refuses on any of them.
+///
+/// # Errors
+/// A path cannot be inspected.
+pub(super) fn unrecorded_files(root: &Path) -> io::Result<Vec<(PathBuf, &'static str)>> {
+    let mut files = Vec::new();
+    for (relative, name) in [
+        ("var/lib/infraternal/bin", "bin"),
+        ("etc/systemd/system/infraternal-agent.service", "unit"),
+        (
+            "etc/systemd/system/multi-user.target.wants/infraternal-agent.service",
+            "wants",
+        ),
+    ] {
+        let path = root.join(relative);
+        if existing(&path)?.is_some() {
+            files.push((path, name));
+        }
+    }
+    let link = root.join(PATH_BINARY.trim_start_matches('/'));
+    if existing(&link)?.is_some_and(|metadata| metadata.file_type().is_symlink())
+        && fs::read_link(&link)? == Path::new(SERVICE_BINARY)
+    {
+        files.push((link, "command"));
+    }
+    Ok(files)
+}
+
+/// Whether the infraternal agent service is shown stopped ([`service_stopped`]), for a set
+/// aside of an agent folder no journal records (Astra #901 r13 P1). Nothing is stopped here:
+/// a unit `up` did not write is never touched, so the person stops it.
+///
+/// # Errors
+/// As [`service_stopped`]: an answer that cannot be read is never taken for stopped.
+pub(super) fn agent_service_stopped(systemctl: &Path) -> io::Result<bool> {
+    service_stopped(systemctl)
+}
+
+/// Have the service manager reload its units after `--set-aside-foreign` moved the agent's
+/// unit and enablement link away (Astra #901 r13), so it forgets the stopped service and the
+/// preflight, which also asks the manager which units it knows, finds no agent service.
+///
+/// # Errors
+/// The reload fails.
+pub(super) fn reload_units(systemctl: &Path) -> io::Result<()> {
+    run_systemctl(systemctl, &["daemon-reload"], None)
+}
+
+/// Write a stand-in service manager to `path` for tests: `show` answers `shown` (for example
+/// `ActiveState=inactive\nMainPID=0\n`, the stopped proof), every other call succeeds
+/// silently. Shared by the `up` entry tests and the G2 `server init` tests (Astra #901 r13).
+#[cfg(test)]
+pub(crate) fn service_manager_stub(path: &Path, shown: &str) {
+    let answer = path.with_extension("shown");
+    fs::write(&answer, shown).expect("stub answer");
+    crate::test_executable::write(
+        path,
+        &format!(
+            "#!/bin/sh\n[ \"$1\" != show ] || cat '{}'\nexit 0\n",
+            answer.display()
+        ),
+        0o700,
+    );
+}
+
 /// Whether the service manager reports the infraternal agent service as stopped: its state
 /// is `inactive` or `failed` and it has no main process. Every other state, `deactivating`
 /// included, counts as running. Only the two properties asked for are read; a missing one

@@ -28,10 +28,11 @@
 //!   stays until `--start-over` removes the pending join.
 //! - **The identity is in an agent folder no unfinished install records** (Astra #901 r12
 //!   P2-5). When it is this settle's own identity (it matches the marker), nothing ever ran
-//!   there: [`Recovered::Orphaned`], and `--start-over` retires the whole agent folder into
+//!   there: [`Recovered::Orphaned`], and `--start-over` sets the whole agent folder aside into
 //!   the pending join, never deleting it ([`retire_agent_folder`]). When it does not match,
-//!   the folder is someone else's and may hold Secrets: [`ForeignAgentFolder`], and nothing
-//!   moves.
+//!   the folder is someone else's and may hold Secrets: [`ForeignAgentFolder`], and only
+//!   `--set-aside-foreign` sets it aside the same way. Either set aside first needs the
+//!   service shown stopped and the folder's owner, mode and type checked (r13).
 //! - **An identity in both places.** Nothing can tell which is the device's: `up` stops and
 //!   names both folders, and changes nothing.
 //!
@@ -39,7 +40,7 @@
 //! settles.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use infraternal_agent::browser_peers::IdentityHome;
 use infraternal_agent::host_roster;
@@ -254,23 +255,64 @@ fn identity_digest(data: &Path) -> io::Result<Option<[u8; 32]>> {
 /// one is a whole failed join, so reaching it means something keeps failing.
 const MAX_RETIRED: u32 = 64;
 
-/// `up --start-over` on [`Recovered::Orphaned`]: move the whole agent folder `agent`, which
-/// holds this settle's own identity and no install records, into the pending join `join` as
-/// `retired-<n>` (the lowest free `n` from 1), with one `rename(2)`. Nothing is deleted:
-/// every later removal of the pending join keeps `retired-*` folders. Afterwards the
-/// identity is nowhere, the join starts over, and the install begins on an empty agent
-/// folder. The caller holds the pending join's lock and the install journal's.
+/// Set aside an agent folder no install journal records into the pending join `join`, as
+/// `retired-<n>` (the lowest free `n` from 1): `up --start-over` on this join's own
+/// [`Recovered::Orphaned`] folder, and `up --set-aside-foreign` on a [`ForeignAgentFolder`]
+/// (Astra #901 r12 P2-5, r13). Nothing is deleted: every later removal of the pending join
+/// keeps `retired-*` folders. Returns the retired folder, for `up` to name.
+///
+/// The caller has shown the agent service stopped and holds the pending join's lock and the
+/// install journal's. Here, before anything moves:
+///
+/// - `agent` must be a real folder (never a link), owned by this user (root), that no one
+///   else may write to, and on the same filesystem as `join`; anything else is refused.
+/// - `retired-<n>` is made 0700 for this user, so nothing moved into it is reachable by anyone
+///   else, whatever its own modes.
+///
+/// Then each of `files` (the install files no journal records,
+/// `up::install::unrecorded_files`) is moved into `retired-<n>` under its given name, and
+/// the agent folder last, as `retired-<n>/agent`, owned by this user and 0700. The files go
+/// first, so a crash in between leaves the folder in place for the next run to set aside
+/// again, never install files with no folder. A file on another filesystem than `join` is
+/// copied in (a link as a link, a file with its bytes) before its name is removed; anything
+/// else there is refused. Every folder touched is synced.
 ///
 /// # Errors
-/// The pending join breaks a rule, or a filesystem error; nothing moved then.
-pub(crate) fn retire_agent_folder(join: &Path, agent: &Path) -> io::Result<()> {
+/// The pending join or the agent folder breaks a rule, every `retired-<n>` is taken, or a
+/// filesystem error. What moved before the error stays in `retired-<n>`.
+pub(crate) fn retire_agent_folder(
+    join: &Path,
+    agent: &Path,
+    files: &[(PathBuf, &'static str)],
+) -> io::Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
     open_join_folder(join)?;
+    let me = nix::unistd::geteuid().as_raw();
+    let source = std::fs::symlink_metadata(agent)?;
+    let join_device = std::fs::symlink_metadata(join)?.dev();
+    if !source.file_type().is_dir()
+        || source.uid() != me
+        || source.mode() & 0o022 != 0
+        || source.dev() != join_device
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not a folder owned by root that only root can change, so up won't set it aside",
+                agent.display()
+            ),
+        ));
+    }
     let mut retired = None;
     for number in 1..=MAX_RETIRED {
         let candidate = join.join(format!("{}{number}", super::RETIRED_PREFIX));
-        if !present(&candidate)? {
-            retired = Some(candidate);
-            break;
+        match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => {
+                retired = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
         }
     }
     let retired = retired.ok_or_else(|| {
@@ -279,10 +321,77 @@ pub(crate) fn retire_agent_folder(join: &Path, agent: &Path) -> io::Result<()> {
             join.display()
         ))
     })?;
-    std::fs::rename(agent, &retired)?;
-    std::fs::File::open(join)?.sync_all()?;
+    private_folder(&retired)?;
+    sync(join)?;
+    for (path, name) in files {
+        move_aside(path, &retired.join(name), join_device)?;
+    }
+    let moved = retired.join("agent");
+    std::fs::rename(agent, &moved)?;
+    private_folder(&moved)?;
+    sync(&retired)?;
     if let Some(parent) = agent.parent() {
-        std::fs::File::open(parent)?.sync_all()?;
+        sync(parent)?;
+    }
+    Ok(retired)
+}
+
+/// Make the folder at `path` this user's and 0700 through a no-follow handle, so the name
+/// cannot be swapped for a link in between.
+fn private_folder(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let folder = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    nix::unistd::fchown(
+        &folder,
+        Some(nix::unistd::geteuid()),
+        Some(nix::unistd::getegid()),
+    )?;
+    nix::sys::stat::fchmod(&folder, nix::sys::stat::Mode::from_bits_truncate(0o700))?;
+    folder.sync_all()
+}
+
+/// Sync the folder at `path`, so a rename into or out of it is on disk.
+fn sync(path: &Path) -> io::Result<()> {
+    std::fs::File::open(path)?.sync_all()
+}
+
+/// Move the install file at `from` to `to` inside a retired folder, never deleting what it
+/// holds: one `rename(2)` on the same filesystem; across filesystems (`/etc` or `/usr` apart
+/// from `/var`) a link is made again with the same target, or a file's bytes are copied and
+/// synced, and only then is `from` removed. A folder on another filesystem is refused.
+fn move_aside(from: &Path, to: &Path, device: u64) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let metadata = std::fs::symlink_metadata(from)?;
+    if metadata.dev() == device {
+        std::fs::rename(from, to)?;
+    } else if metadata.file_type().is_symlink() {
+        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
+        std::fs::remove_file(from)?;
+    } else if metadata.file_type().is_file() {
+        let mut source = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(from)?;
+        let mut copy = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(to)?;
+        io::copy(&mut source, &mut copy)?;
+        copy.sync_all()?;
+        std::fs::remove_file(from)?;
+    } else {
+        return Err(io::Error::other(format!(
+            "{} is on another filesystem and isn't a file, so up won't set it aside",
+            from.display()
+        )));
+    }
+    if let Some(parent) = from.parent() {
+        sync(parent)?;
     }
     Ok(())
 }

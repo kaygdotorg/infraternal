@@ -120,6 +120,9 @@ pub(super) const FLAG_REJOIN: u8 = 1;
 pub(super) const FLAG_ABORT: u8 = 2;
 /// The start flag for `--start-over`.
 pub(super) const FLAG_START_OVER: u8 = 4;
+/// The start flag `--set-aside-foreign` adds to [`FLAG_START_OVER`]: an agent folder no
+/// install journal records may be set aside too, whoever made it (Astra #901 r13).
+pub(super) const FLAG_SET_ASIDE: u8 = 8;
 
 /// The largest frame either side reads: a whole checkpoint plus one change and the small
 /// fields beside them. Both come from the roster crate's limits, so the pipe takes whatever a
@@ -230,7 +233,18 @@ fn invalid(reason: &'static str) -> io::Error {
 }
 
 /// The first frame's payload: the flags byte, then the host's name (§5 characters only).
-pub(super) fn start_payload(rejoin: bool, abort: bool, start_over: bool, name: &str) -> Vec<u8> {
+/// `set_aside` (`--set-aside-foreign`) is a start-over too, so it sets both flags.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "one parameter per command-line switch, packed into the one flags byte"
+)]
+pub(super) fn start_payload(
+    rejoin: bool,
+    abort: bool,
+    start_over: bool,
+    set_aside: bool,
+    name: &str,
+) -> Vec<u8> {
     let mut payload = Vec::with_capacity(1 + name.len());
     let mut flags = 0;
     if rejoin {
@@ -239,8 +253,11 @@ pub(super) fn start_payload(rejoin: bool, abort: bool, start_over: bool, name: &
     if abort {
         flags |= FLAG_ABORT;
     }
-    if start_over {
+    if start_over || set_aside {
         flags |= FLAG_START_OVER;
+    }
+    if set_aside {
+        flags |= FLAG_SET_ASIDE;
     }
     payload.push(flags);
     payload.extend_from_slice(name.as_bytes());
@@ -253,6 +270,10 @@ pub(super) fn start_payload(rejoin: bool, abort: bool, start_over: bool, name: &
     clippy::struct_field_names,
     reason = "`start_over` is the `--start-over` flag's own name"
 )]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the four command-line switches the start frame carries, checked together in parse_start"
+)]
 pub(super) struct Start {
     /// `--rejoin`.
     pub(super) rejoin: bool,
@@ -260,6 +281,9 @@ pub(super) struct Start {
     pub(super) abort: bool,
     /// `--start-over`: retire the pending join first (a fresh device only).
     pub(super) start_over: bool,
+    /// `--set-aside-foreign`: a start-over that may also set aside an agent folder no
+    /// install journal records, whoever made it (Astra #901 r13).
+    pub(super) set_aside: bool,
     /// The host's name, shown on the approval screen.
     pub(super) name: String,
 }
@@ -268,12 +292,15 @@ pub(super) struct Start {
 ///
 /// # Errors
 /// An empty payload, unknown flags, `--abort` without `--rejoin`, `--start-over` with either,
-/// or a name that is not UTF-8.
+/// the set-aside flag without `--start-over`, or a name that is not UTF-8.
 pub(super) fn parse_start(payload: &[u8]) -> io::Result<Start> {
     let (&flags, name) = payload.split_first().ok_or_else(|| invalid("start"))?;
-    if flags & !(FLAG_REJOIN | FLAG_ABORT | FLAG_START_OVER) != 0
+    if flags & !(FLAG_REJOIN | FLAG_ABORT | FLAG_START_OVER | FLAG_SET_ASIDE) != 0
         || flags == FLAG_ABORT
-        || (flags & FLAG_START_OVER != 0 && flags != FLAG_START_OVER)
+        || (flags & FLAG_START_OVER != 0
+            && flags != FLAG_START_OVER
+            && flags != FLAG_START_OVER | FLAG_SET_ASIDE)
+        || (flags & FLAG_SET_ASIDE != 0 && flags & FLAG_START_OVER == 0)
     {
         return Err(invalid("start flags"));
     }
@@ -282,6 +309,7 @@ pub(super) fn parse_start(payload: &[u8]) -> io::Result<Start> {
         rejoin: flags & FLAG_REJOIN != 0,
         abort: flags & FLAG_ABORT != 0,
         start_over: flags & FLAG_START_OVER != 0,
+        set_aside: flags & FLAG_SET_ASIDE != 0,
         name: name.to_owned(),
     })
 }
@@ -1130,15 +1158,23 @@ where
     ///
     /// # Errors
     /// A pipe error, or an answer that does not decode.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "one parameter per command-line switch, as start_payload packs them"
+    )]
     pub(super) async fn start(
         &mut self,
         rejoin: bool,
         abort: bool,
         start_over: bool,
+        set_aside: bool,
         name: &str,
     ) -> io::Result<Started> {
-        self.send(START, &start_payload(rejoin, abort, start_over, name))
-            .await?;
+        self.send(
+            START,
+            &start_payload(rejoin, abort, start_over, set_aside, name),
+        )
+        .await?;
         let (tag, payload) = self.receive().await?;
         parse_started(tag, &payload)
     }

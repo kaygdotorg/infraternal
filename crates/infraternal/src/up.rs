@@ -103,9 +103,35 @@ const START_OVER_MARKER: &str = "UP_START_OVER";
 /// The root helper's result line for an agent folder this join did not make
 /// (`LinkRefusal::ForeignAgentFolder`, Astra #901 r12 P2-5).
 const FOREIGN_AGENT_MARKER: &str = "UP_FOREIGN_AGENT";
+/// The root helper's result line for a set aside refused because the infraternal agent
+/// service is not shown stopped (`LinkRefusal::AgentRunning`, Astra #901 r13).
+const AGENT_RUNNING_MARKER: &str = "UP_AGENT_RUNNING";
+/// The root helper's result line for `--start-over` refused over install files no journal
+/// records (`LinkRefusal::AgentInstalled`, Astra #901 r13).
+const AGENT_INSTALLED_MARKER: &str = "UP_AGENT_INSTALLED";
+/// The link refusals the root helper reports by a result line of their own, since an exit
+/// code alone reads as a refused permission (Astra #901 r8, r12, r13).
+const LINK_REFUSAL_MARKERS: [(crate::up_link::LinkRefusal, &str); 4] = [
+    (crate::up_link::LinkRefusal::StartOver, START_OVER_MARKER),
+    (
+        crate::up_link::LinkRefusal::ForeignAgentFolder,
+        FOREIGN_AGENT_MARKER,
+    ),
+    (
+        crate::up_link::LinkRefusal::AgentRunning,
+        AGENT_RUNNING_MARKER,
+    ),
+    (
+        crate::up_link::LinkRefusal::AgentInstalled,
+        AGENT_INSTALLED_MARKER,
+    ),
+];
 /// What `up` says about an agent folder this join did not make: it names the folder, and it
-/// never tells the person to move or delete it, since it may hold Secrets (D539).
+/// never tells the person to move or delete it by hand, since it may hold Secrets (D539).
 const FOREIGN_AGENT_TEXT: &str = "This device's agent folder, /var/lib/infraternal/agent, holds keys from an install that infraternal up didn't finish, and up won't change it.";
+/// The next step for [`FOREIGN_AGENT_TEXT`]: the one supported way out, which sets the folder
+/// aside whole and never deletes it (Astra #901 r13 P2).
+const FOREIGN_AGENT_NEXT: &str = "Its keys and any Secrets stay in a folder up sets aside, never deleted. Run sudo infraternal up <address> --set-aside-foreign.";
 #[cfg(any(target_os = "macos", test))]
 /// User-mode Mac refresh message shared with a Linux regression test.
 const MACOS_USER_REFRESH_MESSAGE: &str = "this Mac already runs infraternal in user mode with another build; updating its CLI, mesh helper, infraternal-desktop-helper, InfraternalCaptureHelper.app, and infraternal agent to this one.";
@@ -445,9 +471,14 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
             "This device couldn't finish joining.",
             "Remove it in Devices, then run sudo infraternal up <address> --start-over.",
         ),
-        LinkRefusal::ForeignAgentFolder => (
-            FOREIGN_AGENT_TEXT,
-            "If this device stored Secrets, save them first. Then run sudo infraternal uninstall --system, and run sudo infraternal up <address> --start-over.",
+        LinkRefusal::ForeignAgentFolder => (FOREIGN_AGENT_TEXT, FOREIGN_AGENT_NEXT),
+        LinkRefusal::AgentRunning => (
+            "The infraternal agent service is still running, so its folder wasn't set aside.",
+            "Stop it with sudo systemctl stop infraternal-agent.service, then run this again.",
+        ),
+        LinkRefusal::AgentInstalled => (
+            "This device has infraternal agent service files that up didn't install, so its folder wasn't set aside.",
+            "Run sudo infraternal up <address> --set-aside-foreign to set them aside with the folder.",
         ),
     }
 }
@@ -460,7 +491,7 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
 )]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "four independent command-line switches, checked together in main"
+    reason = "five independent command-line switches, checked together in main"
 )]
 pub(crate) struct LinkFlags {
     /// `--link`: join by link. Every Linux join does; on an installed device it re-joins.
@@ -471,6 +502,10 @@ pub(crate) struct LinkFlags {
     pub(crate) abort: bool,
     /// `--start-over`: retire a pending join whose first start failed, then join fresh.
     pub(crate) start_over: bool,
+    /// `--set-aside-foreign`: a start-over that also sets aside an agent folder no install
+    /// journal records, whoever made it, with its service files, once the service is shown
+    /// stopped (Astra #901 r13).
+    pub(crate) set_aside_foreign: bool,
 }
 
 /// The Linux family of this machine, only to name the command that installs a missing tool.
@@ -905,10 +940,16 @@ pub(crate) async fn run(
     #[cfg(target_os = "linux")]
     if !flags.abort && link_flow::settle_marker_seen(&machine.root) {
         let installed = if machine.is_root {
-            link_flow::settle_check(&machine, &origin, flags.start_over)?
+            link_flow::settle_check(&machine, &origin, flags.start_over, flags.set_aside_foreign)?
         } else {
             let check = sudo_command(&machine, &executable, &origin, json_output)?;
-            let request = [SETTLE_CHECK_REQUEST, &[u8::from(flags.start_over)]].concat();
+            // 0: neither flag, 1: `--start-over`, 2: `--set-aside-foreign`.
+            let mode = if flags.set_aside_foreign {
+                2
+            } else {
+                u8::from(flags.start_over)
+            };
+            let request = [SETTLE_CHECK_REQUEST, &[mode]].concat();
             run_sudo_helper(check, &request, cancelled)
                 .await?
                 .split(|byte| *byte == b'\n')
@@ -1228,15 +1269,10 @@ pub(crate) fn run_helper(server_input: &str, _json_output: bool) -> ExitCode {
     if matches!(result, Err(Failure::MissingNft(_))) {
         println!("{MISSING_NFT_MARKER}");
     }
-    if result == Err(Failure::Link(crate::up_link::LinkRefusal::StartOver)) {
-        println!("{START_OVER_MARKER}");
-    }
-    if result
-        == Err(Failure::Link(
-            crate::up_link::LinkRefusal::ForeignAgentFolder,
-        ))
-    {
-        println!("{FOREIGN_AGENT_MARKER}");
+    for (refusal, marker) in LINK_REFUSAL_MARKERS {
+        if result == Err(Failure::Link(refusal)) {
+            println!("{marker}");
+        }
     }
     if let Err(Failure::Refused(reason)) = result {
         println!("UP_REASON={}", reason.as_str());
@@ -1292,15 +1328,17 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
         return Ok(());
     }
     #[cfg(target_os = "linux")]
-    if let Some(start_over) = input
-        .strip_prefix(SETTLE_CHECK_REQUEST)
-        .and_then(|rest| match rest {
-            [0] => Some(false),
-            [1] => Some(true),
-            _ => None,
-        })
+    if let Some((start_over, set_aside)) =
+        input
+            .strip_prefix(SETTLE_CHECK_REQUEST)
+            .and_then(|rest| match rest {
+                [0] => Some((false, false)),
+                [1] => Some((true, false)),
+                [2] => Some((true, true)),
+                _ => None,
+            })
     {
-        if link_flow::settle_check(&machine, &origin, start_over)? {
+        if link_flow::settle_check(&machine, &origin, start_over, set_aside)? {
             println!("{SETTLED_INSTALLED_MARKER}");
         }
         return Ok(());
@@ -2203,19 +2241,13 @@ fn judge_helper(
     {
         return Err(Failure::MissingNft(Distribution::current()));
     }
-    if output
-        .split(|byte| *byte == b'\n')
-        .any(|line| line == START_OVER_MARKER.as_bytes())
-    {
-        return Err(Failure::Link(crate::up_link::LinkRefusal::StartOver));
-    }
-    if output
-        .split(|byte| *byte == b'\n')
-        .any(|line| line == FOREIGN_AGENT_MARKER.as_bytes())
-    {
-        return Err(Failure::Link(
-            crate::up_link::LinkRefusal::ForeignAgentFolder,
-        ));
+    for (refusal, marker) in LINK_REFUSAL_MARKERS {
+        if output
+            .split(|byte| *byte == b'\n')
+            .any(|line| line == marker.as_bytes())
+        {
+            return Err(Failure::Link(refusal));
+        }
     }
     let installation_started = output
         .split(|byte| *byte == b'\n')
@@ -2495,7 +2527,10 @@ fn named_next(failure: Failure, server: &str) -> Option<String> {
             "Remove it in Devices, then run sudo infraternal up {server} --start-over."
         )),
         Failure::Link(crate::up_link::LinkRefusal::ForeignAgentFolder) => Some(format!(
-            "If this device stored Secrets, save them first. Then run sudo infraternal uninstall --system, and run sudo infraternal up {server} --start-over."
+            "Its keys and any Secrets stay in a folder up sets aside, never deleted. Run sudo infraternal up {server} --set-aside-foreign."
+        )),
+        Failure::Link(crate::up_link::LinkRefusal::AgentInstalled) => Some(format!(
+            "Run sudo infraternal up {server} --set-aside-foreign to set them aside with the folder."
         )),
         _ => None,
     }
