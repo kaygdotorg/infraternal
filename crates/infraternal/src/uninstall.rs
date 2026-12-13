@@ -1105,7 +1105,7 @@ mod tests {
         fs::remove_dir_all(&retired).unwrap();
         crate::up_link_helper::write_marker(&join, b"again");
         let left = remove_with_pending_join(&join, &scratch, || Ok(())).unwrap();
-        assert!(left.is_empty());
+        assert_eq!(left, Vec::<String>::new());
         assert!(!join.exists());
         fs::remove_dir_all(&scratch).unwrap();
     }
@@ -1124,10 +1124,9 @@ mod tests {
         assert!(join.join(crate::up_link_helper::SETTLING).exists());
         fs::remove_dir_all(&join).unwrap();
         fs::remove_file(scratch.join(crate::up_link_helper::JOIN_LOCK)).unwrap();
-        assert!(
-            remove_with_pending_join(&join, &scratch, || Ok(()))
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            remove_with_pending_join(&join, &scratch, || Ok(())).unwrap(),
+            Vec::<String>::new()
         );
         assert!(!scratch.join(crate::up_link_helper::JOIN_LOCK).exists());
         fs::remove_dir_all(&scratch).unwrap();
