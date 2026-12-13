@@ -307,7 +307,7 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
     // This run owns the pending join until it returns: recovery, the offer, a start-over,
     // the wait for the approval and the settle all happen under one lock, taken before the
     // install journal's (#901).
-    let lock = pipe::lock_join(&machine.root).map_err(|error| {
+    let lock = pipe::lock_join(&join_lock_root(machine)).map_err(|error| {
         eprintln!("infraternal up: {error}");
         tell(&mut output, Failure::LocalState)
     })?;
@@ -746,8 +746,36 @@ pub(super) fn kept_text(kept: &[std::path::PathBuf], retired: &Path) -> Option<S
 ///
 /// # Errors
 /// The enrollment exists but is unsafe, unreadable, or names no valid HTTPS origin.
+#[cfg(target_os = "linux")]
 pub(crate) fn enrolled_origin(root: &Path) -> io::Result<Option<String>> {
     crate::remote::local_enrolled_origin(&rooted(root, SERVICE_DATA))
+}
+
+/// [`enrolled_origin`] on a Mac (#876): the Mac's reader of its agent's enrollment, which
+/// stores the origin in the same canonical form.
+///
+/// # Errors
+/// The enrollment exists but is unsafe or unreadable.
+#[cfg(target_os = "macos")]
+pub(crate) fn enrolled_origin(root: &Path) -> io::Result<Option<String>> {
+    crate::remote::local_enrollment_origin(&rooted(root, SERVICE_DATA))
+}
+
+/// The folder the pending join's lock (`up_link_helper::JOIN_LOCK`) lives in: the namespace
+/// root (`machine.root`, a scratch root in tests).
+#[cfg(target_os = "linux")]
+fn join_lock_root(machine: &Machine) -> std::path::PathBuf {
+    machine.root.clone()
+}
+
+/// [`join_lock_root`] on a Mac (#876): its system volume is read-only, so the lock lives in
+/// the folder that holds the pending join.
+#[cfg(target_os = "macos")]
+fn join_lock_root(_machine: &Machine) -> std::path::PathBuf {
+    Path::new(JOIN_DATA)
+        .parent()
+        .unwrap_or_else(|| Path::new("/"))
+        .to_owned()
 }
 
 /// `up`'s settle check, as root: reconcile a marked root ([`recover_settle`]) and say whether
@@ -763,14 +791,18 @@ pub(super) fn settle_check(
     origin: &str,
     start_over: bool,
 ) -> Result<bool, Failure> {
-    let lock = pipe::lock_join(&machine.root).map_err(|error| {
+    let lock = pipe::lock_join(&join_lock_root(machine)).map_err(|error| {
         eprintln!("infraternal up: {error}");
         Failure::LocalState
     })?;
     if recover_settle(machine, start_over, &lock)?.0 != Recovered::Installed {
         return Ok(false);
     }
-    let enrolled = enrolled_origin(&machine.root).map_err(|error| {
+    #[cfg(target_os = "linux")]
+    let root = machine.root.as_path();
+    #[cfg(target_os = "macos")]
+    let root = Path::new("/");
+    let enrolled = enrolled_origin(root).map_err(|error| {
         eprintln!("infraternal up: {error}");
         Failure::LocalState
     })?;

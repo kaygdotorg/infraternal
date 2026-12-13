@@ -102,7 +102,6 @@ const MAX_HANDOFF_BYTES: usize = 16 * 1024;
 const INSTALL_CHECK_REQUEST: &[u8] = b"UPCHECK1";
 /// The root helper's request to reconcile a join settle before `up`'s preflight (#801 L1, #901).
 /// The last byte says whether `--start-over` was given.
-#[cfg(target_os = "linux")]
 const SETTLE_CHECK_REQUEST: &[u8] = b"UPSETTL";
 /// The tag of the frame every private input to the Linux root helper starts with: the
 /// device and inode of the program `up` runs (`image_frame`, #901).
@@ -110,7 +109,6 @@ const SETTLE_CHECK_REQUEST: &[u8] = b"UPSETTL";
 const IMAGE_FRAME: &[u8; 4] = b"UPIM";
 /// The root helper's result line when the settle check found a committed install and only
 /// cleared its leftover marker: the device had already joined.
-#[cfg(target_os = "linux")]
 const SETTLED_INSTALLED_MARKER: &str = "UP_SETTLE_INSTALLED";
 /// The root helper's result line for a machine without `nft` (#713).
 const MISSING_NFT_MARKER: &str = "UP_MISSING_NFT";
@@ -152,7 +150,11 @@ const LINK_REFUSAL_MARKERS: [(crate::up_link::LinkRefusal, &str); 5] = [
 ];
 /// What `up` says about an agent folder this join did not make: it names the folder and
 /// changes nothing in it, since it may hold Secrets (D539).
+#[cfg(target_os = "linux")]
 const FOREIGN_AGENT_TEXT: &str = "This device's agent folder, /var/lib/infraternal/agent, holds keys from an install that infraternal up didn't finish, and up won't change it.";
+/// [`FOREIGN_AGENT_TEXT`] on a Mac, naming the Mac's agent folder (#876).
+#[cfg(target_os = "macos")]
+const FOREIGN_AGENT_TEXT: &str = "This device's agent folder, /Library/Application Support/infraternal/agent, holds keys from an install that infraternal up didn't finish, and up won't change it.";
 /// The next step for an install `up` didn't make (D545): the exact commands, printed above it
 /// by `install::manual_steps`, that move it into a root-only folder the person keeps. Each
 /// one is tested as printed, by a person who isn't root, on a real device.
@@ -914,6 +916,22 @@ pub(crate) async fn run(
     // Contact the server before the system-mode refresh asks for administrator access (#802).
     #[cfg(target_os = "macos")]
     check_server(&server).await?;
+    // A join settle a crash or a failed undo left behind is reconciled first, as root, before
+    // the re-join and the refresh below: a half install's receipt would read as an installed
+    // Mac (#876, Astra #901 r10 P1-1). Only `--rejoin --abort` skips it.
+    #[cfg(target_os = "macos")]
+    if settled_as_installed(
+        &machine,
+        &executable,
+        &origin,
+        flags,
+        json_output,
+        cancelled,
+    )
+    .await?
+    {
+        return Ok(already_joined(&origin, json_output));
+    }
     // An installed Mac joins the roster again by link, with no new install (join-link §7
     // "Re-joining", §9). It comes before the refresh below, which any installed Mac takes.
     #[cfg(target_os = "macos")]
@@ -980,25 +998,21 @@ pub(crate) async fn run(
     #[cfg(target_os = "linux")]
     let helper_sets_aside = flags.start_over;
     #[cfg(target_os = "linux")]
-    if !flags.abort && !helper_sets_aside && link_flow::settle_marker_seen(&machine.root) {
-        let installed = if machine.is_root {
-            link_flow::settle_check(&machine, &origin, false)?
-        } else {
-            let check = sudo_command(&machine, &executable, &origin, json_output)?;
-            // 0: neither flag (`server init` may still ask for 1 and 2 itself).
-            let request = [SETTLE_CHECK_REQUEST, &[0]].concat();
-            run_sudo_helper(check, &request, cancelled)
-                .await?
-                .split(|byte| *byte == b'\n')
-                .any(|line| line == SETTLED_INSTALLED_MARKER.as_bytes())
-        };
+    if settled_as_installed(
+        &machine,
+        &executable,
+        &origin,
+        flags,
+        json_output,
+        cancelled,
+    )
+    .await?
+    {
         // The install had committed and only its marker was left: the device joined, and
         // `up` says so calmly instead of refusing an existing install (#901). Only
         // when its enrollment names this server: a device joined elsewhere, or with no
         // enrollment, goes on to the existing install's refusal.
-        if installed {
-            return Ok(already_joined(&origin, json_output));
-        }
+        return Ok(already_joined(&origin, json_output));
     }
     #[cfg(target_os = "linux")]
     if link_flow::installed() && (flags.link || flags.rejoin) {
@@ -1166,7 +1180,6 @@ pub(crate) async fn run(
 /// behind (a crash after the commit): recovery cleared the marker, and this is the same
 /// calm outcome as a finished join, never the refusal an existing install gets (#901).
 /// `data.joined` is true; the service's state is read by `infraternal status`.
-#[cfg(target_os = "linux")]
 fn already_joined(origin: &str, json_output: bool) -> ExitCode {
     let hostname = local_hostname();
     emit(
@@ -1190,6 +1203,46 @@ fn already_joined(origin: &str, json_output: bool) -> ExitCode {
         json_output,
         Exit::Ok,
     )
+}
+
+/// Reconcile a join settle a crash or a failed undo left behind, before `up` looks at the
+/// install (#801 L1, #876, Astra #901 r10 P1-1). Nothing happens when no marker (or, on a
+/// Mac, no install journal) can be there, for `--rejoin --abort`, and for `--start-over` and
+/// `--set-aside-foreign`, whose recovery and set aside the root helper the run starts does
+/// itself (Astra #901 r15 P1-3). Otherwise recovery runs as root: here when `up` already is
+/// root, else through the root helper's [`SETTLE_CHECK_REQUEST`]. Returns whether the install had committed, only its marker was
+/// left, and its enrollment names exactly this server (`link_flow::settle_check`, Astra #901
+/// r12 P2-3), so the device had already joined it.
+///
+/// # Errors
+/// The recovery's [`Failure`], or the root helper's.
+async fn settled_as_installed(
+    machine: &Machine,
+    executable: &Path,
+    origin: &str,
+    flags: LinkFlags,
+    json_output: bool,
+    cancelled: &Cancellation,
+) -> Result<bool, Failure> {
+    #[cfg(target_os = "linux")]
+    let root = machine.root.as_path();
+    #[cfg(target_os = "macos")]
+    let root = Path::new("/");
+    // `--start-over` leaves this to the root helper the run starts (Astra #901 r15 P1-3,
+    // P2-5).
+    if flags.abort || flags.start_over || !link_flow::settle_marker_seen(root) {
+        return Ok(false);
+    }
+    if machine.is_root {
+        return link_flow::settle_check(machine, origin, false);
+    }
+    let check = sudo_command(machine, executable, origin, json_output)?;
+    // 0: no `--start-over` (`server init` may still ask for 1 itself).
+    let request = [SETTLE_CHECK_REQUEST, &[0]].concat();
+    Ok(run_sudo_helper(check, &request, cancelled)
+        .await?
+        .split(|byte| *byte == b'\n')
+        .any(|line| line == SETTLED_INSTALLED_MARKER.as_bytes()))
 }
 
 /// `up --rejoin --abort` on a device with no install: there is no re-joining state to leave.
@@ -1319,7 +1372,8 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
     // The first four bytes say what `up` asks for: a join link's start frame keeps the pipe
     // open for the whole link (#801 L1); anything else is one private input read to its end.
     // They are read before a Mac's refresh below, because an installed Mac's re-join by link
-    // must reach the link, not refresh the install (#876).
+    // must reach the link, not refresh the install (#876). So is the rest of the input: the
+    // refresh sends none, and a settle check must not be taken for one.
     let mut marker = [0; 4];
     let mut marker_read = 0;
     while marker_read < marker.len() {
@@ -1332,6 +1386,26 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
     if marker_read == marker.len() && marker == crate::up_link_helper::START {
         return link_flow::helper(&machine, &origin, private_input);
     }
+    let mut input = Zeroizing::new(marker[..marker_read].to_vec());
+    private_input
+        .take((MAX_HANDOFF_BYTES + 1 - marker_read) as u64)
+        .read_to_end(&mut input)
+        .map_err(|_| Failure::Refused(JoinRefusalReason::HandoffInvalid))?;
+    if let Some(start_over) = input
+        .strip_prefix(SETTLE_CHECK_REQUEST)
+        .and_then(|rest| match rest {
+            [0] => Some(false),
+            [1] => Some(true),
+            _ => None,
+        })
+    {
+        if link_flow::settle_check(&machine, &origin, start_over)? {
+            println!("{SETTLED_INSTALLED_MARKER}");
+        }
+        return Ok(());
+    }
+    // A Mac's refresh of an existing install comes after the settle check, which reconciles
+    // a half install first: that install's receipt would read as an existing one (#876).
     #[cfg(target_os = "macos")]
     {
         let executable =
@@ -1345,27 +1419,8 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
             }
         }
     }
-    let mut input = Zeroizing::new(marker[..marker_read].to_vec());
-    private_input
-        .take((MAX_HANDOFF_BYTES + 1 - marker_read) as u64)
-        .read_to_end(&mut input)
-        .map_err(|_| Failure::Refused(JoinRefusalReason::HandoffInvalid))?;
     if input.as_slice() == INSTALL_CHECK_REQUEST {
         install_preflight(&machine)?;
-        return Ok(());
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(start_over) = input
-        .strip_prefix(SETTLE_CHECK_REQUEST)
-        .and_then(|rest| match rest {
-            [0] => Some(false),
-            [1] => Some(true),
-            _ => None,
-        })
-    {
-        if link_flow::settle_check(&machine, &origin, start_over)? {
-            println!("{SETTLED_INSTALLED_MARKER}");
-        }
         return Ok(());
     }
     let handoff = read_handoff(&mut input.as_slice())?;
@@ -1560,7 +1615,6 @@ fn install_handoff(
 /// refusal, whose words `up` prints with the server's address (#901); anything else
 /// is printed here and is a partial install.
 fn activation_failure(error: &io::Error) -> Failure {
-    #[cfg(target_os = "linux")]
     if crate::up_link_helper::must_start_over(error) {
         return Failure::Link(crate::up_link::LinkRefusal::StartOver);
     }

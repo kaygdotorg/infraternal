@@ -177,6 +177,35 @@ fn mesh_key_back_in_join(root: &Path, join: &Path) -> bool {
         && std::fs::symlink_metadata(mac_mesh_state(root).join(MAC_KEY_FILE)).is_err()
 }
 
+/// The pending join's mesh key file, as the join made it.
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
+fn pending_mesh_key(join: &Path) -> std::path::PathBuf {
+    join.join(IDENTITY_FOLDER)
+        .join(MESH_FOLDER)
+        .join("mesh-private-key")
+}
+
+/// [`pending_mesh_key`] on a Mac, in the Mac node's key format.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+fn pending_mesh_key(join: &Path) -> std::path::PathBuf {
+    join.join(IDENTITY_FOLDER)
+        .join(MESH_FOLDER)
+        .join(MAC_KEY_FILE)
+}
+
+/// Where the settled mesh key is while the service may run: on Linux beside the identity in
+/// the agent's folder `agent`.
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
+fn started_mesh_key(_root: &Path, agent: &Path) -> std::path::PathBuf {
+    pending_mesh_key(agent)
+}
+
+/// [`started_mesh_key`] on a Mac: in the node's state folder of the test install in `root`.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+fn started_mesh_key(root: &Path, _agent: &Path) -> std::path::PathBuf {
+    mac_mesh_state(root).join(MAC_KEY_FILE)
+}
+
 /// The Mac node's key file name in its state folder.
 #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
 const MAC_KEY_FILE: &str = infraternal_plugin_mesh::macos_key::KEY_FILE;
@@ -2027,12 +2056,7 @@ async fn a_failed_undo_makes_the_next_run_start_over() {
 async fn a_service_left_running_after_a_failed_start_keeps_every_key_in_place() {
     let root = Scratch::new();
     let (join, _offer, settle, agent) = settled_join(&root).await;
-    let key = std::fs::read(
-        join.join(IDENTITY_FOLDER)
-            .join(MESH_FOLDER)
-            .join("mesh-private-key"),
-    )
-    .unwrap();
+    let key = std::fs::read(pending_mesh_key(&join)).unwrap();
     let mut quiesced = 0;
     let result = activate_settled(
         Some(&settle),
@@ -2063,13 +2087,7 @@ async fn a_service_left_running_after_a_failed_start_keeps_every_key_in_place() 
     );
     assert!(!join.join(IDENTITY_FOLDER).exists());
     assert_eq!(
-        std::fs::read(
-            agent
-                .join(IDENTITY_FOLDER)
-                .join(MESH_FOLDER)
-                .join("mesh-private-key")
-        )
-        .unwrap(),
+        std::fs::read(started_mesh_key(&root.0, &agent)).unwrap(),
         key,
         "the mesh key changed under a running service"
     );
