@@ -174,7 +174,8 @@ Before decrypting or exposing any vault data, the client MUST verify all of the 
   1. Target node has the `secrets` role enabled (`RoleDisabled` otherwise).
   2. Every envelope in the bundle passes structural and `ciphertext_sha256` verification before any file is committed.
   3. Restore refuses to overwrite an existing local vault whose generation is strictly higher than the backup's generation (`StaleGeneration`), and refuses any vault this node deleted (`Deleted`, §5.6).
-  4. Each restored envelope is written atomically (`0600` temp file + `sync_all()` + `rename()`), preserving its exact `vault_id`, `generation`, and ciphertext so clients verify and resume cleanly.
+  4. A restore is refused whole (`ProofRefused`, nothing written) when any vault in the bundle that does not exist on the node has an interrupted proven create's key files, `<vault_id>.wkey` or `<vault_id>.wrap` with no envelope (§5.5), beside it. A bundle carries no write proofs, so creating that vault would make it count as proven under the interrupted create's key. The caller gets the same generic refusal as every other proof refusal; the node's own log says the restore was refused for this reason, without the vault ID, a key or a path. Sending that create again, or the sweep at the next role enable, clears the files.
+  5. Each restored envelope is written atomically (`0600` temp file + `sync_all()` + `rename()`), preserving its exact `vault_id`, `generation`, and ciphertext so clients verify and resume cleanly.
 
 ## 8. Plugin descriptor, streams, and actions
 

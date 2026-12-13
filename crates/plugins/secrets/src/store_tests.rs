@@ -1112,3 +1112,114 @@ fn grant_only_creates_without_orphans_still_work() {
     node.create_other(&other)
         .expect("another grant-only create");
 }
+
+/// Stages `envelope` as a stream would: a `0600` temp file in the vault
+/// folder named like a stream's, holding the serialized envelope. Returns its
+/// path, for [`SecretsNodeStore::commit_staged_file`].
+fn stage(node: &Fixture, envelope: &VaultEnvelope) -> PathBuf {
+    use std::io::Write as _;
+    node.store.ensure_vault_dir().expect("dir");
+    let tmp = node.store.root_dir().join(format!(
+        ".stream.{}.0000000000000000.tmp",
+        envelope.vault_id.as_str()
+    ));
+    let mut file = create_private_file(&tmp).expect("staged file");
+    file.write_all(&serde_json::to_vec(envelope).expect("serialize"))
+        .expect("write staged file");
+    tmp
+}
+
+/// `commit_staged_file` itself checks the limits, not only the stream that
+/// calls it (#830, node host re-check P3). Since S2 a staged commit never
+/// creates a vault (`a_stream_never_creates_a_vault`), so the limits it meets
+/// are those of an update to a keyless vault. A staged update one byte over
+/// the byte cap is refused with the generic limit error, its staged file is
+/// removed, and the stored generation stays; the same update with exactly its
+/// size allowed is committed. With a vault cap of one, an update of the one
+/// vault is committed too, because the vault it replaces is not counted twice.
+#[test]
+fn a_staged_commit_honours_the_vault_and_byte_caps() {
+    // A larger payload than `Fixture::envelope`'s, so generation 1 fits under
+    // a cap that generation 2 is one byte over.
+    let grown = |node: &Fixture| {
+        seal_vault_envelope(
+            &node.vault_id,
+            2,
+            &VaultKey::from_bytes([0x45u8; 32]),
+            "req-2",
+            &[0x67u8; 256],
+        )
+        .expect("seal")
+    };
+    let size = |envelope: &VaultEnvelope| {
+        u64::try_from(serde_json::to_vec(envelope).expect("serialize").len()).expect("size fits")
+    };
+    let byte_cap = |bytes| StorageLimits {
+        bytes,
+        ..StorageLimits::default()
+    };
+    let probe = Fixture::new();
+    let (first, second) = (size(&probe.envelope(1)), size(&grown(&probe)));
+    assert!(first < second, "generation 2 is the larger one");
+
+    let tight = Fixture::limited(byte_cap(second - 1));
+    tight
+        .put(&tight.envelope(1))
+        .expect("keyless vault under the cap");
+    let envelope = grown(&tight);
+    let tmp = stage(&tight, &envelope);
+    let refused = tight.store.commit_staged_file(&tmp, 1, &envelope);
+    assert!(
+        is_storage_full(&refused),
+        "staged update over the byte cap: {refused:?}"
+    );
+    assert!(!tmp.exists(), "a refused commit kept its staged file");
+    assert_eq!(
+        tight.stored_generation(),
+        1,
+        "the refused update changed the vault"
+    );
+
+    let exact = Fixture::limited(byte_cap(second));
+    exact
+        .put(&exact.envelope(1))
+        .expect("keyless vault under the cap");
+    let envelope = grown(&exact);
+    let tmp = stage(&exact, &envelope);
+    let receipt = exact
+        .store
+        .commit_staged_file(&tmp, 1, &envelope)
+        .expect("staged update of exactly the cap");
+    assert_eq!(receipt.generation, 2);
+    assert_eq!(exact.stored_generation(), 2);
+    assert!(!tmp.exists());
+
+    let one = Fixture::limited(vault_cap(1));
+    one.put(&one.envelope(1)).expect("the one vault");
+    let envelope = grown(&one);
+    let tmp = stage(&one, &envelope);
+    one.store
+        .commit_staged_file(&tmp, 1, &envelope)
+        .expect("a staged update of the one vault under a vault cap of one");
+    assert_eq!(one.stored_generation(), 2);
+}
+
+/// `commit_staged_file` itself refuses to create a vault beside an interrupted
+/// proven create's `.wkey`/`.wrap`: the result is `ProofRefused`, the staged
+/// file is removed, the orphan files stay, and the interrupted create sent
+/// again still lands. Before this test the refusal was pinned only through
+/// `VaultWriteStream` (#830, node host re-check P3).
+#[test]
+fn a_staged_commit_beside_an_orphan_key_is_refused() {
+    let node = Fixture::new();
+    let orphan_key = interrupted_create(&node);
+    let envelope = node.envelope(1);
+    let tmp = stage(&node, &envelope);
+    let refused = node.store.commit_staged_file(&tmp, 0, &envelope);
+    assert!(
+        matches!(refused, Err(StorageError::ProofRefused)),
+        "staged commit beside an orphan: {refused:?}"
+    );
+    assert!(!tmp.exists(), "the refused commit kept its staged file");
+    assert_orphan_kept_and_create_resumes(&node, &orphan_key);
+}

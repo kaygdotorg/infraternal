@@ -343,6 +343,16 @@ impl FileIdentity {
     }
 }
 
+/// The device log line for a backup restore refused because a vault it would
+/// create has an interrupted proven create's `.wkey` or `.wrap` beside it
+/// (#830). The caller only sees the generic [`StorageError::ProofRefused`],
+/// which every proof refusal shares, so without this line the owner could not
+/// tell why the restore failed. It is fixed text on purpose: no vault ID, key,
+/// path or other detail of the bundle reaches the log.
+const RESTORE_REFUSED_BESIDE_ORPHAN_KEY: &str = "Infraternal Secrets refused a backup restore: \
+    a vault in it has key files from an unfinished create on this device. Nothing was restored. \
+    Finish that create, or switch the Secrets role off and on to clear them, then restore again.";
+
 /// Shared state behind a cloneable [`SecretsNodeStore`] handle.
 struct StoreInner {
     node_id: String,
@@ -1126,7 +1136,10 @@ impl SecretsNodeStore {
     ///
     /// # Errors
     /// Returns [`StorageError::RoleDisabled`], [`StorageError::InvalidBackup`],
-    /// [`StorageError::InvalidEnvelope`], [`StorageError::StaleGeneration`], or
+    /// [`StorageError::InvalidEnvelope`], [`StorageError::StaleGeneration`],
+    /// [`StorageError::Deleted`], [`StorageError::ProofRefused`] (a proven
+    /// vault would change, or a vault would be created beside an interrupted
+    /// create's key files, which is also logged without detail), or
     /// [`StorageError::Io`].
     pub fn restore_encrypted_backup(
         &self,
@@ -1181,6 +1194,8 @@ impl SecretsNodeStore {
             } else if self.has_side_files(&env.vault_id)? {
                 // A bundle never creates a vault beside an interrupted proven
                 // create's key files; refused here, so no vault of it is written.
+                // The caller gets the generic refusal; the log tells the owner why.
+                eprintln!("{RESTORE_REFUSED_BESIDE_ORPHAN_KEY}");
                 return Err(StorageError::ProofRefused);
             }
             to_write.push(env);

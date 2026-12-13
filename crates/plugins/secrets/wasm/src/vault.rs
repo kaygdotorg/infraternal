@@ -23,6 +23,19 @@
 //! Not covered, and not reachable from Rust: the page's own strings (JavaScript strings cannot be cleared and live
 //! until the garbage collector reuses them), and the JSON parser's scratch buffer, which holds a value only while it
 //! un-escapes one (a value with `\` escapes, such as a quote or a non-ASCII character spelled `\u…`).
+//!
+//! Not covered either: the glue's realloc while it copies text in. The glue first allocates one byte per UTF-16 unit
+//! and copies the leading ASCII characters; at the first non-ASCII character it grows the buffer to three bytes per
+//! remaining unit with the module's realloc, then shrinks it to the encoded length. When a resize cannot happen in
+//! place, the allocator moves the buffer and frees the old block without clearing it, so what was copied so far stays
+//! in freed module memory until it is reused: the whole text before its first non-ASCII character. For `addItem` and
+//! `replaceItem` that text is the item's whole fields JSON, so it can hold every value ahead of that character,
+//! hidden ones included; for `createVault` and `renameVault` it is the name. A moved shrink could leave the whole
+//! text, though the allocator this module uses shrinks in place. The wipe above clears only the final buffer this
+//! code receives.
+//! Closing this needs either a module allocator that clears every block it frees, a cost on every free for a page
+//! whose own strings stay readable anyway, or text passed in as bytes the page encodes, which only moves the copy into
+//! a page buffer of the same kind. Text that is all ASCII takes no realloc and is fully covered.
 
 use crate::{Session, message, scrubbed, text};
 use infraternal_plugin_secrets::{
@@ -372,25 +385,30 @@ impl Session {
     /// The open vault's name, as a page string (TypeScript sees `any`; it is always a string).
     ///
     /// The string is made straight from the vault's own copy, so no Rust-owned copy of the name is left in the
-    /// module's memory after the call, as a returned `String` would leave one for the glue to free unwiped.
+    /// module's memory after the call, as a returned `String` would leave one for the glue to free unwiped. It runs
+    /// inside [`scrubbed`], like every other call that touches vault contents, so nothing of the name stays on the
+    /// stack either.
     ///
     /// # Errors
     /// Fails for a vault that is not open.
     #[wasm_bindgen(js_name = vaultName)]
     pub fn vault_name(&self, vault_id: &str) -> Result<JsValue, JsError> {
-        Ok(JsValue::from_str(self.open(vault_id)?.name()))
+        let vault = self.open(vault_id)?;
+        Ok(scrubbed(|| JsValue::from_str(vault.name())))
     }
 
     /// Renames the open vault; the next `sealVault` saves it.
+    ///
+    /// The module's copy of the new name is wiped on return, and the rename runs inside [`scrubbed`], so neither the
+    /// old nor the new name is left on the stack.
     ///
     /// # Errors
     /// Fails for a vault that is not open or an empty or too long name.
     #[wasm_bindgen(js_name = renameVault)]
     pub fn rename_vault(&mut self, vault_id: &str, name: String) -> Result<(), JsError> {
         let name = Zeroizing::new(name);
-        self.open_mut(vault_id)?
-            .rename(&name)
-            .map_err(JsError::from)
+        let vault = self.open_mut(vault_id)?;
+        scrubbed(|| vault.rename(&name)).map_err(JsError::from)
     }
 
     /// Takes the file the node stored as the vault's new state.
