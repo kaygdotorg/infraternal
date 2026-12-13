@@ -703,6 +703,18 @@ fn service_files_without_a_data_folder_move_aside_by_their_commands() {
         up_without_contact_at(&listener, &server),
         Err(Failure::InstallConflict)
     );
+    // The refusal is the one with the commands, from the preflight's first check, and not
+    // a later check's that names the unit without them (r13e survivor).
+    let Err(refused) = super::install::preflight(&machine.0, nix::unistd::geteuid().as_raw())
+    else {
+        panic!("the preflight accepted service files up didn't make");
+    };
+    assert!(
+        refused.to_string().starts_with(
+            "This device has an infraternal agent install that infraternal up didn't make"
+        ),
+        "{refused}"
+    );
     follow_manual_steps(&machine.0);
     TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
     assert_eq!(

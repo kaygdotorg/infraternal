@@ -351,6 +351,40 @@ mod tests {
         assert_eq!(super::RETIRED_PREFIX, crate::up_link_helper::RETIRED_PREFIX);
     }
 
+    /// A folder is never opened through a link: a link to a folder that would itself pass
+    /// every check is refused by name, for a pending join as for any folder, while the
+    /// folder it points at opens (r13e survivor: an entry test's other guards hid this).
+    #[test]
+    fn a_folder_is_never_opened_through_a_link() {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let root = std::env::temp_dir().join(format!("pin-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.join("real"))
+            .unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        let owner = nix::unistd::geteuid().as_raw();
+        let held = super::open_root(&root, owner).unwrap();
+        assert!(super::open_folder(&held, "real", owner).unwrap().is_some());
+        assert!(
+            super::open_join(&held, "real", owner, false)
+                .unwrap()
+                .is_some()
+        );
+        for opened in [
+            super::open_folder(&held, "link", owner).map(|_| ()),
+            super::open_join(&held, "link", owner, false).map(|_| ()),
+        ] {
+            let error = opened.unwrap_err();
+            assert!(error.to_string().contains("link"), "{error}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// Astra #901 r16 P3: a move never replaces what is already at the new name. Both
     /// entries stay as they were, and the move fails.
     #[test]
