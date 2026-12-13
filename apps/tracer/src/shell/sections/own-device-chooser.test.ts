@@ -60,3 +60,16 @@ test("two devices with the same name and login say the start of their ID; a labe
     ["ops@atlas", "Device ID 0b9f8c2e"], ["ops@atlas", "Device ID 7c1d2e3f"], ["studio", undefined],
   ]);
 });
+
+test("IDs that start alike are shown long enough to differ, within the rows that share a label", () => {
+  const near = "0b9f8c2e-4a51-4f0e-9d3a-000000000001";
+  const groups = ownDeviceGroups(services([
+    { id: A, name: "atlas", user: "ops" }, { id: near, name: "atlas", user: "ops" },
+    { id: B, name: "studio", user: "ops" }, { id: P, name: "studio", user: "ops" },
+  ]), own());
+  // A and near share their first 20 hex digits, so 21 tell them apart; B and P differ at once, so they keep 8.
+  expect(groups[0]!.items.map((item) => item.detail)).toEqual([
+    "Device ID 0b9f8c2e4a514f0e9d3a6", "Device ID 0b9f8c2e4a514f0e9d3a0",
+    "Device ID 7c1d2e3f", "Device ID 5b0f9a52",
+  ]);
+});

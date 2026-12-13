@@ -37,18 +37,31 @@ const NONE = "own-device:none";
 export function ownDeviceGroups(services: TerminalServices, own: OwnDeviceServices): ListGroup[] {
   const chosen = own.get();
   const listed = consoleHosts(services).filter(({ host }) => host.id !== "embedded");
-  const uses = new Map<string, number>();
-  for (const { label } of listed) uses.set(label, (uses.get(label) ?? 0) + 1);
+  const sharing = new Map<string, string[]>();
+  for (const { host, label } of listed) sharing.set(label, [...(sharing.get(label) ?? []), host.id]);
   const items: ListItem[] = listed.map(({ host, label }) => ({
     id: host.id,
     title: label,
     mark: hostIconMarkup(host.os ?? "unknown", "ui-host-mark"),
-    ...(uses.get(label)! > 1 ? { detail: `Device ID ${host.id.slice(0, 8)}` } : {}),
+    ...(sharing.get(label)!.length > 1 ? { detail: `Device ID ${distinctStart(host.id, sharing.get(label)!)}` } : {}),
     ...(host.id === chosen ? { trailing: "Chosen" } : {}),
   }));
   const groups: ListGroup[] = [{ id: "devices", heading: `The device on ${own.name}`, items, empty: `No devices yet. Set one up on ${own.name} first.` }];
   if (chosen) groups.push({ id: "none", items: [{ id: NONE, title: "None of these", icon: ICONS.close }] });
   return groups;
+}
+
+/**
+ * The shortest start of `id`'s hex digits, at least 8, that no other ID in `group` shares, so rows that share a label
+ * always read differently. Installation IDs are distinct, so the whole 32 digits always do.
+ */
+export function distinctStart(id: string, group: readonly string[]): string {
+  const hex = (value: string): string => value.replaceAll("-", "");
+  const own = hex(id);
+  const others = group.filter((other) => other !== id).map(hex);
+  let length = 8;
+  while (length < own.length && others.some((other) => other.startsWith(own.slice(0, length)))) length += 1;
+  return own.slice(0, length);
 }
 
 /** Mounts the chooser: picking a row keeps the choice and closes the window. */
