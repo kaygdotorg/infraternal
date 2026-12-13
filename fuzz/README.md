@@ -145,6 +145,24 @@ added with `git add -f`.
 
   cargo +nightly fuzz run secrets_qr_parse corpus/secrets_qr_parse
 
+## First anchor
+
+`anchor_record_decode` (#897 FA2) feeds one input to every first-anchor parser
+(`contracts/first-anchor.md`): the 240-byte anchor record, the IXP1 pairing
+payload, the tagged answer, the sealed open and the link. None may panic. An
+accepted record, payload or link must re-encode to exactly the input. Every
+refusal must be one of the contract's reason names, and random bytes must
+never pass a tag or open a seal. Inputs stop at the largest sealed payload
+(47,483 bytes).
+
+Seed it with `python3 fuzz/seed_first_anchor.py <corpus>`, which writes the
+62 distinct byte and link vectors from `contracts/vectors/first-anchor/`.
+The gate run is 10 minutes:
+
+  python3 fuzz/seed_first_anchor.py target/first-anchor-corpus
+  CARGO_PROFILE_RELEASE_LTO=false cargo +nightly fuzz run anchor_record_decode \
+    target/first-anchor-corpus -- -max_total_time=600 -max_len=47483 -rss_limit_mb=2048
+
 ## Campaign targets of 2026-11-21 (#561)
 
 Six parsers of untrusted bytes had no target until #561. Each one now calls

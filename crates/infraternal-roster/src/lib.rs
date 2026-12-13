@@ -26,6 +26,9 @@
 //! - [`join_link`]: how a host joins by link with nothing to compare
 //!   (D498): the offer, the three tags, the link and the proposal wire
 //!   form the approver signs before the host proves its key.
+//! - [`anchor_record`]: how a browser or the extension gets its first
+//!   roster anchor without trusting the server (#897): the 240-byte
+//!   record, the link and `tag_browser`, and the sealed pairing payload.
 //! - [`permit`]: the permit publisher role's grant subkeys (owner Q3 a).
 //! - [`cutover`]: the one-time genesis from a D168 inventory.
 //! - `keeper` (feature `keeper`): the roster keeper (owner Q1 a), with its
@@ -56,6 +59,9 @@ compile_error!(
 
 /// Admin signing keys and the provisioning trait (owner Q2 plugs in here).
 pub mod admin;
+/// The first anchor for browsers and the extension: the anchor record, the
+/// browser link and its tag, and the sealed pairing payload (#897).
+pub mod anchor_record;
 /// Who may sign a change and what it may do; check, then commit.
 mod apply;
 /// Building and signing genesis and change proposals.

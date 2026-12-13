@@ -172,6 +172,16 @@ export class RosterPin {
      */
     generation(): number;
     /**
+     * The genesis digest (64 bytes) this roster was verified against.
+     */
+    genesis_digest(): Uint8Array;
+    /**
+     * The head digest (64 bytes) at `generation`, or `undefined` when this open did not
+     * verify that generation; see [`TabRoster::head_at`]. `generation` is exact (a
+     * `BigInt`), since it comes from an anchor record.
+     */
+    head_at(generation: bigint): Uint8Array | undefined;
+    /**
      * Verify a roster; see [`TabRoster::open`]. `saved_anchor`, `saved_checkpoint` and
      * `saved_pin` come together or not at all, and `changes` is `[u32 BE length][change]...`.
      *
@@ -190,6 +200,78 @@ export class RosterPin {
     pin(): Uint8Array;
 }
 
+/**
+ * Check the relayed answer; see [`super::verify_anchor_answer`].
+ *
+ * It returns nothing on success: the record is the answer's first 240
+ * bytes, which the page already holds, and it reads the fields from its
+ * own checked copy (`verifyFirstAnchorAnswer` and `readAnchorRecord`
+ * in `packages/browser-peer/src/first-anchor.ts`). A class with one
+ * getter per field cost a wasm-bindgen shim and a drop path each, about
+ * 2 KB of the WASM (#897, D511 size caps).
+ *
+ * # Errors
+ * The contract reason, or `input: ...`.
+ */
+export function checkFirstAnchorAnswer(secret: Uint8Array | number[], origin: string, answer: Uint8Array | number[]): void;
+
+/**
+ * §3's checks on the link's origin and code; see
+ * [`infraternal_roster::anchor_record::check_link_parts`]. The page
+ * writes the link text itself (`formatFirstAnchorLink` in
+ * `packages/browser-peer/src/first-anchor.ts`): formatting it here put
+ * the base64 engine and the string building in the WASM, about 5 KB
+ * (#897, D511 size caps). The secret never enters the WASM for this.
+ *
+ * # Errors
+ * `link_shape`.
+ */
+export function checkFirstAnchorLinkParts(origin: string, code: string): void;
+
+/**
+ * §6 check 1: both IDs follow the identifier rule; see
+ * [`infraternal_roster::anchor_record::check_aad_ids`]. The page then
+ * writes the AAD bytes itself (`pairAad` in
+ * `packages/browser-peer/src/pair-open.ts`): building and returning
+ * them here cost a `Vec` and its hand-off shim (#897, D511 size caps).
+ *
+ * # Errors
+ * `aad_id`.
+ */
+export function checkPairIds(user_id: string, request_id: string): void;
+
+/**
+ * Check the plaintext the page's AES-GCM opened; see
+ * [`super::check_pair_floor`]. `stored_generation` and
+ * `stored_digest` come together or not at all.
+ *
+ * It returns only whether the received passkey floor replaces the
+ * stored one. The page reads the fields from the plaintext it just had
+ * accepted (`readPairPayload` in `packages/browser-peer/src/pair-open.ts`,
+ * called by `openPairSeal` in the same turn). A class with one getter per
+ * field cost a wasm-bindgen shim and a drop path each, about 2 KB of the
+ * WASM (#897, D511 size caps).
+ *
+ * # Errors
+ * The contract reason, or `input: ...`.
+ */
+export function checkPairPlaintext(plaintext: Uint8Array | number[], nonce: Uint8Array | number[], passkey_digest: Uint8Array | number[], stored_generation?: bigint | null, stored_digest?: Uint8Array | number[] | null): boolean;
+
+/**
+ * Check the sealed bytes' length before any crypto; see
+ * [`super::check_sealed_length`].
+ *
+ * It reads the length off the caller's own `Uint8Array` instead of
+ * taking `&[u8]`: wasm-bindgen copies a byte argument into WASM memory,
+ * so an oversize blob would be copied, and the heap grown for good,
+ * before it was refused. §6 check 2 runs before any buffer is reserved.
+ * The one wrap left, from `u32`, needs a buffer over 4 GiB.
+ *
+ * # Errors
+ * `sealed_length`.
+ */
+export function checkSealedLength(sealed: Uint8Array): void;
+
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
@@ -203,6 +285,11 @@ export interface InitOutput {
     readonly browserpeer_poll_timer: (a: number, b: number) => void;
     readonly browserpeer_receive_datagram: (a: number, b: number, c: number, d: number) => void;
     readonly browserpeer_send_message: (a: number, b: number, c: number, d: number) => void;
+    readonly checkFirstAnchorAnswer: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
+    readonly checkFirstAnchorLinkParts: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly checkPairIds: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly checkPairPlaintext: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: bigint, j: number, k: number) => void;
+    readonly checkSealedLength: (a: number, b: any) => void;
     readonly joinrequest_in_mesh: (a: number) => number;
     readonly joinrequest_installation_id: (a: number, b: number) => void;
     readonly joinrequest_mode: (a: number, b: number) => void;
@@ -219,6 +306,8 @@ export interface InitOutput {
     readonly rosterpin_anchor: (a: number, b: number) => void;
     readonly rosterpin_checkpoint: (a: number, b: number) => void;
     readonly rosterpin_generation: (a: number) => number;
+    readonly rosterpin_genesis_digest: (a: number, b: number) => void;
+    readonly rosterpin_head_at: (a: number, b: number, c: bigint) => void;
     readonly rosterpin_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => void;
     readonly rosterpin_node_identity: (a: number, b: number, c: number, d: number) => void;
     readonly rosterpin_pin: (a: number, b: number) => void;
@@ -229,6 +318,7 @@ export interface InitOutput {
     readonly __wbindgen_export3: (a: number) => void;
     readonly __wbindgen_export4: (a: number, b: number, c: number) => void;
     readonly __wbindgen_export5: (a: number, b: number) => number;
+    readonly __wbindgen_export6: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_start: () => void;
 }
 

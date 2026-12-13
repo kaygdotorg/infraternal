@@ -13,6 +13,15 @@ description = "WebAssembly and native WireGuard packet core for browser mesh pee
 [lib]
 crate-type = ["rlib"]
 
+[features]
+# The whole first-anchor open in Rust, with the software AES-256-GCM (contract first-anchor §6,
+# #897). Off in the shipped WASM: the tab and the extension load one file, the tab never opens a
+# payload, and the extension opens with the browser's own HKDF and AES-GCM around
+# `check_pair_plaintext`. AES-GCM was most of FA2's size there (build-std 12-12: +13 KB brotli
+# over the transfer budget). On only to compare sizes or for a native caller.
+default = []
+pair-seal = []
+
 [dependencies]
 bytes.workspace = true
 # The workspace's GotaTun revision with only the pure-Rust ChaCha20-Poly1305 backend (owner,

@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/**
+ * The sealed IXP1 vector (contract `contracts/first-anchor.md` §6 and §7), made with WebCrypto.
+ *
+ * FA1's generator (`generate.py`) uses only the Python standard library, which has no AES-GCM,
+ * so it stops at the seal inputs and the derived key. This script takes those inputs from
+ * `vectors.txt` and seals the three-floor IXP1 with the platform's own HKDF-SHA256 and
+ * AES-256-GCM. It shares no code with the Rust codec (`crates/infraternal-roster/src/
+ * anchor_record.rs`), which must reproduce `sealed.txt` byte for byte and open it.
+ *
+ * Run `bun contracts/vectors/first-anchor/sealed.ts` to print the file; `sealed.test.ts`
+ * regenerates it and compares.
+ */
+
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+/** Hex to bytes; throws on an odd length or a non-hex digit, so a bad vector cannot pass. */
+export function fromHex(hex: string): Uint8Array<ArrayBuffer> {
+  if (hex.length % 2 !== 0 || !/^[0-9a-f]*$/.test(hex)) {
+    throw new Error(`not lowercase hex: ${hex.slice(0, 16)}`);
+  }
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i += 1) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+/** Bytes to lowercase hex. */
+export function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Read one `key=value` line from a `[section]` of `vectors.txt`. Throws when the section or key is
+ * missing, so a renamed vector fails here rather than sealing nothing.
+ */
+export function vectorField(text: string, section: string, key: string): string {
+  let current = "";
+  for (const line of text.split("\n")) {
+    const header = /^\[(.+)\]$/.exec(line);
+    if (header) {
+      current = header[1] ?? "";
+      continue;
+    }
+    if (current === section && line.startsWith(`${key}=`)) {
+      return line.slice(key.length + 1);
+    }
+  }
+  throw new Error(`no ${section}.${key} in vectors.txt`);
+}
+
+/** The inputs and every output of the sealed vector. */
+export interface SealedVector {
+  /** HKDF-SHA256(salt = seal_salt, ikm = AccountDek, info = aad), 32 bytes. */
+  sealKey: Uint8Array;
+  /** seal_salt ‖ seal_nonce ‖ AES-256-GCM ciphertext ‖ tag. */
+  sealed: Uint8Array;
+  /** The same seal under the other request's AAD and key, which the first request must not open. */
+  sealedOtherRequest: Uint8Array;
+}
+
+/** Derive the per-seal key and seal `ixp1`, with WebCrypto only. */
+async function seal(
+  dek: Uint8Array<ArrayBuffer>,
+  salt: Uint8Array<ArrayBuffer>,
+  nonce: Uint8Array<ArrayBuffer>,
+  aad: Uint8Array<ArrayBuffer>,
+  ixp1: Uint8Array<ArrayBuffer>,
+): Promise<{ key: Uint8Array; sealed: Uint8Array }> {
+  const ikm = await crypto.subtle.importKey("raw", dek, "HKDF", false, ["deriveBits"]);
+  const keyBits = new Uint8Array(
+    await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt, info: aad }, ikm, 256),
+  );
+  const key = await crypto.subtle.importKey("raw", keyBits, "AES-GCM", false, ["encrypt"]);
+  const body = new Uint8Array(
+    await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: 128 }, key, ixp1),
+  );
+  const sealed = new Uint8Array(salt.length + nonce.length + body.length);
+  sealed.set(salt, 0);
+  sealed.set(nonce, salt.length);
+  sealed.set(body, salt.length + nonce.length);
+  return { key: keyBits, sealed };
+}
+
+/** Build the vector from the text of `vectors.txt`, and check it against that file's own values. */
+export async function sealedVector(vectors: string): Promise<SealedVector> {
+  const field = (key: string) => fromHex(vectorField(vectors, "seal", key));
+  const ixp1 = fromHex(vectorField(vectors, "pair_payload", "ixp1"));
+  const dek = field("account_dek");
+  const salt = field("seal_salt");
+  const nonce = field("seal_nonce");
+  const main = await seal(dek, salt, nonce, field("aad"), ixp1);
+  const other = await seal(dek, salt, nonce, field("aad_other_request"), ixp1);
+  // The Python generator already fixed the derived keys and the length; disagreeing with them
+  // means this script read the wrong inputs.
+  if (toHex(main.key) !== vectorField(vectors, "seal", "seal_key")) {
+    throw new Error("WebCrypto HKDF disagrees with vectors.txt seal_key");
+  }
+  if (toHex(other.key) !== vectorField(vectors, "seal", "seal_key_other_request")) {
+    throw new Error("WebCrypto HKDF disagrees with vectors.txt seal_key_other_request");
+  }
+  if (String(main.sealed.length) !== vectorField(vectors, "seal", "sealed_length")) {
+    throw new Error("sealed length disagrees with vectors.txt");
+  }
+  return { sealKey: main.key, sealed: main.sealed, sealedOtherRequest: other.sealed };
+}
+
+/** The exact text of `sealed.txt`. */
+export function formatSealed(vector: SealedVector): string {
+  return [
+    "# first-anchor sealed IXP1 vector (v1), generated by sealed.ts with WebCrypto; do not edit",
+    "# Inputs are vectors.txt [seal] and [pair_payload] ixp1 (contract section 6).",
+    `seal_key=${toHex(vector.sealKey)}`,
+    `sealed=${toHex(vector.sealed)}`,
+    "# The same seal_salt, seal_nonce and ixp1 under request_id_other's AAD and key.",
+    `sealed_other_request=${toHex(vector.sealedOtherRequest)}`,
+    "",
+  ].join("\n");
+}
+
+if (import.meta.main) {
+  const vectors = readFileSync(join(import.meta.dir, "vectors.txt"), "utf8");
+  process.stdout.write(formatSealed(await sealedVector(vectors)));
+}

@@ -26,6 +26,8 @@ infraternal-plugin-api.workspace = true
 infraternal-plugin-secrets = { version = "0.1.0", path = "../crates/plugins/secrets", default-features = false }
 infraternal-shim = { workspace = true, features = ["host-login", "parser-checks"] }
 infraternal-protocol.workspace = true
+# The first-anchor codec (#897 FA2): the verifier side only, no keeper.
+infraternal-roster = { version = "0.1.0", path = "../crates/infraternal-roster", default-features = false }
 infraternal-plugin-host-facts = { version = "0.1.0", path = "../crates/plugins/host-facts" }
 infraternal-plugin-mesh = { version = "0.1.0", path = "../crates/plugins/mesh", default-features = false, features = ["server"] }
 # Keep the packet-reader fuzz hook (#538) on the shipping AWS-LC backend (D434).
@@ -374,6 +376,13 @@ bench = false
 [[bin]]
 name = "catalogue_search"
 path = "fuzz_targets/catalogue_search.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "anchor_record_decode"
+path = "fuzz_targets/anchor_record_decode.rs"
 test = false
 doc = false
 bench = false

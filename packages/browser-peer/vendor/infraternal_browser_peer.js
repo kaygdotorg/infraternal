@@ -571,6 +571,46 @@ export class RosterPin {
         return ret;
     }
     /**
+     * The genesis digest (64 bytes) this roster was verified against.
+     * @returns {Uint8Array}
+     */
+    genesis_digest() {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            wasm.rosterpin_genesis_digest(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var v1 = getArrayU8FromWasm0(r0, r1).slice();
+            wasm.__wbindgen_export4(r0, r1 * 1, 1);
+            return v1;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * The head digest (64 bytes) at `generation`, or `undefined` when this open did not
+     * verify that generation; see [`TabRoster::head_at`]. `generation` is exact (a
+     * `BigInt`), since it comes from an anchor record.
+     * @param {bigint} generation
+     * @returns {Uint8Array | undefined}
+     */
+    head_at(generation) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            wasm.rosterpin_head_at(retptr, this.__wbg_ptr, generation);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            let v1;
+            if (r0 !== 0) {
+                v1 = getArrayU8FromWasm0(r0, r1).slice();
+                wasm.__wbindgen_export4(r0, r1 * 1, 1);
+            }
+            return v1;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
      * Verify a roster; see [`TabRoster::open`]. `saved_anchor`, `saved_checkpoint` and
      * `saved_pin` come together or not at all, and `changes` is `[u32 BE length][change]...`.
      *
@@ -666,6 +706,208 @@ export class RosterPin {
     }
 }
 if (Symbol.dispose) RosterPin.prototype[Symbol.dispose] = RosterPin.prototype.free;
+
+/**
+ * Check the relayed answer; see [`super::verify_anchor_answer`].
+ *
+ * It returns nothing on success: the record is the answer's first 240
+ * bytes, which the page already holds, and it reads the fields from its
+ * own checked copy (`verifyFirstAnchorAnswer` and `readAnchorRecord`
+ * in `packages/browser-peer/src/first-anchor.ts`). A class with one
+ * getter per field cost a wasm-bindgen shim and a drop path each, about
+ * 2 KB of the WASM (#897, D511 size caps).
+ *
+ * # Errors
+ * The contract reason, or `input: ...`.
+ * @param {Uint8Array | number[]} secret
+ * @param {string} origin
+ * @param {Uint8Array | number[]} answer
+ */
+export function checkFirstAnchorAnswer(secret, origin, answer) {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+            ptr0 = passArray8ToWasm0(secret, wasm.__wbindgen_export5);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(origin, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passArray8ToWasm0(answer, wasm.__wbindgen_export5);
+            len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr2) { wasm.__wbindgen_export4(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_export4(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        wasm.checkFirstAnchorAnswer(retptr, ptr0, len0, ptr1, len1, ptr2, len2);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        if (r1) {
+            throw takeFromExternrefTable0(r0);
+        }
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
+
+/**
+ * §3's checks on the link's origin and code; see
+ * [`infraternal_roster::anchor_record::check_link_parts`]. The page
+ * writes the link text itself (`formatFirstAnchorLink` in
+ * `packages/browser-peer/src/first-anchor.ts`): formatting it here put
+ * the base64 engine and the string building in the WASM, about 5 KB
+ * (#897, D511 size caps). The secret never enters the WASM for this.
+ *
+ * # Errors
+ * `link_shape`.
+ * @param {string} origin
+ * @param {string} code
+ */
+export function checkFirstAnchorLinkParts(origin, code) {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(origin, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(code, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_export4(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        wasm.checkFirstAnchorLinkParts(retptr, ptr0, len0, ptr1, len1);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        if (r1) {
+            throw takeFromExternrefTable0(r0);
+        }
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
+
+/**
+ * §6 check 1: both IDs follow the identifier rule; see
+ * [`infraternal_roster::anchor_record::check_aad_ids`]. The page then
+ * writes the AAD bytes itself (`pairAad` in
+ * `packages/browser-peer/src/pair-open.ts`): building and returning
+ * them here cost a `Vec` and its hand-off shim (#897, D511 size caps).
+ *
+ * # Errors
+ * `aad_id`.
+ * @param {string} user_id
+ * @param {string} request_id
+ */
+export function checkPairIds(user_id, request_id) {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(user_id, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(request_id, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_export4(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        wasm.checkPairIds(retptr, ptr0, len0, ptr1, len1);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        if (r1) {
+            throw takeFromExternrefTable0(r0);
+        }
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
+
+/**
+ * Check the plaintext the page's AES-GCM opened; see
+ * [`super::check_pair_floor`]. `stored_generation` and
+ * `stored_digest` come together or not at all.
+ *
+ * It returns only whether the received passkey floor replaces the
+ * stored one. The page reads the fields from the plaintext it just had
+ * accepted (`readPairPayload` in `packages/browser-peer/src/pair-open.ts`,
+ * called by `openPairSeal` in the same turn). A class with one getter per
+ * field cost a wasm-bindgen shim and a drop path each, about 2 KB of the
+ * WASM (#897, D511 size caps).
+ *
+ * # Errors
+ * The contract reason, or `input: ...`.
+ * @param {Uint8Array | number[]} plaintext
+ * @param {Uint8Array | number[]} nonce
+ * @param {Uint8Array | number[]} passkey_digest
+ * @param {bigint | null} [stored_generation]
+ * @param {Uint8Array | number[] | null} [stored_digest]
+ * @returns {boolean}
+ */
+export function checkPairPlaintext(plaintext, nonce, passkey_digest, stored_generation, stored_digest) {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+        const val5 = BigInt.asIntN(64, (isLikeNone(stored_generation) ? BigInt(0) : stored_generation));
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
+        try {
+            ptr0 = passArray8ToWasm0(plaintext, wasm.__wbindgen_export5);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArray8ToWasm0(nonce, wasm.__wbindgen_export5);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passArray8ToWasm0(passkey_digest, wasm.__wbindgen_export5);
+            len2 = WASM_VECTOR_LEN;
+            ptr3 = isLikeNone(stored_digest) ? 0 : passArray8ToWasm0(stored_digest, wasm.__wbindgen_export5);
+            len3 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr3) { wasm.__wbindgen_export4(ptr3, len3 * 1, 1); }
+            if (ptr2) { wasm.__wbindgen_export4(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_export4(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        wasm.checkPairPlaintext(retptr, ptr0, len0, ptr1, len1, ptr2, len2, !isLikeNone(stored_generation), val5, ptr3, len3);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+        if (r2) {
+            throw takeFromExternrefTable0(r1);
+        }
+        return r0 !== 0;
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
+
+/**
+ * Check the sealed bytes' length before any crypto; see
+ * [`super::check_sealed_length`].
+ *
+ * It reads the length off the caller's own `Uint8Array` instead of
+ * taking `&[u8]`: wasm-bindgen copies a byte argument into WASM memory,
+ * so an oversize blob would be copied, and the heap grown for good,
+ * before it was refused. §6 check 2 runs before any buffer is reserved.
+ * The one wrap left, from `u32`, needs a buffer over 4 GiB.
+ *
+ * # Errors
+ * `sealed_length`.
+ * @param {Uint8Array} sealed
+ */
+export function checkSealedLength(sealed) {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+        wasm.checkSealedLength(retptr, sealed);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        if (r1) {
+            throw takeFromExternrefTable0(r0);
+        }
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
@@ -678,6 +920,10 @@ function __wbg_get_imports() {
         },
         __wbg___wbindgen_throw_4c88d8bf264fd984: function(arg0, arg1) {
             throw new Error(getStringFromWasm0(arg0, arg1));
+        },
+        __wbg_byteLength_db16cca696365636: function(arg0) {
+            const ret = arg0.byteLength;
+            return ret;
         },
         __wbg_getRandomValues_8b6f1f663e6f188d: function() { return handleError(function (arg0, arg1) {
             globalThis.crypto.getRandomValues(getArrayU8FromWasm0(arg0, arg1));
@@ -804,6 +1050,43 @@ function passArray8ToWasm0(arg, malloc) {
     return ptr;
 }
 
+function passStringToWasm0(arg, malloc, realloc) {
+    if (realloc === undefined) {
+        const buf = cachedTextEncoder.encode(arg);
+        const ptr = malloc(buf.length, 1) >>> 0;
+        getUint8ArrayMemory0().subarray(ptr, ptr + buf.length).set(buf);
+        WASM_VECTOR_LEN = buf.length;
+        return ptr;
+    }
+
+    let len = arg.length;
+    let ptr = malloc(len, 1) >>> 0;
+
+    const mem = getUint8ArrayMemory0();
+
+    let offset = 0;
+
+    for (; offset < len; offset++) {
+        const code = arg.charCodeAt(offset);
+        if (code > 0x7F) break;
+        mem[ptr + offset] = code;
+    }
+    if (offset !== len) {
+        if (offset !== 0) {
+            arg = arg.slice(offset);
+        }
+        ptr = realloc(ptr, len, len = offset + arg.length * 3, 1) >>> 0;
+        const view = getUint8ArrayMemory0().subarray(ptr + offset, ptr + len);
+        const ret = cachedTextEncoder.encodeInto(arg, view);
+
+        offset += ret.written;
+        ptr = realloc(ptr, len, offset, 1) >>> 0;
+    }
+
+    WASM_VECTOR_LEN = offset;
+    return ptr;
+}
+
 function takeFromExternrefTable0(idx) {
     const value = wasm.__wbindgen_externrefs.get(idx);
     wasm.__wbindgen_export3(idx);
@@ -822,6 +1105,19 @@ function decodeText(bytes) {
         numBytesDecoded = bytes.length;
     }
     return cachedTextDecoder.decode(bytes);
+}
+
+const cachedTextEncoder = new TextEncoder();
+
+if (!('encodeInto' in cachedTextEncoder)) {
+    cachedTextEncoder.encodeInto = function (arg, view) {
+        const buf = cachedTextEncoder.encode(arg);
+        view.set(buf);
+        return {
+            read: arg.length,
+            written: buf.length
+        };
+    };
 }
 
 let WASM_VECTOR_LEN = 0;

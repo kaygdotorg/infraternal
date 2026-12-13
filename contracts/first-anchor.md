@@ -273,6 +273,8 @@ sealed  = seal_salt[32] ‖ seal_nonce[12] ‖ AES-256-GCM(key, seal_nonce, IXP1
 Checks 5 and 6 need the extension's live state, so they have no byte vectors
 here; FA8 tests them. Check 7 has vectors (`[passkey_floor_merge]`, §7). A failed open (3) never says which input was wrong.
 
+**Who runs what.** The extension does check 3 with the platform cipher (Web Crypto HKDF-SHA256 and AES-256-GCM, from a non-extractable account key); the codec's checks 1, 2 and 4 to 7 run around it in that order (`openPairSeal`, `packages/browser-peer/src/pair-open.ts`). The browser-peer WASM carries no software AES (its `pair-seal` feature, off in the shipped build, has the whole open in Rust for native callers). Any failure in check 3 is `seal_open`, and nothing reads the plaintext before checks 4 to 7 accept it.
+
 ## 7. Vectors
 
 `contracts/vectors/first-anchor/vectors.txt` is the exact output of the
@@ -306,10 +308,14 @@ non-zero test state digest, which an anchor record refuses.
 - the passkey floor merge (§8): no stored floor, higher, lower, and equal
   with the same digest.
 
-**Not here: the sealed ciphertext.** AES-GCM is not in the Python standard
-library, so this generator cannot produce it independently. FA2 adds a
-`sealed` vector from the inputs above and checks it against a second
-implementation (WebCrypto in the extension's tests).
+**The sealed ciphertext: `sealed.txt`.** AES-GCM is not in the Python
+standard library, so `generate.py` stops at the seal inputs and `seal_key`.
+`contracts/vectors/first-anchor/sealed.ts` seals the three-floor IXP1 from
+those inputs with WebCrypto alone (#897 FA2). It writes `sealed` (516
+bytes) and `sealed_other_request` (the same seal under `request_id_other`'s
+AAD and key). `sealed.test.ts` regenerates the file, opens it, and refuses it
+under the other request. The Rust codec reproduces both byte for byte and
+opens them, so two independent implementations agree.
 
 **Negatives** (82 in all):
 - AAD IDs (11): an empty, 129-byte, space, `|`, `/`, NUL or non-ASCII

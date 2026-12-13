@@ -300,6 +300,13 @@ mod tests {
             crate::join_link::labels::ORIGIN,
         ];
         all.extend(join_link.iter().map(|label| label.as_bytes()));
+        // The first-anchor HMAC label and pairing purpose (contract
+        // first-anchor §10), foreign labels too.
+        let first_anchor = [
+            crate::anchor_record::labels::BROWSER,
+            crate::anchor_record::labels::PAIR_FLOOR,
+        ];
+        all.extend(first_anchor.iter().map(|label| label.as_bytes()));
         let count = all.len();
         all.sort_unstable();
         all.dedup();

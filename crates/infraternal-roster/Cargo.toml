@@ -21,6 +21,11 @@ keeper = ["dep:rusqlite"]
 test-only-roster-genesis = []
 
 [dependencies]
+# The first-anchor pairing seal (contract first-anchor §6, #897): a fresh HKDF-SHA256 key per seal
+# over AccountDek, then AES-256-GCM. The same two crates and versions the Secrets vault wraps use,
+# already in the tree and in the browser builds; no new crypto library.
+aes-gcm.workspace = true
+hkdf.workspace = true
 # D434 composite ML-DSA-65 + Ed25519 signatures, the one implementation for signers and verifiers.
 infraternal-sig.workspace = true
 # Unpadded base64url of the join-link secret (contract join-link §3); already in the tree.
