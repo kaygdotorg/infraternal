@@ -1300,9 +1300,10 @@ pub(crate) fn local_enrolled_host(data: &Path, uid: u32) -> io::Result<uuid::Uui
 /// private identity in `data` through the same checked, no-follow read as
 /// [`local_enrolled_host`]; `None` only when no identity is stored there (Astra #901 r12 P2-3).
 ///
-/// The origin is in the form `up` compares with: the ASCII serialization of the parsed HTTPS
-/// origin. A legacy identity without a public origin is read as `https://<server name>`, the
-/// way the service's own migration reads it. `up` and `server init` both decide "this device
+/// The origin is in the join link's canonical form (`join_link::canonical_origin`: no default
+/// port, no trailing DNS dot), the one form `up` and `server init` both compare in (Astra
+/// #901 r13). A legacy identity without a public origin is read as `https://<server name>`,
+/// the way the service's own migration reads it. `up` and `server init` both decide "this device
 /// already joined this server" from this one reader, never from the install alone.
 ///
 /// # Errors
@@ -1317,7 +1318,9 @@ pub(crate) fn local_enrolled_origin(data: &Path) -> io::Result<Option<String>> {
     let value = identity
         .public_origin
         .unwrap_or_else(|| format!("https://{}", identity.server_name));
-    Ok(Some(https_origin(&value)?.1))
+    infraternal_roster::join_link::canonical_origin(&value)
+        .map(Some)
+        .map_err(|_| refused())
 }
 
 /// Check whether the Mac's private enrollment names this host, user and HTTPS origin.
@@ -1331,7 +1334,15 @@ pub(crate) fn local_enrollment_matches(
     let (identity, _) = load_snapshot(data)?;
     Ok(identity.execution_uid == uid
         && identity.host_id == host
-        && identity.public_origin.as_deref() == Some(origin))
+        && identity.public_origin.as_deref().map(canonical_or_same) == Some(origin.to_owned()))
+}
+
+/// A stored origin in the join link's canonical form, so one written before `up` canonicalized
+/// (`https://example.org.`) still names the same server; a value that does not parse is kept
+/// as it is and so never matches a canonical one (Astra #901 r13).
+#[cfg(all(machine_up, target_os = "macos"))]
+fn canonical_or_same(stored: &str) -> String {
+    infraternal_roster::join_link::canonical_origin(stored).unwrap_or_else(|_| stored.to_owned())
 }
 
 /// The server origin this machine's infraternal agent is enrolled to, read from the private
@@ -1342,7 +1353,7 @@ pub(crate) fn local_enrollment_matches(
 #[cfg(all(machine_up, target_os = "macos"))]
 pub(crate) fn local_enrollment_origin(data: &Path) -> io::Result<Option<String>> {
     match load_snapshot(data) {
-        Ok((identity, _)) => Ok(identity.public_origin),
+        Ok((identity, _)) => Ok(identity.public_origin.as_deref().map(canonical_or_same)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }

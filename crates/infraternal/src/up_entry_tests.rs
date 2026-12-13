@@ -516,6 +516,35 @@ fn the_enrolled_origin_is_read_in_canonical_form() {
     );
 }
 
+/// A trailing DNS dot names the same server on both sides: an identity enrolled as
+/// `https://infra.example.org.` reads back without it, the form `server init` puts in a join
+/// link, and the settle check takes the typed server with or without it (Astra #901 r13).
+#[test]
+fn a_trailing_dot_is_the_same_enrolled_server() {
+    let machine = Substitute::new(true);
+    let substitute = Machine::this();
+    super::install::committed_install(&machine.0, Some("https://infra.example.org."));
+    assert_eq!(
+        super::link_flow::enrolled_origin(&machine.0)
+            .unwrap()
+            .as_deref(),
+        Some("https://infra.example.org")
+    );
+    for typed in ["https://infra.example.org", "https://infra.example.org."] {
+        leftover_marker(&machine.0);
+        assert_eq!(
+            super::link_flow::settle_check(&substitute, typed, false),
+            Ok(true),
+            "{typed}"
+        );
+    }
+    assert_eq!(
+        super::server_origin(&super::server_url("https://Infra.Example.org.:443/").unwrap())
+            .as_deref(),
+        Ok("https://infra.example.org")
+    );
+}
+
 /// The same as an ordinary account: the root helper says the device had joined, and `up`
 /// ends there instead of going on to the preflight's refusal.
 #[test]

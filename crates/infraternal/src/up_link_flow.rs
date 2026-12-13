@@ -429,7 +429,7 @@ pub(super) fn recover_settle(
 /// The canonical server origin the device under `root` is enrolled to, or `None` when it has
 /// no enrollment (Astra #901 r12 P2-3). This is the one reader for "joined to which server":
 /// `up` and `server init` both call it, so a committed install is never reported as joined to
-/// a server it did not enroll with. The form is `server.origin().ascii_serialization()`'s.
+/// a server it did not enroll with. The form is `join_link::canonical_origin`'s.
 ///
 /// # Errors
 /// The enrollment exists but is unsafe, unreadable, or names no valid HTTPS origin.
@@ -461,7 +461,11 @@ pub(super) fn settle_check(
         eprintln!("infraternal up: {error}");
         Failure::LocalState
     })?;
-    Ok(enrolled.as_deref() == Some(origin))
+    // Both sides in the join link's canonical form, so `https://example.org.` and
+    // `https://example.org` are one server here as they are in `server init` (Astra #901 r13).
+    let origin = infraternal_roster::join_link::canonical_origin(origin)
+        .map_err(|_| Failure::InvalidServer)?;
+    Ok(enrolled.as_deref() == Some(origin.as_str()))
 }
 
 /// The installed agent's identity home, or `None` on a device with no install yet. The host ID

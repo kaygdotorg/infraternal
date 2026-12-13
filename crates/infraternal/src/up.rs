@@ -796,7 +796,7 @@ pub(crate) async fn run(
 ) -> Result<ExitCode, Failure> {
     let machine = Machine::this();
     let server = server_url(server_input)?;
-    let origin = server.origin().ascii_serialization();
+    let origin = server_origin(&server)?;
     // The code and link are a live approval capability for ten minutes. Show
     // them only to a person at a terminal, never into a pipe, file or CI log,
     // and do not wait out the lifetime when nobody can see them (#263).
@@ -1253,7 +1253,7 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
         return Err(Failure::Refused(JoinRefusalReason::HelperNotRoot));
     }
     let server = server_url(server_input)?;
-    let origin = server.origin().ascii_serialization();
+    let origin = server_origin(&server)?;
     #[cfg(target_os = "macos")]
     {
         let executable =
@@ -1508,6 +1508,15 @@ fn server_url(input: &str) -> Result<Url, Failure> {
         return Err(Failure::InvalidServer);
     }
     Ok(server)
+}
+
+/// The server's origin in the join link's canonical form (`join_link::canonical_origin`): no
+/// default port, no trailing DNS dot. `up` names, compares and records the server in this one
+/// form, the same one `server init` writes into a join link, so `https://example.org.` and
+/// `https://example.org` are one server everywhere (Astra #901 r13).
+fn server_origin(server: &Url) -> Result<String, Failure> {
+    infraternal_roster::join_link::canonical_origin(server.as_str())
+        .map_err(|_| Failure::InvalidServer)
 }
 
 /// Pass on how a join ended. When its service never started, first remove the server's
