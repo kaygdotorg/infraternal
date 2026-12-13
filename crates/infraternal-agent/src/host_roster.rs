@@ -535,7 +535,7 @@ pub fn own_offer(
     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))
 }
 
-/// The possession-proof signer `up` hands to [`link::LinkRequest::check_approval`]: the node
+/// The possession-proof signer the key holder hands to [`link::LinkHost::sign`]: the node
 /// identity key of `home`, used only after every step-4 check passed (§7 step 4.5).
 ///
 /// # Errors

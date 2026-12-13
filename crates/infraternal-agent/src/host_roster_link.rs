@@ -4,21 +4,21 @@
 //! The work is split between the two processes on the host, so neither secret crosses the
 //! local socket:
 //!
-//! - `up` holds the link secret `s` in a [`LinkRequest`]. It sends the offer and
-//!   `tag_machine`, and checks each answer's tag first ([`LinkRequest::check_tags`], step
-//!   4.1) with the shared core's `check_answer`: with proposal bytes only `tag_approver`
-//!   checks, without them only `tag_anchor`, so an answer of the wrong shape is refused there.
-//! - The infraternal agent holds the identity key. On a proposal whose tag checked, it repeats
-//!   everything that needs no `s` and signs only after all of it passed ([`check_and_sign`],
-//!   steps 4.2 to 4.5). On an anchor-only approval it checks its own record is live
-//!   ([`check_anchor_only`]).
+//! - `up` holds the link secret `s` in a [`LinkTags`]. It sends the offer and `tag_machine`,
+//!   and checks each answer's tag first ([`LinkTags::check_tags`], step 4.1) with the shared
+//!   core's `check_answer`: with proposal bytes only `tag_approver` checks, without them only
+//!   `tag_anchor`, so an answer of the wrong shape is refused there.
+//! - The process that holds the identity key keeps a [`LinkHost`]: the privileged helper of a
+//!   fresh install, or the running infraternal agent of an installed host. On a proposal whose
+//!   tag checked, it repeats everything that needs no `s` and signs only after all of it passed
+//!   ([`LinkHost::sign`], [`check_and_sign`], steps 4.2 to 4.5). On an anchor-only approval it
+//!   checks its own record is live ([`check_anchor_only`]).
 //! - After it signed, the host accepts any keeper-signed commit that verifies forward from a
 //!   pin it checked under a valid tag and leaves its record live ([`accept_commits`], step 6).
 //!   It keeps listening for [`LISTEN_AFTER_SIGNATURE`] after its last signature.
 //!
 //! Every refusal means "ignore this message and keep waiting"; none ends the request. A
-//! [`LinkRequest`] composes the whole pipeline in one process for the tests and for a host
-//! whose `up` and agent share one process.
+//! [`LinkRequest`] joins both halves in one process for the tests.
 #![cfg_attr(
     not(test),
     allow(
@@ -179,44 +179,34 @@ impl std::fmt::Display for AcceptRefusal {
 /// A refusal is an error, so callers can use `?` with it.
 impl std::error::Error for AcceptRefusal {}
 
-/// The host's side of one join request, held by `up`: the secret, the offer and what the
-/// approver's tags covered so far. Dropping it wipes `s` (§7 step 7).
-pub struct LinkRequest {
+/// The part of one join request that holds the link secret `s`: the offer digest and the
+/// origin digest every tag covers. `up` keeps it, and only it ever checks a tag
+/// ([`LinkTags::check_tags`], step 4.1); the identity key and the checked pins stay with the
+/// [`LinkHost`] in whichever process holds the key. Dropping it wipes `s` (§7 step 7).
+pub struct LinkTags {
     /// `s`; it never leaves this process.
     secret: JoinSecret,
-    /// The offer this request carries.
-    offer: HostOffer,
     /// `SHA-256` of the offer bytes, which every tag covers.
     offer_digest: [u8; 32],
     /// `origin_digest` of the canonical server origin.
     origin_digest: [u8; 32],
-    /// Pins checked under a valid `tag_approver`, oldest first.
-    checked: Vec<CheckedPin>,
-    /// When the host last signed a possession proof.
-    last_signature: Option<Instant>,
 }
 
-impl std::fmt::Debug for LinkRequest {
+/// Never prints `s` or the digests derived beside it.
+impl std::fmt::Debug for LinkTags {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LinkRequest")
-            .field("offer", &self.offer)
-            .field("checked", &self.checked.len())
-            .finish_non_exhaustive()
+        f.debug_struct("LinkTags").finish_non_exhaustive()
     }
 }
 
-impl LinkRequest {
-    /// Start a request for `offer` at the canonical server `origin` with a freshly drawn `s`.
+impl LinkTags {
+    /// The tag checker for `offer` at the canonical server `origin` under a freshly drawn `s`.
     #[must_use]
-    pub fn new(secret: JoinSecret, offer: HostOffer, origin: &str) -> Self {
-        let offer_digest = offer.digest();
+    pub fn new(secret: JoinSecret, offer: &HostOffer, origin: &str) -> Self {
         Self {
             secret,
-            offer,
-            offer_digest,
+            offer_digest: offer.digest(),
             origin_digest: join_link::origin_digest(origin),
-            checked: Vec::new(),
-            last_signature: None,
         }
     }
 
@@ -226,15 +216,10 @@ impl LinkRequest {
         &self.secret
     }
 
-    /// What the start request carries (§7 step 1.2): the raw offer bytes, the full identity key
-    /// and `tag_machine` over the offer.
+    /// `tag_machine` over the offer, for the start request (§7 step 1.3).
     #[must_use]
-    pub fn start(&self) -> (Vec<u8>, &[u8], [u8; 32]) {
-        (
-            self.offer.to_bytes(),
-            &self.offer.identity_key.0[..],
-            join_link::tag_machine(&self.secret, &self.offer_digest),
-        )
+    pub fn tag_machine(&self) -> [u8; 32] {
+        join_link::tag_machine(&self.secret, &self.offer_digest)
     }
 
     /// Step 4.1, the host's first check on every answer, through the shared core's
@@ -262,45 +247,75 @@ impl LinkRequest {
             (Err(join_link::AnswerError::Tag(_)), false) => Err(ApprovalRefusal::AnchorTag),
         }
     }
+}
 
-    /// The whole step 4 in one process: tags, then [`check_and_sign`] or
-    /// [`check_anchor_only`]. `checkpoint_at` fetches the checkpoint at a pin from the server
-    /// (`None` when it has none); `sign` is the identity key's possession proof. A signed
-    /// proposal's pin is kept for [`LinkRequest::accept`].
+/// The part of one join request that lives beside the identity key: the offer, the pins this
+/// host checked and signed on, and when it last signed. It never sees `s`; every proposal it
+/// is handed already passed [`LinkTags::check_tags`] in `up`. The privileged helper of a fresh
+/// install and the running infraternal agent of an installed host each keep one.
+#[derive(Debug)]
+pub struct LinkHost {
+    /// The offer this request carries.
+    offer: HostOffer,
+    /// Pins checked under a valid `tag_approver`, oldest first.
+    checked: Vec<CheckedPin>,
+    /// When the host last signed a possession proof.
+    last_signature: Option<Instant>,
+}
+
+impl LinkHost {
+    /// The key holder's side of a request for `offer`, with nothing checked yet.
+    #[must_use]
+    pub const fn new(offer: HostOffer) -> Self {
+        Self {
+            offer,
+            checked: Vec::new(),
+            last_signature: None,
+        }
+    }
+
+    /// The offer this request carries.
+    #[must_use]
+    pub const fn offer(&self) -> &HostOffer {
+        &self.offer
+    }
+
+    /// Steps 4.2 to 4.5 for a proposal whose tag `up` checked: [`check_and_sign`], at most
+    /// [`MAX_TAGGED_PINS`] times per request. The signed pin is kept for [`LinkHost::accept`].
     ///
     /// # Errors
-    /// The first [`ApprovalRefusal`] in the contract's order; nothing is signed then.
-    pub fn check_approval(
+    /// [`ApprovalRefusal::TooManyProposals`], then [`check_and_sign`]'s refusals; nothing is
+    /// signed then.
+    pub fn sign(
         &mut self,
-        approval: &Approval<'_>,
-        checkpoint_at: impl FnOnce(&Pin) -> Option<Vec<u8>>,
+        proposal: &Proposal,
+        pin: Pin,
+        genesis: Digest,
+        checkpoint: &[u8],
         sign: impl FnOnce(&DeploymentId, &Operation) -> Result<RawSignature, RosterError>,
         now: Instant,
-    ) -> Result<Checked, ApprovalRefusal> {
-        match self.check_tags(approval)? {
-            Tagged::Proposal(proposal) => {
-                if self.checked.len() >= MAX_TAGGED_PINS {
-                    return Err(ApprovalRefusal::TooManyProposals);
-                }
-                let checkpoint = checkpoint_at(&approval.pin).ok_or(ApprovalRefusal::Checkpoint)?;
-                let (signature, checked) = check_and_sign(
-                    &self.offer,
-                    approval.pin,
-                    approval.genesis,
-                    &checkpoint,
-                    &proposal,
-                    sign,
-                )?;
-                self.checked.push(checked);
-                self.last_signature = Some(now);
-                Ok(Checked::Signed(signature))
-            }
-            Tagged::AnchorOnly => {
-                let checkpoint = checkpoint_at(&approval.pin).ok_or(ApprovalRefusal::Checkpoint)?;
-                check_anchor_only(&self.offer, approval.pin, approval.genesis, &checkpoint)
-                    .map(Checked::Anchored)
-            }
+    ) -> Result<RawSignature, ApprovalRefusal> {
+        if self.checked.len() >= MAX_TAGGED_PINS {
+            return Err(ApprovalRefusal::TooManyProposals);
         }
+        let (signature, checked) =
+            check_and_sign(&self.offer, pin, genesis, checkpoint, proposal, sign)?;
+        self.checked.push(checked);
+        self.last_signature = Some(now);
+        Ok(signature)
+    }
+
+    /// Anchor-only recovery whose `tag_anchor` `up` checked: [`check_anchor_only`].
+    ///
+    /// # Errors
+    /// As [`check_anchor_only`].
+    pub fn anchor(
+        &self,
+        pin: Pin,
+        genesis: Digest,
+        checkpoint: &[u8],
+    ) -> Result<Accepted, ApprovalRefusal> {
+        check_anchor_only(&self.offer, pin, genesis, checkpoint)
     }
 
     /// Step 6 for this request: [`accept_commits`] from every pin it signed on.
@@ -315,10 +330,117 @@ impl LinkRequest {
     /// [`LISTEN_AFTER_SIGNATURE`] after its last signature (§7 step 6.2).
     #[must_use]
     pub fn listening(&self, request_alive: bool, now: Instant) -> bool {
-        request_alive
-            || self.last_signature.is_some_and(|signed| {
-                now.saturating_duration_since(signed) < LISTEN_AFTER_SIGNATURE
-            })
+        still_listening(request_alive, self.last_signature, now)
+    }
+}
+
+/// [`LinkHost::listening`] from a last-signature time alone, so `up` can decide it too while
+/// the signatures happen in another process.
+#[must_use]
+pub fn still_listening(request_alive: bool, last_signature: Option<Instant>, now: Instant) -> bool {
+    request_alive
+        || last_signature
+            .is_some_and(|signed| now.saturating_duration_since(signed) < LISTEN_AFTER_SIGNATURE)
+}
+
+/// One join request's two halves in one process: [`LinkTags`] and [`LinkHost`]. The tests use
+/// it to run the whole host side; production splits it between `up` and the key holder.
+#[derive(Debug)]
+pub struct LinkRequest {
+    /// The half that holds `s`.
+    tags: LinkTags,
+    /// The half that holds the checked pins.
+    host: LinkHost,
+}
+
+impl LinkRequest {
+    /// Start a request for `offer` at the canonical server `origin` with a freshly drawn `s`.
+    #[must_use]
+    pub fn new(secret: JoinSecret, offer: HostOffer, origin: &str) -> Self {
+        Self {
+            tags: LinkTags::new(secret, &offer, origin),
+            host: LinkHost::new(offer),
+        }
+    }
+
+    /// The secret, for the link text only.
+    #[must_use]
+    pub fn secret(&self) -> &JoinSecret {
+        self.tags.secret()
+    }
+
+    /// What the start request carries (§7 step 1.2): the raw offer bytes, the full identity key
+    /// and `tag_machine` over the offer.
+    #[must_use]
+    pub fn start(&self) -> (Vec<u8>, &[u8], [u8; 32]) {
+        (
+            self.host.offer.to_bytes(),
+            &self.host.offer.identity_key.0[..],
+            self.tags.tag_machine(),
+        )
+    }
+
+    /// [`LinkTags::check_tags`].
+    ///
+    /// # Errors
+    /// As [`LinkTags::check_tags`].
+    pub fn check_tags(&self, approval: &Approval<'_>) -> Result<Tagged, ApprovalRefusal> {
+        self.tags.check_tags(approval)
+    }
+
+    /// The whole step 4 in one process: tags, then [`LinkHost::sign`] or
+    /// [`LinkHost::anchor`]. `checkpoint_at` fetches the checkpoint at a pin from the server
+    /// (`None` when it has none); `sign` is the identity key's possession proof.
+    ///
+    /// # Errors
+    /// The first [`ApprovalRefusal`] in the contract's order; nothing is signed then.
+    pub fn check_approval(
+        &mut self,
+        approval: &Approval<'_>,
+        checkpoint_at: impl FnOnce(&Pin) -> Option<Vec<u8>>,
+        sign: impl FnOnce(&DeploymentId, &Operation) -> Result<RawSignature, RosterError>,
+        now: Instant,
+    ) -> Result<Checked, ApprovalRefusal> {
+        match self.tags.check_tags(approval)? {
+            Tagged::Proposal(proposal) => {
+                // The count is checked before the checkpoint is fetched, so a fifth proposal
+                // costs the server no checkpoint read.
+                if self.host.checked.len() >= MAX_TAGGED_PINS {
+                    return Err(ApprovalRefusal::TooManyProposals);
+                }
+                let checkpoint = checkpoint_at(&approval.pin).ok_or(ApprovalRefusal::Checkpoint)?;
+                self.host
+                    .sign(
+                        &proposal,
+                        approval.pin,
+                        approval.genesis,
+                        &checkpoint,
+                        sign,
+                        now,
+                    )
+                    .map(Checked::Signed)
+            }
+            Tagged::AnchorOnly => {
+                let checkpoint = checkpoint_at(&approval.pin).ok_or(ApprovalRefusal::Checkpoint)?;
+                self.host
+                    .anchor(approval.pin, approval.genesis, &checkpoint)
+                    .map(Checked::Anchored)
+            }
+        }
+    }
+
+    /// [`LinkHost::accept`].
+    ///
+    /// # Errors
+    /// As [`LinkHost::accept`].
+    pub fn accept(&self, commits: &[&[u8]]) -> Result<Accepted, AcceptRefusal> {
+        self.host.accept(commits)
+    }
+
+    /// [`LinkHost::listening`].
+    #[must_use]
+    pub fn listening(&self, request_alive: bool, now: Instant) -> bool {
+        self.host.listening(request_alive, now)
     }
 }
 
