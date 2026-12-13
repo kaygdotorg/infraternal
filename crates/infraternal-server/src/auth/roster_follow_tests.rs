@@ -714,6 +714,7 @@ async fn a_host_removed_earlier_is_offered_only_up_to_its_removal() {
     let calls = crate::remote_runtime::sync_host_roster(
         &feed,
         InstallationId([9; 16]),
+        None,
         greedy_host(0, offers),
     )
     .await
@@ -730,6 +731,7 @@ async fn a_host_removed_earlier_is_offered_only_up_to_its_removal() {
     let calls = crate::remote_runtime::sync_host_roster(
         &feed,
         InstallationId([5; 16]),
+        None,
         greedy_host(0, offers),
     )
     .await
@@ -761,6 +763,7 @@ async fn an_offline_host_removed_while_away_gets_every_commit_up_to_its_removal(
     let calls = crate::remote_runtime::sync_host_roster(
         &feed,
         InstallationId([9; 16]),
+        None,
         greedy_host(1, offers),
     )
     .await
@@ -1087,4 +1090,98 @@ async fn a_host_busy_after_its_call_is_dropped_still_gets_the_revocation() {
     assert_eq!(host.at, 8, "a busy host was left without the head");
     assert!(host.dropped > 0, "no call outlasted the per-call timeout");
     assert!(host.refused > 0, "the host was never asked while busy");
+}
+
+/// A host cut at the minute bound that then asks for the same growing prefix again is not
+/// followed into another exchange: each continuation must ask past every change asked for
+/// before. Before, each exchange started over, so a host climbing the same six changes every
+/// minute looked like one still moving and was called forever.
+#[tokio::test(start_paused = true)]
+async fn a_host_asking_for_the_same_prefix_again_is_not_followed_forever() {
+    let (deployment, keeper) = Deployment::new(60);
+    let slot = KeeperSlot::holding(JoinKeys::new(keeper));
+    let feed = RosterFeed::over(Arc::clone(&slot));
+    deployment.join_host(slot.get().unwrap(), 9, [0x99; 32]);
+    for id in 0..20 {
+        deployment.join_host(slot.get().unwrap(), 10 + id, [20 + id; 32]);
+    }
+    let calls = Arc::new(Mutex::new(0));
+    let (offers, _seen) = tokio::sync::mpsc::unbounded_channel();
+    let (_entry, relinked) = tokio::sync::watch::channel(uuid::Uuid::nil());
+    let follower = tokio::spawn({
+        let feed = feed.clone();
+        let calls = Arc::clone(&calls);
+        async move {
+            crate::remote_runtime::follow_roster(
+                &feed,
+                InstallationId([9; 16]),
+                relinked,
+                // Six calls fit in a minute at 9.9 s each: the host climbs from 1 to 6, then
+                // starts again from 1.
+                timed_host(
+                    Duration::from_millis(9_900),
+                    |call| Some((call - 1) % 6 + 1),
+                    calls,
+                    offers,
+                ),
+            )
+            .await;
+        }
+    });
+    // Ten minutes of a follower that would otherwise call forever.
+    // sleep: on the paused clock, until the catch-up is over (no real wait).
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert_eq!(
+        *calls.lock().unwrap(),
+        7,
+        "a host repeating its prefix kept its catch-up going"
+    );
+    follower.abort();
+}
+
+/// A follower whose host the server forgets mid-catch-up stops there: it neither goes on
+/// after an exchange cut while the host was moving nor waits out a busy host. Before, a cut
+/// exchange went on at once without looking at the entry.
+#[tokio::test(start_paused = true)]
+async fn a_forgotten_host_is_not_caught_up_any_further() {
+    let (deployment, keeper) = Deployment::new(61);
+    let slot = KeeperSlot::holding(JoinKeys::new(keeper));
+    let feed = RosterFeed::over(Arc::clone(&slot));
+    deployment.join_host(slot.get().unwrap(), 9, [0x99; 32]);
+    for id in 0..20 {
+        deployment.join_host(slot.get().unwrap(), 10 + id, [20 + id; 32]);
+    }
+    let calls = Arc::new(Mutex::new(0));
+    let (offers, _seen) = tokio::sync::mpsc::unbounded_channel();
+    let (entry, relinked) = tokio::sync::watch::channel(uuid::Uuid::nil());
+    let follower = tokio::spawn({
+        let feed = feed.clone();
+        let calls = Arc::clone(&calls);
+        async move {
+            crate::remote_runtime::follow_roster(
+                &feed,
+                InstallationId([9; 16]),
+                relinked,
+                timed_host(
+                    Duration::from_millis(9_900),
+                    |call| Some(call - 1),
+                    calls,
+                    offers,
+                ),
+            )
+            .await;
+        }
+    });
+    // sleep: on the paused clock, into the first exchange, before it is cut (no real wait).
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    drop(entry);
+    // Long past the 22 calls a followed host would get.
+    // sleep: on the paused clock, until the catch-up is over (no real wait).
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert_eq!(
+        *calls.lock().unwrap(),
+        6,
+        "a forgotten host was caught up further"
+    );
+    assert!(follower.is_finished(), "the follower outlived its host");
 }

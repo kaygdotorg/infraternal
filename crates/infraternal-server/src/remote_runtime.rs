@@ -155,7 +155,7 @@ async fn deliver_login_cleanup(
                         // until it holds its removal; the 300 s bound around the whole cleanup
                         // still holds.
                         let mut call = |input| roster_call(&weak, input);
-                        catch_up_host(feed, installation, false, &mut call).await;
+                        catch_up_host(feed, installation, None, &mut call).await;
                     }
                     match crate::remote_removal::ask_uninstall(&actor, host).await {
                         // Its report of the kernel objects it leaves is kept
@@ -1638,7 +1638,7 @@ pub(crate) async fn follow_roster<F, Fut>(
         // catch-up for the same host can run in between. Standing is checked each exchange:
         // the round a removal wakes offers that removal, and every later round offers the same
         // head again, never one past it.
-        catch_up_host(feed, host, true, &mut call).await;
+        catch_up_host(feed, host, Some(&relinked), &mut call).await;
         let woke = tokio::select! {
             result = changes.changed() => result.is_ok(),
             result = relinked.changed() => result.is_ok(),
@@ -1663,15 +1663,18 @@ pub(crate) async fn roster_call(
 }
 
 /// Catch `host` up through as many exchanges as it needs, while it keeps moving forward or
-/// is only busy (#801 L1 d). [`CatchUp`] decides after each exchange.
+/// is only busy (#801 L1 d). [`CatchUp`] decides after each exchange, and each exchange after
+/// the first starts from the newest change the host asked for ([`CatchUp::floor`]).
 ///
-/// `per_exchange_turn`: take the host's turn ([`crate::auth::RosterFeed::host_turn`]) for each
-/// exchange and release it between them and during a wait (the follower), or `false` when the
-/// caller already holds it (the cleanup link).
+/// `entry` is the follower's registry entry for the host ([`follow_roster`]): its turn
+/// ([`crate::auth::RosterFeed::host_turn`]) is taken for each exchange and released between
+/// them and during a wait, and the catch-up ends as soon as the entry closes (the server
+/// forgot the host), even mid-wait. `None` for the cleanup link, which already holds the turn
+/// and is bounded by its own deadline.
 pub(crate) async fn catch_up_host<F, Fut>(
     feed: &crate::auth::RosterFeed,
     host: infraternal_roster::InstallationId,
-    per_exchange_turn: bool,
+    entry: Option<&tokio::sync::watch::Receiver<Uuid>>,
     call: &mut F,
 ) where
     F: FnMut(Vec<u8>) -> Fut,
@@ -1680,20 +1683,31 @@ pub(crate) async fn catch_up_host<F, Fut>(
     let mut catch_up = CatchUp::default();
     loop {
         let exchange = {
-            let _turn = if per_exchange_turn {
-                Some(feed.host_turn(host).await)
-            } else {
-                None
+            let _turn = match entry {
+                Some(_) => Some(feed.host_turn(host).await),
+                None => None,
             };
-            sync_host_roster(feed, host, &mut *call).await
+            sync_host_roster(feed, host, catch_up.floor(), &mut *call).await
         };
-        match catch_up.next(&exchange) {
-            Resume::Done => return,
-            Resume::Now => {}
-            Resume::After(wait) => {
+        let resume = catch_up.next(&exchange);
+        if resume == Resume::Done || entry.is_some_and(|entry| entry.has_changed().is_err()) {
+            return;
+        }
+        if let Resume::After(wait) = resume {
+            let closed = async {
+                match entry {
+                    Some(entry) => {
+                        let mut entry = entry.clone();
+                        while entry.changed().await.is_ok() {}
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
                 // sleep: the host is still working on a call the server stopped waiting for
                 // and refuses another until it is done (one roster slot); try again after it.
-                tokio::time::sleep(wait).await;
+                () = tokio::time::sleep(wait) => {}
+                () = closed => return,
             }
         }
     }
@@ -1715,14 +1729,25 @@ pub(crate) enum Resume {
 /// The state one catch-up keeps across its exchanges with one host (#801 L1 d).
 #[derive(Debug, Default)]
 pub(crate) struct CatchUp {
-    /// The newest change the host asked for in any exchange so far: it moved forward when an
-    /// exchange asks past it.
+    /// The newest change the host asked for in any exchange so far, its high-water mark: it
+    /// moved forward when an exchange asks past it.
     asked: Option<u64>,
     /// Waits for a busy host since it last moved forward ([`ROSTER_BUSY_WAITS`]).
     waits: u32,
 }
 
 impl CatchUp {
+    /// Where the next exchange starts: the host must ask past the newest change it already
+    /// asked for, or the exchange ends at its first answer.
+    ///
+    /// Without it each exchange started over, so a host that asked for the same growing prefix
+    /// again every minute looked like one still moving, and the chain never ended. With it, a
+    /// continuation always needs progress past every earlier exchange, so the chain is at most
+    /// one exchange per change up to the offered head.
+    pub(crate) fn floor(&self) -> Option<u64> {
+        self.asked
+    }
+
     /// Decide what follows `exchange`.
     ///
     /// A call the server stopped waiting for ([`Exchange::cancelled`]) leaves the host working
@@ -1735,6 +1760,7 @@ impl CatchUp {
             self.asked = exchange.asked;
             self.waits = 0;
         }
+        // Started from the floor, an exchange is only moving if the host asked past it.
         if exchange.cut_while_moving {
             return Resume::Now;
         }
@@ -1862,6 +1888,8 @@ pub(crate) async fn admit_embedded_genesis(
 }
 
 /// Offer `host` the part of the chain it may read, and catch it up to that head (#801 L1 d).
+/// `floor` is the newest change the host asked for in an earlier exchange of the same
+/// catch-up ([`CatchUp::floor`]), or `None` for a first exchange.
 ///
 /// The rule is [`crate::auth::RosterFeed::head_for_host`]: a live member is offered the
 /// keeper's head; a removed host the head its own removal produced, so it can verify its
@@ -1872,6 +1900,7 @@ pub(crate) async fn admit_embedded_genesis(
 pub(crate) async fn sync_host_roster<F, Fut>(
     feed: &crate::auth::RosterFeed,
     host: infraternal_roster::InstallationId,
+    floor: Option<u64>,
     call: F,
 ) -> Exchange
 where
@@ -1881,7 +1910,7 @@ where
     let Some(head) = feed.head_for_host(host).await else {
         return Exchange::default();
     };
-    sync_roster_position(feed, head, None, call).await
+    exchange_from(feed, head, None, floor, call).await
 }
 
 /// Offer the keeper's head with no membership check: only for the server's own child on its
@@ -1934,6 +1963,22 @@ pub(crate) async fn sync_roster_position<F, Fut>(
     feed: &crate::auth::RosterFeed,
     head: infraternal_roster::HeadTuple,
     rotation: Option<serde_json::Value>,
+    call: F,
+) -> Exchange
+where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = Option<Vec<u8>>>,
+{
+    exchange_from(feed, head, rotation, None, call).await
+}
+
+/// [`sync_roster_position`] for a later exchange of one catch-up: the host must ask past
+/// `floor`, the newest change it asked for before ([`CatchUp::floor`]), from its first answer.
+async fn exchange_from<F, Fut>(
+    feed: &crate::auth::RosterFeed,
+    head: infraternal_roster::HeadTuple,
+    rotation: Option<serde_json::Value>,
+    floor: Option<u64>,
     mut call: F,
 ) -> Exchange
 where
@@ -1945,7 +1990,7 @@ where
     let head = STANDARD.encode(head.to_bytes());
     let deadline = tokio::time::Instant::now() + ROSTER_CATCH_UP;
     let mut change: Option<Vec<u8>> = None;
-    let mut last_after: Option<u64> = None;
+    let mut last_after: Option<u64> = floor;
     let mut calls = 0;
     // Set once the host took a change in this exchange: it asked for one past an earlier ask.
     let mut moving = false;
