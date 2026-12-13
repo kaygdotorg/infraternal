@@ -8515,3 +8515,22 @@ access (#341 B19).
        production build. Green rows on the gate alone are not enough.
      - Work keeps landing on `dev` meanwhile. A change that would stop
        devices connecting on `dev` waits for L1.
+
+533. **The tab approves join links for now; the extension takes over
+     later (owner, 2026-12-13 ~17:00 IST, #801 L1, amends D501):** asked
+     which approver signs "add this device" for join links, kayg chose
+     "tab now, extension later", and asked whether the tab is now a
+     full client and whether web access can be switched off later.
+     - **The tab may approve a join link** with the admin key it already
+       holds from setup. This lifts D501's "a tab never vouches" for this
+       one action only. The trust is the same as setup itself, which the
+       tab already signs: a hostile server that serves the tab's code
+       could misuse that key. The signer's size grows; it is measured
+       first and the budget goes to kayg.
+     - **The extension becomes the approver** once it can hold an admin
+       key (a key-transfer or second-admin flow, still to design). Then
+       the tab's approval can be switched off.
+     - **A signed "web access" switch is planned.** An admin can turn the
+       browser tab's access on or off. The setting lives in the signed
+       device list, so each device enforces it and the server cannot
+       flip it.
