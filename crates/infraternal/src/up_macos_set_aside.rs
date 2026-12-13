@@ -2,7 +2,7 @@
 //! r12 P2-5, r13 and r14 on the Mac). This is the Mac's side of `up --start-over` and
 //! `up --system --set-aside-foreign`. The folder work is the same as on Linux and uses the
 //! shared pinned-folder code (`up::pinned`). Only the launchd steps and the proof that a
-//! file is this build's own are the Mac's.
+//! file is `up`'s own are the Mac's.
 //!
 //! What goes aside is the whole install folder, `/Library/Application Support/infraternal`,
 //! together with its launchd property list and the command link. It is not just the agent
@@ -25,8 +25,8 @@
 //!    - The install folder is a real folder of root's that no one else may change, on the
 //!      pending join's volume, and it is the folder that was inspected (same device and inode).
 //!    - The property list is a regular file of root's with one link, and its bytes are
-//!      exactly the ones this build writes. Any other property list is never moved
-//!      ([`Refused::UnknownJob`]).
+//!      exactly the ones some build of `up` wrote (`macos_service::is_written_machine_plist`).
+//!      Any other property list is never moved ([`Refused::UnknownJob`]).
 //!    - The command link moves only while it points at the install's program.
 //! 3. **Nothing runs, and nothing can start.** The label's override is read first. Unless it
 //!    is already disabled, launchd is told to disable it, so it will neither load nor start
@@ -81,7 +81,7 @@ const DAEMONS: &str = "Library/LaunchDaemons";
 const LOCAL_BIN: &str = "usr/local/bin";
 /// The command link's name in [`LOCAL_BIN`].
 const COMMAND: &str = "infraternal";
-/// The largest property list read for the ownership proof; this build's own is under 2 KiB.
+/// The largest property list read for the ownership proof; `up`'s own are under 2 KiB.
 const PLIST_LIMIT: i64 = 64 * 1024;
 
 /// What a set aside moved, for `up` to say where it went.
@@ -104,7 +104,7 @@ pub(in crate::up) enum Refused {
     /// Install files are there and only the agent's data may move (`--start-over`;
     /// `LinkRefusal::AgentInstalled`).
     Installed,
-    /// The property list is not one this build writes, so it is never moved
+    /// The property list is not one `up` wrote, so it is never moved
     /// (`LinkRefusal::UnknownAgentUnit`).
     UnknownJob,
     /// Anything else, with what went wrong. What moved before it stays in `retired-<n>`.
@@ -152,7 +152,7 @@ struct Entry<'a> {
     identity: (u64, u64),
 }
 
-/// Whether the property list `stat`, named `name` in `daemons`, is this build's own: a regular
+/// Whether the property list `stat`, named `name` in `daemons`, is `up`'s own: a regular
 /// file of root's that only root may change, with one name. It is read through a handle with
 /// the same identity, and `ours` must accept its bytes.
 fn plist_is_ours(
@@ -229,7 +229,7 @@ fn command_folder(root: &Folder, owner: u32) -> io::Result<Option<Folder>> {
 /// Set aside the install that no install journal records under `root` (see the module docs).
 /// `plist` is the property list's name in `/Library/LaunchDaemons`, `program` the install's
 /// program (the command link's only accepted target), and `ours` the proof that a property
-/// list's bytes are this build's.
+/// list's bytes are ones `up` wrote.
 ///
 /// With `with_files` (`--set-aside-foreign`), the install files go with the agent's data.
 /// Without it (`--start-over`), any of them refuses ([`Refused::Installed`]). Returns `None`

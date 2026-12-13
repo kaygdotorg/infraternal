@@ -295,7 +295,7 @@ fn recover_mac_join(start_over: bool) -> Result<(Recovered, InstallState), Failu
 /// The Linux `set_aside` on a Mac (#876, Astra #901 r12 P2-5, r13, r14 on the Mac): set the
 /// system install no install journal records aside into the pending join, under the
 /// recovery's lifecycle lock (`hold`), with every proof `macos::set_aside` makes first.
-/// Those proofs are: trusted folders held open, the property list proven this build's own,
+/// Those proofs are: trusted folders held open, the property list proven one `up` wrote,
 /// launchd blocked from loading the job and then shown it stopped, before the move and again
 /// after the property list moved. What goes aside is the whole install folder with its
 /// property list and command link (see that module for why). `up` then says where it went,
@@ -322,7 +322,7 @@ fn set_aside_mac(with_files: bool, hold: &super::macos::RecoveryHold) -> Result<
         0,
         plist,
         macos_service::MACHINE_BINARY,
-        |contents| macos_service::is_machine_plist(contents).unwrap_or(false),
+        macos_service::is_written_machine_plist,
         with_files,
         &mut Job {
             disabled: &mut || hold.service_disabled(),
