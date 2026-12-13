@@ -74,11 +74,15 @@ const FAILED: [u8; 4] = *b"FAIL";
 const IN_ROSTER: [u8; 4] = *b"ROST";
 /// Helper → `up`: `--rejoin --abort` left the re-joining state; nothing to offer.
 const ABORTED: [u8; 4] = *b"ABRT";
+/// Helper → `up`: the pending join's failed first start made a link; it must start over.
+const START_OVER: [u8; 4] = *b"OVER";
 
 /// The start flag for `--rejoin`.
 pub(super) const FLAG_REJOIN: u8 = 1;
 /// The start flag for `--rejoin --abort`.
 pub(super) const FLAG_ABORT: u8 = 2;
+/// The start flag for `--start-over`.
+pub(super) const FLAG_START_OVER: u8 = 4;
 
 /// The largest frame either side reads: a whole checkpoint plus one change and the small
 /// fields beside them. Both come from the roster crate's limits, so the pipe takes whatever a
@@ -189,7 +193,7 @@ fn invalid(reason: &'static str) -> io::Error {
 }
 
 /// The first frame's payload: the flags byte, then the host's name (§5 characters only).
-pub(super) fn start_payload(rejoin: bool, abort: bool, name: &str) -> Vec<u8> {
+pub(super) fn start_payload(rejoin: bool, abort: bool, start_over: bool, name: &str) -> Vec<u8> {
     let mut payload = Vec::with_capacity(1 + name.len());
     let mut flags = 0;
     if rejoin {
@@ -197,6 +201,9 @@ pub(super) fn start_payload(rejoin: bool, abort: bool, name: &str) -> Vec<u8> {
     }
     if abort {
         flags |= FLAG_ABORT;
+    }
+    if start_over {
+        flags |= FLAG_START_OVER;
     }
     payload.push(flags);
     payload.extend_from_slice(name.as_bytes());
@@ -210,6 +217,8 @@ pub(super) struct Start {
     pub(super) rejoin: bool,
     /// `--rejoin --abort`.
     pub(super) abort: bool,
+    /// `--start-over`: retire the pending join first (a fresh device only).
+    pub(super) start_over: bool,
     /// The host's name, shown on the approval screen.
     pub(super) name: String,
 }
@@ -217,16 +226,21 @@ pub(super) struct Start {
 /// Read the first frame's payload.
 ///
 /// # Errors
-/// An empty payload, unknown flags, `--abort` without `--rejoin`, or a name that is not UTF-8.
+/// An empty payload, unknown flags, `--abort` without `--rejoin`, `--start-over` with either,
+/// or a name that is not UTF-8.
 pub(super) fn parse_start(payload: &[u8]) -> io::Result<Start> {
     let (&flags, name) = payload.split_first().ok_or_else(|| invalid("start"))?;
-    if flags & !(FLAG_REJOIN | FLAG_ABORT) != 0 || flags == FLAG_ABORT {
+    if flags & !(FLAG_REJOIN | FLAG_ABORT | FLAG_START_OVER) != 0
+        || flags == FLAG_ABORT
+        || (flags & FLAG_START_OVER != 0 && flags != FLAG_START_OVER)
+    {
         return Err(invalid("start flags"));
     }
     let name = std::str::from_utf8(name).map_err(|_| invalid("name"))?;
     Ok(Start {
         rejoin: flags & FLAG_REJOIN != 0,
         abort: flags & FLAG_ABORT != 0,
+        start_over: flags & FLAG_START_OVER != 0,
         name: name.to_owned(),
     })
 }
@@ -240,6 +254,8 @@ pub(super) enum Started {
     InRoster,
     /// `--rejoin --abort` finished.
     Aborted,
+    /// The pending join must start over (`up --start-over`).
+    StartOver,
     /// Link mode cannot start here; the `up::Failure` exit code.
     Failed(u8),
 }
@@ -257,6 +273,7 @@ pub(super) fn write_started(output: &mut impl Write, started: &Started) -> io::R
         ),
         Started::InRoster => write_frame(output, IN_ROSTER, &[]),
         Started::Aborted => write_frame(output, ABORTED, &[]),
+        Started::StartOver => write_frame(output, START_OVER, &[]),
         Started::Failed(code) => write_frame(output, FAILED, &[*code]),
     }
 }
@@ -285,6 +302,7 @@ fn parse_started(tag: [u8; 4], payload: &[u8]) -> io::Result<Started> {
         }
         IN_ROSTER if payload.is_empty() => Ok(Started::InRoster),
         ABORTED if payload.is_empty() => Ok(Started::Aborted),
+        START_OVER if payload.is_empty() => Ok(Started::StartOver),
         FAILED if payload.len() == 1 => Ok(Started::Failed(payload[0])),
         _ => Err(invalid("start answer")),
     }
@@ -533,30 +551,78 @@ impl Settle {
     }
 
     /// After a failed activation, before the installer's rollback removes the agent's folder:
-    /// move `node-identity` back into the pending join and take back the pin, so the key and
-    /// its installation ID survive and the next `up` recovers anchor-only.
+    /// reset the mesh folder to its key (what the failed start wrote is retired and the
+    /// binding goes; `Node::reset_to_fresh_key`), move `node-identity` back into the pending
+    /// join and take back the pin, so the key, the `WireGuard` key and the installation ID
+    /// survive and the next `up` recovers anchor-only with the record already committed.
+    ///
+    /// When the failed start made a link, its `WireGuard` key cannot be kept: the identity
+    /// still moves back (nothing is lost to the rollback), and the result is
+    /// `Ok(Undone::StartOver)`. Only `up --start-over` then retires the pending join.
     ///
     /// # Errors
     /// A filesystem error; the key may then go with the rollback.
-    pub(super) fn undo(&self, agent: &Path) -> io::Result<()> {
+    pub(super) fn undo(&self, agent: &Path) -> io::Result<Undone> {
         let from = agent.join(IDENTITY_FOLDER);
         let to = self.join.data.join(IDENTITY_FOLDER);
-        if std::fs::symlink_metadata(&from).is_ok() {
+        let present = std::fs::symlink_metadata(&from).is_ok();
+        let undone = if present {
+            self.reset_mesh_key(agent, &from)?
+        } else {
+            Undone::Kept
+        };
+        if present {
             open_join_folder(&self.join.data)?;
             std::fs::rename(&from, &to)?;
             std::fs::File::open(&self.join.data)?.sync_all()?;
         }
-        // The next install enrols again; its binding is made then.
-        #[cfg(feature = "plugin-mesh")]
-        {
-            let mesh = to.join(MESH_FOLDER);
-            if std::fs::symlink_metadata(&mesh).is_ok() {
-                infraternal_plugin_mesh::node::Node::unbind_fresh_key(&mesh)?;
-            }
+        host_roster::unpin_link_join(&self.join)?;
+        Ok(undone)
+    }
+
+    /// The mesh half of [`Self::undo`], in the agent's folder before the move back.
+    #[cfg(feature = "plugin-mesh")]
+    fn reset_mesh_key(&self, agent: &Path, identity: &Path) -> io::Result<Undone> {
+        use infraternal_plugin_mesh::node::{Node, needs_start_over};
+
+        let mesh = identity.join(MESH_FOLDER);
+        if std::fs::symlink_metadata(&mesh).is_err() {
+            return Ok(Undone::Kept);
         }
-        host_roster::unpin_link_join(&self.join)
+        let Some(named) = self.named_wireguard_key() else {
+            return Node::unbind_fresh_key(&mesh).map(|()| Undone::Kept);
+        };
+        match Node::reset_to_fresh_key(&mesh, &(self.enrolment)(agent)?, named) {
+            Ok(()) => Ok(Undone::Kept),
+            Err(error) if needs_start_over(&error) => Ok(Undone::StartOver),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Without the mesh there is no mesh folder to reset.
+    #[cfg(not(feature = "plugin-mesh"))]
+    #[allow(
+        clippy::unnecessary_wraps,
+        clippy::unused_self,
+        reason = "keeps the signature of the mesh build"
+    )]
+    fn reset_mesh_key(&self, _agent: &Path, _identity: &Path) -> io::Result<Undone> {
+        Ok(Undone::Kept)
     }
 }
+
+/// How [`Settle::undo`] left the pending join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Undone {
+    /// Everything is back in the pending join; the next `up` recovers with the same keys.
+    Kept,
+    /// The failed start made a link, so its `WireGuard` key cannot be kept: the device is
+    /// removed in Devices and runs `up --start-over`.
+    StartOver,
+}
+
+/// What `up` says when a join must start over (D469: "device").
+pub(super) const START_OVER_TEXT: &str = "This device couldn't finish joining. Remove it in Devices, then run `infraternal up --start-over`.";
 
 /// Run `activate` (the first start of the infraternal agent's service) with a join link's
 /// accepted roster settled into `agent` just before it ([`Settle::apply`]), and taken back
@@ -566,7 +632,7 @@ impl Settle {
 ///
 /// # Errors
 /// Settling or activation failed; after a failed activation the identity is back in the
-/// pending join.
+/// pending join. When the join must start over, the error says so ([`START_OVER_TEXT`]).
 pub(super) fn activate_settled(
     settle: Option<&Settle>,
     agent: &Path,
@@ -576,12 +642,53 @@ pub(super) fn activate_settled(
         return activate();
     };
     let started = settle.apply(agent).and_then(|()| activate());
-    if started.is_err()
-        && let Err(error) = settle.undo(agent)
-    {
-        eprintln!("infraternal up could not keep this device's join key for the next try: {error}");
+    let Err(failed) = started else {
+        return Ok(());
+    };
+    match settle.undo(agent) {
+        Ok(Undone::Kept) => Err(failed),
+        Ok(Undone::StartOver) => {
+            eprintln!("{failed}");
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                START_OVER_TEXT,
+            ))
+        }
+        Err(error) => {
+            eprintln!(
+                "infraternal up could not keep this device's join key for the next try: {error}"
+            );
+            Err(failed)
+        }
     }
-    started
+}
+
+/// `up --start-over`: retire the pending join `join` and remove it, so the next offer has a
+/// new installation ID and new keys. The mesh folder goes through the mesh crate's full
+/// retirement (a link the failed start made, its key and journal included;
+/// `Node::start_over`), then the folder that [`open_join_folder`] made is removed. Nothing
+/// is there to retire on a device that never started a join.
+///
+/// # Errors
+/// The pending join breaks a rule [`open_join_folder`] checks, a link of unproven ownership,
+/// or a filesystem error.
+pub(super) fn start_over(join: &Path) -> io::Result<()> {
+    if std::fs::symlink_metadata(join).is_err() {
+        return Ok(());
+    }
+    open_join_folder(join)?;
+    #[cfg(feature = "plugin-mesh")]
+    {
+        let mesh = join.join(IDENTITY_FOLDER).join(MESH_FOLDER);
+        if std::fs::symlink_metadata(&mesh).is_ok() {
+            infraternal_plugin_mesh::node::Node::start_over(&mesh)?;
+        }
+    }
+    std::fs::remove_dir_all(join)?;
+    if let Some(parent) = join.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// The identity folder inside a data folder; the infraternal agent keeps its key, anchor,
@@ -637,14 +744,25 @@ pub(super) fn join_home(join: &Path) -> io::Result<IdentityHome> {
     })
 }
 
-/// A fresh host's key holder: the pending join in `join` (made when missing, its stored
-/// installation ID reused), whose key and offer this run uses. A pending join that holds an
-/// anchor is refused: every pin this helper writes there is moved into the agent's folder or
-/// taken back in the same run, so one left behind means something else wrote it.
+/// A fresh device's key holder: the pending join in `join` (made when missing, its stored
+/// installation ID reused), whose key and offer this run uses. With `start_over_first`
+/// (`up --start-over`) the pending join is retired and removed first ([`start_over`]), so
+/// the offer has a new installation ID and new keys; without it nothing is retired. A
+/// pending join that holds an anchor is refused: every pin this helper writes there is moved
+/// into the agent's folder or taken back in the same run, so one left behind means something
+/// else wrote it.
 ///
 /// # Errors
-/// The folder or key breaks a rule, an anchor is there, or the offer cannot be built.
-pub(super) fn fresh_holder(join: &Path, name: String) -> io::Result<Holder> {
+/// The folder or key breaks a rule, an anchor is there, the join must start over
+/// (`StartOverNeeded`), or the offer cannot be built.
+pub(super) fn fresh_holder(
+    join: &Path,
+    name: String,
+    start_over_first: bool,
+) -> io::Result<Holder> {
+    if start_over_first {
+        start_over(join)?;
+    }
     let home = join_home(join)?;
     if host_roster::holds_anchor(&home)? {
         return Err(io::Error::new(
@@ -686,9 +804,10 @@ where
         &mut self,
         rejoin: bool,
         abort: bool,
+        start_over: bool,
         name: &str,
     ) -> io::Result<Started> {
-        self.send(START, &start_payload(rejoin, abort, name))
+        self.send(START, &start_payload(rejoin, abort, start_over, name))
             .await?;
         let (tag, payload) = self.receive().await?;
         parse_started(tag, &payload)

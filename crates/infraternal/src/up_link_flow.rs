@@ -199,6 +199,7 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
     let pipe::Start {
         rejoin,
         abort,
+        start_over,
         name,
     } = pipe::parse_start(&payload).map_err(|_| invalid())?;
     let mut output = io::stdout();
@@ -222,10 +223,19 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
     match installed {
         None => {
             super::install_preflight(machine).map_err(|failure| tell(&mut output, failure))?;
-            let holder = pipe::fresh_holder(Path::new(JOIN_DATA), name).map_err(|error| {
-                eprintln!("infraternal up: {error}");
-                tell(&mut output, Failure::LocalState)
-            })?;
+            let holder = match pipe::fresh_holder(Path::new(JOIN_DATA), name, start_over) {
+                Ok(holder) => holder,
+                // A failed first start made a link: `up` names both steps (remove, start over).
+                #[cfg(feature = "plugin-mesh")]
+                Err(error) if infraternal_plugin_mesh::node::needs_start_over(&error) => {
+                    let _ = write_started(&mut output, &Started::StartOver);
+                    return Err(Failure::Link(crate::up_link::LinkRefusal::StartOver));
+                }
+                Err(error) => {
+                    eprintln!("infraternal up: {error}");
+                    return Err(tell(&mut output, Failure::LocalState));
+                }
+            };
             write_started(&mut output, &Started::Offer(holder.offer().clone()))
                 .map_err(|_| Failure::Failed)?;
             match serve(&mut ReadAdapter(input), &mut output, holder) {
@@ -237,7 +247,10 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
             }
         }
         Some(home) => {
-            if !rejoin && host_roster::holds_anchor(&home).map_err(|_| Failure::LocalState)? {
+            // Starting over is for a pending join; an installed device re-joins instead.
+            if start_over
+                || (!rejoin && host_roster::holds_anchor(&home).map_err(|_| Failure::LocalState)?)
+            {
                 let _ = write_started(&mut output, &Started::InRoster);
                 return Err(Failure::Link(crate::up_link::LinkRefusal::AlreadyInRoster));
             }
@@ -430,7 +443,9 @@ impl Link {
         let input = child.stdout.take().ok_or(Failure::Runtime)?;
         let output = child.stdin.take().ok_or(Failure::Runtime)?;
         let mut pipe = pipe::PipeHolder::new(input, output);
-        let started = pipe.start(flags.rejoin, flags.abort, name).await;
+        let started = pipe
+            .start(flags.rejoin, flags.abort, flags.start_over, name)
+            .await;
         let started = match started {
             Ok(started) => started,
             // The helper never answered: sudo refused, or the helper failed before its frame.
@@ -459,6 +474,10 @@ impl Link {
             Started::InRoster => {
                 let _ = child.wait().await;
                 Err(Failure::Link(crate::up_link::LinkRefusal::AlreadyInRoster))
+            }
+            Started::StartOver => {
+                let _ = child.wait().await;
+                Err(Failure::Link(crate::up_link::LinkRefusal::StartOver))
             }
             Started::Failed(code) => {
                 let _ = child.wait().await;

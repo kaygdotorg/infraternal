@@ -558,6 +558,16 @@ mod tests {
         assert!(selected.matches.get_flag("rejoin"));
         assert!(selected.matches.get_flag("abort"));
         assert!(!selected.matches.get_flag("link"));
+        assert!(!selected.matches.get_flag("start-over"));
+        let matches = build(&registry)
+            .try_get_matches_from([
+                "infraternal",
+                "up",
+                "https://mesh.example.org",
+                "--start-over",
+            ])
+            .expect("the start-over flag");
+        assert!(selected(&matches).matches.get_flag("start-over"));
     }
 
     #[test]

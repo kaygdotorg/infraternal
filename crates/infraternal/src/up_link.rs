@@ -38,6 +38,9 @@ pub(crate) enum LinkRefusal {
     RelayedSession,
     /// This host already keeps a roster: `up --rejoin` joins again (§7 "Re-joining").
     AlreadyInRoster,
+    /// An earlier join's first start made a link and failed, so its keys cannot be kept:
+    /// remove the device in Devices, then `up --start-over` (#801 L1).
+    StartOver,
 }
 
 /// What link mode needs to know about where `up` runs.

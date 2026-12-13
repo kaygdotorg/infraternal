@@ -407,53 +407,87 @@ pub(crate) fn read_enrolment_with(
     Ok(record)
 }
 
-/// The files a fresh join's mesh folder may hold: the private key, and the empty write lock
-/// the store takes to write it. Anything else was written by a running node.
+/// The private key file's name in a mesh folder.
 #[cfg(target_os = "linux")]
-const FRESH_KEY_FILES: [&str; 2] = ["mesh-private-key", STORE_WRITE_LOCK];
+const PRIVATE_KEY_FILE: &str = "mesh-private-key";
 
-/// Refuse unless `parent` is exactly what a join link's [`crate::node::ensure_local_key`] left:
-/// a real folder owned by this user with mode 0700, holding the 32-byte private key (0600) and
-/// at most the empty write lock (0600), each a regular file with one link, owned by this user.
-/// Nothing is followed and nothing is repaired (see `Node::bind_fresh_key`).
+/// Files whose presence means a node ran, or is bound, in a join's mesh folder: the rotation
+/// journal, the interface and engine records, the publish assignment and the enrolment.
+#[cfg(target_os = "linux")]
+const RUN_FILES: [&str; 5] = [
+    "mesh-key-rotation.bin",
+    "mesh-interface.json",
+    "mesh-engine.json",
+    infraternal_plugin_api::mesh_publish::FILE,
+    ENROLMENT_FILE,
+];
+
+/// What a join link's mesh folder holds (#801 L1), after [`join_mesh_shape`] checked every
+/// entry.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JoinShape {
+    /// No key yet.
+    Empty,
+    /// The key and at most the store's empty write lock: what `ensure_local_key` leaves.
+    Fresh,
+    /// The key plus public files and no run file: a retired baseline if its contents say so
+    /// (`Node::is_retired_baseline` reads them).
+    MaybeRetired,
+    /// A key and at least one run file: a node ran or bound here.
+    Used,
+}
+
+/// Check a join's mesh folder and say what it holds. The folder must be a real directory owned
+/// by this user with mode 0700; every entry a regular file (never a link) owned by this user,
+/// one link, mode 0600; the key exactly 32 bytes and the write lock empty. Nothing is
+/// followed and nothing is repaired.
 ///
 /// # Errors
 /// `PermissionDenied` naming the first rule broken, or a filesystem error.
 #[cfg(target_os = "linux")]
-pub(crate) fn holds_only_a_fresh_key(parent: &Path) -> io::Result<()> {
+pub(crate) fn join_mesh_shape(parent: &Path) -> io::Result<JoinShape> {
     let refused = |what: &'static str| io::Error::new(io::ErrorKind::PermissionDenied, what);
     let euid = nix::unistd::Uid::effective().as_raw();
     let folder = fs::symlink_metadata(parent)?;
     if !folder.is_dir() || folder.uid() != euid || folder.mode() & 0o7777 != 0o700 {
         return Err(refused("the mesh folder is not this join's private folder"));
     }
-    let mut key = false;
+    let (mut key, mut public, mut ran) = (false, false, false);
     for entry in fs::read_dir(parent)? {
         let entry = entry?;
         let name = entry.file_name();
-        let Some(name) = name.to_str().filter(|name| FRESH_KEY_FILES.contains(name)) else {
-            return Err(refused("the mesh folder holds more than a fresh key"));
-        };
         let metadata = fs::symlink_metadata(entry.path())?;
-        let expected_len = if name == FRESH_KEY_FILES[0] { 32 } else { 0 };
+        let length_ok = match name.to_str() {
+            Some(PRIVATE_KEY_FILE) => metadata.len() == 32,
+            Some(STORE_WRITE_LOCK) => metadata.len() == 0,
+            _ => true,
+        };
         if !metadata.is_file()
             || metadata.uid() != euid
             || metadata.nlink() != 1
             || metadata.mode() & 0o7777 != 0o600
-            || metadata.len() != expected_len
+            || !length_ok
         {
-            return Err(refused("a mesh file is not as the join link wrote it"));
+            return Err(refused("a mesh file is not a private regular file"));
         }
-        key |= name == FRESH_KEY_FILES[0];
+        match name.to_str() {
+            Some(PRIVATE_KEY_FILE) => key = true,
+            Some(STORE_WRITE_LOCK) => {}
+            Some(name) if RUN_FILES.contains(&name) => ran = true,
+            _ => public = true,
+        }
     }
-    if key {
-        Ok(())
-    } else {
-        Err(refused("the mesh folder holds no key"))
-    }
+    Ok(match (key, ran, public) {
+        (false, false, false) => JoinShape::Empty,
+        (true, false, false) => JoinShape::Fresh,
+        (true, false, true) => JoinShape::MaybeRetired,
+        _ => JoinShape::Used,
+    })
 }
 
-/// Remove `parent`'s enrolment binding, if any, and sync the folder (`Node::unbind_fresh_key`).
+/// Remove `parent`'s enrolment binding, if any, and sync the folder (`Node::unbind_fresh_key`,
+/// `Node::reset_to_fresh_key`).
 ///
 /// # Errors
 /// The file cannot be removed or the folder synced.

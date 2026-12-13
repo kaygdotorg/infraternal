@@ -409,6 +409,10 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
             "This device is already in a roster.",
             "Run infraternal up --rejoin to join again.",
         ),
+        LinkRefusal::StartOver => (
+            "This device couldn't finish joining.",
+            "Remove it in Devices, then run infraternal up --start-over.",
+        ),
     }
 }
 
@@ -418,6 +422,10 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
     not(target_os = "linux"),
     allow(dead_code, reason = "only a Linux device joins by link (#801 L1)")
 )]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four independent command-line switches, checked together in main"
+)]
 pub(crate) struct LinkFlags {
     /// `--link`: join by link. Every Linux join does; on an installed device it re-joins.
     pub(crate) link: bool,
@@ -425,6 +433,8 @@ pub(crate) struct LinkFlags {
     pub(crate) rejoin: bool,
     /// `--rejoin --abort`: leave the re-joining state for the roster in force.
     pub(crate) abort: bool,
+    /// `--start-over`: retire a pending join whose first start failed, then join fresh.
+    pub(crate) start_over: bool,
 }
 
 /// The Linux family of this machine, only to name the command that installs a missing tool.

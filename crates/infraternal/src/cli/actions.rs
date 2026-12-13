@@ -1252,6 +1252,12 @@ fn up_action() -> ActionDefinition {
                 "With --rejoin: stop re-joining and use the earlier roster again.",
             ),
         ),
+        (
+            "start-over".to_owned(),
+            JsonSchema::boolean(
+                "For a device that couldn't finish joining: clear what the earlier try left on this device, then join again with new keys. Remove the device in Devices first.",
+            ),
+        ),
     ]);
     #[cfg(target_os = "macos")]
     inputs.push((

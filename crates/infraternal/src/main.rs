@@ -1060,6 +1060,7 @@ fn run_up(matches: &ArgMatches, json_output: bool) -> ExitCode {
         link: matches.get_flag("link"),
         rejoin: matches.get_flag("rejoin"),
         abort: matches.get_flag("abort"),
+        start_over: matches.get_flag("start-over"),
     };
     #[cfg(not(target_os = "linux"))]
     let flags = up::LinkFlags::default();
@@ -1068,6 +1069,15 @@ fn run_up(matches: &ArgMatches, json_output: bool) -> ExitCode {
             "up",
             "--abort only stops a re-join.",
             "run infraternal up --rejoin --abort".to_owned(),
+            json_output,
+            Exit::Usage,
+        );
+    }
+    if flags.start_over && (flags.rejoin || flags.abort) {
+        return report_failure_as(
+            "up",
+            "--start-over is for a device that couldn't finish joining, not for a re-join.",
+            "run infraternal up --start-over".to_owned(),
             json_output,
             Exit::Usage,
         );

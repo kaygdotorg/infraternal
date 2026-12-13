@@ -29,7 +29,7 @@ fn helper(
         assert_eq!(tag, START);
         let start = parse_start(&payload)?;
         assert!(!start.rejoin && !start.abort);
-        let holder = fresh_holder(&join, start.name)?;
+        let holder = fresh_holder(&join, start.name, start.start_over)?;
         write_started(&mut output, &Started::Offer(holder.offer().clone()))?;
         serve(&mut input, &mut output, holder)
     });
@@ -51,7 +51,7 @@ async fn join_through_helper(
     std::thread::JoinHandle<io::Result<Served>>,
 ) {
     let (mut pipe, thread) = helper(join.to_owned());
-    let Started::Offer(offer) = pipe.start(false, false, "build-01").await.unwrap() else {
+    let Started::Offer(offer) = pipe.start(false, false, false, "build-01").await.unwrap() else {
         panic!("a fresh pending join offers");
     };
     let tags = LinkTags::new(JoinSecret::random().unwrap(), &offer, ORIGIN);
@@ -229,12 +229,12 @@ async fn a_rolled_back_install_keeps_the_key_in_the_pending_join() {
     let settle = enrolled(settle);
     let agent = agent_folder(&root.0);
     settle.apply(&agent).unwrap();
-    settle.undo(&agent).unwrap();
+    assert_eq!(settle.undo(&agent).unwrap(), Undone::Kept);
     assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_err());
     // The binding went with the failed install; the next one makes its own.
     #[cfg(feature = "plugin-mesh")]
     assert!(std::fs::symlink_metadata(mesh_binding(&join)).is_err());
-    let again = fresh_holder(&join, "build-01".to_owned()).unwrap();
+    let again = fresh_holder(&join, "build-01".to_owned(), false).unwrap();
     assert_eq!(
         again.offer(),
         &offer,
@@ -313,6 +313,117 @@ async fn the_first_start_sees_the_anchor_and_a_failed_one_keeps_the_key() {
     assert!(ran);
 }
 
+/// One fresh join through the helper up to the install handoff, its settle reading the test
+/// enrolment, and a scratch agent folder: what the failed-start tests start from.
+#[cfg(feature = "plugin-mesh")]
+async fn settled_join(
+    root: &Scratch,
+) -> (std::path::PathBuf, HostOffer, Settle, std::path::PathBuf) {
+    let join = root.0.join("join");
+    let (outcome, _, offer, pipe, thread) = join_through_helper(&join, vec![Answer::Propose]).await;
+    outcome.unwrap();
+    drop(pipe.finish(INSTALL, b"handoff").await.unwrap());
+    let Served::Install(_, settle) = thread.join().unwrap().unwrap() else {
+        panic!("the handoff ends the link loop");
+    };
+    let agent = agent_folder(&root.0);
+    (join, offer, enrolled(settle), agent)
+}
+
+/// The agent's mesh store, as the first start opens it.
+#[cfg(feature = "plugin-mesh")]
+fn agent_mesh(agent: &Path) -> infraternal_plugin_mesh::node_state::Store {
+    let mesh = agent.join(IDENTITY_FOLDER).join(MESH_FOLDER);
+    infraternal_plugin_mesh::node_state::Store::open(&mesh)
+        .unwrap()
+        .0
+}
+
+/// A first start that wrote mesh files but made no link, then failed: the undo resets the
+/// mesh folder to its key, the re-run offers the same keys, and the same key binds again, so
+/// the device recovers anchor-only with the record it already committed (#801 L1).
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn a_file_only_failed_start_recovers_with_the_same_key() {
+    let root = Scratch::new();
+    let (join, offer, settle, agent) = settled_join(&root).await;
+    let result = activate_settled(Some(&settle), &agent, || {
+        agent_mesh(&agent)
+            .save(&infraternal_plugin_mesh::node_state::State {
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        Err(io::Error::other("the service did not start"))
+    });
+    assert_eq!(result.unwrap_err().to_string(), "the service did not start");
+    let again = fresh_holder(&join, "build-01".to_owned(), false).unwrap();
+    assert_eq!(again.offer(), &offer);
+    let mesh = join.join(IDENTITY_FOLDER).join(MESH_FOLDER);
+    infraternal_plugin_mesh::node::Node::bind_fresh_key(
+        &mesh,
+        test_enrolment(&agent).unwrap(),
+        offer.wireguard_key.unwrap(),
+    )
+    .unwrap();
+}
+
+/// A first start that made a link, then failed: its key cannot be kept. The identity still
+/// goes back to the pending join, `up` names both steps, and a re-run without
+/// `--start-over` is refused before any link and retires nothing. With `--start-over` the
+/// pending join is retired and removed, and the next offer has a new installation ID and
+/// new keys.
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn a_failed_start_that_made_a_link_starts_over_only_on_request() {
+    let root = Scratch::new();
+    let (join, offer, settle, agent) = settled_join(&root).await;
+    let named = offer.wireguard_key.unwrap();
+    let result = activate_settled(Some(&settle), &agent, || {
+        agent_mesh(&agent)
+            .record_interface(&infraternal_plugin_mesh::policy::model::PublicKey(named))
+            .unwrap();
+        Err(io::Error::other("the service did not start"))
+    });
+    assert_eq!(result.unwrap_err().to_string(), START_OVER_TEXT);
+    assert_eq!(
+        infraternal_agent::browser_peers::stored_installation(&join).unwrap(),
+        Some(settle.installation()),
+        "the identity went back to the pending join"
+    );
+    let mesh = join.join(IDENTITY_FOLDER).join(MESH_FOLDER);
+    let key = std::fs::read(mesh.join("mesh-private-key")).unwrap();
+
+    let Err(error) = fresh_holder(&join, "build-01".to_owned(), false) else {
+        panic!("a pending join that made a link must start over");
+    };
+    assert!(infraternal_plugin_mesh::node::needs_start_over(&error));
+    assert_eq!(
+        std::fs::read(mesh.join("mesh-private-key")).unwrap(),
+        key,
+        "nothing is retired without --start-over"
+    );
+
+    let fresh = fresh_holder(&join, "build-01".to_owned(), true).unwrap();
+    assert_ne!(fresh.offer().installation_id, offer.installation_id);
+    assert_ne!(fresh.offer().identity_key, offer.identity_key);
+    assert_ne!(fresh.offer().wireguard_key, offer.wireguard_key);
+}
+
+/// Starting over on a device with no pending join changes nothing and joins fresh.
+#[tokio::test]
+async fn starting_over_with_nothing_pending_joins_fresh() {
+    let root = Scratch::new();
+    let join = root.0.join("join");
+    start_over(&join).unwrap();
+    assert!(std::fs::symlink_metadata(&join).is_err());
+    let holder = fresh_holder(&join, "build-01".to_owned(), true).unwrap();
+    assert_eq!(
+        infraternal_agent::browser_peers::stored_installation(&join).unwrap(),
+        Some(uuid::Uuid::from_bytes(holder.offer().installation_id.0))
+    );
+}
+
 /// Before anything is accepted the helper refuses to install or pin, and a proposal for
 /// another host (correctly tagged, so `up` passes it on) is refused by the helper's own offer
 /// check and told to `up` in words; nothing is signed.
@@ -340,8 +451,8 @@ async fn the_helper_checks_the_offer_and_never_installs_unaccepted() {
 fn the_pending_join_folder_is_reused_and_never_fixed() {
     let root = Scratch::new();
     let join = root.0.join("join");
-    let first = fresh_holder(&join, "build-01".to_owned()).unwrap();
-    let second = fresh_holder(&join, "build-01".to_owned()).unwrap();
+    let first = fresh_holder(&join, "build-01".to_owned(), false).unwrap();
+    let second = fresh_holder(&join, "build-01".to_owned(), false).unwrap();
     assert_eq!(first.offer(), second.offer());
 
     let open = root.0.join("open");
@@ -398,16 +509,26 @@ fn frames_are_bounded_and_exact() {
     trailing.push(0);
     assert!(split(&trailing, [1, 2]).is_err(), "trailing bytes");
     assert_eq!(
-        parse_start(&start_payload(true, true, "a")).unwrap(),
+        parse_start(&start_payload(true, true, false, "a")).unwrap(),
         Start {
             rejoin: true,
             abort: true,
+            start_over: false,
             name: "a".to_owned(),
         }
     );
     assert!(
-        parse_start(&start_payload(false, true, "a")).is_err(),
+        parse_start(&start_payload(false, false, true, "a"))
+            .unwrap()
+            .start_over
+    );
+    assert!(
+        parse_start(&start_payload(false, true, false, "a")).is_err(),
         "--abort without --rejoin"
     );
-    assert!(parse_start(&[4, b'a']).is_err(), "an unknown flag");
+    assert!(
+        parse_start(&start_payload(true, false, true, "a")).is_err(),
+        "--start-over with --rejoin"
+    );
+    assert!(parse_start(&[8, b'a']).is_err(), "an unknown flag");
 }

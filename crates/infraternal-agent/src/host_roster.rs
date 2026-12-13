@@ -851,15 +851,18 @@ fn own_wireguard_key(home: &IdentityHome) -> io::Result<Option<[u8; 32]>> {
 /// it and the roster record names the key the device really uses.
 ///
 /// Only for the pending join: an installed device's key is its mesh node's business, and its
-/// offer just reads it.
+/// offer just reads it. A pending join whose failed first start made a link is refused, not
+/// cleaned: its key cannot be kept, and only `up --start-over` retires it.
 ///
 /// # Errors
-/// A folder is not private, or the key cannot be read, made or saved.
+/// `infraternal_plugin_mesh::node::StartOverNeeded` when the join must start over; a folder
+/// is not private, or the key cannot be read, made or saved.
 #[cfg(all(feature = "mesh", target_os = "linux"))]
 pub fn ensure_join_wireguard_key(home: &IdentityHome) -> io::Result<[u8; 32]> {
     let identity = home.data.join(IDENTITY_DIRECTORY);
     private_directory(&identity)?;
     let folder = identity.join(MESH_DIRECTORY);
+    infraternal_plugin_mesh::node::Node::check_join_folder(&folder)?;
     private_directory(&folder)?;
     let (store, _) = infraternal_plugin_mesh::node_state::Store::open(&folder)?;
     let (_, public) = infraternal_plugin_mesh::node::ensure_local_key(&store)?;
