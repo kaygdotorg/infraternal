@@ -113,6 +113,17 @@ const IN_ROSTER: [u8; 4] = *b"ROST";
 const ABORTED: [u8; 4] = *b"ABRT";
 /// Helper → `up`: the pending join's failed first start made a link; it must start over.
 const START_OVER: [u8; 4] = *b"OVER";
+/// Helper → `up`: link mode stopped at a refusal `up` names with its own next step; the
+/// payload is one byte (`LinkRefusal::code`, [`PREFLIGHT_REFUSED`] or [`LOCAL_STATE`]). The set aside runs
+/// in the helper, so its refusals reach `up` this way (Astra #901 r15 P1-3).
+const REFUSAL: [u8; 4] = *b"RFSL";
+/// The [`REFUSAL`] byte for the install preflight's refusal (`up::Failure::InstallConflict`),
+/// whose text the helper printed; apart from every `LinkRefusal::code`.
+pub(super) const PREFLIGHT_REFUSED: u8 = 0x80;
+/// The [`REFUSAL`] byte for `up::Failure::LocalState`: the helper found this device's files in
+/// a state it won't change (a link where a folder should be, a folder it can't lock), named in
+/// the text it printed. An exit code can't carry it: that one is shared with plain failures.
+pub(super) const LOCAL_STATE: u8 = 0x81;
 
 /// The start flag for `--rejoin`.
 pub(super) const FLAG_REJOIN: u8 = 1;
@@ -327,6 +338,8 @@ pub(super) enum Started {
     StartOver,
     /// Link mode cannot start here; the `up::Failure` exit code.
     Failed(u8),
+    /// A refusal `up` names with its own next step ([`REFUSAL`]'s byte).
+    Refused(u8),
 }
 
 /// Write the helper's first answer.
@@ -344,6 +357,7 @@ pub(super) fn write_started(output: &mut impl Write, started: &Started) -> io::R
         Started::Aborted => write_frame(output, ABORTED, &[]),
         Started::StartOver => write_frame(output, START_OVER, &[]),
         Started::Failed(code) => write_frame(output, FAILED, &[*code]),
+        Started::Refused(code) => write_frame(output, REFUSAL, &[*code]),
     }
 }
 
@@ -373,6 +387,7 @@ fn parse_started(tag: [u8; 4], payload: &[u8]) -> io::Result<Started> {
         ABORTED if payload.is_empty() => Ok(Started::Aborted),
         START_OVER if payload.is_empty() => Ok(Started::StartOver),
         FAILED if payload.len() == 1 => Ok(Started::Failed(payload[0])),
+        REFUSAL if payload.len() == 1 => Ok(Started::Refused(payload[0])),
         _ => Err(invalid("start answer")),
     }
 }

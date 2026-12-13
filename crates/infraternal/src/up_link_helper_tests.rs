@@ -1083,3 +1083,38 @@ fn frames_are_bounded_and_exact() {
     );
     assert!(parse_start(&[16, b'a']).is_err(), "an unknown flag");
 }
+
+/// Astra #901 r15 P1-3: the set aside runs in this helper, so a refusal it reaches goes to `up`
+/// by name, one byte each, and `up` prints that refusal's own next step; the install
+/// preflight's refusal has a byte apart from all of them.
+#[test]
+fn a_refusal_reaches_up_by_name() {
+    use crate::up_link::LinkRefusal;
+    for refusal in [
+        LinkRefusal::NoTerminal,
+        LinkRefusal::RelayedSession,
+        LinkRefusal::AlreadyInRoster,
+        LinkRefusal::StartOver,
+        LinkRefusal::ForeignAgentFolder,
+        LinkRefusal::AgentRunning,
+        LinkRefusal::AgentInstalled,
+        LinkRefusal::UnknownAgentUnit,
+    ] {
+        let code = refusal.code();
+        assert_ne!(code, 0);
+        assert_ne!(code, PREFLIGHT_REFUSED);
+        assert_ne!(code, LOCAL_STATE);
+        assert_eq!(LinkRefusal::from_code(code), Some(refusal));
+    }
+    assert_eq!(LinkRefusal::from_code(0), None);
+    assert_eq!(LinkRefusal::from_code(PREFLIGHT_REFUSED), None);
+    assert_eq!(LinkRefusal::from_code(LOCAL_STATE), None);
+    let code = LinkRefusal::AgentRunning.code();
+    let mut wire = Vec::new();
+    write_started(&mut wire, &Started::Refused(code)).unwrap();
+    let (tag, payload) = read_frame(&mut wire.as_slice(), 1).unwrap().unwrap();
+    assert!(matches!(
+        parse_started(tag, &payload).unwrap(),
+        Started::Refused(sent) if sent == code
+    ));
+}

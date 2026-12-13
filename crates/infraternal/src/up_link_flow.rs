@@ -208,8 +208,15 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
     } = pipe::parse_start(&payload).map_err(|_| invalid())?;
     let mut output = io::stdout();
     let tell = |output: &mut io::Stdout, failure: Failure| {
-        // The person reads the reason from `up`; a broken pipe here changes nothing.
-        let _ = write_started(output, &Started::Failed(failure.exit_code()));
+        // The person reads the reason from `up`; a broken pipe here changes nothing. A refusal
+        // with its own next step goes by name, so `up` prints that step (Astra #901 r15 P1-3).
+        let started = match failure {
+            Failure::Link(refusal) => Started::Refused(refusal.code()),
+            Failure::InstallConflict => Started::Refused(pipe::PREFLIGHT_REFUSED),
+            Failure::LocalState => Started::Refused(pipe::LOCAL_STATE),
+            _ => Started::Failed(failure.exit_code()),
+        };
+        let _ = write_started(output, &started);
         failure
     };
     // This run owns the pending join until it returns: recovery, the offer, a start-over,
@@ -242,6 +249,10 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
         }
         Err(failure) => return Err(tell(&mut output, failure)),
     };
+    // Tests stop here, past the recovery, the set aside and (below) the preflight, before an
+    // offer would start a link the test cannot finish.
+    #[cfg(test)]
+    let stop_before_offer = TEST_STOP_BEFORE_OFFER.get();
     // An unfinished install is no installed device, whatever its folder holds: the fresh path
     // runs, and the installer's rollback removes the half install before it begins again.
     let installed = if install == InstallState::Unfinished {
@@ -258,6 +269,10 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
     match installed {
         None => {
             super::install_preflight(machine).map_err(|failure| tell(&mut output, failure))?;
+            #[cfg(test)]
+            if stop_before_offer {
+                return Err(tell(&mut output, Failure::Unreachable));
+            }
             let holder = match pipe::fresh_holder_locked(
                 Path::new(JOIN_DATA),
                 name,
@@ -652,6 +667,10 @@ thread_local! {
     /// an entry test can follow `up` as far as starting the root helper (Astra #901 r14 P2-3).
     pub(super) static TEST_TERMINAL: std::cell::RefCell<Option<std::fs::File>> =
         const { std::cell::RefCell::new(None) };
+    /// Whether the root helper on this thread stops (as `Unreachable`) once its recovery, set
+    /// aside and preflight are done, before it offers a link (the entry tests' helper child).
+    pub(super) static TEST_STOP_BEFORE_OFFER: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// Check where `up` runs before anything is drawn or asked for (§4, §7 "Re-joining" step 1),
@@ -726,7 +745,22 @@ impl Link {
             .spawn()
             .map_err(|_| Failure::SudoUnavailable)?;
         let input = child.stdout.take().ok_or(Failure::Runtime)?;
-        let output = child.stdin.take().ok_or(Failure::Runtime)?;
+        let mut output = child.stdin.take().ok_or(Failure::Runtime)?;
+        // First the identity of the program `up` is, which the helper checks against its own
+        // before it does anything as root (Astra #901 r15 P1-3).
+        {
+            use tokio::io::AsyncWriteExt as _;
+            let image = super::image_frame()
+                .map_err(|_| Failure::Refused(JoinRefusalReason::LocalExecutable))?;
+            if output.write_all(&image).await.is_err() {
+                let status = child.wait().await.map_err(|_| Failure::Partial)?;
+                return Err(if status.code() == Some(1) {
+                    Failure::SudoDenied
+                } else {
+                    Failure::Partial
+                });
+            }
+        }
         let mut pipe = pipe::PipeHolder::new(input, output);
         let started = pipe
             .start(
@@ -770,6 +804,15 @@ impl Link {
             Started::Failed(code) => {
                 let _ = child.wait().await;
                 Err(Failure::from_code(code).unwrap_or(Failure::Failed))
+            }
+            Started::Refused(code) => {
+                let _ = child.wait().await;
+                Err(match code {
+                    pipe::PREFLIGHT_REFUSED => Failure::InstallConflict,
+                    pipe::LOCAL_STATE => Failure::LocalState,
+                    _ => crate::up_link::LinkRefusal::from_code(code)
+                        .map_or(Failure::Failed, Failure::Link),
+                })
             }
         }
     }

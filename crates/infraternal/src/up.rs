@@ -103,6 +103,10 @@ const INSTALL_CHECK_REQUEST: &[u8] = b"UPCHECK1";
 /// Astra #901 r10 P1-1). The last byte says whether `--start-over` was given.
 #[cfg(target_os = "linux")]
 const SETTLE_CHECK_REQUEST: &[u8] = b"UPSETTL";
+/// The tag of the frame every private input to the Linux root helper starts with: the
+/// device and inode of the program `up` runs (`image_frame`, Astra #901 r15 P1-3).
+#[cfg(target_os = "linux")]
+const IMAGE_FRAME: &[u8; 4] = b"UPIM";
 /// The root helper's result line when the settle check found a committed install and only
 /// cleared its leftover marker: the device had already joined.
 #[cfg(target_os = "linux")]
@@ -802,9 +806,9 @@ thread_local! {
     /// so entry tests can stand in for a healthy server without TLS.
     static TEST_SERVER_CHECK: std::cell::Cell<Option<Result<(), Failure>>> =
         const { std::cell::Cell::new(None) };
-    /// The program a test on this thread stands in for `up`'s own, held open so that, like
-    /// the kernel's link to a running program, its path follows a rename (Astra #901 r14 P2-3).
-    static TEST_EXECUTABLE: std::cell::RefCell<Option<fs::File>> =
+    /// The path a test on this thread stands in for `up`'s own program, whose folders the
+    /// check before sudo walks (Astra #901 r15 P1-3).
+    static TEST_EXECUTABLE: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -900,14 +904,16 @@ pub(crate) async fn run(
     };
     // Find both privileged programs before an approval is requested, so a
     // missing or replaceable one never wastes the owner's passkey approval.
-    let executable = running_executable()?;
+    let executable = own_executable()?;
+    // Only root or the person running `up` may be able to change the program sudo runs as
+    // root, or anything on the way to it (Astra #901 r15 P1-3).
+    #[cfg(target_os = "linux")]
+    trusted_image(&executable)?;
     #[cfg(target_os = "macos")]
     if let Err(error) = macos::validate_desktop_source(&executable) {
         eprintln!("{error}");
         return Err(Failure::Refused(JoinRefusalReason::LocalExecutable));
     }
-    // Linux finds sudo after the settle check below, which may move this program.
-    #[cfg(not(target_os = "linux"))]
     let sudo = sudo_command(&machine, &executable, &origin, json_output)?;
     // Contact the server before the system-mode refresh asks for administrator access (#802).
     #[cfg(target_os = "macos")]
@@ -965,21 +971,21 @@ pub(crate) async fn run(
     // marked root is never refused by the preflight below or taken for an installed device
     // before it is recovered (Astra #901 r10 P1-1). Only `--rejoin --abort` skips it, as in
     // the link helper.
+    //
+    // `--start-over` and `--set-aside-foreign` skip this check and the preflight below: the
+    // root helper this run starts recovers, sets aside and runs the preflight itself, before
+    // it offers a link (Astra #901 r15 P1-3, P2-5). So nothing moves before the one sudo
+    // launch, and the program sudo starts is never one a set aside has moved.
     #[cfg(target_os = "linux")]
-    // `--set-aside-foreign` always asks: with no marker it sets aside what another install left
-    // before the preflight would refuse it (JU5 on r10).
-    if !flags.abort && (flags.set_aside_foreign || link_flow::settle_marker_seen(&machine.root)) {
+    let helper_sets_aside = flags.start_over || flags.set_aside_foreign;
+    #[cfg(target_os = "linux")]
+    if !flags.abort && !helper_sets_aside && link_flow::settle_marker_seen(&machine.root) {
         let installed = if machine.is_root {
-            link_flow::settle_check(&machine, &origin, flags.start_over, flags.set_aside_foreign)?
+            link_flow::settle_check(&machine, &origin, false, false)?
         } else {
             let check = sudo_command(&machine, &executable, &origin, json_output)?;
-            // 0: neither flag, 1: `--start-over`, 2: `--set-aside-foreign`.
-            let mode = if flags.set_aside_foreign {
-                2
-            } else {
-                u8::from(flags.start_over)
-            };
-            let request = [SETTLE_CHECK_REQUEST, &[mode]].concat();
+            // 0: neither flag (`server init` may still ask for 1 and 2 itself).
+            let request = [SETTLE_CHECK_REQUEST, &[0]].concat();
             run_sudo_helper(check, &request, cancelled)
                 .await?
                 .split(|byte| *byte == b'\n')
@@ -993,15 +999,6 @@ pub(crate) async fn run(
             return Ok(already_joined(&origin, json_output));
         }
     }
-    // A set aside just now may have moved this very program: run from the installed command,
-    // `up` is `/var/lib/infraternal/bin/infraternal`, which `--set-aside-foreign` moves into
-    // `retired-<n>`. The folder only ever moves by rename, so the running program keeps its
-    // file, and the kernel's link to it names the new place; sudo is pointed there, so the
-    // helper this run starts is still this build (Astra #901 r14 P2-3).
-    #[cfg(target_os = "linux")]
-    let executable = running_executable()?;
-    #[cfg(target_os = "linux")]
-    let sudo = sudo_command(&machine, &executable, &origin, json_output)?;
     #[cfg(target_os = "linux")]
     if link_flow::installed() && (flags.link || flags.rejoin) {
         check_server(&server).await?;
@@ -1009,6 +1006,11 @@ pub(crate) async fn run(
     }
     #[cfg(not(target_os = "linux"))]
     let _ = flags;
+    #[cfg(target_os = "linux")]
+    if !helper_sets_aside {
+        install_preflight(&machine)?;
+    }
+    #[cfg(not(target_os = "linux"))]
     install_preflight(&machine)?;
     // The local refusals above need neither the network nor privileges, so they still come
     // first (#713). Everything below asks for administrator access or the server's approval,
@@ -1019,6 +1021,7 @@ pub(crate) async fn run(
     // now, so a joined machine never costs the owner a passkey approval (#714).
     #[cfg(target_os = "linux")]
     if !machine.is_root
+        && !helper_sets_aside
         && install::has_install_records(&machine.root).map_err(|_| Failure::LocalState)?
     {
         eprintln!(
@@ -1327,6 +1330,9 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
     if !machine.is_root {
         return Err(Failure::Refused(JoinRefusalReason::HelperNotRoot));
     }
+    // Before anything is done as root: this must be the program `up` was started from.
+    #[cfg(target_os = "linux")]
+    check_image(private_input)?;
     let server = server_url(server_input)?;
     let origin = server_origin(&server)?;
     #[cfg(target_os = "macos")]
@@ -2193,30 +2199,118 @@ const fn system_elevation_prompt() -> ElevationPrompt {
     }
 }
 
-/// The path of the program this run is, read when asked: the kernel's link to the running
-/// program follows a rename, so after a set aside moved it this names where it is now
-/// (Astra #901 r14 P2-3). A program whose file is gone has no path sudo could run.
+/// The path of the program this run is, the one sudo is asked to run as root.
 ///
 /// # Errors
-/// [`JoinRefusalReason::LocalExecutable`] when the path cannot be read or no longer exists.
-fn running_executable() -> Result<PathBuf, Failure> {
-    let unusable = || Failure::Refused(JoinRefusalReason::LocalExecutable);
+/// [`JoinRefusalReason::LocalExecutable`] when the path cannot be read.
+fn own_executable() -> Result<PathBuf, Failure> {
     #[cfg(all(test, target_os = "linux"))]
-    let substitute = TEST_EXECUTABLE.with_borrow(|file| {
-        file.as_ref().map(|file| {
-            use std::os::fd::AsRawFd as _;
-            fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
-        })
-    });
-    #[cfg(not(all(test, target_os = "linux")))]
-    let substitute: Option<io::Result<PathBuf>> = None;
-    let path = substitute
-        .unwrap_or_else(env::current_exe)
-        .map_err(|_| unusable())?;
-    if fs::symlink_metadata(&path).is_err() {
-        return Err(unusable());
+    if let Some(path) = TEST_EXECUTABLE.with_borrow(Clone::clone) {
+        return Ok(path);
     }
-    Ok(path)
+    env::current_exe().map_err(|_| Failure::Refused(JoinRefusalReason::LocalExecutable))
+}
+
+/// Refuse to ask sudo to run `executable` as root unless only root or the person running `up`
+/// can change it or anything on the way to it (Astra #901 r15 P1-3): every folder from `/`
+/// down, and the program itself, must be a real folder or file (never a link) owned by root
+/// or that person, that group and others cannot write to. A folder others may write to is
+/// accepted only when it is sticky (as `/tmp` is), because there only the owner of the next
+/// entry, checked in turn, can replace it. Run as root through sudo, the person is
+/// `SUDO_UID` as well. Anyone else who could change the program could make root run their
+/// code; the person themselves gains nothing by it. The program at that path must also be the
+/// file this process runs (same device and inode), which the helper checks again from its side.
+///
+/// # Errors
+/// [`JoinRefusalReason::LocalExecutable`], with the path that failed printed.
+#[cfg(target_os = "linux")]
+fn trusted_image(executable: &Path) -> Result<(), Failure> {
+    let euid = nix::unistd::geteuid().as_raw();
+    let invoker = if euid == 0 {
+        env::var("SUDO_UID")
+            .ok()
+            .and_then(|uid| uid.parse::<u32>().ok())
+    } else {
+        None
+    };
+    let allowed = |uid: u32| uid == 0 || uid == euid || Some(uid) == invoker;
+    let refuse = |path: &Path| {
+        eprintln!(
+            "infraternal up: {} can be changed by another account, so up won't ask for administrator access to run it. Run infraternal from a folder only you or root can change.",
+            path.display()
+        );
+        Failure::Refused(JoinRefusalReason::LocalExecutable)
+    };
+    if !executable.is_absolute() {
+        return Err(refuse(executable));
+    }
+    for folder in executable.ancestors().skip(1) {
+        let metadata = fs::symlink_metadata(folder).map_err(|_| refuse(folder))?;
+        let writable = metadata.mode() & 0o022 != 0;
+        if !metadata.is_dir()
+            || !allowed(metadata.uid())
+            || (writable && metadata.mode() & 0o1000 == 0)
+        {
+            return Err(refuse(folder));
+        }
+    }
+    let metadata = fs::symlink_metadata(executable).map_err(|_| refuse(executable))?;
+    if !metadata.is_file() || !allowed(metadata.uid()) || metadata.mode() & 0o022 != 0 {
+        return Err(refuse(executable));
+    }
+    // The file checked must be the one this process runs, whose device and inode go to the
+    // helper in `image_frame`; otherwise the path was changed since `up` started.
+    #[cfg(test)]
+    let substituted = TEST_EXECUTABLE.with_borrow(Option::is_some);
+    #[cfg(not(test))]
+    let substituted = false;
+    if !substituted {
+        let running = fs::metadata("/proc/self/exe").map_err(|_| refuse(executable))?;
+        if (running.dev(), running.ino()) != (metadata.dev(), metadata.ino()) {
+            eprintln!(
+                "infraternal up: {} changed since infraternal up started. Nothing was changed. Run infraternal up again.",
+                executable.display()
+            );
+            return Err(Failure::Refused(JoinRefusalReason::LocalExecutable));
+        }
+    }
+    Ok(())
+}
+
+/// The first bytes of every private input `up` gives its root helper: [`IMAGE_FRAME`] and the
+/// device and inode of the program this process runs. The helper compares them with its own
+/// before it does anything as root, so the program sudo started is the very file `up` was
+/// started from, checked by [`trusted_image`] (Astra #901 r15 P1-3).
+///
+/// # Errors
+/// This process's own program cannot be read.
+#[cfg(target_os = "linux")]
+fn image_frame() -> io::Result<Vec<u8>> {
+    let image = fs::metadata("/proc/self/exe")?;
+    let mut frame = IMAGE_FRAME.to_vec();
+    frame.extend_from_slice(&image.dev().to_be_bytes());
+    frame.extend_from_slice(&image.ino().to_be_bytes());
+    Ok(frame)
+}
+
+/// The root helper's first step on Linux: read [`image_frame`] from `input` and refuse unless
+/// it names the program this process runs.
+///
+/// # Errors
+/// [`JoinRefusalReason::LocalExecutable`] for a missing or different frame.
+#[cfg(target_os = "linux")]
+fn check_image(input: &mut dyn Read) -> Result<(), Failure> {
+    let refused = || Failure::Refused(JoinRefusalReason::LocalExecutable);
+    let mut sent = [0; IMAGE_FRAME.len() + 16];
+    input.read_exact(&mut sent).map_err(|_| refused())?;
+    let own = image_frame().map_err(|_| refused())?;
+    if sent.as_slice() != own.as_slice() {
+        eprintln!(
+            "infraternal up: the program sudo started isn't the one infraternal up was started from. Nothing was changed. Run infraternal up again."
+        );
+        return Err(refused());
+    }
+    Ok(())
 }
 
 /// The one sudo invocation: a root-owned sudo runs this binary's hidden helper.
@@ -2286,6 +2380,15 @@ async fn run_sudo_helper(
         .map_err(|_| Failure::SudoUnavailable)?;
     let mut stdin = child.stdin.take().ok_or(Failure::Runtime)?;
     let mut stdout = child.stdout.take().ok_or(Failure::Runtime)?;
+    // The helper first checks that it is the program `up` runs (Astra #901 r15 P1-3).
+    #[cfg(target_os = "linux")]
+    let payload = &[
+        image_frame()
+            .map_err(|_| Failure::Refused(JoinRefusalReason::LocalExecutable))?
+            .as_slice(),
+        payload,
+    ]
+    .concat();
     let mut output = Vec::new();
     let (status, sent, read) = tokio::join!(
         cancelled.wait_for_child(&mut child),

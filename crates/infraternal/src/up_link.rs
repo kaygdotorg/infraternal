@@ -87,6 +87,52 @@ pub(crate) enum LinkRefusal {
     UnknownAgentUnit,
 }
 
+/// Every refusal, in the order of [`LinkRefusal::code`]: the root helper sends a refusal to
+/// `up` as its index in this list plus one (Astra #901 r15 P1-3).
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        dead_code,
+        reason = "only the Linux root helper sends refusals as bytes"
+    )
+)]
+const LINK_REFUSALS: [LinkRefusal; 8] = [
+    LinkRefusal::NoTerminal,
+    LinkRefusal::RelayedSession,
+    LinkRefusal::AlreadyInRoster,
+    LinkRefusal::StartOver,
+    LinkRefusal::ForeignAgentFolder,
+    LinkRefusal::AgentRunning,
+    LinkRefusal::AgentInstalled,
+    LinkRefusal::UnknownAgentUnit,
+];
+
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        dead_code,
+        reason = "only the Linux root helper sends refusals as bytes"
+    )
+)]
+impl LinkRefusal {
+    /// The one byte the root helper sends for this refusal, so `up` names exactly it and its
+    /// next step: the set aside runs in the helper, whose refusals `up` reports (r15 P1-3).
+    pub(crate) fn code(self) -> u8 {
+        let index = LINK_REFUSALS
+            .iter()
+            .position(|refusal| *refusal == self)
+            .unwrap_or_default();
+        u8::try_from(index + 1).unwrap_or_default()
+    }
+
+    /// The refusal [`LinkRefusal::code`] sent as `code`, or `None` for any other byte.
+    pub(crate) fn from_code(code: u8) -> Option<Self> {
+        LINK_REFUSALS
+            .get(usize::from(code).checked_sub(1)?)
+            .copied()
+    }
+}
+
 /// What link mode needs to know about where `up` runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(

@@ -2,6 +2,7 @@
 //! happen at the entry point, before the server is contacted.
 
 use super::{Failure, INSTALL_CHECK_REQUEST, Machine, TEST_MACHINE, TEST_SERVER_CHECK};
+use infraternal_plugin_remote::enrollment::JoinRefusalReason;
 use std::{
     fs, io,
     net::TcpListener,
@@ -29,18 +30,20 @@ impl Substitute {
         );
         crate::test_executable::write(&tools.join("sudo"), &sudo, 0o700);
         crate::test_executable::write(&tools.join("systemctl"), "#!/bin/sh\n", 0o700);
-        TEST_MACHINE.set(Some(Machine {
-            is_root,
-            owner: nix::unistd::geteuid().as_raw(),
-            at_terminal: |_| true,
-            sudo: vec![tools.join("sudo")],
-            root: root.clone(),
-            systemctl: vec![tools.join("systemctl")],
-            #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
-            nft: vec![tools.join("nft")],
-            #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
-            nix_store: root.join("nix/store"),
-        }));
+        // The root helper for `--start-over` and `--set-aside-foreign` runs: this test binary
+        // again, as `link_helper_child`, on the same root. Its frames go to `up` on fd 3; the
+        // test harness's own lines go to stderr.
+        let helper = format!(
+            "#!/bin/sh\necho \"$@\" >> '{ran}'\nexec 3>&1 1>&2\nUP_TEST_HELPER_ROOT='{root}' UP_TEST_HELPER_SERVER=\"$4\" exec '{test}' --exact up::entry_tests::link_helper_child --ignored --nocapture --test-threads=1\n",
+            ran = root.join("sudo-ran").display(),
+            root = root.display(),
+            test = std::env::current_exe().unwrap().display(),
+        );
+        crate::test_executable::write(&tools.join("helper-sudo"), &helper, 0o700);
+        // The program `up` asks sudo to run, in a folder only this user can change.
+        crate::test_executable::write(&tools.join("infraternal"), "#!/bin/sh\n", 0o700);
+        super::TEST_EXECUTABLE.set(Some(tools.join("infraternal")));
+        TEST_MACHINE.set(Some(machine_at(&root, is_root)));
         Self(root)
     }
 
@@ -103,6 +106,49 @@ impl Drop for Substitute {
     }
 }
 
+/// The substitute machine under `root`, with its tools in `root/tools`.
+fn machine_at(root: &Path, is_root: bool) -> Machine {
+    let tools = root.join("tools");
+    Machine {
+        is_root,
+        owner: nix::unistd::geteuid().as_raw(),
+        at_terminal: |_| true,
+        sudo: vec![tools.join("sudo")],
+        root: root.to_owned(),
+        systemctl: vec![tools.join("systemctl")],
+        #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+        nft: vec![tools.join("nft")],
+        #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+        nix_store: root.join("nix/store"),
+    }
+}
+
+/// The root helper `tools/helper-sudo` starts for a `--start-over` or `--set-aside-foreign`
+/// run: the real helper (`run_helper`) on the substitute machine the run names, which stops
+/// as `Unreachable` past its recovery, set aside and preflight. It writes its frames to fd 3,
+/// `up`'s pipe. Run alone it does nothing.
+#[test]
+#[ignore = "the root helper of the helper-flow tests; their sudo starts it with its environment"]
+fn link_helper_child() {
+    let (Some(root), Ok(server)) = (
+        std::env::var_os("UP_TEST_HELPER_ROOT"),
+        std::env::var("UP_TEST_HELPER_SERVER"),
+    ) else {
+        return;
+    };
+    TEST_MACHINE.set(Some(machine_at(Path::new(&root), true)));
+    super::link_flow::TEST_STOP_BEFORE_OFFER.set(true);
+    let pipe = fs::OpenOptions::new()
+        .write(true)
+        .open("/proc/self/fd/3")
+        .unwrap();
+    io::Write::flush(&mut io::stdout()).unwrap();
+    nix::unistd::dup2_stdout(&pipe).unwrap();
+    let _ = super::run_helper(&server, false);
+    io::Write::flush(&mut io::stdout()).unwrap();
+    nix::unistd::dup2_stdout(io::stderr()).unwrap();
+}
+
 /// Run `up` against a local listener and fail if anything connected to it.
 fn up_without_contact() -> Result<(), Failure> {
     let (listener, server) = quiet_server();
@@ -122,12 +168,34 @@ fn up_without_contact_at(listener: &TcpListener, server: &str) -> Result<(), Fai
     up_with_flags(listener, server, super::LinkFlags::default())
 }
 
-/// [`up_without_contact_at`] with the person's link options.
+/// [`up_without_contact_at`] with the person's link options. With `--start-over` or
+/// `--set-aside-foreign` the work happens in the root helper (Astra #901 r15 P1-3): the
+/// server check passes, the terminal is a stand-in, and sudo starts the real helper
+/// ([`link_helper_child`]), which stops as `Unreachable` once it is past its preflight.
 fn up_with_flags(
     listener: &TcpListener,
     server: &str,
     flags: super::LinkFlags,
 ) -> Result<(), Failure> {
+    let through_helper = flags.start_over || flags.set_aside_foreign;
+    let plain_sudo = TEST_MACHINE.with_borrow_mut(|machine| {
+        let machine = machine.as_mut().unwrap();
+        let plain = machine.sudo.clone();
+        if through_helper {
+            machine.sudo = vec![machine.root.join("tools/helper-sudo")];
+        }
+        plain
+    });
+    let server_check = TEST_SERVER_CHECK.get();
+    if through_helper {
+        TEST_SERVER_CHECK.set(Some(Ok(())));
+        super::link_flow::TEST_TERMINAL.set(Some(
+            fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/null")
+                .unwrap(),
+        ));
+    }
     let server = server.to_owned();
     let result = super::termination::scope(|cancelled| async move {
         Box::pin(super::run(&server, &[], flags, false, &cancelled))
@@ -135,6 +203,11 @@ fn up_with_flags(
             .map(|_| ())
     })
     .unwrap();
+    TEST_MACHINE.with_borrow_mut(|machine| machine.as_mut().unwrap().sudo = plain_sudo);
+    if through_helper {
+        TEST_SERVER_CHECK.set(server_check);
+        super::link_flow::TEST_TERMINAL.set(None);
+    }
     assert!(
         matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
         "up contacted the server before it refused: {result:?}"
@@ -158,7 +231,8 @@ fn handoff() -> Vec<u8> {
 
 /// Run the root helper with `input` as its private input.
 fn helper(input: &[u8]) -> Result<(), Failure> {
-    super::run_helper_inner("https://mesh.example.org", &mut io::Cursor::new(input))
+    let framed = [super::image_frame().unwrap().as_slice(), input].concat();
+    super::run_helper_inner("https://mesh.example.org", &mut io::Cursor::new(framed))
 }
 
 /// Make `path` and any missing folder above it, 0755, whatever the umask lets others write,
@@ -865,55 +939,84 @@ fn a_set_aside_refuses_folders_above_it_that_others_could_change() {
     assert!(!elsewhere.join("retired-1").exists());
 }
 
-/// Astra #901 r14 P2-3: `up` run from the installed command is the very program
-/// `--set-aside-foreign` moves into `retired-<n>`. It still starts its root helper: sudo is
-/// pointed at where the program is now, and the helper that runs is that same file. Here a
-/// stand-in program records how it was started, and a sudo that runs what it is given starts it.
+/// Astra #901 r14 P2-3 and r15 P2-5: `up` run as a person, from the installed command, which
+/// `--set-aside-foreign` moves into `retired-<n>`. `up` itself moves nothing: it asks sudo
+/// once, for the program it was started from, and the root helper does the set aside. So the
+/// program `up` runs is never one that moved under it.
 #[test]
-fn the_installed_command_still_starts_its_helper_after_setting_itself_aside() {
-    let machine = Substitute::new(true);
+fn a_set_aside_asks_sudo_once_and_the_helper_moves_the_install() {
+    let machine = Substitute::new(false);
     #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
     crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
     installed(&machine.0);
     let agent = machine.0.join("var/lib/infraternal/agent");
     fs::create_dir(agent.join("node-identity")).unwrap();
     unrecorded_service_files(&machine.0);
-    let bin = machine.0.join("var/lib/infraternal/bin");
-    folders(&bin);
-    let program = bin.join("infraternal");
-    let ran = machine.0.join("ran");
-    crate::test_executable::write(
-        &program,
-        format!("#!/bin/sh\necho \"$0 $*\" > '{}'\nexit 3\n", ran.display()),
-        0o700,
-    );
-    super::TEST_EXECUTABLE.set(Some(fs::File::open(&program).unwrap()));
-    crate::test_executable::write(
-        &machine.0.join("tools/sudo"),
-        "#!/bin/sh\n[ \"$1\" != -- ] || shift\nexec \"$@\"\n",
-        0o700,
-    );
-    super::link_flow::TEST_TERMINAL.set(Some(
-        fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/null")
-            .unwrap(),
-    ));
     machine.service_stopped();
-    TEST_SERVER_CHECK.set(Some(Ok(())));
+    let program = machine.0.join("tools/infraternal");
     let (listener, server) = quiet_server();
-    let result = up_with_flags(&listener, &server, setting_aside());
-    let moved = machine
-        .0
-        .join("var/lib/infraternal/join/retired-1/bin/infraternal");
-    assert!(!program.exists());
     assert_eq!(
-        fs::read_to_string(&ran).unwrap(),
-        format!("{} __up-system {server}\n", moved.display()),
-        "the helper ran from where the program is now"
+        up_with_flags(&listener, &server, setting_aside()),
+        Err(Failure::Unreachable),
+        "the helper stops past its set aside and preflight"
     );
-    // The stand-in exits before its first frame, as a helper that failed to start.
-    assert_eq!(result, Err(Failure::Partial));
+    let runs = machine.sudo_runs();
+    assert_eq!(runs.lines().count(), 1, "one sudo: {runs}");
+    assert!(
+        runs.starts_with(&format!("-- {} __up-system ", program.display())),
+        "sudo ran the program up was started from: {runs}"
+    );
+    let retired = machine.0.join("var/lib/infraternal/join/retired-1");
+    assert!(retired.join("agent/node-identity").exists());
+    assert!(!agent.exists());
+}
+
+/// Astra #901 r15 P1-3: `up` asks for administrator access only to run a program no other
+/// account can change. A folder above it that its group may write is refused, and sudo is
+/// never asked.
+#[test]
+fn a_program_another_account_can_change_is_not_run_as_root() {
+    let machine = Substitute::new(false);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    let shared = machine.0.join("shared");
+    fs::DirBuilder::new().mode(0o700).create(&shared).unwrap();
+    let program = shared.join("infraternal");
+    crate::test_executable::write(&program, "#!/bin/sh\n", 0o700);
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o775)).unwrap();
+    super::TEST_EXECUTABLE.set(Some(program.clone()));
+    let (listener, server) = quiet_server();
+    assert_eq!(
+        up_with_flags(&listener, &server, setting_aside()),
+        Err(Failure::Refused(JoinRefusalReason::LocalExecutable))
+    );
+    assert_eq!(machine.sudo_runs(), "");
+    // The program itself writable by its group: refused the same way.
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o770)).unwrap();
+    assert_eq!(
+        up_with_flags(&listener, &server, setting_aside()),
+        Err(Failure::Refused(JoinRefusalReason::LocalExecutable))
+    );
+    assert_eq!(machine.sudo_runs(), "");
+}
+
+/// Astra #901 r15 P1-3: the root helper first checks that it is the very program `up` was
+/// started from (device and inode). Any other identity stops it before it does anything.
+#[test]
+fn the_helper_stops_when_it_is_not_the_program_up_ran() {
+    let machine = Substitute::new(true);
+    let join = marked(&machine.0);
+    let mut frame = super::image_frame().unwrap().to_vec();
+    let last = frame.len() - 1;
+    frame[last] ^= 1;
+    frame.extend_from_slice(b"UPSETTL\x01");
+    assert_eq!(
+        super::run_helper_inner("https://mesh.example.org", &mut io::Cursor::new(frame)),
+        Err(Failure::Refused(JoinRefusalReason::LocalExecutable))
+    );
+    assert!(join.join("settling").exists());
+    assert!(!join.join("retired-1").exists());
 }
 
 /// Astra #901 r12 P1-2: while one run owns the pending join (a link helper waiting for its
