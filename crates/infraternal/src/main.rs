@@ -98,6 +98,10 @@ mod up;
 /// Link mode for `up`: the join link's secret, link text, QR code and refusals (#801, D498).
 #[cfg(machine_up)]
 mod up_link;
+/// Link mode for `up`: waiting for the join answer, checking its tag and handing the rest to
+/// the process that holds the identity key (#801 L1, D498).
+#[cfg(all(machine_up, target_os = "linux"))]
+mod up_link_wait;
 
 #[cfg(feature = "plugin-server")]
 mod install;
