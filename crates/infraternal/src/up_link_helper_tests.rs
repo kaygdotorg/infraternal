@@ -177,6 +177,13 @@ async fn a_fresh_join_settles_into_the_agent_folder() {
     let settle = enrolled(settle);
     let agent = agent_folder(&root.0);
     settle.apply(&agent).unwrap();
+    // Until the install commits, the pending folder holds only the settle marker.
+    let left: Vec<_> = std::fs::read_dir(&join)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, vec![std::ffi::OsString::from(SETTLING)]);
+    settle.finish().unwrap();
     assert!(
         std::fs::symlink_metadata(&join).is_err(),
         "the pending join was left behind"
@@ -437,6 +444,264 @@ async fn starting_over_gives_a_new_installation_and_keys() {
         old_key,
         "the old key was retired"
     );
+}
+
+/// [`recover_settle::recover_with`] over the test enrolment.
+#[cfg(feature = "plugin-mesh")]
+fn recovered(join: &Path, agent: &Path, install: InstallState) -> io::Result<Recovered> {
+    super::recover_settle::recover_with(join, agent, install, test_enrolment)
+}
+
+/// Whether the pending join still holds the settle marker.
+fn marked(join: &Path) -> bool {
+    std::fs::symlink_metadata(join.join(SETTLING)).is_ok()
+}
+
+/// Power lost after the settle pinned and bound the key, before the move into the agent's
+/// folder: the next `up` takes the pin and the binding back, and offers the same keys.
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn an_install_cut_off_before_the_move_recovers_the_same_keys() {
+    let root = Scratch::new();
+    let (join, offer, settle, agent) = settled_join(&root).await;
+    settle.mark().unwrap();
+    host_roster::pin_link_join(&settle.join, &settle.accepted).unwrap();
+    settle.bind_mesh_key(&agent).unwrap();
+    assert_eq!(
+        recovered(&join, &agent, InstallState::Unfinished).unwrap(),
+        Recovered::Fresh
+    );
+    assert!(!marked(&join));
+    assert!(!host_roster::holds_anchor(&settle.join).unwrap());
+    assert!(std::fs::symlink_metadata(mesh_binding(&join)).is_err());
+    let again = fresh_holder(&join, "build-01".to_owned(), false).unwrap();
+    assert_eq!(again.offer(), &offer);
+}
+
+/// Power lost after the move into the agent's folder, before the service started or the
+/// installer committed (Astra #901 r7 F1): the device is not taken for a joined one. The
+/// identity comes back from the agent's folder, unpinned and unbound, so the installer's
+/// rollback cannot take it and the next approval is anchor-only with the same keys.
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn an_install_cut_off_after_the_move_recovers_the_same_keys() {
+    let root = Scratch::new();
+    let (join, offer, settle, agent) = settled_join(&root).await;
+    settle.apply(&agent).unwrap();
+    assert_eq!(
+        recovered(&join, &agent, InstallState::Unfinished).unwrap(),
+        Recovered::Fresh
+    );
+    assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_err());
+    assert!(!marked(&join));
+    assert!(!host_roster::holds_anchor(&settle.join).unwrap());
+    let again = fresh_holder(&join, "build-01".to_owned(), false).unwrap();
+    assert_eq!(again.offer(), &offer);
+    // A second run finds nothing left to recover.
+    assert_eq!(
+        recovered(&join, &agent, InstallState::Unfinished).unwrap(),
+        Recovered::Nothing
+    );
+}
+
+/// Power lost after the service first started, before the commit. A start that only wrote
+/// mesh files recovers with the same keys; one that made a link cannot keep its key, so the
+/// identity comes back and the device starts over, as after a failed start.
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn an_install_cut_off_after_the_first_start_recovers_or_starts_over() {
+    for made_link in [false, true] {
+        let root = Scratch::new();
+        let (join, offer, settle, agent) = settled_join(&root).await;
+        settle.apply(&agent).unwrap();
+        if made_link {
+            agent_mesh(&agent)
+                .record_interface(&infraternal_plugin_mesh::policy::model::PublicKey(
+                    offer.wireguard_key.unwrap(),
+                ))
+                .unwrap();
+        } else {
+            agent_mesh(&agent)
+                .save(&infraternal_plugin_mesh::node_state::State {
+                    enabled: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let outcome = recovered(&join, &agent, InstallState::Unfinished).unwrap();
+        assert_eq!(
+            outcome,
+            if made_link {
+                Recovered::StartOver
+            } else {
+                Recovered::Fresh
+            }
+        );
+        assert_eq!(
+            infraternal_agent::browser_peers::stored_installation(&join).unwrap(),
+            Some(settle.installation()),
+            "the identity came back to the pending join"
+        );
+        assert!(!host_roster::holds_anchor(&settle.join).unwrap());
+        match fresh_holder(&join, "build-01".to_owned(), false) {
+            Ok(again) => {
+                assert!(!made_link);
+                assert_eq!(again.offer(), &offer);
+            }
+            Err(error) => {
+                assert!(made_link);
+                assert!(infraternal_plugin_mesh::node::needs_start_over(&error));
+            }
+        }
+    }
+}
+
+/// Power lost after the installer committed, before the marker went: the device is
+/// installed, the leftover pending folder goes, and the settled identity stays where it is.
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn a_committed_install_only_loses_its_leftover_marker() {
+    let root = Scratch::new();
+    let (join, _, settle, agent) = settled_join(&root).await;
+    settle.apply(&agent).unwrap();
+    assert_eq!(
+        recovered(&join, &agent, InstallState::Committed).unwrap(),
+        Recovered::Installed
+    );
+    assert!(std::fs::symlink_metadata(&join).is_err());
+    let settled = IdentityHome {
+        data: agent.clone(),
+        installation: settle.installation(),
+    };
+    assert!(host_roster::holds_anchor(&settled).unwrap());
+}
+
+/// An undo that failed before it moved anything (Astra #901 r7 F2), so the installer's
+/// rollback then took the agent's folder and the identity with it: the marker stays, and the
+/// next run is told to start over, never offered fresh keys while the record is live. Only
+/// `--start-over` clears it. This is the failed undo, not [`Undone::StartOver`].
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn a_failed_undo_makes_the_next_run_start_over() {
+    let root = Scratch::new();
+    let (join, offer, settle, agent) = settled_join(&root).await;
+    let settle = settle.failing_undo_at(UndoStep::Reset);
+    let result = activate_settled(Some(&settle), &agent, || {
+        Err(io::Error::other("the service did not start"))
+    });
+    assert_eq!(result.unwrap_err().to_string(), "the service did not start");
+    assert!(marked(&join), "a failed undo left no record");
+    // The installer's rollback removes the agent's folder, the identity in it too.
+    std::fs::remove_dir_all(&agent).unwrap();
+    assert_eq!(
+        recovered(&join, &agent, InstallState::Absent).unwrap(),
+        Recovered::StartOver
+    );
+    assert!(marked(&join), "the refusal must repeat until --start-over");
+    assert!(fresh_holder(&join, "build-01".to_owned(), false).is_err());
+    let fresh = fresh_holder(&join, "build-01".to_owned(), true).unwrap();
+    assert_ne!(fresh.offer().installation_id, offer.installation_id);
+}
+
+/// An undo that moved the identity back and failed before it took the pin back: the next run
+/// finishes the undo (taking back the pin again harms nothing) and offers the same keys, and a
+/// run after that finds nothing to do.
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn an_undo_cut_off_after_the_move_back_is_finished_next_time() {
+    let root = Scratch::new();
+    let (join, offer, settle, agent) = settled_join(&root).await;
+    let settle = settle.failing_undo_at(UndoStep::Unpin);
+    activate_settled(Some(&settle), &agent, || {
+        Err(io::Error::other("the service did not start"))
+    })
+    .unwrap_err();
+    assert!(marked(&join));
+    assert!(host_roster::holds_anchor(&settle.join).unwrap());
+    std::fs::remove_dir_all(&agent).unwrap();
+    for _ in 0..2 {
+        host_roster::pin_link_join(&settle.join, &settle.accepted).ok();
+        std::fs::write(join.join(SETTLING), settle.offer).unwrap();
+        assert_eq!(
+            recovered(&join, &agent, InstallState::Absent).unwrap(),
+            Recovered::Fresh
+        );
+    }
+    assert!(!marked(&join));
+    assert!(!host_roster::holds_anchor(&settle.join).unwrap());
+    let again = fresh_holder(&join, "build-01".to_owned(), false).unwrap();
+    assert_eq!(again.offer(), &offer);
+}
+
+/// A marker beside an agent folder that holds the identity but no install records: no
+/// install of ours owns that folder, so the approved keys are not recovered from it and the
+/// fresh path is not taken (JU5's fixture).
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn an_identity_in_an_unrecorded_agent_folder_starts_over() {
+    let root = Scratch::new();
+    let (join, _, settle, agent) = settled_join(&root).await;
+    settle.apply(&agent).unwrap();
+    assert_eq!(
+        recovered(&join, &agent, InstallState::Absent).unwrap(),
+        Recovered::StartOver
+    );
+    assert!(marked(&join));
+    assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_ok());
+    assert!(fresh_holder(&join, "build-01".to_owned(), false).is_err());
+}
+
+/// An identity in both folders: nothing can tell which one joined, so nothing changes and the
+/// error names both folders. An identity whose keys are not the marker's is never taken back.
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn an_identity_in_both_folders_or_with_other_keys_is_not_taken_back() {
+    let root = Scratch::new();
+    let (join, _, settle, agent) = settled_join(&root).await;
+    settle.apply(&agent).unwrap();
+    std::fs::create_dir(join.join(IDENTITY_FOLDER)).unwrap();
+    let error = recovered(&join, &agent, InstallState::Unfinished).unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains(&agent.display().to_string()), "{text}");
+    assert!(text.contains(&join.display().to_string()), "{text}");
+    assert!(marked(&join));
+    assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_ok());
+
+    std::fs::remove_dir(join.join(IDENTITY_FOLDER)).unwrap();
+    std::fs::write(join.join(SETTLING), [7; 32]).unwrap();
+    assert_eq!(
+        recovered(&join, &agent, InstallState::Unfinished).unwrap(),
+        Recovered::StartOver
+    );
+    assert!(
+        std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_ok(),
+        "an identity with other keys moved"
+    );
+}
+
+/// Without a marker there is nothing to recover, whatever the install's state.
+#[test]
+fn no_marker_means_nothing_to_recover() {
+    let root = Scratch::new();
+    let join = root.0.join("join");
+    let agent = agent_folder(&root.0);
+    for install in [
+        InstallState::Absent,
+        InstallState::Unfinished,
+        InstallState::Committed,
+    ] {
+        assert_eq!(
+            super::recover_settle::recover_with(
+                &join,
+                &agent,
+                install,
+                #[cfg(feature = "plugin-mesh")]
+                test_enrolment
+            )
+            .unwrap(),
+            Recovered::Nothing
+        );
+    }
 }
 
 /// Starting over on a device with no pending join changes nothing and joins fresh.

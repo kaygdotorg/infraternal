@@ -30,7 +30,10 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use super::{Failure, JoinRefusalReason, LinkFlags, Machine, SERVICE_DATA};
-use crate::up_link_helper::{self as pipe, JOIN_DATA, Served, Started, serve, write_started};
+use crate::up_link_helper::{
+    self as pipe, InstallState, JOIN_DATA, Recovered, Served, Started, recover, serve,
+    write_started,
+};
 use crate::up_link_wait::{LinkServer, WireFailure};
 
 /// The shortest time between two `link-wait` calls. The server holds a call open for up to ten
@@ -208,10 +211,10 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
         let _ = write_started(output, &Started::Failed(failure.exit_code()));
         failure
     };
-    let installed = installed_home().map_err(|_| tell(&mut output, Failure::LocalState))?;
     if abort {
         // §7 "Re-joining" step 5: back to the set in force (no anchor for a device that never
         // had one). A device with no install has nothing to leave.
+        let installed = installed_home().map_err(|_| tell(&mut output, Failure::LocalState))?;
         if let Some(home) = &installed {
             abort_rejoin(home).map_err(|error| {
                 eprintln!("infraternal up: {error}");
@@ -220,6 +223,35 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
         }
         return write_started(&mut output, &Started::Aborted).map_err(|_| Failure::Failed);
     }
+    // A settle a crash or a failed undo left behind is reconciled before anything else, so a
+    // half-finished install is never taken for a joined device and `--start-over` never
+    // discards keys this could recover (Astra #901 r7; `up_link_helper::recover`).
+    let install = super::install::install_state(&machine.root, machine.owner).map_err(|error| {
+        eprintln!("infraternal up: {error}");
+        tell(&mut output, Failure::LocalState)
+    })?;
+    let recovered =
+        recover(Path::new(JOIN_DATA), Path::new(SERVICE_DATA), install).map_err(|error| {
+            eprintln!("infraternal up: {error}");
+            tell(&mut output, Failure::LocalState)
+        })?;
+    if recovered == Recovered::StartOver && !start_over {
+        let _ = write_started(&mut output, &Started::StartOver);
+        return Err(Failure::Link(crate::up_link::LinkRefusal::StartOver));
+    }
+    // An unfinished install is no installed device, whatever its folder holds: the fresh path
+    // runs, and the installer's rollback removes the half install before it begins again.
+    let installed = if install == InstallState::Unfinished {
+        if rejoin {
+            eprintln!(
+                "infraternal up: an earlier install of this device didn't finish. Run infraternal up without --rejoin to finish joining."
+            );
+            return Err(tell(&mut output, Failure::LocalState));
+        }
+        None
+    } else {
+        installed_home().map_err(|_| tell(&mut output, Failure::LocalState))?
+    };
     match installed {
         None => {
             super::install_preflight(machine).map_err(|failure| tell(&mut output, failure))?;

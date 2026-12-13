@@ -25,6 +25,13 @@
 //! the infraternal agent already sees its anchor. When activation fails, [`Settle::undo`]
 //! moves the folder back and takes back the pin, before the installer's rollback runs.
 //!
+//! **A settle survives a crash.** Before it pins, [`Settle::apply`] writes a marker,
+//! [`SETTLING`], into the pending join folder, which stays (holding only the marker) until the
+//! installer commits ([`Settle::finish`]) or the undo has put everything back. Power lost in
+//! between, or an undo that failed, leaves the marker, and the next `up` reconciles it before
+//! it decides anything else ([`recover`], Astra #901 r7): it never mistakes a half-finished
+//! install for a joined device, and never makes fresh keys while the approved record is live.
+//!
 //! **An installed host** re-joins (§7 "Re-joining", §9): the helper enters the durable
 //! re-joining state through the running agent's `roster.rejoin.enter` (written to disk first),
 //! so no roster sync writes while it pins; after the pin it asks the agent to `reload`.
@@ -47,6 +54,12 @@ use zeroize::Zeroizing;
 
 /// The pending join of a fresh host, before the installer makes the agent's folder.
 pub(super) const JOIN_DATA: &str = "/var/lib/infraternal/join";
+
+/// The settle marker in the pending join folder: written before [`Settle::apply`] pins, and
+/// removed only once the install committed or the undo put everything back. It holds the
+/// settled offer's digest ([`HostOffer::digest`]), so recovery takes back only the identity
+/// this settle bound.
+pub(super) const SETTLING: &str = "settling";
 
 /// The first frame `up` sends: link mode, with a flags byte and the host's name.
 pub(super) const START: [u8; 4] = *b"UPL1";
@@ -427,10 +440,11 @@ pub(super) fn serve(
                     .accepted
                     .take()
                     .ok_or_else(|| invalid("nothing accepted"))?;
+                let offer = holder.offer().digest();
                 return Ok(if tag == PIN {
                     Served::Pin(accepted)
                 } else {
-                    Served::Install(payload, Settle::new(holder.home, accepted))
+                    Served::Install(payload, Settle::new(holder.home, accepted, offer))
                 });
             }
             _ => return Err(invalid("unexpected frame")),
@@ -453,11 +467,27 @@ pub(super) struct Settle {
     join: IdentityHome,
     /// The accepted roster.
     accepted: Accepted,
+    /// The digest of the offer the approver accepted: what the [`SETTLING`] marker records.
+    offer: [u8; 32],
     /// Where the enrolment the fresh mesh key is bound to comes from, read from the agent's
     /// folder after the install enrolled ([`crate::remote::local_mesh_enrolment`]; tests put
     /// in their own).
     #[cfg(feature = "plugin-mesh")]
     enrolment: EnrolmentSource,
+    /// Tests only: make [`Settle::undo`] fail at one step, as a full disk or a dying device
+    /// would.
+    #[cfg(test)]
+    fail_undo: Option<UndoStep>,
+}
+
+/// Where a test makes [`Settle::undo`] fail.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UndoStep {
+    /// Before anything moved: the identity stays in the agent's folder.
+    Reset,
+    /// After the identity moved back, before the pin is taken back.
+    Unpin,
 }
 
 /// Reads the mesh enrolment from the agent's folder (see [`Settle`]).
@@ -465,15 +495,34 @@ pub(super) struct Settle {
 pub(super) type EnrolmentSource = fn(&Path) -> io::Result<infraternal_plugin_mesh::node::Enrolment>;
 
 impl Settle {
-    /// A settle for `accepted` in the pending join `join`, reading the agent's enrolment the
-    /// production way.
-    pub(super) const fn new(join: IdentityHome, accepted: Accepted) -> Self {
+    /// A settle for `accepted` in the pending join `join`, whose accepted offer has the
+    /// digest `offer`, reading the agent's enrolment the production way.
+    pub(super) const fn new(join: IdentityHome, accepted: Accepted, offer: [u8; 32]) -> Self {
         Self {
             join,
             accepted,
+            offer,
             #[cfg(feature = "plugin-mesh")]
             enrolment: crate::remote::local_mesh_enrolment,
+            #[cfg(test)]
+            fail_undo: None,
         }
+    }
+
+    /// The same settle, whose [`Self::undo`] fails at `step`.
+    #[cfg(test)]
+    pub(super) const fn failing_undo_at(mut self, step: UndoStep) -> Self {
+        self.fail_undo = Some(step);
+        self
+    }
+
+    /// Whether a test asked [`Self::undo`] to fail at `step`.
+    #[cfg(test)]
+    fn undo_fails_at(&self, step: UndoStep) -> io::Result<()> {
+        if self.fail_undo == Some(step) {
+            return Err(io::Error::other("the test stopped the undo here"));
+        }
+        Ok(())
     }
 
     /// The same settle with another enrolment source; tests have no enrolled identity.
@@ -523,15 +572,32 @@ impl Settle {
         self.join.installation
     }
 
+    /// Write the [`SETTLING`] marker, durably, before anything of the settle happens.
+    fn mark(&self) -> io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut marker = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(self.join.data.join(SETTLING))?;
+        marker.write_all(&self.offer)?;
+        marker.sync_all()?;
+        std::fs::File::open(&self.join.data)?.sync_all()
+    }
+
     /// Pin the accepted roster into the pending join, then move its `node-identity` folder into
-    /// the agent's folder `agent` with one `rename(2)`, and remove the now empty pending folder.
-    /// Runs after the enrollment and before the service first starts, so the infraternal
-    /// agent's first start already sees its anchor. A host whose agent folder already has a
+    /// the agent's folder `agent` with one `rename(2)`. The pending folder stays, holding only
+    /// the [`SETTLING`] marker written first, until [`Self::finish`] or [`Self::undo`]. Runs
+    /// after the enrollment and before the service first starts, so the infraternal agent's
+    /// first start already sees its anchor. A host whose agent folder already has a
     /// `node-identity` is refused: that folder is never replaced.
     ///
     /// # Errors
     /// The pin is refused, the agent folder already has an identity, or a filesystem error.
     pub(super) fn apply(&self, agent: &Path) -> io::Result<()> {
+        self.mark()?;
         host_roster::pin_link_join(&self.join, &self.accepted)?;
         if let Err(error) = self.bind_mesh_key(agent) {
             // Nothing moved yet: take the pin back so the pending join is as it was.
@@ -548,11 +614,17 @@ impl Settle {
         }
         std::fs::rename(&from, &to)?;
         std::fs::File::open(agent)?.sync_all()?;
-        std::fs::remove_dir(&self.join.data)?;
-        if let Some(parent) = self.join.data.parent() {
-            std::fs::File::open(parent)?.sync_all()?;
-        }
-        Ok(())
+        std::fs::File::open(&self.join.data)?.sync_all()
+    }
+
+    /// After the installer committed: remove the pending join folder, the marker in it, so
+    /// nothing is left to recover.
+    ///
+    /// # Errors
+    /// A filesystem error; the next `up` then finds the marker beside a committed install and
+    /// removes it ([`recover`]).
+    pub(super) fn finish(&self) -> io::Result<()> {
+        remove_join_folder(&self.join.data)
     }
 
     /// After a failed activation, before the installer's rollback removes the agent's folder:
@@ -571,6 +643,8 @@ impl Settle {
         let from = agent.join(IDENTITY_FOLDER);
         let to = self.join.data.join(IDENTITY_FOLDER);
         let present = std::fs::symlink_metadata(&from).is_ok();
+        #[cfg(test)]
+        self.undo_fails_at(UndoStep::Reset)?;
         let undone = if present {
             self.reset_mesh_key(agent, &from)?
         } else {
@@ -581,7 +655,12 @@ impl Settle {
             std::fs::rename(&from, &to)?;
             std::fs::File::open(&self.join.data)?.sync_all()?;
         }
+        #[cfg(test)]
+        self.undo_fails_at(UndoStep::Unpin)?;
         host_roster::unpin_link_join(&self.join)?;
+        // Everything is back: the marker goes last, so a crash before here leaves it for
+        // [`recover`].
+        unmark(&self.join.data)?;
         Ok(undone)
     }
 
@@ -648,6 +727,11 @@ pub(super) fn activate_settled(
     };
     let started = settle.apply(agent).and_then(|()| activate());
     let Err(failed) = started else {
+        // The install committed. A marker left by a failure here is removed by the next
+        // `up` (`recover`, the committed case), so the join still counts as done.
+        if let Err(error) = settle.finish() {
+            eprintln!("infraternal up: the finished join left its pending folder: {error}");
+        }
         return Ok(());
     };
     match settle.undo(agent) {
@@ -659,9 +743,12 @@ pub(super) fn activate_settled(
                 START_OVER_TEXT,
             ))
         }
+        // The marker stays: the next `up` checks what is left before anything else and
+        // either recovers the join or asks to start over (`recover`), never making fresh keys
+        // while the approved record is live.
         Err(error) => {
             eprintln!(
-                "infraternal up could not keep this device's join key for the next try: {error}"
+                "infraternal up could not put this device's join back: {error}. The next infraternal up checks it first."
             );
             Err(failed)
         }
@@ -689,11 +776,33 @@ pub(super) fn start_over(join: &Path) -> io::Result<()> {
             infraternal_plugin_mesh::node::Node::start_over(&mesh)?;
         }
     }
+    remove_join_folder(join)
+}
+
+/// Remove the pending join folder `join` and everything in it, then make the removal durable.
+///
+/// # Errors
+/// A filesystem error.
+fn remove_join_folder(join: &Path) -> io::Result<()> {
     std::fs::remove_dir_all(join)?;
     if let Some(parent) = join.parent() {
         std::fs::File::open(parent)?.sync_all()?;
     }
     Ok(())
+}
+
+/// Remove the [`SETTLING`] marker from the pending join `join`, durably. Already gone counts
+/// as done, so a repeated undo or recovery lands in the same place.
+///
+/// # Errors
+/// A filesystem error.
+fn unmark(join: &Path) -> io::Result<()> {
+    match std::fs::remove_file(join.join(SETTLING)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    std::fs::File::open(join)?.sync_all()
 }
 
 /// The identity folder inside a data folder; the infraternal agent keeps its key, anchor,
@@ -767,6 +876,13 @@ pub(super) fn fresh_holder(
 ) -> io::Result<Holder> {
     if start_over_first {
         start_over(join)?;
+    }
+    // A settle left unreconciled is [`recover`]'s, which runs first; never offer over it.
+    if std::fs::symlink_metadata(join.join(SETTLING)).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the pending join has an unfinished settle",
+        ));
     }
     let home = join_home(join)?;
     if host_roster::holds_anchor(&home)? {
@@ -911,6 +1027,11 @@ where
 }
 
 /// The pipe protocol and the pending join folder against a real roster and scratch folders.
+/// What the next `up` does with a settle a crash or a failed undo left behind.
+#[path = "up_link_recover.rs"]
+mod recover_settle;
+pub(super) use recover_settle::{InstallState, Recovered, recover};
+
 #[cfg(test)]
 #[path = "up_link_helper_tests.rs"]
 mod tests;

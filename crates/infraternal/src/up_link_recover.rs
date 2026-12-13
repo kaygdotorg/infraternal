@@ -1,0 +1,228 @@
+//! What the next `up` does with a join settle that a crash or a failed undo left behind
+//! (#801 L1, Astra #901 r7 F1 and F2; the boundary agreed with JU5 on #801).
+//!
+//! [`Settle::apply`](super::Settle::apply) writes the [`SETTLING`] marker into the pending
+//! join folder before it pins, and only a committed install ([`Settle::finish`](super::Settle::finish))
+//! or a complete undo removes it. So a marker on disk means a settle stopped part-way: power
+//! was lost between the move into the agent's folder and the installer's commit, or the undo
+//! after a failed first start could not finish. The root helper calls [`recover`] before it
+//! decides anything else (an installed device's re-join, a fresh join, `--start-over`), so a
+//! half-finished install is never taken for a joined device, and fresh keys are never made
+//! while the approved record may be live.
+//!
+//! The marker holds the digest of the offer the approver accepted. Recovery takes back an
+//! identity only when its offer still has that digest: the same installation ID, identity key
+//! and `WireGuard` key. What it finds, and what it does:
+//!
+//! - **The install committed.** The crash came after the commit: the device is installed. The
+//!   pending folder (only the marker) goes.
+//! - **The install is unfinished** (records, no commit). The settle is undone the way
+//!   [`Settle::undo`](super::Settle::undo) does it, without the accepted roster in memory:
+//!   reset the mesh folder where the identity is, move the identity back into the pending
+//!   join, take back the pin, remove the marker. The installer's own rollback then removes the
+//!   half install, and the next approval is anchor-only with the same keys.
+//! - **No unfinished install, the identity in the pending join.** An undo moved it back and
+//!   stopped before the end: take back the pin (again, harmlessly), remove the marker.
+//! - **The identity is in neither place, or in the agent's folder of no unfinished install, or
+//!   it does not match the marker.** The approved keys are gone: the device starts over, after
+//!   its record is removed in Devices. The marker stays until `--start-over` removes the
+//!   pending join.
+//! - **An identity in both places.** Nothing can tell which is the device's: `up` stops and
+//!   names both folders, and changes nothing.
+//!
+//! The tests are with the helper's (`up_link_helper_tests.rs`), whose fixtures make real
+//! settles.
+
+use std::io;
+use std::path::Path;
+
+use infraternal_agent::browser_peers::IdentityHome;
+use infraternal_agent::host_roster;
+
+use super::{IDENTITY_FOLDER, SETTLING, open_join_folder, remove_join_folder, unmark};
+
+/// The state of the install a marker's settle belonged to, read from the installer's journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstallState {
+    /// No install records: nothing was installed, or an earlier rollback finished.
+    Absent,
+    /// Records without a commit: an install that stopped before its commit.
+    Unfinished,
+    /// A committed install.
+    Committed,
+}
+
+/// What [`recover`] left, for the helper's next decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Recovered {
+    /// No marker: nothing to recover.
+    Nothing,
+    /// The marker's install had committed; the device is installed.
+    Installed,
+    /// The settle was taken back: the pending join holds the approved identity, unpinned.
+    Fresh,
+    /// The approved keys cannot be kept or found: the device starts over.
+    StartOver,
+}
+
+/// Reconcile a settle left in the pending join `join` with the agent's folder `agent`, for an
+/// install in `install`; see the module docs.
+///
+/// # Errors
+/// An identity in both folders (the error names them), a pending folder that breaks a rule,
+/// or a filesystem error. The marker then stays for the next run.
+pub(crate) fn recover(join: &Path, agent: &Path, install: InstallState) -> io::Result<Recovered> {
+    recover_with(
+        join,
+        agent,
+        install,
+        #[cfg(feature = "plugin-mesh")]
+        crate::remote::local_mesh_enrolment,
+    )
+}
+
+/// [`recover`] reading the install's mesh enrolment through `enrolment` (tests pass their
+/// own).
+pub(super) fn recover_with(
+    join: &Path,
+    agent: &Path,
+    install: InstallState,
+    #[cfg(feature = "plugin-mesh")] enrolment: super::EnrolmentSource,
+) -> io::Result<Recovered> {
+    let marker = join.join(SETTLING);
+    match std::fs::symlink_metadata(&marker) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Recovered::Nothing),
+        Err(error) => return Err(error),
+    }
+    open_join_folder(join)?;
+    if install == InstallState::Committed {
+        remove_join_folder(join)?;
+        return Ok(Recovered::Installed);
+    }
+    let Some(settled) = read_marker(&marker) else {
+        return Ok(Recovered::StartOver);
+    };
+    let in_agent = present(&agent.join(IDENTITY_FOLDER))?;
+    let in_join = present(&join.join(IDENTITY_FOLDER))?;
+    match (in_agent, in_join) {
+        (true, true) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "this device's identity is in both {} and {}, so up can't tell which one joined. Nothing was changed; report this before you run infraternal up again",
+                agent.display(),
+                join.display()
+            ),
+        )),
+        (true, false) if install == InstallState::Unfinished => take_back(
+            agent,
+            join,
+            settled,
+            #[cfg(feature = "plugin-mesh")]
+            Some((agent, enrolment)),
+        ),
+        // The identity went with a finished rollback, or sits in an agent folder that no
+        // install of ours owns: the approved keys are not ours to recover.
+        (_, false) => Ok(Recovered::StartOver),
+        (false, true) => take_back(
+            join,
+            join,
+            settled,
+            #[cfg(feature = "plugin-mesh")]
+            (install == InstallState::Unfinished).then_some((agent, enrolment)),
+        ),
+    }
+}
+
+/// The offer digest a marker holds, or `None` when it cannot be read as one.
+fn read_marker(marker: &Path) -> Option<[u8; 32]> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(marker)
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.take(33).read_to_end(&mut bytes).ok()?;
+    bytes.try_into().ok()
+}
+
+/// Whether `path` exists, not following a final link.
+fn present(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Take back the settle whose identity lies in `data`'s identity folder, into the pending
+/// join `join`. With `reset` (an unfinished install: its agent folder and the enrolment
+/// reader), the mesh folder is reset to its key first, as the undo does; without it the undo
+/// already did that, and the mesh folder must be ready for the next offer as it is.
+fn take_back(
+    data: &Path,
+    join: &Path,
+    settled: [u8; 32],
+    #[cfg(feature = "plugin-mesh")] reset: Option<(&Path, super::EnrolmentSource)>,
+) -> io::Result<Recovered> {
+    let Some(installation) = infraternal_agent::browser_peers::stored_installation(data)? else {
+        return Ok(Recovered::StartOver);
+    };
+    let home = IdentityHome {
+        data: data.to_owned(),
+        installation,
+    };
+    // The offer's name is in no roster record and not in the digest.
+    let Ok(offer) = host_roster::own_offer(&home, "device".to_owned()) else {
+        return Ok(Recovered::StartOver);
+    };
+    if offer.digest() != settled {
+        return Ok(Recovered::StartOver);
+    }
+    #[cfg(feature = "plugin-mesh")]
+    let outcome = mesh_back(data, offer.wireguard_key, reset)?;
+    #[cfg(not(feature = "plugin-mesh"))]
+    let outcome = Recovered::Fresh;
+    if data != join {
+        std::fs::rename(data.join(IDENTITY_FOLDER), join.join(IDENTITY_FOLDER))?;
+        std::fs::File::open(join)?.sync_all()?;
+    }
+    host_roster::unpin_link_join(&IdentityHome {
+        data: join.to_owned(),
+        installation,
+    })?;
+    unmark(join)?;
+    Ok(outcome)
+}
+
+/// The mesh half of [`take_back`], in `data`'s identity folder before any move: with `reset`,
+/// `Node::reset_to_fresh_key` against the install's enrolment and the key the matched offer
+/// names; without it, `Node::check_join_folder`. A link the failed start made means
+/// [`Recovered::StartOver`], and the identity still moves back, as in the undo.
+#[cfg(feature = "plugin-mesh")]
+fn mesh_back(
+    data: &Path,
+    named: Option<[u8; 32]>,
+    reset: Option<(&Path, super::EnrolmentSource)>,
+) -> io::Result<Recovered> {
+    use infraternal_plugin_mesh::node::{Node, needs_start_over};
+
+    let mesh = data.join(IDENTITY_FOLDER).join(super::MESH_FOLDER);
+    if !present(&mesh)? {
+        return Ok(Recovered::Fresh);
+    }
+    let done = match (reset, named) {
+        (Some((agent, enrolment)), Some(named)) => {
+            Node::reset_to_fresh_key(&mesh, &enrolment(agent)?, named)
+        }
+        (Some(_), None) => Node::unbind_fresh_key(&mesh),
+        (None, _) => Node::check_join_folder(&mesh),
+    };
+    match done {
+        Ok(()) => Ok(Recovered::Fresh),
+        Err(error) if needs_start_over(&error) => Ok(Recovered::StartOver),
+        Err(error) => Err(error),
+    }
+}

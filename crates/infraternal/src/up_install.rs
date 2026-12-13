@@ -76,6 +76,27 @@ pub(super) fn has_install_records(root: &Path) -> io::Result<bool> {
         .is_some_and(|metadata| metadata.is_file() && metadata.len() > 0))
 }
 
+/// The state of the install under `root` as a join settle's recovery needs it (#801 L1,
+/// `up_link_helper::recover`): committed, unfinished (records without a commit, which the
+/// next install's rollback removes), or absent. Only root can read the records.
+///
+/// # Errors
+/// The journal cannot be read or is malformed.
+pub(super) fn install_state(
+    root: &Path,
+    owner: u32,
+) -> io::Result<crate::up_link_helper::InstallState> {
+    use crate::up_link_helper::InstallState;
+    let recovery = journal::inspect(root, owner)?;
+    Ok(if recovery.committed {
+        InstallState::Committed
+    } else if recovery.registered || !recovery.created.is_empty() || !recovery.replaced.is_empty() {
+        InstallState::Unfinished
+    } else {
+        InstallState::Absent
+    })
+}
+
 /// Leave the install under the private `root` as an abrupt stop before its commit does.
 #[cfg(test)]
 pub(super) fn cut_off_before_commit(root: &Path) {
