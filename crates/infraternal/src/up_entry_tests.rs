@@ -861,9 +861,10 @@ fn uninstall_then_up_joins_again_as_a_new_device() {
 }
 
 /// `uninstall --system` removes from the pending join only what it proves is this install's
-/// (#801 L1): the settle marker, when its digest is the agent's identity's. A private folder
-/// of someone else's and the identity of another pending join are left, and the uninstall says
-/// so; a marker for another identity stops the uninstall before anything changes.
+/// (#801 L1): the settle marker, when its installation ID (or, in an older build's marker, its
+/// digest) is the agent's identity's, also after the device rotated its keys. A private folder
+/// of someone else's, the identity of another pending join and a marker it can't prove are
+/// left, and the uninstall names them; a marker never stops the uninstall.
 #[test]
 fn uninstall_leaves_pending_join_contents_it_cannot_prove() {
     let owner = nix::unistd::geteuid().as_raw();
@@ -920,31 +921,56 @@ fn uninstall_leaves_pending_join_contents_it_cannot_prove() {
     assert_eq!(again.installation_id.0, pending.installation_id.0);
     assert_eq!(again.identity_key, pending.identity_key);
 
-    // A marker for another identity: the uninstall can't tell whose it is and changes nothing.
+    // A marker for another identity: the uninstall can't tell whose it is, so it leaves the
+    // marker, names it, and removes the install all the same.
     let machine = Substitute::new(true);
     let host = uuid::Uuid::new_v4();
     committed_with_leftover_join(&machine.0, host);
     let join = machine.0.join("var/lib/infraternal/join");
     crate::up_link_helper::write_marker(&join, &[7; 32]);
-    let refused =
-        super::install::uninstall::tests::uninstall_system(&machine.0, owner, host).unwrap_err();
-    assert!(
-        refused
-            .to_string()
-            .contains("doesn't match this install's identity"),
-        "{refused}"
-    );
-    assert!(
-        machine
-            .0
-            .join("var/lib/infraternal/agent/node-identity")
-            .is_dir()
-    );
-    assert!(join.join("settling").exists());
-    // Once the person moved that marker away, the same uninstall goes through.
-    fs::rename(join.join("settling"), machine.0.join("settling-kept")).unwrap();
-    super::install::uninstall::tests::uninstall_system(&machine.0, owner, host).unwrap();
+    let left = super::install::uninstall::tests::uninstall_system(&machine.0, owner, host).unwrap();
     assert!(!machine.0.join("var/lib/infraternal/agent").exists());
+    assert_eq!(fs::read(join.join("settling")).unwrap(), [7; 32]);
+    assert!(
+        left.iter().any(|line| line
+            == &format!(
+                "Left {} because up can't tell it is this install's join marker.",
+                join.join("settling").display()
+            )),
+        "{left:?}"
+    );
+
+    // The device rotated its keys since it settled: the marker's digest is stale, but its
+    // installation ID, which rotation never changes, is the identity's. Proven, removed.
+    let machine = Substitute::new(true);
+    let host = uuid::Uuid::new_v4();
+    let settled = committed_with_leftover_join(&machine.0, host);
+    let join = machine.0.join("var/lib/infraternal/join");
+    crate::up_link_helper::write_marker(
+        &join,
+        &[[7; 32].as_slice(), settled.installation_id.0.as_slice()].concat(),
+    );
+    let left = super::install::uninstall::tests::uninstall_system(&machine.0, owner, host).unwrap();
+    assert!(!join.join("settling").exists(), "{left:?}");
+    assert!(
+        !left.iter().any(|line| line.contains("join marker")),
+        "{left:?}"
+    );
+    // A marker naming another installation stays.
+    let machine = Substitute::new(true);
+    let host = uuid::Uuid::new_v4();
+    committed_with_leftover_join(&machine.0, host);
+    let join = machine.0.join("var/lib/infraternal/join");
+    crate::up_link_helper::write_marker(
+        &join,
+        &[
+            [7; 32].as_slice(),
+            uuid::Uuid::new_v4().as_bytes().as_slice(),
+        ]
+        .concat(),
+    );
+    super::install::uninstall::tests::uninstall_system(&machine.0, owner, host).unwrap();
+    assert!(join.join("settling").exists());
 }
 
 /// How a join can be cut off after the roster commit landed, before anything finished

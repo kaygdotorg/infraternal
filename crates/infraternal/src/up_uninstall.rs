@@ -254,14 +254,14 @@ pub(super) fn remove_at(
         infraternal_plugin_api::uninstall_state::check_destination(&data, &backup, owner)?;
     }
     // Whether the pending join's marker is this install's, proven against the identity in the
-    // agent's folder while that folder is still there. A marker that can't be proven stops
-    // the uninstall here, with nothing changed.
-    let marker_proven = match join_lock {
+    // agent's folder while that folder is still there. A marker never stops the uninstall: one
+    // that can't be proven is left in place and named.
+    let marker = match join_lock {
         Some(_) => {
             check_ancestors(root, &join, owner)?;
             crate::up_link_helper::proven_settle_marker(&join, &data)?
         }
-        None => false,
+        None => crate::up_link_helper::MarkerProof::Absent,
     };
     journal.ensure_removal(expected, &state, keep)?;
     // Clear the pending join first, before the agent's folder is kept aside or removed: a
@@ -269,7 +269,10 @@ pub(super) fn remove_at(
     // prove again; one before it finds the folder the proof reads as it was. Only what is
     // proven to be this install's goes (`clear_pending_join`).
     let cleared = match join_lock {
-        Some(_) => crate::up_link_helper::clear_pending_join(&join, marker_proven)?,
+        Some(_) => crate::up_link_helper::clear_pending_join(
+            &join,
+            marker == crate::up_link_helper::MarkerProof::Proven,
+        )?,
         None => crate::up_link_helper::Cleared::Nothing,
     };
     if keep {
@@ -305,6 +308,12 @@ pub(super) fn remove_at(
         remove_entry(root, owner, entry, &mut left)?;
     }
     manager(&["daemon-reload"])?;
+    if marker == crate::up_link_helper::MarkerProof::Unproven {
+        left.push(format!(
+            "Left {} because up can't tell it is this install's join marker.",
+            join.join(crate::up_link_helper::SETTLING).display()
+        ));
+    }
     match cleared {
         crate::up_link_helper::Cleared::KeptRetired => left.push(format!(
             "Left {} because it keeps folders an earlier up set aside.",

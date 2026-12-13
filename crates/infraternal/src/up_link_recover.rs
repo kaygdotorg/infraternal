@@ -176,39 +176,56 @@ pub(super) fn recover_with(
     }
 }
 
+/// What `uninstall --system` found of a [`SETTLING`] marker in the pending join
+/// ([`proven_settle_marker`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarkerProof {
+    /// No marker.
+    Absent,
+    /// A marker this install's settle wrote: uninstall removes it.
+    Proven,
+    /// A marker up can't show is this install's: uninstall leaves it and names it.
+    Unproven,
+}
+
 /// For `uninstall --system` of a committed install (#801 L1): whether the pending join
-/// `join` holds a [`SETTLING`] marker this install's settle wrote, proven by its digest being
-/// that of the identity in the agent's folder `agent`. `false` when there is no marker. A
-/// marker that is there but can't be proven (another identity's digest, contents that are no
-/// digest, no identity in `agent`, a file the marker rules refuse) is an error: uninstall
-/// can't tell whose settle it is, so it changes nothing.
+/// `join` holds a [`SETTLING`] marker this install's settle wrote. It is proven when its
+/// installation ID is the one of the identity in the agent's folder `agent` (key rotation
+/// changes the keys, never that ID; `host_rotation` binds its journal to the same ID), or,
+/// for a marker an older build wrote with the digest alone, when its digest is that
+/// identity's settle digest.
+///
+/// A marker never stops the uninstall: one that is there but can't be proven (another
+/// identity's, contents that are neither form, no identity in `agent`, a file the marker rules
+/// refuse, one that can't be read) is [`MarkerProof::Unproven`], left in place and named.
 ///
 /// The caller holds the pending join's lock, and asks before anything is removed: the agent's
 /// folder, which the proof reads, may be moved or removed later in the same uninstall.
 ///
 /// # Errors
-/// The marker isn't proven to be this install's, or a filesystem error.
-pub(crate) fn proven_settle_marker(join: &Path, agent: &Path) -> io::Result<bool> {
+/// Never for the marker itself; only when it can't be told whether there is one.
+pub(crate) fn proven_settle_marker(join: &Path, agent: &Path) -> io::Result<MarkerProof> {
     let marker = join.join(SETTLING);
     match std::fs::symlink_metadata(&marker) {
         Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(MarkerProof::Absent),
         Err(error) => return Err(error),
     }
-    open_join_folder(join)?;
-    let recorded = read_marker(&marker)?;
-    if recorded.is_some() && recorded == identity_digest(agent)? {
-        return Ok(true);
-    }
-    Err(io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        format!(
-            "{} holds a join marker that doesn't match this install's identity, so uninstall can't tell whose join it is. Nothing was changed. To keep that folder and go on, move it aside as root (sudo mv -T {} {}-kept), then run this again.",
-            join.display(),
-            join.display(),
-            join.display()
-        ),
-    ))
+    let proven = || -> io::Result<bool> {
+        let contents = marker_contents(&marker)?;
+        if let Some(installation) = marker_installation(&contents) {
+            return Ok(
+                infraternal_agent::browser_peers::stored_installation(agent)? == Some(installation),
+            );
+        }
+        let recorded = marker_digest(&contents);
+        Ok(recorded.is_some() && recorded == identity_digest(agent)?)
+    };
+    Ok(if matches!(proven(), Ok(true)) {
+        MarkerProof::Proven
+    } else {
+        MarkerProof::Unproven
+    })
 }
 
 /// The offer digest a marker holds, or `None` when its contents are not one digest.
@@ -216,13 +233,24 @@ pub(crate) fn proven_settle_marker(join: &Path, agent: &Path) -> io::Result<bool
 /// Only a marker [`Settle::mark`](super::Settle::mark) could have written is read (#901):
 /// a regular file of this user's, mode 0600, with one link, opened without
 /// following a link and without blocking, so a FIFO or device at its name is refused at once
-/// instead of hanging recovery. Contents that are not 32 bytes are a bad digest (`None`, the
-/// join starts over); a marker that breaks a rule or cannot be read is an error, which keeps
+/// instead of hanging recovery. Contents that are neither the digest alone (32 bytes, an older
+/// build's) nor the digest and the installation ID (48 bytes, [`SETTLING`]) are a bad digest
+/// (`None`, the join starts over); a marker that breaks a rule or cannot be read is an error, which keeps
 /// the marker and changes nothing. The two are never confused.
 ///
 /// # Errors
 /// The marker is not such a file, or a filesystem error.
 fn read_marker(marker: &Path) -> io::Result<Option<[u8; 32]>> {
+    Ok(marker_digest(&marker_contents(marker)?))
+}
+
+/// The bytes of the marker at `marker`, read under [`read_marker`]'s rules: at most 49, one
+/// more than the longest marker ([`MARKER_BYTES`]), so contents too long show as such without
+/// reading them all.
+///
+/// # Errors
+/// The marker is not such a file, or a filesystem error.
+fn marker_contents(marker: &Path) -> io::Result<Vec<u8>> {
     use std::io::Read as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     let file = std::fs::OpenOptions::new()
@@ -244,8 +272,29 @@ fn read_marker(marker: &Path) -> io::Result<Option<[u8; 32]>> {
         ));
     }
     let mut bytes = Vec::new();
-    file.take(33).read_to_end(&mut bytes)?;
-    Ok(bytes.try_into().ok())
+    file.take(49).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// The length of a marker this build writes: the settle digest, then the installation ID.
+const MARKER_BYTES: usize = 32 + 16;
+
+/// The settle digest in marker `contents`: its first 32 bytes when the contents are either
+/// form (the digest alone, or the digest and the installation ID), else `None`.
+fn marker_digest(contents: &[u8]) -> Option<[u8; 32]> {
+    match contents.len() {
+        32 | MARKER_BYTES => contents[..32].try_into().ok(),
+        _ => None,
+    }
+}
+
+/// The installation ID in marker `contents`, when they are this build's form.
+fn marker_installation(contents: &[u8]) -> Option<uuid::Uuid> {
+    if contents.len() == MARKER_BYTES {
+        uuid::Uuid::from_slice(&contents[32..]).ok()
+    } else {
+        None
+    }
 }
 
 /// Whether `path` exists, not following a final link.

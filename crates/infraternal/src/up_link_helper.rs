@@ -64,8 +64,11 @@ pub(super) const JOIN_DATA: &str = "/var/lib/infraternal/join";
 
 /// The settle marker in the pending join folder: written before [`Settle::apply`] pins, and
 /// removed only once the install committed or the undo put everything back. It holds the
-/// settled offer's [`settle_digest`], so recovery takes back only the identity this settle
-/// bound.
+/// settled offer's [`settle_digest`] (32 bytes), so recovery takes back only the identity this
+/// settle bound, then that identity's installation ID (16 bytes), which key rotation never
+/// changes: once the installed device rotated its keys, `uninstall --system` still shows the
+/// marker is this install's by the ID (`proven_settle_marker`). A marker an older build wrote
+/// holds the digest alone.
 pub(super) const SETTLING: &str = "settling";
 
 /// The device name every [`settle_digest`] is taken with. Recovery rebuilds the offer from
@@ -622,6 +625,7 @@ impl Settle {
             .custom_flags(nix::libc::O_NOFOLLOW)
             .open(self.join.data.join(SETTLING))?;
         marker.write_all(&self.offer)?;
+        marker.write_all(self.join.installation.as_bytes())?;
         marker.sync_all()?;
         std::fs::File::open(&self.join.data)?.sync_all()
     }
@@ -1330,8 +1334,8 @@ where
 /// What the next `up` does with a settle a crash or a failed undo left behind.
 #[path = "up_link_recover.rs"]
 mod recover_settle;
-pub(crate) use recover_settle::proven_settle_marker;
 pub(super) use recover_settle::{InstallState, Recovered, foreign_agent_folder, recover};
+pub(crate) use recover_settle::{MarkerProof, proven_settle_marker};
 
 /// The settle, the key holder and recovery, each on a private scratch root.
 #[cfg(test)]

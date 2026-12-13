@@ -812,10 +812,10 @@ async fn a_marker_is_rebuilt_from_the_identity_alone() {
     );
     settle.mark().unwrap();
     let rebuilt = host_roster::own_offer(&settle.join, "another-name".to_owned()).unwrap();
-    assert_eq!(
-        std::fs::read(join.join(SETTLING)).unwrap(),
-        settle_digest(&rebuilt).to_vec()
-    );
+    // The digest, then the installation ID, which key rotation never changes (#801 L1).
+    let marker = std::fs::read(join.join(SETTLING)).unwrap();
+    assert_eq!(marker[..32], settle_digest(&rebuilt));
+    assert_eq!(marker[32..], *settle.installation().as_bytes());
     assert_ne!(settle_digest(&offer), offer.digest());
 }
 
