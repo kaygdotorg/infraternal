@@ -918,7 +918,17 @@ pub(crate) const JOIN_LOCK: &str = ".infraternal-up.join-lock";
 #[derive(Debug)]
 pub(crate) struct JoinLock {
     /// The locked file; nothing is written to it.
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+impl Drop for JoinLock {
+    /// Unlock explicitly, not only by closing: a child another thread forks at this moment
+    /// holds a copy of the descriptor until its exec closes it (close-on-exec), and the lock
+    /// belongs to the open file both copies share, so closing ours alone would leave it held
+    /// for that while. The install journal's lock does the same.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 /// Take the pending join's lock under the namespace root `root` (`/` in production), waiting
@@ -974,7 +984,7 @@ pub(crate) fn lock_join(root: &Path) -> io::Result<JoinLock> {
     }
     // The name may have been replaced between the open and the lock.
     check(&file)?;
-    Ok(JoinLock { _file: file })
+    Ok(JoinLock { file })
 }
 
 /// Tests only: leave `contents` as the [`SETTLING`] marker in the pending join `join`, as
@@ -1070,6 +1080,7 @@ pub(super) fn join_home(join: &Path) -> io::Result<IdentityHome> {
 /// # Errors
 /// The folder or key breaks a rule, an anchor is there, the join must start over
 /// (`StartOverNeeded`), or the offer cannot be built.
+#[cfg(test)]
 pub(super) fn fresh_holder(
     join: &Path,
     name: String,
@@ -1078,13 +1089,16 @@ pub(super) fn fresh_holder(
     fresh_holder_checked(join, name, start_over_first, None)
 }
 
-/// [`fresh_holder`] for the link helper, under the pending join's lock (Astra #901 r12 P1-2).
+/// The fresh key holder (as the test-only `fresh_holder` makes it) for the link helper,
+/// under the pending join's lock (Astra #901 r12 P1-2).
 /// `recovered` is what [`recover`] found under the same lock. A start-over removes a marked
 /// pending join only when that recovery said the join must start over; a marker it did not
 /// see is checked again here and refused, never removed.
 ///
 /// # Errors
-/// [`fresh_holder`]'s, and a marker the locked recovery did not leave for a start-over.
+/// The folder or key breaks a rule, an anchor is there, the join must start over
+/// (`StartOverNeeded`), the offer cannot be built, or a marker the locked recovery did not
+/// leave for a start-over.
 pub(super) fn fresh_holder_locked(
     join: &Path,
     name: String,
@@ -1095,7 +1109,7 @@ pub(super) fn fresh_holder_locked(
     fresh_holder_checked(join, name, start_over_first, Some(recovered))
 }
 
-/// [`fresh_holder`] with the locked recovery's result, when there is one.
+/// The fresh key holder with the locked recovery's result, when there is one.
 fn fresh_holder_checked(
     join: &Path,
     name: String,

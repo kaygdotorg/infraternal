@@ -131,13 +131,13 @@ pub(super) fn recover_with(
         remove_join_folder(join)?;
         return Ok(Recovered::Installed);
     }
-    let marked = read_marker(&marker)?;
+    let recorded = read_marker(&marker)?;
     let in_agent = present(&agent.join(IDENTITY_FOLDER))?;
     let in_join = present(&join.join(IDENTITY_FOLDER))?;
     if in_agent && !in_join && install != InstallState::Unfinished {
         // No install of ours records this agent folder: only this settle's own identity
         // makes it ours to retire.
-        return match marked {
+        return match recorded {
             Some(settled) if identity_digest(agent)? == Some(settled) => Ok(Recovered::Orphaned),
             _ => Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -145,7 +145,7 @@ pub(super) fn recover_with(
             )),
         };
     }
-    let Some(settled) = marked else {
+    let Some(settled) = recorded else {
         return Ok(Recovered::StartOver);
     };
     match (in_agent, in_join) {

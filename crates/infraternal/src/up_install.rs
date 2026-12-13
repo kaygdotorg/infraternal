@@ -339,11 +339,11 @@ fn service_stopped(systemctl: &Path) -> io::Result<bool> {
 /// certificate fields are placeholders). Tests add the leftover settle marker themselves.
 #[cfg(test)]
 pub(super) fn committed_install(root: &Path, origin: Option<&str>) {
+    use std::os::unix::fs::OpenOptionsExt as _;
     committed_install_only(root);
     let Some(origin) = origin else {
         return;
     };
-    use std::os::unix::fs::OpenOptionsExt as _;
     let identity = serde_json::json!({
         "host_id": uuid::Uuid::new_v4(),
         "execution_uid": nix::unistd::geteuid().as_raw(),
@@ -2038,7 +2038,7 @@ mod tests {
         let unregistered: String = records
             .lines()
             .filter(|line| *line != "\"Registered\"")
-            .map(|line| format!("{line}\n"))
+            .flat_map(|line| [line, "\n"])
             .collect();
         assert_ne!(unregistered, records, "the fixture registered nothing");
         fs::write(&path, unregistered).unwrap();
