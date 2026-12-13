@@ -94,7 +94,19 @@ pub(super) fn create_private_mesh_folder(mesh_state: &Path) -> Result<(), Server
 /// # Errors
 /// `SocketActivation` when a passed socket is of the wrong type or on the wrong address or
 /// port: a broken socket unit fails the start, a missing one does not.
+///
+/// Without both `remote` and `mesh` there is no relay, so the body can only answer
+/// `Ok(None)`. The `Result` stays so the one caller reads the same in every feature set;
+/// the lint is expected only in those builds, because with the relay compiled in the
+/// `Err` path is real.
 #[cfg(target_os = "linux")]
+#[cfg_attr(
+    not(all(feature = "remote", feature = "mesh")),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "the relay path that can fail is compiled out; the caller keeps one signature"
+    )
+)]
 pub(super) fn relay_child_socket(
     inherited: &crate::InheritedListeners,
 ) -> Result<Option<std::os::fd::OwnedFd>, ServerError> {
