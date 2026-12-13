@@ -589,11 +589,22 @@ fn an_admin_never_adds_or_rekeys_a_persons_own_device() {
     let change = add_machine_change(&fx, &verifier.view(), &mine, &mine_secret);
     assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
 
-    // Once Mira is removed, her kept device moves to the removing admin (D531).
+    // Once Mira's account is removed, her kept device moves to the removing
+    // admin (D531). Her person key alone is not removed: that would leave the
+    // device under an account with no key.
+    assert!(matches!(
+        propose(
+            &verifier.view(),
+            Operation::RemovePerson(mira.account_id()),
+            &fx.admin,
+            None
+        ),
+        Err(RosterError::Refused(_))
+    ));
     let removed = plain_change(
         &fx,
         &verifier.view(),
-        Operation::RemovePerson(mira.account_id()),
+        Operation::RemoveAccount(mira.account_id()),
     );
     assert_eq!(verifier.offer(&removed).unwrap(), Offer::Applied);
     let (kept, kept_secret) = new_keys(&hosts[1]);

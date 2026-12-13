@@ -208,9 +208,9 @@ fn check_header_and_approver<'d>(
 /// the admin's key is trusted in its place.
 ///
 /// Everything else stays as it was:
-/// - Removal stays open to admins, because it only takes access away. A
-///   removed person's kept devices (D-M3) move to the removing admin's
-///   account (`give_kept_devices`, D531).
+/// - Removal stays open to admins, because it only takes access away. When
+///   another admin removes a whole account, its kept devices (D-M3) move to
+///   the removing admin's account (`give_kept_devices`, D531).
 /// - Tag and role changes stay admin-signed, a person's own devices included
 ///   (D524: the admin assigns roles on every device; the person does not
 ///   co-sign).
@@ -233,6 +233,18 @@ fn check_header_and_approver<'d>(
 ///   plant a key on a device-free admin account and act as it once that
 ///   account enrols or keeps a device (Astra review of #951 A4″, P1).
 ///
+/// Devices never lose their owner's keys (Astra review of #951 A4″, P1):
+/// - **Ownership moves only with the whole account.** Removing one key of an
+///   account (`RemovePerson`, `RemoveAdmin`) moves nothing, so an admin
+///   cannot take the devices of an account whose other key is still live.
+/// - **No removal leaves devices behind with no key.** A `RemovePerson` or
+///   `RemoveAdmin` that takes the last key of an account owning live devices
+///   is refused; the admin removes the whole account instead, which hands
+///   the devices to that admin (D531). An admin's own `RemoveAccount` is
+///   refused while the account owns devices, because there is no one else to
+///   hand them to. Otherwise the devices would sit under an account with no
+///   key, where any admin could re-key them.
+///
 /// The same holds between admins: a device whose owner account holds a live
 /// admin key is added or re-keyed only by an admin of that account. Without
 /// this, any admin could swap the key of a device another admin owns, a
@@ -248,9 +260,10 @@ fn check_header_and_approver<'d>(
 /// # Errors
 ///
 /// [`RosterError::Refused`] for an admin-approved add or key replacement of a
-/// device whose owner is another account with a live person or admin key, or
-/// an admin-approved person or admin key for another account that holds a
-/// person key, an admin key or owns a live device.
+/// device whose owner is another account with a live person or admin key; an
+/// admin-approved person or admin key for another account that holds a
+/// person key, an admin key or owns a live device; and a removal that would
+/// leave live devices under an account with no key.
 fn check_admin_scope(
     state: &RosterState,
     op: &Operation,
@@ -286,6 +299,38 @@ fn check_admin_scope(
             }
             return Ok(());
         }
+        Operation::RemoveAdmin(id) => {
+            let Some(account) = state.admin(id).map(|admin| admin.account_id) else {
+                // `check_operation` refuses an admin that is not live.
+                return Ok(());
+            };
+            let keeps_admin = state
+                .admins()
+                .any(|admin| admin.account_id == account && admin.admin_id != *id);
+            if !keeps_admin && state.person(&account).is_none() && owns_live_device(state, &account)
+            {
+                return Err(RosterError::Refused(
+                    "removing this key leaves its account's devices with no owner; remove the whole account instead",
+                ));
+            }
+            return Ok(());
+        }
+        Operation::RemovePerson(account) => {
+            if !has_admin_key(state, account) && owns_live_device(state, account) {
+                return Err(RosterError::Refused(
+                    "removing this key leaves its account's devices with no owner; remove the whole account instead",
+                ));
+            }
+            return Ok(());
+        }
+        Operation::RemoveAccount(account) => {
+            if account == admin_account && owns_live_device(state, account) {
+                return Err(RosterError::Refused(
+                    "an admin never removes their own account while it owns devices; remove or hand over the devices first",
+                ));
+            }
+            return Ok(());
+        }
         Operation::AddMachine(record) => record.owner,
         Operation::ReplaceMachineKey(MachineKeyReplacement {
             installation_id, ..
@@ -310,8 +355,8 @@ fn check_admin_scope(
 }
 
 /// Whether `account` owns a live device. A linear scan: person and admin
-/// additions are rare, and an owner index would grow every state copy and
-/// the browser verifier's WebAssembly.
+/// additions and removals are rare, and an owner index would grow every
+/// state copy and the browser verifier's WebAssembly.
 fn owns_live_device(state: &RosterState, account: &crate::ids::AccountId) -> bool {
     state.machines().any(|machine| machine.owner == *account)
 }
@@ -909,10 +954,9 @@ pub(crate) fn commit_change(state: &mut RosterState, delta: &Delta, digest: Dige
                 state.person_changes.insert(at, 0);
             }
         }
-        Operation::RemovePerson(account) => {
-            retire_person(state, account);
-            give_kept_devices(state, account, approving_account);
-        }
+        // A person key goes alone only while another key of the account
+        // stays (`check_admin_scope`), so the devices stay with the account.
+        Operation::RemovePerson(account) => retire_person(state, account),
         Operation::ReplaceMachineKey(replacement) => replace_machine_key(
             state,
             replacement.installation_id,
@@ -1057,16 +1101,20 @@ fn replace_machine_key(
 /// Move the live devices a removed account still owns to the account of the
 /// admin who approved the removal (D531, owner 2026-12-13, #951 A4″).
 ///
-/// When a person is removed and "Also remove their devices" is unticked, the
-/// devices stay (D-M3), and they need an owner who answers for them. kayg
+/// When an account is removed and "Also remove their devices" is unticked,
+/// the devices stay (D-M3), and they need an owner who answers for them. kayg
 /// chose the removing admin. The rejected options were leaving them frozen,
 /// and letting every admin open them. Moving the owner also means a re-added
 /// person starts with no devices, so a new person key never inherits the old
 /// one's (#976).
 ///
+/// Only `RemoveAccount` moves them. Removing one key of an account whose
+/// other key stays moves nothing, and removing its last key alone is refused
+/// (`check_admin_scope`, Astra review of #951 A4″).
+///
 /// Nothing moves when there is no approving admin, or when the admin removes
-/// their own account: the devices stay with that account. Retired devices
-/// keep the owner they had. Every verifier makes the same move from the same
+/// their own account (`check_admin_scope` refuses that while devices
+/// remain). Retired devices keep the owner they had. Every verifier makes the same move from the same
 /// signed change, so the result needs no new field in the roster.
 fn give_kept_devices(
     state: &mut RosterState,
