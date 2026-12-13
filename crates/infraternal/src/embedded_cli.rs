@@ -24,6 +24,14 @@ pub(crate) struct Options {
     /// The server host's installation ID, kept by the server beside that folder.
     #[arg(long, hide = true, requires = "identity_data")]
     pub(crate) installation: Option<uuid::Uuid>,
+    /// The relay's UDP socket the server handed this child (D436, #892 plan r8). The mesh
+    /// node runs its relay role on it instead of binding the relay's port itself.
+    #[arg(long, hide = true, requires = "fd")]
+    pub(crate) relay_fd: Option<i32>,
+    /// Refuse logins and shells as this process's own account. The unprivileged system
+    /// server passes it, because its child runs as the server's account (D422, D436, #892).
+    #[arg(long, hide = true, requires = "fd")]
+    pub(crate) refuse_own_account: bool,
 }
 
 /// The reduced command line of the trusted inherited-fd child, including its private Mesh path.
@@ -101,6 +109,17 @@ pub(crate) fn run_if_requested() -> Option<ExitCode> {
             eprintln!("infraternal agent mesh folder conflicts with an earlier one");
             return Some(ExitCode::FAILURE);
         }
+    }
+    if options.refuse_own_account {
+        infraternal_agent::logins::refuse_own_account();
+    }
+    // The relay socket is optional: a refused one leaves the relay off, never the agent.
+    if let Some(relay_fd) = options.relay_fd {
+        #[cfg(all(feature = "plugin-mesh", any(target_os = "linux", target_os = "macos")))]
+        if let Err(error) = infraternal_agent::adopt_relay_socket(relay_fd) {
+            eprintln!("infraternal agent: the relay socket from the server was refused: {error}");
+        }
+        let _ = relay_fd;
     }
     // The namespace matrix takes this inherited-fd path instead of the public parser.
     #[cfg(all(feature = "mesh-transport-proof", target_os = "linux"))]

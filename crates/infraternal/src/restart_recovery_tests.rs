@@ -218,7 +218,8 @@ fn verified_exec_and_late_refusal_preserve_listener_and_ca() {
         // Start the bounded recovery observation only after that work, while the
         // old listener is still live; the production shutdown bound is unchanged.
         std::fs::write(directory.join("ready"), std::process::id().to_string()).unwrap();
-        let outcome = replace(runtime, replacement, true);
+        // The fixture binds its own listener, so there are no socket-activated copies to pass.
+        let outcome = replace(runtime, replacement, Vec::new(), true);
         panic!("verified replacement or recovery returned: {outcome:?}");
     }
     for case in ["replacement", "late"] {

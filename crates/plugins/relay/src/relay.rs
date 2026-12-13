@@ -1061,10 +1061,28 @@ impl Shared {
 }
 
 /// The UDP socket under quinn; it answers probes and hides them from QUIC.
+///
+/// When the relay runs on a socket it was handed (`fenced`, [`Relay::start_on`]), the same
+/// kernel socket outlives this relay and the next relay reads it through its own clone
+/// (D436, #892 plan r10). Once the relay is stopping, a fenced socket neither reads nor
+/// writes: receives stay pending, so datagrams wait in the kernel queue for the next relay,
+/// and sends are dropped as if sent. From then on only one endpoint touches the kernel
+/// socket, even while this relay's driver still runs out its close.
 #[derive(Debug)]
 struct ProbeSocket {
     inner: Arc<dyn AsyncUdpSocket>,
     shared: Arc<Shared>,
+    /// Whether the kernel socket is shared with later relays, so stopping must fence it.
+    fenced: bool,
+}
+
+impl ProbeSocket {
+    /// Whether this socket must no longer touch the kernel socket: a shared socket under a
+    /// stopping relay. A socket the relay bound itself is never fenced, so its close frames
+    /// still go out as before.
+    fn retired(&self) -> bool {
+        self.fenced && self.shared.stopping.load(Ordering::Acquire)
+    }
 }
 
 impl AsyncUdpSocket for ProbeSocket {
@@ -1073,6 +1091,11 @@ impl AsyncUdpSocket for ProbeSocket {
     }
 
     fn try_send(&self, transmit: &udp::Transmit<'_>) -> io::Result<()> {
+        if self.retired() {
+            // Dropped as if sent: the next relay owns the socket now, and an error would only
+            // make this driver retry.
+            return Ok(());
+        }
         self.inner.try_send(transmit)
     }
 
@@ -1082,6 +1105,11 @@ impl AsyncUdpSocket for ProbeSocket {
         bufs: &mut [io::IoSliceMut<'_>],
         meta: &mut [udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
+        if self.retired() {
+            // Never read again: what arrives now belongs to the next relay on this socket.
+            // No waker is kept, so this driver is not woken for it either.
+            return Poll::Pending;
+        }
         let count = ready!(self.inner.poll_recv(cx, bufs, meta))?;
         for (meta, buf) in meta.iter_mut().zip(bufs.iter()).take(count) {
             // A probe never shares a 4-tuple with QUIC, so a coalesced
@@ -1091,8 +1119,9 @@ impl AsyncUdpSocket for ProbeSocket {
             }
             for segment in buf[..meta.len].chunks(probe::LEN) {
                 if let Some(reply) = self.shared.answer(segment, meta.addr) {
-                    // A full socket buffer drops the reply; the node retries.
-                    let _ = self.inner.try_send(&udp::Transmit {
+                    // A full socket buffer drops the reply; the node retries. The reply goes
+                    // through the fenced `try_send`, so a stopping relay sends none.
+                    let _ = self.try_send(&udp::Transmit {
                         destination: meta.addr,
                         ecn: None,
                         contents: &reply,
@@ -1142,7 +1171,8 @@ impl Relay {
         admission: Admission,
     ) -> io::Result<Self> {
         Self::start_reporting(
-            listen,
+            std::net::UdpSocket::bind(listen)?,
+            false,
             credentials,
             limits,
             admission,
@@ -1150,9 +1180,37 @@ impl Relay {
         )
     }
 
-    /// Start the relay with the process reporter shared by its listeners.
+    /// Start accepting authenticated hosts on `socket`, a UDP socket that is already bound
+    /// (D436, #892 plan r8).
+    ///
+    /// This is how a node without root serves the relay's low port: the service manager binds
+    /// it and the server hands the node a copy. Pass a fresh clone of that socket for each
+    /// relay (`try_clone`), never the copy itself, so the socket outlives every relay. Before
+    /// the next relay starts on another clone, call [`Relay::close_streams`] on this one: from
+    /// then on this relay neither reads nor writes the shared socket.
+    /// # Errors
+    /// Fails on an invalid identity or a socket the runtime cannot use.
+    pub fn start_on(
+        socket: std::net::UdpSocket,
+        credentials: tls::Credentials,
+        limits: Limits,
+        admission: Admission,
+    ) -> io::Result<Self> {
+        Self::start_reporting(
+            socket,
+            true,
+            credentials,
+            limits,
+            admission,
+            PROCESS_REPORTER.clone(),
+        )
+    }
+
+    /// Start the relay on `socket` with the process reporter shared by its listeners.
+    /// `fenced` says the socket is shared with later relays (see [`ProbeSocket`]).
     fn start_reporting(
-        listen: SocketAddr,
+        socket: std::net::UdpSocket,
+        fenced: bool,
         credentials: tls::Credentials,
         limits: Limits,
         admission: Admission,
@@ -1176,9 +1234,11 @@ impl Relay {
             stopping: AtomicBool::new(false),
         });
         let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+        // quinn's wrapper makes the socket non-blocking itself, which also covers a handed one.
         let socket = Arc::new(ProbeSocket {
-            inner: runtime.wrap_udp_socket(std::net::UdpSocket::bind(listen)?)?,
+            inner: runtime.wrap_udp_socket(socket)?,
             shared: shared.clone(),
+            fenced,
         });
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
@@ -1206,8 +1266,13 @@ impl Relay {
         self.shared.drop_tunnel_data.store(true, Ordering::Relaxed);
     }
 
-    /// Signal every stream to terminate when the relay role stops.
-    fn close_streams(&self) {
+    /// Mark the relay as stopping and end every stream connection. It never waits.
+    ///
+    /// Call it before a new relay starts on another clone of the same socket
+    /// ([`Relay::start_on`]): from this call on, this relay neither reads nor writes that
+    /// socket, so the two never share it, even while [`Relay::close`] is still running.
+    /// [`Relay::close`] and dropping the relay call it too.
+    pub fn close_streams(&self) {
         self.shared.stopping.store(true, Ordering::Release);
         for host in self.shared.read().hosts.values() {
             if let Some(stream) = &host.legs[1] {
@@ -2916,6 +2981,129 @@ mod browser_relay_tests {
                 .unwrap();
             assert_eq!(acceptor.stats().links, 0);
         }
+    }
+}
+
+/// Relays that take turns on one handed socket (D436, #892 plan r10): a stopping relay
+/// never touches the socket again, so the next one gets every datagram.
+#[cfg(all(test, feature = "test-support"))]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod shared_socket_tests {
+    use super::*;
+    use crate::testing::{Authority, Purpose};
+
+    /// The seed of the probe key both relays know, so either could answer a probe.
+    const SEED: u8 = 7;
+
+    /// Start a relay on a fresh clone of `master`, the way the node does for each role.
+    fn relay_on(master: &std::net::UdpSocket, ca: &mut Authority) -> Relay {
+        let relay = Relay::start_on(
+            master.try_clone().unwrap(),
+            ca.issue(Purpose::Relay("relay.mesh.test")),
+            Limits::default(),
+            Arc::new(|_| true),
+        )
+        .unwrap();
+        let key = probe::ProbeKey::from_material(&[SEED; 40]);
+        relay
+            .shared
+            .probes
+            .write()
+            .unwrap()
+            .insert(key.session(), key);
+        relay
+    }
+
+    /// Send `count` signed probes to `relay`, one at a time, and wait for each answer. Each
+    /// answer proves that some relay read the probe; the counters say which one.
+    async fn probe(client: &tokio::net::UdpSocket, relay: SocketAddr, count: usize) {
+        let key = probe::ProbeKey::from_material(&[SEED; 40]);
+        for _ in 0..count {
+            let transaction = probe::transaction().unwrap();
+            client
+                .send_to(&key.request(transaction), relay)
+                .await
+                .unwrap();
+            let mut reply = [0; probe::LEN];
+            let (length, from) =
+                tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut reply))
+                    .await
+                    .expect("a relay answers every probe")
+                    .unwrap();
+            assert_eq!(from, relay);
+            assert_eq!(
+                key.reply(&reply[..length]).map(|(answered, _)| answered),
+                Some(transaction)
+            );
+        }
+    }
+
+    /// A rebuild while the old relay's driver is still alive, both during its close and after
+    /// close returned (past the 1 s `wait_idle` cap): every probe reaches the new relay and
+    /// none the old one.
+    #[tokio::test]
+    async fn relay_fence_rebuild_delivers_every_datagram_to_the_new_relay() {
+        let mut ca = Authority::new();
+        let master = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = master.local_addr().unwrap();
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let old = relay_on(&master, &mut ca);
+        probe(&client, address, 1).await;
+        assert_eq!(
+            old.stats().probes_answered,
+            1,
+            "the first relay serves alone"
+        );
+
+        // The order `set_role` uses: fence, close in the background, start the next relay.
+        // The extra endpoint handle keeps the old driver running for as long as the test.
+        let old_endpoint = old.endpoint.clone();
+        let old_shared = old.shared.clone();
+        old.close_streams();
+        let closing = tokio::spawn(old.close());
+        let new = relay_on(&master, &mut ca);
+
+        probe(&client, address, 16).await;
+        closing.await.unwrap();
+        probe(&client, address, 16).await;
+
+        assert_eq!(new.stats().probes_answered, 32);
+        assert_eq!(
+            old_shared.counters.probes_answered.load(Ordering::Relaxed),
+            1,
+            "the old relay never read the shared socket after it was fenced"
+        );
+        drop(old_endpoint);
+    }
+
+    /// A relay that bound its own socket is never fenced: stopping it does not change what
+    /// its socket does, so its close frames still go out.
+    #[tokio::test]
+    async fn relay_fence_spares_a_socket_the_relay_bound_itself() {
+        let mut ca = Authority::new();
+        let relay = Relay::start(
+            "127.0.0.1:0".parse().unwrap(),
+            ca.issue(Purpose::Relay("relay.mesh.test")),
+            Limits::default(),
+            Arc::new(|_| true),
+        )
+        .unwrap();
+        let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+        let socket = ProbeSocket {
+            inner: runtime
+                .wrap_udp_socket(std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+                .unwrap(),
+            shared: relay.shared.clone(),
+            fenced: false,
+        };
+        relay.close_streams();
+        assert!(!socket.retired());
+        let fenced = ProbeSocket {
+            fenced: true,
+            ..socket
+        };
+        assert!(fenced.retired());
     }
 }
 

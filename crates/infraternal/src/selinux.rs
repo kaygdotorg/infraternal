@@ -22,6 +22,15 @@
 //!    `<data>/updates(/.*)?` is added only when not already present.
 //! 4. Ensure `<data>/updates` exists (0700) and run `restorecon -R <data>/updates`
 //!    so the folder and any staged releases inherit `bin_t`.
+//!
+//! **The root release folder (D436, #892).** When the server runs as its own
+//! unprivileged account, the release images live in the root-owned
+//! [`ROOT_RELEASES_DIR`] (`/var/lib/infraternal/releases`) and the units start them
+//! from there, so that folder needs the same `bin_t` rule.
+//! [`plan_root_releases_exec`] plans it the same way as above, with one difference:
+//! the folder is created 0755 ([`create_root_release_dir`]), not private, because the
+//! unprivileged server and app file server accounts must read it. The installers do
+//! not call it yet.
 
 use crate::trusted_program::{ToolError, trusted_program};
 use std::{
@@ -33,7 +42,8 @@ use std::{
 /// Kernel selinuxfs flag present whenever `SELinux` is enabled (enforcing or permissive).
 const ENFORCE_PATH: &str = "/sys/fs/selinux/enforce";
 
-/// `SELinux` file type that lets systemd execute the server binary from `<data>/updates`.
+/// `SELinux` file type that lets systemd execute the server binary from `<data>/updates`
+/// and from the root release folder.
 const EXEC_TYPE: &str = "bin_t";
 
 /// Package that provides `semanage` on EL-family and Fedora hosts.
@@ -66,6 +76,34 @@ const RESTORECON_CANDIDATES: &[&str] = &[
     "/bin/restorecon",
 ];
 
+/// The root-owned folder that holds release images when the server runs unprivileged
+/// (D436, #892): `releases` inside the Linux system data base `/var/lib/infraternal`.
+///
+/// It is 0755 and owned by root, so the service accounts can read and run a release that
+/// only root can change.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "installers use it from a later #892 slice")
+)]
+pub(crate) const ROOT_RELEASES_DIR: &str = "/var/lib/infraternal/releases";
+
+/// The mode the root release folder is created with: readable and searchable by the
+/// unprivileged service accounts, writable only by root (D436, #892).
+const ROOT_RELEASES_MODE: u32 = 0o755;
+
+/// How the labeled folder is created before `restorecon`, which decides who can read it.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum DirMode {
+    /// `<data>/updates`: private to the server's own account (0700).
+    Private,
+    /// The root release folder: 0755, see [`create_root_release_dir`].
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "installers use it from a later #892 slice")
+    )]
+    RootRelease,
+}
+
 /// Captured result of running one `SELinux` helper command.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct CommandOutput {
@@ -94,6 +132,14 @@ pub(crate) trait Environment {
 
     /// Ensure `<data>/updates` exists with private `0700` permissions before `restorecon`.
     fn ensure_updates_dir(&mut self, path: &Path) -> io::Result<()>;
+
+    /// Ensure the root release folder exists with mode 0755 before `restorecon`; see
+    /// [`create_root_release_dir`] for the rules.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "installers use it from a later #892 slice")
+    )]
+    fn ensure_root_release_dir(&mut self, path: &Path) -> io::Result<()>;
 }
 
 /// Real Linux host implementation of [`Environment`].
@@ -124,6 +170,57 @@ impl Environment for HostEnvironment {
     fn ensure_updates_dir(&mut self, path: &Path) -> io::Result<()> {
         crate::install_paths::create_private_dir(path)
     }
+
+    fn ensure_root_release_dir(&mut self, path: &Path) -> io::Result<()> {
+        create_root_release_dir(path, nix::unistd::geteuid().as_raw())
+    }
+}
+
+/// Create the root release folder `path` with exactly mode 0755, whatever the umask,
+/// or check the one that is already there.
+///
+/// - Its parent must already exist: this never creates parents, because their modes
+///   decide whether the service accounts can reach the folder, and that is the
+///   installer's choice.
+/// - A new folder gets 0755 with an explicit `fchmod` on a handle opened without
+///   following a link, so the umask cannot narrow it.
+/// - An existing entry is accepted only if it is a real folder (never a link) owned by
+///   `owner` that neither group nor others can write. Its mode is otherwise left as it
+///   is, so a re-run never changes a folder this call did not make.
+///
+/// `owner` is root (`0`) in real use; tests pass their own uid.
+/// # Errors
+/// The parent is missing, the folder could not be made or opened, or an existing entry
+/// fails the checks above (`PermissionDenied`).
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "installers use it from a later #892 slice")
+)]
+pub(crate) fn create_root_release_dir(path: &Path, owner: u32) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    let created = match std::fs::DirBuilder::new()
+        .mode(ROOT_RELEASES_MODE)
+        .create(path)
+    {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(error),
+    };
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(path)?;
+    if created {
+        return handle.set_permissions(std::fs::Permissions::from_mode(ROOT_RELEASES_MODE));
+    }
+    let metadata = handle.metadata()?;
+    if !metadata.is_dir() || metadata.uid() != owner || metadata.mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the release folder exists but is not owned by root, or others can write to it",
+        ));
+    }
+    Ok(())
 }
 
 /// Errors returned while planning or applying `SELinux` file-context labels.
@@ -203,15 +300,18 @@ impl SelinuxError {
     }
 }
 
-/// Planned `SELinux` labeling work for `<data>/updates`.
+/// Planned `SELinux` labeling work for `<data>/updates` or the root release folder.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct LabelPlan {
     /// Resolved trusted path to `semanage`.
     semanage: PathBuf,
     /// Resolved trusted path to `restorecon`.
     restorecon: PathBuf,
-    /// `<data>/updates` directory to create (if missing) and relabel.
+    /// The folder to create (if missing) and relabel: `<data>/updates`, or the root
+    /// release folder.
     updates_dir: PathBuf,
+    /// How [`Self::updates_dir`] is created when it is missing.
+    dir_mode: DirMode,
     /// Regex pattern passed to `semanage fcontext`, e.g. `/var/lib/infraternal/updates(/.*)?`.
     pattern: String,
     /// Whether `semanage fcontext -a -t bin_t <pattern>` must be run (`false` when already present).
@@ -235,7 +335,7 @@ impl LabelPlan {
         commands
     }
 
-    /// Apply the planned persistent fcontext rule (if missing) and relabel `<data>/updates`.
+    /// Apply the planned persistent fcontext rule (if missing) and relabel the folder.
     pub(crate) fn apply(&self, env: &mut impl Environment) -> Result<(), SelinuxError> {
         if self.add_rule {
             let args = ["fcontext", "-a", "-t", EXEC_TYPE, self.pattern.as_str()];
@@ -258,11 +358,14 @@ impl LabelPlan {
                 });
             }
         }
-        env.ensure_updates_dir(&self.updates_dir)
-            .map_err(|error| SelinuxError::UpdatesDir {
-                path: self.updates_dir.clone(),
-                detail: error.to_string(),
-            })?;
+        let ensured = match self.dir_mode {
+            DirMode::Private => env.ensure_updates_dir(&self.updates_dir),
+            DirMode::RootRelease => env.ensure_root_release_dir(&self.updates_dir),
+        };
+        ensured.map_err(|error| SelinuxError::UpdatesDir {
+            path: self.updates_dir.clone(),
+            detail: error.to_string(),
+        })?;
         let updates_str = self
             .updates_dir
             .to_str()
@@ -369,10 +472,43 @@ pub(crate) fn plan_updates_exec(
     env: &mut impl Environment,
     dry_run: bool,
 ) -> Result<Option<LabelPlan>, SelinuxError> {
+    plan_exec(data.join("updates"), DirMode::Private, env, dry_run)
+}
+
+/// Plan the `SELinux` labeling commands for the root release folder
+/// ([`ROOT_RELEASES_DIR`]) against `env` (D436, #892).
+///
+/// The same as [`plan_updates_exec`]: a persistent `bin_t` rule for
+/// `/var/lib/infraternal/releases(/.*)?` when it is missing, then `restorecon -R`. The
+/// difference is in [`LabelPlan::apply`], which creates the folder 0755 with
+/// [`Environment::ensure_root_release_dir`] instead of private.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "installers use it from a later #892 slice")
+)]
+pub(crate) fn plan_root_releases_exec(
+    env: &mut impl Environment,
+    dry_run: bool,
+) -> Result<Option<LabelPlan>, SelinuxError> {
+    plan_exec(
+        PathBuf::from(ROOT_RELEASES_DIR),
+        DirMode::RootRelease,
+        env,
+        dry_run,
+    )
+}
+
+/// Shared planner for [`plan_updates_exec`] and [`plan_root_releases_exec`]: label
+/// `updates_dir` (created as `dir_mode` says) executable for systemd.
+fn plan_exec(
+    updates_dir: PathBuf,
+    dir_mode: DirMode,
+    env: &mut impl Environment,
+    dry_run: bool,
+) -> Result<Option<LabelPlan>, SelinuxError> {
     if !is_selinux_active(env) {
         return Ok(None);
     }
-    let updates_dir = data.join("updates");
     let pattern = updates_fcontext_pattern(&updates_dir)?;
     let semanage = match env.find_tool(SEMANAGE_CANDIDATES) {
         Ok(path) => path,
@@ -408,6 +544,7 @@ pub(crate) fn plan_updates_exec(
         semanage,
         restorecon,
         updates_dir,
+        dir_mode,
         pattern,
         add_rule,
     }))
@@ -417,6 +554,15 @@ pub(crate) fn plan_updates_exec(
 pub(crate) fn plan_for_host(data: &Path, dry_run: bool) -> Result<Option<LabelPlan>, SelinuxError> {
     let mut env = HostEnvironment;
     plan_updates_exec(data, &mut env, dry_run)
+}
+
+/// Plan `SELinux` labeling for the root release folder on the real host (D436, #892).
+#[allow(dead_code, reason = "installers use it from a later #892 slice")]
+pub(crate) fn plan_root_releases_for_host(
+    dry_run: bool,
+) -> Result<Option<LabelPlan>, SelinuxError> {
+    let mut env = HostEnvironment;
+    plan_root_releases_exec(&mut env, dry_run)
 }
 
 /// Apply a planned `SELinux` label update on the real host.
@@ -434,6 +580,7 @@ pub(crate) fn plan_for_tests(data: &Path, add_rule: bool) -> LabelPlan {
         semanage: PathBuf::from("/usr/sbin/semanage"),
         restorecon: PathBuf::from("/usr/sbin/restorecon"),
         updates_dir,
+        dir_mode: DirMode::Private,
         pattern,
         add_rule,
     }

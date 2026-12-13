@@ -1,7 +1,7 @@
 //! Loads retained public CA trust for normal CLI startup while the D168 signing source remains cold-locked (#78).
 
 use crate::{
-    RemoteService, ServerConfig, ServerError, TlsFault, TlsPart,
+    PRIVATE_FILE_LIMIT, RemoteService, ServerConfig, ServerError, TlsFault, TlsPart,
     ca_memory::MemoryCaSource,
     remote_http::{EnrollmentEndpoint, EnrollmentService},
 };
@@ -23,7 +23,8 @@ use std::{
 pub struct RemoteStartup {
     /// Advertised dial-out destination, shared by QUIC and TCP/TLS.
     pub listen: SocketAddr,
-    /// Retained public issuer directory; None uses the standard XDG data path.
+    /// Retained public issuer directory. `None` uses `<data>/ca` for the unprivileged system
+    /// server (D436, #892) and the standard XDG data path otherwise.
     pub ca_dir: Option<PathBuf>,
 }
 
@@ -39,7 +40,10 @@ impl RemoteStartup {
         }
         crate::runtime::validate_config(config)?;
         let _https = https_identity(config)?;
-        let ca_dir = self.ca_dir.clone().map_or_else(default_ca_dir, Ok)?;
+        let ca_dir = self
+            .ca_dir
+            .clone()
+            .map_or_else(|| default_ca_dir(&config.data_dir), Ok)?;
         if !ca_dir.is_absolute() {
             return Err(ServerError::InvalidConfiguration);
         }
@@ -365,13 +369,43 @@ fn verify_server_with(
     }
 }
 
-fn default_ca_dir() -> Result<PathBuf, ServerError> {
-    let root = std::env::var_os("XDG_DATA_HOME")
+/// The CA folder when `--remote-ca-dir` is not given, for the server serving `data`.
+///
+/// # Errors
+/// `InvalidConfiguration` when neither an absolute `XDG_DATA_HOME` nor `HOME` names a folder
+/// (only outside the unprivileged system scope, which needs neither).
+fn default_ca_dir(data: &Path) -> Result<PathBuf, ServerError> {
+    ca_dir_default(
+        crate::system_scope::this_process(data),
+        data,
+        std::env::var_os("XDG_DATA_HOME"),
+        std::env::var_os("HOME"),
+    )
+    .ok_or(ServerError::InvalidConfiguration)
+}
+
+/// The default CA folder, from values only, so tests need no environment or root.
+///
+/// The unprivileged system server (`unprivileged_system`) keeps its CA in `<data>/ca`
+/// (plan r2 N2, D436, #892). Its account has no home folder to write to, and
+/// `ProtectHome=` plus `ReadWritePaths=<data>` leave `<data>` as its only writable place.
+/// Every other server keeps the XDG data rule: an absolute `$XDG_DATA_HOME/infraternal/ca`,
+/// else `$HOME/.local/share/infraternal/ca`. A root server keeps its old folder, so an
+/// existing root install finds its CA until the migration copies it (slice L).
+fn ca_dir_default(
+    unprivileged_system: bool,
+    data: &Path,
+    xdg_data_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if unprivileged_system {
+        return Some(data.join("ca"));
+    }
+    let root = xdg_data_home
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .ok_or(ServerError::InvalidConfiguration)?;
-    Ok(root.join("infraternal/ca"))
+        .or_else(|| home.map(|home| PathBuf::from(home).join(".local/share")))?;
+    Some(root.join("infraternal/ca"))
 }
 
 /// Require an absolute directory owned by this account that nobody else can enter.
@@ -398,9 +432,6 @@ fn private_metadata(metadata: &std::fs::Metadata) -> Result<(), TlsFault> {
     }
     Ok(())
 }
-
-/// The largest private file the server reads.
-const PRIVATE_FILE_LIMIT: usize = 8192;
 
 /// Bound reads through a no-follow descriptor; check the opened inode, not an
 /// earlier pathname lookup. Public issuer files share the private layout policy.

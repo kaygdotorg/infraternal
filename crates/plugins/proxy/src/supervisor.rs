@@ -443,10 +443,16 @@ fn wait_for_config_generation(
 /// is the caller's own identity.
 ///
 /// # Errors
-/// Returns an error when the proxy account can't be created or collides with another identity.
+/// Returns an error when the proxy account can't be created or collides with another identity,
+/// or [`OWN_ACCOUNT_REFUSAL`] once [`refuse_own_account`] is on and the child would run as the
+/// caller's own account.
 pub fn child_identity() -> io::Result<(u32, u32)> {
     identity::child_ids()
 }
+
+/// The switch the unprivileged system server's embedded infraternal agent turns on so no Traefik
+/// child runs as the server's account, and the sentence a refused start gives (D436, #892).
+pub use crate::identity::{OWN_ACCOUNT_REFUSAL, refuse_own_account};
 
 /// Bounded log output accepted from one managed Traefik child.
 pub type ProxyLog = dyn Fn(String) + Send + Sync + 'static;
@@ -1103,6 +1109,8 @@ impl TraefikSupervisor {
                 "proxy supervisor health endpoint is outside policy",
             ));
         }
+        // The unprivileged server's own infraternal agent never starts a child (D436, #892).
+        identity::refuse_if_own_account()?;
         let lock = acquire_supervisor_lock(&settings.lock_directory)?;
         // Holding the owner lock proves no other agent is live, so any leaf of ours that still
         // exists belongs to a crashed agent: kill it whole, forks included, before the first

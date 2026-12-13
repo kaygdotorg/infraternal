@@ -8391,3 +8391,48 @@ access (#341 B19).
        Secrets off); how the product words the tab promise.
      - **Rejected.** A tab limited to everyday use; re-keying Secrets out
        of the tab by default.
+
+528. **The tab stays fully working with no off switch; it gets some
+     signing protection; the extension warns (owner, 2026-12-13 ~13:00
+     IST, #931; follows D527):** shown that an honest "turn tabs off"
+     needs a re-key of the whole account and a separately reviewed
+     recovery design, kayg said "yeah let's keep the wasm tab path fully
+     working and accept that a hijacked server could potentially serve a
+     page to get the passkey of the user" and "but we should build some
+     signing stuff into it so that it's at least somewhat protected". On
+     the extension finding that a tab's code differs from the signed
+     release, kayg said "agreed" to a toolbar warning with no sharing.
+     - **No off switch for now.** A person cannot turn browser tabs off
+       for their account. The risk that a hijacked server serves a page
+       that uses the person's passkey is accepted and stated plainly.
+     - **Some signing protection.** The tab's code gets protection from
+       our release signature where the browser allows it, designed and
+       strictly reviewed before it is built. It raises the bar; it does
+       not make the tab private from the server's operator (D527).
+     - **Extension mismatch.** A warning in the browser toolbar, and the
+       extension shares nothing with that tab. The tab keeps working.
+     - **Open.** How naming the hosting service looks to a person (asked
+       back by kayg).
+
+529. **Devices keep working when the server is down; access goes to
+     people, grants never expire in the free product (owner, 2026-12-13
+     ~13:30 IST, #951; follows D235, D527):** asked about "devices check
+     every open" (#951), kayg said "yes please" to a device accepting an
+     open that its last signed access list allows while the server is
+     unreachable, and of the cost (a removal made during the outage reaches
+     that device only when it reconnects) "that's fine! our app should take
+     the direct path and should be extremely reliable". kayg said "sure,
+     agrede" to grants for people (not groups) first, and "agreed" to
+     grants that do not expire, noting that time-limited grants are already
+     enterprise (D235 Q11).
+     - **Server down, devices still work.** A device decides from the
+       signed access list it already holds. The direct path between devices
+       never waits on the server.
+     - **Removals during an outage.** They reach a device when it next hears
+       the signed list; until then it may still admit the removed person.
+     - **People first.** Access rules name people and devices. Groups come
+       later as another kind of rule subject; identity-provider group sync
+       stays enterprise (D235).
+     - **No expiry in the free product.** Grants last until an admin removes
+       them, so devices need no trusted clock. Time-limited grants stay
+       enterprise (D235 Q11) and must not depend on a server-supplied clock.

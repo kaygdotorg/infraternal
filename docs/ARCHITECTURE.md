@@ -42,11 +42,36 @@ init (systemd / openrc / runit / s6 / fallback)
          └─ $SHELL
 ```
 
-On Linux, a system server that shares `/var/lib/infraternal` with the
-infraternal agent puts its state in the private `server/` child [395].
+On Linux, the system server always keeps its state in the private `server/`
+child of `/var/lib/infraternal`, owned by its own account [395, 436].
 The shared base retains the infraternal agent's install paths and traversal.
 The systemd start job owns migration and verifies the new server before it
 retires the recorded originals. [Server CLI and recovery](CLI.md)
+
+The system server runs without root, split across accounts [436]:
+
+```
+systemd (root)
+ ├─ sockets: https, remote-tcp, remote-udp, relay-udp ──passed to──▶ infraternal-server
+ ├─ infraternal-server.service      account infraternal-server, no capabilities,
+ │   │                              writes only /var/lib/infraternal/server
+ │   └─ embedded infraternal agent  same account; gets the relay socket, opens no
+ │                                  shells as other people and runs no proxy
+ ├─ infraternal-web.service         account infraternal-web, writes nothing; serves
+ │                                  root's releases/<version>/web over a local socket
+ └─ root oneshots                   release helper (installs verified releases),
+                                    HTTPS file copy
+```
+
+The server never changes the program it runs: it asks root's helper, which
+checks the release signature before anything lands in root's `releases/`
+folder. Going back to an older release and changing the channel are root's
+commands only, so a server someone has broken into cannot pick an older
+release for itself. The web app's files reach the browser through the server,
+which forwards file requests to `infraternal-web` over a pool of local
+connections. Ports are bound by systemd and handed over, so the server keeps
+each client's real address and a warm restart keeps the same sockets.
+[Deploying the system server](operations/deploy.md#the-system-server-on-its-own-account-d436)
 
 ## Plugin anatomy [15][16]
 

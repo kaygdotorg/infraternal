@@ -794,13 +794,20 @@ fn claims_system_resources(output: &str) -> bool {
 
 /// Grant the separate server exception only when this exact command keeps its unit's scope.
 /// The extended properties expose command prefixes that bypass credentials or namespaces.
+///
+/// The helper units of the unprivileged system server are judged by their own exact rule
+/// first ([`check_d436_helper`]); they never fall through to the server rule.
 fn check_product_service(
     unit: &OsStr,
     output: &str,
+    program: &str,
     arguments: &str,
     extended: bool,
     instance_probe: Option<&str>,
 ) -> io::Result<()> {
+    if let Some(helper) = d436_helper(unit) {
+        return check_d436_helper(unit, helper, output, program, arguments, extended, 0);
+    }
     if !separate_server_data(arguments, instance_probe) {
         return Err(installed(unit));
     }
@@ -838,6 +845,166 @@ fn check_product_service(
     ))
 }
 
+/// The account a helper unit of the unprivileged system server runs as (D436, #892).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelperAccount {
+    /// Root: the release helper and the TLS copy.
+    Root,
+    /// `infraternal-web`: the app file server.
+    Web,
+}
+
+/// The words a helper's command may carry after its hidden command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelperWords {
+    /// Nothing more.
+    None,
+    /// Nothing, or `--web-root <absolute folder>`.
+    WebRoot,
+    /// `--cert <absolute> --key <absolute> --user infraternal-server --group infraternal-server`.
+    Tls,
+}
+
+/// One helper unit `server init --system` writes next to the unprivileged system server.
+#[derive(Clone, Copy, Debug)]
+struct Helper {
+    /// The hidden command it runs.
+    command: &'static str,
+    /// What may follow the command.
+    words: HelperWords,
+    /// Who it runs as.
+    account: HelperAccount,
+}
+
+/// The exact allowlist of the unprivileged system server's helper units (D436, #892; plan r4
+/// G8, r6 I4, r9 R9-3), by unit name. These units run infraternal, so the general rule would
+/// call them another installation and refuse `infraternal up` beside the server. Each is
+/// accepted only when it runs exactly the command `server init` writes into it, from a binary
+/// only root can change, as its account. Socket and path units start no program and are not
+/// inspected; the server unit passes the general separate-server rule (its data is the
+/// `server` child of the shared base and it runs as `infraternal-server`).
+///
+/// The names and commands must stay equal to `install_units.rs`; a test renders the units and
+/// checks each one here.
+const D436_HELPERS: [(&str, Helper); 3] = [
+    (
+        "infraternal-web.service",
+        Helper {
+            command: "__web-files",
+            words: HelperWords::WebRoot,
+            account: HelperAccount::Web,
+        },
+    ),
+    (
+        "infraternal-release-install.service",
+        Helper {
+            command: "__release-install",
+            words: HelperWords::None,
+            account: HelperAccount::Root,
+        },
+    ),
+    (
+        "infraternal-server-tls.service",
+        Helper {
+            command: "__server-tls-sync",
+            words: HelperWords::Tls,
+            account: HelperAccount::Root,
+        },
+    ),
+];
+
+/// The server account the TLS copy hands its files to.
+const D436_SERVER_ACCOUNT: &str = "infraternal-server";
+
+/// The app file server's account.
+const D436_WEB_ACCOUNT: &str = "infraternal-web";
+
+/// The allowlist entry for `unit`, if it is one of the unprivileged server's helper units.
+fn d436_helper(unit: &OsStr) -> Option<Helper> {
+    D436_HELPERS
+        .iter()
+        .find(|(name, _)| unit == OsStr::new(name))
+        .map(|(_, helper)| *helper)
+}
+
+/// Whether `words` (the command line after the program) are exactly what `helper` runs.
+fn helper_words_match(helper: Helper, words: &[&str]) -> bool {
+    let Some((command, rest)) = words.split_first() else {
+        return false;
+    };
+    if *command != helper.command {
+        return false;
+    }
+    let absolute = |word: &str| Path::new(word).is_absolute();
+    match (helper.words, rest) {
+        (HelperWords::None | HelperWords::WebRoot, []) => true,
+        (HelperWords::WebRoot, ["--web-root", folder]) => absolute(folder),
+        (
+            HelperWords::Tls,
+            [
+                "--cert",
+                certificate,
+                "--key",
+                key,
+                "--user",
+                user,
+                "--group",
+                group,
+            ],
+        ) => {
+            absolute(certificate)
+                && absolute(key)
+                && *user == D436_SERVER_ACCOUNT
+                && *group == D436_SERVER_ACCOUNT
+        }
+        _ => false,
+    }
+}
+
+/// Accept one of the unprivileged server's helper units only when it is exactly as `server
+/// init` writes it; anything else is refused as another installation (see [`D436_HELPERS`]).
+///
+/// The program must be one only root (or `owner`, which tests set to themselves) can replace,
+/// checked with the same rule `server init` uses for the binaries root runs; the command words
+/// must match [`helper_words_match`]; no command prefix may change credentials; the app file
+/// server must run as `infraternal-web` with no root, and the root helpers as root. A helper
+/// may never hold ambient capabilities or manage an `infraternal` directory.
+fn check_d436_helper(
+    unit: &OsStr,
+    helper: Helper,
+    output: &str,
+    program: &str,
+    arguments: &str,
+    extended: bool,
+    owner: u32,
+) -> io::Result<()> {
+    let words = arguments
+        .strip_prefix("argv[]=")
+        .and_then(|record| record.split_once(" ; ").map(|(argv, _)| argv))
+        .map(|argv| argv.split_ascii_whitespace().skip(1).collect::<Vec<_>>());
+    let flags = extended
+        .then(|| arguments.rsplit_once(" ; flags="))
+        .flatten()
+        .and_then(|(_, value)| value.split_once(" ; ").map(|(flags, _)| flags));
+    let user = property(output, "User=").unwrap_or_default();
+    let account = match helper.account {
+        HelperAccount::Root => {
+            matches!(user, "" | "root" | "0") && property(output, "DynamicUser=") != Some("yes")
+        }
+        HelperAccount::Web => user == D436_WEB_ACCOUNT && unprivileged_service(unit, output),
+    };
+    let trusted = crate::trusted_program::trusted_program(&[Path::new(program)], owner).is_ok();
+    if trusted
+        && account
+        && matches!(flags, Some("" | "no-env-expand"))
+        && words.is_some_and(|words| helper_words_match(helper, &words))
+        && !claims_system_resources(output)
+    {
+        return Ok(());
+    }
+    Err(installed(unit))
+}
+
 /// Ignore inert stock units and classify executable identity rather than every resolution failure.
 /// Only unresolved commands mentioning infraternal refuse; missing unrelated programs do not.
 fn resolved_service(
@@ -867,8 +1034,8 @@ fn resolved_service(
     }
     // Bare names use the manager's exec search path, independently of the child environment.
     let search = search_path(output, default);
-    let check_product = |arguments: &str, extended| {
-        check_product_service(unit, output, arguments, extended, instance_probe)
+    let check_product = |program: &str, arguments: &str, extended| {
+        check_product_service(unit, output, program, arguments, extended, instance_probe)
     };
     for (legacy, extended) in EXEC_PROPERTIES {
         let extended_commands = property_values(output, extended);
@@ -900,7 +1067,7 @@ fn inspect_service_commands(
     commands: &str,
     extended: bool,
     relevant: bool,
-    check_product: impl Fn(&str, bool) -> io::Result<()>,
+    check_product: impl Fn(&str, &str, bool) -> io::Result<()>,
 ) -> io::Result<()> {
     if !commands.is_empty() && !commands.trim_end().ends_with(" }") {
         return Err(unresolved(unit));
@@ -913,7 +1080,7 @@ fn inspect_service_commands(
             continue;
         };
         if image_name(Path::new(program)) {
-            check_product(arguments, extended)?;
+            check_product(program, arguments, extended)?;
             continue;
         }
         if wrapper_mentions_install(program, arguments, images)? {
@@ -935,7 +1102,7 @@ fn inspect_service_commands(
             _ => continue,
         };
         if images.matches(&path, &mut image)? {
-            check_product(arguments, extended)?;
+            check_product(program, arguments, extended)?;
         }
     }
     if !commands.is_empty() && !commands.contains("{ path=") && relevant {
@@ -2016,6 +2183,258 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
             )
             .is_err(),
             "renamed installed copy was missed"
+        );
+    }
+
+    /// A scratch `bin/infraternal` that only this test account can change: it stands in for
+    /// root's release image, with the test account as the one trusted owner.
+    struct D436Binary(PathBuf);
+
+    impl D436Binary {
+        /// Make the binary under a fresh folder named after `tag`.
+        fn new(tag: &str) -> (Self, PathBuf) {
+            use std::os::unix::fs::PermissionsExt;
+            let root = std::env::temp_dir().join(format!(
+                "infraternal-d436-units-{}-{tag}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let bin = root.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            let program = bin.join("infraternal");
+            fs::write(&program, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            (Self(root), program)
+        }
+    }
+
+    impl Drop for D436Binary {
+        /// Remove the scratch folder.
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The test account, the trusted owner in place of root.
+    fn d436_me() -> u32 {
+        nix::unistd::geteuid().as_raw()
+    }
+
+    /// The manager's answer for a unit that runs `program` with `argv` (the words after the
+    /// program) under `settings`, in `systemctl show` form.
+    fn d436_show(settings: &str, program: &Path, argv: &str, flags: &str) -> String {
+        format!(
+            "LoadState=loaded\n{settings}ExecStartEx={{ path={p} ; argv[]={p} {argv} ; \
+             flags={flags} ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; \
+             status=0/0 }}\n",
+            p = program.display()
+        )
+    }
+
+    /// Judge `output` for `unit` the way [`inspect_service_commands`] hands a command over.
+    fn d436_check(unit: &str, output: &str, owner: u32) -> io::Result<()> {
+        let unit = OsStr::new(unit);
+        let helper = d436_helper(unit).expect("a helper unit");
+        let record = output.split("{ path=").nth(1).expect("one command");
+        let (program, arguments) = record.split_once(" ; ").expect("program and arguments");
+        check_d436_helper(unit, helper, output, program, arguments, true, owner)
+    }
+
+    /// The release helper, the TLS copy and the app file server
+    /// are accepted when they run exactly what `server init` writes, from a trusted binary,
+    /// as their account (D436, #892).
+    #[test]
+    fn d436_units_helpers_run_exactly_their_commands() {
+        let (_binary, program) = D436Binary::new("accepted");
+        let tls = "__server-tls-sync --cert /etc/acme/live/a/fullchain.pem --key \
+                   /etc/acme/live/a/privkey.pem --user infraternal-server --group \
+                   infraternal-server";
+        // The test host has no infraternal-web account; a dynamic user stands in for it, as
+        // the unprivileged check treats an unknown dynamic name as not root.
+        let web = "User=infraternal-web\nDynamicUser=yes\n";
+        for (unit, settings, argv) in [
+            (
+                "infraternal-release-install.service",
+                "",
+                "__release-install",
+            ),
+            ("infraternal-server-tls.service", "User=root\n", tls),
+            ("infraternal-web.service", web, "__web-files"),
+            (
+                "infraternal-web.service",
+                web,
+                "__web-files --web-root /opt/infraternal/web",
+            ),
+        ] {
+            let output = d436_show(settings, &program, argv, "");
+            d436_check(unit, &output, d436_me()).unwrap_or_else(|error| {
+                panic!("{unit} with {argv:?} was refused: {error}");
+            });
+        }
+    }
+
+    /// Anything other than the exact command, account, prefix and binary is refused as
+    /// another installation.
+    #[test]
+    fn d436_units_refuse_every_other_shape() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_binary, program) = D436Binary::new("refused");
+        let web = "User=infraternal-web\nDynamicUser=yes\n";
+        let ambient = format!("{web}AmbientCapabilities=cap_net_bind_service\n");
+        for (unit, settings, argv, flags) in [
+            // Another command in a helper's name.
+            (
+                "infraternal-release-install.service",
+                "",
+                "server --data /srv/x",
+                "",
+            ),
+            (
+                "infraternal-release-install.service",
+                "",
+                "__release-install --now",
+                "",
+            ),
+            // A root helper under another account, or a dynamic one.
+            (
+                "infraternal-release-install.service",
+                "User=nobody\n",
+                "__release-install",
+                "",
+            ),
+            (
+                "infraternal-release-install.service",
+                "DynamicUser=yes\n",
+                "__release-install",
+                "",
+            ),
+            // The app file server as root, or with a relative folder.
+            ("infraternal-web.service", "", "__web-files", ""),
+            ("infraternal-web.service", "User=root\n", "__web-files", ""),
+            (
+                "infraternal-web.service",
+                web,
+                "__web-files --web-root web",
+                "",
+            ),
+            // The TLS copy handing its files to another account.
+            (
+                "infraternal-server-tls.service",
+                "",
+                "__server-tls-sync --cert /a.pem --key /b.pem --user nobody --group nobody",
+                "",
+            ),
+            // A prefix that changes credentials.
+            (
+                "infraternal-release-install.service",
+                "",
+                "__release-install",
+                "privileged",
+            ),
+            // Ambient capabilities or a managed infraternal folder.
+            (
+                "infraternal-web.service",
+                ambient.as_str(),
+                "__web-files",
+                "",
+            ),
+            (
+                "infraternal-release-install.service",
+                "StateDirectory=infraternal\n",
+                "__release-install",
+                "",
+            ),
+        ] {
+            let output = d436_show(settings, &program, argv, flags);
+            assert!(
+                d436_check(unit, &output, d436_me()).is_err(),
+                "{unit} with {settings:?} {argv:?} {flags:?} was accepted"
+            );
+        }
+        // The exact command from a binary another account could replace.
+        let output = d436_show("", &program, "__release-install", "");
+        if d436_me() != 0 {
+            assert!(d436_check("infraternal-release-install.service", &output, 0).is_err());
+        }
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o757)).unwrap();
+        assert!(
+            d436_check("infraternal-release-install.service", &output, d436_me()).is_err(),
+            "a world-writable binary was accepted"
+        );
+        // Units outside the list are never helpers.
+        assert!(d436_helper(OsStr::new("infraternal-web-other.service")).is_none());
+        assert!(d436_helper(OsStr::new("infraternal-server.service")).is_none());
+    }
+
+    /// The hardened server unit itself is a separate server: its data is the shared base's
+    /// `server` child and it runs unprivileged with no ambient capabilities, so `infraternal
+    /// up` accepts it beside the agent (D436). `User=65534` stands in for `infraternal-server`,
+    /// which the test host does not have.
+    #[test]
+    fn d436_units_server_unit_is_a_separate_server() {
+        let output = "LoadState=loaded\nUser=65534\nAmbientCapabilities=\n\
+                      RuntimeDirectory=infraternal-server\nStateDirectory=\n\
+                      ExecStartEx={ path=/var/lib/infraternal/releases/current/infraternal ; \
+                      argv[]=/var/lib/infraternal/releases/current/infraternal server --listen \
+                      0.0.0.0:443 --data /var/lib/infraternal/server --public-origin \
+                      https://a.example --web-root /run/infraternal-web/http.sock ; flags= ; \
+                      start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n";
+        resolved_service(OsStr::new("infraternal-server.service"), output).unwrap();
+        // The same unit as root is still refused: only the unprivileged server is separate.
+        let root = output.replace("User=65534", "User=root");
+        assert!(resolved_service(OsStr::new("infraternal-server.service"), &root).is_err());
+    }
+
+    /// Every helper unit `server init` renders passes this allowlist, word for word, so the
+    /// two lists cannot drift apart (D436, #892).
+    #[cfg(all(feature = "plugin-server", target_os = "linux"))]
+    #[test]
+    fn d436_units_rendered_helpers_pass_the_allowlist() {
+        use crate::install::units;
+        let (_binary, program) = D436Binary::new("rendered");
+        let plan = units::Plan {
+            program: program.clone(),
+            server_words: vec!["server".into()],
+            listen: "0.0.0.0:443".parse().unwrap(),
+            remote_listen: Some("0.0.0.0:7443".parse().unwrap()),
+            relay_port: Some(443),
+            web: Some(units::Web::Fixed(PathBuf::from("/opt/infraternal/web"))),
+            helper: true,
+            tls: Some((
+                PathBuf::from("/etc/acme/live/a/fullchain.pem"),
+                PathBuf::from("/etc/acme/live/a/privkey.pem"),
+            )),
+            reload: true,
+        };
+        let rendered = units::render(&plan).unwrap();
+        let mut checked = 0;
+        for unit in &rendered {
+            if d436_helper(OsStr::new(unit.name)).is_none() {
+                continue;
+            }
+            let exec = unit
+                .text
+                .lines()
+                .find_map(|line| line.strip_prefix("ExecStart="))
+                .expect("an ExecStart line");
+            let words = infraternal_status::exec_words(exec).expect("readable words");
+            let settings = if unit.name == units::WEB_SERVICE {
+                "User=infraternal-web\nDynamicUser=yes\n"
+            } else {
+                ""
+            };
+            let argv = words[1..].join(" ");
+            let output = d436_show(settings, Path::new(&words[0]), &argv, "");
+            d436_check(unit.name, &output, d436_me())
+                .unwrap_or_else(|error| panic!("{} was refused: {error}", unit.name));
+            checked += 1;
+        }
+        assert_eq!(
+            checked,
+            D436_HELPERS.len(),
+            "every helper unit was rendered and checked"
         );
     }
 }

@@ -2,7 +2,7 @@
 use std::{
     ffi::CString,
     os::unix::{ffi::OsStrExt, process::CommandExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -15,7 +15,7 @@ fn relative_recovery_after_atomic_install_keeps_live_install_path() {
         let installed = PathBuf::from(installed);
         if std::env::var_os("REVIEW_REPLACED_INSTALL_STAGE").is_some() {
             assert_eq!(
-                super::super::current_binary().unwrap(),
+                super::super::current_binary(Path::new("/")).unwrap(),
                 installed,
                 "recovery must retain the live install pathname rather than a deleted inode label"
             );

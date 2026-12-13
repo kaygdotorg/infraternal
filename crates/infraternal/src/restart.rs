@@ -82,7 +82,7 @@ impl Control {
         loop {
             let mut socket = tokio::select! {
                 _ = self.reload.recv() => {
-                    let target = match current_binary() {
+                    let target = match current_binary(&self.data) {
                         Ok(target) => target,
                         Err(error) => {
                             record_request("SIGHUP", None, None, "refused");
@@ -108,26 +108,15 @@ impl Control {
                 accepted = self.socket.listener.accept() => accepted?.0,
             };
             let peer = socket.peer_cred().ok();
-            let same = peer
-                .as_ref()
-                .is_some_and(crate::server_control::same_account);
-            // Root may also run update actions on a server that runs as another account
-            // (D400); every other request stays the server account's own.
-            #[cfg(feature = "release")]
-            let update_caller = peer.as_ref().is_some_and(|peer| {
-                infraternal_server::release_control::caller_allowed(
-                    peer.uid(),
-                    nix::unistd::Uid::effective().as_raw(),
-                )
-            });
-            #[cfg(not(feature = "release"))]
-            let update_caller = false;
-            if !same && !update_caller {
+            // The server's own account and root, for every request (D400 for update actions;
+            // D436 for the rest, so `sudo infraternal server …` reaches the unprivileged system
+            // server). Every other account is refused before anything is read.
+            if !peer.as_ref().is_some_and(crate::server_control::admitted) {
                 record_request("socket", peer.as_ref(), None, "refused");
                 continue;
             }
-            let request =
-                tokio::time::timeout(Duration::from_secs(2), read_request(&mut socket)).await;
+            let reading = read_request(&mut socket, &self.data);
+            let request = tokio::time::timeout(Duration::from_secs(2), reading).await;
             let Ok(Ok(request)) = request else {
                 record_request("socket", peer.as_ref(), None, "refused");
                 continue;
@@ -146,8 +135,21 @@ impl Control {
                 });
                 continue;
             }
-            if !same {
-                record_request("socket", peer.as_ref(), None, "refused");
+            // Root's roll back of the unprivileged system server (D436, #892) is root's
+            // alone: the server's own account must not move itself to an older release.
+            // It runs in its own task because it waits on root's CLI, and ends by asking
+            // this loop for the warm exec.
+            #[cfg(feature = "release")]
+            if matches!(request, ControlRequest::RootRollback) {
+                if peer.as_ref().map(tokio::net::unix::UCred::uid) != Some(0) {
+                    record_request("root roll back", peer.as_ref(), None, "refused");
+                    continue;
+                }
+                record_request("root roll back", peer.as_ref(), None, "accepted");
+                let data = self.data.clone();
+                tokio::spawn(async move {
+                    infraternal_server::root_rollback::answer(&mut socket, &data).await;
+                });
                 continue;
             }
             #[cfg(target_os = "linux")]
@@ -191,8 +193,10 @@ impl Control {
             };
             // Any restart into a named binary may start a build that reads only the legacy runtime
             // path, so every one mirrors Mesh state there once writers stop (J595 P1). Only an
-            // explicit rollback makes a failed mirror refuse the restart.
-            if !reload {
+            // explicit rollback makes a failed mirror refuse the restart. The unprivileged system
+            // server has no legacy runtime path: every build that can run in its layout reads
+            // `<data>/mesh` itself, and `/run/infraternal` is root's (D436, #892).
+            if !reload && legacy_mesh_mirror(&self.data) {
                 match infraternal_agent::sessions::state_path(None) {
                     Ok(volatile) => {
                         replacement.mesh_handoff = Some((self.data.join("mesh"), volatile));
@@ -269,6 +273,9 @@ enum ControlRequest {
     /// Run one `release.update.*` action for `infraternal server update` (D400).
     #[cfg(feature = "release")]
     Release,
+    /// Root's roll back of the unprivileged system server ([`infraternal_server::root_rollback`]).
+    #[cfg(feature = "release")]
+    RootRollback,
     /// Replace this process with a verified binary.
     Restart {
         binary: PathBuf,
@@ -277,8 +284,9 @@ enum ControlRequest {
     },
 }
 
-/// Read one length-prefixed control request from `socket`.
-async fn read_request(socket: &mut UnixStream) -> io::Result<ControlRequest> {
+/// Read one length-prefixed control request from `socket`. `data` is the server's data
+/// folder, which decides what the "this server's own image" request (`.`) names.
+async fn read_request(socket: &mut UnixStream, data: &Path) -> io::Result<ControlRequest> {
     let raw_length = socket.read_u16().await?;
     let rollback = raw_length & 0x8000 != 0;
     let length = usize::from(raw_length & 0x7fff);
@@ -292,6 +300,8 @@ async fn read_request(socket: &mut UnixStream) -> io::Result<ControlRequest> {
             2 => Ok(ControlRequest::Database),
             #[cfg(feature = "release")]
             infraternal_server::release_control::RELEASE_OPCODE => Ok(ControlRequest::Release),
+            #[cfg(feature = "release")]
+            infraternal_server::root_rollback::OPCODE => Ok(ControlRequest::RootRollback),
             _ => Err(io::ErrorKind::InvalidInput.into()),
         };
     }
@@ -305,7 +315,7 @@ async fn read_request(socket: &mut UnixStream) -> io::Result<ControlRequest> {
         if rollback {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        return current_binary().map(|binary| ControlRequest::Restart {
+        return current_binary(data).map(|binary| ControlRequest::Restart {
             binary,
             reload: true,
             rollback: false,
@@ -321,7 +331,8 @@ async fn read_request(socket: &mut UnixStream) -> io::Result<ControlRequest> {
     })
 }
 
-/// Ask the running server for public-only CA status over the same-UID control socket.
+/// Ask the running server for public-only CA status over its control socket. The process
+/// behind it must run as this account, or, for root, as the data folder's owner (D436).
 ///
 /// # Errors
 /// Returns unavailable socket, peer-UID, framing, timeout or decode failures to the caller.
@@ -336,7 +347,12 @@ pub(crate) fn query_ca_status(data: &Path) -> io::Result<infraternal_server::ca_
         nix::sys::socket::getsockopt(&socket, nix::sys::socket::sockopt::PeerCredentials)?.uid();
     #[cfg(target_os = "macos")]
     let peer_uid = nix::unistd::getpeereid(&socket)?.0.as_raw();
-    if peer_uid != nix::unistd::Uid::effective().as_raw() {
+    let me = nix::unistd::Uid::effective().as_raw();
+    if !crate::server_control::peer_uid_is_server(
+        me,
+        peer_uid,
+        crate::server_control::data_owner(data),
+    ) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     socket.write_all(&0_u16.to_be_bytes())?;
@@ -354,7 +370,7 @@ pub(crate) fn query_ca_status(data: &Path) -> io::Result<infraternal_server::ca_
 
 /// Prove the server process is answering and print its active public Mesh fingerprint.
 ///
-/// The private same-UID control socket confirms that a server is running. The data file is only
+/// The private control socket confirms that a server is running. The data file is only
 /// used to read the public key that the active build loads; when both supported state roots are
 /// present, their identities must agree before the command reports success.
 pub(crate) fn mesh_status(data: &Path, json: bool) -> std::process::ExitCode {
@@ -430,14 +446,23 @@ fn mesh_status_failure(kind: io::ErrorKind, data: &Path) -> (String, String, &'s
 /// # Errors
 /// Refuses a stopped server, unsafe state path, conflicting copies, or malformed public identity.
 fn query_mesh_fingerprint(data: &Path) -> io::Result<String> {
-    // This same-account request must succeed before a state file can be described as running.
+    use infraternal_server::system_scope::unprivileged_system;
+    // This server-account request must succeed before a state file can be described as running.
     let _server_status = query_ca_status(data)?;
-    let uid = nix::unistd::Uid::effective().as_raw();
-    let key = select_server_mesh_key(
-        &data.join("mesh"),
-        infraternal_agent::sessions::state_path(None),
-        uid,
-    )?;
+    let me = nix::unistd::Uid::effective().as_raw();
+    let uid = crate::server_control::server_account(me, crate::server_control::data_owner(data));
+    let durable = data.join("mesh");
+    // Only a server that runs as this account, other than the unprivileged system server,
+    // has a legacy runtime copy this account can name (plan r4 G5, D436, #892). Root's
+    // `/run/infraternal` is not another account's server's, and the unprivileged system
+    // server keeps no runtime copy. Naming the durable folder twice reads it once.
+    let own_runtime = uid == me && !unprivileged_system(uid, data);
+    let runtime = if own_runtime {
+        infraternal_agent::sessions::state_path(None)
+    } else {
+        Ok(durable.clone())
+    };
+    let key = select_server_mesh_key(&durable, runtime, uid)?;
     let fingerprint = openssl::sha::sha256(&key);
     Ok(format!(
         "SHA256:{}",
@@ -525,7 +550,18 @@ fn public_mesh_key(directory: &Path, uid: u32) -> io::Result<Option<[u8; 32]>> {
         .map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
-fn current_binary() -> io::Result<PathBuf> {
+/// The image a reload (SIGHUP, or a restart request without a binary) starts: this server's
+/// own install path, read again so a newly installed image there is picked up.
+///
+/// The unprivileged system-scope server (D436, #892) never installs its own image: root
+/// installs releases and moves `releases/current`. Its reload target is therefore the release
+/// that link names now ([`crate::restart_binary::current_release`]), never the path it was
+/// started from, which still names the old release after `current` moved.
+fn current_binary(data: &Path) -> io::Result<PathBuf> {
+    use crate::restart_binary::{current_release, system_releases, unprivileged_system_scope};
+    if unprivileged_system_scope(nix::unistd::Uid::effective().as_raw(), data) {
+        return current_release(&system_releases(), 0);
+    }
     let running = std::env::current_exe()?;
     if running.as_os_str().as_bytes().ends_with(b" (deleted)")
         || running.as_os_str().as_bytes().starts_with(b"/memfd:")
@@ -544,6 +580,17 @@ fn current_binary() -> io::Result<PathBuf> {
         return Ok(configured);
     }
     Ok(running)
+}
+
+/// Whether a restart into another build must first mirror the durable Mesh state in
+/// `<data>/mesh` to the legacy runtime folder (`/run/infraternal` for root,
+/// `$XDG_RUNTIME_DIR/infraternal` for a user), where older builds look for it (#489).
+///
+/// The unprivileged system server never does (D436, #892): it cannot write root's
+/// `/run/infraternal`, has no `XDG_RUNTIME_DIR`, and every build that runs in its layout
+/// reads `<data>/mesh` directly.
+fn legacy_mesh_mirror(data: &Path) -> bool {
+    !infraternal_server::system_scope::this_process(data)
 }
 
 #[cfg(test)]
@@ -580,7 +627,11 @@ pub(crate) async fn request(
         })
         .transpose()?;
     let mut socket = UnixStream::connect(data.join("restart/control.sock")).await?;
-    if socket.peer_cred()?.uid() != nix::unistd::Uid::effective().as_raw() {
+    if !crate::server_control::peer_uid_is_server(
+        nix::unistd::Uid::effective().as_raw(),
+        socket.peer_cred()?.uid(),
+        crate::server_control::data_owner(data),
+    ) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let bytes = path
@@ -642,6 +693,11 @@ pub(crate) struct Replacement {
     /// kernel had refused it, so the late-exec recovery runs (#211 S4).
     #[cfg(feature = "staging-trust")]
     refuse_exec: bool,
+    /// The listening sockets of a socket-activated server, by name (D436, #892). Both the
+    /// successor and the recovery image receive them on descriptors 3 and up, so a warm
+    /// restart keeps every socket open. Set by [`replace`]; empty when the server bound its
+    /// own sockets.
+    listeners: Vec<(infraternal_shim::listen_fds::Name, std::os::fd::OwnedFd)>,
 }
 impl Replacement {
     /// Describe whether the selected image can receive a warm CA handoff.
@@ -689,6 +745,7 @@ impl Replacement {
             mesh_required: false,
             #[cfg(feature = "staging-trust")]
             refuse_exec: false,
+            listeners: Vec::new(),
         }
     }
 
@@ -760,15 +817,21 @@ impl Replacement {
     fn exec_recovery_only(mut self) -> io::Error {
         drop(self.input.take());
         self.recovery_input = Self::export_ca(self.source.as_ref(), &self.recovery);
-        let error = execute_image(&self.recovery, self.recovery_input.as_ref());
+        let error = execute_image(
+            &self.recovery,
+            self.recovery_input.as_ref(),
+            &self.listeners,
+        );
         drop(self.recovery_input.take());
+        crate::readopt_listeners(std::mem::take(&mut self.listeners));
         error
     }
 
     /// Exec the successor with a CA frame exported now; if that is refused, exec the pinned
     /// running image instead, with its own frame. Returns only when both execs failed.
     /// Anything in `hold` (an update's folder lock and verified file) lives until then and is
-    /// closed by the exec.
+    /// closed by the exec. Both images get the same listening sockets; when both execs
+    /// failed, the sockets go back to `main` for the in-process restart.
     pub(crate) fn exec(mut self) -> io::Error {
         let _hold = self.hold.take();
         // Built here, after shutdown and the Mesh handoff, so a late unlock still counts (#559).
@@ -777,16 +840,22 @@ impl Replacement {
         let error = if self.refuse_exec {
             io::ErrorKind::PermissionDenied.into()
         } else {
-            execute_image(&self.binary, self.input.as_ref())
+            execute_image(&self.binary, self.input.as_ref(), &self.listeners)
         };
         #[cfg(not(feature = "staging-trust"))]
-        let error = execute_image(&self.binary, self.input.as_ref());
+        let error = execute_image(&self.binary, self.input.as_ref(), &self.listeners);
         drop(self.input.take());
         tracing::warn!(error_kind = ?error.kind(), outcome = "recovering", "invalid image refused; recovering current image");
         // The first receiver may have been mapped to stdin. A separate frame is
         // essential: failed exec must never reuse or partially consume that frame.
         self.recovery_input = Self::export_ca(self.source.as_ref(), &self.recovery);
-        execute_image(&self.recovery, self.recovery_input.as_ref())
+        let error = execute_image(
+            &self.recovery,
+            self.recovery_input.as_ref(),
+            &self.listeners,
+        );
+        crate::readopt_listeners(std::mem::take(&mut self.listeners));
+        error
     }
 }
 
@@ -794,10 +863,20 @@ impl Replacement {
 /// same arguments and environment and `input` (or `/dev/null`) as stdin. Only
 /// returns when the kernel refused the exec, with the reason, so the caller can
 /// recover.
+///
+/// `listeners` are a socket-activated server's listening sockets; the new image
+/// receives them on descriptors 3 and up with `LISTEN_*` set (D436, #892). They
+/// stay open here whatever happens, so a recovery exec can pass them again.
 fn execute_image(
     binary: &crate::restart_binary::Opened,
     input: Option<&std::os::unix::net::UnixStream>,
+    listeners: &[(infraternal_shim::listen_fds::Name, std::os::fd::OwnedFd)],
 ) -> io::Error {
+    use std::os::fd::AsFd as _;
+    let listeners = listeners
+        .iter()
+        .map(|(name, fd)| (*name, fd.as_fd()))
+        .collect::<Vec<_>>();
     let execute = || -> io::Result<()> {
         let argv = std::iter::once(binary.path.as_os_str().to_owned())
             .chain(std::env::args_os().skip(1))
@@ -840,9 +919,15 @@ fn execute_image(
         // this server was started with, not the opt-out the mesh engine took
         // for this process; a refused exec gets the opt-out back (#522).
         #[cfg(target_os = "linux")]
-        infraternal_shim::with_launcher_thp(|| binary.image.execute(&argv, &environment))?;
+        infraternal_shim::with_launcher_thp(|| {
+            binary
+                .image
+                .execute_with_listeners(&argv, &environment, &listeners)
+        })?;
         #[cfg(not(target_os = "linux"))]
-        binary.image.execute(&argv, &environment)?;
+        binary
+            .image
+            .execute_with_listeners(&argv, &environment, &listeners)?;
         Ok(())
     };
     execute()
@@ -875,6 +960,10 @@ pub(crate) fn switch(
     // to the legacy runtime path once writers stop (#489), so an older build finds its
     // identity. An undo cannot go ahead without that mirror.
     let mesh = |mut replacement: Replacement, required: bool| -> Option<Replacement> {
+        if !legacy_mesh_mirror(data) {
+            // The unprivileged system server has no legacy runtime copy (D436, #892).
+            return Some(replacement);
+        }
         match infraternal_agent::sessions::state_path(None) {
             Ok(volatile) => {
                 replacement.mesh_handoff = Some((data.join("mesh"), volatile));
@@ -998,11 +1087,19 @@ pub(crate) fn run(
 }
 
 /// Cancel old runtime tasks/listeners before exec; independent PTY shims survive.
+///
+/// `listeners` are the socket-activated server's own copies of its listening sockets
+/// (`InheritedListeners::for_restart`), empty when it bound its own. The runtime's
+/// descriptors close with the runtime; these copies keep every socket open through the exec
+/// and reach the new image (D436, #892). If no image can be executed they go back to `main`,
+/// so the in-process restart serves the same sockets.
 pub(crate) fn replace(
     runtime: tokio::runtime::Runtime,
-    replacement: Replacement,
+    mut replacement: Replacement,
+    listeners: Vec<(infraternal_shim::listen_fds::Name, std::os::fd::OwnedFd)>,
     json: bool,
 ) -> std::process::ExitCode {
+    replacement.listeners = listeners;
     shutdown_runtime(runtime);
     let replacement = match replacement.handoff_after_quiescence() {
         Ok(replacement) => replacement,

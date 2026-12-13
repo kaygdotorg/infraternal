@@ -9,14 +9,13 @@
 //! The server keeps one folder (`--data`). It holds the database
 //! (`infraternal.sqlite`), sockets, the identity and trust files: databases and
 //! state, in D395's words. It cannot be split yet, so the whole folder maps to
-//! D395's *state* location, with no extra suffix, matching the Linux system
-//! path that already exists. On a Linux system with an infraternal agent in
-//! the shared base, the server gets its own 0700 `server/` child.
+//! D395's *state* location. On Linux, the system server always gets its own
+//! `server/` child of the shared base, owned by its own account (D436, #892).
 //!
 //! | Platform        | Data folder                                          |
 //! |-----------------|------------------------------------------------------|
 //! | Linux, per user | `$XDG_STATE_HOME/infraternal`, else `~/.local/state/infraternal` |
-//! | Linux, system   | `/var/lib/infraternal` (D229)                        |
+//! | Linux, system   | `/var/lib/infraternal/server` (D436)                 |
 //! | macOS, per user | `~/Library/Application Support/infraternal`          |
 //! | macOS, system   | `/Library/Application Support/infraternal`           |
 //!
@@ -98,21 +97,17 @@ pub struct Environment {
     pub home: Option<PathBuf>,
     /// The folder holding the running binary, where a release bundle keeps `web/`.
     pub binary_dir: Option<PathBuf>,
-    /// The Linux system base a machine-wide server defaults to: [`LINUX_SYSTEM_BASE`]
-    /// on a real machine. A debug-only test hook may point `detect` elsewhere so
-    /// the CLI integration tests reason about a fixture, never the real base.
+    /// The Linux system base whose `server/` child a machine-wide server defaults to:
+    /// [`LINUX_SYSTEM_BASE`] on a real machine. A debug-only test hook may point `detect`
+    /// elsewhere so the CLI integration tests reason about a fixture, never the real base.
     pub linux_system_base: PathBuf,
-    /// Whether an infraternal agent's state already sits in `linux_system_base`,
-    /// so a new machine-wide server takes the private `server/` child (see
-    /// `system_base_has_agent_state`). `detect` reads it from disk; tests set it.
-    pub agent_in_system_base: bool,
 }
 
 impl Environment {
     /// Read the real process environment, the effective user and the running binary's location.
     #[must_use]
     pub fn detect() -> Self {
-        let mut environment = Self::from_lookup(
+        let environment = Self::from_lookup(
             if cfg!(target_os = "macos") {
                 Os::MacOs
             } else {
@@ -129,10 +124,11 @@ impl Environment {
         // builds always use the real base.
         #[cfg(debug_assertions)]
         if let Some(base) = env::var_os("INFRATERNAL_TEST_LINUX_SYSTEM_BASE") {
-            environment.linux_system_base = PathBuf::from(base);
+            return Self {
+                linux_system_base: PathBuf::from(base),
+                ..environment
+            };
         }
-        environment.agent_in_system_base = environment.os == Os::Linux
-            && system_base_has_agent_state(&environment.linux_system_base);
         environment
     }
 
@@ -158,8 +154,6 @@ impl Environment {
                 .map(PathBuf::from),
             binary_dir,
             linux_system_base: PathBuf::from(LINUX_SYSTEM_BASE),
-            // Only `detect` looks at the disk; a built value starts with no agent state.
-            agent_in_system_base: false,
         }
     }
 
@@ -199,11 +193,10 @@ pub fn check_scope(
 /// The server's default data folder for a fresh install in this scope (see the module table).
 pub fn server_data_dir(scope: Scope, environment: &Environment) -> Result<PathBuf, PathError> {
     match (environment.os, scope) {
-        (Os::Linux, Scope::System) => Ok(if environment.agent_in_system_base {
-            environment.linux_system_base.join("server")
-        } else {
-            environment.linux_system_base.clone()
-        }),
+        // The unprivileged server's own folder, whether or not an infraternal agent shares
+        // the base (D436): the hardened install takes no other folder, so a fresh
+        // `server init --system` without `--data` must land here (#892 VM proof run 7).
+        (Os::Linux, Scope::System) => Ok(environment.linux_system_base.join("server")),
         (Os::Linux, Scope::User) => Ok(match &environment.xdg_state_home {
             Some(state) => state.join("infraternal"),
             None => environment
@@ -215,30 +208,6 @@ pub fn server_data_dir(scope: Scope, environment: &Environment) -> Result<PathBu
             .absolute_home()?
             .join("Library/Application Support/infraternal")),
     }
-}
-
-/// Whether an infraternal agent already keeps state in the Linux system base.
-///
-/// A new machine-wide server then takes the private `server/` child, so the two
-/// do not share one folder. A binary directory can also be part of a
-/// server-only release, so this looks for agent state or ownership markers,
-/// not for the binary itself. Only [`Environment::detect`] calls this; the
-/// result is stored on the environment so tests never read the real base.
-fn system_base_has_agent_state(base: &Path) -> bool {
-    [
-        "agent",
-        "state",
-        "sessions",
-        ".bootstrap-owner",
-        ".bootstrap-lock",
-        ".promotion-transaction",
-        "host-firewall-agent.json",
-    ]
-    .iter()
-    .any(|name| {
-        std::fs::symlink_metadata(base.join(name))
-            .is_ok_and(|entry| entry.is_dir() || entry.is_file())
-    })
 }
 
 /// The release bundle's `web/` folder beside the running binary, when it exists.
@@ -643,7 +612,6 @@ mod tests {
             home: Some(PathBuf::from("/home/someone")),
             binary_dir: None,
             linux_system_base: PathBuf::from(LINUX_SYSTEM_BASE),
-            agent_in_system_base: false,
         }
     }
 
@@ -665,16 +633,21 @@ mod tests {
         env::temp_dir().join(format!("init-{tag}-{}", uuid::Uuid::new_v4()))
     }
 
-    /// The four D395 defaults, with no `/server` suffix anywhere.
+    /// The four defaults: D395's folders, except the Linux system server, which always takes
+    /// its own `server/` child (D436).
     #[test]
-    fn fresh_defaults_follow_d395_on_every_platform() {
+    fn fresh_defaults_follow_d395_and_d436_on_every_platform() {
         assert_eq!(
             fresh(Scope::User, &linux()).data,
             PathBuf::from("/home/someone/.local/state/infraternal")
         );
         assert_eq!(
             fresh(Scope::System, &linux()).data,
-            PathBuf::from("/var/lib/infraternal")
+            PathBuf::from("/var/lib/infraternal/server")
+        );
+        assert_eq!(
+            fresh(Scope::System, &linux()).data,
+            PathBuf::from(LINUX_COMBINED_SERVER)
         );
         assert_eq!(
             fresh(Scope::User, &macos()).data,
@@ -684,42 +657,6 @@ mod tests {
             fresh(Scope::System, &macos()).data,
             PathBuf::from("/Library/Application Support/infraternal")
         );
-    }
-
-    /// A new install selects the private child only when infraternal agent state exists.
-    #[test]
-    fn combined_system_default_uses_the_server_child() {
-        let base = scratch("combined");
-        std::fs::create_dir_all(base.join("bin")).unwrap();
-        assert!(!system_base_has_agent_state(&base));
-        std::fs::create_dir(base.join("agent")).unwrap();
-        assert!(system_base_has_agent_state(&base));
-        // With the probe's answer recorded, the default takes the child.
-        let combined = Environment {
-            linux_system_base: base.clone(),
-            agent_in_system_base: true,
-            ..linux()
-        };
-        assert_eq!(
-            server_data_dir(Scope::System, &combined).unwrap(),
-            base.join("server")
-        );
-        std::fs::remove_dir(base.join("agent")).unwrap();
-        std::fs::create_dir(base.join("server")).unwrap();
-        assert!(!system_base_has_agent_state(&base));
-        std::fs::remove_dir_all(base).unwrap();
-    }
-
-    /// A standalone server may already use the name `server` for its web root.
-    #[test]
-    fn standalone_system_default_ignores_an_unrelated_server_child() {
-        let base = scratch("standalone-web");
-        std::fs::create_dir_all(base.join("server")).unwrap();
-        std::fs::write(base.join("server/index.html"), "standalone web").unwrap();
-        std::fs::write(base.join("infraternal.sqlite"), "standalone data").unwrap();
-        let standalone = system_base_has_agent_state(&base);
-        std::fs::remove_dir_all(&base).unwrap();
-        assert!(!standalone);
     }
 
     /// An absolute `XDG_STATE_HOME` is honoured; empty or relative ones are ignored (XDG spec).

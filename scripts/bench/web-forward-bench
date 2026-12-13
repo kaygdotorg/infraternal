@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Prices the app file server hop on a perf VM (D436, #892, morning question 1).
+#
+# Starts a real app file server the way its units will: socket-activated on
+# /run/infraternal-web/{http,reload}.sock with the descriptor names "http" and
+# "reload", as an unprivileged account (nobody), serving a root-owned copy of
+# the web build given. Then runs the web_forward_bench example against it,
+# which compares the server reading the files itself with the server
+# forwarding to the file server, and reports the file server's memory.
+#
+# Usage (as root, because the copy must be root-owned and the file server must
+# drop to another account):
+#   sudo scripts/bench/web-forward-bench <infraternal binary> <web_forward_bench binary> <web build folder> \
+#       [--asset <path>] [--requests <n>] [--loads <n>]
+#
+# Build the two binaries first, from the repo root inside `nix develop`:
+#   cargo build --release -p infraternal --bin infraternal
+#   cargo build --release -p infraternal-server --example web_forward_bench --features web-forward
+#
+# Output: JSON lines on standard output (see the example's module comment).
+# Nothing outside a fresh /var/tmp/wfb.* folder and /run/infraternal-web is
+# touched, and both are removed at exit. It refuses to run when
+# /run/infraternal-web already exists, so a real install is never disturbed.
+set -euo pipefail
+
+if [ "$#" -lt 3 ]; then
+    sed -n '2,23p' "$0" >&2
+    exit 2
+fi
+binary=$(realpath "$1")
+bench=$(realpath "$2")
+web=$(realpath "$3")
+shift 3
+
+if [ "$(id -u)" != 0 ]; then
+    echo "web-forward-bench: run as root (see the usage)" >&2
+    exit 2
+fi
+for tool in systemd-socket-activate setpriv; do
+    command -v "$tool" >/dev/null || { echo "web-forward-bench: $tool is missing" >&2; exit 2; }
+done
+run_dir=/run/infraternal-web
+if [ -e "$run_dir" ]; then
+    echo "web-forward-bench: $run_dir exists; stop the real file server first" >&2
+    exit 2
+fi
+
+work=$(mktemp -d /var/tmp/wfb.XXXXXX)
+server_pid=
+cleanup() {
+    if [ -n "$server_pid" ]; then
+        kill "$server_pid" 2>/dev/null || true
+        wait "$server_pid" 2>/dev/null || true
+    fi
+    rm -rf "$work" "$run_dir"
+}
+trap cleanup EXIT
+
+# The file server accepts only a root-owned folder no group or other can write.
+cp -a "$web" "$work/web"
+chown -R root:root "$work/web"
+chmod -R u=rwX,go=rX "$work/web"
+chmod 0755 "$work"
+mkdir -m 0755 "$run_dir"
+
+# The service manager's handover, as the units do it: two listening sockets,
+# named, then the program as an unprivileged account (setpriv keeps the
+# process id, so LISTEN_PID still names it).
+systemd-socket-activate \
+    -l "$run_dir/http.sock" -l "$run_dir/reload.sock" --fdname=http:reload \
+    setpriv --reuid=65534 --regid=65534 --clear-groups \
+    "$binary" __web-files --web-root "$work/web" &
+server_pid=$!
+
+# Wait for the sockets to exist before the bench connects; activation itself
+# happens on the first connection.
+for _ in $(seq 1 100); do
+    [ -S "$run_dir/http.sock" ] && break
+    sleep 0.05
+done
+[ -S "$run_dir/http.sock" ] || { echo "web-forward-bench: the sockets never appeared" >&2; exit 1; }
+
+echo "{\"test\":\"setup\",\"binary\":\"$binary\",\"web\":\"$web\",\"kernel\":\"$(uname -r)\",\"cpus\":$(nproc)}"
+"$bench" --web "$work/web" --socket "$run_dir/http.sock" --file-server-pid "$server_pid" "$@"

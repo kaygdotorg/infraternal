@@ -22,6 +22,7 @@ async fn review_default_server_must_register_remote_join() {
         }),
         behind_proxy: false,
         trusted_proxies: Vec::new(),
+        inherited: crate::InheritedListeners::default(),
     };
     let (app, _, _, auth) = build_router_core(
         config,
@@ -116,6 +117,7 @@ async fn independent_review_configured_server_mounts_ca_unlock_routes() {
         }),
         behind_proxy: false,
         trusted_proxies: Vec::new(),
+        inherited: crate::InheritedListeners::default(),
     };
     let (identity, material) = crate::remote_runtime::tests::server_material_for_name("localhost");
     let issuer = material.issuer().clone();

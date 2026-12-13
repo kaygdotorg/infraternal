@@ -95,6 +95,16 @@ test = false
 bench = false
 doc = false
 
+# The socket-activation probe for `tests/listen_fds.rs` (D436, #892). Adoption changes the
+# environment, which is sound only before a second thread exists, so it runs as its own
+# single-threaded binary, built and found the same way as the detachment probe above.
+[[bin]]
+name = "infraternal-shim-listen-fds-probe"
+path = "tests/fixtures/listen_fds_probe.rs"
+test = false
+bench = false
+doc = false
+
 # The old engines are retained only for reproducible comparison measurements.
 [[example]]
 name = "vt_compare"

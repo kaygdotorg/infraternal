@@ -150,6 +150,7 @@ async fn registration_session(behind_proxy: bool) {
             } else {
                 vec![]
             },
+            inherited: crate::InheritedListeners::default(),
         },
         EmbeddedAgent::from_test_socket(agent),
     )

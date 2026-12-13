@@ -179,7 +179,8 @@ fn a_system_reinstall_moves_its_custom_folder_unless_data_is_given() {
     let custom = machine.root.join("custom state");
     fs::create_dir_all(&custom).expect("the old data folder");
     let custom = custom.to_str().expect("utf-8 path");
-    let base = machine.system_base();
+    // The system default is the unprivileged server's own `server/` child (D436).
+    let base = machine.system_base().join("server");
     let base = base.to_str().expect("utf-8 path");
     fs::write(
         machine.system_unit(),

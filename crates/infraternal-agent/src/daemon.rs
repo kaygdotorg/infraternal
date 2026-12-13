@@ -649,7 +649,11 @@ pub(crate) fn open_refusal(error: &io::Error) -> infraternal_plugin_api::admissi
         (Some(RootlessRefusal::ExecutionAccountMissing(uid)), _) => OpenRefusal::NoLogin {
             execution_uid: Some(uid),
         },
-        (Some(RootlessRefusal::OtherAccount), _) => OpenRefusal::Permission,
+        // The server's own account reads as the same rootless refusal, so the person is told
+        // to install the infraternal agent on this device (D436, #892).
+        (Some(RootlessRefusal::OtherAccount | RootlessRefusal::ServerAccount), _) => {
+            OpenRefusal::Permission
+        }
         (
             None,
             io::ErrorKind::InvalidInput
@@ -765,6 +769,18 @@ mod refusal_tests {
         // An account that exists but is not this infraternal agent's own.
         let other = crate::logins::account("root").unwrap_err();
         assert_eq!(open_refusal(&other), OpenRefusal::Permission);
+    }
+
+    /// The unprivileged system server's agent refuses a login or shell as its own account,
+    /// with the same refusal the web turns into "install the infraternal agent on this
+    /// device"; without the switch, and for other accounts, nothing changes (D422, #892).
+    #[test]
+    fn server_account_open_is_refused_as_rootless() {
+        let refused = crate::logins::own_account_open_for(true, 991, 991).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(open_refusal(&refused), OpenRefusal::Permission);
+        assert!(crate::logins::own_account_open_for(false, 991, 991).is_ok());
+        assert!(crate::logins::own_account_open_for(true, 1000, 991).is_ok());
     }
 }
 
@@ -1210,6 +1226,7 @@ async fn open_requested(
                 "readiness cannot select a person login",
             ));
         }
+        crate::logins::own_account_open(input.uid)?;
         let session = sessions::launch_with_readiness(
             exe, state, manager, input.uid, input.cols, input.rows, true,
         )
@@ -1234,6 +1251,8 @@ async fn open_requested(
                 false,
             )
         };
+        // The unprivileged server's own account never opens a login (D422, D436).
+        crate::logins::own_account_open(user.uid.as_raw())?;
         // A direct open never falls back to root: the account that was recorded
         // is the one that must run, and this is the only place it is resolved.
         if fallback && input.refuse_fallback {
@@ -1270,6 +1289,7 @@ async fn open_requested(
                 "login preparation requires a person",
             ));
         }
+        crate::logins::own_account_open(input.uid)?;
         (input.uid, None)
     };
     let group = match (endpoint.as_deref(), input.person) {
