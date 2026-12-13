@@ -176,6 +176,41 @@ pub(super) fn recover_with(
     }
 }
 
+/// For `uninstall --system` of a committed install (#801 L1): whether the pending join
+/// `join` holds a [`SETTLING`] marker this install's settle wrote, proven by its digest being
+/// that of the identity in the agent's folder `agent`. `false` when there is no marker. A
+/// marker that is there but can't be proven (another identity's digest, contents that are no
+/// digest, no identity in `agent`, a file the marker rules refuse) is an error: uninstall
+/// can't tell whose settle it is, so it changes nothing.
+///
+/// The caller holds the pending join's lock, and asks before anything is removed: the agent's
+/// folder, which the proof reads, may be moved or removed later in the same uninstall.
+///
+/// # Errors
+/// The marker isn't proven to be this install's, or a filesystem error.
+pub(crate) fn proven_settle_marker(join: &Path, agent: &Path) -> io::Result<bool> {
+    let marker = join.join(SETTLING);
+    match std::fs::symlink_metadata(&marker) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    open_join_folder(join)?;
+    let recorded = read_marker(&marker)?;
+    if recorded.is_some() && recorded == identity_digest(agent)? {
+        return Ok(true);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "{} holds a join marker that doesn't match this install's identity, so uninstall can't tell whose join it is. Nothing was changed. To keep that folder and go on, move it aside as root (sudo mv -T {} {}-kept), then run this again.",
+            join.display(),
+            join.display(),
+            join.display()
+        ),
+    ))
+}
+
 /// The offer digest a marker holds, or `None` when its contents are not one digest.
 ///
 /// Only a marker [`Settle::mark`](super::Settle::mark) could have written is read (#901):

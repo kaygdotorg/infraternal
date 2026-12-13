@@ -253,7 +253,25 @@ pub(super) fn remove_at(
     if keep {
         infraternal_plugin_api::uninstall_state::check_destination(&data, &backup, owner)?;
     }
+    // Whether the pending join's marker is this install's, proven against the identity in the
+    // agent's folder while that folder is still there. A marker that can't be proven stops
+    // the uninstall here, with nothing changed.
+    let marker_proven = match join_lock {
+        Some(_) => {
+            check_ancestors(root, &join, owner)?;
+            crate::up_link_helper::proven_settle_marker(&join, &data)?
+        }
+        None => false,
+    };
     journal.ensure_removal(expected, &state, keep)?;
+    // Clear the pending join first, before the agent's folder is kept aside or removed: a
+    // retry after a crash past this point finds the proven marker gone and has nothing to
+    // prove again; one before it finds the folder the proof reads as it was. Only what is
+    // proven to be this install's goes (`clear_pending_join`).
+    let cleared = match join_lock {
+        Some(_) => crate::up_link_helper::clear_pending_join(&join, marker_proven)?,
+        None => crate::up_link_helper::Cleared::Nothing,
+    };
     if keep {
         // A helper that owns the lock makes the open above fail without
         // stopping the unit. Once keep owns the lock, the helper cannot
@@ -287,17 +305,16 @@ pub(super) fn remove_at(
         remove_entry(root, owner, entry, &mut left)?;
     }
     manager(&["daemon-reload"])?;
-    // Before the base folder, which then has nothing else of ours in it. A retry finds it gone.
-    if join_lock.is_some() {
-        check_ancestors(root, &join, owner)?;
-        if crate::up_link_helper::clear_pending_join(&join)?
-            == crate::up_link_helper::Cleared::KeptRetired
-        {
-            left.push(format!(
-                "Left {} because it keeps folders an earlier up set aside.",
-                join.display()
-            ));
-        }
+    match cleared {
+        crate::up_link_helper::Cleared::KeptRetired => left.push(format!(
+            "Left {} because it keeps folders an earlier up set aside.",
+            join.display()
+        )),
+        crate::up_link_helper::Cleared::KeptUnknown => left.push(format!(
+            "Left {} because it holds files this install didn't make.",
+            join.display()
+        )),
+        crate::up_link_helper::Cleared::Nothing | crate::up_link_helper::Cleared::Removed => {}
     }
     drop(join_lock);
     // Do not take the PATH link away until all other substantive cleanup is done.

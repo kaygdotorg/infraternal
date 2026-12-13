@@ -858,28 +858,52 @@ pub(super) fn start_over(join: &Path) -> io::Result<()> {
     remove_join_folder(join)
 }
 
-/// `uninstall --system` of a committed install: remove the pending join `join` the way
-/// recovery does beside a committed install ([`recover`]), so the fresh `up` that follows
-/// starts a new join with no settle to recover (#801 L1). A marker can be left there when an
-/// install committed and its [`Settle::finish`] did not run; without this, the next `up`
-/// would read it as a join whose keys are gone. Retired agent folders ([`RETIRED_PREFIX`])
-/// are kept, as everywhere else. Nothing is done when there is no pending join.
+/// `uninstall --system` of a committed install: clear what is proven to be this install's
+/// from the pending join `join`, so the fresh `up` that follows starts a new join with no
+/// settle to recover (#801 L1). A marker can be left there when an install committed and its
+/// [`Settle::finish`] did not run; without this, the next `up` would read it as a join whose
+/// keys are gone.
+///
+/// Only the [`SETTLING`] marker is removed, and only when `marker_proven`
+/// ([`proven_settle_marker`], asked before the uninstall removed anything). Everything else
+/// is left as it is: retired agent folders ([`RETIRED_PREFIX`]), which are never deleted, and
+/// anything this install can't be shown to have made (an identity of another join, a folder
+/// of someone else's). The folder itself goes only when nothing is left in it. Nothing is
+/// done when there is no pending join.
 ///
 /// The caller holds the pending join's lock ([`lock_join`]).
 ///
 /// # Errors
 /// The folder is not a private folder of this account's, or a filesystem error.
-pub(crate) fn clear_pending_join(join: &Path) -> io::Result<Cleared> {
+pub(crate) fn clear_pending_join(join: &Path, marker_proven: bool) -> io::Result<Cleared> {
     if std::fs::symlink_metadata(join).is_err() {
         return Ok(Cleared::Nothing);
     }
     open_join_folder(join)?;
-    remove_join_folder(join)?;
-    Ok(if std::fs::symlink_metadata(join).is_ok() {
-        Cleared::KeptRetired
-    } else {
-        Cleared::Removed
-    })
+    if marker_proven {
+        unmark(join)?;
+    }
+    let mut left = Cleared::Removed;
+    for entry in std::fs::read_dir(join)? {
+        let entry = entry?;
+        let retired = entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(RETIRED_PREFIX.as_bytes())
+            && entry.file_type()?.is_dir();
+        if !retired {
+            left = Cleared::KeptUnknown;
+        } else if left == Cleared::Removed {
+            left = Cleared::KeptRetired;
+        }
+    }
+    if left == Cleared::Removed {
+        std::fs::remove_dir(join)?;
+        if let Some(parent) = join.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+    }
+    Ok(left)
 }
 
 /// What [`clear_pending_join`] left.
@@ -892,6 +916,8 @@ pub(crate) enum Cleared {
     /// The pending join stays, holding only folders set aside earlier, which are never
     /// deleted.
     KeptRetired,
+    /// The pending join stays, holding something this install can't be shown to have made.
+    KeptUnknown,
 }
 
 /// The name a retired agent folder gets in the pending join, followed by its number
@@ -1304,6 +1330,7 @@ where
 /// What the next `up` does with a settle a crash or a failed undo left behind.
 #[path = "up_link_recover.rs"]
 mod recover_settle;
+pub(crate) use recover_settle::proven_settle_marker;
 pub(super) use recover_settle::{InstallState, Recovered, foreign_agent_folder, recover};
 
 /// The settle, the key holder and recovery, each on a private scratch root.

@@ -797,6 +797,93 @@ fn uninstall_then_up_joins_again_as_a_new_device() {
     assert!(join.join("retired-1/agent").is_dir());
 }
 
+/// `uninstall --system` removes from the pending join only what it proves is this install's
+/// (#801 L1): the settle marker, when its digest is the agent's identity's. A private folder
+/// of someone else's and the identity of another pending join are left, and the uninstall says
+/// so; a marker for another identity stops the uninstall before anything changes.
+#[test]
+fn uninstall_leaves_pending_join_contents_it_cannot_prove() {
+    let owner = nix::unistd::geteuid().as_raw();
+
+    // An unrelated private folder beside the proven marker: the marker goes, the folder stays.
+    let machine = Substitute::new(true);
+    let host = uuid::Uuid::new_v4();
+    committed_with_leftover_join(&machine.0, host);
+    let join = machine.0.join("var/lib/infraternal/join");
+    let unrelated = join.join("someone-elses");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&unrelated)
+        .unwrap();
+    fs::write(unrelated.join("notes"), "kept\n").unwrap();
+    let left = super::install::uninstall::tests::uninstall_system(&machine.0, owner, host).unwrap();
+    assert!(!machine.0.join("var/lib/infraternal/agent").exists());
+    assert!(!join.join("settling").exists());
+    assert_eq!(
+        fs::read_to_string(unrelated.join("notes")).unwrap(),
+        "kept\n"
+    );
+    assert!(join.join("retired-1/agent").is_dir());
+    assert!(
+        left.iter().any(|line| line
+            == &format!(
+                "Left {} because it holds files this install didn't make.",
+                join.display()
+            )),
+        "{left:?}"
+    );
+
+    // Another pending join's identity, with no marker: it stays as it was.
+    let machine = Substitute::new(true);
+    let host = uuid::Uuid::new_v4();
+    super::install::uninstall::tests::installed(&machine.0, owner, host);
+    fs::set_permissions(
+        machine.0.join("var/lib/infraternal"),
+        fs::Permissions::from_mode(0o711),
+    )
+    .unwrap();
+    let join = machine.0.join("var/lib/infraternal/join");
+    let pending = crate::up_link_helper::fresh_holder(&join, "build-02".to_owned(), false)
+        .unwrap()
+        .offer()
+        .clone();
+    super::install::uninstall::tests::uninstall_system(&machine.0, owner, host).unwrap();
+    assert!(!machine.0.join("var/lib/infraternal/agent").exists());
+    assert!(join.join("node-identity").is_dir());
+    let again = crate::up_link_helper::fresh_holder(&join, "build-02".to_owned(), false)
+        .unwrap()
+        .offer()
+        .clone();
+    assert_eq!(again.installation_id.0, pending.installation_id.0);
+    assert_eq!(again.identity_key, pending.identity_key);
+
+    // A marker for another identity: the uninstall can't tell whose it is and changes nothing.
+    let machine = Substitute::new(true);
+    let host = uuid::Uuid::new_v4();
+    committed_with_leftover_join(&machine.0, host);
+    let join = machine.0.join("var/lib/infraternal/join");
+    crate::up_link_helper::write_marker(&join, &[7; 32]);
+    let refused =
+        super::install::uninstall::tests::uninstall_system(&machine.0, owner, host).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("doesn't match this install's identity"),
+        "{refused}"
+    );
+    assert!(
+        machine
+            .0
+            .join("var/lib/infraternal/agent/node-identity")
+            .is_dir()
+    );
+    assert!(join.join("settling").exists());
+    // Once the person moved that marker away, the same uninstall goes through.
+    fs::rename(join.join("settling"), machine.0.join("settling-kept")).unwrap();
+    super::install::uninstall::tests::uninstall_system(&machine.0, owner, host).unwrap();
+    assert!(!machine.0.join("var/lib/infraternal/agent").exists());
+}
+
 /// How a join can be cut off after the roster commit landed, before anything finished
 /// installing (#801 L1): what the device has then.
 #[derive(Clone, Copy, Debug)]
