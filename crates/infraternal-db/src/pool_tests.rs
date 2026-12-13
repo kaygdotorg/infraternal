@@ -878,7 +878,12 @@ async fn wal_shrinks_back_after_a_long_read_ends() {
             .read(move |tx| {
                 let seen: i64 = tx.query_row("SELECT count(*) FROM t", [], |row| row.get(0))?;
                 let _ = started.send(seen);
-                let _ = wait.recv_timeout(PATIENCE);
+                // Hold the snapshot until the test sends `release`, however long the 400
+                // writes take: with the WAL pinned, each commit tries an inline checkpoint
+                // that syncs, and on a host busy writing build output the batch outran a 20 s
+                // timeout here, ended the pin early and let the WAL rewind (#963). This is
+                // still no hang: a failing test drops `release`, which ends the wait.
+                let _ = wait.recv();
                 Ok::<_, Error>(seen)
             })
             .await
