@@ -301,8 +301,8 @@ fn a_relay_being_ordered_outlives_its_request_by_the_grace() {
     assert!(!relays.0.contains_key("code-o"));
 }
 
-/// The way out names the server's address only as a shell takes it safely (Astra slice c r4 P2
-/// #1): a name bare and byte for byte, with or without a port; a bracketed IPv6 address in single
+/// The way out names the server's address only as a shell takes it safely (#801):
+/// a name bare and byte for byte, with or without a port; a bracketed IPv6 address in single
 /// quotes, since bare brackets are a pathname pattern; and anything else, a hostile origin
 /// included, not at all: the sentence then names no command and holds nothing of the origin.
 #[test]

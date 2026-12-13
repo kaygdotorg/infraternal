@@ -1,4 +1,4 @@
--- A join-link request the server refused for good (#801 L1 slice c, Astra slice c r4).
+-- A join-link request the server refused for good (#801 L1 slice c).
 -- The approver's answer was an anchor alone, which L1 refuses: nothing ties it to the host that
 -- owns the live record. The refusal used to live only in the request's relay, in memory, which a
 -- full relay table can evict while the request row is still pending; a later tap then started

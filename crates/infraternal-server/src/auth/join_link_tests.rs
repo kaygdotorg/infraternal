@@ -621,7 +621,7 @@ async fn an_anchor_after_an_interrupted_enrollment_is_refused_and_frees_its_plac
     ));
 }
 
-/// An anchor refusal is final even when its relay is gone (Astra slice c r4): the relay table
+/// An anchor refusal is final even when its relay is gone (#801): the relay table
 /// lives in memory and can evict it while the request row is still pending. The host's wait
 /// reads the refusal kept on the row and is over at once, before anyone taps again. A new tap
 /// reads it too: the approver's next answer, a proposal now, gets the same
@@ -1710,8 +1710,7 @@ async fn an_answer_nobody_may_send_costs_no_keeper_work() {
 /// the host is told to keep waiting (409, `LinkStale`), not that its request is over (401), and
 /// the approver sees the answer go stale so it can sign again. That answer keeps its own
 /// outcome: once the re-signed answer commits, a late proof for the evicted one reads `stale`,
-/// never the other answer's commit, and a number never sent is refused (Astra slice c r4 P2
-/// #3).
+/// never the other answer's commit, and a number never sent is refused (#801).
 #[tokio::test]
 async fn an_evicted_checkpoint_makes_the_answer_stale_not_the_request_over() {
     let (mut f, mut approver) = keeper_fixture().await;

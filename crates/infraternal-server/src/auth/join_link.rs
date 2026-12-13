@@ -114,8 +114,8 @@ const ANCHOR_REFUSED: &str = "anchor_refused";
 ///
 /// The address stands in a command a person pastes into a root shell, so it goes in only as
 /// [`command_address`] gives it: a name bare, a bracketed IPv6 address in single quotes. Any
-/// other origin gets [`ANCHOR_REFUSED_NO_ADDRESS`], which names no command at all (Astra slice c
-/// r4 P2 #1). The web page follows the same rule, so the two sentences stay byte for byte the
+/// other origin gets [`ANCHOR_REFUSED_NO_ADDRESS`], which names no command at all (#801).
+/// The web page follows the same rule, so the two sentences stay byte for byte the
 /// same.
 fn anchor_refused_text(origin: &str) -> String {
     command_address(origin).map_or_else(
@@ -509,7 +509,7 @@ fn subject_reply(stage: &Stage) -> LinkSubjectReply {
 /// re-signs), else, for the relay's current answer, what its stage says. Every answer that was
 /// decided has its outcome recorded, by the keeper or by its checkpoint going stale. So a
 /// number with none that isn't the current answer was never sent, or its outcome has gone: it
-/// is refused, and never reads another answer's commit (Astra slice c r4 P2 #3). A commit is
+/// is refused, and never reads another answer's commit (#801). A commit is
 /// only ever read from its own record: a committed relay holds no current answer.
 fn reply_for(relay: &Relay, seq: u32) -> LinkSubjectReply {
     if let Some((_, reply)) = relay.outcomes.iter().find(|(ordered, _)| *ordered == seq) {
@@ -667,7 +667,7 @@ impl Auth {
         }
         // A request the server refused for good ([`Self::link_refuse`]) stays refused when its
         // relay is gone: the new relay starts ended, so the tapping person reads the same
-        // refusal and nothing is relayed or served (Astra slice c r4).
+        // refusal and nothing is relayed or served (#801).
         let refused = row.get::<Option<&str>, _>("link_refused") == Some(ANCHOR_REFUSED);
         tx.commit().await?;
         let mut relays = self.link_relays.lock().await;
