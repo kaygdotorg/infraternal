@@ -14,7 +14,7 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 use nix::errno::Errno;
-use nix::fcntl::{AtFlags, OFlag, openat, readlinkat, renameat};
+use nix::fcntl::{AtFlags, OFlag, openat, readlinkat};
 use nix::libc;
 use nix::sys::stat::{FileStat, Mode, fchmod, fstat, fstatat, mkdirat};
 use nix::unistd::{UnlinkatFlags, fchown, fsync, symlinkat, unlinkat};
@@ -246,14 +246,22 @@ pub(in crate::up) fn move_entry(
         }
     };
     still(from, name, checked_as)?;
-    match renameat(&from.fd, name, &to.fd, to_name) {
+    // Never over an existing name (Astra #901 r16 P3): RENAME_NOREPLACE on Linux,
+    // RENAME_EXCL on macOS. A plain rename would replace whatever appeared at `to_name`.
+    match rustix::fs::renameat_with(
+        &from.fd,
+        name,
+        &to.fd,
+        to_name,
+        rustix::fs::RenameFlags::NOREPLACE,
+    ) {
         Ok(()) => {
             fsync(&to.fd)?;
             fsync(&from.fd)?;
             still(to, to_name, checked_as)?;
             return Ok(checked_as);
         }
-        Err(Errno::EXDEV) => {}
+        Err(rustix::io::Errno::XDEV) => {}
         Err(errno) => return Err(errno.into()),
     }
     match kind {
@@ -308,5 +316,43 @@ mod tests {
     #[test]
     fn retired_folders_use_the_prefix_the_helper_keeps() {
         assert_eq!(super::RETIRED_PREFIX, crate::up_link_helper::RETIRED_PREFIX);
+    }
+
+    /// Astra #901 r16 P3: a move never replaces what is already at the new name. Both
+    /// entries stay as they were, and the move fails.
+    #[test]
+    fn a_move_never_replaces_the_name_it_moves_to() {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let root = std::env::temp_dir().join(format!("pin-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        for folder in ["from", "to"] {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(root.join(folder))
+                .unwrap();
+            std::fs::write(root.join(folder).join("entry"), folder).unwrap();
+        }
+        let owner = nix::unistd::geteuid().as_raw();
+        let held = super::open_root(&root, owner).unwrap();
+        let from = super::open_folder(&held, "from", owner).unwrap().unwrap();
+        let to = super::open_folder(&held, "to", owner).unwrap().unwrap();
+        let checked = super::identity(&super::stat_at(&from, "entry").unwrap().unwrap());
+        let moved = super::move_entry(&from, "entry", &to, "entry", super::Kind::File, checked);
+        assert_eq!(
+            moved.map_err(|error| error.kind()),
+            Err(std::io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("from/entry")).unwrap(),
+            "from"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("to/entry")).unwrap(),
+            "to"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
