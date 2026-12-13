@@ -54,7 +54,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use infraternal_roster::{
-    CompositeKey, InstallMode, Pin,
+    CompositeKey, InstallMode, Operation, Pin,
     codec::Reader,
     join_link::{HostOffer, Proposal},
     object::{Header, ObjectType, RawSignature},
@@ -240,6 +240,12 @@ pub(super) struct Relay {
     /// end of the same relay (its checkpoint evicted, say) must not count it against the
     /// approver's cap again (#801).
     released: bool,
+    /// Set with the commit when the change was the §9 re-join: an `AddMachine` for a host the
+    /// server already has a row for. The approver's page shows a device coming back only then.
+    /// Kept apart from [`Self::released`], which is only about the approver's places: any
+    /// commit for a host with a row frees its place, a key replacement too, but a key
+    /// replacement is no re-join.
+    rejoined: bool,
     /// What the keeper made of each answer, by number, once a proof for it was ordered. Every
     /// decided answer keeps its own, not only the latest, so a retried proof for any older
     /// answer still reads what became of it (`stale`), never another answer's outcome
@@ -440,10 +446,10 @@ fn status(relay: &Relay) -> Value {
         "state": relay.stage.word(),
         "resigns_left": (1 + MAX_RESIGNS).saturating_sub(relay.sent).min(MAX_RESIGNS),
     });
-    // A committed change for a host the server already has a row for (§9) is released at the
-    // commit ([`Auth::link_order_proof`]): that is a device coming back, which the approver's
-    // page shows as such. A released relay that ended later says `ended` and nothing more.
-    if relay.released && matches!(relay.stage, Stage::Committed(_)) {
+    // A §9 re-join (an `AddMachine` for a host the server already has a row for) is a device
+    // coming back, which the approver's page shows as such ([`Auth::link_order_proof`]). A
+    // relay that ended later says `ended` and nothing more.
+    if relay.rejoined && matches!(relay.stage, Stage::Committed(_)) {
         value["rejoined"] = json!(true);
     }
     if let Stage::Ended(reason) = relay.stage {
@@ -549,6 +555,7 @@ impl Auth {
                 answer: None,
                 stage: Stage::Approved,
                 released: false,
+                rejoined: false,
                 outcomes: Vec::new(),
             },
         )
@@ -909,7 +916,7 @@ impl Auth {
         self.join_keeper.get().ok_or(Error::RemoteUnavailable)?;
         // Take the proposal out and reserve it under the lock, order it without holding the
         // lock, and record the outcome only if the relay still holds that reservation.
-        let (proposal, offer) = {
+        let (proposal, offer, adds) = {
             let mut relays = self.link_relays.lock().await;
             let relay = relays.0.get_mut(&code_hash).ok_or(Error::Denied)?;
             let to_order = match (&relay.stage, &relay.answer) {
@@ -933,7 +940,10 @@ impl Auth {
                     .await;
             };
             relay.stage = Stage::Ordering(seq);
-            (proposal, Arc::clone(&relay.offer))
+            // Read from the proposal before the keeper takes it: whether this change adds the
+            // host's record (§9 re-join when the server has its row) or replaces its key.
+            let adds = matches!(proposal.operation(), Operation::AddMachine(_));
+            (proposal, Arc::clone(&relay.offer), adds)
         };
         // Ordered and recorded in its own task: a caller that goes away (a closed connection
         // drops this future) must never leave the answer reserved, or a change the keeper
@@ -946,6 +956,7 @@ impl Auth {
             proposal,
             signature,
             offer,
+            adds,
         };
         tokio::spawn(async move { auth.link_order_proof(order, now).await })
             .await
@@ -962,15 +973,18 @@ impl Auth {
             proposal,
             signature,
             offer,
+            adds,
         } = order;
         let keeper = self.join_keeper.get().ok_or(Error::RemoteUnavailable)?;
         let host = offer.installation_id.0;
         let outcome = keeper.order_link_change(proposal, signature, offer).await;
-        // A host the server already has a row for (§9: one that predates the roster, adding its
-        // record) can never redeem: the redeem issues a receipt only for a row its own approval
-        // made. The roster change stands on the host's own proof; the old enrollment is neither
-        // touched nor vouched for. So its request is over for the approver once it commits. A
-        // storage error reads as no row, which only keeps the approver's place until the grace.
+        // A host the server already has a row for can never redeem: the redeem issues a receipt
+        // only for a row its own approval made. The roster change stands on the host's own
+        // proof; the old enrollment is neither touched nor vouched for. So its request is over
+        // for the approver once it commits, whatever the change. Only an `AddMachine` for it is
+        // the §9 re-join (one that predates the roster, adding its record) the page shows as
+        // `rejoined`; a key replacement is not. A storage error reads as no row, which only
+        // keeps the approver's place until the grace and says nothing of a re-join.
         let known = matches!(outcome, LinkOrder::Committed(_))
             && self.host_row_exists(&host).await.unwrap_or(false);
         let mut relays = self.link_relays.lock().await;
@@ -986,6 +1000,7 @@ impl Auth {
                 // now. Set once: the relay is committed only once.
                 relay.expires = now + COMMITTED_GRACE;
                 relay.released = known;
+                relay.rejoined = known && adds;
                 LinkSubjectReply::Committed
             }
             LinkOrder::Stale if relay.sent <= MAX_RESIGNS => {
@@ -1138,6 +1153,8 @@ struct OrderedProof {
     proposal: Proposal,
     signature: RawSignature,
     offer: Arc<HostOffer>,
+    /// Whether the proposal adds the host's record (`AddMachine`) rather than replacing its key.
+    adds: bool,
 }
 
 /// Decode the approver's answer: a proposal with `tag_approver`, or `tag_anchor` alone, each

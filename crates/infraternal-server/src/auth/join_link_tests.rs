@@ -980,6 +980,111 @@ async fn a_host_with_a_server_row_joins_the_roster_and_frees_its_place() {
     }
 }
 
+/// A host already in the roster, reinstalled with new keys: the same installation ID, name, mode
+/// and uid, as [`HostOffer::new`] makes it.
+fn reinstalled(host: &Host) -> Host {
+    let key = infraternal_sig::SecretKey::generate().unwrap();
+    let offer = HostOffer::new(
+        InstallationId(*host.id.as_bytes()),
+        CompositeKey::from_public(key.public_key()),
+        Some(rand::random::<[u8; 32]>()),
+        InstallMode::User,
+        Some(1000),
+        host.name.clone(),
+    )
+    .unwrap();
+    Host {
+        secret: JoinSecret::random().unwrap(),
+        key,
+        offer,
+        id: host.id,
+        name: host.name.clone(),
+    }
+}
+
+/// A key replacement for a host the server has a row for frees its approver's place, since no
+/// redeem can come, but it is no §9 re-join: the page reads `committed` with no `rejoined`
+/// (#801). The host joined the roster by link first; its server row is from that enrollment.
+#[tokio::test]
+async fn a_key_replacement_frees_its_place_but_is_no_rejoin() {
+    let (mut f, mut approver) = keeper_fixture().await;
+    let host = Host::new("build-01");
+    let (poll, code) = start(&f, &host, true).await;
+    tap(&mut f, &code).await.unwrap();
+    f.auth
+        .link_propose(&f.session, add_answer(&approver, &host, &code), NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 1, &subject_sig(&host, &approver), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Committed
+    );
+    let LinkWait::Committed { change } = f.auth.link_wait(&poll, 1, NOW, None).await.unwrap()
+    else {
+        panic!("the host saw no commit");
+    };
+    approver.changes.push(B64.decode(change).unwrap());
+    enroll(&f, &host, false).await;
+
+    let again = reinstalled(&host);
+    let view = approver.view();
+    assert_eq!(
+        join_link::which_operation(&view, &again.offer),
+        join_link::JoinOperation::Replace
+    );
+    let (poll, code) = start(&f, &again, true).await;
+    tap(&mut f, &code).await.unwrap();
+    let pin = Checkpoint::encode(&view).1;
+    let operation = Operation::ReplaceMachineKey(again.offer.replacement());
+    let proposal = join_link::propose_join(&view, operation.clone(), &approver.admin).unwrap();
+    let tag = join_link::tag_approver(
+        &again.secret,
+        &join_link::offer_digest(&again.offer.to_bytes()),
+        &pin,
+        &approver.genesis_pin.digest,
+        &proposal.id(),
+        &origin_digest(),
+    );
+    let answer = LinkPropose {
+        code: code.clone(),
+        proposal: Some(B64.encode(proposal.to_bytes())),
+        tag_approver: Some(B64.encode(tag)),
+        tag_anchor: None,
+        pin: B64.encode(pin.to_bytes()),
+        genesis_digest: B64.encode(approver.genesis_pin.digest.0),
+    };
+    f.auth.link_propose(&f.session, answer, NOW).await.unwrap();
+    let proof = prove_possession(&approver.genesis_pin.deployment, &operation, &again.key).unwrap();
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 1, &B64.encode(&proof.0[..]), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Committed
+    );
+    let status = f
+        .auth
+        .link_status(&f.session, &code, NOW, None)
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "committed");
+    assert!(status.get("rejoined").is_none(), "{status}");
+    // The first join's relay still holds one place (its redeem may come); the replacement holds
+    // none, so seven more taps fit and the eighth does not.
+    tap_more(&mut f, super::join_link::MAX_RELAYS_PER_APPROVER - 1)
+        .await
+        .unwrap();
+    let last = Host::new("build-last");
+    let last_code = start_from(&f, &last, 200).await;
+    assert!(matches!(
+        tap(&mut f, &last_code).await,
+        Err(Error::Throttled)
+    ));
+}
+
 /// A copied offer (#801): someone who read a host's offer (its ID, name and public key) starts a
 /// request with it and their own secret, and asks for the anchor alone, whether or not the
 /// server holds a live row for that host. Before, an anchor for a live equal record was

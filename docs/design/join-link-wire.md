@@ -213,6 +213,9 @@ approval itself made, so it never succeeds for that host, and the host keeps
 the certificate it has. The server neither touches nor vouches for the old row.
 Since no redeem will come, the request holds none of its approver's 8 places
 from the commit on; `link-wait` still serves the commit for its 600 seconds.
+The same goes for any committed change for a host with a row, a
+`ReplaceMachineKey` too: it frees the approver's place, but only an
+`AddMachine` (the §9 re-join) adds `"rejoined": true`.
 
 If the server restarts mid-join, `link-wait` answers `pending` until the
 approver taps again, or `401` once the request has expired. The host then
