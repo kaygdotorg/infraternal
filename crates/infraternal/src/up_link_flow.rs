@@ -42,6 +42,8 @@ use zeroize::Zeroizing;
 
 #[cfg(target_os = "linux")]
 use super::install::manual::Rerun;
+#[cfg(target_os = "macos")]
+use super::macos::manual::Rerun;
 use super::{Failure, JoinRefusalReason, LinkFlags, Machine, SERVICE_DATA, SERVICE_NAME};
 #[cfg(target_os = "linux")]
 use crate::up_link_helper::recover;
@@ -239,7 +241,12 @@ fn recover_mac_join(start_over: bool) -> Result<(Recovered, InstallState), Failu
     let hold = super::macos::hold_for_recovery(join).map_err(|error| {
         if super::macos::unrecorded_job(&error) {
             // A loaded job no journal records: an install `up` didn't make (D545).
-            refuse_with_steps(true, LinkRefusal::AgentInstalled, LinkRefusal::AgentRunning)
+            refuse_with_steps(
+                true,
+                Rerun::Same,
+                LinkRefusal::AgentInstalled,
+                LinkRefusal::AgentRunning,
+            )
         } else {
             local(error)
         }
@@ -270,8 +277,17 @@ fn recover_mac_join(start_over: bool) -> Result<(Recovered, InstallState), Failu
             Ok(Recovered::Orphaned) => Recovered::StartOver,
             Ok(recovered) => recovered,
             Err(error) if pipe::foreign_agent_folder(&error) => {
+                // Once the commands move the foreign folder, this join's settle marker is all
+                // that is left, which only `--start-over` goes on from (Astra #901 r17 P2-9,
+                // as on Linux).
+                let rerun = if start_over {
+                    Rerun::Same
+                } else {
+                    Rerun::StartOver
+                };
                 return Err(refuse_with_steps(
                     false,
+                    rerun,
                     LinkRefusal::ForeignAgentFolder,
                     LinkRefusal::ForeignAgentFolder,
                 ));
@@ -344,12 +360,14 @@ fn set_aside_mac(_hold: &super::macos::RecoveryHold) -> Result<(), Failure> {
         Err(Refused::Running) => Err(Failure::Link(LinkRefusal::AgentRunning)),
         Err(Refused::Installed) => Err(refuse_with_steps(
             false,
+            Rerun::Same,
             LinkRefusal::AgentInstalled,
             LinkRefusal::AgentInstalled,
         )),
         // `refuse_with_steps` names it, with every other one.
         Err(Refused::UnknownJob(_)) => Err(refuse_with_steps(
             false,
+            Rerun::Same,
             LinkRefusal::AgentInstalled,
             LinkRefusal::UnknownAgentUnit,
         )),
@@ -364,10 +382,11 @@ fn set_aside_mac(_hold: &super::macos::RecoveryHold) -> Result<(), Failure> {
 /// the refusal that goes with it: the commands that move it aside, ending in `with_steps`;
 /// the launchd jobs it can't move, each named with no command, ending in `UnknownAgentUnit`;
 /// or, when nothing of an install is there, `without`. `loaded` says launchd shows the job
-/// loaded, so the commands unload it first. Runs as root, in the root helper.
+/// loaded, so the commands unload it first; `rerun` is how `up` goes on after them. Runs as root, in the root helper.
 #[cfg(target_os = "macos")]
 fn refuse_with_steps(
     loaded: bool,
+    rerun: Rerun,
     with_steps: crate::up_link::LinkRefusal,
     without: crate::up_link::LinkRefusal,
 ) -> Failure {
@@ -389,6 +408,7 @@ fn refuse_with_steps(
             owner: 0,
         },
         running.as_deref(),
+        rerun,
     );
     match found {
         Ok(Some(Manual::Steps(text))) => {

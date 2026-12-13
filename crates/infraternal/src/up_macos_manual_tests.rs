@@ -14,7 +14,7 @@
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
-use super::{Launchd, Manual, manual};
+use super::{Launchd, Manual, Rerun, manual};
 
 /// The job's label.
 const LABEL: &str = "kayg.infraternal.mesh";
@@ -121,6 +121,7 @@ impl Root {
                 owner: nix::unistd::Uid::effective().as_raw(),
             },
             running,
+            Rerun::Same,
         )
         .unwrap()
     }
@@ -391,6 +392,7 @@ fn a_name_with_a_control_character_is_refused_escaped() {
             owner: nix::unistd::Uid::effective().as_raw(),
         },
         None,
+        Rerun::Same,
     )
     .unwrap_err();
     let text = error.to_string();
@@ -485,4 +487,32 @@ fn the_installer_line_is_one_the_installer_takes() {
     );
     assert!(script.contains(r#""$cli" up --system -- "$server""#));
     assert!(script.contains("default_origin=\"https://infraternal.com\""));
+}
+
+/// A join settle whose agent folder the commands move can only start over, so the rerun says
+/// `--start-over` (Astra #901 r17 P2-9, as on Linux).
+#[test]
+fn a_start_over_rerun_is_named() {
+    let root = Root::installed();
+    let text = match manual(
+        &root.0,
+        &Launchd {
+            label: LABEL,
+            leave: &[HELPER],
+            ours,
+            loaded: false,
+            owner: nix::unistd::Uid::effective().as_raw(),
+        },
+        None,
+        Rerun::StartOver,
+    )
+    .unwrap()
+    {
+        Some(Manual::Steps(text)) => text,
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        text.contains("then run the same infraternal up command again with --start-over:"),
+        "{text}"
+    );
 }

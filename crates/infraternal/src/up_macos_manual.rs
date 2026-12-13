@@ -61,6 +61,17 @@ pub(in crate::up) enum Manual {
     Other(String),
 }
 
+/// How the person runs `up` once the commands are done; the same as Linux's
+/// `install::manual::Rerun`, which is built on Linux only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::up) enum Rerun {
+    /// The same command again.
+    Same,
+    /// The same command with `--start-over`: a join settle's recovery whose agent folder the
+    /// commands move can only start over (Astra #901 r17 P2-9).
+    StartOver,
+}
+
 /// The launchd side of [`manual`]: which job is this build's, and whether launchd shows it
 /// loaded now.
 pub(in crate::up) struct Launchd<'a> {
@@ -87,7 +98,9 @@ pub(in crate::up) const REINSTALL: &str =
 
 /// What to print for the install under `root` (see the module docs), or `None` when there is
 /// nothing of one. `running` is where the program running `up` is now
-/// (`macos::set_aside::held_path`), when that is known.
+/// (`macos::set_aside::held_path`), when that is known; `rerun` is how `up` goes on after the
+/// commands. When the installer line is printed, the `up` it runs goes on by itself, or, when
+/// only a start-over can, refuses with that step printed.
 ///
 /// Every folder a step names or that is listed is proven first, from `root` down: opened
 /// without following a link, owned by `job.owner` and not writable by group or others
@@ -102,6 +115,7 @@ pub(in crate::up) fn manual(
     root: &Path,
     job: &Launchd<'_>,
     running: Option<&Path>,
+    rerun: Rerun,
 ) -> io::Result<Option<Manual>> {
     let proven = |relative: &str| -> io::Result<Result<Option<Folder>, String>> {
         match walk(&open_root(root, job.owner)?, relative, job.owner) {
@@ -202,7 +216,13 @@ pub(in crate::up) fn manual(
             vec![REINSTALL.to_owned()],
         )
     } else {
-        ("then run the same infraternal up command again", Vec::new())
+        match rerun {
+            Rerun::Same => ("then run the same infraternal up command again", Vec::new()),
+            Rerun::StartOver => (
+                "then run the same infraternal up command again with --start-over",
+                Vec::new(),
+            ),
+        }
     };
     let mut before = Vec::new();
     if job.loaded {

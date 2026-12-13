@@ -197,6 +197,7 @@ pub(super) fn preflight() -> io::Result<()> {
             .and_then(set_aside::held_path)
             .ok()
             .as_deref(),
+        manual::Rerun::Same,
     )?;
     if let Some(manual::Manual::Steps(text) | manual::Manual::Other(text)) = found {
         return Err(refused(text));
