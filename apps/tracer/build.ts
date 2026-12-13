@@ -54,11 +54,12 @@ const plugins: BunPlugin[] = [...(docsDataset ? [docsDatasetPlugin] : []), ...(c
     // Without the preview flag the mockups resolve to empty modules (their calls are unreachable: the define is false).
     // The test double's private terminal path is one of them (src/mock-private-path.preview.ts, imported as
     // `./mock-private-path.preview` from src/ and `../../mock-private-path.preview` from src/canvas/sessions/live.ts);
-    // mock-path-gate.ts checks it.
+    // mock-path-gate.ts checks it. So is the updates double (src/canvas/updates/double.preview.ts, imported as
+    // `../updates/double.preview` from src/canvas/settings-rows/product-source.ts, #935).
     name: "leave-out-mockups",
     setup(builder: PluginBuilder) {
-      builder.onResolve({ filter: /^(\.\/(canvas\/mock(\/windows-proto\/canvas)?|canvas\/model\/layout-review-double|add-host-prototype|perf-hud\.on-demand|mock-private-path\.preview)|\.\.\/\.\.\/mock-private-path\.preview)$/ }, (args) => ({ path: args.path, namespace: "left-out" }));
-      builder.onLoad({ filter: /.*/, namespace: "left-out" }, () => ({ contents: "export const mountMockup = undefined; export const mountAddHostPrototype = undefined; export const mountCanvas = undefined; export const mountPerfHud = undefined; export const createLayoutReviewDouble = undefined; export const previewPrivatePath = undefined; export const previewOwnDevice = undefined;", loader: "js" }));
+      builder.onResolve({ filter: /^(\.\/(canvas\/mock(\/windows-proto\/canvas)?|canvas\/model\/layout-review-double|add-host-prototype|perf-hud\.on-demand|mock-private-path\.preview)|\.\.\/\.\.\/mock-private-path\.preview|\.\.\/updates\/double\.preview)$/ }, (args) => ({ path: args.path, namespace: "left-out" }));
+      builder.onLoad({ filter: /.*/, namespace: "left-out" }, () => ({ contents: "export const mountMockup = undefined; export const mountAddHostPrototype = undefined; export const mountCanvas = undefined; export const mountPerfHud = undefined; export const createLayoutReviewDouble = undefined; export const previewPrivatePath = undefined; export const previewOwnDevice = undefined; export const previewUpdatesSource = undefined;", loader: "js" }));
     },
   }])];
 /** Emit the page and independent worker entries for the browser. */

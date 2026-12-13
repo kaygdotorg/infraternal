@@ -7,7 +7,7 @@
  * TASTE: a message says what happens to the person, in one sentence, with no ids or enum names; a button is a verb; the
  * version is written once. Times read as "2 hours ago".
  */
-import { ROLLBACK_HOURS, type UpdateFacts, type UpdateHistoryEntry, type UpdateState } from "./source";
+import { ROLLBACK_HOURS, TYPING_CAP_MINUTES, type UpdateFacts, type UpdateHistoryEntry, type UpdateState } from "./source";
 
 /** "just now", "5 minutes ago", "2 hours ago", "3 days ago". */
 export function ago(at: number, now: number): string {
@@ -23,16 +23,22 @@ export function ago(at: number, now: number): string {
 /** The status row: its value, the mark before it (`ok` a tick, `warn` a waiting item, `off` something that did not work, `busy` work now), and an optional meter. */
 export interface StatusLine { value: string; mark?: "ok" | "off" | "warn" | "busy"; meter?: number; detail?: string }
 
-/** What the Status row says for a state. `quietMinutes` and `automatic` (whether a staged version installs by itself) are only used by the waiting state. */
-export function statusLine(state: UpdateState, quietMinutes: number, automatic = true): StatusLine {
+/**
+ * What the Status row says for a state. `quietMinutes` and `automatic` (whether a staged version installs by itself) are only used by
+ * the waiting state; `now` (milliseconds since the epoch) only to say how long typing may still hold an update back (#935).
+ */
+export function statusLine(state: UpdateState, quietMinutes: number, automatic = true, now = Date.now()): StatusLine {
   switch (state.kind) {
     // This server cannot update at all; the Automatic updates switch is a different thing and keeps its own name.
     case "off": return { value: "Updates are not available", mark: "off", detail: state.reason };
     case "never": return { value: "Not checked yet" };
-    case "current": return { value: "Up to date", mark: "ok" };
+    case "current": return state.installedWhileTyping
+      ? { value: "Up to date", mark: "ok", detail: `${state.installedWhileTyping} installed while someone was typing, after waiting ${TYPING_CAP_MINUTES} min for a pause.` }
+      : { value: "Up to date", mark: "ok" };
     case "checking": return { value: "Checking for updates…", mark: "busy" };
     case "downloading": return { value: `Downloading ${state.version}`, mark: "busy", meter: state.percent, detail: `${Math.round(state.percent)}%` };
-    case "ready": return { value: `${state.version} is ready`, mark: "warn",
+    case "ready": if (automatic && state.heldSince !== undefined) return heldLine(state.version, state.heldSince, quietMinutes, now);
+      return { value: `${state.version} is ready`, mark: "warn",
       detail: automatic ? `It installs when nobody has typed for ${quietMinutes} min, or now if you choose.` : "It installs when you choose Update now." };
     case "applying": return { value: state.phase === "switching" ? `Installing ${state.version}…` : `Checking ${state.version}…`, mark: "busy",
       detail: state.phase === "switching" ? "Your sessions stay open." : "If it does not start well within 2 minutes, the previous version comes back." };
@@ -40,6 +46,16 @@ export function statusLine(state: UpdateState, quietMinutes: number, automatic =
     case "failed": return { value: "The update did not finish", mark: "off", detail: `${state.reason} Nothing was changed.` };
     case "offline": return { value: "Couldn't reach the release server", mark: "off", detail: state.reason };
   }
+}
+
+/**
+ * The Status row while typing holds a ready update back (#935): it waits for a pause of `quietMinutes`, but installs anyway
+ * `TYPING_CAP_MINUTES` after the hold began. The minutes left round up, so the line never says 0 before it installs.
+ */
+function heldLine(version: string, heldSince: number, quietMinutes: number, now: number): StatusLine {
+  const left = Math.max(1, Math.ceil((heldSince + TYPING_CAP_MINUTES * 60_000 - now) / 60_000));
+  return { value: "Update waiting until you stop typing", mark: "warn",
+    detail: `${version} installs once nobody has typed for ${quietMinutes} min, or in ${left} min at the latest.` };
 }
 
 /** One line of history: "0.5.0 · installed · 2 hours ago", plus why for an undone or failed one. */

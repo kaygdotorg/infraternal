@@ -19,9 +19,12 @@ export type Channel = "stable" | "edge";
  * Where an update is now. The server decides; the window only tells it.
  * - `off`: automatic updates cannot run on this server at all (not root, a source build, macOS); `reason` says why in a sentence.
  * - `never`: nothing was checked yet.
- * - `current`: the last check found nothing newer.
+ * - `current`: the last check found nothing newer. `installedWhileTyping` names a version that installed even though someone
+ *   was still typing, because typing had held it back for `TYPING_CAP_MINUTES` (D251 as amended 2026-12-12, #935).
  * - `checking` / `downloading`: work in progress (`percent` is 0 to 100).
  * - `ready`: downloaded, verified and staged; it applies at the next quiet moment (or when the owner says "Update now").
+ *   `heldSince` (milliseconds since the epoch) is set while typing holds it back; it applies anyway `TYPING_CAP_MINUTES`
+ *   after that (#935).
  * - `applying`: switching, then the two-minute health check of the new version (D295).
  * - `rolled-back`: the new version failed its check or the owner rolled back; the old one runs again. `lost` says which data went with it.
  * - `failed`: a check, download or verification did not finish; nothing changed.
@@ -30,10 +33,10 @@ export type Channel = "stable" | "edge";
 export type UpdateState =
   | { kind: "off"; reason: string }
   | { kind: "never" }
-  | { kind: "current" }
+  | { kind: "current"; installedWhileTyping?: string }
   | { kind: "checking" }
   | { kind: "downloading"; version: string; percent: number }
-  | { kind: "ready"; version: string }
+  | { kind: "ready"; version: string; heldSince?: number }
   | { kind: "applying"; version: string; phase: "switching" | "checking" }
   | { kind: "rolled-back"; version: string; reason: string }
   | { kind: "failed"; reason: string }
@@ -51,6 +54,12 @@ export interface UpdateHistoryEntry {
   /** Milliseconds since the epoch. */
   at: number;
 }
+
+/**
+ * The longest typing holds an automatic update back, in minutes, counted from the first time it did (D251 as amended
+ * 2026-12-12, "Cap + notice", #935). The server keeps the same number (`update_apply::TYPING_CAP`).
+ */
+export const TYPING_CAP_MINUTES = 30;
 
 /** How long after an install the owner may roll back (owner, 2026-11-22). After a day the loss is too large for one button. */
 export const ROLLBACK_HOURS = 24;

@@ -291,6 +291,24 @@ fn automatic_apply_defaults_on_and_round_trips_off() {
     assert!(!back.automatic);
 }
 
+/// #935: the typing hold is absent in an older state file and round-trips with its
+/// start and whether it ran out.
+#[test]
+fn typing_hold_defaults_absent_and_round_trips() {
+    let old: UpdateState = serde_json::from_str(r#"{"current":"x"}"#).unwrap();
+    assert_eq!(old.typing_hold, None);
+    let held = UpdateState {
+        typing_hold: Some(TypingHold {
+            version: "edge-20261212T000000Z".into(),
+            since: 1_765_500_000,
+            forced: true,
+        }),
+        ..UpdateState::default()
+    };
+    let back: UpdateState = serde_json::from_slice(&serde_json::to_vec(&held).unwrap()).unwrap();
+    assert_eq!(back.typing_hold, held.typing_hold);
+}
+
 /// The updater stages the server image `infraternal`, never an `infraternal-<arch>-musl`
 /// add-host payload, and only on `x86_64` Linux, the one server image releases publish (J1134).
 #[test]

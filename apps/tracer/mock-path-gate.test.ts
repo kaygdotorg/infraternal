@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * The production-build gate for the mock private path (#893): it passes a clean build, fails a build where any sign of
- * the preview path leaked, and its list stays in step with the preview module's marker.
+ * The production-build gate for the mock private path (#893) and the updates double (#935): it passes a clean build, fails
+ * a build where any sign of either leaked, and its list stays in step with the preview modules' markers.
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -77,6 +77,23 @@ describe("mock private path gate", () => {
     const source = await readFile(join(import.meta.dir, "src", "mock-private-path.preview.ts"), "utf8");
     expect(source).toContain(`export const MOCK_PATH_MARKER = "${MOCK_PATH_SIGNS[0]}";`);
     const double = await readFile(join(import.meta.dir, "test", "private-path-double.ts"), "utf8");
-    for (const sign of MOCK_PATH_SIGNS.slice(1)) expect(source.includes(sign) || double.includes(sign)).toBe(true);
+    for (const sign of MOCK_PATH_SIGNS.slice(1, 3)) expect(source.includes(sign) || double.includes(sign)).toBe(true);
+  });
+
+  test("the updates double carries its marker, and the build leaves out every import of it (#935)", async () => {
+    const source = await readFile(join(import.meta.dir, "src", "canvas", "updates", "double.preview.ts"), "utf8");
+    expect(source).toContain(`export const UPDATES_DOUBLE_MARKER = "${MOCK_PATH_SIGNS[3]}";`);
+    const build = await readFile(join(import.meta.dir, "build.ts"), "utf8");
+    expect(build).toContain("export const previewUpdatesSource = undefined;");
+    const filter = /builder\.onResolve\(\{ filter: (\/.*\/) \}, \(args\) => \(\{ path: args\.path, namespace: "left-out" \}\)\)/.exec(build)?.[1];
+    const leaveOut = new RegExp(filter!.slice(1, -1));
+    const importers: string[] = [];
+    for await (const file of new Bun.Glob("src/**/*.ts").scan({ cwd: import.meta.dir })) {
+      if (file.endsWith(".test.ts") || file.endsWith("double.preview.ts")) continue;
+      const text = await readFile(join(import.meta.dir, file), "utf8");
+      for (const match of text.matchAll(/from "((?:\.\.?\/)+(?:[\w-]+\/)*updates\/double\.preview)"/g)) importers.push(`${file} ${match[1]}`);
+    }
+    expect(importers.length).toBeGreaterThanOrEqual(1);
+    for (const entry of importers) expect(leaveOut.test(entry.split(" ")[1]!), entry).toBe(true);
   });
 });

@@ -16,9 +16,10 @@ import { join } from "node:path";
 /**
  * The strings that only the preview path contains. The first is `MOCK_PATH_MARKER` in `src/mock-private-path.preview.ts`
  * (written out here, not imported: importing it would put the marker into whatever bundles this gate). Keep the two in
- * step; `mock-path-gate.test.ts` checks that they are.
+ * step; `mock-path-gate.test.ts` checks that they are. The last is `UPDATES_DOUBLE_MARKER` in
+ * `src/canvas/updates/double.preview.ts`, the preview-only updates source (#935).
  */
-export const MOCK_PATH_SIGNS = ["infraternal-mock-private-path-v1", "/__mock/private-path", "/__mock/private-relay"] as const;
+export const MOCK_PATH_SIGNS = ["infraternal-mock-private-path-v1", "/__mock/private-path", "/__mock/private-relay", "infraternal-updates-double-v1"] as const;
 
 /** Build files that can hold code or text; compressed copies, images, fonts and WebAssembly are skipped. */
 const TEXT_FILE = /\.(js|mjs|html|json|css|webmanifest|txt|md)$/;
