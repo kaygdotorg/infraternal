@@ -2,10 +2,14 @@
 //! vault write proofs (#830).
 //!
 //! Every test builds the plugin the way an infraternal agent does
-//! ([`SecretsAgentPlugin::for_node`]) on a fresh temporary state folder.
+//! ([`SecretsAgentPlugin::for_node`]) on a fresh temporary state folder, with
+//! a test create key source that pins one account's create key, so creates
+//! are admitted as a device admits them (#830, contracts/secrets-create.md).
 
 use super::*;
 use crate::{
+    create_admission::{OwnerCreateRequest, OwnerCreateResponse, VAULT_OWNER_CREATE_ACTION},
+    create_statement::CreateSigningKey,
     envelope::{VaultEnvelope, VaultKey, seal_vault_envelope},
     node_state::{AUTHORITY_FILE, NodeFiles, SECRETS_DIR},
     plugin::{
@@ -13,7 +17,10 @@ use crate::{
         decode_verified_chunked_envelope, validate_get_chunk_response,
     },
     store::VaultHead,
-    test_support::{OwnerUpload, sign_owner_upload, sign_owner_upload_cut},
+    test_support::{
+        OwnerUpload, TestCreateKeys, sign_create_request, sign_owner_upload, sign_owner_upload_cut,
+    },
+    unlock::AccountDek,
     write_proof::WriteSigningKey,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -24,9 +31,67 @@ const NOW: i64 = 1_800_000_000;
 /// Recognisable plaintext sealed into test vaults, searched for on disk.
 const MARKER: &[u8] = b"owner-plaintext-marker-7f3a";
 
-/// Builds the hosted plugin on `state`.
+/// The account whose create key the test source pins.
+const ACCOUNT: [u8; 16] = [0x5a; 16];
+
+/// Chunk 0 file bytes of an upload a test adds a write key to: small enough
+/// that the 2,646-character key and the proof still fit the action limit, so
+/// the host refuses the request for the key and not for its size.
+const KEYED_FIRST_CHUNK_BYTES: usize = 256;
+
+/// The create key of [`ACCOUNT`], derived from a fixed account key as every
+/// unlocked device of the account derives it.
+fn create_signer() -> CreateSigningKey {
+    CreateSigningKey::derive(&AccountDek::from_bytes([0x5b; 32]), &ACCOUNT)
+}
+
+/// A create key source that pins [`create_signer`]'s key for [`ACCOUNT`].
+fn test_create_keys() -> std::sync::Arc<TestCreateKeys> {
+    let keys = std::sync::Arc::new(TestCreateKeys::default());
+    assert!(keys.pin(ACCOUNT, &create_signer().public()), "pin");
+    keys
+}
+
+/// Builds the hosted plugin on `state`, with [`test_create_keys`].
 fn hosted(state: &Path) -> SecretsAgentPlugin {
-    SecretsAgentPlugin::for_node(state).expect("hosted plugin")
+    SecretsAgentPlugin::for_node(state)
+        .expect("hosted plugin")
+        .with_create_keys(test_create_keys())
+}
+
+/// A `not_after` no earlier admit in this test process used: ten minutes
+/// ahead, plus a counter, so each admit signs a statement of its own (a
+/// statement admits once).
+fn fresh_not_after() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let step = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000;
+    u64::try_from(NOW).expect("clock") + 600 + step
+}
+
+/// The `secrets.vault.owner_create` request a device sends before `upload`,
+/// signed by [`ACCOUNT`]'s create key for the test source's genesis and host.
+fn create_request(upload: &OwnerUpload, not_after: u64) -> OwnerCreateRequest {
+    sign_create_request(
+        &create_signer(),
+        &TestCreateKeys::GENESIS,
+        &ACCOUNT,
+        &TestCreateKeys::HOST,
+        &upload.vault_id,
+        &upload.public_key,
+        not_after,
+    )
+    .expect("sign create")
+}
+
+/// Admits the create `upload` belongs to, as a device does before chunk 0.
+fn admit(
+    plugin: &mut SecretsAgentPlugin,
+    upload: &OwnerUpload,
+) -> Result<OwnerCreateResponse, PluginError> {
+    let input = serde_json::to_vec(&create_request(upload, fresh_not_after())).expect("encode");
+    assert!(input.len() <= MAX_ACTION_BYTES);
+    let reply = plugin.call_at(VAULT_OWNER_CREATE_ACTION, &input, NOW)?;
+    Ok(serde_json::from_slice(&reply).expect("admission"))
 }
 
 /// Grants the role through a role source, as a host whose signed role tag
@@ -69,15 +134,15 @@ fn upload(
     sign_owner_upload(vault_key, envelope, signed_expected, wrap).expect("sign upload")
 }
 
-/// Signs `envelope` as the write over generation 1 but cut like a create, so
-/// that chunk 0 has room for a key the honest write never sends.
+/// Signs `envelope` as the write over generation 1 but cut with a small chunk
+/// 0, so that chunk 0 has room for a key the honest write never sends.
 fn create_cut(vault_key: &VaultKey, envelope: &VaultEnvelope) -> OwnerUpload {
     sign_owner_upload_cut(
         vault_key,
         envelope,
         1,
         None,
-        CREATE_FIRST_CHUNK_BYTES,
+        KEYED_FIRST_CHUNK_BYTES,
         CREATE_CHUNK_BYTES,
     )
     .expect("sign upload")
@@ -107,12 +172,17 @@ fn padded_wrap(envelope: &VaultEnvelope, encoded_len: usize) -> String {
 }
 
 /// Sends `upload` through `secrets.vault.owner_put_chunk`, chunk by chunk, as
-/// the write over `expected_generation`.
+/// the write over `expected_generation`. A create (generation 0) is admitted
+/// first, as a device does; a test that sends a create without an admission,
+/// or the keyless retry of a create, calls [`send_requests`] instead.
 fn send(
     plugin: &mut SecretsAgentPlugin,
     expected_generation: u64,
     upload: &OwnerUpload,
 ) -> Result<PutChunkResponse, PluginError> {
+    if expected_generation == 0 {
+        admit(plugin, upload)?;
+    }
     send_requests(plugin, upload.requests(expected_generation))
 }
 
@@ -233,14 +303,15 @@ fn an_owner_grant_whose_expiry_overflows_is_refused() {
 // The slot test below shows more than the old shared pair of owner slots.
 const _: () = assert!(crate::plugin::MAX_STAGED_OWNER_UPLOADS >= 3);
 
-/// Sends only chunk 0 of a create of a fresh vault, so its upload stays
-/// staged; returns that reply.
+/// Admits a create of a fresh vault and sends only its chunk 0, so its upload
+/// stays staged; returns that reply.
 fn stage_a_create(plugin: &mut SecretsAgentPlugin) -> Result<PutChunkResponse, PluginError> {
     let vault_id = VaultId::generate().expect("id");
     let key = VaultKey::generate().expect("key");
     let envelope = sealed(&vault_id, &key, 1, "w1");
-    let requests = upload(&key, &envelope, 0, Some(&test_wrap(&envelope))).requests(0);
-    send_requests(plugin, requests.into_iter().take(1).collect())
+    let create = upload(&key, &envelope, 0, Some(&test_wrap(&envelope)));
+    admit(plugin, &create)?;
+    send_requests(plugin, create.requests(0).into_iter().take(1).collect())
 }
 
 /// Owner uploads of different vaults each hold their own slot, up to
@@ -278,9 +349,9 @@ fn a_second_owner_upload_of_the_same_vault_replaces_the_first() {
     let key = VaultKey::generate().expect("key");
     let first = sealed(&vault_id, &key, 1, "w1");
     let second = sealed(&vault_id, &key, 1, "w2");
-    let mut first_requests = upload(&key, &first, 0, Some(&test_wrap(&first)))
-        .requests(0)
-        .into_iter();
+    let first_upload = upload(&key, &first, 0, Some(&test_wrap(&first)));
+    admit(&mut plugin, &first_upload).expect("admit");
+    let mut first_requests = first_upload.requests(0).into_iter();
     let mut second_requests = upload(&key, &second, 0, Some(&test_wrap(&second)))
         .requests(0)
         .into_iter();
@@ -301,11 +372,12 @@ fn a_second_owner_upload_of_the_same_vault_replaces_the_first() {
     assert_eq!(owner_get(&mut plugin, &vault_id).expect("read"), second);
 }
 
-/// A create that sends its own key for a vault that already exists is refused
-/// at chunk 0, before it can stage anything, so it cannot evict the real
-/// upload of that vault, which then commits (#830, review P3-1). Before, the
-/// self-keyed chunk 0 verified under its own key, replaced the real upload,
-/// and the real upload's next chunk was refused.
+/// A create chunk 0 for a vault that already exists, proven under another
+/// key, is refused at chunk 0, before it can stage anything, so it cannot
+/// evict the real upload of that vault, which then commits (#830, review
+/// P3-1). No chunk 0 carries a key any more, so the host checks it against
+/// the stored key. Before, a self-keyed chunk 0 verified under its own key,
+/// replaced the real upload, and the real upload's next chunk was refused.
 #[test]
 fn a_self_keyed_create_of_an_existing_vault_cannot_evict_its_upload() {
     let state = tempfile::tempdir().expect("state");
@@ -502,6 +574,7 @@ fn oversize_input_is_refused() {
         VAULT_OWNER_GET_CHUNK_ACTION,
         VAULT_OWNER_PUT_CHUNK_ACTION,
         VAULT_OWNER_LIST_ACTION,
+        VAULT_OWNER_CREATE_ACTION,
     ] {
         assert_eq!(
             plugin.call_at(action, &big, NOW),
@@ -944,11 +1017,15 @@ fn a_vault_is_created_once_and_its_key_is_never_replaced() {
             .expect("create-cut write")
             .committed
     );
-    // A create without a key is refused too.
+    // A create of a new vault that was never admitted is refused too.
     let fresh = VaultId::generate().expect("id");
     let env = sealed(&fresh, &fx.key, 1, "w1");
     assert_eq!(
-        send(&mut fx.plugin, 0, &upload(&fx.key, &env, 0, None)).err(),
+        send_requests(
+            &mut fx.plugin,
+            upload(&fx.key, &env, 0, Some(&test_wrap(&env))).requests(0)
+        )
+        .err(),
         Some(PluginError::Rejected)
     );
 }
@@ -1024,6 +1101,7 @@ fn a_create_needs_a_bounded_wrap_its_proof_covers() {
         Some(PluginError::Rejected)
     );
     // The wrap on a chunk that is not the last one.
+    admit(&mut plugin, &bound).expect("admit");
     let mut early = bound.requests(0);
     early[1].wrap = Some(wrap.clone());
     assert_eq!(
@@ -1368,8 +1446,8 @@ struct PlannedWrite {
 }
 
 /// Plans the proven write of `envelope` over `expected`, as a device would
-/// sign it and the host would check its chain (a create also sends the key
-/// and [`test_wrap`]).
+/// sign it and the host would check its chain (a create comes from an
+/// admission by [`ACCOUNT`] and carries [`test_wrap`]).
 fn plan_write(
     plugin: &SecretsAgentPlugin,
     key: &VaultKey,
@@ -1377,9 +1455,19 @@ fn plan_write(
     envelope: VaultEnvelope,
 ) -> PlannedWrite {
     let wrap = (expected == 0).then(|| test_wrap(&envelope));
-    let proof = upload(key, &envelope, expected, wrap.as_deref())
-        .proven(key, expected)
-        .expect("proven");
+    let signed = upload(key, &envelope, expected, wrap.as_deref());
+    let proof = if expected == 0 {
+        let origin = crate::create_keys::CreateOrigin::for_tests(
+            ACCOUNT,
+            create_signer().public().sha256(),
+            TestCreateKeys::GENESIS,
+            test_create_keys(),
+        );
+        signed.proven_create(key, origin)
+    } else {
+        signed.proven(key, expected)
+    }
+    .expect("proven");
     let grant = plugin
         .owner_grant(
             &envelope.vault_id,
@@ -1797,15 +1885,24 @@ fn a_create_retry_with_another_wrap_is_refused() {
     let first = sealed(&vault_id, &key, 1, "w1");
     let stored = test_wrap(&first);
     send(&mut plugin, 0, &upload(&key, &first, 0, Some(&stored))).expect("create");
-    // The same create again after a lost reply is fine.
-    let retry = send(&mut plugin, 0, &upload(&key, &first, 0, Some(&stored))).expect("retry");
+    // The same create again after a lost reply, keyless and not admitted
+    // again, is fine.
+    let retry = send_requests(
+        &mut plugin,
+        upload(&key, &first, 0, Some(&stored)).requests(0),
+    )
+    .expect("retry");
     assert!(retry.committed);
 
     let mut other: crate::unlock::VaultKeyWrap = serde_json::from_str(&stored).expect("wrap");
     other.salt = B64.encode([9u8; 32]);
     let other = serde_json::to_string(&other).expect("encode");
     assert_eq!(
-        send(&mut plugin, 0, &upload(&key, &first, 0, Some(&other))).err(),
+        send_requests(
+            &mut plugin,
+            upload(&key, &first, 0, Some(&other)).requests(0)
+        )
+        .err(),
         Some(PluginError::Rejected)
     );
     let kept = plugin
@@ -1819,7 +1916,7 @@ fn a_create_retry_with_another_wrap_is_refused() {
 /// No action switches the `secrets` role (D491, U5): the action that did,
 /// `secrets.role.set`, is neither public nor a control action, and a call to
 /// it is an unknown action that leaves the role off. The control actions
-/// are exactly the four owner actions.
+/// are exactly the five owner actions.
 #[test]
 fn no_action_switches_the_role() {
     use crate::owner::{
@@ -1849,6 +1946,7 @@ fn no_action_switches_the_role() {
             VAULT_OWNER_HEAD_ACTION,
             VAULT_OWNER_GET_CHUNK_ACTION,
             VAULT_OWNER_PUT_CHUNK_ACTION,
+            VAULT_OWNER_CREATE_ACTION,
         ]
     );
     assert_eq!(
@@ -1937,7 +2035,7 @@ fn a_fifo_side_file_is_refused_without_blocking() {
 
 /// The owner actions mint an `owner` grant, so they are host control actions: the public descriptor (plugins.sock, the generated
 /// CLI and API discovery) lists none of them, and `control_actions` lists all
-/// four (#830, Neon re-review P1).
+/// five (#830, Neon re-review P1).
 #[test]
 fn owner_actions_are_host_control_actions() {
     use crate::owner::{
@@ -1952,6 +2050,7 @@ fn owner_actions_are_host_control_actions() {
         VAULT_OWNER_HEAD_ACTION,
         VAULT_OWNER_GET_CHUNK_ACTION,
         VAULT_OWNER_PUT_CHUNK_ACTION,
+        VAULT_OWNER_CREATE_ACTION,
     ] {
         assert!(
             !plugin

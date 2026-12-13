@@ -1040,13 +1040,38 @@ mod secrets_registry_tests {
         }
     }
 
+    /// The account whose create key [`test_create_keys`] pins.
+    const ACCOUNT: [u8; 16] = [0x5c; 16];
+
+    /// [`ACCOUNT`]'s create key, derived from a fixed account key as an
+    /// unlocked device of the account derives it.
+    fn create_signer() -> infraternal_plugin_secrets::create_statement::CreateSigningKey {
+        infraternal_plugin_secrets::create_statement::CreateSigningKey::derive(
+            &infraternal_plugin_secrets::unlock::AccountDek::from_bytes([0x5d; 32]),
+            &ACCOUNT,
+        )
+    }
+
+    /// A create key source that pins [`ACCOUNT`]'s create key: the stand-in
+    /// for the roster pin a host reads once slice S5 lands (#830, D434).
+    /// Without it every create is refused.
+    fn test_create_keys() -> std::sync::Arc<infraternal_plugin_secrets::test_support::TestCreateKeys>
+    {
+        let keys = std::sync::Arc::new(
+            infraternal_plugin_secrets::test_support::TestCreateKeys::default(),
+        );
+        assert!(keys.pin(ACCOUNT, &create_signer().public()), "pin");
+        keys
+    }
+
     /// A registry holding only the hosted Secrets plugin on `state`, its role
-    /// granted by [`Granted`], built the way the agent builds it otherwise
-    /// ([`super::secrets_plugin_at`]).
+    /// granted by [`Granted`] and [`ACCOUNT`]'s create key pinned, built the
+    /// way the agent builds it otherwise ([`super::secrets_plugin_at`]).
     fn granted_registry(state: &State) -> infraternal_plugin_api::PluginRegistry {
         let plugin = super::secrets_plugin_at(state.path())
             .expect("hosted Secrets plugin")
-            .with_role_source(std::sync::Arc::new(Granted));
+            .with_role_source(std::sync::Arc::new(Granted))
+            .with_create_keys(test_create_keys());
         let mut registry = infraternal_plugin_api::PluginRegistry::default();
         registry
             .register(Box::new(plugin))
@@ -1135,17 +1160,19 @@ mod secrets_registry_tests {
         assert_eq!(std::fs::read(&key).expect("authority key"), first_key);
     }
 
-    /// The four owner actions mint an `owner` grant on the host, so they are
-    /// host control actions too: `call_public` (plugins.sock) refuses each one
-    /// as unknown, and the admitted node link (`PluginRegistry::call`) still
-    /// dispatches each one to the Secrets plugin (#830, Neon re-review P1).
+    /// The five owner actions are host control actions: four mint an `owner`
+    /// grant on the host and `owner_create` admits a create signed by the
+    /// account. `call_public` (plugins.sock) refuses each one as unknown, and
+    /// the admitted node link (`PluginRegistry::call`) still dispatches each
+    /// one to the Secrets plugin (#830, Neon re-review P1, D434).
     #[test]
     fn owner_actions_run_only_over_the_admitted_link() {
-        const OWNER_ACTIONS: [&str; 4] = [
+        const OWNER_ACTIONS: [&str; 5] = [
             "secrets.vault.owner_list",
             "secrets.vault.owner_head",
             "secrets.vault.owner_get_chunk",
             "secrets.vault.owner_put_chunk",
+            "secrets.vault.owner_create",
         ];
         let state = State::new();
         let mut registry = granted_registry(&state);
@@ -1233,8 +1260,30 @@ mod secrets_registry_tests {
         let wrap = wrap.as_str();
         let raw = serde_json::to_vec(&envelope).expect("encode");
         assert!(raw.len() <= 4096, "one read chunk");
-        // A create, chunked and chained as a device sends it: chunk 0 holds the proof and key.
+        // A create as a device sends it: admitted first with a statement signed
+        // by the account's create key, then chunked and chained, chunk 0
+        // holding the proof and no key.
         let upload = sign_owner_upload(&key, &envelope, 0, Some(wrap)).expect("sign upload");
+        let clock = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        let admit = infraternal_plugin_secrets::test_support::sign_create_request(
+            &create_signer(),
+            &infraternal_plugin_secrets::test_support::TestCreateKeys::GENESIS,
+            &ACCOUNT,
+            &infraternal_plugin_secrets::test_support::TestCreateKeys::HOST,
+            &vault_id,
+            &upload.public_key,
+            clock + 600,
+        )
+        .expect("sign create");
+        registry
+            .call(
+                "secrets.vault.owner_create",
+                &serde_json::to_vec(&admit).expect("encode"),
+            )
+            .expect("admit");
         for put in upload.requests(0) {
             registry
                 .call(

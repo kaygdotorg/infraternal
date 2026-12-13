@@ -31,8 +31,11 @@
 //! - **Writes** carry a per-vault proof ([`crate::write_proof`]): one
 //!   composite ML-DSA-65 + Ed25519 signature (D434) by a key only the vault
 //!   key can derive, sent on chunk 0, with every chunk chained to it by a
-//!   hash link. A create brings the public key, which the store keeps with
-//!   the vault and never replaces; every later write must verify against it.
+//!   hash link. A create is admitted first by `secrets.vault.owner_create`,
+//!   signed by the account's create key ([`crate::create_admission`]); its
+//!   chunk 0 carries no key and is proven with the key the admission named,
+//!   which the store keeps with the vault and never replaces. Every later
+//!   write must verify against it.
 //!   The host checks the proof before it stages chunk 0 and each later chunk
 //!   against the chain, and commits through
 //!   [`crate::store::SecretsNodeStore::put_proven`], so a relay can neither
@@ -44,10 +47,11 @@
 
 use crate::{
     auth::{TransferAction, TransferAuthError, TransferAuthority, TransferGrant},
+    create_admission::VAULT_OWNER_CREATE_ACTION,
     envelope::VaultId,
     plugin::{ChunkProof, FirstChunkProof, GetChunkRequest, PutChunkRequest, SecretsAgentPlugin},
     store::StorageError,
-    write_proof::{WritePublicKey, digest_from_hex, link_from_b64},
+    write_proof::{digest_from_hex, link_from_b64},
 };
 use infraternal_plugin_api::{
     ActionDef, DryRun, Effect, MAX_ACTION_BYTES, Permission, PluginError, SchemaRef, Target,
@@ -76,10 +80,12 @@ pub const OWNER_GRANT_SECS: i64 = crate::plugin::MAX_STAGED_UPLOAD_LIFETIME_SECS
 /// least three.
 pub const OWNER_LIST_PAGE_BYTES: usize = MAX_ACTION_BYTES - 256;
 
-/// Most file bytes chunk 0 of a create carries: the request also holds the
-/// 4,498-character proof and the 2,646-character key, and must fit
-/// [`MAX_ACTION_BYTES`] (contracts/secrets.md §4a).
-pub const CREATE_FIRST_CHUNK_BYTES: usize = 256;
+/// Most file bytes chunk 0 of a create carries (contracts/secrets-create.md
+/// §6): it no longer carries the 2,646-character key, so it holds as much as
+/// chunk 0 of a later write beside its 4,498-character proof. The host refuses
+/// more, and refuses a create whose chunk 0 is its last chunk (the last one
+/// carries the wrap).
+pub const CREATE_FIRST_CHUNK_BYTES: usize = 2048;
 /// Most file bytes any later chunk of a create carries: the final one also
 /// holds the wrap.
 pub const CREATE_CHUNK_BYTES: usize = 2048;
@@ -153,7 +159,7 @@ pub(crate) const OWNER_PUT_CHUNK: ActionDef = ActionDef {
     id: VAULT_OWNER_PUT_CHUNK_ACTION,
     summary: "Upload one chunk of a conditional encrypted vault write for its owner",
     instructions: &[
-        "Sign the write once with the vault's write key and send the proof on chunk 0; a new vault also sends its public write key there.",
+        "Sign the write once with the vault's write key and send the proof on chunk 0; a new vault is admitted first with secrets.vault.owner_create, and no chunk carries a write key.",
         "Send the chunks in order, each with the link of the chunk after it; the last one commits the write if the chain holds and the vault is still at the expected generation.",
     ],
     input: SchemaRef("SecretsOwnerPutChunkRequest"),
@@ -278,7 +284,10 @@ pub struct OwnerPutChunkRequest {
     /// Chunk 0 only: the ciphertext digest the proof signs (64 lowercase hex).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ciphertext_sha256: Option<String>,
-    /// Chunk 0 of a create only: the public write key (unpadded base64url).
+    /// Never accepted: a request that carries a write key is refused
+    /// (`not_admitted`, contracts/secrets-create.md §6). A create takes the
+    /// key its admission named, every other write the stored one. The field
+    /// stays only so such a request is refused by name, not as unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_public_key: Option<String>,
     /// The vault key wrap (`VaultKeyWrap` JSON, at most
@@ -386,6 +395,7 @@ impl SecretsAgentPlugin {
             VAULT_OWNER_HEAD_ACTION => self.owner_head(input, now),
             VAULT_OWNER_GET_CHUNK_ACTION => self.owner_get_chunk(input, now),
             VAULT_OWNER_PUT_CHUNK_ACTION => self.owner_put_chunk(input, now),
+            VAULT_OWNER_CREATE_ACTION => self.owner_create(input, now),
             _ => return None,
         };
         Some(result)
@@ -500,25 +510,23 @@ impl SecretsAgentPlugin {
     /// on chunk 0 and the chain on every chunk after it.
     ///
     /// Chunk 0 must carry the proof and the digest it signs, and no other
-    /// chunk may; a key is parsed here, and whether it may be sent at all is
-    /// decided with the vault's state in `put_chunk`.
+    /// chunk may. No chunk may carry a write key (`not_admitted`): a create's
+    /// key comes from its admission, checked with the vault's state in
+    /// `put_chunk`.
     fn owner_put_chunk(&mut self, input: &[u8], now: i64) -> Result<Vec<u8>, PluginError> {
         let req: OwnerPutChunkRequest =
             serde_json::from_slice(input).map_err(|_| PluginError::Rejected)?;
+        if req.write_public_key.is_some() {
+            return Err(PluginError::Rejected);
+        }
         let next_link = link_from_b64(&req.next_link).map_err(|_| PluginError::Rejected)?;
         let first = match (req.write_proof, req.ciphertext_sha256) {
             (Some(proof_b64), Some(digest)) => Some(FirstChunkProof {
                 proof_b64,
                 ciphertext_sha256: digest_from_hex(&digest).map_err(|_| PluginError::Rejected)?,
-                public_key: req
-                    .write_public_key
-                    .as_deref()
-                    .map(WritePublicKey::from_b64)
-                    .transpose()
-                    .map_err(|_| PluginError::Rejected)?,
             }),
-            (None, None) if req.write_public_key.is_none() => None,
-            // Half of chunk 0's fields, or a key without a proof.
+            (None, None) => None,
+            // Half of chunk 0's fields.
             _ => return Err(PluginError::Rejected),
         };
         let proof = ChunkProof {

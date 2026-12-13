@@ -22,6 +22,16 @@
 //! exist, so a crash between the two leaves an unused key that the next create
 //! replaces.
 //!
+//! A proven create must come from an admission (#830, D434,
+//! `contracts/secrets-create.md`): the account's create key signed for this
+//! vault and key, and the write names that admission ([`CreateOrigin`]). Under
+//! the write lock the commit asks again whether the account still pins the
+//! same create key and the genesis is unchanged, so a key replaced since the
+//! admit voids the create. A create sent again after a lost reply is the one
+//! write that carries a wrap to an existing vault: it commits nothing and gets
+//! a receipt only when its envelope and wrap equal the stored ones. Write
+//! streams never create a vault.
+//!
 //! A proven create also stores the vault's key wrap (`<vault_id>.wrap`,
 //! `0600`): the vault key sealed under the account key, ciphertext the node
 //! cannot open. Only a well-formed `VaultKeyWrap` of this vault and key is
@@ -30,6 +40,7 @@
 
 use crate::{
     auth::{TransferAction, TransferAuthError, TransferAuthority, TransferGrant},
+    create_keys::CreateOrigin,
     envelope::{EnvelopeError, VaultEnvelope, VaultId, validate_envelope_structure},
     write_proof::{ChainCheck, WritePublicKey, digest_to_hex},
 };
@@ -209,12 +220,13 @@ pub enum StorageError {
 /// proof signed.
 #[derive(Debug)]
 pub struct ProvenWrite {
-    /// The key the proof verified against: the one sent on chunk 0 of a create, else the stored one.
+    /// The key the proof verified against: the admitted one for a create, else the stored one.
     key: WritePublicKey,
-    /// True when chunk 0 sent the key: a create, or the same create sent again after a lost reply.
-    create: bool,
-    /// The vault key wrap the final chunk carried (UTF-8 JSON, at most [`MAX_WRAP_BYTES`]); a
-    /// create's only.
+    /// The admission a create came from; `None` for every write to an existing vault, including a
+    /// create sent again after a lost reply. Only a write with an origin can make a vault.
+    create: Option<CreateOrigin>,
+    /// The vault key wrap the final chunk carried (UTF-8 JSON, at most [`MAX_WRAP_BYTES`]): a
+    /// create's, or the stored one again on a create sent again.
     wrap: Option<String>,
     /// The ciphertext digest the proof signed.
     ciphertext_sha256: [u8; 32],
@@ -224,8 +236,9 @@ pub struct ProvenWrite {
 
 impl ProvenWrite {
     /// The proven write of a chain the caller checked chunk by chunk from a proof made with `key`.
-    /// `create` says whether chunk 0 sent `key` (rather than the host taking its stored one) and
-    /// `wrap` is what the final chunk carried.
+    /// `create` is the admission a create came from (its `key` is the admitted one), `None` for a
+    /// write to an existing vault (its `key` is the stored one), and `wrap` is what the final
+    /// chunk carried.
     ///
     /// The caller must have started `chain` with this same `key`: the pair is what the proof
     /// verified, and this type only carries it to the commit.
@@ -236,7 +249,7 @@ impl ProvenWrite {
     pub fn from_chain(
         chain: &ChainCheck,
         key: WritePublicKey,
-        create: bool,
+        create: Option<CreateOrigin>,
         wrap: Option<String>,
     ) -> Result<Self, StorageError> {
         chain
@@ -667,6 +680,30 @@ impl SecretsNodeStore {
         Ok(Some((generation, self.read_write_key(vault_id)?)))
     }
 
+    /// Whether `vault_id` exists on this host, for an admit of its create (#830): `true` when its
+    /// envelope file is there. Write-key and wrap files a crashed create left without an envelope
+    /// do not make it exist; the commit replaces them. One `lstat` and no lock: the commit checks
+    /// again under `write_lock` that the vault is still absent.
+    ///
+    /// # Errors
+    /// [`StorageError::RoleDisabled`], [`StorageError::Deleted`] for a tombstoned vault, or
+    /// [`StorageError::Io`].
+    pub(crate) fn vault_exists(&self, vault_id: &VaultId) -> Result<bool, StorageError> {
+        self.require_role()?;
+        self.refuse_deleted(vault_id)?;
+        match fs::symlink_metadata(self.envelope_path(vault_id)) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(StorageError::Io(err)),
+        }
+    }
+
+    /// The most vaults this host stores ([`StorageLimits::vaults`]); an admit counts live
+    /// admissions and create uploads against it too.
+    pub(crate) fn vault_limit(&self) -> usize {
+        self.inner.limits.vaults
+    }
+
     /// Returns metadata (`generation` and `ciphertext_sha256`) for `vault_id` after verifying `grant`.
     ///
     /// # Errors
@@ -975,8 +1012,11 @@ impl SecretsNodeStore {
         if proof.is_none() && current.is_none() && self.has_side_files(&envelope.vault_id)? {
             return Err(StorageError::ProofRefused);
         }
-        // Only a create sent again compares wraps; it carries the key, as a create does.
-        let stored_wrap = match (&current, proof.is_some_and(|proof| proof.create)) {
+        // Only a create sent again after a lost reply compares wraps: a write to an existing
+        // vault, from no admission, that still carries the wrap its chain ends on.
+        let resent_create =
+            proof.is_some_and(|proof| proof.create.is_none() && proof.wrap.is_some());
+        let stored_wrap = match (&current, resent_create) {
             (Some(_), true) => self.read_wrap(&envelope.vault_id)?,
             _ => None,
         };
@@ -1463,17 +1503,11 @@ impl SecretsNodeStore {
 
         let current = self.read_stored_envelope(&envelope.vault_id)?;
         let current_generation = current.as_ref().map_or(0, |env| env.generation);
-        // Streams carry no write proof, so they never change a proven vault.
-        if current.is_some() && self.read_write_key(&envelope.vault_id)?.is_some() {
-            let _ = fs::remove_file(tmp_path);
-            return Err(StorageError::ProofRefused);
-        }
-        // Nor do they create one beside an interrupted proven create's key files.
-        let orphaned = current.is_none()
-            && self.has_side_files(&envelope.vault_id).inspect_err(|_| {
-                let _ = fs::remove_file(tmp_path);
-            })?;
-        if orphaned {
+        // Streams never create a vault (`create_by_stream`, contracts/secrets-create.md §7): a
+        // create needs an admission signed by the account, which a stream does not carry. That
+        // also keeps them from creating one beside an interrupted proven create's key files.
+        // And they carry no write proof, so they never change a proven vault.
+        if current.is_none() || self.read_write_key(&envelope.vault_id)?.is_some() {
             let _ = fs::remove_file(tmp_path);
             return Err(StorageError::ProofRefused);
         }
@@ -1932,6 +1966,15 @@ struct NewVaultKey<'p> {
 /// write carries none and never replaces the stored one; a create sent again
 /// carries the same wrap that is stored. The chain's terminator bound the
 /// exact wrap bytes ([`ProvenWrite::from_chain`]).
+///
+/// Create rules (contracts/secrets-create.md §6): only a write from an
+/// admission ([`CreateOrigin`]) makes a vault, and only while the account
+/// still pins the admitted create key and the genesis is unchanged
+/// (`pin_changed`). A write from an admission to a vault that exists by now is
+/// refused. A create sent again after a lost reply reaches here from no
+/// admission, with the stored key and the wrap again: it is accepted only when
+/// envelope and wrap are byte-equal to the stored ones, and then writes
+/// nothing.
 fn check_write_key<'p>(
     envelope: &VaultEnvelope,
     proof: Option<&'p ProvenWrite>,
@@ -1951,23 +1994,28 @@ fn check_write_key<'p>(
     if envelope.ciphertext_sha256 != digest_to_hex(&proof.ciphertext_sha256) {
         return Err(StorageError::ProofRefused);
     }
-    match (current, proof.create, stored_key) {
-        // A create stores the key it sent and the wrap its final chunk carried.
-        // No wrap, or a wrap of the wrong shape, means nothing may be stored.
-        (None, true, _) => match proof.wrap.as_deref() {
-            Some(wrap) if valid_wrap(wrap, envelope) => Ok(Some(NewVaultKey {
-                key: proof.key.clone(),
-                wrap,
-            })),
+    match (current, proof.create.as_ref(), stored_key) {
+        // An admitted create stores the admitted key and the wrap its final
+        // chunk carried, if the account still pins the key it was admitted
+        // under. No wrap, or a wrap of the wrong shape, means nothing may be
+        // stored.
+        (None, Some(origin), _) => match proof.wrap.as_deref() {
+            Some(wrap) if origin.still_pinned() && valid_wrap(wrap, envelope) => {
+                Ok(Some(NewVaultKey {
+                    key: proof.key.clone(),
+                    wrap,
+                }))
+            }
             _ => Err(StorageError::ProofRefused),
         },
         // A later write: its proof verified against the stored key, which is
         // still the vault's, and it brings no wrap.
-        (Some(_), false, Some(key)) if key == proof.key && proof.wrap.is_none() => Ok(None),
-        // The same create sent again after a lost reply: the same envelope,
-        // the key and the wrap already stored. It changes nothing. A "retry"
-        // with another wrap is not the same create, and is refused.
-        (Some(existing), true, Some(key))
+        (Some(_), None, Some(key)) if key == proof.key && proof.wrap.is_none() => Ok(None),
+        // The same create sent again after a lost reply: keyless, so proven
+        // with the stored key, and carrying the same envelope and the wrap
+        // already stored. It changes nothing. A "retry" with another wrap is
+        // not the same create, and is refused.
+        (Some(existing), None, Some(key))
             if key == proof.key
                 && existing == envelope
                 && proof.wrap.as_deref().is_some_and(|wrap| {
@@ -1976,9 +2024,9 @@ fn check_write_key<'p>(
         {
             Ok(None)
         }
-        // A create without a key, a key sent for an existing vault, a key that
-        // changed since chunk 0, an existing vault that never had one, or a
-        // later write that carries a wrap.
+        // A new vault from no admission, an admitted create whose vault
+        // exists by now, a key that changed since chunk 0, an existing vault
+        // that never had one, or a later write that carries another wrap.
         _ => Err(StorageError::ProofRefused),
     }
 }

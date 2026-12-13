@@ -32,7 +32,7 @@
 import type { FieldType } from "../../../../../packages/ui/src/item-field-types";
 import { ago } from "../../canvas/updates/words";
 import { FOREIGN_WRITE_KEY, type UploadPlan, type VaultModule, type VaultSession } from "./secrets-module";
-import { SecretsMessage, type Vault, type VaultField, type VaultItem, type VaultSource, type VaultSourceStatus } from "./secrets-source";
+import { CREATE_OFF, SecretsMessage, type Vault, type VaultField, type VaultItem, type VaultSource, type VaultSourceStatus } from "./secrets-source";
 import { RolledBack, StaleGeneration, uploadChunkSizes, type SecretsTransport, type StoredVault } from "./secrets-transport";
 import type { VaultPins } from "./secrets-pins";
 import type { ListedVault, VaultListSource } from "./secrets-vault-list";
@@ -87,6 +87,21 @@ const LOCKED = "Secrets are locked on this device.";
 const CLOSED_NAME = "Closed vault";
 
 export { NO_STORAGE } from "./secrets-vault-list";
+
+export { CREATE_OFF } from "./secrets-source";
+
+/**
+ * `source` without a way to make vaults, saying {@link CREATE_OFF} instead (#830 S2). The tab's create path sends the write
+ * key on chunk 0 with no signed statement before it, which every host refuses; the page knows that before it asks, so the
+ * person is told plainly and never types a name only to see a refusal. Reading, saving and locking are untouched. The
+ * production source (`secrets-live.on-demand.ts`) is always made this way until the tab signs creates; tests of the old
+ * create path call {@link createVaultSource} directly against a double that still takes it.
+ */
+export function withoutCreates(source: LiveVaultSource): LiveVaultSource {
+  const off: LiveVaultSource = { ...source, createOff: CREATE_OFF };
+  delete off.createVault;
+  return off;
+}
 
 /** One field as the module lists it: a secret's value is null. */
 interface ShownField { id: string; key: string; type: FieldType; value: string | null; secret: boolean }

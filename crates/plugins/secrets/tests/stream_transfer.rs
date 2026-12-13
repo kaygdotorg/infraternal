@@ -504,17 +504,24 @@ fn write_stream_enforces_staged_file_limits_expiry_and_drop_cleanup() {
     store.set_role_enabled(true);
 
     // 6. Full 64 KiB write stream commits atomically, supports idempotent retry, and rejects stale gen.
+    // A stream never creates a vault (#830, contracts/secrets-create.md section 7), so generation 1
+    // is written first through a grant and the stream writes generation 2.
     let dek = VaultKey::from_bytes([0x63u8; 32]);
+    let seed = seal_vault_envelope(&vault_id, 1, &dek, "req-seed", b"seed").expect("seal");
+    let g_seed = issue_write_grant(&issuer, "actor-a", &vault_id, 0, "req-seed", now + 120);
+    store
+        .put_conditional(&g_seed, 0, &seed, now)
+        .expect("seed gen 1");
     let plain = vec![0x33u8; 180 * 1024];
-    let env = seal_vault_envelope(&vault_id, 1, &dek, "req-commit", &plain).expect("seal");
+    let env = seal_vault_envelope(&vault_id, 2, &dek, "req-commit", &plain).expect("seal");
     let raw = serde_json::to_vec(&env).expect("json");
-    let g_commit = issue_write_grant(&issuer, "actor-a", &vault_id, 0, "req-commit", now + 120);
+    let g_commit = issue_write_grant(&issuer, "actor-a", &vault_id, 1, "req-commit", now + 120);
 
     let mut ws = VaultWriteStream::open(
         &store,
         &g_commit,
         &vault_id,
-        0,
+        1,
         "req-commit",
         raw.len(),
         now,
@@ -523,8 +530,8 @@ fn write_stream_enforces_staged_file_limits_expiry_and_drop_cleanup() {
     for chunk in raw.chunks(STREAM_FRAME_BYTES) {
         ws.write_frame(chunk, now).expect("write frame");
     }
-    let receipt = ws.finish(now).expect("finish gen 1");
-    assert_eq!(receipt.generation, 1);
+    let receipt = ws.finish(now).expect("finish gen 2");
+    assert_eq!(receipt.generation, 2);
     assert!(!receipt.idempotent_retry);
     assert_eq!(active_write_stream_stats(&store), (0, 0));
 
@@ -533,7 +540,7 @@ fn write_stream_enforces_staged_file_limits_expiry_and_drop_cleanup() {
         &store,
         &g_commit,
         &vault_id,
-        0,
+        1,
         "req-commit",
         raw.len(),
         now,
@@ -547,16 +554,16 @@ fn write_stream_enforces_staged_file_limits_expiry_and_drop_cleanup() {
     assert!(retry_receipt.idempotent_retry);
     assert!(!retry_tmp.exists());
 
-    // Different ciphertext at stale expected_generation=0 is rejected with StaleGeneration.
+    // Different ciphertext at stale expected_generation=1 is rejected with StaleGeneration.
     let env_conflict =
-        seal_vault_envelope(&vault_id, 1, &dek, "req-conflict", b"different").expect("seal");
+        seal_vault_envelope(&vault_id, 2, &dek, "req-conflict", b"different").expect("seal");
     let raw_conflict = serde_json::to_vec(&env_conflict).expect("json");
-    let g_conflict = issue_write_grant(&issuer, "actor-a", &vault_id, 0, "req-conflict", now + 120);
+    let g_conflict = issue_write_grant(&issuer, "actor-a", &vault_id, 1, "req-conflict", now + 120);
     let mut ws_conflict = VaultWriteStream::open(
         &store,
         &g_conflict,
         &vault_id,
-        0,
+        1,
         "req-conflict",
         raw_conflict.len(),
         now,
@@ -568,7 +575,7 @@ fn write_stream_enforces_staged_file_limits_expiry_and_drop_cleanup() {
     }
     assert!(matches!(
         ws_conflict.finish(now),
-        Err(StorageError::StaleGeneration { current: 1 })
+        Err(StorageError::StaleGeneration { current: 2 })
     ));
     assert!(!conflict_tmp.exists());
     assert_eq!(active_write_stream_stats(&store), (0, 0));
@@ -687,9 +694,24 @@ fn tcp_loopback_15mib_stream_round_trip_and_bench() {
     let dek = VaultKey::from_bytes([0x74u8; 32]);
     let now = 1_700_000_000i64;
 
+    // A stream never creates a vault (#830), so a small generation 1 is written first through a
+    // grant, and the stream carries generation 2.
+    let seed = seal_vault_envelope(&vault_id, 1, &dek, "req-tcp-seed", b"seed").expect("seal");
+    let seed_grant = issue_write_grant(
+        &issuer,
+        "actor-tcp",
+        &vault_id,
+        0,
+        "req-tcp-seed",
+        now + 600,
+    );
+    store
+        .put_conditional(&seed_grant, 0, &seed, now)
+        .expect("seed gen 1");
+
     // 15 MiB ciphertext payload (~20 MiB serialized envelope JSON, ~321 x 64 KiB frames).
     let plain = vec![0x5Au8; 15 * 1024 * 1024];
-    let env = seal_vault_envelope(&vault_id, 1, &dek, "req-tcp-15m", &plain).expect("seal 15 MiB");
+    let env = seal_vault_envelope(&vault_id, 2, &dek, "req-tcp-15m", &plain).expect("seal 15 MiB");
     let raw = serde_json::to_vec(&env).expect("serialize 15 MiB envelope");
     let total_bytes = raw.len();
 
@@ -698,11 +720,11 @@ fn tcp_loopback_15mib_stream_round_trip_and_bench() {
     let write_addr = write_listener.local_addr().expect("write addr");
     let server_store = store.clone();
     let write_grant =
-        issue_write_grant(&issuer, "actor-tcp", &vault_id, 0, "req-tcp-15m", now + 600);
+        issue_write_grant(&issuer, "actor-tcp", &vault_id, 1, "req-tcp-15m", now + 600);
     let write_req_bytes = serde_json::to_vec(&OpenWriteStreamRequest {
         grant: write_grant,
         vault_id: vault_id.clone(),
-        expected_generation: 0,
+        expected_generation: 1,
         request_id: "req-tcp-15m".to_owned(),
         total_bytes,
     })
@@ -760,7 +782,7 @@ fn tcp_loopback_15mib_stream_round_trip_and_bench() {
     let write_frames = write_server.join().expect("write server join");
     let receipt: infraternal_plugin_secrets::store::WriteReceipt =
         serde_json::from_slice(&receipt_frame).expect("parse receipt");
-    assert_eq!(receipt.generation, 1);
+    assert_eq!(receipt.generation, 2);
 
     // 2. Stream read over a real TCP loopback socket (open_read_stream + 64 KiB frames).
     let read_listener = TcpListener::bind("127.0.0.1:0").expect("bind read listener");
@@ -810,7 +832,7 @@ fn tcp_loopback_15mib_stream_round_trip_and_bench() {
         .expect("header bytes");
     let header: VaultReadStreamHeader =
         serde_json::from_slice(&header_frame).expect("parse header");
-    assert_eq!(header.generation, 1);
+    assert_eq!(header.generation, 2);
     assert_eq!(header.total_bytes, total_bytes);
 
     let mut received = Vec::with_capacity(header.total_bytes);

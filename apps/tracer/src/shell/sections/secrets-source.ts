@@ -65,6 +65,11 @@ export interface VaultSource {
   /** Makes an empty personal vault with this name and resolves with its id. Absent when the account cannot make vaults. */
   createVault?(name: string): Promise<string>;
   /**
+   * Why vaults cannot be made here yet, in the person's words, when `createVault` is absent for a reason they should know
+   * (#830: the tab cannot sign a create yet). The section shows it where New vault would be. Absent otherwise.
+   */
+  readonly createOff?: string;
+  /**
    * Stores a new item in a vault and resolves with its id. The section passes the item as the person filled it in; the source
    * stamps `changed`. Absent when the vault is read-only.
    */
@@ -75,6 +80,13 @@ export interface VaultSource {
    */
   reveal?(vaultId: string, itemId: string, fieldId: string): string;
 }
+
+/**
+ * Why New vault is gone from the page until the tab can sign creates (#830): since S2 a host makes a vault only on the
+ * account's signed create statement, which the tab cannot sign yet (S3, S4). The words are the person's (COPY rules); a
+ * source that cannot make vaults for this reason says it as {@link VaultSource.createOff}.
+ */
+export const CREATE_OFF = "Creating vaults is turned off until this build is finished.";
 
 /** A refusal whose message is written for the person (COPY rules) and may stand in a toast as it is. */
 export class SecretsMessage extends Error {

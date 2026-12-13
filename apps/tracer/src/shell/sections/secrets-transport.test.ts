@@ -3,6 +3,10 @@
  * The Secrets transport over the owner actions (#830, D495), run against the hosts double with the contract's exact shapes
  * (`apps/tracer/test/secrets-host-double.ts`): chunked reads and writes, the chained upload with its one proof on chunk 0
  * (D434), a create's key and wrap and smaller chunks, a stale write, paging the list, and replies that break a rule.
+ *
+ * Since #830 S2 a host refuses the create this transport sends (a key on chunk 0, no signed statement before it). The
+ * tests of that path ask the double for `unsignedCreates` (see {@link UNSIGNED}); one test shows the default double, like a
+ * host, refusing it.
  */
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
@@ -13,6 +17,12 @@ import {
   VAULT_OWNER_PUT_CHUNK_ACTION, WRITE_FIRST_CHUNK_BYTES,
 } from "./secrets-owner-actions";
 import { RolledBack, StaleGeneration, createConnectionTransport, uploadChunkSizes, type CallAction } from "./secrets-transport";
+
+/**
+ * The double for a test of the tab's create path, which no host takes since #830 S2: it stays tested until the tab signs
+ * creates (S3, S4) and replaces it.
+ */
+const UNSIGNED = { unsignedCreates: true } as const;
 
 /** The vault every chunk test reads or writes. */
 const VAULT = "vault_" + "a".repeat(32);
@@ -82,8 +92,25 @@ test("a write goes in order, the proof and its digest on chunk 0 only, a link on
   expect(double.hosts.get("host-a")!.vaults.get(VAULT)!.envelope).toBe(next);
 });
 
-test("a create sends its key on a small chunk 0 and its wrap on the last, every call within 8 KiB", async () => {
+test("a host refuses the create the tab sends today, a key on chunk 0 with no signed statement, and keeps nothing (#830 S2)", async () => {
   const double = createHostsDouble(["host-a"]);
+  const first = sealed(1, 600);
+  const wrap = "{\"wrap\":1}";
+  await expect(createConnectionTransport(double.call).put("host-a", VAULT, 0, first, planFor(0, first, wrap), wrap)).rejects.toThrow();
+  // Refused at chunk 0, before anything is staged; nothing is stored.
+  expect(double.calls.map(({ input }) => input.offset)).toEqual([0]);
+  expect(double.hosts.get("host-a")!.vaults.size).toBe(0);
+  // Without the key (a keyless chunk 0 at generation 0) it is a create no statement admitted: refused all the same.
+  const seeding = createHostsDouble(["host-a"], UNSIGNED);
+  await createConnectionTransport(seeding.call).put("host-a", VAULT, 0, first, planFor(0, first, wrap), wrap);
+  const keyless = { ...seeding.calls[0]!.input };
+  delete keyless.write_public_key;
+  await expect(double.call(VAULT_OWNER_PUT_CHUNK_ACTION, { host_id: "host-a", input: keyless })).rejects.toThrow();
+  expect(double.hosts.get("host-a")!.vaults.size).toBe(0);
+});
+
+test("a create sends its key on a small chunk 0 and its wrap on the last, every call within 8 KiB", async () => {
+  const double = createHostsDouble(["host-a"], UNSIGNED);
   // The longest request id and the largest wrap: the fullest calls a create can make.
   const first = sealed(1, CREATE_CHUNK_BYTES * 2 + 5, VAULT, "r".repeat(64));
   const wrap = wrapOf(MAX_WRAP_BYTES);
@@ -98,7 +125,7 @@ test("a create sends its key on a small chunk 0 and its wrap on the last, every 
 });
 
 test("a create's wrap swapped on the way does not end the chain, and nothing is stored", async () => {
-  const double = createHostsDouble(["host-a"]);
+  const double = createHostsDouble(["host-a"], UNSIGNED);
   const first = sealed(1, 600);
   await expect(createConnectionTransport(double.call).put("host-a", VAULT, 0, first, planFor(0, first, "{\"a\":1}"), "{\"a\":2}")).rejects.toThrow();
   expect(double.hosts.get("host-a")!.vaults.size).toBe(0);
@@ -377,7 +404,7 @@ describe("a create sent again after its reply was lost is a retry, as on the hos
   const create = (first: string, wrap: string): [UploadPlan, string] => [planFor(0, first, wrap), wrap];
 
   test("the same create again (key, wrap and file) succeeds with an idempotent receipt and changes nothing", async () => {
-    const double = createHostsDouble(["host-a"]);
+    const double = createHostsDouble(["host-a"], UNSIGNED);
     const first = sealed(1, 600);
     const wrap = "{\"wrap\":1}";
     const transport = createConnectionTransport(double.call);
@@ -391,7 +418,7 @@ describe("a create sent again after its reply was lost is a retry, as on the hos
   });
 
   test("a create again with another wrap or another file is not the same create, and is refused", async () => {
-    const double = createHostsDouble(["host-a"]);
+    const double = createHostsDouble(["host-a"], UNSIGNED);
     const first = sealed(1, 600);
     const transport = createConnectionTransport(double.call);
     await transport.put("host-a", VAULT, 0, first, ...create(first, "{\"wrap\":1}"));
