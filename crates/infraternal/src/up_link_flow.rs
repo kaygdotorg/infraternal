@@ -1378,3 +1378,8 @@ pub(super) async fn rejoin_in_process(
         })?;
     Ok(rejoined(origin, json_output))
 }
+
+/// The Mac link flow's own tests, on a Mac only.
+#[cfg(all(test, target_os = "macos"))]
+#[path = "up_link_flow_macos_tests.rs"]
+mod macos_tests;
