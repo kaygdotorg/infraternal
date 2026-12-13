@@ -80,9 +80,13 @@ const REFUSED: [u8; 4] = *b"NOPE";
 const FAILED: [u8; 4] = *b"FAIL";
 /// Helper → `up`: this host is in a roster and `--rejoin` was not given.
 const IN_ROSTER: [u8; 4] = *b"ROST";
+/// Helper → `up`: `--rejoin --abort` left the re-joining state; nothing to offer.
+const ABORTED: [u8; 4] = *b"ABRT";
 
 /// The start flag for `--rejoin`.
 pub(super) const FLAG_REJOIN: u8 = 1;
+/// The start flag for `--rejoin --abort`.
+pub(super) const FLAG_ABORT: u8 = 2;
 
 /// The largest frame either side reads: a whole checkpoint plus one change and the small
 /// fields beside them. Both come from the roster crate's limits, so the pipe takes whatever a
@@ -193,24 +197,46 @@ fn invalid(reason: &'static str) -> io::Error {
 }
 
 /// The first frame's payload: the flags byte, then the host's name (§5 characters only).
-pub(super) fn start_payload(rejoin: bool, name: &str) -> Vec<u8> {
+pub(super) fn start_payload(rejoin: bool, abort: bool, name: &str) -> Vec<u8> {
     let mut payload = Vec::with_capacity(1 + name.len());
-    payload.push(if rejoin { FLAG_REJOIN } else { 0 });
+    let mut flags = 0;
+    if rejoin {
+        flags |= FLAG_REJOIN;
+    }
+    if abort {
+        flags |= FLAG_ABORT;
+    }
+    payload.push(flags);
     payload.extend_from_slice(name.as_bytes());
     payload
 }
 
-/// Read the first frame's payload: `(rejoin, name)`.
+/// The first frame's payload, read: what `up` asks the helper for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Start {
+    /// `--rejoin`.
+    pub(super) rejoin: bool,
+    /// `--rejoin --abort`.
+    pub(super) abort: bool,
+    /// The host's name, shown on the approval screen.
+    pub(super) name: String,
+}
+
+/// Read the first frame's payload.
 ///
 /// # Errors
-/// An empty payload, unknown flags, or a name that is not UTF-8.
-pub(super) fn parse_start(payload: &[u8]) -> io::Result<(bool, String)> {
+/// An empty payload, unknown flags, `--abort` without `--rejoin`, or a name that is not UTF-8.
+pub(super) fn parse_start(payload: &[u8]) -> io::Result<Start> {
     let (&flags, name) = payload.split_first().ok_or_else(|| invalid("start"))?;
-    if flags & !FLAG_REJOIN != 0 {
+    if flags & !(FLAG_REJOIN | FLAG_ABORT) != 0 || flags == FLAG_ABORT {
         return Err(invalid("start flags"));
     }
     let name = std::str::from_utf8(name).map_err(|_| invalid("name"))?;
-    Ok((flags & FLAG_REJOIN != 0, name.to_owned()))
+    Ok(Start {
+        rejoin: flags & FLAG_REJOIN != 0,
+        abort: flags & FLAG_ABORT != 0,
+        name: name.to_owned(),
+    })
 }
 
 /// What the helper's first answer told `up`.
@@ -220,6 +246,8 @@ pub(super) enum Started {
     Offer(HostOffer),
     /// This host is in a roster and `--rejoin` was not given.
     InRoster,
+    /// `--rejoin --abort` finished.
+    Aborted,
     /// Link mode cannot start here; the `up::Failure` exit code.
     Failed(u8),
 }
@@ -236,6 +264,7 @@ pub(super) fn write_started(output: &mut impl Write, started: &Started) -> io::R
             &fields(&[&offer.to_bytes(), &offer.identity_key.0[..]])?,
         ),
         Started::InRoster => write_frame(output, IN_ROSTER, &[]),
+        Started::Aborted => write_frame(output, ABORTED, &[]),
         Started::Failed(code) => write_frame(output, FAILED, &[*code]),
     }
 }
@@ -263,6 +292,7 @@ fn parse_started(tag: [u8; 4], payload: &[u8]) -> io::Result<Started> {
             Ok(Started::Offer(parsed))
         }
         IN_ROSTER if payload.is_empty() => Ok(Started::InRoster),
+        ABORTED if payload.is_empty() => Ok(Started::Aborted),
         FAILED if payload.len() == 1 => Ok(Started::Failed(payload[0])),
         _ => Err(invalid("start answer")),
     }
@@ -468,6 +498,32 @@ impl Settle {
     }
 }
 
+/// Run `activate` (the first start of the infraternal agent's service) with a join link's
+/// accepted roster settled into `agent` just before it ([`Settle::apply`]), and taken back
+/// right after a failed start ([`Settle::undo`]), before the installer's rollback removes
+/// `agent`. Without a link, only `activate`. So the agent's first start always sees its
+/// anchor, and a failed start never takes the key with it.
+///
+/// # Errors
+/// Settling or activation failed; after a failed activation the identity is back in the
+/// pending join.
+pub(super) fn activate_settled(
+    settle: Option<&Settle>,
+    agent: &Path,
+    activate: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let Some(settle) = settle else {
+        return activate();
+    };
+    let started = settle.apply(agent).and_then(|()| activate());
+    if started.is_err()
+        && let Err(error) = settle.undo(agent)
+    {
+        eprintln!("infraternal up could not keep this device's join key for the next try: {error}");
+    }
+    started
+}
+
 /// The identity folder inside a data folder; the infraternal agent keeps its key, anchor,
 /// roster and mesh state there.
 const IDENTITY_FOLDER: &str = "node-identity";
@@ -559,8 +615,14 @@ where
     ///
     /// # Errors
     /// A pipe error, or an answer that does not decode.
-    pub(super) async fn start(&mut self, rejoin: bool, name: &str) -> io::Result<Started> {
-        self.send(START, &start_payload(rejoin, name)).await?;
+    pub(super) async fn start(
+        &mut self,
+        rejoin: bool,
+        abort: bool,
+        name: &str,
+    ) -> io::Result<Started> {
+        self.send(START, &start_payload(rejoin, abort, name))
+            .await?;
         let (tag, payload) = self.receive().await?;
         parse_started(tag, &payload)
     }

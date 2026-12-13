@@ -28,9 +28,9 @@ fn helper(
         let mut output = theirs;
         let (tag, payload) = read_frame(&mut input, MAX_FRAME_BYTES)?.unwrap();
         assert_eq!(tag, START);
-        let (rejoin, name) = parse_start(&payload)?;
-        assert!(!rejoin);
-        let holder = fresh_holder(&join, name)?;
+        let start = parse_start(&payload)?;
+        assert!(!start.rejoin && !start.abort);
+        let holder = fresh_holder(&join, start.name)?;
         write_started(&mut output, &Started::Offer(holder.offer().clone()))?;
         serve(&mut input, &mut output, holder)
     });
@@ -52,7 +52,7 @@ async fn join_through_helper(
     std::thread::JoinHandle<io::Result<Served>>,
 ) {
     let (mut pipe, thread) = helper(join.to_owned());
-    let Started::Offer(offer) = pipe.start(false, "build-01").await.unwrap() else {
+    let Started::Offer(offer) = pipe.start(false, false, "build-01").await.unwrap() else {
         panic!("a fresh pending join offers");
     };
     let tags = LinkTags::new(JoinSecret::random().unwrap(), &offer, ORIGIN);
@@ -140,6 +140,67 @@ async fn a_rolled_back_install_keeps_the_key_in_the_pending_join() {
     assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_err());
     let again = fresh_holder(&join, "build-01".to_owned()).unwrap();
     assert_eq!(again.offer(), &offer, "the second run offers other keys");
+}
+
+/// The install's order around the first start (JU5's condition on #801): the roster is pinned
+/// in the agent's folder before the service first starts, so that start sees its anchor; a
+/// failed start puts the key back in the pending join before the installer's rollback, with
+/// no pin left there.
+#[tokio::test]
+async fn the_first_start_sees_the_anchor_and_a_failed_one_keeps_the_key() {
+    for start_fails in [false, true] {
+        let root = Directory::new();
+        let join = root.0.join("join");
+        let (outcome, _, _, pipe, thread) = join_through_helper(&join, vec![Answer::Propose]).await;
+        outcome.unwrap();
+        drop(pipe.finish(INSTALL, b"handoff").await.unwrap());
+        let Served::Install(_, settle) = thread.join().unwrap().unwrap() else {
+            panic!("the handoff ends the link loop");
+        };
+        let agent = agent_folder(&root.0);
+        let settled = IdentityHome {
+            data: agent.clone(),
+            installation: settle.installation(),
+        };
+        let mut started = false;
+        let result = activate_settled(Some(&settle), &agent, || {
+            started = true;
+            assert!(
+                host_roster::holds_anchor(&settled).unwrap(),
+                "the service started before its anchor was pinned"
+            );
+            if start_fails {
+                Err(io::Error::other("the service did not start"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(started);
+        assert_eq!(result.is_err(), start_fails);
+        let pending = IdentityHome {
+            data: join.clone(),
+            installation: settle.installation(),
+        };
+        if start_fails {
+            assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_err());
+            assert!(!host_roster::holds_anchor(&pending).unwrap());
+            assert_eq!(
+                infraternal_agent::browser_peers::stored_installation(&join).unwrap(),
+                Some(settle.installation())
+            );
+        } else {
+            assert!(std::fs::symlink_metadata(&join).is_err());
+        }
+    }
+    // Without a link the start runs as before.
+    let root = Directory::new();
+    let mut ran = false;
+    activate_settled(None, &root.0, || {
+        ran = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(ran);
 }
 
 /// Before anything is accepted the helper refuses to install or pin, and a proposal for
