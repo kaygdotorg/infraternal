@@ -645,13 +645,16 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
     open(hostName, opts): WindowModel {
       // Explicit UUIDs and splits preserve affinity even when host labels are duplicated.
       const explicit = opts?.from?.hostId ?? (isCanonicalUuid(hostName) ? hostName : undefined);
+      // A window that has no device (no access) opens its splits and new windows with none either, before any name is
+      // looked up: a name alone never gives it one, the server's name included (Astra G3 P2).
+      const refused = Boolean(opts?.from && !opts.from.hostId && opts.from.noAccess);
       const embeddedTarget = hostName === "embedded" || Boolean(opts?.from && !opts.from.hostId && !opts.from.noAccess && opts.from.host === host.name);
       const matches = [...remotes.values()].filter((entry) => entry.name === hostName);
       // The server's name, or a split of its built-in row, goes to the linked own computer when there is one (D512).
       const linked = linkedOwnDevice();
       const ownName = embeddedTarget || hostName === host.name;
-      const remote = explicit ? remotes.get(explicit) : ownName ? linked : matches.length === 1 ? matches[0] : undefined;
-      const local = !explicit && !linked && (embeddedTarget || hostName === host.name && matches.length === 0);
+      const remote = refused ? undefined : explicit ? remotes.get(explicit) : ownName ? linked : matches.length === 1 ? matches[0] : undefined;
+      const local = !refused && !explicit && !linked && (embeddedTarget || hostName === host.name && matches.length === 0);
       return {
         id: `t-${randomUuid()}`, kind: "terminal", host: remote?.name ?? (local ? host.name : hostName),
         ...(remote ? { hostId: remote.id, ...(remote.user ? { user: remote.user } : {}), ...(remote.os ? { os: remote.os } : {}), ...(remote.address ? { address: remote.address } : {}) } : local ? { ...(host.user ? { user: host.user } : {}), ...(host.os ? { os: host.os } : {}) } : { noAccess: true }),

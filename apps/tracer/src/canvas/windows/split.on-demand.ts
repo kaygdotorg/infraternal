@@ -37,6 +37,15 @@ const SPLIT_REDUCED_FADE_MS = 120;
 const SPLIT_GLIDE = { visualDuration: 0.24 };
 
 /**
+ * The window that opens beside `model`: a new terminal, or `session` of the same device. Either way it is opened from
+ * `model`, so it keeps the device `model` was opened on (its `hostId`) and never looks the device up again by name,
+ * which another device may share (Astra G3 P2). Exported for its test only.
+ */
+export function besideOpen(sessions: Pick<Ctx["adapters"]["sessions"], "open">, model: WindowModel, session?: string): WindowModel {
+  return sessions.open(model.host, session ? { session, from: model } : { from: model });
+}
+
+/**
  * Fades `el` in on the product's ease-out (`EASE_OUT`) and resolves when it is done. Only `opacity` changes, so the
  * window's content is never scaled or drawn twice; `fill: "backwards"` holds `opacity: 0` from the first frame before
  * terminal refit finishes, preventing an opaque flash. Reduced motion uses the shorter `--t-press` opacity-only fade;
@@ -90,7 +99,7 @@ export function createSplit(cx: Ctx): SplitModule {
   const newWindow = async (rec: WinRec, side: "right" | "below", session?: string): Promise<void> => {
     if (!isTerminal(rec)) return;
     const instant = triggeredByKeyboard();
-    const nm = session ? { ...cx.adapters.sessions.open(rec.model.host, { session }), splitOf: rec.model.id } : cx.adapters.sessions.open(rec.model.host, { from: rec.model });
+    const nm = besideOpen(cx.adapters.sessions, rec.model, session);
     const c = rec.owner;
     const root = rec.card.root;
     const colEl = root.parentElement as HTMLElement;

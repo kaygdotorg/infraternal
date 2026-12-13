@@ -11,6 +11,7 @@ import type { LiveSessionsOptions } from "./live";
 const previous = globalThis.matchMedia;
 globalThis.matchMedia = (() => ({ matches: false, addEventListener() {} })) as unknown as typeof matchMedia;
 const { createLiveSessions } = await import("./live");
+const { besideOpen } = await import("../windows/split.on-demand");
 if (previous) globalThis.matchMedia = previous;
 else Reflect.deleteProperty(globalThis, "matchMedia");
 
@@ -56,4 +57,23 @@ test("two devices named like the server can't be told apart: the built-in row st
   expect(sessions.hosts().map((entry) => entry.id)).toEqual(["embedded", LINKED, TWIN]);
   expect(sessions.open(SERVER)).toMatchObject({ noAccess: true });
   expect(sessions.open(TWIN)).toMatchObject({ hostId: TWIN });
+});
+
+test("a window with no device gives its splits none, by its own name or the server's (Astra G3 P2)", () => {
+  const sessions = service();
+  sessions.replaceHosts([{ id: LINKED, name: SERVER }, { id: OTHER, name: "studio" }]);
+  for (const name of ["studio", SERVER]) {
+    const refused = { id: `t-${name}`, kind: "terminal" as const, host: name, noAccess: true };
+    const split = sessions.open(name, { from: refused });
+    expect(split).toMatchObject({ noAccess: true, splitOf: refused.id });
+    expect(split.hostId).toBeUndefined();
+  }
+});
+
+test("a new window beside a terminal, with or without a session, stays on that terminal's device when names are shared (Astra G3 P2)", () => {
+  const sessions = service();
+  sessions.replaceHosts([{ id: LINKED, name: SERVER }, { id: TWIN, name: SERVER }]);
+  const onTwin = sessions.open(TWIN);
+  expect(besideOpen(sessions, onTwin)).toMatchObject({ hostId: TWIN, splitOf: onTwin.id });
+  expect(besideOpen(sessions, onTwin, "s-7")).toMatchObject({ hostId: TWIN, sessionId: "s-7", splitOf: onTwin.id });
 });
