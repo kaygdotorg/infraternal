@@ -948,6 +948,44 @@ fn a_set_aside_stopped_part_way_finishes_and_names_every_place() {
     );
 }
 
+/// Astra #901 r15 P2-4: only the service files are left, with no `/var/lib/infraternal`. The
+/// preflight's refusal names `--set-aside-foreign`, and that command sets them aside (the
+/// data folder is made, 0711, to hold the pending join they go into) instead of finding
+/// nothing to do and leaving the same refusal in place.
+#[test]
+fn service_files_without_a_data_folder_are_set_aside() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    folders(&machine.0.join("var/lib"));
+    let files = unrecorded_service_files(&machine.0);
+    machine.service_stopped();
+    let base = machine.0.join("var/lib/infraternal");
+    let (listener, server) = quiet_server();
+    assert_eq!(
+        up_without_contact_at(&listener, &server),
+        Err(Failure::InstallConflict)
+    );
+    assert!(!base.exists());
+    assert_eq!(
+        up_with_flags(&listener, &server, setting_aside()),
+        Err(Failure::Unreachable),
+        "the set aside finished and the helper went on past the preflight"
+    );
+    assert!(files.iter().all(|file| fs::symlink_metadata(file).is_err()));
+    let retired = base.join("join/retired-1");
+    assert!(retired.join("unit").exists());
+    assert!(fs::symlink_metadata(retired.join("wants")).is_ok());
+    assert!(fs::symlink_metadata(retired.join("command")).is_ok());
+    assert_eq!(fs::metadata(&base).unwrap().mode() & 0o7777, 0o711);
+    // Nothing is left to set aside, and the same command goes on again.
+    assert_eq!(
+        up_with_flags(&listener, &server, setting_aside()),
+        Err(Failure::Unreachable)
+    );
+    assert!(!base.join("join/retired-2").exists());
+}
+
 /// The proof of the agent unit in /etc for this substitute machine.
 fn unit_proof(machine: &Substitute) -> super::install::set_aside::UnitProof {
     super::install::set_aside::agent_unit_proof(

@@ -33,7 +33,10 @@
 //!    the rest aside into a new `retired-<n>`.
 //!
 //! Only then do the program folder, the agent's firewall policy, the command link and,
-//! last, the agent folder move.
+//! last, the agent folder move. When only the files outside the data folder are left (no
+//! `/var/lib/infraternal`), they are checked first and the data folder is then made, 0711 as
+//! an install makes it, through the held `/var/lib` handle, to hold the pending join they go
+//! into (Astra #901 r15 P2-4).
 //!
 //! A set aside only goes forward (Astra #901 r15 P1-2). Putting moved files back after a
 //! failure was rejected: the way back can fail too, and a half-restored install is worse
@@ -156,6 +159,25 @@ impl From<Errno> for Refused {
     fn from(errno: Errno) -> Self {
         Self::Failed(errno.into())
     }
+}
+
+/// The install's data folder ([`BASE`]), made 0711 (the mode an install gives it) in the
+/// held `/var/lib` handle, then opened and checked like any other.
+fn make_base(root: &Folder, owner: u32) -> io::Result<Folder> {
+    let (parent, name) = BASE
+        .rsplit_once('/')
+        .ok_or_else(|| io::Error::other("the data folder has no parent"))?;
+    let parent = walk(root, parent, owner)?.ok_or_else(|| untrusted(&root.path.join(parent)))?;
+    match mkdirat(&parent.fd, name, Mode::from_bits_truncate(0o700)) {
+        Ok(()) | Err(Errno::EEXIST) => {}
+        Err(errno) => return Err(errno.into()),
+    }
+    let base =
+        open_folder(&parent, name, owner)?.ok_or_else(|| untrusted(&parent.path.join(name)))?;
+    fchmod(&base.fd, Mode::from_bits_truncate(0o711))?;
+    fsync(&base.fd)?;
+    fsync(&parent.fd)?;
+    Ok(base)
 }
 
 /// The pending join folder in `base`, made 0700 when missing, and checked to be private.
@@ -430,7 +452,29 @@ fn inventory(
             identity: (stat.st_dev, stat.st_ino),
         });
     }
-    if let Some(units) = &folders.units
+    entries.extend(outside_entries(
+        root,
+        folders.units.as_ref(),
+        folders.wants.as_ref(),
+        folders.local_bin.as_ref(),
+        owner,
+        systemctl,
+    )?);
+    Ok(entries)
+}
+
+/// The install files outside the data folder (the unit, its enablement link and the command
+/// link), each checked as [`inventory`] says.
+fn outside_entries(
+    root: &Path,
+    units: Option<&Folder>,
+    wants: Option<&Folder>,
+    local_bin: Option<&Folder>,
+    owner: u32,
+    systemctl: &Path,
+) -> Result<Vec<Entry>, Refused> {
+    let mut entries = Vec::new();
+    if let Some(units) = units
         && let Some(stat) = stat_at(units, SERVICE_NAME)?
     {
         if let Some(path) = unit_not_ours(root, units, &stat, owner, systemctl)? {
@@ -444,7 +488,7 @@ fn inventory(
             identity: (stat.st_dev, stat.st_ino),
         });
     }
-    if let Some(wants) = &folders.wants
+    if let Some(wants) = wants
         && let Some(stat) = stat_at(wants, SERVICE_NAME)?
     {
         if !is(&stat, libc::S_IFLNK)
@@ -467,7 +511,7 @@ fn inventory(
             identity: (stat.st_dev, stat.st_ino),
         });
     }
-    if let Some(local_bin) = &folders.local_bin
+    if let Some(local_bin) = local_bin
         && let Some(stat) = stat_at(local_bin, "infraternal")?
         && is(&stat, libc::S_IFLNK)
         && link_points_at(local_bin, "infraternal", &[SERVICE_BINARY])?
@@ -578,15 +622,35 @@ pub(in crate::up) fn set_aside(
     with_files: bool,
 ) -> Result<Option<SetAside>, Refused> {
     let root_folder = open_root(root, owner)?;
-    let Some(base) = walk(&root_folder, BASE, owner)? else {
-        return Ok(None);
-    };
     let units = walk(&root_folder, UNITS, owner)?;
     let wants = match &units {
         Some(units) => open_folder(units, WANTS, owner)?,
         None => None,
     };
     let local_bin = walk(&root_folder, LOCAL_BIN, owner)?;
+    let base = match walk(&root_folder, BASE, owner)? {
+        Some(base) => base,
+        None => {
+            // Only install files outside the data folder are left (Astra #901 r15 P2-4). They
+            // are checked first; then the data folder is made, as an install makes it, to
+            // hold the pending join they are set aside into.
+            let outside = outside_entries(
+                root,
+                units.as_ref(),
+                wants.as_ref(),
+                local_bin.as_ref(),
+                owner,
+                systemctl,
+            )?;
+            if outside.is_empty() {
+                return Ok(None);
+            }
+            if !with_files {
+                return Err(Refused::Installed);
+            }
+            make_base(&root_folder, owner)?
+        }
+    };
     let join = open_join(&base, owner, true)?.ok_or_else(|| untrusted(&base.path.join(JOIN)))?;
     let folders = Folders {
         base,
