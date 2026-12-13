@@ -16,10 +16,10 @@
 //! proposal come from the shared join-link core (`infraternal_roster::join_link`) and the host
 //! roster; nothing here re-implements them.
 #![cfg_attr(
-    not(test),
+    not(any(test, target_os = "linux")),
     allow(
         dead_code,
-        reason = "up calls link mode once the host's join wire is fixed (#801 L1); tests use it now"
+        reason = "only a Linux device joins by link (#801 L1); a Mac's link mode is #876's"
     )
 )]
 

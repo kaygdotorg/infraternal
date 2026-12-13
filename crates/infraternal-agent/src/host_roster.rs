@@ -511,9 +511,9 @@ pub fn genesis_admit(input: &[u8], execution_uid: Option<u32>) -> io::Result<Vec
 /// `WireGuard` key (if it is in the mesh), and install mode and uid. `name` is only shown on
 /// the approval screen.
 ///
-/// `up` runs as the same user as this infraternal agent and reads the same data folder, so it
-/// builds the offer, checks proposals and signs in its own process (`link`): the local control
-/// socket carries at most 8 KiB per call, less than one checkpoint.
+/// The key holder calls this: `up`'s root helper, which reads the agent's data folder (or the
+/// pending join folder on a fresh device) and signs with `link::LinkHost`. The link secret stays
+/// in the unprivileged `up` process and never reaches the key holder (#801 L1).
 ///
 /// # Errors
 /// The identity key or mesh folder cannot be read, or a field breaks a §5 rule.

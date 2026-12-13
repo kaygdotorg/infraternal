@@ -29,14 +29,6 @@
 //! re-joining state through the running agent's `roster.rejoin.enter` (written to disk first),
 //! so no roster sync writes while it pins; after the pin it asks the agent to `reload`.
 
-#![cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "up's link mode calls this once it is wired in the next commit (#801 L1)"
-    )
-)]
-
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::Instant;

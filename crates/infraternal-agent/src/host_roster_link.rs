@@ -19,14 +19,6 @@
 //!
 //! Every refusal means "ignore this message and keep waiting"; none ends the request. A
 //! [`LinkRequest`] joins both halves in one process for the tests.
-#![cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the local join calls and `up` link mode use this once the join wire is fixed \
-                  (#801 L1); the tests use it now"
-    )
-)]
 
 use std::time::{Duration, Instant};
 
