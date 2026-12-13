@@ -54,9 +54,21 @@ impl Substitute {
     fn helper_stops_after_holder(&self) {
         crate::test_executable::write(
             &self.0.join("tools/helper-sudo"),
-            helper_sudo(&self.0, "UP_TEST_HELPER_AFTER_HOLDER=1 "),
+            helper_sudo(
+                &self.0,
+                &format!(
+                    "UP_TEST_HELPER_AFTER_HOLDER='{}' ",
+                    self.holder_checkpoint().display()
+                ),
+            ),
             0o700,
         );
+    }
+
+    /// Where the helper [`Self::helper_stops_after_holder`] starts writes the settle digest of
+    /// the keys it holds, once it holds them.
+    fn holder_checkpoint(&self) -> PathBuf {
+        self.0.join("holder-reached")
     }
 
     /// The substitute service manager shows the infraternal agent service stopped, the proof
@@ -135,8 +147,8 @@ fn link_helper_child() {
         return;
     };
     TEST_MACHINE.set(Some(machine_at(Path::new(&root), true)));
-    if std::env::var_os("UP_TEST_HELPER_AFTER_HOLDER").is_some() {
-        super::link_flow::TEST_STOP_AFTER_HOLDER.set(true);
+    if let Some(checkpoint) = std::env::var_os("UP_TEST_HELPER_AFTER_HOLDER") {
+        super::link_flow::TEST_STOP_AFTER_HOLDER.set(Some(PathBuf::from(checkpoint)));
     } else {
         super::link_flow::TEST_STOP_BEFORE_OFFER.set(true);
     }
@@ -927,8 +939,50 @@ fn interrupted(root: &Path, how: Interrupted) -> infraternal_roster::join_link::
     offer
 }
 
-/// The offer of the keys in the pending join `join`, made there first if there are none: what
-/// the next offer would be, read without starting over.
+/// The offer of the keys persisted in the pending join `join`, read without making any: the
+/// files under its identity folder are the same before and after the read, and a join with
+/// no keys on disk fails the test instead of getting new ones.
+fn persisted_offer(join: &Path) -> infraternal_roster::join_link::HostOffer {
+    let identity = join.join("node-identity");
+    let before = files_under(&identity);
+    assert!(!before.is_empty(), "no keys in {}", join.display());
+    let installation = infraternal_agent::browser_peers::stored_installation(join)
+        .unwrap()
+        .unwrap_or_else(|| panic!("no installation ID in {}", join.display()));
+    let home = infraternal_agent::browser_peers::IdentityHome {
+        data: join.to_owned(),
+        installation,
+    };
+    let offer = infraternal_agent::host_roster::own_offer(&home, "build-01".to_owned()).unwrap();
+    assert_eq!(
+        files_under(&identity),
+        before,
+        "reading the keys changed them"
+    );
+    offer
+}
+
+/// Every file under `folder`, with its contents, in name order; nothing when it is missing.
+fn files_under(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let Ok(entries) = fs::read_dir(folder) else {
+        return files;
+    };
+    for entry in entries {
+        let path = entry.unwrap().path();
+        if fs::symlink_metadata(&path).unwrap().is_dir() {
+            files.extend(files_under(&path));
+        } else {
+            let contents = fs::read(&path).unwrap();
+            files.push((path, contents));
+        }
+    }
+    files.sort();
+    files
+}
+
+/// The offer of the keys in the pending join `join`, made there first if there are none: the
+/// fixtures' way to give a join its keys.
 fn pending_offer(join: &Path) -> infraternal_roster::join_link::HostOffer {
     crate::up_link_helper::fresh_holder(join, "build-01".to_owned(), false)
         .unwrap()
@@ -964,7 +1018,14 @@ fn start_over_on_an_interrupted_device_offers_new_keys() {
         );
         assert!(!printed.contains("Devices"), "{how:?}: {printed}");
         assert!(!join.join("settling").exists(), "{how:?}: {printed}");
-        let new = pending_offer(&join);
+        let reached = fs::read(machine.holder_checkpoint())
+            .unwrap_or_else(|_| panic!("{how:?}: the helper never held new keys: {printed}"));
+        let new = persisted_offer(&join);
+        assert_eq!(
+            reached,
+            crate::up_link_helper::settle_digest(&new),
+            "{how:?}: the keys on disk are the helper's"
+        );
         assert_ne!(
             new.installation_id.0, old.installation_id.0,
             "{how:?}: {printed}"
@@ -990,7 +1051,7 @@ fn start_over_on_an_interrupted_device_offers_new_keys() {
 fn an_interrupted_join_left_alone_offers_the_same_keys() {
     let machine = Substitute::new(true);
     let old = interrupted(&machine.0, Interrupted::Pending);
-    let again = pending_offer(&machine.0.join("var/lib/infraternal/join"));
+    let again = persisted_offer(&machine.0.join("var/lib/infraternal/join"));
     assert_eq!(again.installation_id.0, old.installation_id.0);
     assert_eq!(again.identity_key, old.identity_key);
 }

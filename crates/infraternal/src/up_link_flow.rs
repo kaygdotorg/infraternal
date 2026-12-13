@@ -294,7 +294,12 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
                 }
             };
             #[cfg(test)]
-            if TEST_STOP_AFTER_HOLDER.get() {
+            if let Some(checkpoint) = TEST_STOP_AFTER_HOLDER.take() {
+                std::fs::write(
+                    &checkpoint,
+                    crate::up_link_helper::settle_digest(holder.offer()),
+                )
+                .map_err(|_| tell(&mut output, Failure::Failed))?;
                 drop(holder);
                 return Err(tell(&mut output, Failure::Unreachable));
             }
@@ -711,11 +716,12 @@ thread_local! {
     /// aside and preflight are done, before it offers a link (the entry tests' helper child).
     pub(super) static TEST_STOP_BEFORE_OFFER: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
-    /// Whether the root helper on this thread stops (as `Unreachable`) once it holds the keys
-    /// of a fresh join, before it offers them: a `--start-over` has retired the old pending
-    /// join by then, so a test reads the new keys from disk (#801 L1).
-    pub(super) static TEST_STOP_AFTER_HOLDER: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
+    /// Where the root helper on this thread writes the settle digest of the keys it holds for
+    /// a fresh join, then stops (as `Unreachable`) before it offers them: a `--start-over` has
+    /// retired the old pending join by then. The file shows the test the helper got that far,
+    /// and with which keys, which it then reads from disk without making any (#801 L1).
+    pub(super) static TEST_STOP_AFTER_HOLDER: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Check where `up` runs before anything is drawn or asked for (§4, §7 "Re-joining" step 1),
