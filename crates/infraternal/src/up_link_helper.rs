@@ -913,6 +913,13 @@ pub(super) enum Undone {
     Kept,
     /// The failed start made a link, so its `WireGuard` key cannot be kept: the device is
     /// removed in Devices and runs `up --start-over`.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            dead_code,
+            reason = "a Mac's failed start keeps its key in the state folder, so only Linux starts over (#876)"
+        )
+    )]
     StartOver,
 }
 

@@ -1,7 +1,7 @@
 //! A Mac in user mode holds its join key on a thread of `up` (#876): these tests run that
 //! thread against the fixture approver and server from `up_link_wait`'s tests, with the
 //! pending join and the agent's folder in a scratch folder. They need no root and no
-//! launchd, so they cover the key holder and the settle order, not the LaunchAgent itself.
+//! launchd, so they cover the key holder and the settle order, not the `LaunchAgent` itself.
 
 use std::os::unix::fs::PermissionsExt as _;
 

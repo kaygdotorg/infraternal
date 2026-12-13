@@ -157,7 +157,7 @@ fn a_gate_that_admits_nothing_installs_no_peer() {
     assert!(node.config().expect("accepted").peers.is_empty());
     let applied = applied.lock().expect("applied configs");
     assert!(applied.last().expect("one apply").peers.is_empty());
-    assert!(saved_peers(&state_path).is_empty());
+    assert_eq!(saved_peers(&state_path), [] as [NodeId; 0]);
 }
 
 /// Without a gate the node keeps the server's peers as before: the control for the two tests
