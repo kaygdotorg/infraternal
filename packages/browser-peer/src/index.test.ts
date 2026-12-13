@@ -428,6 +428,53 @@ describe("browser-peer hardening (#580)", () => {
     await Promise.resolve();
     expect(encrypted.length).toBe(3);
   });
+
+  test("MeshPeerSocket stays open when the tunnel answers a datagram with nothing; a refused one still closes with 4011 (#974)", () => {
+    // A late handshake answer after a rekey is the case this pins: since #974 the WASM tunnel
+    // drops it and returns no events, where it used to throw and end the link. The socket must
+    // treat an empty answer as "nothing to do", and keep closing on a real refusal.
+    const closedCodes: number[] = [];
+    const ws = {
+      readyState: 1, bufferedAmount: 0, onmessage: null, onclose: null, onerror: null,
+      send() {},
+      close(code?: number) { closedCodes.push(code ?? 1000); },
+    } as unknown as WebSocket;
+    const linkId = 7;
+    /** One relay datagram frame for this link: `[0x01][u16 len][u32 link id][wire bytes]`. */
+    const datagramFrame = (wire: number[]): Uint8Array => {
+      const len = 4 + wire.length;
+      return Uint8Array.from([0x01, len >> 8, len & 0xff, 0, 0, 0, linkId, ...wire]);
+    };
+    // A WireGuard handshake response is message type 2, 92 bytes long.
+    const lateAnswer = [2, ...new Array<number>(91).fill(0)];
+    const answers: Array<Uint8Array | Error> = [
+      new Uint8Array(0),
+      Uint8Array.from([1, 0, 0, 0, 2, 0xaa, 0xbb]),
+      new Error("Tunnel(\"InvalidMac\")"),
+    ];
+    const fakePeer = {
+      free() {},
+      receive_datagram() {
+        const answer = answers.shift()!;
+        if (answer instanceof Error) throw answer;
+        return answer;
+      },
+    } as never;
+    const sock = new MeshPeerSocket(ws, fakePeer, { free() {} } as never, linkId, { memory: { buffer: new ArrayBuffer(8) } } as never,
+      { leaseMs: 1, relayConnectMs: 1, handshakeMs: 1 }, new Uint8Array(0));
+    const received: number[][] = [];
+    sock.onmessage = (event) => received.push([...new Uint8Array(event.data)]);
+    const deliver = (frame: Uint8Array) => (ws.onmessage as unknown as (event: { data: ArrayBuffer }) => void)({ data: frame.slice().buffer });
+
+    deliver(datagramFrame(lateAnswer));
+    expect(closedCodes).toEqual([]);
+    expect(sock.readyState).toBe(MeshPeerSocket.OPEN);
+    // The tunnel still carries messages after the dropped answer.
+    deliver(datagramFrame([4, 0, 0, 0]));
+    expect(received).toEqual([[0xaa, 0xbb]]);
+    deliver(datagramFrame([4, 0, 0, 0]));
+    expect(closedCodes).toEqual([4011]);
+  });
 });
 
 /** One fixed vector from contracts/vectors/browser-relay/proof-commitment-v2.json. */
