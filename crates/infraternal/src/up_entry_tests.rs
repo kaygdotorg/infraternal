@@ -74,17 +74,20 @@ fn quiet_server() -> (TcpListener, String) {
 
 /// Run `up` for `server`, served by `listener`, and fail if anything connected to it.
 fn up_without_contact_at(listener: &TcpListener, server: &str) -> Result<(), Failure> {
+    up_with_flags(listener, server, super::LinkFlags::default())
+}
+
+/// [`up_without_contact_at`] with the person's link options.
+fn up_with_flags(
+    listener: &TcpListener,
+    server: &str,
+    flags: super::LinkFlags,
+) -> Result<(), Failure> {
     let server = server.to_owned();
     let result = super::termination::scope(|cancelled| async move {
-        Box::pin(super::run(
-            &server,
-            &[],
-            super::LinkFlags::default(),
-            false,
-            &cancelled,
-        ))
-        .await
-        .map(|_| ())
+        Box::pin(super::run(&server, &[], flags, false, &cancelled))
+            .await
+            .map(|_| ())
     })
     .unwrap();
     assert!(
@@ -206,8 +209,9 @@ fn marked(root: &Path) -> PathBuf {
 }
 
 /// Astra #901 r10 P1-1: an ordinary `up` (as `server init` runs it) on a marked root is
-/// recovered before its preflight, so it is told to start over with the address instead of
-/// being refused because the agent folder exists. As root this runs in process.
+/// recovered before its preflight, so it hears what to do about the agent folder instead of
+/// being refused because the folder exists. As root this runs in process. The folder holds
+/// keys this join did not make, so it is named and never changed (r12 P2-5).
 #[test]
 fn a_marked_root_is_recovered_before_the_preflight() {
     let machine = Substitute::new(true);
@@ -216,7 +220,9 @@ fn a_marked_root_is_recovered_before_the_preflight() {
     let join = marked(&machine.0);
     assert_eq!(
         up_without_contact(),
-        Err(Failure::Link(crate::up_link::LinkRefusal::StartOver))
+        Err(Failure::Link(
+            crate::up_link::LinkRefusal::ForeignAgentFolder
+        ))
     );
     assert!(
         join.join("settling").exists(),
@@ -248,11 +254,22 @@ fn an_ordinary_account_asks_root_to_recover_before_the_preflight() {
 }
 
 /// The root helper's settle check: without `--start-over` a join that must start over is a
-/// typed refusal, with it the check passes and leaves the retiring to the join itself.
+/// typed refusal, with it the check passes and leaves the retiring to the join itself. An
+/// agent folder this join did not make is refused either way (r12 P2-5).
 #[test]
 fn the_root_helper_answers_the_settle_check() {
     let machine = Substitute::new(true);
     let join = marked(&machine.0);
+    for request in [b"UPSETTL\0", b"UPSETTL\x01"] {
+        assert_eq!(
+            helper(request),
+            Err(Failure::Link(
+                crate::up_link::LinkRefusal::ForeignAgentFolder
+            ))
+        );
+    }
+    assert!(join.join("settling").exists());
+    fs::remove_dir_all(machine.0.join("var/lib/infraternal/agent")).unwrap();
     assert_eq!(
         helper(b"UPSETTL\0"),
         Err(Failure::Link(crate::up_link::LinkRefusal::StartOver))
@@ -305,6 +322,97 @@ fn a_marker_is_reconciled_only_under_the_journal_lock() {
     assert_eq!(
         super::link_flow::recover_settle(&substitute, true, &lock),
         Err(Failure::LocalState)
+    );
+}
+
+/// Give the machine at `root` what a crash leaves when this join's own identity was moved into
+/// the agent's folder and the install's records are gone: the marker holds the settle digest
+/// of exactly that identity.
+fn orphaned(root: &Path) -> PathBuf {
+    installed(root);
+    let join = root.join("var/lib/infraternal/join");
+    let holder = crate::up_link_helper::fresh_holder(&join, "build-01".to_owned(), false).unwrap();
+    crate::up_link_helper::write_marker(
+        &join,
+        &crate::up_link_helper::settle_digest(holder.offer()),
+    );
+    fs::rename(
+        join.join("node-identity"),
+        root.join("var/lib/infraternal/agent/node-identity"),
+    )
+    .unwrap();
+    join
+}
+
+/// Start-over options.
+fn starting_over() -> super::LinkFlags {
+    super::LinkFlags {
+        start_over: true,
+        ..super::LinkFlags::default()
+    }
+}
+
+/// Astra #901 r12 P2-5, this join's own identity in an agent folder with no install records,
+/// through two commands. Without `--start-over` it is the start-over refusal and nothing
+/// moves; with it, the whole agent folder is retired into the pending join (kept, never
+/// deleted) and `up` goes past the preflight to the server check.
+#[test]
+fn an_orphaned_agent_folder_is_retired_by_start_over() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    let join = orphaned(&machine.0);
+    let agent = machine.0.join("var/lib/infraternal/agent");
+    let (listener, server) = quiet_server();
+    assert_eq!(
+        up_without_contact_at(&listener, &server),
+        Err(Failure::Link(crate::up_link::LinkRefusal::StartOver))
+    );
+    assert!(agent.join("node-identity").exists());
+    assert!(join.join("settling").exists());
+    TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
+    assert_eq!(
+        up_with_flags(&listener, &server, starting_over()),
+        Err(Failure::Unreachable),
+        "the preflight still refused"
+    );
+    assert!(!agent.exists());
+    assert!(join.join("retired-1/node-identity").exists());
+    // Removing the pending join keeps the retired folder.
+    crate::up_link_helper::start_over(&join).unwrap();
+    assert!(join.join("retired-1/node-identity").exists());
+    assert!(!join.join("settling").exists());
+}
+
+/// Astra #901 r12 P2-5, an identity this join did not make, through the commands the refusal
+/// names: `--start-over` is refused and moves nothing; once `uninstall --system` removed the
+/// folder (the test removes it), `up --start-over` goes past the preflight.
+#[test]
+fn a_foreign_agent_folder_is_never_moved() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    let join = marked(&machine.0);
+    let agent = machine.0.join("var/lib/infraternal/agent");
+    let (listener, server) = quiet_server();
+    assert_eq!(
+        up_with_flags(&listener, &server, starting_over()),
+        Err(Failure::Link(
+            crate::up_link::LinkRefusal::ForeignAgentFolder
+        ))
+    );
+    assert!(agent.join("node-identity").exists());
+    assert!(join.join("settling").exists());
+    assert_eq!(
+        fs::read_dir(&join).unwrap().count(),
+        1,
+        "something was retired"
+    );
+    fs::remove_dir_all(&agent).unwrap();
+    TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
+    assert_eq!(
+        up_with_flags(&listener, &server, starting_over()),
+        Err(Failure::Unreachable)
     );
 }
 

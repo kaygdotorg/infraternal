@@ -100,6 +100,12 @@ const MISSING_NFT_MARKER: &str = "UP_MISSING_NFT";
 /// The root helper's result line for a join that must start over (#801 L1, Astra #901 r8):
 /// its exit code alone reads as a refused permission.
 const START_OVER_MARKER: &str = "UP_START_OVER";
+/// The root helper's result line for an agent folder this join did not make
+/// (`LinkRefusal::ForeignAgentFolder`, Astra #901 r12 P2-5).
+const FOREIGN_AGENT_MARKER: &str = "UP_FOREIGN_AGENT";
+/// What `up` says about an agent folder this join did not make: it names the folder, and it
+/// never tells the person to move or delete it, since it may hold Secrets (D539).
+const FOREIGN_AGENT_TEXT: &str = "This device's agent folder, /var/lib/infraternal/agent, holds keys from an install that infraternal up didn't finish, and up won't change it.";
 #[cfg(any(target_os = "macos", test))]
 /// User-mode Mac refresh message shared with a Linux regression test.
 const MACOS_USER_REFRESH_MESSAGE: &str = "this Mac already runs infraternal in user mode with another build; updating its CLI, mesh helper, infraternal-desktop-helper, InfraternalCaptureHelper.app, and infraternal agent to this one.";
@@ -438,6 +444,10 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
         LinkRefusal::StartOver => (
             "This device couldn't finish joining.",
             "Remove it in Devices, then run sudo infraternal up <address> --start-over.",
+        ),
+        LinkRefusal::ForeignAgentFolder => (
+            FOREIGN_AGENT_TEXT,
+            "If this device stored Secrets, save them first. Then run sudo infraternal uninstall --system, and run sudo infraternal up <address> --start-over.",
         ),
     }
 }
@@ -1220,6 +1230,13 @@ pub(crate) fn run_helper(server_input: &str, _json_output: bool) -> ExitCode {
     }
     if result == Err(Failure::Link(crate::up_link::LinkRefusal::StartOver)) {
         println!("{START_OVER_MARKER}");
+    }
+    if result
+        == Err(Failure::Link(
+            crate::up_link::LinkRefusal::ForeignAgentFolder,
+        ))
+    {
+        println!("{FOREIGN_AGENT_MARKER}");
     }
     if let Err(Failure::Refused(reason)) = result {
         println!("UP_REASON={}", reason.as_str());
@@ -2183,6 +2200,14 @@ fn judge_helper(
     {
         return Err(Failure::Link(crate::up_link::LinkRefusal::StartOver));
     }
+    if output
+        .split(|byte| *byte == b'\n')
+        .any(|line| line == FOREIGN_AGENT_MARKER.as_bytes())
+    {
+        return Err(Failure::Link(
+            crate::up_link::LinkRefusal::ForeignAgentFolder,
+        ));
+    }
     let installation_started = output
         .split(|byte| *byte == b'\n')
         .any(|line| line == b"UP_STAGE=installation");
@@ -2459,6 +2484,9 @@ fn named_next(failure: Failure, server: &str) -> Option<String> {
     match failure {
         Failure::Link(crate::up_link::LinkRefusal::StartOver) => Some(format!(
             "Remove it in Devices, then run sudo infraternal up {server} --start-over."
+        )),
+        Failure::Link(crate::up_link::LinkRefusal::ForeignAgentFolder) => Some(format!(
+            "If this device stored Secrets, save them first. Then run sudo infraternal uninstall --system, and run sudo infraternal up {server} --start-over."
         )),
         _ => None,
     }

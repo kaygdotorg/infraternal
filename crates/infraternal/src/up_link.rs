@@ -69,6 +69,10 @@ pub(crate) enum LinkRefusal {
     /// An earlier join's first start made a link and failed, so its keys cannot be kept:
     /// remove the device in Devices, then `up --start-over` (#801 L1).
     StartOver,
+    /// The agent's folder holds keys this join did not make, with no install records: it
+    /// may hold Secrets, so `up` never changes it. Save Secrets, `uninstall --system`, then
+    /// `up --start-over` (Astra #901 r12 P2-5).
+    ForeignAgentFolder,
 }
 
 /// What link mode needs to know about where `up` runs.

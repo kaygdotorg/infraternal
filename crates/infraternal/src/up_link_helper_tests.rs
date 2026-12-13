@@ -746,22 +746,47 @@ async fn an_undo_cut_off_after_the_move_back_is_finished_next_time() {
     assert_eq!(again.offer(), &offer);
 }
 
-/// A marker beside an agent folder that holds the identity but no install records: no
-/// install of ours owns that folder, so the approved keys are not recovered from it and the
-/// fresh path is not taken (JU5's fixture).
+/// A marker beside an agent folder that holds the identity but no install records (JU5's
+/// fixture; Astra #901 r12 P2-5). When the identity is this settle's own, it is orphaned:
+/// recovery moves nothing by itself, the fresh path is not taken, and only a start-over
+/// retires the whole folder into the pending join, where it is kept. When the identity is
+/// not this settle's, the folder is someone else's: an error that moves nothing.
 #[cfg(feature = "plugin-mesh")]
 #[tokio::test]
-async fn an_identity_in_an_unrecorded_agent_folder_starts_over() {
+async fn an_identity_in_an_unrecorded_agent_folder_is_retired_only_when_it_is_ours() {
     let root = Scratch::new();
     let (join, _, settle, agent) = settled_join(&root).await;
     settle.apply(&agent).unwrap();
     assert_eq!(
         recovered(&join, &agent, InstallState::Absent).unwrap(),
-        Recovered::StartOver
+        Recovered::Orphaned
     );
     assert!(marked(&join));
     assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_ok());
     assert!(fresh_holder(&join, "build-01".to_owned(), false).is_err());
+
+    let ours = std::fs::read(join.join(SETTLING)).unwrap();
+    write_marker(&join, &[7; 32]);
+    let error = recovered(&join, &agent, InstallState::Absent).unwrap_err();
+    assert!(foreign_agent_folder(&error), "{error}");
+    assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_ok());
+    assert!(marked(&join));
+
+    write_marker(&join, &ours);
+    retire_agent_folder(&join, &agent).unwrap();
+    assert!(std::fs::symlink_metadata(&agent).is_err());
+    assert!(std::fs::symlink_metadata(join.join("retired-1").join(IDENTITY_FOLDER)).is_ok());
+    assert_eq!(
+        recovered(&join, &agent, InstallState::Absent).unwrap(),
+        Recovered::StartOver
+    );
+    let fresh = fresh_holder(&join, "build-01".to_owned(), true).unwrap();
+    assert!(std::fs::symlink_metadata(join.join("retired-1").join(IDENTITY_FOLDER)).is_ok());
+    assert_ne!(
+        fresh.offer().installation_id.0,
+        settle.installation().into_bytes(),
+        "the start-over reused the retired identity"
+    );
 }
 
 /// The marker's digest is rebuilt from the identity on disk alone, whatever name the run gave

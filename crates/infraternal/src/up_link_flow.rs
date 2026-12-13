@@ -369,10 +369,17 @@ pub(super) fn settle_marker_seen(root: &Path) -> bool {
 ///
 /// Paths are under `machine.root`, so tests run this on a scratch root.
 ///
+/// This join's own identity in an agent folder no install records ([`Recovered::Orphaned`],
+/// Astra #901 r12 P2-5) is retired whole into the pending join under both locks when
+/// `start_over` is set, and the result is then `StartOver`: the install begins again on an
+/// empty agent folder. An identity there that this join did not make is someone else's and is
+/// never moved.
+///
 /// # Errors
 /// [`Failure::Link`] with `StartOver` when the join must start over and `start_over` is not
-/// set; [`Failure::NoSystemd`] without a trusted service manager; [`Failure::LocalState`]
-/// for any other error, the marker kept.
+/// set, or with `ForeignAgentFolder` for an agent folder this join did not make;
+/// [`Failure::NoSystemd`] without a trusted service manager; [`Failure::LocalState`] for any
+/// other error, the marker kept.
 pub(super) fn recover_settle(
     machine: &Machine,
     start_over: bool,
@@ -394,8 +401,21 @@ pub(super) fn recover_settle(
             let (hold, install) =
                 super::install::hold_for_recovery(&machine.root, machine.owner, &systemctl)
                     .map_err(local)?;
-            let recovered =
-                recover(&join, &rooted(&machine.root, SERVICE_DATA), install).map_err(local)?;
+            let agent = rooted(&machine.root, SERVICE_DATA);
+            let recovered = match recover(&join, &agent, install) {
+                Ok(Recovered::Orphaned) if start_over => {
+                    pipe::retire_agent_folder(&join, &agent).map_err(local)?;
+                    Recovered::StartOver
+                }
+                Ok(Recovered::Orphaned) => Recovered::StartOver,
+                Ok(recovered) => recovered,
+                Err(error) if pipe::foreign_agent_folder(&error) => {
+                    return Err(Failure::Link(
+                        crate::up_link::LinkRefusal::ForeignAgentFolder,
+                    ));
+                }
+                Err(error) => return Err(local(error)),
+            };
             drop(hold);
             (recovered, install)
         }

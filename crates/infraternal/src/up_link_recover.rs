@@ -23,10 +23,15 @@
 //!   half install, and the next approval is anchor-only with the same keys.
 //! - **No unfinished install, the identity in the pending join.** An undo moved it back and
 //!   stopped before the end: take back the pin (again, harmlessly), remove the marker.
-//! - **The identity is in neither place, or in the agent's folder of no unfinished install, or
-//!   it does not match the marker.** The approved keys are gone: the device starts over, after
-//!   its record is removed in Devices. The marker stays until `--start-over` removes the
-//!   pending join.
+//! - **The identity is in neither place, or it does not match the marker.** The approved keys
+//!   are gone: the device starts over, after its record is removed in Devices. The marker
+//!   stays until `--start-over` removes the pending join.
+//! - **The identity is in an agent folder no unfinished install records** (Astra #901 r12
+//!   P2-5). When it is this settle's own identity (it matches the marker), nothing ever ran
+//!   there: [`Recovered::Orphaned`], and `--start-over` retires the whole agent folder into
+//!   the pending join, never deleting it ([`retire_agent_folder`]). When it does not match,
+//!   the folder is someone else's and may hold Secrets: [`ForeignAgentFolder`], and nothing
+//!   moves.
 //! - **An identity in both places.** Nothing can tell which is the device's: `up` stops and
 //!   names both folders, and changes nothing.
 //!
@@ -63,6 +68,31 @@ pub(crate) enum Recovered {
     Fresh,
     /// The approved keys cannot be kept or found: the device starts over.
     StartOver,
+    /// This settle's own identity is in an agent folder that no unfinished install records
+    /// (its journal is gone): the device starts over, and `--start-over` first retires that
+    /// folder ([`retire_agent_folder`]) so the install can begin again.
+    Orphaned,
+}
+
+/// The error [`recover`] gives for an agent folder that holds an identity this settle did not
+/// make, with no install records (Astra #901 r12 P2-5): someone else's folder, which may hold
+/// Secrets. Nothing is moved, and the marker stays.
+#[derive(Debug)]
+pub(crate) struct ForeignAgentFolder;
+
+impl std::fmt::Display for ForeignAgentFolder {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the agent folder holds keys this join did not make")
+    }
+}
+
+impl std::error::Error for ForeignAgentFolder {}
+
+/// Whether `error` is [`recover`]'s [`ForeignAgentFolder`].
+pub(crate) fn foreign_agent_folder(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<ForeignAgentFolder>())
 }
 
 /// Reconcile a settle left in the pending join `join` with the agent's folder `agent`, for an
@@ -100,11 +130,23 @@ pub(super) fn recover_with(
         remove_join_folder(join)?;
         return Ok(Recovered::Installed);
     }
-    let Some(settled) = read_marker(&marker)? else {
-        return Ok(Recovered::StartOver);
-    };
+    let marked = read_marker(&marker)?;
     let in_agent = present(&agent.join(IDENTITY_FOLDER))?;
     let in_join = present(&join.join(IDENTITY_FOLDER))?;
+    if in_agent && !in_join && install != InstallState::Unfinished {
+        // No install of ours records this agent folder: only this settle's own identity
+        // makes it ours to retire.
+        return match marked {
+            Some(settled) if identity_digest(agent)? == Some(settled) => Ok(Recovered::Orphaned),
+            _ => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                ForeignAgentFolder,
+            )),
+        };
+    }
+    let Some(settled) = marked else {
+        return Ok(Recovered::StartOver);
+    };
     match (in_agent, in_join) {
         (true, true) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -121,8 +163,7 @@ pub(super) fn recover_with(
             #[cfg(feature = "plugin-mesh")]
             Some((agent, enrolment)),
         ),
-        // The identity went with a finished rollback, or sits in an agent folder that no
-        // install of ours owns: the approved keys are not ours to recover.
+        // The identity went with a finished rollback: the approved keys are gone.
         (_, false) => Ok(Recovered::StartOver),
         (false, true) => take_back(
             join,
@@ -180,6 +221,72 @@ fn present(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// The installation ID and offer of the identity in `data`, rebuilt as a settle saw it (under
+/// the fixed settle name), or `None` when `data` holds no identity an offer can be made from.
+///
+/// # Errors
+/// The installation's key file breaks a rule, or a filesystem error.
+fn settled_offer(
+    data: &Path,
+) -> io::Result<Option<(uuid::Uuid, infraternal_roster::join_link::HostOffer)>> {
+    let Some(installation) = infraternal_agent::browser_peers::stored_installation(data)? else {
+        return Ok(None);
+    };
+    let home = IdentityHome {
+        data: data.to_owned(),
+        installation,
+    };
+    // The offer's name is in no file here: the marker's digest is taken without it.
+    Ok(host_roster::own_offer(&home, super::SETTLE_NAME.to_owned())
+        .ok()
+        .map(|offer| (installation, offer)))
+}
+
+/// The settle digest of the identity in `data` ([`settled_offer`]), if it has one.
+///
+/// # Errors
+/// As [`settled_offer`].
+fn identity_digest(data: &Path) -> io::Result<Option<[u8; 32]>> {
+    Ok(settled_offer(data)?.map(|(_, offer)| super::settle_digest(&offer)))
+}
+
+/// The most retired agent folders one pending join keeps before a retire is refused; each
+/// one is a whole failed join, so reaching it means something keeps failing.
+const MAX_RETIRED: u32 = 64;
+
+/// `up --start-over` on [`Recovered::Orphaned`]: move the whole agent folder `agent`, which
+/// holds this settle's own identity and no install records, into the pending join `join` as
+/// `retired-<n>` (the lowest free `n` from 1), with one `rename(2)`. Nothing is deleted:
+/// every later removal of the pending join keeps `retired-*` folders. Afterwards the
+/// identity is nowhere, the join starts over, and the install begins on an empty agent
+/// folder. The caller holds the pending join's lock and the install journal's.
+///
+/// # Errors
+/// The pending join breaks a rule, or a filesystem error; nothing moved then.
+pub(crate) fn retire_agent_folder(join: &Path, agent: &Path) -> io::Result<()> {
+    open_join_folder(join)?;
+    let mut retired = None;
+    for number in 1..=MAX_RETIRED {
+        let candidate = join.join(format!("{}{number}", super::RETIRED_PREFIX));
+        if !present(&candidate)? {
+            retired = Some(candidate);
+            break;
+        }
+    }
+    let retired = retired.ok_or_else(|| {
+        io::Error::other(format!(
+            "{} already holds {MAX_RETIRED} retired agent folders; report this before you run infraternal up again",
+            join.display()
+        ))
+    })?;
+    std::fs::rename(agent, &retired)?;
+    std::fs::File::open(join)?.sync_all()?;
+    if let Some(parent) = agent.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
 /// Take back the settle whose identity lies in `data`'s identity folder, into the pending
 /// join `join`. With `reset` (an unfinished install: its agent folder and the enrolment
 /// reader), the mesh folder is reset to its key first, as the undo does; without it the undo
@@ -190,15 +297,7 @@ fn take_back(
     settled: [u8; 32],
     #[cfg(feature = "plugin-mesh")] reset: Option<(&Path, super::EnrolmentSource)>,
 ) -> io::Result<Recovered> {
-    let Some(installation) = infraternal_agent::browser_peers::stored_installation(data)? else {
-        return Ok(Recovered::StartOver);
-    };
-    let home = IdentityHome {
-        data: data.to_owned(),
-        installation,
-    };
-    // The offer's name is in no file here: the marker's digest is taken without it.
-    let Ok(offer) = host_roster::own_offer(&home, super::SETTLE_NAME.to_owned()) else {
+    let Some((installation, offer)) = settled_offer(data)? else {
         return Ok(Recovered::StartOver);
     };
     if super::settle_digest(&offer) != settled {

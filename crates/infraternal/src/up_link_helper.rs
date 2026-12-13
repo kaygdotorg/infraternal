@@ -843,12 +843,38 @@ pub(super) fn start_over(join: &Path) -> io::Result<()> {
     remove_join_folder(join)
 }
 
-/// Remove the pending join folder `join` and everything in it, then make the removal durable.
+/// The name a retired agent folder gets in the pending join, followed by its number
+/// (`recover_settle::retire_agent_folder`, Astra #901 r12 P2-5).
+pub(super) const RETIRED_PREFIX: &str = "retired-";
+
+/// Remove the pending join folder `join` and everything in it, then make the removal durable;
+/// except retired agent folders ([`RETIRED_PREFIX`]), which are never deleted: with any of
+/// them, the folder stays holding only those.
 ///
 /// # Errors
 /// A filesystem error.
 fn remove_join_folder(join: &Path) -> io::Result<()> {
-    std::fs::remove_dir_all(join)?;
+    let mut kept = false;
+    for entry in std::fs::read_dir(join)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(RETIRED_PREFIX.as_bytes())
+            && entry.file_type()?.is_dir()
+        {
+            kept = true;
+        } else if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    if kept {
+        return std::fs::File::open(join)?.sync_all();
+    }
+    std::fs::remove_dir(join)?;
     if let Some(parent) = join.parent() {
         std::fs::File::open(parent)?.sync_all()?;
     }
@@ -1213,7 +1239,9 @@ where
 /// What the next `up` does with a settle a crash or a failed undo left behind.
 #[path = "up_link_recover.rs"]
 mod recover_settle;
-pub(super) use recover_settle::{InstallState, Recovered, recover};
+pub(super) use recover_settle::{
+    InstallState, Recovered, foreign_agent_folder, recover, retire_agent_folder,
+};
 
 /// The settle, the key holder and recovery, each on a private scratch root.
 #[cfg(test)]
