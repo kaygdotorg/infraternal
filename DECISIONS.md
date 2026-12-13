@@ -8357,3 +8357,37 @@ access (#341 B19).
        authenticate; whether the extension is listed for Firefox on Android.
      - **Rejected.** A user-facing private switch; a manual reset when going
        private.
+
+527. **The browser tab is a full client; in a tab you trust whoever runs
+     your server (owner, 2026-12-13 ~14:30 IST, #931, #951; replaces D526's
+     "the tab never approves or removes devices", narrows D524):** shown
+     that two strict reviews of the D526 screens found a zero-step upgrade
+     needs a witness the server cannot fake, and that a tab without Secrets
+     or approvals would be much less useful, kayg said "I really want the
+     wasm tab to be a full fledged client", asked whether password
+     managers' web vaults "trust the server to serve the correct page",
+     said of an extension that checks the tab's code "agreed i think we
+     need to build for convenience as well", and "it would really suck if I
+     can't access all my data remotely from anywhere".
+     - **The tab does everything.** Approve and remove devices, open
+       Secrets, terminals, settings.
+     - **The promise is said plainly.** In a browser tab you trust whoever
+       runs your server: on your own server that is you, at work it is your
+       admin. The product says this where it matters, in plain words.
+     - **Installed code is the private option.** The apps, the CLI and the
+       extension keep D524's promise that a person's own information stays
+       theirs, even from the admin, for people who use them and not the
+       tab.
+     - **Extension checks the tab.** To be designed and strictly reviewed:
+       the extension checks the tab's code against our signed release, so a
+       desktop browser with the extension gets the private promise too.
+     - **Still required either way.** #976 (an admin can never add or
+       re-key a person's devices through the roster without that person's
+       signature), setup keys that are bound to the exact machine and never
+       bearer secrets, and join payloads that never open in a browser.
+     - **D526 keeps:** one product, no user-facing private switch.
+     - **Open.** Whether installing a trusted client changes anything for
+       the tab (for example, a person may switch tab access to their
+       Secrets off); how the product words the tab promise.
+     - **Rejected.** A tab limited to everyday use; re-keying Secrets out
+       of the tab by default.
