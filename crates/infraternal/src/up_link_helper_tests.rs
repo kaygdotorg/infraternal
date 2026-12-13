@@ -7,7 +7,6 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::time::Duration;
 
 use super::*;
-use crate::restart_binary::fixture::Directory;
 use crate::up_link_wait::tests::{Answer, Deployment, Fixture, ORIGIN};
 use crate::up_link_wait::{LinkEnd, Note, wait_for_join};
 use infraternal_agent::host_roster::link::LinkTags;
@@ -71,6 +70,43 @@ async fn join_through_helper(
     (outcome, notes, offer, pipe, thread)
 }
 
+/// A private scratch folder for one test: mode 0700, under `INFRATERNAL_TEST_STATE_ROOT` (or
+/// `~/.cache/infraternal-link-tests` without it), removed on drop. Local to these tests so
+/// they build wherever link mode does, not only with the restart fixture's features.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    /// Make a fresh scratch folder.
+    fn new() -> Self {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let root = std::env::var_os("INFRATERNAL_TEST_STATE_ROOT").map_or_else(
+            || {
+                nix::unistd::User::from_uid(nix::unistd::geteuid())
+                    .unwrap()
+                    .expect("the test account has a home folder")
+                    .dir
+                    .join(".cache/infraternal-link-tests")
+            },
+            std::path::PathBuf::from,
+        );
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let path = nix::unistd::mkdtemp(&root.join("l-XXXXXX")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Scratch {
+    /// Remove this test's folder, on success and on unwinding.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The enrolment a test install binds the fresh mesh key to; tests have no enrolled identity.
 #[cfg(feature = "plugin-mesh")]
 fn test_enrolment(_agent: &Path) -> io::Result<infraternal_plugin_mesh::node::Enrolment> {
@@ -115,7 +151,7 @@ fn agent_folder(root: &Path) -> std::path::PathBuf {
 /// folder gone. The key never crossed the pipe; only the offer, the proof and the change did.
 #[tokio::test]
 async fn a_fresh_join_settles_into_the_agent_folder() {
-    let root = Directory::new();
+    let root = Scratch::new();
     let join = root.0.join("join");
     let (outcome, notes, offer, pipe, thread) =
         join_through_helper(&join, vec![Answer::Propose]).await;
@@ -182,7 +218,7 @@ async fn a_fresh_join_settles_into_the_agent_folder() {
 /// run offers the same installation ID and key with no anchor in the way.
 #[tokio::test]
 async fn a_rolled_back_install_keeps_the_key_in_the_pending_join() {
-    let root = Directory::new();
+    let root = Scratch::new();
     let join = root.0.join("join");
     let (outcome, _, offer, pipe, thread) = join_through_helper(&join, vec![Answer::Propose]).await;
     outcome.unwrap();
@@ -215,7 +251,7 @@ async fn a_rolled_back_install_keeps_the_key_in_the_pending_join() {
 #[tokio::test]
 async fn the_first_start_sees_the_anchor_and_a_failed_one_keeps_the_key() {
     for start_fails in [false, true] {
-        let root = Directory::new();
+        let root = Scratch::new();
         let join = root.0.join("join");
         let (outcome, _, _, pipe, thread) = join_through_helper(&join, vec![Answer::Propose]).await;
         outcome.unwrap();
@@ -267,7 +303,7 @@ async fn the_first_start_sees_the_anchor_and_a_failed_one_keeps_the_key() {
         }
     }
     // Without a link the start runs as before.
-    let root = Directory::new();
+    let root = Scratch::new();
     let mut ran = false;
     activate_settled(None, &root.0, || {
         ran = true;
@@ -282,7 +318,7 @@ async fn the_first_start_sees_the_anchor_and_a_failed_one_keeps_the_key() {
 /// check and told to `up` in words; nothing is signed.
 #[tokio::test]
 async fn the_helper_checks_the_offer_and_never_installs_unaccepted() {
-    let root = Directory::new();
+    let root = Scratch::new();
     let join = root.0.join("join");
     let (outcome, notes, _, pipe, thread) =
         join_through_helper(&join, vec![Answer::ProposeOtherHost]).await;
@@ -302,7 +338,7 @@ async fn the_helper_checks_the_offer_and_never_installs_unaccepted() {
 /// that others may read, is refused and left as it is.
 #[test]
 fn the_pending_join_folder_is_reused_and_never_fixed() {
-    let root = Directory::new();
+    let root = Scratch::new();
     let join = root.0.join("join");
     let first = fresh_holder(&join, "build-01".to_owned()).unwrap();
     let second = fresh_holder(&join, "build-01".to_owned()).unwrap();
