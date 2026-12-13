@@ -8321,3 +8321,39 @@ access (#341 B19).
        the extension are the private clients.
      - **Rejected for now.** The pinned app (#970, revisit if browsers can
        check page code against a public log, or when kayg asks).
+
+526. **One product with no private switch: installed code approves
+     devices, the browser tab never does (owner, 2026-12-13 ~13:00 IST,
+     #931, #951; builds on D525):** asked how approving a new device would
+     work from an Android phone with only a browser, and shown that a tab
+     runs code the server sends on every load (so a changed server could
+     show one device and approve another, and authenticating signs a
+     request the person cannot read), kayg said of "one product, no switch
+     ... a tab keeps working for everyday use but can't approve devices":
+     "this is the correct way to go! the wasm tab then cannot approve/remove
+     any devices but the UI served by devices can, right?". Earlier the same
+     day kayg said the key reset when going private "should be completely
+     automatic and not user intervened".
+     - **No modes.** There is no private switch. Every account starts with
+       the tab as its convenience client (D525).
+     - **Automatic upgrade.** When a person installs their first trusted
+       client (an app, the CLI or the extension), it rotates their keys by
+       itself. The person takes no steps.
+     - **Only trusted clients approve or remove devices.** A trusted client
+       is code installed on the device the person is using, whose code the
+       server does not send: an app, the CLI, the extension, or a page an
+       infraternal agent serves to a browser on its own machine. A page
+       reached through the server's web address is a tab, whatever device
+       answers behind it.
+     - **The tab keeps everyday use.** It cannot approve or remove devices.
+     - **Approving from a phone with only a browser.** The new device shows
+       a code; the person approves on another device that has a trusted
+       client, or the new device (if it runs our code) approves itself and
+       uses the phone only to authenticate. Firefox on Android with the
+       extension is a trusted client.
+     - **Open.** The full approve/upgrade screens (lane drafts them for
+       kayg); what else the tab may not do once a trusted client exists
+       (earlier batch-2 Q3); whether the CLI can use a phone to
+       authenticate; whether the extension is listed for Firefox on Android.
+     - **Rejected.** A user-facing private switch; a manual reset when going
+       private.
