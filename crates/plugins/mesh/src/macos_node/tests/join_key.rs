@@ -6,10 +6,17 @@
 //! The restore runs in a child test process in user mode. A system-mode restore asks for the
 //! key as root ("Mesh key access requires the system service"), and the build hosts run tests
 //! without root. User mode reads the same key file through the same restore; only the way the
-//! tunnel is opened differs, and a restore opens no tunnel. Entering user mode is a
+//! tunnel is opened differs. A first start has no saved state, so it is enabled and opens a
+//! tunnel, which in user mode asks the mesh helper, and build hosts run none: the child's
+//! first start gets an opener that refuses, which proves the restore got past every check that
+//! could retire the key. It then saves the state that start would have saved (disabled, bound
+//! to the enrolment) and restores again, as the next start does. Entering user mode is a
 //! process-wide switch, so it stays in the child and never leaks into the other tests.
 
-use super::{PUBLIC_STATE, TestDirectory, enrolment, read_public_state, test_directory};
+use super::{
+    PUBLIC_STATE, SavedState, TestDirectory, enrolment, read_public_state, test_directory,
+    write_public_state,
+};
 use crate::macos_node::Node;
 use std::{path::PathBuf, process::Command};
 
@@ -32,8 +39,8 @@ fn adopted(scratch: &TestDirectory) -> (PathBuf, [u8; 32]) {
     (state, public)
 }
 
-/// The first start, and every later one under the same enrolment, keeps the adopted key: no
-/// new key, no rotation logged, and the saved state is bound to the enrolment.
+/// The first start, and a later one under the same enrolment, keeps the adopted key: no new
+/// key, no rotation logged, and the saved state is bound to the enrolment.
 #[test]
 fn the_first_start_keeps_the_key_a_join_adopted() {
     let scratch = test_directory();
@@ -74,8 +81,9 @@ fn the_first_start_keeps_the_key_a_join_adopted() {
     assert_eq!(persisted.binding, Some(enrolment(COORDINATOR)));
 }
 
-/// The child half of [`the_first_start_keeps_the_key_a_join_adopted`]: two enrolled restores of
-/// the folder the parent prepared, in user mode. It refuses to run without that folder.
+/// The child half of [`the_first_start_keeps_the_key_a_join_adopted`]: the first start of the
+/// folder the parent prepared, in user mode, up to the tunnel it can't open here, then the next
+/// start over the state the first would have saved. It refuses to run without that folder.
 #[test]
 #[ignore = "launched by the_first_start_keeps_the_key_a_join_adopted"]
 fn a_user_mode_start_of_the_adopted_state() {
@@ -84,7 +92,26 @@ fn a_user_mode_start_of_the_adopted_state() {
     );
     crate::macos_helper::enter_user_mode();
     let current = enrolment(COORDINATOR);
-    for start in ["first", "second"] {
-        Node::restore(&state, Some(&current)).expect(start);
-    }
+    let refused = Node::restore_with_open(&state, Some(&current), || {
+        Err(std::io::Error::other(NO_TUNNEL))
+    })
+    .err()
+    .expect("a first start with no saved state opens a tunnel");
+    assert!(
+        refused.to_string().contains(NO_TUNNEL),
+        "the first start failed before its tunnel: {refused}"
+    );
+    write_public_state(
+        &state.join(PUBLIC_STATE),
+        &SavedState {
+            enabled: false,
+            binding: Some(current.clone()),
+            ..SavedState::default()
+        },
+    )
+    .expect("the state the first start saves");
+    Node::restore(&state, Some(&current)).expect("second");
 }
+
+/// What the child's first start is told when it asks for its tunnel.
+const NO_TUNNEL: &str = "no tunnel in this test";
