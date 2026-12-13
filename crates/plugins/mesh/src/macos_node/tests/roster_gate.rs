@@ -14,7 +14,6 @@ use crate::{
     policy::model::{Addresses, NodeId, PublicKey},
 };
 use std::{
-    collections::BTreeSet,
     net::Ipv4Addr,
     path::Path,
     sync::{Arc, Mutex},

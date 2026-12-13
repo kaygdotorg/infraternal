@@ -2875,7 +2875,6 @@ mod tests {
             node: None,
             path: None,
             restore_failed: false,
-            #[cfg(target_os = "linux")]
             peer_gate: None,
             applying: None,
         }));
@@ -3259,7 +3258,6 @@ mod tests {
             node: None,
             path: None,
             restore_failed: false,
-            #[cfg(target_os = "linux")]
             peer_gate: None,
             applying: None,
         }));
@@ -3479,7 +3477,6 @@ mod tests {
             node: None,
             path: None,
             restore_failed: false,
-            #[cfg(target_os = "linux")]
             peer_gate: None,
             applying: None,
         }));
@@ -3579,7 +3576,6 @@ mod tests {
             node: None,
             path: None,
             restore_failed: false,
-            #[cfg(target_os = "linux")]
             peer_gate: None,
             applying: None,
         }));
@@ -3618,7 +3614,6 @@ mod tests {
             node: None,
             path: None,
             restore_failed: false,
-            #[cfg(target_os = "linux")]
             peer_gate: None,
             applying: None,
         }));
@@ -3656,7 +3651,6 @@ mod tests {
             node: None,
             path: None,
             restore_failed: false,
-            #[cfg(target_os = "linux")]
             peer_gate: None,
             applying: None,
         }));
@@ -3811,7 +3805,6 @@ mod tests {
             node: None,
             path: None,
             restore_failed: false,
-            #[cfg(target_os = "linux")]
             peer_gate: None,
             applying: None,
         }));
@@ -3937,7 +3930,6 @@ mod mesh_down_review_tests {
             node: None,
             path: None,
             restore_failed: false,
-            #[cfg(target_os = "linux")]
             peer_gate: None,
             applying: None,
         }));
@@ -3964,7 +3956,6 @@ mod mesh_down_review_tests {
             node: None,
             path: None,
             restore_failed: false,
-            #[cfg(target_os = "linux")]
             peer_gate: None,
             applying: None,
         }));
