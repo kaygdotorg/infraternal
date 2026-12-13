@@ -978,6 +978,7 @@ pub(crate) fn commit_change(state: &mut RosterState, delta: &Delta, digest: Dige
 fn retire_machine(state: &mut RosterState, id: &InstallationId) {
     if let Some(record) = state.machines.remove(id) {
         state.offline_admissions.remove(id);
+        state.forget_mesh_addresses(&record);
         let half = record.identity_key.ed25519_half();
         let rho = record.identity_key.mldsa_rho();
         state.by_identity.remove(&half);
@@ -1011,6 +1012,8 @@ fn replace_machine_key(
         return;
     };
     let mut record = Arc::unwrap_or_clone(old);
+    // insert_machine below puts the unchanged addresses back.
+    state.forget_mesh_addresses(&record);
     let half = record.identity_key.ed25519_half();
     let rho = record.identity_key.mldsa_rho();
     state.by_identity.remove(&half);
@@ -1206,11 +1209,10 @@ mod tests {
     #[test]
     fn a_live_mesh_address_is_never_given_twice() {
         let (mut state, mut held) = state_with_machine();
-        Arc::make_mut(state.machines.get_mut(&held.installation_id).unwrap()).mesh_v4 =
-            Some([100, 64, 0, 2]);
-        Arc::make_mut(state.machines.get_mut(&held.installation_id).unwrap()).mesh_v6 =
-            Some([0xfd; 16]);
-        held = state.machine(&held.installation_id).unwrap().clone();
+        state.machines.remove(&held.installation_id);
+        held.mesh_v4 = Some([100, 64, 0, 2]);
+        held.mesh_v6 = Some([0xfd; 16]);
+        state.insert_machine(held.clone());
         state.check_invariants().unwrap();
 
         let with = |v4: Option<[u8; 4]>, v6: Option<[u8; 16]>| {
