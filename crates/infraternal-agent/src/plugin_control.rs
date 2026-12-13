@@ -1296,8 +1296,9 @@ async fn serve_inner(
         return write_reply(socket, call_id, &reply).await.map(|()| None);
     }
     // `up --rejoin` on this host tells the agent it entered or left the re-joining state
-    // (#801 L1). Only this socket, which admits callers of the agent's own user, reaches it.
-    #[cfg(all(feature = "remote", target_os = "linux"))]
+    // (#801 L1), on Linux and on a Mac in system mode (#876). Only this socket, which admits
+    // callers of the agent's own user, reaches it.
+    #[cfg(all(feature = "remote", any(target_os = "linux", target_os = "macos")))]
     if let Some(step) = action_id.strip_prefix("roster.rejoin.") {
         let (ok, reply) = match crate::host_roster::local_rejoin(step, input_json) {
             Ok(reply) => (true, reply),
