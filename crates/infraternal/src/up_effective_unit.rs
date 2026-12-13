@@ -611,7 +611,7 @@ mod tests {
         );
     }
 
-    /// Fails closed: a missing answer, one that can't be read, or an escaped string (never
+    /// Fails closed: a missing or extra answer, one that can't be read, or an escaped string (never
     /// in `up`'s unit) is refused with its cause named, and the version must be readable.
     #[test]
     fn an_answer_that_cant_be_read_fails_closed() {
@@ -619,6 +619,12 @@ mod tests {
         let short = &settings[..settings.len() - 1];
         assert!(matches!(
             disagreement(257, &exec, short, &unit, true),
+            Some(Disagreement::Unreadable(_))
+        ));
+        let mut long = settings.clone();
+        long.push("as 0".to_owned());
+        assert!(matches!(
+            disagreement(257, &exec, &long, &unit, true),
             Some(Disagreement::Unreadable(_))
         ));
         let mut broken = exec.clone();

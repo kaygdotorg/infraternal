@@ -1150,17 +1150,25 @@ fn a_conflict_found_while_setting_aside_is_not_a_running_service() {
         up_with_flags(&listener, &server, starting_over()),
         Err(Failure::Link(crate::up_link::LinkRefusal::AgentRunning))
     );
+    let set_aside = || {
+        super::install::set_aside::set_aside(
+            &machine.0,
+            nix::unistd::geteuid().as_raw(),
+            &machine.0.join("tools/systemctl"),
+            false,
+        )
+    };
+    let refused = set_aside();
+    assert!(
+        matches!(refused, Err(super::install::set_aside::Refused::Running)),
+        "{refused:?}"
+    );
     machine.service_stopped();
     assert_eq!(
         up_with_flags(&listener, &server, starting_over()),
         Err(Failure::InstallConflict)
     );
-    let refused = super::install::set_aside::set_aside(
-        &machine.0,
-        nix::unistd::geteuid().as_raw(),
-        &machine.0.join("tools/systemctl"),
-        false,
-    );
+    let refused = set_aside();
     assert!(
         matches!(
             &refused,
