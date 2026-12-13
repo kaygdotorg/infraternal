@@ -568,6 +568,49 @@ pub fn pin_link_join(
     pin_link_join_in(&held_from_disk(Some(home)), home, accepted)
 }
 
+/// Whether `home` holds a roster anchor (or is re-joining, which counts: it held one), read
+/// from disk. `up` link mode refuses a host that holds one unless `--rejoin` was given
+/// (join-link §7 "Re-joining").
+///
+/// # Errors
+/// The identity folder or the anchor cannot be read.
+pub fn holds_anchor(home: &IdentityHome) -> io::Result<bool> {
+    if rejoin::on_disk(home)? {
+        return Ok(true);
+    }
+    let (anchor, _) = paths(home)?;
+    Ok(read_anchor(&anchor)?.is_some())
+}
+
+/// Take back a link join this process pinned into `home` moments ago, when the install it was
+/// part of failed before the infraternal agent first started: the stored roster goes first,
+/// then the anchor. The identity key stays, so the next `up` offers the same installation ID
+/// and keys and recovers anchor-only. A re-joining host is refused: its sets are switched only
+/// by [`rejoin::finish_in`].
+///
+/// # Errors
+/// A re-joining host, or a filesystem error.
+pub fn unpin_link_join(home: &IdentityHome) -> io::Result<()> {
+    if rejoin::on_disk(home)? {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "this host is re-joining a roster",
+        ));
+    }
+    let (anchor, store) = paths(home)?;
+    match std::fs::remove_dir_all(&store) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    match std::fs::remove_file(&anchor) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    rejoin::sync_folder(&home.data.join(IDENTITY_DIRECTORY))
+}
+
 /// Pin a roster this host accepted through a join link (§7 step 6, or anchor-only recovery):
 /// the anchor is `(deployment, genesis digest)` from the tag whose pin the roster verifies
 /// from, and its floor is the accepted head.

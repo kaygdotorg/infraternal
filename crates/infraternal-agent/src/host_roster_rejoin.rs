@@ -255,6 +255,6 @@ fn remove_other_sets(sets: &Path, keep: Option<&std::ffi::OsStr>) -> io::Result<
 }
 
 /// Make a folder's entries durable.
-fn sync_folder(folder: &Path) -> io::Result<()> {
+pub(super) fn sync_folder(folder: &Path) -> io::Result<()> {
     std::fs::File::open(folder)?.sync_all()
 }

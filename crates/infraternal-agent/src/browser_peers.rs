@@ -1117,6 +1117,55 @@ pub(crate) fn identity(home: Option<&IdentityHome>) -> io::Result<Arc<SecretKey>
     Ok(key)
 }
 
+/// The installation ID stored with the identity key in `data`, or `None` when there is no key
+/// yet. `up` link mode reuses it, so a second run after a crash or a lost commit offers the
+/// same installation ID and keys and the approver can answer anchor-only (join-link §7, "A
+/// record only a person can recover from"). The file gets the same checks as when the key is
+/// loaded: private, owned by this user, not a link, the exact size and format.
+///
+/// # Errors
+/// The key file is not private, has another size or format, or cannot be read.
+pub fn stored_installation(data: &Path) -> io::Result<Option<Uuid>> {
+    use std::{
+        fs::OpenOptions,
+        io::Read as _,
+        os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
+    };
+    let path = data.join(IDENTITY_DIRECTORY).join(IDENTITY_FILE);
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != nix::unistd::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+        || metadata.len() != IDENTITY_FILE_BYTES as u64
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "node identity key is not a private key file",
+        ));
+    }
+    let mut bytes = zeroize::Zeroizing::new([0_u8; IDENTITY_FILE_BYTES]);
+    file.read_exact(bytes.as_mut_slice())?;
+    let (marker, rest) = bytes.split_at(IDENTITY_MARKER.len());
+    if marker != IDENTITY_MARKER {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "node identity key has an unknown format",
+        ));
+    }
+    let mut installation = [0; 16];
+    installation.copy_from_slice(&rest[..16]);
+    Ok(Some(Uuid::from_bytes(installation)))
+}
+
 /// The current identity shared by new requests. Links that already authenticated
 /// keep the key they started with through their handshake.
 static IDENTITY_KEY: std::sync::Mutex<Option<(IdentityHome, Arc<SecretKey>)>> =

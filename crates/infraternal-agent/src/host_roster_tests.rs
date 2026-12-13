@@ -1195,3 +1195,49 @@ fn host_rotation_preflight_uses_the_roster_sync_envelope() {
     assert!(response["head"].is_null());
     assert!(response.get("proposal").is_none());
 }
+
+/// `up` link mode's disk reads and its one undo (#801 L1): the key file names its
+/// installation, an anchor shows on disk (and so does the re-joining state), and taking back a
+/// pin removes the roster and the anchor but keeps the key. A re-joining host is never unpinned
+/// this way.
+#[test]
+fn link_mode_reads_the_installation_and_takes_back_only_its_own_pin() {
+    let data = Scratch::new();
+    let home = home(&data);
+    assert_eq!(
+        crate::browser_peers::stored_installation(&home.data).unwrap(),
+        None
+    );
+    assert!(!holds_anchor(&home).unwrap());
+    let old = TestRoster::admitting(&home);
+    assert_eq!(
+        crate::browser_peers::stored_installation(&home.data).unwrap(),
+        Some(home.installation)
+    );
+    let held = admitted_host(&home, &old);
+    drop(held);
+    assert!(holds_anchor(&home).unwrap());
+
+    unpin_link_join(&home).unwrap();
+    assert!(!holds_anchor(&home).unwrap());
+    assert!(load(&home).unwrap().is_none());
+    assert_eq!(
+        crate::browser_peers::stored_installation(&home.data).unwrap(),
+        Some(home.installation),
+        "the key went with the pin"
+    );
+    // Idempotent: a second undo after a crash finds nothing to remove.
+    unpin_link_join(&home).unwrap();
+
+    let rejoining = Scratch::new();
+    let rejoining = self::home(&rejoining);
+    let old = TestRoster::admitting(&rejoining);
+    let held = admitted_host(&rejoining, &old);
+    rejoin::enter_in(&held, &rejoining).unwrap();
+    assert!(holds_anchor(&rejoining).unwrap());
+    assert_eq!(
+        unpin_link_join(&rejoining).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(load(&rejoining).unwrap().is_some());
+}
