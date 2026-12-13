@@ -383,7 +383,9 @@ pub(super) fn installed() -> bool {
 /// [`Failure::Link`] with the first refusal that applies.
 pub(super) fn open_terminal(flags: LinkFlags) -> Result<std::fs::File, Failure> {
     let terminal = std::fs::OpenOptions::new().write(true).open("/dev/tty");
-    let relayed = std::env::var_os("INFRATERNAL_SESSION").is_some_and(|value| !value.is_empty());
+    // Not only this process's environment: under `sudo infraternal up` sudo's env_reset drops
+    // the marker while the terminal is still the relayed one (#901 review r5 P1-1).
+    let relayed = crate::relayed_session::session_is_relayed();
     crate::up_link::check_link_mode(crate::up_link::LinkSituation {
         terminal: terminal.is_ok(),
         relayed,

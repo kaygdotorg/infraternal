@@ -52,7 +52,8 @@ pub(crate) enum LinkRefusal {
 pub(crate) struct LinkSituation {
     /// `/dev/tty` can be opened: there is a controlling terminal.
     pub(crate) terminal: bool,
-    /// The infraternal agent's session marker (`INFRATERNAL_SESSION`) is set and non-empty.
+    /// The infraternal agent's session marker (`INFRATERNAL_SESSION`) is set and non-empty, in
+    /// this process or in an ancestor (`relayed_session`).
     pub(crate) relayed: bool,
     /// The host holds a roster anchor.
     pub(crate) holds_anchor: bool,

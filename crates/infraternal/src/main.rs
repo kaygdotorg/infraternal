@@ -57,6 +57,10 @@ mod move_to_system;
     all(feature = "plugin-agent", target_os = "linux")
 ))]
 mod output;
+/// Whether `up` runs in a terminal the infraternal agent relays, also under sudo's scrubbed
+/// environment (#801 L1, #901 review r5 P1-1).
+#[cfg(all(machine_up, target_os = "linux"))]
+mod relayed_session;
 #[cfg(feature = "remote")]
 mod remote;
 #[cfg(feature = "plugin-server")]
