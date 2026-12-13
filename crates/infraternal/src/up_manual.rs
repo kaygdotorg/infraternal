@@ -74,7 +74,7 @@ pub(in crate::up) fn foreign_paths(
     // published CLI; `known_path_link`).
     let local = PATH_BINARY.trim_start_matches('/');
     if let Some(metadata) = remaining(&root.join(local), recovery)?
-        && !super::known_path_link(&root.join(local), &metadata, owner)?
+        && !super::known_path_link(root, &root.join(local), &metadata, owner)?
     {
         paths.push(local.to_owned());
     }
@@ -327,7 +327,9 @@ mod tests {
         let local = root.join("usr/local/bin/infraternal");
         let owner = nix::unistd::geteuid().as_raw();
         let none = super::journal::Snapshot::default();
-        // up's own link and a server's published CLI are kept; any other target is named.
+        // up's own link and a server's published CLI (its image proven) are kept; any other
+        // target, or a server image others could change, is named.
+        super::super::place_release_image(&root);
         for kept in [
             super::super::super::SERVICE_BINARY,
             super::super::super::RELEASE_CLI_IMAGE,
@@ -340,12 +342,36 @@ mod tests {
             );
             fs::remove_file(&local).unwrap();
         }
-        std::os::unix::fs::symlink("/usr/local/lib/infraternal/other", &local).unwrap();
-        assert!(
-            super::foreign_paths(&root, owner, &none)
-                .unwrap()
-                .contains(&"usr/local/bin/infraternal".to_owned())
-        );
+        for target in [
+            "/usr/local/lib/infraternal/other",
+            "usr/local/lib/infraternal/infraternal",
+        ] {
+            std::os::unix::fs::symlink(target, &local).unwrap();
+            assert!(
+                super::foreign_paths(&root, owner, &none)
+                    .unwrap()
+                    .contains(&"usr/local/bin/infraternal".to_owned()),
+                "{target}"
+            );
+            fs::remove_file(&local).unwrap();
+        }
+        let image = root.join("usr/local/lib/infraternal/infraternal");
+        std::os::unix::fs::symlink(super::super::super::RELEASE_CLI_IMAGE, &local).unwrap();
+        for (path, mode) in [
+            (image.clone(), 0o775),
+            (image.parent().unwrap().to_path_buf(), 0o777),
+        ] {
+            let before = fs::metadata(&path).unwrap().permissions().mode();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                super::foreign_paths(&root, owner, &none)
+                    .unwrap()
+                    .contains(&"usr/local/bin/infraternal".to_owned()),
+                "{} at {mode:o}",
+                path.display()
+            );
+            fs::set_permissions(&path, fs::Permissions::from_mode(before)).unwrap();
+        }
         fs::remove_file(&local).unwrap();
         fs::write(&local, "#!/bin/sh\n").unwrap();
         let r = root.display();

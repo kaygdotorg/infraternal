@@ -471,7 +471,7 @@ fn check_preflight(
     }
     let link = root.join(PATH_BINARY.trim_start_matches('/'));
     if let Some(metadata) = remaining(&link, recovery)?
-        && !known_path_link(&link, &metadata, owner)?
+        && !known_path_link(root, &link, &metadata, owner)?
     {
         return Err(refused(
             "A different /usr/local/bin/infraternal already exists. Keep using it or move it aside yourself before retrying infraternal up.",
@@ -495,17 +495,19 @@ fn check_preflight(
     Ok(())
 }
 
-/// Whether `link`, the command on the PATH (`metadata` from lstat, never followed), is one
-/// `up` keeps as it is: a symlink the installing owner (root) owns whose target is exactly
-/// [`SERVICE_BINARY`] (`up`'s own link) or [`RELEASE_CLI_IMAGE`] (the one a system server
-/// install publishes, orch + JU5 on r13d). Anything else, a file, another owner or another
-/// or relative target, is an install `up` didn't make (`manual`, D545). The one rule the
-/// preflight, the printed commands and the install all use. The target itself is proven
-/// when it runs, by the program check `up` makes before asking sudo.
+/// Whether `link`, the command on the PATH under `root` (`metadata` from lstat, never
+/// followed), is one `up` keeps as it is: a symlink the installing owner (root) owns whose
+/// target is exactly [`SERVICE_BINARY`] (`up`'s own link, as before) or
+/// [`RELEASE_CLI_IMAGE`] (the one a system server install publishes, orch + JU5 on r13d),
+/// that target then proven by [`release_image_trusted`]. Anything else, a file, another
+/// owner, another or relative target, or a server image that can't be proven, is an install
+/// `up` didn't make (`manual`, D545). The one rule the preflight, the printed commands and the
+/// install all use.
 ///
 /// # Errors
 /// The link can't be read.
 pub(super) fn known_path_link(
+    root: &Path,
     link: &Path,
     metadata: &fs::Metadata,
     owner: u32,
@@ -514,7 +516,54 @@ pub(super) fn known_path_link(
         return Ok(false);
     }
     let target = fs::read_link(link)?;
-    Ok(target == Path::new(SERVICE_BINARY) || target == Path::new(super::RELEASE_CLI_IMAGE))
+    Ok(target == Path::new(SERVICE_BINARY)
+        || (target == Path::new(super::RELEASE_CLI_IMAGE) && release_image_trusted(root, owner)))
+}
+
+/// Whether [`RELEASE_CLI_IMAGE`] under `root` is a regular file only `owner` (root) can
+/// change, reached from `root` one held folder at a time without following a link, each
+/// folder `owner`'s and not writable by group or others (`pinned::walk`, orch on r13d). Any
+/// failure on the way is `false`: the link is then treated as foreign.
+fn release_image_trusted(root: &Path, owner: u32) -> bool {
+    let relative = Path::new(super::RELEASE_CLI_IMAGE.trim_start_matches('/'));
+    let (Some(folders), Some(name)) = (
+        relative.parent().and_then(Path::to_str),
+        relative.file_name().and_then(std::ffi::OsStr::to_str),
+    ) else {
+        return false;
+    };
+    let Ok(top) = super::pinned::open_root(root, owner) else {
+        return false;
+    };
+    let Ok(Some(folder)) = super::pinned::walk(&top, folders, owner) else {
+        return false;
+    };
+    let Ok(Some(image)) = super::pinned::stat_at(&folder, name) else {
+        return false;
+    };
+    super::pinned::is(&image, nix::libc::S_IFREG)
+        && image.st_uid == owner
+        && image.st_mode & 0o022 == 0
+}
+
+/// For `up`'s tests: place a server's published CLI image at [`RELEASE_CLI_IMAGE`] under the
+/// scratch `root`, with `root` and every folder on the way not writable by group or others,
+/// as [`release_image_trusted`] requires.
+#[cfg(test)]
+pub(super) fn place_release_image(root: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let image = root.join(super::RELEASE_CLI_IMAGE.trim_start_matches('/'));
+    fs::create_dir_all(image.parent().unwrap()).unwrap();
+    let mut folder = image.parent().unwrap().to_path_buf();
+    while folder.starts_with(root) {
+        let mode = fs::metadata(&folder).unwrap().permissions().mode() & 0o7777 & !0o022;
+        fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+        if !folder.pop() {
+            break;
+        }
+    }
+    fs::write(&image, b"server cli").unwrap();
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// Allow a shared base with protected server state and its separate firewall policy.
@@ -1280,7 +1329,7 @@ impl Install {
         } else {
             // `up`'s own link, or a server's published CLI, which stays as it is.
             let metadata = fs::symlink_metadata(&path)?;
-            if !known_path_link(&path, &metadata, self.owner)? {
+            if !known_path_link(&self.root, &path, &metadata, self.owner)? {
                 return Err(refused(
                     "The CLI pathname changed during installation. Inspect it before retrying infraternal up.",
                 ));

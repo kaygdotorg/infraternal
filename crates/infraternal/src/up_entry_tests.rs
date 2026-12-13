@@ -761,6 +761,7 @@ fn a_servers_published_command_is_kept() {
     crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
     folders(&machine.0.join("var/lib"));
     folders(&machine.0.join("usr/local/bin"));
+    super::install::place_release_image(&machine.0);
     let local = machine.0.join("usr/local/bin/infraternal");
     std::os::unix::fs::symlink(super::RELEASE_CLI_IMAGE, &local).unwrap();
     machine.service_stopped();

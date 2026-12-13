@@ -3313,6 +3313,7 @@ mod tests {
         let bin_dir = temporary.0.join("usr/local/bin");
         fs::create_dir_all(&bin_dir).unwrap();
         let link = bin_dir.join("infraternal");
+        super::install::place_release_image(&temporary.0);
         std::os::unix::fs::symlink(super::RELEASE_CLI_IMAGE, &link).unwrap();
 
         install_system_service(
