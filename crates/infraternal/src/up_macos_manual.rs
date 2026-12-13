@@ -29,7 +29,7 @@
 //!    the property list first, so launchd can't load the job again, then the command, then
 //!    the install folder. Every path keeps its place under `<kept>`.
 //!
-//! Every path is quoted as one shell word: the Mac's install paths hold a space.
+//! Every path is one shell word, quoted when it needs it: the Mac's install paths hold a space.
 
 use std::{
     fs, io,
@@ -238,10 +238,20 @@ fn written(path: &Path, ours: fn(&[u8]) -> bool) -> io::Result<bool> {
     Ok(ours(&contents))
 }
 
-/// `path` as one shell word, always in single quotes: every path in a Mac's steps is quoted
-/// (orch on #876 r10), and all but the command's hold a space.
+/// `path` as one shell word: as it is when it has only characters a shell leaves alone, else
+/// in single quotes. The same rule as Linux's (`install::manual`); both go once the shared
+/// renderer lands (orch on #876 r10: one quoting function, quoting only when needed).
 fn word(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+    let text = path.display().to_string();
+    if !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/._-+:@".contains(&byte))
+    {
+        text
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
 }
 
 /// The steps text on a scratch root, followed as printed.

@@ -329,3 +329,27 @@ fn a_linked_property_list_is_not_ours() {
     std::os::unix::fs::symlink(&real, root.plist(LABEL)).unwrap();
     assert!(matches!(root.manual(false, None), Some(Manual::Other(_))));
 }
+
+/// A path a shell would split or expand is quoted, and the shell reads it back as the same
+/// path; a plain one is left as it is.
+#[test]
+fn a_path_is_one_shell_word() {
+    assert_eq!(
+        super::word(Path::new("/usr/local/bin/infraternal")),
+        "/usr/local/bin/infraternal"
+    );
+    for path in [
+        "/Library/Application Support/infraternal",
+        "/tmp/it's",
+        "/tmp/$HOME",
+        "/tmp/`id`",
+    ] {
+        let word = super::word(Path::new(path));
+        assert!(word.starts_with('\''), "{word}");
+        let echoed = std::process::Command::new("sh")
+            .args(["-c", &format!("printf %s {word}")])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(echoed.stdout).unwrap(), path);
+    }
+}
