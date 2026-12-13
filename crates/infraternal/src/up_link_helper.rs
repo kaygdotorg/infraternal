@@ -515,7 +515,7 @@ pub(super) struct Settle {
     /// Where the enrolment the fresh mesh key is bound to comes from, read from the agent's
     /// folder after the install enrolled ([`crate::remote::local_mesh_enrolment`]; tests put
     /// in their own).
-    #[cfg(feature = "plugin-mesh")]
+    #[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
     enrolment: EnrolmentSource,
     /// Whether [`Settle::undo`] has moved the identity back into the pending join and synced
     /// that. Until then a failed undo may leave the keys in the agent's folder
@@ -525,6 +525,15 @@ pub(super) struct Settle {
     /// would.
     #[cfg(test)]
     fail_undo: Option<UndoStep>,
+    /// The Mac node's state folder, where its key must be before the first start (the system
+    /// or the user install's; [`Self::with_mesh_state`]). `None` refuses a record that names a
+    /// key, so a caller that forgets it cannot start a node with a key the roster doesn't name.
+    #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+    mesh_state: Option<std::path::PathBuf>,
+    /// Whether [`Self::apply`] moved the key into `mesh_state`, so [`Self::undo`] gives back
+    /// only a key it moved, never one an earlier install left there.
+    #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+    moved_key: std::sync::atomic::AtomicBool,
 }
 
 /// Where a test makes [`Settle::undo`] fail.
@@ -544,7 +553,7 @@ pub(super) enum UndoStep {
 }
 
 /// Reads the mesh enrolment from the agent's folder (see [`Settle`]).
-#[cfg(feature = "plugin-mesh")]
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
 pub(super) type EnrolmentSource = fn(&Path) -> io::Result<infraternal_plugin_mesh::node::Enrolment>;
 
 impl Settle {
@@ -555,9 +564,13 @@ impl Settle {
             join,
             accepted,
             offer,
-            #[cfg(feature = "plugin-mesh")]
+            #[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
             enrolment: crate::remote::local_mesh_enrolment,
             identity_back: AtomicBool::new(false),
+            #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+            mesh_state: None,
+            #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+            moved_key: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_undo: None,
         }
@@ -594,8 +607,16 @@ impl Settle {
         Ok(())
     }
 
+    /// The same settle for a Mac whose node keeps its state (and so its key) in `state`:
+    /// `MACHINE_STATE` for a system install, the user install's state folder otherwise.
+    #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+    pub(super) fn with_mesh_state(mut self, state: &Path) -> Self {
+        self.mesh_state = Some(state.to_owned());
+        self
+    }
+
     /// The same settle with another enrolment source; tests have no enrolled identity.
-    #[cfg(all(test, feature = "plugin-mesh"))]
+    #[cfg(all(test, feature = "plugin-mesh", target_os = "linux"))]
     pub(super) fn with_enrolment(mut self, enrolment: EnrolmentSource) -> Self {
         self.enrolment = enrolment;
         self
@@ -614,13 +635,35 @@ impl Settle {
     /// Bind the pending join's fresh mesh key to the install's enrolment, so the infraternal
     /// agent's first start keeps it, but only when the accepted record names a key; the mesh
     /// crate refuses any other key or folder shape (`Node::bind_fresh_key`).
-    #[cfg(feature = "plugin-mesh")]
+    #[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
     fn bind_mesh_key(&self, agent: &Path) -> io::Result<()> {
         let Some(named) = self.named_wireguard_key() else {
             return Ok(());
         };
         let mesh = self.join.data.join(IDENTITY_FOLDER).join(MESH_FOLDER);
         infraternal_plugin_mesh::node::Node::bind_fresh_key(&mesh, (self.enrolment)(agent)?, named)
+    }
+
+    /// On a Mac the node keeps its key in its state folder, not in the identity folder, and a
+    /// first start keeps a key it finds there with no saved state; so instead of a binding,
+    /// the key the accepted record names moves from the pending join into that folder, and the
+    /// mesh crate refuses any other key or folder shape (`macos_key::adopt_join_key`).
+    #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+    fn bind_mesh_key(&self, _agent: &Path) -> io::Result<()> {
+        let Some(named) = self.named_wireguard_key() else {
+            return Ok(());
+        };
+        let Some(state) = &self.mesh_state else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no mesh state folder to keep the key the roster names",
+            ));
+        };
+        let mesh = self.join.data.join(IDENTITY_FOLDER).join(MESH_FOLDER);
+        infraternal_plugin_mesh::macos_key::adopt_join_key(&mesh, state, named)?;
+        self.moved_key
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
 
     /// Without the mesh, a record that names a key cannot be honoured: refuse it.
@@ -658,10 +701,13 @@ impl Settle {
     }
 
     /// Pin the accepted roster into the pending join, then move its `node-identity` folder into
-    /// the agent's folder `agent` with one `rename(2)`. The pending folder stays, holding only
-    /// the [`SETTLING`] marker written first, until [`Self::finish`] or [`Self::undo`]. Runs
-    /// after the enrollment and before the service first starts, so the infraternal agent's
-    /// first start already sees its anchor. A host whose agent folder already has a
+    /// the agent's folder `agent` with one `rename(2)`. Between the two, the mesh key the
+    /// accepted record names is made the one the first start keeps: bound to the install's
+    /// enrolment on Linux, moved into the node's state folder on a Mac
+    /// ([`Self::with_mesh_state`]). The pending folder stays, holding only the [`SETTLING`]
+    /// marker written first, until [`Self::finish`] or [`Self::undo`]. Runs after the
+    /// enrollment and before the service first starts, so the infraternal agent's first start
+    /// already sees its anchor. A host whose agent folder already has a
     /// `node-identity` is refused: that folder is never replaced.
     ///
     /// The pending identity's folders are checked where they are before the marker is
@@ -772,6 +818,10 @@ impl Settle {
             std::fs::File::open(&self.join.data)?.sync_all()?;
             self.identity_back.store(true, Ordering::SeqCst);
         }
+        // A Mac's key went to the node's state folder, not with the identity: bring it back
+        // beside the identity, wherever that is now.
+        #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+        self.return_mesh_key(&to)?;
         #[cfg(test)]
         self.undo_fails_at(UndoStep::Unpin)?;
         host_roster::unpin_link_join(&self.join)?;
@@ -782,7 +832,7 @@ impl Settle {
     }
 
     /// The mesh half of [`Self::undo`], in the agent's folder before the move back.
-    #[cfg(feature = "plugin-mesh")]
+    #[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
     fn reset_mesh_key(&self, agent: &Path, identity: &Path) -> io::Result<Undone> {
         use infraternal_plugin_mesh::node::{Node, needs_start_over};
 
@@ -809,15 +859,37 @@ impl Settle {
         }
     }
 
-    /// Without the mesh there is no mesh folder to reset.
-    #[cfg(not(feature = "plugin-mesh"))]
+    /// Without the mesh there is no mesh folder to reset. On a Mac the identity folder holds
+    /// no mesh state either (the key went to the node's state folder; [`Self::return_mesh_key`]
+    /// brings it back), and a failed start leaves no link behind: its utun closed with it. So
+    /// a Mac never has to start over.
+    #[cfg(any(not(feature = "plugin-mesh"), target_os = "macos"))]
     #[allow(
         clippy::unnecessary_wraps,
         clippy::unused_self,
-        reason = "keeps the signature of the mesh build"
+        reason = "keeps the signature of the Linux mesh build"
     )]
     fn reset_mesh_key(&self, _agent: &Path, _identity: &Path) -> io::Result<Undone> {
         Ok(Undone::Kept)
+    }
+
+    /// Bring a Mac's key back from the node's state folder into the identity folder `identity`
+    /// of the pending join, if [`Self::apply`] moved it (`macos_key::return_join_key`).
+    #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+    fn return_mesh_key(&self, identity: &Path) -> io::Result<()> {
+        let moved = self
+            .moved_key
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        match &self.mesh_state {
+            Some(state) if moved => {
+                open_join_folder(&self.join.data)?;
+                infraternal_plugin_mesh::macos_key::return_join_key(
+                    state,
+                    &identity.join(MESH_FOLDER),
+                )
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -1056,7 +1128,10 @@ pub(super) fn start_over(join: &Path) -> io::Result<()> {
     if let Some(identity) = identity {
         dir.check_agent_folders(identity)?;
     }
-    #[cfg(feature = "plugin-mesh")]
+    // A Mac's pending join holds only its key and that key's rotation files (it is never
+    // bound, and a failed start's state stays in the node's state folder), so retiring the
+    // agent's names below retires all of it.
+    #[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
     if identity.is_some_and(|identity| identity.proven) {
         let mesh = join.join(IDENTITY_FOLDER).join(MESH_FOLDER);
         // A failure to look stops the start-over (#801 L1): read as no mesh folder, it would

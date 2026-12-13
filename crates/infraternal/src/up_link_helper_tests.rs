@@ -108,7 +108,7 @@ impl Drop for Scratch {
 }
 
 /// The enrolment a test install binds the fresh mesh key to; tests have no enrolled identity.
-#[cfg(feature = "plugin-mesh")]
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
 #[expect(
     clippy::unnecessary_wraps,
     reason = "it stands in for Settle's enrolment source, whose fn type can fail"
@@ -122,19 +122,67 @@ fn test_enrolment(_agent: &Path) -> io::Result<infraternal_plugin_mesh::node::En
 }
 
 /// `settle` reading [`test_enrolment`] instead of the agent's enrolled identity.
-#[cfg(feature = "plugin-mesh")]
-fn enrolled(settle: Settle) -> Settle {
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
+fn enrolled(settle: Settle, _root: &Path) -> Settle {
     settle.with_enrolment(test_enrolment)
+}
+
+/// `settle` moving the mesh key into the test's own Mac state folder ([`mac_mesh_state`]).
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+fn enrolled(settle: Settle, root: &Path) -> Settle {
+    settle.with_mesh_state(&mac_mesh_state(root))
 }
 
 /// Without the mesh a settle reads no enrolment.
 #[cfg(not(feature = "plugin-mesh"))]
-const fn enrolled(settle: Settle) -> Settle {
+const fn enrolled(settle: Settle, _root: &Path) -> Settle {
     settle
 }
 
+/// The Mac node's state folder of a test install in `root`, where its key must be at the
+/// first start (`Settle::with_mesh_state`).
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+fn mac_mesh_state(root: &Path) -> std::path::PathBuf {
+    root.join("state")
+}
+
+/// Whether the install put the mesh key where the agent's first start keeps it: on Linux,
+/// bound to the enrolment beside the identity.
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
+fn mesh_key_ready(_root: &Path, agent: &Path) -> bool {
+    std::fs::symlink_metadata(mesh_binding(agent)).is_ok()
+}
+
+/// [`mesh_key_ready`] on a Mac: the key moved into the node's state folder.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+fn mesh_key_ready(root: &Path, _agent: &Path) -> bool {
+    std::fs::symlink_metadata(mac_mesh_state(root).join(MAC_KEY_FILE)).is_ok()
+}
+
+/// Whether the pending join in `join` holds its mesh key as before the install, ready for
+/// the next one: on Linux, unbound.
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
+fn mesh_key_back_in_join(_root: &Path, join: &Path) -> bool {
+    std::fs::symlink_metadata(mesh_binding(join)).is_err()
+}
+
+/// [`mesh_key_back_in_join`] on a Mac: the key is back from the node's state folder.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+fn mesh_key_back_in_join(root: &Path, join: &Path) -> bool {
+    let pending = join
+        .join(IDENTITY_FOLDER)
+        .join(MESH_FOLDER)
+        .join(MAC_KEY_FILE);
+    std::fs::symlink_metadata(pending).is_ok()
+        && std::fs::symlink_metadata(mac_mesh_state(root).join(MAC_KEY_FILE)).is_err()
+}
+
+/// The Mac node's key file name in its state folder.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+const MAC_KEY_FILE: &str = infraternal_plugin_mesh::macos_key::KEY_FILE;
+
 /// The pending join's (or agent's) mesh enrolment file, which only the install writes.
-#[cfg(feature = "plugin-mesh")]
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
 fn mesh_binding(data: &Path) -> std::path::PathBuf {
     data.join(IDENTITY_FOLDER)
         .join(MESH_FOLDER)
@@ -174,7 +222,7 @@ async fn a_fresh_join_settles_into_the_agent_folder() {
     assert_eq!(handoff.as_slice(), b"handoff");
     assert_eq!(settle.installation(), installation);
 
-    let settle = enrolled(settle);
+    let settle = enrolled(settle, &root.0);
     let agent = agent_folder(&root.0);
     settle.apply(&agent).unwrap();
     // Until the install commits, the pending folder holds only the settle marker.
@@ -190,7 +238,7 @@ async fn a_fresh_join_settles_into_the_agent_folder() {
     );
     // The offer named the WireGuard key the pending join made; the install bound it, the
     // rename kept its owner and mode, and the agent's first start keeps it: no second key.
-    #[cfg(feature = "plugin-mesh")]
+    #[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
     {
         let named = offer
             .wireguard_key
@@ -212,6 +260,26 @@ async fn a_fresh_join_settles_into_the_agent_folder() {
             used.0, named,
             "the first start uses the key the roster names"
         );
+    }
+    // On a Mac the key moved into the node's state folder, owner and mode kept, and nothing
+    // of the mesh went into the agent's identity folder.
+    #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+    {
+        let named = offer
+            .wireguard_key
+            .expect("a fresh offer names its mesh key");
+        let state = mac_mesh_state(&root.0);
+        let euid = nix::unistd::geteuid().as_raw();
+        let key = std::fs::symlink_metadata(state.join(MAC_KEY_FILE)).unwrap();
+        assert!(key.is_file() && key.uid() == euid && key.mode() & 0o7777 == 0o600);
+        assert_eq!(
+            infraternal_plugin_mesh::macos_key::public_key(&state)
+                .unwrap()
+                .map(|key| key.0),
+            Some(named),
+            "the first start uses the key the roster names"
+        );
+        assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER).join(MESH_FOLDER)).is_err());
     }
     let settled = IdentityHome {
         data: agent.clone(),
@@ -237,14 +305,15 @@ async fn a_rolled_back_install_keeps_the_key_in_the_pending_join() {
     let Served::Install(_, settle) = thread.join().unwrap().unwrap() else {
         panic!("the handoff ends the link loop");
     };
-    let settle = enrolled(settle);
+    let settle = enrolled(settle, &root.0);
     let agent = agent_folder(&root.0);
     settle.apply(&agent).unwrap();
     assert_eq!(settle.undo(&agent).unwrap(), Undone::Kept);
     assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_err());
-    // The binding went with the failed install; the next one makes its own.
+    // The binding went with the failed install (on a Mac, the key came back from the node's
+    // state folder); the next install makes its own.
     #[cfg(feature = "plugin-mesh")]
-    assert!(std::fs::symlink_metadata(mesh_binding(&join)).is_err());
+    assert!(mesh_key_back_in_join(&root.0, &join));
     let again = fresh_holder(&join, "build-01".to_owned(), false).unwrap();
     assert_eq!(
         again.offer(),
@@ -270,7 +339,7 @@ async fn the_first_start_sees_the_anchor_and_a_failed_one_keeps_the_key() {
         let Served::Install(_, settle) = thread.join().unwrap().unwrap() else {
             panic!("the handoff ends the link loop");
         };
-        let settle = enrolled(settle);
+        let settle = enrolled(settle, &root.0);
         let agent = agent_folder(&root.0);
         let settled = IdentityHome {
             data: agent.clone(),
@@ -289,8 +358,8 @@ async fn the_first_start_sees_the_anchor_and_a_failed_one_keeps_the_key() {
                 );
                 #[cfg(feature = "plugin-mesh")]
                 assert!(
-                    std::fs::symlink_metadata(mesh_binding(&agent)).is_ok(),
-                    "the service started before its mesh key was bound"
+                    mesh_key_ready(&root.0, &agent),
+                    "the service started before its mesh key was in place"
                 );
                 if start_fails {
                     Err(io::Error::other("the service did not start"))
@@ -311,7 +380,7 @@ async fn the_first_start_sees_the_anchor_and_a_failed_one_keeps_the_key() {
             assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_err());
             assert!(!host_roster::holds_anchor(&pending).unwrap());
             #[cfg(feature = "plugin-mesh")]
-            assert!(std::fs::symlink_metadata(mesh_binding(&join)).is_err());
+            assert!(mesh_key_back_in_join(&root.0, &join));
             assert_eq!(
                 infraternal_agent::node_identity::stored_installation(&join).unwrap(),
                 Some(settle.installation())
@@ -360,7 +429,9 @@ async fn through_the_handoff(join: &Path) -> (HostOffer, Settle) {
     let Served::Install(_, settle) = thread.join().unwrap().unwrap() else {
         panic!("the handoff ends the link loop");
     };
-    (offer, enrolled(settle))
+    // The test install's root is the pending join's parent (a Mac's state folder is there).
+    let root = join.parent().expect("a pending join has a parent");
+    (offer, enrolled(settle, root))
 }
 
 /// For the installer's own tests (`up::install`), whose agent folder the install makes: one
@@ -392,7 +463,7 @@ pub(crate) fn still_marked(join: &Path) -> bool {
 }
 
 /// The agent's mesh store, as the first start opens it.
-#[cfg(feature = "plugin-mesh")]
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
 fn agent_mesh(agent: &Path) -> infraternal_plugin_mesh::node_state::Store {
     let mesh = agent.join(IDENTITY_FOLDER).join(MESH_FOLDER);
     infraternal_plugin_mesh::node_state::Store::open(&mesh)
@@ -403,7 +474,7 @@ fn agent_mesh(agent: &Path) -> infraternal_plugin_mesh::node_state::Store {
 /// A first start that wrote mesh files but made no link, then failed: the undo resets the
 /// mesh folder to its key, the re-run offers the same keys, and the same key binds again, so
 /// the device recovers anchor-only with the record it already committed (#801 L1).
-#[cfg(feature = "plugin-mesh")]
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
 #[tokio::test]
 async fn a_file_only_failed_start_recovers_with_the_same_key() {
     let root = Scratch::new();
@@ -444,7 +515,7 @@ async fn a_file_only_failed_start_recovers_with_the_same_key() {
 /// (`Retirement::execute`: delete the link, drop the filter through nft). That needs root,
 /// which the helper has and this test does not, so the new-identity half of start-over is
 /// [`starting_over_gives_a_new_installation_and_keys`] on a pending join without a link.
-#[cfg(feature = "plugin-mesh")]
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
 #[tokio::test]
 async fn a_failed_start_that_made_a_link_is_refused_until_start_over() {
     let root = Scratch::new();
@@ -488,8 +559,9 @@ async fn a_failed_start_that_made_a_link_is_refused_until_start_over() {
 /// `--start-over` on a pending join retires it and removes it, so the next offer has a new
 /// installation ID, a new identity key and a new `WireGuard` key, and the old key is gone. The
 /// pending join here holds what a failed first start without a link leaves behind (the reset
-/// baseline), so no kernel state needs retiring.
-#[cfg(feature = "plugin-mesh")]
+/// baseline), so no kernel state needs retiring. Linux-only: a Mac never starts over, its
+/// failed start keeps the key (#876).
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
 #[tokio::test]
 async fn starting_over_gives_a_new_installation_and_keys() {
     let root = Scratch::new();
@@ -2256,6 +2328,34 @@ fn a_start_over_removes_a_marked_join_only_after_its_own_recovery() {
     )
     .unwrap();
     assert!(!marked(&join));
+}
+
+/// A Mac's failed first start (#876): whatever it wrote stays in the node's state folder for
+/// the installer's rollback, the key goes back to the pending join, and the re-run offers the
+/// same keys; a Mac never has to start over, since its utun closed with the failed start.
+/// `--start-over` still retires the pending join, and the next offer has new keys.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+#[tokio::test]
+async fn a_macs_failed_start_keeps_its_key_and_starts_over_only_on_request() {
+    let root = Scratch::new();
+    let (join, offer, settle, agent) = settled_join(&root).await;
+    let state = mac_mesh_state(&root.0);
+    let result = activate_settled(Some(&settle), &agent, || {
+        std::fs::write(state.join("mesh-public.json"), b"{}").unwrap();
+        Err(io::Error::other("the service did not start"))
+    });
+    assert_eq!(result.unwrap_err().to_string(), "the service did not start");
+    assert!(mesh_key_back_in_join(&root.0, &join));
+    assert!(
+        state.join("mesh-public.json").exists(),
+        "the failed start's state is the rollback's"
+    );
+    let again = fresh_holder(&join, "build-01".to_owned(), false).unwrap();
+    assert_eq!(again.offer(), &offer, "the re-run offers the same keys");
+
+    let fresh = fresh_holder(&join, "build-01".to_owned(), true).unwrap();
+    assert_ne!(fresh.offer().installation_id, offer.installation_id);
+    assert_ne!(fresh.offer().wireguard_key, offer.wireguard_key);
 }
 
 /// Starting over on a device with no pending join changes nothing and joins fresh.

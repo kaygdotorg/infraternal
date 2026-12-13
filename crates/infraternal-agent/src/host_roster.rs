@@ -1061,6 +1061,22 @@ pub fn ensure_join_wireguard_key(home: &IdentityHome) -> io::Result<[u8; 32]> {
     Ok(public.0)
 }
 
+/// [`ensure_join_wireguard_key`] on a Mac: the same folder, and the Mac node's own key writer
+/// (`infraternal_plugin_mesh::macos_key::ensure_join_key`). The install moves the key into the
+/// node's state folder before the first start (`macos_key::adopt_join_key`), since a Mac's
+/// node keeps its key there rather than in the identity folder.
+///
+/// # Errors
+/// A folder is not private, or the key cannot be read, made or saved.
+#[cfg(all(feature = "mesh", target_os = "macos"))]
+pub fn ensure_join_wireguard_key(home: &IdentityHome) -> io::Result<[u8; 32]> {
+    let identity = home.data.join(IDENTITY_DIRECTORY);
+    private_directory(&identity)?;
+    let folder = identity.join(MESH_DIRECTORY);
+    private_directory(&folder)?;
+    Ok(infraternal_plugin_mesh::macos_key::ensure_join_key(&folder)?.0)
+}
+
 /// The `WireGuard` public key of the mesh store in `folder`, or `None` when there is no folder
 /// or no key yet.
 #[cfg(all(feature = "mesh", target_os = "linux"))]
