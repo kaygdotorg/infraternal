@@ -3,7 +3,8 @@
 #![allow(clippy::unwrap_used, reason = "a test fails loudly on any setup error")]
 
 use super::{
-    Ended, Facts, Person, Skip, State, classify, device_origin, drive, read_end, read_facts, settle,
+    Ended, Facts, Person, Skip, State, classify, device_origin, drive, read_end, read_facts_owned,
+    settle,
 };
 use crate::up_link::LinkEndKind;
 use std::io;
@@ -170,24 +171,22 @@ fn mark_settling(root: &std::path::Path) {
 #[test]
 fn a_marked_root_with_an_installed_identity_runs_up() {
     let root = PrivateRoot::new();
-    std::fs::create_dir_all(root.0.join("var/lib/infraternal/agent/node-identity")).unwrap();
+    root.folders("var/lib/infraternal/agent/node-identity");
     mark_settling(&root.0);
-    let facts = read_facts(&root.0, ORIGIN, || {
-        panic!("a marked root asks nothing else")
-    })
-    .unwrap();
+    let facts = facts_of(&root.0, || panic!("a marked root asks nothing else")).unwrap();
     assert!(facts.settling);
     assert_eq!(settle(&Ok(facts)), None);
 }
 
-/// A journal that can't be read (here: not root's, so invalid) is its own state, never
-/// foreign; with the marker beside it, the marker wins and `up` runs (Astra r9 P1-2).
+/// A journal that can't be read (here: open to other accounts' reads, so invalid) is its own
+/// state, never foreign; with the marker beside it, the marker wins and `up` runs (Astra r9
+/// P1-2).
 #[test]
 fn an_unreadable_journal_is_never_foreign_and_a_marker_still_wins() {
     let root = PrivateRoot::new();
-    std::fs::create_dir_all(root.0.join("var/lib/infraternal/agent/node-identity")).unwrap();
-    std::fs::write(root.0.join(".infraternal-up.journal"), b"not a journal").unwrap();
-    let unread = read_facts(&root.0, ORIGIN, || true);
+    root.folders("var/lib/infraternal/agent/node-identity");
+    shared_file(&root.0.join(".infraternal-up.journal"), b"not a journal");
+    let unread = facts_of(&root.0, || true);
     assert!(unread.is_err());
     assert_eq!(settle(&unread), Some(State::Unreadable));
     assert_eq!(State::Unreadable.code(), "unreadable");
@@ -197,16 +196,17 @@ fn an_unreadable_journal_is_never_foreign_and_a_marker_still_wins() {
             .contains("uninstall")
     );
     mark_settling(&root.0);
-    assert_eq!(settle(&read_facts(&root.0, ORIGIN, || true)), None);
+    assert_eq!(settle(&facts_of(&root.0, || true)), None);
 }
 
 /// Makes one wrong kind of journal at the given path.
 type MakeJournal = fn(&std::path::Path);
 
 /// A journal path of the wrong kind is unreadable, never "no records": a directory, a
-/// symlink (even to a real file), and a file that isn't root's private regular file, empty
-/// or not, beside an installed agent folder (Astra r10 P2-4). Tests run as an ordinary
-/// account, so every file they make fails the root-owner check the way a planted one would.
+/// symlink (even to a real file), and a file that isn't a private regular file, empty or not,
+/// beside an installed agent folder (Astra r10 P2-4). The folders are this test's own and
+/// closed to other accounts' writes, so with the journal check removed the agent folder would
+/// read as foreign: only the journal makes these unreadable.
 #[test]
 fn a_journal_of_the_wrong_kind_is_unreadable_never_foreign() {
     let cases: [(&str, MakeJournal); 4] = [
@@ -216,17 +216,15 @@ fn a_journal_of_the_wrong_kind_is_unreadable_never_foreign() {
             std::fs::write(&target, b"").unwrap();
             std::os::unix::fs::symlink(&target, journal).unwrap();
         }),
-        ("empty file", |journal| {
-            std::fs::write(journal, b"").unwrap();
-        }),
-        ("file", |journal| std::fs::write(journal, b"{}\n").unwrap()),
+        ("empty file", |journal| shared_file(journal, b"")),
+        ("file", |journal| shared_file(journal, b"{}\n")),
     ];
     for (kind, make) in cases {
         let root = PrivateRoot::new();
-        std::fs::create_dir_all(root.0.join("var/lib/infraternal/agent/node-identity")).unwrap();
+        root.folders("var/lib/infraternal/agent/node-identity");
         make(&root.0.join(".infraternal-up.journal"));
         assert_eq!(
-            settle(&read_facts(&root.0, ORIGIN, || true)),
+            settle(&facts_of(&root.0, || true)),
             Some(State::Unreadable),
             "{kind}"
         );
@@ -241,10 +239,10 @@ fn a_journal_of_the_wrong_kind_is_unreadable_never_foreign() {
 fn a_name_with_a_control_character_is_unreadable_and_never_printed() {
     for name in ["x\nsudo id #", "x\rsudo id #", "x\u{1b}[2Ky"] {
         let root = PrivateRoot::new();
-        let base = root.0.join("var/lib/infraternal");
-        std::fs::create_dir_all(&base).unwrap();
+        // Trusted folders, so only the name makes the facts unreadable.
+        let base = root.folders("var/lib/infraternal");
         std::fs::write(base.join(name), "").unwrap();
-        let state = settle(&read_facts(&root.0, ORIGIN, || true));
+        let state = settle(&facts_of(&root.0, || true));
         assert_eq!(state, Some(State::Unreadable), "{name:?}");
         let text = State::Unreadable.text(ORIGIN, "box");
         assert!(!text.chars().any(char::is_control), "{text:?}");
@@ -258,13 +256,10 @@ const ORIGIN: &str = "https://server.example.org";
 #[test]
 fn facts_on_a_fresh_root_say_nothing_is_installed() {
     let root = PrivateRoot::new();
-    let facts = read_facts(&root.0, ORIGIN, || {
-        panic!("nothing installed, nothing to ask")
-    })
-    .unwrap();
+    let facts = facts_of(&root.0, || panic!("nothing installed, nothing to ask")).unwrap();
     assert_eq!(facts, Facts::default());
-    std::fs::create_dir_all(root.0.join("var/lib/infraternal/agent/node-identity")).unwrap();
-    let facts = read_facts(&root.0, ORIGIN, || true).unwrap();
+    root.folders("var/lib/infraternal/agent/node-identity");
+    let facts = facts_of(&root.0, || true).unwrap();
     // Without a committed install the enrollment is never read.
     assert!(facts.installed && !facts.enrolled && facts.active && !facts.journal);
     assert_eq!(classify(facts), Some(State::Foreign));
@@ -286,11 +281,44 @@ impl PrivateRoot {
     }
 }
 
+impl PrivateRoot {
+    /// Make each folder of `relative` under the root, mode 0755 whatever the umask, so every
+    /// one passes `up`'s check that only its owner can change it. The last folder's path.
+    fn folders(&self, relative: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut folder = self.0.clone();
+        for part in std::path::Path::new(relative) {
+            folder.push(part);
+            if !folder.exists() {
+                std::fs::create_dir(&folder).unwrap();
+            }
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        folder
+    }
+}
+
 impl Drop for PrivateRoot {
     /// Leave nothing behind.
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// The facts `server init` reads under `root`, checked against this test's own account the
+/// way production checks them against root. A fixture then fails only the check its test
+/// means to trip, never the owner check on every folder (that would hide the journal and
+/// name checks behind it, #901 G -r22).
+fn facts_of(root: &std::path::Path, active: impl FnOnce() -> bool) -> io::Result<Facts> {
+    read_facts_owned(root, nix::unistd::geteuid().as_raw(), ORIGIN, active)
+}
+
+/// Write `bytes` to `path` with mode 0644 whatever the umask: other accounts may read it, so
+/// it is never a private journal.
+fn shared_file(path: &std::path::Path, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
 }
 
 /// `up --json`'s result says how the run ended; only its codes are read.
