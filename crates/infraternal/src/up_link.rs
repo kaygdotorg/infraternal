@@ -162,7 +162,7 @@ pub(crate) fn link_qr(link: &str) -> Option<Zeroizing<String>> {
 /// The terminal could not be written.
 pub(crate) fn show_on_terminal(terminal: &mut impl Write, link: &str, qr: &str) -> io::Result<()> {
     let mut shown = Zeroizing::new(String::with_capacity(link.len() + qr.len() + 160));
-    shown.push_str("Open this link on your own device to approve this host:\n\n");
+    shown.push_str("Open this link on your phone or computer to approve this device:\n\n");
     shown.push_str(link);
     shown.push_str("\n\n");
     shown.push_str(qr);

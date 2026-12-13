@@ -99,7 +99,7 @@ fn up_help(action: &ActionDefinition) -> String {
         ]
     } else {
         [
-            "Open the link or scan the code, then approve this host with your passkey.",
+            "Open the link or scan the code, then approve this device with your passkey.",
             "Enter your administrator password to install and start the infraternal agent.",
             "Check the connection with infraternal status.",
         ]

@@ -399,11 +399,11 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
     match refusal {
         LinkRefusal::NoTerminal => (
             "Joining shows a link on this device's terminal, and there is no terminal here.",
-            "Run infraternal up in a terminal on this device, or use a setup key.",
+            "Run infraternal up in a terminal on this device.",
         ),
         LinkRefusal::RelayedSession => (
             "This terminal passes through the infraternal server, so it can't show the join link.",
-            "Run infraternal up over SSH or at the console, or use a setup key.",
+            "Run infraternal up over SSH or at the console.",
         ),
         LinkRefusal::AlreadyInRoster => (
             "This device is already in a roster.",
