@@ -110,10 +110,82 @@ const ANCHOR_REFUSED: &str = "anchor_refused";
 /// and prints, with the address, its own next step: uninstall, then `up` again, which makes
 /// the new ID and keys. Either way the old record, whose key is gone, is harmless (its cleanup
 /// is #1008). The web page shows this exact sentence.
+///
+/// The address stands in a command a person pastes into a root shell, so it goes in only as
+/// [`command_address`] gives it: a name bare, a bracketed IPv6 address in single quotes. Any
+/// other origin gets [`ANCHOR_REFUSED_NO_ADDRESS`], which names no command at all (Astra slice c
+/// r4 P2 #1). The web page follows the same rule, so the two sentences stay byte for byte the
+/// same.
 fn anchor_refused_text(origin: &str) -> String {
-    format!(
-        "This device is already in your roster, and it can't be trusted again from here. To join it again as a new device, run sudo infraternal up {origin} --start-over on it."
+    command_address(origin).map_or_else(
+        || ANCHOR_REFUSED_NO_ADDRESS.to_owned(),
+        |address| {
+            format!(
+                "This device is already in your roster, and it can't be trusted again from here. To join it again as a new device, run sudo infraternal up {address} --start-over on it."
+            )
+        },
     )
+}
+
+/// [`anchor_refused_text`] for an origin [`command_address`] won't put in a command: the same
+/// way out, in words, with no address to copy.
+const ANCHOR_REFUSED_NO_ADDRESS: &str = "This device is already in your roster, and it can't be trusted again from here. To join it again as a new device, run infraternal up with this server's address and --start-over on it.";
+
+/// The server address `origin` as it may stand in a command a person copies into a root shell,
+/// or `None` when it may not. It must be `https://`, then a host, then an optional port of one
+/// to five digits, and nothing else. The host is either DNS labels (lowercase letters, digits
+/// and inner hyphens, 1 to 63 characters each, at most 253 in all) or a bracketed IPv6 literal
+/// (hex digits, colons and dots). So no shell syntax can pass: no `;`, `$`, backquote, `|`,
+/// `&`, `<`, `>`, quote, space or newline.
+///
+/// A bracketed address comes back in single quotes: shell pathname expansion reads the brackets
+/// as a pattern, and the command would fail or run with another word. The check allows no quote
+/// inside, so the quotes can't be broken out of. A name comes back unchanged, so the usual
+/// sentence names the server's origin byte for byte. The web page's `commandAddress` is the same
+/// rule; change both together.
+fn command_address(origin: &str) -> Option<String> {
+    let rest = origin.strip_prefix("https://")?;
+    let (bracketed, port) = if let Some(inside) = rest.strip_prefix('[') {
+        let (literal, port) = inside.split_once(']')?;
+        let literal_ok = !literal.is_empty()
+            && literal
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f' | b':' | b'.'));
+        if !literal_ok {
+            return None;
+        }
+        (true, port)
+    } else {
+        let end = rest.find(':').unwrap_or(rest.len());
+        let (host, port) = rest.split_at(end);
+        if host.is_empty() || host.len() > 253 || !host.split('.').all(dns_label) {
+            return None;
+        }
+        (false, port)
+    };
+    let port_ok = port.is_empty()
+        || port.strip_prefix(':').is_some_and(|digits| {
+            (1..=5).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
+        });
+    if !port_ok {
+        return None;
+    }
+    Some(if bracketed {
+        format!("'{origin}'")
+    } else {
+        origin.to_owned()
+    })
+}
+
+/// Whether `label` is one DNS label as [`command_address`] takes it: 1 to 63 lowercase letters,
+/// digits and hyphens, starting and ending with a letter or digit.
+fn dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    let edge = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    (1..=63).contains(&bytes.len())
+        && bytes.first().is_some_and(edge)
+        && bytes.last().is_some_and(edge)
+        && bytes.iter().all(|byte| edge(byte) || *byte == b'-')
 }
 
 /// Most relays one person holds at once, so one account tapping Approve on many requests (and

@@ -5,8 +5,8 @@
 //! whose proof is with the keeper outlives its request by the finalization grace.
 
 use super::{
-    ANCHOR_REFUSED, COMMITTED_GRACE, FINALIZE_GRACE, LinkRelays, MAX_LINK_RELAYS,
-    MAX_RELAYS_PER_APPROVER, Relay, Stage, with_way_out,
+    ANCHOR_REFUSED, ANCHOR_REFUSED_NO_ADDRESS, COMMITTED_GRACE, FINALIZE_GRACE, LinkRelays,
+    MAX_LINK_RELAYS, MAX_RELAYS_PER_APPROVER, Relay, Stage, anchor_refused_text, with_way_out,
 };
 use crate::auth::Error;
 use infraternal_roster::{CompositeKey, InstallMode, InstallationId, join_link::HostOffer};
@@ -299,4 +299,70 @@ fn a_relay_being_ordered_outlives_its_request_by_the_grace() {
     assert!(relays.0.contains_key("code-o"));
     relays.prune(1_000 + FINALIZE_GRACE);
     assert!(!relays.0.contains_key("code-o"));
+}
+
+/// The way out names the server's address only as a shell takes it safely (Astra slice c r4 P2
+/// #1): a name bare and byte for byte, with or without a port; a bracketed IPv6 address in single
+/// quotes, since bare brackets are a pathname pattern; and anything else, a hostile origin
+/// included, not at all: the sentence then names no command and holds nothing of the origin.
+#[test]
+fn the_way_out_quotes_only_what_a_shell_would_expand() {
+    let sentence = |address: &str| {
+        format!(
+            "This device is already in your roster, and it can't be trusted again from here. To join it again as a new device, run sudo infraternal up {address} --start-over on it."
+        )
+    };
+    for name in [
+        "https://example.org",
+        "https://server.example.org:8443",
+        "https://a-1.b2.example",
+        "https://192.0.2.7:443",
+    ] {
+        assert_eq!(anchor_refused_text(name), sentence(name), "{name}");
+    }
+    for literal in [
+        "https://[::1]:8443",
+        "https://[::1]",
+        "https://[2001:db8::7]",
+    ] {
+        assert_eq!(
+            anchor_refused_text(literal),
+            sentence(&format!("'{literal}'")),
+            "{literal}"
+        );
+    }
+    let long = format!("https://{}.example", "a".repeat(64));
+    let too_long = format!(
+        "https://{}",
+        std::iter::repeat_n("a".repeat(63), 4)
+            .collect::<Vec<_>>()
+            .join(".")
+    );
+    for hostile in [
+        "http://example.org",
+        "https://example.org/",
+        "https://example.org;id",
+        "https://example.org$(id)",
+        "https://ex ample.org",
+        "https://example.org\nid",
+        "https://Example.org",
+        "https://-a.example.org",
+        "https://a-.example.org",
+        "https://a..example.org",
+        "https://example.org:",
+        "https://example.org:123456",
+        "https://example.org:80:80",
+        "https://[::1]'$(id)'",
+        "https://[::1']:8443",
+        "https://[]:8443",
+        "https://[::g]:8443",
+        "https://[::1]x",
+        "https://'example.org'",
+        long.as_str(),
+        too_long.as_str(),
+    ] {
+        let text = anchor_refused_text(hostile);
+        assert_eq!(text, ANCHOR_REFUSED_NO_ADDRESS, "{hostile:?}");
+        assert!(!text.contains("sudo"), "{hostile:?}");
+    }
 }
