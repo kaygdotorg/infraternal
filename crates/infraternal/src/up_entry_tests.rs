@@ -1621,6 +1621,9 @@ fn the_settle_check_says_joined_only_for_the_enrolled_server() {
 #[ignore = "changes the real /etc/systemd and /var/lib; lane VM only"]
 fn real_service_manager_rows() {
     use super::install::set_aside::{Refused, UnitProof, agent_unit_proof, set_aside};
+    use crate::up_link::LinkRefusal;
+    /// Where the person keeps what a printed step tells them to move.
+    const KEPT: &str = "/var/tmp/jl1-kept-row";
     /// Puts the VM back as it was, whatever the rows did.
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
@@ -1637,6 +1640,7 @@ fn real_service_manager_rows() {
             let _ = fs::remove_file("/etc/systemd/system/service.d/10-infraternal-row.conf");
             let _ = fs::remove_dir("/etc/systemd/system/service.d");
             let _ = fs::remove_dir_all("/var/lib/infraternal");
+            let _ = fs::remove_dir_all(KEPT);
             let _ = std::process::Command::new(systemctl)
                 .arg("daemon-reload")
                 .status();
@@ -1658,6 +1662,7 @@ fn real_service_manager_rows() {
         drop_in,
         base,
         Path::new("/usr/local/bin/infraternal"),
+        Path::new(KEPT),
     ] {
         assert!(
             fs::symlink_metadata(path).is_err(),
@@ -1678,6 +1683,33 @@ fn real_service_manager_rows() {
         assert!(status.success(), "systemctl {args:?}");
     };
     let _cleanup = Cleanup(systemctl.to_owned());
+    // Each printed step is run as printed, by the person who ran sudo, not as root and not
+    // by the test's own hand (orch on r13): a step that fails for a real person is a red row.
+    let person = std::env::var("SUDO_USER")
+        .ok()
+        .filter(|person| person != "root")
+        .unwrap();
+    let as_person = |command: &str| {
+        let status = std::process::Command::new("runuser")
+            .args(["-u", &person, "--", "sh", "-c", command])
+            .status()
+            .unwrap();
+        assert!(status.success(), "{person}: {command}");
+    };
+    let printed = |refusal: LinkRefusal, before: &str, after: &str| {
+        let step = super::link_refusal_text(refusal).1;
+        step.split_once(before)
+            .and_then(|(_, rest)| rest.split_once(after))
+            .map(|(command, _)| command.to_owned())
+            .unwrap()
+    };
+    let disable = printed(LinkRefusal::UnknownAgentUnit, "run ", " and move");
+    assert_eq!(
+        disable,
+        "sudo systemctl disable --now infraternal-agent.service"
+    );
+    let stop = printed(LinkRefusal::AgentRunning, "Stop it with ", ", then");
+    assert_eq!(stop, "sudo systemctl stop infraternal-agent.service");
     let left_alone = || {
         assert!(fs::symlink_metadata(unit).is_ok());
         assert!(!base.join("join/retired-1").exists());
@@ -1696,6 +1728,16 @@ fn real_service_manager_rows() {
         "{refused:?}"
     );
     left_alone();
+    // Its step: disable the service and move the named file to a folder the person keeps.
+    as_person(&disable);
+    as_person(&format!(
+        "sudo mkdir -p {KEPT} && sudo mv {} {KEPT}/",
+        unit.display()
+    ));
+    assert_eq!(
+        agent_unit_proof(Path::new("/"), 0, systemctl).unwrap(),
+        UnitProof::Missing
+    );
 
     // Row 2: up's own unit with a drop-in that overrides its command.
     fs::write(unit, super::systemd_unit()).unwrap();
@@ -1716,7 +1758,9 @@ fn real_service_manager_rows() {
         "{refused:?}"
     );
     left_alone();
-    fs::remove_dir_all(drop_in).unwrap();
+    // The same step, for the named drop-in folder.
+    as_person(&disable);
+    as_person(&format!("sudo mv {} {KEPT}/", drop_in.display()));
     run(&["daemon-reload"]);
     assert_eq!(
         agent_unit_proof(Path::new("/"), 0, systemctl).unwrap(),
@@ -1777,7 +1821,8 @@ fn real_service_manager_rows() {
     assert!(matches!(refused, Err(Refused::Running)), "{refused:?}");
     left_alone();
     assert!(fs::symlink_metadata(wants).is_ok());
-    run(&["stop", "infraternal-agent.service"]);
+    // Its step, as printed.
+    as_person(&stop);
     let done = set_aside(Path::new("/"), 0, systemctl, true)
         .unwrap()
         .unwrap();
@@ -1788,4 +1833,34 @@ fn real_service_manager_rows() {
     assert!(done.retired.join("agent").exists());
     assert!(fs::symlink_metadata(unit).is_err());
     assert!(fs::symlink_metadata(wants).is_err());
+}
+
+/// VM rows for the program `up` asks sudo to run (orch on r13, Astra #901 r16 P1-2), run by
+/// a person (not root) from the copy of this test binary under test: `UP_PROGRAM_ROW=refused`
+/// expects it refused (the script then checks the printed way out and follows it as
+/// printed), `UP_PROGRAM_ROW=run` expects it accepted. The device's own root is root, and
+/// the person is this process's account, so a file the person owns, where the install script
+/// or the printed `sudo mv` leaves it, is checked as it really is.
+#[test]
+#[ignore = "lane VM only, run by a person through vm-row"]
+fn real_program_rows() {
+    let Ok(expected) = std::env::var("UP_PROGRAM_ROW") else {
+        return;
+    };
+    assert!(!nix::unistd::geteuid().is_root(), "run as a person");
+    super::TEST_EXECUTABLE.set(None);
+    let mut machine = machine_at(Path::new("/"), false);
+    machine.owner = 0;
+    let program = fs::read_link("/proc/self/exe").unwrap();
+    let outcome = super::trusted_image(&machine, &program, nix::unistd::getuid().as_raw());
+    match expected.as_str() {
+        "run" => assert_eq!(outcome, Ok(()), "{}", program.display()),
+        "refused" => assert_eq!(
+            outcome,
+            Err(Failure::Refused(JoinRefusalReason::LocalExecutable)),
+            "{}",
+            program.display()
+        ),
+        other => panic!("UP_PROGRAM_ROW={other}"),
+    }
 }
