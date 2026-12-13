@@ -2313,6 +2313,23 @@ fn installed_start_over_steps(address: &str) -> String {
     )
 }
 
+/// The way out the install's preflight prints when it finds a finished install it wasn't
+/// asked to replace (#801 L1): the same list as [`installed_start_over_steps`] up to the
+/// uninstall through the fresh copy, then [`fresh_copy_run`] instead of the join. The
+/// preflight doesn't know the server's address, so the last command prints the fresh copy's
+/// path, to run `up` with the same options. Nothing in the list names `infraternal` on
+/// `PATH`, which the uninstall removes.
+#[cfg(target_os = "linux")]
+pub(in crate::up) fn installed_preflight_steps() -> String {
+    let mut commands = Vec::from(FRESH_COPY_COMMANDS.map(str::to_owned));
+    commands.push(r#"sudo "$fresh/infraternal" uninstall --system"#.to_owned());
+    commands.push(fresh_copy_run(false).to_owned());
+    format!(
+        "This device already has a finished infraternal up install, so up changed nothing. To join it again as a new device, run these commands. They get a fresh copy, which the installer checks, in a new folder only you can open, then uninstall this install with that copy. They stop at the first one that fails, and the last one says what to run:\n{}",
+        chained(&commands)
+    )
+}
+
 /// The commands `up` prints to standard error above the result for `failure` at `server`:
 /// [`installed_start_over_steps`] when an installed device asked to start over and the
 /// server's address can stand in a command ([`command_address`]). `None` for every other

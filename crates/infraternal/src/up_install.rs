@@ -490,9 +490,9 @@ fn check_preflight(
     recovery: &journal::Snapshot,
 ) -> io::Result<()> {
     if recovery.committed {
-        return Err(refused(
-            "This host already has a finished infraternal up install. To join again, run infraternal uninstall --system, then run infraternal up. Nothing was changed.",
-        ));
+        // The way out runs a fresh copy by its path: the uninstall removes the `infraternal`
+        // on `PATH`, so "uninstall, then up" could not be followed (#801 L1).
+        return Err(refused(super::installed_preflight_steps()));
     }
     validate_recovery(root, recovery)?;
     // An install `up` didn't make stops everything here, with the exact commands that move

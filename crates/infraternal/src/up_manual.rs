@@ -1054,6 +1054,59 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// The install's preflight on a finished install (#801 L1) refuses with a way out that
+    /// works pasted whole, with the shell finding each program as it would on the device:
+    /// the fresh copy's uninstall removes the install's `infraternal` on `PATH`, and the last
+    /// command prints the fresh copy's path, which is still there to run. The text says
+    /// "device", never "host" (D469).
+    #[test]
+    fn a_finished_install_is_refused_with_a_way_out_that_runs_after_the_uninstall() {
+        let root = scratch();
+        super::super::uninstall::tests::installed(&root, owner(), uuid::Uuid::new_v4());
+        let text = match super::super::preflight(&root, owner()) {
+            Ok(_) => panic!("a finished install was accepted"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            text.starts_with("This device already has a finished infraternal up install"),
+            "{text}"
+        );
+        assert!(!text.contains("host"), "{text}");
+        let home = root.join("home");
+        fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+        folders(&root, "tools");
+        let runs = root.join("runs");
+        let installed = root.join("tools/infraternal");
+        let program = |name: &str| {
+            format!(
+                "#!/bin/sh\nprintf '{name} %s\\n' \"$*\" >> '{}'\n[ \"$1\" = uninstall ] && rm -f '{}'\nexit 0\n",
+                runs.display(),
+                installed.display()
+            )
+        };
+        fs::write(&installed, program("installed")).unwrap();
+        fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+        let (ok, printed) = paste(&root, &home, &text, &serving_copy(&program("fresh")));
+        assert!(ok, "{text}");
+        assert_eq!(
+            fs::read_to_string(&runs).unwrap(),
+            "fresh uninstall --system\n",
+            "{text}"
+        );
+        assert!(fs::symlink_metadata(&installed).is_err(), "{text}");
+        let copy = home.join(printed_folder(&printed)).join("infraternal");
+        let output = std::process::Command::new(&copy)
+            .args(["up", "https://infra.example.org"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            fs::read_to_string(&runs).unwrap(),
+            "fresh uninstall --system\nfresh up https://infra.example.org\n"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// Nothing foreign, nothing printed; a server's entries are never named.
     #[test]
     fn a_server_alone_needs_no_steps() {
