@@ -590,7 +590,7 @@ async fn starting_over_gives_a_new_installation_and_keys() {
 }
 
 /// [`recover_settle::recover_with`] over the test enrolment.
-#[cfg(feature = "plugin-mesh")]
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
 fn recovered(join: &Path, agent: &Path, install: InstallState) -> io::Result<Recovered> {
     super::recover_settle::recover_with(join, agent, install, test_enrolment)
 }
@@ -602,7 +602,7 @@ fn marked(join: &Path) -> bool {
 
 /// Power lost after the settle pinned and bound the key, before the move into the agent's
 /// folder: the next `up` takes the pin and the binding back, and offers the same keys.
-#[cfg(feature = "plugin-mesh")]
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
 #[tokio::test]
 async fn an_install_cut_off_before_the_move_recovers_the_same_keys() {
     let root = Scratch::new();
@@ -625,7 +625,7 @@ async fn an_install_cut_off_before_the_move_recovers_the_same_keys() {
 /// installer committed (#901): the device is not taken for a joined one. The
 /// identity comes back from the agent's folder, unpinned and unbound, so the installer's
 /// rollback cannot take it and the next approval is anchor-only with the same keys.
-#[cfg(feature = "plugin-mesh")]
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
 #[tokio::test]
 async fn an_install_cut_off_after_the_move_recovers_the_same_keys() {
     let root = Scratch::new();
@@ -650,7 +650,7 @@ async fn an_install_cut_off_after_the_move_recovers_the_same_keys() {
 /// Power lost after the service first started, before the commit. A start that only wrote
 /// mesh files recovers with the same keys; one that made a link cannot keep its key, so the
 /// identity comes back and the device starts over, as after a failed start.
-#[cfg(feature = "plugin-mesh")]
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
 #[tokio::test]
 async fn an_install_cut_off_after_the_first_start_recovers_or_starts_over() {
     for made_link in [false, true] {
@@ -701,7 +701,7 @@ async fn an_install_cut_off_after_the_first_start_recovers_or_starts_over() {
 
 /// Power lost after the installer committed, before the marker went: the device is
 /// installed, the leftover pending folder goes, and the settled identity stays where it is.
-#[cfg(feature = "plugin-mesh")]
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
 #[tokio::test]
 async fn a_committed_install_only_loses_its_leftover_marker() {
     let root = Scratch::new();
@@ -1995,7 +1995,7 @@ async fn a_failed_undo_holds_the_installer_while_the_identity_is_in_the_agent_fo
 /// remove the folder), the identity with it: the marker stays, and the next run is told to
 /// start over, never offered fresh keys while the record is live. Only `--start-over` clears
 /// it. This is the failed undo, not [`Undone::StartOver`].
-#[cfg(feature = "plugin-mesh")]
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
 #[tokio::test]
 async fn a_failed_undo_makes_the_next_run_start_over() {
     let root = Scratch::new();
@@ -2105,7 +2105,7 @@ async fn the_service_is_stopped_before_the_undo_moves_anything() {
 /// An undo that moved the identity back and failed before it took the pin back: the next run
 /// finishes the undo (taking back the pin again harms nothing) and offers the same keys, and a
 /// run after that finds nothing to do.
-#[cfg(feature = "plugin-mesh")]
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
 #[tokio::test]
 async fn an_undo_cut_off_after_the_move_back_is_finished_next_time() {
     let root = Scratch::new();
@@ -2143,7 +2143,7 @@ async fn an_undo_cut_off_after_the_move_back_is_finished_next_time() {
 /// recovery moves nothing by itself and the fresh path is not taken; once the folder is set
 /// aside into the pending join, the join starts over and the retired folder is kept. When the
 /// identity is not this settle's, the folder is someone else's: an error that moves nothing.
-#[cfg(feature = "plugin-mesh")]
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
 #[tokio::test]
 async fn an_identity_in_an_unrecorded_agent_folder_is_retired_only_when_it_is_ours() {
     let root = Scratch::new();
@@ -2206,7 +2206,7 @@ async fn a_marker_is_rebuilt_from_the_identity_alone() {
 
 /// An identity in both folders: nothing can tell which one joined, so nothing changes and the
 /// error names both folders. An identity whose keys are not the marker's is never taken back.
-#[cfg(feature = "plugin-mesh")]
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
 #[tokio::test]
 async fn an_identity_in_both_folders_or_with_other_keys_is_not_taken_back() {
     let root = Scratch::new();
@@ -2233,6 +2233,7 @@ async fn an_identity_in_both_folders_or_with_other_keys_is_not_taken_back() {
 }
 
 /// Without a marker there is nothing to recover, whatever the install's state.
+#[cfg(target_os = "linux")]
 #[test]
 fn no_marker_means_nothing_to_recover() {
     let root = Scratch::new();
@@ -2356,6 +2357,368 @@ async fn a_macs_failed_start_keeps_its_key_and_starts_over_only_on_request() {
     let fresh = fresh_holder(&join, "build-01".to_owned(), true).unwrap();
     assert_ne!(fresh.offer().installation_id, offer.installation_id);
     assert_ne!(fresh.offer().wireguard_key, offer.wireguard_key);
+}
+
+/// [`recover_settle::recover_mac`] over the test's own state folder: the install as
+/// `install`, its journal's offer `journal_offer`, and the number of times it asked for the
+/// unfinished install's leftovers to be removed.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+fn recovered_mac(
+    root: &Path,
+    join: &Path,
+    agent: &Path,
+    install: InstallState,
+    journal_offer: Option<[u8; 32]>,
+) -> (io::Result<Recovered>, usize) {
+    let mut removals = 0;
+    let result = super::recover_settle::recover_mac(
+        join,
+        agent,
+        &mac_mesh_state(root),
+        install,
+        journal_offer,
+        &mut || {
+            removals += 1;
+            Ok(())
+        },
+    );
+    (result, removals)
+}
+
+/// Whether the Mac node's state folder of the test install holds a key.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+fn key_in_state(root: &Path) -> bool {
+    std::fs::symlink_metadata(mac_mesh_state(root).join(MAC_KEY_FILE)).is_ok()
+}
+
+/// A Mac cut off after the settle pinned and moved the key into the node's state folder,
+/// before the identity moved: the key comes back first, the pin is taken back, the half
+/// install is removed, and the next offer has the same keys.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+#[tokio::test]
+async fn a_macs_install_cut_off_before_the_move_recovers_the_same_keys() {
+    let root = Scratch::new();
+    let (join, offer, settle, agent) = settled_join(&root).await;
+    settle.mark().unwrap();
+    host_roster::pin_link_join(&settle.join, &settle.accepted).unwrap();
+    settle.bind_mesh_key(&agent).unwrap();
+    assert!(key_in_state(&root.0));
+    let (outcome, removals) = recovered_mac(
+        &root.0,
+        &join,
+        &agent,
+        InstallState::Unfinished,
+        Some(settle.offer),
+    );
+    assert_eq!(outcome.unwrap(), Recovered::Fresh);
+    assert_eq!(removals, 1, "the half install was not removed");
+    assert!(!marked(&join));
+    assert!(!host_roster::holds_anchor(&settle.join).unwrap());
+    assert!(mesh_key_back_in_join(&root.0, &join));
+    let again = fresh_holder(&join, "build-01".to_owned(), false).unwrap();
+    assert_eq!(again.offer(), &offer);
+}
+
+/// A Mac cut off after the move into the agent's folder (Astra #901 r7 F1): the key comes
+/// back beside the identity, the identity back to the pending join, and the half install is
+/// removed once both are safe; a second run finds nothing to do.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+#[tokio::test]
+async fn a_macs_install_cut_off_after_the_move_recovers_the_same_keys() {
+    let root = Scratch::new();
+    let (join, offer, settle, agent) = settled_join(&root).await;
+    settle.apply(&agent).unwrap();
+    let (outcome, removals) = recovered_mac(
+        &root.0,
+        &join,
+        &agent,
+        InstallState::Unfinished,
+        Some(settle.offer),
+    );
+    assert_eq!(outcome.unwrap(), Recovered::Fresh);
+    assert_eq!(removals, 1);
+    assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_err());
+    assert!(!marked(&join));
+    assert!(!host_roster::holds_anchor(&settle.join).unwrap());
+    assert!(mesh_key_back_in_join(&root.0, &join));
+    let again = fresh_holder(&join, "build-01".to_owned(), false).unwrap();
+    assert_eq!(again.offer(), &offer);
+    let (outcome, removals) = recovered_mac(
+        &root.0,
+        &join,
+        &agent,
+        InstallState::Unfinished,
+        Some(settle.offer),
+    );
+    assert_eq!(outcome.unwrap(), Recovered::Nothing);
+    assert_eq!(removals, 0);
+}
+
+/// A Mac cut off after the first start, before the commit: what the start wrote stays in the
+/// state folder for the leftover removal, the key comes back, and the keys are kept (a Mac's
+/// utun closed with the start, so it never has to start over).
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+#[tokio::test]
+async fn a_macs_install_cut_off_after_the_first_start_recovers_the_same_keys() {
+    let root = Scratch::new();
+    let (join, offer, settle, agent) = settled_join(&root).await;
+    settle.apply(&agent).unwrap();
+    let state = mac_mesh_state(&root.0);
+    std::fs::write(state.join("mesh-public.json"), b"{}").unwrap();
+    let (outcome, removals) = recovered_mac(
+        &root.0,
+        &join,
+        &agent,
+        InstallState::Unfinished,
+        Some(settle.offer),
+    );
+    assert_eq!(outcome.unwrap(), Recovered::Fresh);
+    assert_eq!(removals, 1);
+    assert!(mesh_key_back_in_join(&root.0, &join));
+    assert!(state.join("mesh-public.json").exists());
+    let again = fresh_holder(&join, "build-01".to_owned(), false).unwrap();
+    assert_eq!(again.offer(), &offer);
+}
+
+/// A Mac cut off after the commit: the device is installed; only the pending folder goes, and
+/// the key stays where the running node keeps it.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+#[tokio::test]
+async fn a_macs_committed_install_only_loses_its_leftover_marker() {
+    let root = Scratch::new();
+    let (join, _, settle, agent) = settled_join(&root).await;
+    settle.apply(&agent).unwrap();
+    let (outcome, removals) = recovered_mac(
+        &root.0,
+        &join,
+        &agent,
+        InstallState::Committed,
+        Some(settle.offer),
+    );
+    assert_eq!(outcome.unwrap(), Recovered::Installed);
+    assert_eq!(removals, 0);
+    assert!(std::fs::symlink_metadata(&join).is_err());
+    assert!(key_in_state(&root.0));
+    let settled = IdentityHome {
+        data: agent.clone(),
+        installation: settle.installation(),
+    };
+    assert!(host_roster::holds_anchor(&settled).unwrap());
+}
+
+/// A Mac's undo that failed before it moved anything (F2), after which the rollback removed
+/// the agent's and the state folder: the marker stays and the next run must start over.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+#[tokio::test]
+async fn a_macs_failed_undo_makes_the_next_run_start_over() {
+    let root = Scratch::new();
+    let (join, offer, settle, agent) = settled_join(&root).await;
+    let settle = settle.failing_undo_at(UndoStep::Reset);
+    let result = activate_settled(Some(&settle), &agent, || {
+        Err(io::Error::other("the service did not start"))
+    });
+    assert_eq!(result.unwrap_err().to_string(), "the service did not start");
+    assert!(marked(&join));
+    std::fs::remove_dir_all(&agent).unwrap();
+    std::fs::remove_dir_all(mac_mesh_state(&root.0)).unwrap();
+    let (outcome, removals) = recovered_mac(&root.0, &join, &agent, InstallState::Absent, None);
+    assert_eq!(outcome.unwrap(), Recovered::StartOver);
+    assert_eq!(removals, 0);
+    assert!(marked(&join), "the refusal must repeat until --start-over");
+    assert!(fresh_holder(&join, "build-01".to_owned(), false).is_err());
+    let fresh = fresh_holder(&join, "build-01".to_owned(), true).unwrap();
+    assert_ne!(fresh.offer().installation_id, offer.installation_id);
+}
+
+/// A Mac's undo that brought the identity and the key back and failed before the unpin: the
+/// next run finishes it, twice over harmlessly, with the same keys.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+#[tokio::test]
+async fn a_macs_undo_cut_off_after_the_move_back_is_finished_next_time() {
+    let root = Scratch::new();
+    let (join, offer, settle, agent) = settled_join(&root).await;
+    let settle = settle.failing_undo_at(UndoStep::Unpin);
+    activate_settled(Some(&settle), &agent, || {
+        Err(io::Error::other("the service did not start"))
+    })
+    .unwrap_err();
+    assert!(marked(&join));
+    assert!(host_roster::holds_anchor(&settle.join).unwrap());
+    assert!(mesh_key_back_in_join(&root.0, &join));
+    std::fs::remove_dir_all(&agent).unwrap();
+    for _ in 0..2 {
+        host_roster::pin_link_join(&settle.join, &settle.accepted).ok();
+        std::fs::write(join.join(SETTLING), settle.offer).unwrap();
+        let (outcome, _) = recovered_mac(&root.0, &join, &agent, InstallState::Absent, None);
+        assert_eq!(outcome.unwrap(), Recovered::Fresh);
+    }
+    assert!(!marked(&join));
+    assert!(!host_roster::holds_anchor(&settle.join).unwrap());
+    let again = fresh_holder(&join, "build-01".to_owned(), false).unwrap();
+    assert_eq!(again.offer(), &offer);
+}
+
+/// A Mac marker beside an agent folder no unfinished install owns: the key goes back beside
+/// the identity, which is not recovered from there; the device starts over.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+#[tokio::test]
+async fn a_macs_identity_in_an_unrecorded_agent_folder_starts_over() {
+    let root = Scratch::new();
+    let (join, _, settle, agent) = settled_join(&root).await;
+    settle.apply(&agent).unwrap();
+    let (outcome, removals) = recovered_mac(&root.0, &join, &agent, InstallState::Absent, None);
+    assert_eq!(outcome.unwrap(), Recovered::StartOver);
+    assert_eq!(removals, 0);
+    assert!(marked(&join));
+    assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_ok());
+    assert!(!key_in_state(&root.0));
+    assert!(
+        agent
+            .join(IDENTITY_FOLDER)
+            .join(MESH_FOLDER)
+            .join(MAC_KEY_FILE)
+            .exists()
+    );
+    assert!(fresh_holder(&join, "build-01".to_owned(), false).is_err());
+}
+
+/// An identity in both folders changes nothing, the key included; an identity whose keys are
+/// not the marker's is never taken back, and nothing is removed for it.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+#[tokio::test]
+async fn a_macs_identity_in_both_folders_or_with_other_keys_is_not_taken_back() {
+    let root = Scratch::new();
+    let (join, _, settle, agent) = settled_join(&root).await;
+    settle.apply(&agent).unwrap();
+    std::fs::create_dir(join.join(IDENTITY_FOLDER)).unwrap();
+    let (outcome, removals) = recovered_mac(
+        &root.0,
+        &join,
+        &agent,
+        InstallState::Unfinished,
+        Some(settle.offer),
+    );
+    let text = outcome.unwrap_err().to_string();
+    assert!(text.contains(&agent.display().to_string()), "{text}");
+    assert!(text.contains(&join.display().to_string()), "{text}");
+    assert_eq!(removals, 0);
+    assert!(marked(&join));
+    assert!(key_in_state(&root.0), "the key moved");
+
+    std::fs::remove_dir(join.join(IDENTITY_FOLDER)).unwrap();
+    std::fs::write(join.join(SETTLING), [7; 32]).unwrap();
+    let (outcome, removals) = recovered_mac(
+        &root.0,
+        &join,
+        &agent,
+        InstallState::Unfinished,
+        Some([7; 32]),
+    );
+    assert_eq!(outcome.unwrap(), Recovered::StartOver);
+    assert_eq!(
+        removals, 0,
+        "a half install was removed for keys that are not the marker's"
+    );
+    assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_ok());
+}
+
+/// A journal of another join, or none beside an unfinished install's marker, changes nothing.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+#[tokio::test]
+async fn a_macs_journal_of_another_join_changes_nothing() {
+    let root = Scratch::new();
+    let (join, _, settle, agent) = settled_join(&root).await;
+    settle.apply(&agent).unwrap();
+    for journal_offer in [Some([9; 32]), None] {
+        let (outcome, removals) = recovered_mac(
+            &root.0,
+            &join,
+            &agent,
+            InstallState::Unfinished,
+            journal_offer,
+        );
+        assert!(outcome.is_err());
+        assert_eq!(removals, 0);
+        assert!(marked(&join));
+        assert!(key_in_state(&root.0));
+        assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_ok());
+    }
+}
+
+/// The key can't go back (the identity's mesh folder already holds one): nothing is removed
+/// and the marker stays.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+#[tokio::test]
+async fn a_macs_key_that_cant_go_back_removes_nothing() {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let root = Scratch::new();
+    let (join, _, settle, agent) = settled_join(&root).await;
+    settle.apply(&agent).unwrap();
+    let mesh = agent.join(IDENTITY_FOLDER).join(MESH_FOLDER);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&mesh)
+        .unwrap();
+    std::fs::write(mesh.join(MAC_KEY_FILE), [1; 32]).unwrap();
+    std::fs::set_permissions(
+        mesh.join(MAC_KEY_FILE),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let (outcome, removals) = recovered_mac(
+        &root.0,
+        &join,
+        &agent,
+        InstallState::Unfinished,
+        Some(settle.offer),
+    );
+    assert!(outcome.is_err());
+    assert_eq!(removals, 0);
+    assert!(marked(&join));
+    assert!(key_in_state(&root.0));
+}
+
+/// Without a marker there is nothing to recover on a Mac either, and nothing is removed.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+#[test]
+fn a_mac_without_a_marker_has_nothing_to_recover() {
+    let root = Scratch::new();
+    let join = root.0.join("join");
+    let agent = agent_folder(&root.0);
+    for install in [
+        InstallState::Absent,
+        InstallState::Unfinished,
+        InstallState::Committed,
+    ] {
+        let (outcome, removals) = recovered_mac(&root.0, &join, &agent, install, None);
+        assert_eq!(outcome.unwrap(), Recovered::Nothing);
+        assert_eq!(removals, 0);
+    }
+}
+
+/// Until a Mac's install commits, its pending join holds the settle marker and the install
+/// journal, nothing else, and finishing removes both.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+#[tokio::test]
+async fn a_macs_pending_join_holds_only_the_marker_and_journal_until_finish() {
+    let root = Scratch::new();
+    let (join, _, settle, agent) = settled_join(&root).await;
+    let _journal = mac_install::Writer::begin(&join, settle.offer, &[]).unwrap();
+    settle.apply(&agent).unwrap();
+    let mut left: Vec<_> = std::fs::read_dir(&join)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        vec![
+            std::ffi::OsString::from(mac_install::JOURNAL),
+            std::ffi::OsString::from(SETTLING),
+        ]
+    );
+    settle.finish().unwrap();
+    assert!(std::fs::symlink_metadata(&join).is_err());
 }
 
 /// Starting over on a device with no pending join changes nothing and joins fresh.

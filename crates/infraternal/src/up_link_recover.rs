@@ -5,7 +5,7 @@
 //! join folder before it pins, and only a committed install ([`Settle::finish`](super::Settle::finish))
 //! or a complete undo removes it. So a marker on disk means a settle stopped part-way: power
 //! was lost between the move into the agent's folder and the installer's commit, or the undo
-//! after a failed first start could not finish. The root helper calls [`recover`] before it
+//! after a failed first start could not finish. The root helper calls `recover` (`recover_mac` on a Mac) before it
 //! decides anything else (an installed device's re-join, a fresh join, `--start-over`), so a
 //! half-finished install is never taken for a joined device, and fresh keys are never made
 //! while the approved record may be live.
@@ -39,6 +39,12 @@
 //! - **An identity in both places.** Nothing can tell which is the device's: `up` stops and
 //!   names both folders, and changes nothing.
 //!
+//! On a Mac (`recover_mac`, #876) the same cases hold, with two differences. The node keeps
+//! its key in its state folder, not beside the identity, so the key goes back first: the
+//! offer's digest can only be checked with it. And the installer's rollback lives in memory,
+//! so an unfinished install's leftovers are removed here, from the install journal
+//! (`up_link_helper::mac_install`), after everything else is back and before the marker goes.
+//!
 //! The tests are with the helper's (`up_link_helper_tests.rs`), whose fixtures make real
 //! settles.
 
@@ -61,7 +67,7 @@ pub(crate) enum InstallState {
     Committed,
 }
 
-/// What [`recover`] left, for the helper's next decision.
+/// What `recover` or `recover_mac` left, for the helper's next decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Recovered {
     /// No marker: nothing to recover.
@@ -78,7 +84,7 @@ pub(crate) enum Recovered {
     Orphaned,
 }
 
-/// The error [`recover`] gives for an agent folder that holds an identity this settle did not
+/// The error `recover` gives for an agent folder that holds an identity this settle did not
 /// make, with no install records (#901): someone else's folder, which may hold
 /// Secrets. Nothing is moved, and the marker stays.
 #[derive(Debug)]
@@ -92,7 +98,7 @@ impl std::fmt::Display for ForeignAgentFolder {
 
 impl std::error::Error for ForeignAgentFolder {}
 
-/// Whether `error` is [`recover`]'s [`ForeignAgentFolder`].
+/// Whether `error` is `recover`'s [`ForeignAgentFolder`].
 pub(crate) fn foreign_agent_folder(error: &io::Error) -> bool {
     error
         .get_ref()
@@ -106,6 +112,7 @@ pub(crate) fn foreign_agent_folder(error: &io::Error) -> bool {
 /// An identity in both folders (the error names them), a pending folder that breaks a rule,
 /// an agent folder in the identity on another device (checked before anything changes), or a
 /// filesystem error. The marker then stays for the next run.
+#[cfg(target_os = "linux")]
 pub(crate) fn recover(join: &Path, agent: &Path, install: InstallState) -> io::Result<Recovered> {
     recover_with(
         join,
@@ -116,8 +123,9 @@ pub(crate) fn recover(join: &Path, agent: &Path, install: InstallState) -> io::R
     )
 }
 
-/// [`recover`] reading the install's mesh enrolment through `enrolment` (tests pass their
+/// `recover` reading the install's mesh enrolment through `enrolment` (tests pass their
 /// own).
+#[cfg(target_os = "linux")]
 pub(super) fn recover_with(
     join: &Path,
     agent: &Path,
@@ -167,14 +175,7 @@ pub(super) fn recover_with(
         return Ok(Recovered::StartOver);
     };
     match (in_agent, in_join) {
-        (true, true) => Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!(
-                "this device's identity is in both {} and {}, so up can't tell which one joined. Nothing was changed; report this before you run infraternal up again",
-                agent.display(),
-                join.display()
-            ),
-        )),
+        (true, true) => Err(in_both(agent, join)),
         (true, false) if install == InstallState::Unfinished => take_back(
             agent,
             join,
@@ -246,6 +247,167 @@ pub(crate) fn proven_settle_marker(join: &Path, agent: &Path) -> io::Result<Mark
         Ok(Some(id)) => MarkerProof::Proven(id),
         Ok(None) | Err(_) => MarkerProof::Unproven,
     })
+}
+
+/// The refusal for an identity in both the agent's folder and the pending join.
+fn in_both(agent: &Path, join: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "this device's identity is in both {} and {}, so up can't tell which one joined. Nothing was changed; report this before you run infraternal up again",
+            agent.display(),
+            join.display()
+        ),
+    )
+}
+
+/// `recover` on a Mac (#876): the settle in the pending join `join`, the agent's folder
+/// `agent`, the node's state folder `state` (where a settle moved the join's key), the install
+/// in `install` as its journal says, that journal's offer digest `journal_offer`, and
+/// `remove_half_install`, which removes the unfinished install's leftovers and its journal.
+///
+/// The order, agreed with the orchestrator and JL1-UP on #876 and #801: the key goes back
+/// beside the identity, wherever that is, before anything else, so the offer's digest is
+/// checked with the key it names; then the identity goes back and the pin is taken back; only
+/// then, for an unfinished install, are its leftovers removed; the marker goes last. A step
+/// that fails stops there and keeps the marker, and a rerun picks up where it stopped.
+///
+/// An identity in an agent folder that no unfinished install records is judged before
+/// anything moves (Astra #901 r12 P2-5), with the key read where it is
+/// ([`mac_identity_digest`]): this settle's own is [`Recovered::Orphaned`], anything else is
+/// [`ForeignAgentFolder`], and the key stays where it was in both cases.
+///
+/// # Errors
+/// An identity in both folders, a foreign agent folder, a marker `up` did not write, a journal
+/// of another join, a key that can't go back, a leftover that fails its checks, or a
+/// filesystem error. The marker then stays.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+pub(crate) fn recover_mac(
+    join: &Path,
+    agent: &Path,
+    state: &Path,
+    install: InstallState,
+    journal_offer: Option<[u8; 32]>,
+    remove_half_install: &mut dyn FnMut() -> io::Result<()>,
+) -> io::Result<Recovered> {
+    let marker = join.join(SETTLING);
+    if !present(&marker)? {
+        return Ok(Recovered::Nothing);
+    }
+    open_join_folder(join)?;
+    if install == InstallState::Committed {
+        // A committed journal goes first, the marker last; an unfinished or unreadable
+        // journal and anything else in the pending join stay, as on Linux (#801 L1).
+        if let Ok(Some(journal)) = super::mac_install::read(join, nix::unistd::geteuid().as_raw())
+            && journal.committed()
+        {
+            super::mac_install::remove(join)?;
+        }
+        // Beside a committed install the marker is that install's leftover; it goes only as
+        // the file read here ([`clear_pending_join`]).
+        let (_, file) = marker_file(&marker)?;
+        clear_pending_join(join, MarkerProof::Proven(file))?;
+        return Ok(Recovered::Installed);
+    }
+    let marked = read_marker(&marker)?;
+    if install == InstallState::Unfinished
+        && let Some(settled) = marked
+        && journal_offer != Some(settled)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the install journal in {} belongs to another join, so up changed nothing. This device can't finish joining until it's looked at",
+                join.display()
+            ),
+        ));
+    }
+    let in_agent = present(&agent.join(IDENTITY_FOLDER))?;
+    let in_join = present(&join.join(IDENTITY_FOLDER))?;
+    if in_agent && !in_join && install != InstallState::Unfinished {
+        return match marked {
+            Some(settled) if mac_identity_digest(agent, state)? == Some(settled) => {
+                Ok(Recovered::Orphaned)
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                ForeignAgentFolder,
+            )),
+        };
+    }
+    let Some(settled) = marked else {
+        return Ok(Recovered::StartOver);
+    };
+    let data = match (in_agent, in_join) {
+        (true, true) => return Err(in_both(agent, join)),
+        (true, false) => agent,
+        (false, true) => join,
+        (false, false) => return Ok(Recovered::StartOver),
+    };
+    // The key first: the offer names it, and it is read from beside the identity.
+    if infraternal_plugin_mesh::macos_key::public_key(state)?.is_some() {
+        infraternal_plugin_mesh::macos_key::return_join_key(
+            state,
+            &data.join(IDENTITY_FOLDER).join(super::MESH_FOLDER),
+        )?;
+    }
+    let Some((installation, offer)) = settled_offer(data)? else {
+        return Ok(Recovered::StartOver);
+    };
+    if super::settle_digest(&offer) != settled {
+        return Ok(Recovered::StartOver);
+    }
+    if data != join {
+        std::fs::rename(data.join(IDENTITY_FOLDER), join.join(IDENTITY_FOLDER))?;
+        std::fs::File::open(join)?.sync_all()?;
+    }
+    host_roster::unpin_link_join(&IdentityHome {
+        data: join.to_owned(),
+        installation,
+    })?;
+    if install == InstallState::Unfinished {
+        remove_half_install()?;
+    }
+    unmark(join)?;
+    Ok(Recovered::Fresh)
+}
+
+/// The settle digest of the identity in the agent's folder `agent` on a Mac, with the
+/// `WireGuard` key taken from the node's state folder `state` when it is not beside the
+/// identity (a settle moved it there), so this settle's own identity is recognized without
+/// moving anything. `None` when `agent` holds no identity an offer can be made from.
+///
+/// # Errors
+/// As [`settled_offer`], or the state folder's key can't be read.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+fn mac_identity_digest(agent: &Path, state: &Path) -> io::Result<Option<[u8; 32]>> {
+    let Some((_, mut offer)) = settled_offer(agent)? else {
+        return Ok(None);
+    };
+    if offer.wireguard_key.is_none() {
+        offer.wireguard_key =
+            infraternal_plugin_mesh::macos_key::public_key(state)?.map(|key| key.0);
+    }
+    Ok(Some(super::settle_digest(&offer)))
+}
+
+/// `up --start-over` on a Mac's [`Recovered::Orphaned`]: the key a settle moved into the
+/// node's state folder `state` goes back beside the identity in `agent` first, then the whole
+/// agent folder is retired into the pending join `join` ([`retire_agent_folder`]), so the
+/// approved keys are kept together and nothing is deleted. The caller holds the pending
+/// join's lock and the lifecycle lock.
+///
+/// # Errors
+/// The key can't go back, or [`retire_agent_folder`]'s; the agent folder then stays.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+pub(crate) fn retire_mac_agent_folder(join: &Path, agent: &Path, state: &Path) -> io::Result<()> {
+    if infraternal_plugin_mesh::macos_key::public_key(state)?.is_some() {
+        infraternal_plugin_mesh::macos_key::return_join_key(
+            state,
+            &agent.join(IDENTITY_FOLDER).join(super::MESH_FOLDER),
+        )?;
+    }
+    retire_agent_folder(join, agent)
 }
 
 /// The offer digest a marker holds, or `None` when its contents are not one digest.
@@ -441,6 +603,7 @@ pub(super) fn fail_offer_reads(fail: bool) {
 ///
 /// # Errors
 /// As [`settled_offer`].
+#[cfg(target_os = "linux")]
 fn identity_digest(data: &Path) -> io::Result<Option<[u8; 32]>> {
     Ok(settled_offer(data)?.map(|(_, offer)| super::settle_digest(&offer)))
 }
@@ -449,6 +612,7 @@ fn identity_digest(data: &Path) -> io::Result<Option<[u8; 32]>> {
 /// join `join`. With `reset` (an unfinished install: its agent folder and the enrolment
 /// reader), the mesh folder is reset to its key first, as the undo does; without it the undo
 /// already did that, and the mesh folder must be ready for the next offer as it is.
+#[cfg(target_os = "linux")]
 fn take_back(
     data: &Path,
     join: &Path,
@@ -481,7 +645,7 @@ fn take_back(
 /// `Node::reset_to_fresh_key` against the install's enrolment and the key the matched offer
 /// names; without it, `Node::check_join_folder`. A link the failed start made means
 /// [`Recovered::StartOver`], and the identity still moves back, as in the undo.
-#[cfg(feature = "plugin-mesh")]
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
 fn mesh_back(
     data: &Path,
     named: Option<[u8; 32]>,

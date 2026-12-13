@@ -43,8 +43,10 @@ use zeroize::Zeroizing;
 #[cfg(target_os = "linux")]
 use super::install::manual::Rerun;
 use super::{Failure, JoinRefusalReason, LinkFlags, Machine, SERVICE_DATA, SERVICE_NAME};
+#[cfg(target_os = "linux")]
+use crate::up_link_helper::recover;
 use crate::up_link_helper::{
-    self as pipe, InstallState, JOIN_DATA, Recovered, SETTLING, Served, Started, recover, serve,
+    self as pipe, InstallState, JOIN_DATA, Recovered, SETTLING, Served, Started, serve,
     write_started,
 };
 use crate::up_link_wait::{LinkServer, WireFailure};
@@ -194,6 +196,77 @@ impl LinkServer for HttpLinkServer<'_> {
         }
         serde_json::from_slice(&body).map_err(|_| WireFailure::Transient)
     }
+}
+
+/// A Mac's settle recovery before the join link starts (#876, #801 L1): under the lifecycle
+/// lock, with the job an unfinished install left loaded stopped first
+/// (`macos::hold_for_recovery`), the settle is reconciled (`up_link_helper::recover_mac`), and
+/// that install's leftovers are removed with its journal. A Mac's paths are fixed: it has no
+/// scratch root. The caller holds the pending join's lock, taken before the lifecycle lock.
+///
+/// With neither a marker nor a journal, nothing is held or read again. Without a marker, a
+/// journal means a settle that never began or an undo that finished: the keys are in the
+/// pending join, and only the install's leftovers remain to remove. A committed journal there
+/// is what a finished join left; only the journal goes. With `start_over`, a device that must
+/// start over also loses what the unfinished install kept of its approved keys, as its
+/// pending join does, and this join's own orphaned agent folder is retired whole
+/// (`up_link_helper::retire_mac_agent_folder`). Returns what was recovered and what the
+/// journal said about the install.
+///
+/// # Errors
+/// `ForeignAgentFolder` for an agent folder this join did not make; [`Failure::LocalState`]
+/// for what the hold, the recovery or a removal refused. The marker and the journal then stay.
+#[cfg(target_os = "macos")]
+fn recover_mac_join(start_over: bool) -> Result<(Recovered, InstallState), Failure> {
+    let local = |error: io::Error| {
+        eprintln!("infraternal up: {error}");
+        Failure::LocalState
+    };
+    let join = Path::new(JOIN_DATA);
+    if !settle_marker_seen(Path::new("/")) {
+        return Ok((Recovered::Nothing, InstallState::Absent));
+    }
+    let hold = super::macos::hold_for_recovery(join).map_err(local)?;
+    // Read again under the lock: a probe that failed above may have been no marker at all.
+    let marked = maybe_there(&join.join(SETTLING));
+    let install = hold.state();
+    let unfinished = hold.journal().filter(|journal| !journal.committed());
+    let agent = Path::new(SERVICE_DATA);
+    let state = Path::new(infraternal_plugin_mesh::macos_service::MACHINE_STATE);
+    let recovered = if marked {
+        let found = pipe::recover_mac(
+            join,
+            agent,
+            state,
+            install,
+            hold.journal().map(pipe::mac_install::Journal::offer),
+            &mut || match unfinished {
+                Some(journal) => super::macos::remove_half_install(join, journal, false),
+                None => Ok(()),
+            },
+        );
+        recovered_or_refused(found, start_over, || {
+            pipe::retire_mac_agent_folder(join, agent, state)
+        })?
+    } else {
+        match hold.journal() {
+            Some(journal) if !journal.committed() => {
+                super::macos::remove_half_install(join, journal, false).map_err(local)?;
+            }
+            Some(_) => pipe::mac_install::remove(join).map_err(local)?,
+            // An unreadable journal stays: it is the only record of what may be left.
+            None => {}
+        }
+        Recovered::Nothing
+    };
+    if recovered == Recovered::StartOver
+        && start_over
+        && let Some(journal) = unfinished
+    {
+        super::macos::remove_half_install(join, journal, true).map_err(local)?;
+    }
+    drop(hold);
+    Ok((recovered, install))
 }
 
 /// The root helper's whole join link: see the module docs. `input` is the helper's stdin right
@@ -388,15 +461,28 @@ fn rooted(root: &Path, path: &str) -> std::path::PathBuf {
     root.join(path.trim_start_matches('/'))
 }
 
-/// Whether a join settle's marker may be there, as far as this process can tell: anything
-/// but a clean "not found" counts, so an unreadable pending join (an ordinary account
-/// cannot look inside root's 0700 folder) or an error goes to the privileged recovery
-/// rather than past it (#901).
-pub(super) fn settle_marker_seen(root: &Path) -> bool {
+/// Whether a probe of `path` leaves room for something to be there: anything but a clean
+/// "not found" counts, so an unreadable folder or an error never reads as empty.
+fn maybe_there(path: &Path) -> bool {
     !matches!(
-        std::fs::symlink_metadata(rooted(root, JOIN_DATA).join(SETTLING)),
+        std::fs::symlink_metadata(path),
         Err(error) if error.kind() == io::ErrorKind::NotFound
     )
+}
+
+/// Whether a join settle may need recovering, as far as this process can tell: the settle
+/// marker may be there, or on a Mac the link-mode install's journal may be (a crash before
+/// the marker, or after an undo that finished, leaves only the journal). Anything but a
+/// clean "not found" counts, so an unreadable pending join (an ordinary account cannot look
+/// inside root's 0700 folder) or an error goes to the privileged recovery rather than past
+/// it (Astra #901 r10 P2-3).
+pub(super) fn settle_marker_seen(root: &Path) -> bool {
+    let join = rooted(root, JOIN_DATA);
+    #[cfg(target_os = "macos")]
+    if maybe_there(&join.join(pipe::mac_install::JOURNAL)) {
+        return true;
+    }
+    maybe_there(&join.join(SETTLING))
 }
 
 /// Reconcile a join settle that a crash or a failed undo left behind, as root, before any
@@ -405,12 +491,8 @@ pub(super) fn settle_marker_seen(root: &Path) -> bool {
 /// its preflight (`up::run`, through the root helper's `SETTLE_CHECK_REQUEST` when it
 /// is not root), so a marked root never fails the preflight before it is recovered.
 ///
-/// With no marker, nothing is recovered and the install's state comes from a read-only look
-/// at its journal: the decision to recover is never made from that unlocked look. With a
-/// marker (or a probe that failed), the install journal is locked exclusively first, a
-/// service an unfinished install left running is stopped and shown stopped, and only then is
-/// the marker read again and reconciled ([`recover`]); the lock is held throughout. A
-/// concurrent install holds that lock, so its fresh marker is never taken for a crash.
+/// On Linux this is `recover_linux_join`; on a Mac, `recover_mac_join`, which also removes
+/// what an unfinished link-mode install left (#876).
 ///
 /// The caller holds the pending join's lock (`lock`, #901) and keeps it for
 /// whatever it does with the result, so no other run changes the pending join in between.
@@ -433,6 +515,66 @@ pub(super) fn recover_settle(
     machine: &Machine,
     start_over: bool,
     _lock: &pipe::JoinLock,
+) -> Result<(Recovered, InstallState), Failure> {
+    #[cfg(target_os = "linux")]
+    let (recovered, install) = recover_linux_join(machine, start_over)?;
+    // A Mac has no scratch root: its paths are fixed.
+    #[cfg(target_os = "macos")]
+    let _ = machine;
+    #[cfg(target_os = "macos")]
+    let (recovered, install) = recover_mac_join(start_over)?;
+    if recovered == Recovered::StartOver && !start_over {
+        return Err(Failure::Link(crate::up_link::LinkRefusal::StartOver));
+    }
+    Ok((recovered, install))
+}
+
+/// What a recovery's result means for the run: an orphaned agent folder is retired by
+/// `retire` when `start_over` is set and the join starts over either way; a foreign agent
+/// folder is its typed refusal; any other error is printed and is local state.
+///
+/// # Errors
+/// `ForeignAgentFolder`, or [`Failure::LocalState`].
+#[cfg(target_os = "macos")]
+fn recovered_or_refused(
+    found: io::Result<Recovered>,
+    start_over: bool,
+    retire: impl FnOnce() -> io::Result<()>,
+) -> Result<Recovered, Failure> {
+    let local = |error: io::Error| {
+        eprintln!("infraternal up: {error}");
+        Failure::LocalState
+    };
+    match found {
+        Ok(Recovered::Orphaned) if start_over => {
+            retire().map_err(local)?;
+            Ok(Recovered::StartOver)
+        }
+        Ok(Recovered::Orphaned) => Ok(Recovered::StartOver),
+        Ok(recovered) => Ok(recovered),
+        Err(error) if pipe::foreign_agent_folder(&error) => Err(Failure::Link(
+            crate::up_link::LinkRefusal::ForeignAgentFolder,
+        )),
+        Err(error) => Err(local(error)),
+    }
+}
+
+/// [`recover_settle`] on Linux. With no marker, nothing is recovered and the install's state
+/// comes from a read-only look at its journal: the decision to recover is never made from
+/// that unlocked look. With a marker (or a probe that failed), the install journal is locked
+/// exclusively first, a service an unfinished install left running is stopped and shown
+/// stopped, and only then is the marker read again and reconciled ([`recover`]); the lock is
+/// held throughout. A concurrent install holds that lock, so its fresh marker is never taken
+/// for a crash.
+///
+/// Paths are under `machine.root`, so tests run this on a scratch root.
+///
+/// # Errors
+/// As [`recover_settle`].
+#[cfg(target_os = "linux")]
+fn recover_linux_join(
+    machine: &Machine,
+    start_over: bool,
 ) -> Result<(Recovered, InstallState), Failure> {
     let local = |error: io::Error| {
         eprintln!("infraternal up: {error}");
@@ -481,9 +623,6 @@ pub(super) fn recover_settle(
             (recovered, install)
         }
     };
-    if recovered == Recovered::StartOver && !start_over {
-        return Err(Failure::Link(crate::up_link::LinkRefusal::StartOver));
-    }
     Ok((recovered, install))
 }
 
@@ -507,6 +646,7 @@ pub(super) fn recover_settle(
 /// service using the install's paths, shared configuration that changes the agent service),
 /// printed with its own text, and the commands too when something `up` didn't make is part of
 /// it; [`Failure::LocalState`] for anything else.
+#[cfg(target_os = "linux")]
 fn set_aside(
     machine: &Machine,
     systemctl: &Path,
@@ -559,6 +699,7 @@ fn set_aside(
 ///
 /// # Errors
 /// [`Failure::LocalState`] when what is installed can't be read.
+#[cfg(target_os = "linux")]
 fn print_manual_steps(
     machine: &Machine,
     hold: &super::install::RecoveryHold,

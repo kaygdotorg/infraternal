@@ -4,6 +4,12 @@
 //! Each path created by this attempt is tracked by inode until launchd runs
 //! the job. An interrupted install can only roll back its own paths.
 //!
+//! That rollback lives in memory. A join link's install also keeps a durable
+//! journal of every path it creates, in the pending join beside the settle
+//! marker (`up_link_helper::mac_install`), so the next `up` can stop and remove
+//! exactly what a crash or a power loss left ([`hold_for_recovery`],
+//! [`remove_half_install`]; #876, #801 L1, Astra #901 r7 on the Mac).
+//!
 //! A build with app windows also publishes the per-user desktop helper and
 //! the signed capture app beside the service binary, root-owned, when the
 //! release folder `up` runs from holds them. Both must be signed by the same
@@ -12,6 +18,8 @@
 //! starts that helper as the console user (D203 C2, #146); root ownership
 //! keeps the person from swapping either one.
 use super::{hash_stream, termination};
+use crate::up_link_helper::InstallState;
+use crate::up_link_helper::mac_install::{self, Journal, Kind, Writer};
 /// Data passed to the enrollment client before the system daemon starts.
 pub(super) use infraternal_plugin_mesh::macos_service::MACHINE_DATA as SERVICE_DATA;
 use infraternal_plugin_mesh::macos_service::{self, MACHINE_BASE, MACHINE_BINARY, MACHINE_STATE};
@@ -43,6 +51,9 @@ pub(super) fn refresh_existing_as_root(source: &Path) -> io::Result<bool> {
 
 /// The launchd job `up` installs; also reported by `up --json` as `service`.
 pub(super) const SERVICE_NAME: &str = macos_service::LABEL;
+/// The literal target of the `infra` alias `cli_alias::install` makes: the file name of the
+/// binary it sits beside, `infraternal`, both in the PATH folder and beside the service binary.
+const ALIAS_TARGET: &str = "infraternal";
 /// The launchd property list `macos_service` writes for that job.
 const PLIST: &str = macos_service::PLIST;
 /// How long `up` waits for launchd to report the started service as running.
@@ -210,11 +221,21 @@ pub(super) struct Install {
     committed: bool,
     /// Raised by the helper's signal scope; checked between steps.
     interrupted: Option<Arc<AtomicBool>>,
+    /// A join link's durable journal (`up_link_helper::mac_install`); `None` for an install without a link.
+    journal: Option<Writer>,
 }
 
 impl Install {
     /// Repeat the preflight as root, then create the private directories the join writes into.
-    pub(super) fn begin() -> io::Result<Self> {
+    ///
+    /// With `journal` (a join link's pending join folder and the digest of the offer its
+    /// settle marks), the install journals every path it creates there, starting with the
+    /// paths the preflight just proved absent, before the first create (`up_link_helper::mac_install`).
+    ///
+    /// The node's state folder is made here too, not by the launchd install later, so that it
+    /// is this install's own by inode before a join's key moves into it
+    /// (`Settle::with_mesh_state`) and before any first start writes to it.
+    pub(super) fn begin(journal: Option<(&Path, [u8; 32])>) -> io::Result<Self> {
         if !nix::unistd::Uid::effective().is_root() {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
@@ -223,6 +244,12 @@ impl Install {
         }
         let lock = macos_service::MachineLock::acquire()?;
         preflight()?;
+        let journal = journal
+            .map(|(join, offer)| {
+                let claims = [MACHINE_BASE, PLIST, super::PATH_BINARY].map(Path::new);
+                Writer::begin(join, offer, &claims)
+            })
+            .transpose()?;
         let mut install = Self {
             lock,
             created: Vec::new(),
@@ -230,11 +257,17 @@ impl Install {
             alias_created: false,
             committed: false,
             interrupted: None,
+            journal,
         };
         super::check_directory(&fs::symlink_metadata("/Library/Application Support")?, 0)?;
-        install.create_directory(Path::new(MACHINE_BASE), 0o711, false)?;
-        install.directory(Path::new(SERVICE_DATA), 0o700, true)?;
-        install.directory(Path::new(MACHINE_BASE).join("bin").as_path(), 0o755, false)?;
+        install.create_directory(Path::new(MACHINE_BASE), 0o711, Kind::Dir)?;
+        install.directory(Path::new(SERVICE_DATA), 0o700, Kind::Tree)?;
+        install.directory(
+            Path::new(MACHINE_BASE).join("bin").as_path(),
+            0o755,
+            Kind::Dir,
+        )?;
+        install.directory(Path::new(MACHINE_STATE), 0o700, Kind::State)?;
         Ok(install)
     }
 
@@ -257,32 +290,69 @@ impl Install {
         Ok(())
     }
 
-    /// Remember a new path by inode for rollback.
-    fn record(&mut self, path: &Path, recursive: bool) -> io::Result<()> {
+    /// Remember a new path by inode for rollback and, with a journal, record it as `kind`
+    /// there too. A [`Kind::Tree`] or [`Kind::State`] folder is removed whole.
+    fn record(&mut self, path: &Path, kind: Kind) -> io::Result<()> {
         let metadata = fs::symlink_metadata(path)?;
+        if let Some(journal) = &mut self.journal {
+            journal.created(kind, &metadata, path)?;
+        }
+        self.remember(&metadata, path, matches!(kind, Kind::Tree | Kind::State));
+        Ok(())
+    }
+
+    /// Remember a published object by inode for rollback only: a staged file or bundle was
+    /// journaled before it was published ([`Self::journal_staged`]).
+    fn remember_published(&mut self, path: &Path, recursive: bool) -> io::Result<()> {
+        let metadata = fs::symlink_metadata(path)?;
+        self.remember(&metadata, path, recursive);
+        Ok(())
+    }
+
+    /// Add `path`, whose metadata is `metadata`, to the in-memory rollback list.
+    fn remember(&mut self, metadata: &fs::Metadata, path: &Path, recursive: bool) {
         self.created.push(Created {
             path: path.to_owned(),
             identity: (metadata.dev(), metadata.ino()),
             recursive,
         });
-        Ok(())
+    }
+
+    /// With a journal, record that `path` is about to be created as `kind` (it must be absent).
+    fn intent(&mut self, kind: Kind, proof: Option<&[u8]>, path: &Path) -> io::Result<()> {
+        match &mut self.journal {
+            Some(journal) => journal.intent(kind, proof, path),
+            None => Ok(()),
+        }
+    }
+
+    /// With a journal, record the staged object `staged` (a file or a bundle) as `kind` under
+    /// the name `destination` it is about to be published as.
+    fn journal_staged(&mut self, kind: Kind, staged: &Path, destination: &Path) -> io::Result<()> {
+        match &mut self.journal {
+            Some(journal) => journal.created(kind, &fs::symlink_metadata(staged)?, destination),
+            None => Ok(()),
+        }
     }
 
     /// Create a missing directory with `mode`. An existing one must be root's and not writable by others.
-    fn directory(&mut self, path: &Path, mode: u32, recursive: bool) -> io::Result<()> {
+    fn directory(&mut self, path: &Path, mode: u32, kind: Kind) -> io::Result<()> {
         if let Some(metadata) = existing(path)? {
             return super::check_directory(&metadata, 0);
         }
-        self.create_directory(path, mode, recursive)
+        self.create_directory(path, mode, kind)
     }
 
     /// Claim a fresh directory privately, then publish its intended traversal permissions.
+    /// A [`Kind::Tree`] or [`Kind::State`] folder later receives files this install does not
+    /// track one by one (the enrolment, the mesh state), so rollback removes it whole.
     ///
     /// Sudo can preserve a restrictive umask. After recording the new inode,
     /// explicitly allow traversal where the CLI link needs it. Enrollment stays private.
-    fn create_directory(&mut self, path: &Path, mode: u32, recursive: bool) -> io::Result<()> {
+    fn create_directory(&mut self, path: &Path, mode: u32, kind: Kind) -> io::Result<()> {
+        self.intent(kind, None, path)?;
         fs::DirBuilder::new().mode(0o700).create(path)?;
-        self.record(path, recursive)?;
+        self.record(path, kind)?;
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
     }
 
@@ -302,16 +372,20 @@ impl Install {
         }
         let staging =
             destination.with_file_name(format!(".infraternal-up-{}.pending", uuid::Uuid::new_v4()));
+        self.intent(Kind::Staging, None, &staging)?;
         let output = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o700)
             .custom_flags(nix::libc::O_NOFOLLOW)
             .open(&staging)?;
-        let result = publish_binary(&mut input, output, &staging, destination);
+        // As `publish_binary`, with the staged inode journaled before the hard link publishes it.
+        let result = stage_binary(&mut input, output, &staging)
+            .and_then(|()| self.journal_staged(Kind::File, &staging, destination))
+            .and_then(|()| fs::hard_link(&staging, destination));
         let _ = fs::remove_file(&staging);
         result?;
-        self.record(destination, false)
+        self.remember_published(destination, false)
     }
 
     /// Publish both signed app-window companions beside the service binary.
@@ -358,8 +432,14 @@ impl Install {
         destination: &Path,
         requirement: &str,
     ) -> io::Result<()> {
-        copy_capture_app(source, destination, requirement, true)?;
-        self.record(destination, true)
+        copy_capture_app_journaled(
+            source,
+            destination,
+            requirement,
+            true,
+            self.journal.as_mut(),
+        )?;
+        self.remember_published(destination, true)
     }
 
     /// Add `/usr/local/bin/infraternal` (and `infra` beside it) pointing at the service binary.
@@ -373,16 +453,20 @@ impl Install {
             && let Some(parent) = directory.parent()
             && existing(parent)?.is_none()
         {
-            self.directory(parent, 0o755, false)?;
+            self.directory(parent, 0o755, Kind::Dir)?;
         }
-        self.directory(directory, 0o755, false)?;
+        self.directory(directory, 0o755, Kind::Dir)?;
+        self.intent(Kind::Link, Some(MACHINE_BINARY.as_bytes()), path)?;
         std::os::unix::fs::symlink(MACHINE_BINARY, path)?;
-        self.record(path, false)?;
+        self.record(path, Kind::Link)?;
         let alias = path.with_file_name("infra");
         let alias_present = existing(&alias)?.is_some();
+        if !alias_present {
+            self.intent(Kind::Link, Some(ALIAS_TARGET.as_bytes()), &alias)?;
+        }
         if infraternal_plugin_api::cli_alias::install(path, 0)? {
             if !alias_present {
-                self.record(&alias, false)?;
+                self.record(&alias, Kind::Link)?;
                 self.alias_created = true;
             }
         } else {
@@ -416,29 +500,45 @@ impl Install {
         self.check_interruption()?;
         self.command_links()?;
         self.check_interruption()?;
+        // The ownership receipt is published before the first start on purpose, though it is not
+        // the commit point: launchd can deliver a removal request (uninstall, D522) as soon as
+        // the job runs, and those validate the receipt before they remove anything, so a running
+        // job must never be without one. With a journal, the commit point is its `committed`
+        // record below, and a receipt without it means an unfinished install
+        // (agreed with the orchestrator and JL1-UP on #876).
         let receipt = Path::new(MACHINE_BASE).join(macos_service::MACHINE_OWNER);
-        let recorded =
-            macos_service::record_installation(&host.simple().to_string(), self.alias_created);
+        let host = host.simple().to_string();
+        let contents = format!("{host} {}\n", u8::from(self.alias_created));
+        self.intent(
+            Kind::Receipt,
+            Some(openssl::sha::sha256(contents.as_bytes()).as_slice()),
+            &receipt,
+        )?;
+        let recorded = macos_service::record_installation(&host, self.alias_created);
         if existing(&receipt)?.is_some() {
-            self.record(&receipt, false)?;
+            self.record(&receipt, Kind::Receipt)?;
         }
         recorded?;
         let binary = Path::new(MACHINE_BINARY);
-        let state = Path::new(MACHINE_STATE);
         let alias = binary.with_file_name("infra");
         let alias_existed = existing(&alias)?.is_some();
+        if !alias_existed {
+            self.intent(Kind::Link, Some(ALIAS_TARGET.as_bytes()), &alias)?;
+        }
+        // `write_plist` writes aside under this name in this process, then renames.
+        let plist_staging =
+            Path::new(PLIST).with_file_name(format!("{SERVICE_NAME}.{}.tmp", std::process::id()));
+        self.intent(Kind::Staging, None, &plist_staging)?;
+        self.intent(Kind::Plist, None, Path::new(PLIST))?;
         self.service = true;
         // `mesh up --system-service`'s own install: checks the image, writes the
-        // plist, creates the state directory and kickstarts the job.
+        // plist and kickstarts the job. The state directory is already this install's.
         let installed = self.lock.set_service("up", binary);
-        if existing(state)?.is_some() {
-            self.record(state, true)?;
-        }
         if !alias_existed && existing(&alias)?.is_some() {
-            self.record(&alias, false)?;
+            self.record(&alias, Kind::Link)?;
         }
         if existing(Path::new(PLIST))?.is_some() {
-            self.record(Path::new(PLIST), false)?;
+            self.record(Path::new(PLIST), Kind::Plist)?;
         }
         installed?;
         let deadline = Instant::now() + START_WAIT;
@@ -456,6 +556,10 @@ impl Install {
             }
             // sleep: launchd exposes job readiness through polling.
             std::thread::sleep(Duration::from_millis(200));
+        }
+        // The commit point: from here the next `up` finds an installed device.
+        if let Some(journal) = &mut self.journal {
+            journal.committed()?;
         }
         self.committed = true;
         Ok(())
@@ -496,6 +600,13 @@ impl Install {
             removed &= result.is_ok();
         }
         if removed {
+            // Everything the journal lists is gone; a journal left after a failure lets the
+            // next `up` finish the removal.
+            if let Some(journal) = self.journal.take()
+                && let Err(error) = journal.remove()
+            {
+                eprintln!("infraternal up: the install journal stayed: {error}");
+            }
             eprintln!("Removed the unfinished system installation.");
         } else {
             eprintln!(
@@ -532,6 +643,19 @@ pub(super) fn copy_capture_app(
     requirement: &str,
     root_owned: bool,
 ) -> io::Result<()> {
+    copy_capture_app_journaled(source, destination, requirement, root_owned, None)
+}
+
+/// [`copy_capture_app`], recording the staging bundle in `journal` before it is made and its
+/// identity before the rename publishes it (`up_link_helper::mac_install`).
+#[cfg(feature = "desktop")]
+fn copy_capture_app_journaled(
+    source: &Path,
+    destination: &Path,
+    requirement: &str,
+    root_owned: bool,
+    mut journal: Option<&mut Writer>,
+) -> io::Result<()> {
     if existing(destination)?.is_some() {
         return Err(refused(format!(
             "{} already exists.",
@@ -540,6 +664,9 @@ pub(super) fn copy_capture_app(
     }
     let staging =
         destination.with_file_name(format!(".capture-{}.app", uuid::Uuid::new_v4().simple()));
+    if let Some(journal) = journal.as_deref_mut() {
+        journal.intent(Kind::Staging, None, &staging)?;
+    }
     let result = (|| {
         run_tool(
             "/usr/bin/ditto",
@@ -563,6 +690,9 @@ pub(super) fn copy_capture_app(
             &["-R".as_ref(), "go-w,ug-s".as_ref(), staging.as_os_str()],
         )?;
         verify_signature(&staging, requirement)?;
+        if let Some(journal) = journal.as_deref_mut() {
+            journal.created(Kind::Tree, &fs::symlink_metadata(&staging)?, destination)?;
+        }
         fs::rename(&staging, destination)
     })();
     if result.is_err() {
@@ -630,6 +760,163 @@ pub(super) fn stage_binary(
     infraternal_plugin_mesh::macos_image::check_file(staging)
 }
 
+/// The lifecycle lock held while a join settle is recovered, and what the install journal in
+/// the pending join says (#876, #801 L1). Drop it once the recovery is done, before an install
+/// takes the lock again.
+pub(super) struct RecoveryHold {
+    /// Held so no install or uninstall changes anything during the recovery.
+    _lock: macos_service::MachineLock,
+    /// The readable journal, if there is one.
+    journal: Option<Journal>,
+    /// What the journal says about the install.
+    state: InstallState,
+}
+
+impl RecoveryHold {
+    /// What the journal says about the install: [`InstallState::Absent`] when there is none or
+    /// it cannot be read.
+    pub(super) const fn state(&self) -> InstallState {
+        self.state
+    }
+
+    /// The readable journal, if there is one.
+    pub(super) const fn journal(&self) -> Option<&Journal> {
+        self.journal.as_ref()
+    }
+}
+
+/// Take the lifecycle lock for a recovery, read the journal in the pending join `join`, and
+/// stop the job an unfinished install left loaded (Astra #901 r8 on the Mac).
+///
+/// The lock is only tried: one someone holds means an install or uninstall is running, and
+/// recovery changes nothing under it. A journal that can't be read counts as no journal (the
+/// recovery then removes nothing), but launchd must still show no job loaded.
+///
+/// # Errors
+/// The lock is held, launchd can't be read or still shows the job, the stop failed, or a
+/// filesystem error. The caller then keeps the marker and changes nothing.
+pub(super) fn hold_for_recovery(join: &Path) -> io::Result<RecoveryHold> {
+    let lock = macos_service::MachineLock::try_acquire().map_err(|error| {
+        if error.kind() == ErrorKind::WouldBlock {
+            io::Error::new(
+                ErrorKind::WouldBlock,
+                "another infraternal install or removal is running on this device. Run infraternal up again once it ends.",
+            )
+        } else {
+            error
+        }
+    })?;
+    let journal = match mac_install::read(join, 0) {
+        Ok(journal) => journal,
+        Err(error) if error.kind() == ErrorKind::InvalidData => {
+            eprintln!("infraternal up: {error}");
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    let state = settle_hold(
+        journal.as_ref(),
+        own_plist,
+        || lock.stop_service(),
+        || {
+            macos_service::control("status", false, Path::new(MACHINE_BINARY), false)?
+                .ok_or_else(|| io::Error::other("launchd gave no status"))
+        },
+    )?;
+    Ok(RecoveryHold {
+        _lock: lock,
+        journal,
+        state,
+    })
+}
+
+/// The decision of [`hold_for_recovery`], with the plist check, the stop and launchd's status
+/// given, so tests can run it without root.
+///
+/// A committed journal is the device's install and is left alone. Otherwise, when the journal
+/// recorded the plist and the plist there is this build's own, the job is stopped; then launchd
+/// must show it not loaded, not running and with no process, whatever the journal says.
+///
+/// # Errors
+/// The plist can't be read, the stop failed, launchd can't be read or still shows the job.
+pub(super) fn settle_hold(
+    journal: Option<&Journal>,
+    plist_is_ours: impl FnOnce() -> io::Result<bool>,
+    stop: impl FnOnce() -> io::Result<()>,
+    status: impl FnOnce() -> io::Result<macos_service::Status>,
+) -> io::Result<InstallState> {
+    if journal.is_some_and(Journal::committed) {
+        return Ok(InstallState::Committed);
+    }
+    if journal.is_some_and(|journal| journal.records(Path::new(PLIST))) && plist_is_ours()? {
+        stop()?;
+    }
+    let status = status()?;
+    if status.loaded || status.running || status.pid.is_some() {
+        return Err(io::Error::new(
+            ErrorKind::ResourceBusy,
+            "the infraternal launchd job of an unfinished install is still loaded, so up changed nothing. Run infraternal up again; if this repeats, the device needs a look before it can finish joining.",
+        ));
+    }
+    Ok(if journal.is_some() {
+        InstallState::Unfinished
+    } else {
+        InstallState::Absent
+    })
+}
+
+/// Whether the launchd property list is there and is the one this build writes: root's, a
+/// regular file with one link, never followed through a link.
+fn own_plist() -> io::Result<bool> {
+    use std::io::Read as _;
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(PLIST)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.uid() != 0 || metadata.nlink() != 1 {
+        return Ok(false);
+    }
+    let mut contents = Vec::new();
+    file.take(64 * 1024).read_to_end(&mut contents)?;
+    macos_service::is_machine_plist(&contents)
+}
+
+/// Remove what the unfinished install the journal in `join` lists left behind, then the
+/// journal ([`mac_install::remove_half_install`] with this Mac's checks: root's paths, this
+/// build's plist, a state folder's key read by the mesh crate). `keys_may_go` is for a device
+/// starting over. Call it under the [`RecoveryHold`], after the join's key and identity are
+/// back in the pending join.
+///
+/// # Errors
+/// A path failed its checks or could not be removed (the error names it), or a filesystem
+/// error; the journal then stays.
+pub(super) fn remove_half_install(
+    join: &Path,
+    journal: &Journal,
+    keys_may_go: bool,
+) -> io::Result<()> {
+    let plist = |contents: &[u8]| macos_service::is_machine_plist(contents).unwrap_or(false);
+    let holds_key = |folder: &Path| {
+        infraternal_plugin_mesh::macos_key::public_key(folder).map(|key| key.is_some())
+    };
+    mac_install::remove_half_install(
+        journal,
+        &mac_install::Checks {
+            owner: 0,
+            plist: &plist,
+            holds_key: &holds_key,
+            keys_may_go,
+        },
+    )?;
+    mac_install::remove(join)
+}
+
 impl Drop for Install {
     /// An install dropped before commit (error, signal, panic) undoes itself.
     fn drop(&mut self) {
@@ -638,3 +925,8 @@ impl Drop for Install {
         }
     }
 }
+
+/// The recovery hold's and the failed start's launchd decisions, run without root.
+#[cfg(test)]
+#[path = "up_macos_tests.rs"]
+mod tests;

@@ -32,7 +32,7 @@
 //! [`SETTLING`], into the pending join folder, which stays (holding only the marker) until the
 //! installer commits ([`Settle::finish`]) or the undo has put everything back. Power lost in
 //! between, or an undo that failed, leaves the marker, and the next `up` reconciles it before
-//! it decides anything else ([`recover`], #901): it never mistakes a half-finished
+//! it decides anything else (`recover`, `recover_mac` on a Mac; #901): it never mistakes a half-finished
 //! install for a joined device, and never makes fresh keys while the approved record is live.
 //!
 //! **One `up` at a time owns the pending join.** Every run that reads or changes it (the link
@@ -71,8 +71,8 @@ pub(super) const JOIN_DATA: &str = "/var/lib/infraternal/join";
 /// It sits beside the install's base folder, not inside it: on a Mac that base folder existing
 /// is what "this Mac has a system install" means (`up`'s preflight and refresh, user mode's
 /// refusal, the mesh helper), so a pending join inside it would turn the next `up` after a
-/// failed join into a refresh of an install that does not exist. `Settle::apply` removes it
-/// once the key moved into the agent's folder.
+/// failed join into a refresh of an install that does not exist. `Settle::finish` removes it
+/// once the install committed; until then it also holds the install's journal (`mac_install`).
 #[cfg(target_os = "macos")]
 pub(super) const JOIN_DATA: &str = "/Library/Application Support/infraternal-join";
 
@@ -691,6 +691,21 @@ impl Settle {
         }
     }
 
+    /// The pending join folder this settle marks, where a Mac's install keeps its journal
+    /// (`mac_install`, #876).
+    #[cfg(target_os = "macos")]
+    pub(super) fn join_folder(&self) -> &Path {
+        &self.join.data
+    }
+
+    /// The [`settle_digest`] of the offer the approver accepted, as the [`SETTLING`] marker
+    /// holds it; a Mac's install journal starts with it, so recovery uses only the journal of
+    /// this settle.
+    #[cfg(target_os = "macos")]
+    pub(super) const fn offer_digest(&self) -> [u8; 32] {
+        self.offer
+    }
+
     /// The installation ID the pending join's key belongs to. Only the tests read it.
     #[cfg(test)]
     pub(super) const fn installation(&self) -> uuid::Uuid {
@@ -765,7 +780,7 @@ impl Settle {
     ///
     /// # Errors
     /// A filesystem error; the next `up` then finds the marker beside a committed install and
-    /// removes it once it proves it is this install's ([`recover`]).
+    /// removes it once it proves it is this install's ([`recover`], `recover_mac` on a Mac).
     pub(super) fn finish(&self) -> io::Result<(MarkerProof, Cleared)> {
         let written = [self.offer.as_slice(), self.join.installation.as_bytes()].concat();
         let marker = match recover_settle::marker_file(&self.join.data.join(SETTLING)) {
@@ -773,6 +788,10 @@ impl Settle {
             Err(error) if error.kind() == io::ErrorKind::NotFound => MarkerProof::Absent,
             Ok(_) | Err(_) => MarkerProof::Unproven,
         };
+        // A Mac's install journal sits beside the marker until now; the install it records
+        // committed, so it is this run's own and goes first, the marker last (#876).
+        #[cfg(target_os = "macos")]
+        mac_install::remove(&self.join.data)?;
         clear_pending_join(&self.join.data, marker)
     }
 
@@ -839,7 +858,7 @@ impl Settle {
         self.undo_fails_at(UndoStep::Unpin)?;
         host_roster::unpin_link_join(&self.join)?;
         // Everything is back: the marker goes last, so a crash before here leaves it for
-        // [`recover`].
+        // `recover`.
         unmark(&self.join.data)?;
         Ok(undone)
     }
@@ -1632,20 +1651,23 @@ where
 /// checked.
 #[path = "up_link_join_dir.rs"]
 mod join_dir;
-/// The pipe protocol and the pending join folder against a real roster and scratch folders.
-/// What the next `up` does with a settle a crash or a failed undo left behind.
-#[path = "up_link_recover.rs"]
-mod recover_settle;
 pub(crate) use join_dir::FileId;
-pub(super) use recover_settle::{InstallState, Recovered, foreign_agent_folder, recover};
-#[cfg(target_os = "linux")]
-pub(crate) use recover_settle::{MarkerProof, proven_settle_marker};
 /// The journal a Mac's link-mode install keeps beside the settle marker, so a crash part-way
 /// through leaves a record of exactly what to remove (#876, #801 L1). Plain POSIX: its tests
 /// also run on Linux.
-#[cfg(test)]
+#[cfg(any(target_os = "macos", test))]
 #[path = "up_macos_journal.rs"]
 pub(crate) mod mac_install;
+/// What the next `up` does with a settle a crash or a failed undo left behind.
+#[path = "up_link_recover.rs"]
+mod recover_settle;
+#[cfg(target_os = "linux")]
+pub(super) use recover_settle::recover;
+pub(super) use recover_settle::{InstallState, Recovered, foreign_agent_folder};
+#[cfg(target_os = "linux")]
+pub(crate) use recover_settle::{MarkerProof, proven_settle_marker};
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+pub(super) use recover_settle::{recover_mac, retire_mac_agent_folder};
 
 /// The settle, the key holder and recovery, each on a private scratch root.
 #[cfg(test)]

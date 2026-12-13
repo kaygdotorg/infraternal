@@ -1,0 +1,268 @@
+//! Tests for the Mac settle recovery's hold (#876, #801 L1): the launchd twin of
+//! `up_install::recovery_stops_a_surviving_service_under_the_journal_lock`, and the crash
+//! points between the receipt, the plist, the first start and the commit. They run without
+//! root: the journal is read back as the test account's, and the plist check, the stop and
+//! launchd's answer are given.
+
+use std::cell::Cell;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+use super::*;
+use macos_service::Status;
+
+/// A private scratch pending join, removed on drop.
+struct Join(PathBuf);
+
+impl Join {
+    /// Make a fresh pending join folder under `INFRATERNAL_TEST_STATE_ROOT` (or
+    /// `~/.cache/infraternal-hold-tests`).
+    fn new() -> Self {
+        let root = std::env::var_os("INFRATERNAL_TEST_STATE_ROOT").map_or_else(
+            || {
+                nix::unistd::User::from_uid(nix::unistd::geteuid())
+                    .unwrap()
+                    .expect("the test account has a home folder")
+                    .dir
+                    .join(".cache/infraternal-hold-tests")
+            },
+            PathBuf::from,
+        );
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let path = nix::unistd::mkdtemp(&root.join("h-XXXXXX")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        Self(path)
+    }
+
+    /// A journal holding `lines` after its header, read back.
+    fn journal(&self, lines: &[String]) -> Journal {
+        let mut text = format!(
+            "infraternal-mac-install 1\noffer {}\nclaim {MACHINE_BASE}\n",
+            mac_install::to_hex(&[7; 32])
+        );
+        for line in lines {
+            text.push_str(line);
+            text.push('\n');
+        }
+        let path = self.0.join(mac_install::JOURNAL);
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        mac_install::read(&self.0, nix::unistd::geteuid().as_raw())
+            .unwrap()
+            .unwrap()
+    }
+}
+
+impl Drop for Join {
+    /// Remove this test's folder.
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The journal lines of an install that got as far as `step`, in the installer's order.
+fn install_up_to(step: &str) -> Vec<String> {
+    let receipt = Path::new(MACHINE_BASE).join(macos_service::MACHINE_OWNER);
+    let mut lines = vec![
+        format!("intent dir - {MACHINE_BASE}"),
+        format!("created dir 1 2 {MACHINE_BASE}"),
+        format!(
+            "intent receipt {} {}",
+            mac_install::to_hex(&[1; 32]),
+            receipt.display()
+        ),
+        format!("created receipt 1 3 {}", receipt.display()),
+    ];
+    if step == "receipt" {
+        return lines;
+    }
+    lines.push(format!("intent plist - {PLIST}"));
+    lines.push(format!("created plist 1 4 {PLIST}"));
+    if step == "committed" {
+        lines.push("committed".to_owned());
+    }
+    lines
+}
+
+/// launchd as a test sees it: the job is loaded until the stop ran (when `stops` is set).
+struct Launchd {
+    /// Whether the job was loaded to begin with.
+    loaded: bool,
+    /// Whether a stop unloads it.
+    stops: bool,
+    /// Whether the stop ran.
+    stopped: Cell<bool>,
+}
+
+impl Launchd {
+    /// A job `loaded` to begin with, which a stop unloads when `stops`.
+    const fn new(loaded: bool, stops: bool) -> Self {
+        Self {
+            loaded,
+            stops,
+            stopped: Cell::new(false),
+        }
+    }
+
+    /// The stop.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "it stands in for the launchd stop, which can fail"
+    )]
+    fn stop(&self) -> io::Result<()> {
+        self.stopped.set(true);
+        Ok(())
+    }
+
+    /// What launchd shows now.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "it stands in for launchd's answer, which can fail"
+    )]
+    fn status(&self) -> io::Result<Status> {
+        let loaded = self.loaded && !(self.stops && self.stopped.get());
+        Ok(Status {
+            loaded,
+            running: loaded,
+            pid: loaded.then_some(4242),
+        })
+    }
+}
+
+/// An unfinished install whose plist is this build's own: the job is stopped, and only once
+/// launchd shows it gone is the install handed to the recovery as unfinished.
+#[test]
+fn an_unfinished_install_is_stopped_before_recovery() {
+    let join = Join::new();
+    for step in ["plist", "running"] {
+        let journal = join.journal(&install_up_to(step));
+        let launchd = Launchd::new(step == "running", true);
+        let state = settle_hold(
+            Some(&journal),
+            || Ok(true),
+            || launchd.stop(),
+            || launchd.status(),
+        )
+        .unwrap();
+        assert_eq!(state, InstallState::Unfinished, "{step}");
+        assert!(launchd.stopped.get(), "{step}: the job was not stopped");
+    }
+}
+
+/// Cut off after the receipt, before the plist: a receipt without a commit is unfinished, and
+/// with no plist recorded nothing is stopped; launchd must still show no job.
+#[test]
+fn a_receipt_without_a_commit_is_unfinished() {
+    let join = Join::new();
+    let journal = join.journal(&install_up_to("receipt"));
+    let launchd = Launchd::new(false, true);
+    assert_eq!(
+        settle_hold(
+            Some(&journal),
+            || Ok(true),
+            || launchd.stop(),
+            || launchd.status()
+        )
+        .unwrap(),
+        InstallState::Unfinished
+    );
+    assert!(!launchd.stopped.get());
+}
+
+/// A committed install is the device's own: nothing is stopped and launchd is not asked.
+#[test]
+fn a_committed_install_is_left_running() {
+    let join = Join::new();
+    let journal = join.journal(&install_up_to("committed"));
+    assert_eq!(
+        settle_hold(
+            Some(&journal),
+            || panic!("the plist was read"),
+            || panic!("the job was stopped"),
+            || panic!("launchd was asked"),
+        )
+        .unwrap(),
+        InstallState::Committed
+    );
+}
+
+/// The plist is missing, replaced or unreadable, launchd's answer is unreadable, or the stop
+/// failed: the recovery is refused and nothing goes on.
+#[test]
+fn recovery_fails_closed_around_the_job() {
+    let join = Join::new();
+    let journal = join.journal(&install_up_to("running"));
+    // Missing or replaced: not ours, so no stop, and the job launchd still shows refuses.
+    let launchd = Launchd::new(true, true);
+    assert!(
+        settle_hold(
+            Some(&journal),
+            || Ok(false),
+            || launchd.stop(),
+            || launchd.status()
+        )
+        .is_err()
+    );
+    assert!(!launchd.stopped.get());
+    // Unreadable plist.
+    let launchd = Launchd::new(true, true);
+    assert!(
+        settle_hold(
+            Some(&journal),
+            || Err(io::ErrorKind::PermissionDenied.into()),
+            || launchd.stop(),
+            || launchd.status(),
+        )
+        .is_err()
+    );
+    assert!(!launchd.stopped.get());
+    // Unreadable answer: never taken for a stopped job.
+    let launchd = Launchd::new(true, true);
+    assert!(
+        settle_hold(
+            Some(&journal),
+            || Ok(true),
+            || launchd.stop(),
+            || Err(io::ErrorKind::PermissionDenied.into()),
+        )
+        .is_err()
+    );
+    // A failed stop.
+    assert!(
+        settle_hold(
+            Some(&journal),
+            || Ok(true),
+            || Err(io::Error::other("launchctl failed")),
+            || Ok(Status::default()),
+        )
+        .is_err()
+    );
+    // A stop that ran but left the job loaded.
+    let launchd = Launchd::new(true, false);
+    assert!(
+        settle_hold(
+            Some(&journal),
+            || Ok(true),
+            || launchd.stop(),
+            || launchd.status()
+        )
+        .is_err()
+    );
+}
+
+/// No journal (or an unreadable one): nothing to stop, but a loaded job still refuses.
+#[test]
+fn without_a_journal_a_loaded_job_still_refuses() {
+    let launchd = Launchd::new(false, false);
+    assert_eq!(
+        settle_hold(None, || Ok(true), || launchd.stop(), || launchd.status()).unwrap(),
+        InstallState::Absent
+    );
+    assert!(!launchd.stopped.get());
+    let launchd = Launchd::new(true, true);
+    assert!(settle_hold(None, || Ok(true), || launchd.stop(), || launchd.status()).is_err());
+    assert!(!launchd.stopped.get());
+}

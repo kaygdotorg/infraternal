@@ -1426,8 +1426,14 @@ fn install_handoff(
             println!("UP_STAGE=installation");
             #[cfg(target_os = "linux")]
             let install = install::Install::begin_accepted(accepted, &systemctl);
+            // A join link's install journals what it creates beside the settle marker, so the
+            // next `up` can remove what a crash leaves (`up_link_helper::mac_install`, #876).
             #[cfg(target_os = "macos")]
-            let install = macos::Install::begin();
+            let install = macos::Install::begin(
+                settle
+                    .as_ref()
+                    .map(|settle| (settle.join_folder(), settle.offer_digest())),
+            );
             let install = install
                 .map_err(|error| {
                     eprintln!("{error}");
