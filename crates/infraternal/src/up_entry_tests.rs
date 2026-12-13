@@ -2020,11 +2020,34 @@ fn a_committed_install_with_a_leftover_marker_is_already_joined() {
     assert_eq!(machine.sudo_runs(), "");
 }
 
-/// Leave a committed settle's marker in a private pending join folder under `root`.
+/// Leave a committed settle's marker in a private pending join folder under `root`, as a
+/// settle whose `finish` never ran leaves it: the install's agent folder holds the identity
+/// the settle moved there, and the marker names that identity's installation ID. Recovery
+/// removes only a marker it proves is this install's (#801 L1), so the marker is a real one;
+/// its digest is stale, as after a key rotation, and the ID alone proves it. A second call
+/// reuses the identity already in the agent's folder.
 fn leftover_marker(root: &Path) -> PathBuf {
     let join = root.join("var/lib/infraternal/join");
-    fs::DirBuilder::new().mode(0o700).create(&join).unwrap();
-    crate::up_link_helper::write_marker(&join, &[7; 32]);
+    let agent = root.join("var/lib/infraternal/agent");
+    let installation = match infraternal_agent::browser_peers::stored_installation(&agent).unwrap()
+    {
+        Some(installation) => installation,
+        None => {
+            let holder =
+                crate::up_link_helper::fresh_holder(&join, "build-01".to_owned(), false).unwrap();
+            let installation = uuid::Uuid::from_bytes(holder.offer().installation_id.0);
+            drop(holder);
+            fs::rename(join.join("node-identity"), agent.join("node-identity")).unwrap();
+            installation
+        }
+    };
+    if fs::symlink_metadata(&join).is_err() {
+        fs::DirBuilder::new().mode(0o700).create(&join).unwrap();
+    }
+    crate::up_link_helper::write_marker(
+        &join,
+        &[[7; 32].as_slice(), installation.as_bytes().as_slice()].concat(),
+    );
     join
 }
 
