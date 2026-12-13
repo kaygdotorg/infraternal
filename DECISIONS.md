@@ -8699,3 +8699,37 @@ access (#341 B19).
      - **Deleting the last copy is CLI-only.** Asked about an escape that
        deletes the last copy of vaults, where you type the number of vaults
        to confirm and it is never in the app, kayg said "agreed".
+
+542. **Relay hardening and the relay design batch (owner, 2026-12-13
+     ~21:15 IST, #930 and #999; follows D9, D316, D407, D524, D537, D538
+     and D540):**
+     - **Landlock and seccomp on the relay first.** Asked whether the relay,
+       the service that parses traffic from strangers, should also limit
+       its own files with Landlock and its kernel calls with seccomp, kayg
+       said "agreed". The libraries are `landlock` 0.4.8 and `seccompiler`
+       0.5.0. They switch on only after a benchmark shows the per-call cost
+       is clean. Other services follow after the relay.
+     - **(a) Browsers reach the relay directly,** under the relay's own
+       name, routed by the edge (D537), instead of through the server:
+       "agreed". This amends D9's "the server hands traffic to the relay".
+     - **(b) A machine that hosts infraternal for other people never joins
+       a customer's deployment as a device.** The customer's first device
+       takes the server machine's default Secrets role instead: "agreed".
+       kayg asked how people without a spare machine then store their
+       vaults; that follow-up is open.
+     - **(c) Each device signs its own relay's key,** the server's relay
+       included, tied to the admin's grant. The certificate authority is
+       not on the relay path. There is no extra admin pin on every relay
+       key: "agreed".
+     - **(d) A personal device acting as a relay** is visible to everyone,
+       and its owner can veto it. It serves the whole deployment: "agreed
+       otherwise". kayg asked "why have any caps?" about the proposed
+       default bandwidth cap; the cap is open.
+     - **(e) Relay names are random labels in a zone outside the server's
+       domain** and any wildcard certificate, so a relay page can never use
+       the person's passkeys. kayg agreed in substance and asked which
+       address they open; the app is always opened at the server's
+       address. Which zone a self-hosted install uses by default is still
+       held for a strict review.
+     - **The server serves the app itself (D538) is built right after L1**
+       lands: "agreed". It does not take a lane from L1.
