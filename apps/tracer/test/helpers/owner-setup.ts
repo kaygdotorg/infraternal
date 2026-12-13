@@ -71,10 +71,13 @@ export async function openInfraternalAfterSetup(page: Page, timeoutMs: number = 
   let gaveUp = false;
   while (Date.now() < deadline) {
     if (await shell.isVisible()) return;
-    const label = (await button.textContent().catch(() => null))?.trim();
+    // Every read here is bounded: a locator read waits for its element up to the test's whole timeout, and the card
+    // (with `#setup-next`) leaves the page as setup finishes, before `.sh-root` shows. An unbounded read there would
+    // wait out the test instead of looking for the shell again.
+    const label = (await button.textContent({ timeout: POLL_MS }).catch(() => null))?.trim();
     // "Finish setup" means the quiet attempts gave up; waiting longer cannot open the app, so fail now.
     if (label === SETUP_FINISH) { gaveUp = true; break; }
-    if (label === SETUP_CONTINUE && presses < MAX_CONTINUE_PRESSES && await button.isEnabled().catch(() => false)) {
+    if (label === SETUP_CONTINUE && presses < MAX_CONTINUE_PRESSES && await button.isEnabled({ timeout: POLL_MS }).catch(() => false)) {
       console.log(`setup line: pressing ${SETUP_CONTINUE}`);
       await button.click();
       presses += 1;
@@ -82,8 +85,8 @@ export async function openInfraternalAfterSetup(page: Page, timeoutMs: number = 
     // sleep: the setup line changes on the page's own retry timers, with no event a test can await; poll it every POLL_MS until the shell opens or the deadline passes.
     await page.waitForTimeout(POLL_MS);
   }
-  const line = await page.locator("#setup-line").textContent().catch(() => null);
-  const label = await button.textContent().catch(() => null);
+  const line = await page.locator("#setup-line").textContent({ timeout: POLL_MS }).catch(() => null);
+  const label = await button.textContent({ timeout: POLL_MS }).catch(() => null);
   const why = gaveUp ? `the setup card offers "${SETUP_FINISH}"` : `the shell did not open within ${timeoutMs} ms of "Open infraternal"`;
   throw new Error(`${why}; setup line ${JSON.stringify(line)}, button ${JSON.stringify(label)}, ${SETUP_CONTINUE} presses ${presses}`);
 }
