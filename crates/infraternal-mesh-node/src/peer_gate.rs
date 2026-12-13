@@ -333,3 +333,8 @@ mod tests {
         assert_eq!(retiring.upserted[&node].peer.previous_key, None);
     }
 }
+
+/// What the gate costs per configuration chunk (#876, D531); run by hand, never in the gate.
+#[cfg(test)]
+#[path = "peer_gate_bench.rs"]
+mod bench;
