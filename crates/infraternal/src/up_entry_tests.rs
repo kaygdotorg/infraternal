@@ -238,11 +238,38 @@ fn as_the_person_runs<R>(through_helper: bool, run: impl FnOnce() -> R) -> R {
     result
 }
 
+/// What [`up_cli`]'s child printed, each stream on its own: the commands `up` prints for a
+/// person to paste go to standard error, so a test takes them from `stderr` only, never from
+/// both streams run together, where a line of the harness's could land between two of them.
+struct Printed {
+    /// Standard output: the test harness's lines, and the result where `up` writes it there.
+    stdout: String,
+    /// Standard error: `up`'s own lines, the printed commands among them.
+    stderr: String,
+}
+
+impl Printed {
+    /// Both streams, standard output first, for checks of a sentence wherever it went.
+    fn both(&self) -> String {
+        format!("{}{}", self.stdout, self.stderr)
+    }
+}
+
+impl std::fmt::Display for Printed {
+    /// Both streams, each under its name, for a failed check's message.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "stdout:\n{}\nstderr:\n{}",
+            self.stdout, self.stderr
+        )
+    }
+}
+
 /// `infraternal <arguments>` as a person types it, run in a child of this test binary
 /// ([`up_cli_child`]) on `machine`: the real command-line parsing and dispatch, and what it
-/// printed, both streams, as the person reads it. Fails if anything
-/// connected to `listener`.
-fn up_cli(machine: &Substitute, listener: &TcpListener, arguments: &[&str]) -> String {
+/// printed on each stream ([`Printed`]). Fails if anything connected to `listener`.
+fn up_cli(machine: &Substitute, listener: &TcpListener, arguments: &[&str]) -> Printed {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -263,13 +290,15 @@ fn up_cli(machine: &Substitute, listener: &TcpListener, arguments: &[&str]) -> S
         )
         .output()
         .unwrap();
-    let printed = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let printed = Printed {
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    };
     assert!(output.status.success(), "{printed}");
-    assert!(printed.contains("test result: ok. 1 passed"), "{printed}");
+    assert!(
+        printed.stdout.contains("test result: ok. 1 passed"),
+        "{printed}"
+    );
     assert!(
         matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
         "up contacted the server before it refused: {printed}"
@@ -305,8 +334,8 @@ fn up_cli_child() {
     });
 }
 
-/// The steps text in what [`up_cli`] printed: the line that starts it and every command
-/// line under it.
+/// The steps text in what [`up_cli`] printed on standard error: the line that starts it and
+/// every command line under it.
 fn printed_steps(printed: &str) -> String {
     let start = printed
         .find(&format!(
@@ -719,21 +748,43 @@ fn start_over_on_an_installed_device_names_the_uninstall() {
     let printed = up_cli(&machine, &listener, &["up", &server, "--start-over"]);
     // The reason, the next step, and the way out it points at: the fresh copy, then the
     // uninstall and the join through that copy, with the server's address filled in.
-    let words = printed.split_whitespace().collect::<Vec<_>>().join(" ");
-    let address = super::command_address(&server).unwrap();
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     for wanted in [
-        "This device already has an infraternal install.".to_owned(),
-        "To join it again as a new device, run the commands printed above.".to_owned(),
-        "They stop at the first one that fails:".to_owned(),
-        r#"test -s "$fresh/install.sh" &&"#.to_owned(),
-        r#"sudo "$fresh/infraternal" uninstall --system &&"#.to_owned(),
-        format!(r#"sudo "$fresh/infraternal" up {address}"#),
+        "This device already has an infraternal install.",
+        "To join it again as a new device, run the commands printed above.",
     ] {
-        assert!(words.contains(&wanted), "{wanted}: {printed}");
+        assert!(
+            words(&printed.both()).contains(wanted),
+            "{wanted}: {printed}"
+        );
     }
-    assert!(!printed.contains("sudo infraternal "), "{printed}");
-    assert!(!printed.contains("--rejoin"), "{printed}");
-    assert!(!printed.contains("Devices"), "{printed}");
+    // The commands, on standard error, one per line as printed.
+    let address = super::command_address(&server).unwrap();
+    let start = printed
+        .stderr
+        .find("They stop at the first one that fails:")
+        .unwrap_or_else(|| panic!("{printed}"));
+    let commands = printed.stderr[start..]
+        .lines()
+        .skip(1)
+        .take_while(|line| line.starts_with("  "))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        commands.len(),
+        super::FRESH_COPY_COMMANDS.len() + 2,
+        "{printed}"
+    );
+    assert_eq!(
+        commands[commands.len() - 2..],
+        [
+            r#"  sudo "$fresh/infraternal" uninstall --system &&"#.to_owned(),
+            format!(r#"  sudo "$fresh/infraternal" up {address}"#),
+        ],
+        "{printed}"
+    );
+    assert!(!printed.both().contains("sudo infraternal "), "{printed}");
+    assert!(!printed.both().contains("--rejoin"), "{printed}");
+    assert!(!printed.both().contains("Devices"), "{printed}");
     let agent = machine.0.join("var/lib/infraternal/agent");
     assert_eq!(
         crate::remote::local_enrolled_host(&agent, nix::unistd::geteuid().as_raw()).unwrap(),
@@ -1016,7 +1067,7 @@ fn start_over_on_an_interrupted_device_offers_new_keys() {
             machine.sudo_runs().contains("__up-system"),
             "{how:?}: the helper ran: {printed}"
         );
-        assert!(!printed.contains("Devices"), "{how:?}: {printed}");
+        assert!(!printed.both().contains("Devices"), "{how:?}: {printed}");
         assert!(!join.join("settling").exists(), "{how:?}: {printed}");
         let reached = fs::read(machine.holder_checkpoint())
             .unwrap_or_else(|_| panic!("{how:?}: the helper never held new keys: {printed}"));
@@ -1155,7 +1206,11 @@ fn a_foreign_agent_folder_is_never_moved_by_up() {
     // commands, which say to rerun with --start-over, since once they move the folder the
     // settle marker is all that is left.
     let printed = up_cli(&machine, &listener, &["up", &server]);
-    let text = printed_steps(&printed);
+    assert!(
+        !printed.stdout.contains(super::install::manual::HEADER),
+        "{printed}"
+    );
+    let text = printed_steps(&printed.stderr);
     assert!(
         text.contains("then run the same infraternal up command again with --start-over:"),
         "{text}"
@@ -1172,15 +1227,15 @@ fn a_foreign_agent_folder_is_never_moved_by_up() {
     // says it), and with it, as printed, `up` goes on past the preflight to the server.
     let printed = up_cli(&machine, &listener, &["up", &server]);
     let (start_over, _) = Failure::Link(crate::up_link::LinkRefusal::StartOver).text();
-    assert!(printed.contains(start_over), "{printed}");
+    assert!(printed.both().contains(start_over), "{printed}");
     let printed = up_cli(&machine, &listener, &["up", &server, "--start-over"]);
     assert!(
-        !printed.contains(super::install::manual::HEADER),
+        !printed.both().contains(super::install::manual::HEADER),
         "{printed}"
     );
     // Wrapped or not, the server check's refusal names the server.
     assert!(
-        printed.contains("Couldn't reach") && printed.contains(&server),
+        printed.both().contains("Couldn't reach") && printed.both().contains(&server),
         "the retry as printed was refused: {printed}"
     );
 }
