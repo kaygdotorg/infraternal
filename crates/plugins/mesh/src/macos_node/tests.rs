@@ -7,6 +7,8 @@
 
 /// Real-Mac authority refresh proofs with encrypted traffic and kernel MTU checks.
 mod authority_mtu;
+/// A join link's key, adopted before the first start, is the key that start keeps (#876).
+mod join_key;
 /// The Mac UDP listener: socket reuse and the handshake admission guard.
 mod listener;
 /// An enrolled restore binds the folder to this Mac and refuses another Mac's (#221).

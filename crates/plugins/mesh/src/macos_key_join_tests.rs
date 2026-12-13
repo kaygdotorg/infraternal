@@ -7,7 +7,7 @@
 #![allow(clippy::expect_used)]
 
 use super::{
-    KEY_FILE, LEGACY_PENDING, Legacy, adopt_join_key, ensure_join_key, load_or_create_with,
+    KEY_FILE, LEGACY_PENDING, Legacy, adopt_join_key_on, ensure_join_key, load_or_create_with,
     return_join_key,
 };
 use std::{
@@ -39,6 +39,14 @@ fn scratch() -> Scratch {
         .create(&path)
         .expect("scratch folder");
     Scratch(path)
+}
+
+/// The machine ID these tests use for "this Mac"; the real one needs the system tools.
+const THIS_MAC: [u8; 32] = [7; 32];
+
+/// [`super::adopt_join_key`] on [`THIS_MAC`].
+fn adopt(join: &Path, state: &Path, expected: [u8; 32]) -> std::io::Result<()> {
+    adopt_join_key_on(join, state, expected, Some(THIS_MAC))
 }
 
 /// A pending join's key folder in `scratch` holding a fresh key; returns it and the key.
@@ -74,7 +82,7 @@ fn a_join_key_moves_into_new_state_and_the_first_start_keeps_it() {
     );
     let state = scratch.0.join("state");
 
-    adopt_join_key(&join, &state, public).expect("adopt");
+    adopt(&join, &state, public).expect("adopt");
 
     assert!(!join.exists(), "the empty join folder is removed");
     let metadata = fs::symlink_metadata(state.join(KEY_FILE)).expect("adopted key");
@@ -99,8 +107,37 @@ fn a_join_key_moves_into_an_empty_state_folder() {
         .expect("empty state");
     fs::write(state.join("unrelated"), b"session").expect("other state file");
 
-    adopt_join_key(&join, &state, public).expect("adopt");
+    adopt(&join, &state, public).expect("adopt");
     assert_eq!(started_key(&state), public);
+}
+
+/// The state folder is bound to this Mac before the key goes in, as a first start binds it,
+/// so that start does not refuse the key as copied state.
+#[test]
+fn the_state_folder_is_bound_to_this_mac_before_the_key_goes_in() {
+    let scratch = scratch();
+    let (join, public) = join_with_key(&scratch);
+    let state = scratch.0.join("state");
+
+    adopt(&join, &state, public).expect("adopt");
+
+    crate::macos_machine::check(&state, Some(THIS_MAC)).expect("bound to this Mac");
+    assert!(crate::macos_machine::check(&state, Some([8; 32])).is_err());
+}
+
+/// Without this Mac's machine ID, or into a folder another Mac bound, no key moves.
+#[test]
+fn no_key_moves_without_this_macs_id_or_into_another_macs_folder() {
+    let scratch = scratch();
+    let (join, public) = join_with_key(&scratch);
+    let state = scratch.0.join("state");
+    assert!(adopt_join_key_on(&join, &state, public, None).is_err());
+    assert!(!state.join(KEY_FILE).exists());
+
+    crate::macos_machine::bind(&state, Some([8; 32])).expect("another Mac's record");
+    assert!(adopt(&join, &state, public).is_err());
+    assert!(!state.join(KEY_FILE).exists());
+    assert_eq!(ensure_join_key(&join).expect("join kept").0, public);
 }
 
 /// Only the key the accepted roster record names moves: another key is refused and nothing
@@ -113,7 +150,7 @@ fn a_key_the_roster_does_not_name_is_refused_unchanged() {
     let mut other = public;
     other[0] ^= 1;
 
-    let refused = adopt_join_key(&join, &state, other).expect_err("unnamed key");
+    let refused = adopt(&join, &state, other).expect_err("unnamed key");
 
     assert_eq!(refused.kind(), ErrorKind::PermissionDenied);
     assert!(!state.exists(), "nothing was made");
@@ -138,7 +175,7 @@ fn a_used_state_folder_is_refused_unchanged() {
             .expect("state");
         fs::write(state.join(used), b"left by an earlier enrolment").expect("used file");
 
-        let refused = adopt_join_key(&join, &state, public).expect_err(used);
+        let refused = adopt(&join, &state, public).expect_err(used);
 
         assert_eq!(refused.kind(), ErrorKind::AlreadyExists, "{used}");
         assert_eq!(
@@ -158,18 +195,14 @@ fn a_join_folder_that_is_not_as_the_writer_left_it_is_refused() {
     let state = scratch.0.join("state");
     fs::write(join.join("extra"), b"x").expect("extra file");
     assert_eq!(
-        adopt_join_key(&join, &state, public)
-            .expect_err("extra file")
-            .kind(),
+        adopt(&join, &state, public).expect_err("extra file").kind(),
         ErrorKind::PermissionDenied
     );
     fs::remove_file(join.join("extra")).expect("remove extra");
 
     fs::hard_link(join.join(KEY_FILE), scratch.0.join("second-link")).expect("second link");
     assert_eq!(
-        adopt_join_key(&join, &state, public)
-            .expect_err("linked key")
-            .kind(),
+        adopt(&join, &state, public).expect_err("linked key").kind(),
         ErrorKind::PermissionDenied
     );
     fs::remove_file(scratch.0.join("second-link")).expect("drop link");
@@ -178,7 +211,7 @@ fn a_join_folder_that_is_not_as_the_writer_left_it_is_refused() {
     fs::rename(join.join(KEY_FILE), &elsewhere).expect("move key away");
     symlink(&elsewhere, join.join(KEY_FILE)).expect("symlinked key");
     assert_eq!(
-        adopt_join_key(&join, &state, public)
+        adopt(&join, &state, public)
             .expect_err("symlinked key")
             .kind(),
         ErrorKind::PermissionDenied
@@ -188,7 +221,7 @@ fn a_join_folder_that_is_not_as_the_writer_left_it_is_refused() {
 
     fs::set_permissions(&join, fs::Permissions::from_mode(0o750)).expect("open folder");
     assert_eq!(
-        adopt_join_key(&join, &state, public)
+        adopt(&join, &state, public)
             .expect_err("open folder")
             .kind(),
         ErrorKind::PermissionDenied
@@ -210,7 +243,7 @@ fn a_retry_marker_moves_with_the_key() {
     assert!(join.join(LEGACY_PENDING).exists());
     let state = scratch.0.join("state");
 
-    adopt_join_key(&join, &state, public.0).expect("adopt");
+    adopt(&join, &state, public.0).expect("adopt");
 
     assert!(state.join(LEGACY_PENDING).exists(), "the marker moved");
     assert!(state.join(KEY_FILE).exists());
@@ -223,7 +256,7 @@ fn a_returned_key_is_offered_and_adopted_again() {
     let scratch = scratch();
     let (join, public) = join_with_key(&scratch);
     let state = scratch.0.join("state");
-    adopt_join_key(&join, &state, public).expect("adopt");
+    adopt(&join, &state, public).expect("adopt");
     fs::write(state.join("written-by-the-start"), b"x").expect("start output");
 
     return_join_key(&state, &join).expect("give back");
@@ -235,7 +268,7 @@ fn a_returned_key_is_offered_and_adopted_again() {
     );
     assert_eq!(ensure_join_key(&join).expect("re-run").0, public);
     fs::remove_file(state.join("written-by-the-start")).expect("rollback");
-    adopt_join_key(&join, &state, public).expect("adopt again");
+    adopt(&join, &state, public).expect("adopt again");
     assert_eq!(started_key(&state), public);
 }
 
@@ -246,7 +279,7 @@ fn giving_back_removes_only_an_emptied_state_folder() {
     let scratch = scratch();
     let (join, public) = join_with_key(&scratch);
     let state = scratch.0.join("state");
-    adopt_join_key(&join, &state, public).expect("adopt");
+    adopt(&join, &state, public).expect("adopt");
 
     return_join_key(&state, &join).expect("give back");
 
@@ -260,7 +293,7 @@ fn giving_back_never_replaces_a_join_key() {
     let scratch = scratch();
     let (join, public) = join_with_key(&scratch);
     let state = scratch.0.join("state");
-    adopt_join_key(&join, &state, public).expect("adopt");
+    adopt(&join, &state, public).expect("adopt");
     let (_, other) = join_with_key(&scratch);
     assert_ne!(other, public);
 

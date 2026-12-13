@@ -27,7 +27,8 @@
 //! enrolment), so unlike Linux no enrolment binding is written: the guarantees live in
 //! [`adopt_join_key`]'s refusals instead. It moves only the key the accepted roster record
 //! names, only from a folder that holds nothing but that key and its rotation files, and
-//! only into a state directory that has never held a key or public state.
+//! only into a state directory that has never held a key or public state, which it binds to
+//! this Mac first (`macos_machine`), as a first start would.
 
 use crate::policy::model::PublicKey;
 use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
@@ -182,16 +183,29 @@ const JOIN_FILES: [&str; 3] = [KEY_FILE, LEGACY_PENDING, ROTATION_LOG];
 ///   the rotation log and retry marker, each a regular `0600` file of the caller with one link;
 /// - the key's public half is `expected`, the key the accepted roster record names;
 /// - `state` (made `0700` when missing) is the caller's private folder and holds no key and
-///   no public state, so a key is never put beside state another enrolment left.
+///   no public state, so a key is never put beside state another enrolment left;
+/// - this Mac has its machine ID, and `state` holds no other Mac's record: the folder is bound
+///   to this Mac (`macos_machine::bind`) before the key goes in, as a first start would bind
+///   it, since that start refuses a key in a folder with no record as copied state (#221).
 ///
 /// Each file is linked into `state` without replacing anything and then unlinked from
 /// `join`, the key last, so a crash leaves the key in one of the two folders. `join` is
-/// removed once empty. A refusal before the first link leaves both folders unchanged.
+/// removed once empty. A refusal of the join folder or its key leaves both folders unchanged.
 ///
 /// # Errors
 /// One of the refusals above (`PermissionDenied`, `AlreadyExists` or `NotFound`), or a
 /// filesystem error.
 pub fn adopt_join_key(join: &Path, state: &Path, expected: [u8; 32]) -> io::Result<()> {
+    adopt_join_key_on(join, state, expected, crate::macos_machine::fingerprint())
+}
+
+/// [`adopt_join_key`] with this Mac's machine ID given; tests pass their own.
+pub(crate) fn adopt_join_key_on(
+    join: &Path,
+    state: &Path,
+    expected: [u8; 32],
+    machine: Option<[u8; 32]>,
+) -> io::Result<()> {
     let refused = |what: &'static str| io::Error::new(io::ErrorKind::PermissionDenied, what);
     check_directory(join).map_err(|_| refused("the join key folder is not private"))?;
     let mut present = Vec::new();
@@ -233,6 +247,7 @@ pub fn adopt_join_key(join: &Path, state: &Path, expected: [u8; 32]) -> io::Resu
             ));
         }
     }
+    crate::macos_machine::bind(state, machine)?;
     // The key last: until it moves, the join still holds a complete key.
     present.sort_by_key(|name| *name == KEY_FILE);
     for name in present {
@@ -250,9 +265,9 @@ pub fn adopt_join_key(join: &Path, state: &Path, expected: [u8; 32]) -> io::Resu
 /// Take back [`adopt_join_key`] after the first start failed, before the installer's rollback
 /// removes `state`: the key (and its rotation files) go back into `join`, made `0700` when
 /// missing, so the next `up` offers the same key. Only the files [`adopt_join_key`] moves are
-/// moved; anything the failed start wrote stays for the rollback. A state folder left empty
-/// is removed, since [`adopt_join_key`] may have made it and a system install's rollback
-/// removes only an empty base folder. Nothing is replaced: a `join` that already holds a key
+/// moved; anything the failed start wrote stays for the rollback. A state folder left with
+/// nothing but this Mac's machine record is removed, since [`adopt_join_key`] may have made it
+/// and a system install's rollback removes only an empty base folder. Nothing is replaced: a `join` that already holds a key
 /// is refused.
 ///
 /// # Errors
@@ -279,6 +294,18 @@ pub fn return_join_key(state: &Path, join: &Path) -> io::Result<()> {
         move_file(&state.join(name), &join.join(name))?;
     }
     File::open(join)?.sync_all()?;
+    // The machine record alone is what `adopt_join_key` wrote; it goes with the folder.
+    let mut left = fs::read_dir(state)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    left.retain(|name| name.to_str() != Some(crate::macos_machine::MACHINE_FILE));
+    if left.is_empty() {
+        match fs::remove_file(state.join(crate::macos_machine::MACHINE_FILE)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
     match fs::remove_dir(state) {
         Ok(()) => match state.parent() {
             Some(parent) => File::open(parent)?.sync_all(),
