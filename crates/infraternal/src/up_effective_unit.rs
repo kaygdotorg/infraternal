@@ -103,10 +103,10 @@ impl Disagreement {
     pub(in crate::up) fn text(&self) -> String {
         match self {
             Self::Unreadable(cause) => format!(
-                "infraternal up couldn't confirm what the service manager would run for {SERVICE_NAME} ({cause}), so it won't start it."
+                "Couldn't confirm what the service manager would run for {SERVICE_NAME} ({cause}), so up stops here."
             ),
             Self::Setting { name, shared } if shared.is_empty() => format!(
-                "The service manager would run {SERVICE_NAME} with a {name} setting that infraternal up didn't write, so up won't start it."
+                "The service manager would run {SERVICE_NAME} with a {name} setting that infraternal up didn't write, so up stops here."
             ),
             Self::Setting { name, shared } => {
                 let files: Vec<String> = shared
@@ -114,7 +114,7 @@ impl Disagreement {
                     .map(|path| path.display().to_string())
                     .collect();
                 format!(
-                    "The service manager would run {SERVICE_NAME} with a {name} setting that infraternal up didn't write, so up won't start it. These drop-in files apply to it and to every other service on this device: {}. Whoever manages them can say whether one sets {name}.",
+                    "The service manager would run {SERVICE_NAME} with a {name} setting that infraternal up didn't write, so up stops here. These drop-in files apply to it and to every other service on this device: {}. Whoever manages them can say whether one sets {name}.",
                     files.join(", ")
                 )
             }

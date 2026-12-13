@@ -19,19 +19,24 @@
 //!    for it exists, and on a real root what the service manager would run is exactly that
 //!    unit (`effective_unit::verify`: every command, user, environment and mount setting);
 //!    the enablement link points at that unit. A unit, drop-in or link
-//!    that isn't is never moved ([`Refused::UnknownUnit`] names its path). The command link
-//!    moves only while it points at the agent's program.
-//! 3. **Nothing runs.** The process and service conflict checks the preflight runs (any
-//!    infraternal agent process, any unit that uses the install's paths) run first. Only the
+//!    that isn't is never moved ([`Refused::UnknownUnit`] names its path). When only
+//!    configuration shared with other services makes the difference, that is said instead
+//!    ([`Refused::Conflict`]): it is not up's to move, and moving the unit wouldn't help.
+//!    The command link moves only while it points at the agent's program.
+//! 3. **Nothing runs.** The service manager must show the agent service inactive or failed
+//!    with no main process ([`Refused::Running`] otherwise, and only then). Then the process
+//!    and service conflict checks the preflight runs (any infraternal agent process, the
+//!    mesh interface, any unit that uses the install's paths) run; what they find, or can't
+//!    read, is a [`Refused::Conflict`] with its own text (Astra #901 r16 P2-6). Only the
 //!    proven unit file is not counted as a conflict; nothing else is exempt, and an
-//!    unfinished install's own exemptions are never borrowed (Astra #901 r15 P2-7). Then the
-//!    service manager must show the agent service inactive or failed with no main process.
+//!    unfinished install's own exemptions are never borrowed (Astra #901 r15 P2-7).
 //! 4. **Nothing starts again.** The unit and its enablement link move first and the service
 //!    manager reloads, so it no longer knows a unit to start. Then the service is shown
-//!    stopped again and the process check runs again. If anything started in between, the
-//!    set aside stops there ([`Refused::Started`]): the unit stays set aside, so the service
-//!    won't start at boot, and the person stops what runs and runs `up` again, which sets
-//!    the rest aside into a new `retired-<n>`.
+//!    stopped again and the conflict checks run again. If the service started in between,
+//!    the set aside stops there ([`Refused::Started`]): the unit stays set aside, so the
+//!    service won't start at boot, and the person stops what runs and runs `up` again, which
+//!    sets the rest aside into a new `retired-<n>`. A conflict found then is refused as
+//!    itself, and the unit stays set aside the same way.
 //!
 //! Only then do the program folder, the agent's firewall policy, the command link and,
 //! last, the agent folder move. When only the files outside the data folder are left (no
@@ -134,8 +139,9 @@ pub(in crate::up) struct SetAside {
 /// nothing moved; with those, what moved stays in its `retired-<n>` (never put back).
 #[derive(Debug)]
 pub(in crate::up) enum Refused {
-    /// The agent service, or another infraternal agent process, is running
-    /// (`LinkRefusal::AgentRunning`). Nothing moved.
+    /// The service manager shows the agent service running (`LinkRefusal::AgentRunning`).
+    /// Nothing moved. Only that: stopping the service is the step this refusal prints, so
+    /// any other cause gets its own variant (Astra #901 r16 P2-6).
     Running,
     /// Something started after the unit and its enablement link moved into the `retired-<n>`
     /// named here (`LinkRefusal::AgentStarted`). They stay there; nothing else moved.
@@ -146,6 +152,12 @@ pub(in crate::up) enum Refused {
     /// The agent unit, a drop-in for it, or its enablement link is not one `up` writes, so it
     /// is never moved (`LinkRefusal::UnknownAgentUnit`); the path is the one to name.
     UnknownUnit(PathBuf),
+    /// Something on the device keeps a set aside from going on, as a fresh install would be
+    /// refused for it, and the error says what and the step to take: another infraternal
+    /// process found by inspection, the mesh interface, a service using the install's paths,
+    /// or configuration shared with other services that changes what the agent service would
+    /// run ([`UnitProof::Shared`]). `up` prints it and refuses as an install conflict.
+    Conflict(io::Error),
     /// Anything else, with what went wrong; what moved before it stays in `retired-<n>`.
     Failed(io::Error),
 }
@@ -269,18 +281,21 @@ pub(in crate::up) fn drop_in(root: &Path) -> io::Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// Why the agent unit `stat` in `units` (under `root`) is not one `up` wrote, as the path to
-/// name, or `None` when it is: a regular file of root's that only root may change, with one
+/// Whether the agent unit `stat` in `units` (under `root`) is one `up` wrote
+/// ([`UnitProof::Ours`]): a regular file of root's that only root may change, with one
 /// name, read through a handle with the same identity, whose bytes are exactly one of
 /// [`KNOWN_UNITS`]; no drop-in folder applies to it; and on a real root what the service
-/// manager would run is exactly that unit (`effective_unit::verify`).
-fn unit_not_ours(
+/// manager would run is exactly that unit (`effective_unit::verify`). Otherwise
+/// [`UnitProof::NotOurs`] with the path to name, or [`UnitProof::Shared`] when only
+/// configuration shared with other services makes the difference. Never
+/// [`UnitProof::Missing`].
+fn unit_proof(
     root: &Path,
     units: &Folder,
     stat: &FileStat,
     owner: u32,
     systemctl: &Path,
-) -> io::Result<Option<PathBuf>> {
+) -> io::Result<UnitProof> {
     use std::io::Read as _;
     let published = units.path.join(SERVICE_NAME);
     if !is(stat, libc::S_IFREG)
@@ -289,7 +304,7 @@ fn unit_not_ours(
         || stat.st_nlink != 1
         || stat.st_size > UNIT_LIMIT
     {
-        return Ok(Some(published));
+        return Ok(UnitProof::NotOurs(published));
     }
     let fd = openat(
         &units.fd,
@@ -298,7 +313,7 @@ fn unit_not_ours(
         Mode::empty(),
     )?;
     if identity(&fstat(&fd)?) != identity(stat) {
-        return Ok(Some(published));
+        return Ok(UnitProof::NotOurs(published));
     }
     let mut bytes = Vec::new();
     std::fs::File::from(fd)
@@ -308,21 +323,23 @@ fn unit_not_ours(
         .iter()
         .find(|(_, known)| bytes == known.as_bytes())
     else {
-        return Ok(Some(published));
+        return Ok(UnitProof::NotOurs(published));
     };
     if let Some(path) = drop_in(root)? {
-        return Ok(Some(path));
+        return Ok(UnitProof::NotOurs(path));
     }
     if root == Path::new("/") {
         // What the manager would run must be exactly that unit (Astra #901 r16 P1-3, P2-5).
         let busctl = super::effective_unit::busctl_beside(systemctl)?;
         let with_pre = known.contains("ExecStartPre=");
         if let Err(disagreement) = super::effective_unit::verify(systemctl, &busctl, with_pre) {
-            eprintln!("infraternal up: {}", disagreement.text());
-            return Ok(Some(published));
+            // The unit is up's own; what differs comes from files that apply to other services
+            // too, or from an answer that can't be read. Neither is fixed by moving the unit,
+            // so it gets its own text (Astra #901 r16 P2-6).
+            return Ok(UnitProof::Shared(disagreement.text()));
         }
     }
-    Ok(None)
+    Ok(UnitProof::Ours)
 }
 
 /// What the device's agent unit in /etc is, for `server init` and the preflight to tell an
@@ -331,13 +348,18 @@ fn unit_not_ours(
 pub(in crate::up) enum UnitProof {
     /// There is no agent unit in /etc.
     Missing,
-    /// It is one `up` wrote ([`unit_not_ours`] found nothing).
+    /// It is one `up` wrote, and on a real root the service manager would run exactly it.
     Ours,
     /// It is not; the path is the one to name (the unit, or a drop-in for it).
     NotOurs(PathBuf),
+    /// It is one `up` wrote, but the service manager would run something else because of
+    /// configuration shared with other services, or its answer can't be read. The text says
+    /// which, names the shared files and says they affect every service, and never advises
+    /// removing them.
+    Shared(String),
 }
 
-/// The proof for the device's agent unit in /etc under `root` ([`unit_not_ours`]'s, with the
+/// The proof for the device's agent unit in /etc under `root` ([`unit_proof`]'s, with the
 /// service manager `systemctl`).
 ///
 /// # Errors
@@ -354,12 +376,7 @@ pub(in crate::up) fn agent_unit_proof(
     let Some(stat) = stat_at(&units, SERVICE_NAME)? else {
         return Ok(UnitProof::Missing);
     };
-    Ok(
-        match unit_not_ours(root, &units, &stat, owner, systemctl)? {
-            None => UnitProof::Ours,
-            Some(path) => UnitProof::NotOurs(path),
-        },
-    )
+    unit_proof(root, &units, &stat, owner, systemctl)
 }
 
 /// Find and check every install file a set aside would move (step 2 of the module docs).
@@ -424,8 +441,11 @@ fn outside_entries(
     if let Some(units) = units
         && let Some(stat) = stat_at(units, SERVICE_NAME)?
     {
-        if let Some(path) = unit_not_ours(root, units, &stat, owner, systemctl)? {
-            return Err(Refused::UnknownUnit(path));
+        match unit_proof(root, units, &stat, owner, systemctl)? {
+            UnitProof::Ours => {}
+            UnitProof::NotOurs(path) => return Err(Refused::UnknownUnit(path)),
+            UnitProof::Shared(text) => return Err(Refused::Conflict(io::Error::other(text))),
+            UnitProof::Missing => return Err(io::Error::other("the agent unit vanished").into()),
         }
         entries.push(Entry {
             place: Place::Units,
@@ -482,7 +502,9 @@ fn path_of(folders: &Folders, entry: &Entry) -> io::Result<PathBuf> {
 /// The preflight's conflict checks, before anything moves (step 3): on a real root, no
 /// infraternal agent process may run, and the existing-interface check runs as for a fresh
 /// install; and no unit may use the install's paths but the proven unit file in `entries`,
-/// the only exemption (Astra #901 r15 P2-7).
+/// the only exemption (Astra #901 r15 P2-7). Whatever they find, or fail to read, is a
+/// [`Refused::Conflict`] with its own text, never [`Refused::Running`]: that one's step (stop
+/// the service) would not help, and `up` would ask for it again (Astra #901 r16 P2-6).
 fn no_conflicts(
     root: &Path,
     owner: u32,
@@ -492,37 +514,31 @@ fn no_conflicts(
 ) -> Result<(), Refused> {
     let none = super::journal::Snapshot::default();
     if root == Path::new("/") && nix::unistd::geteuid().is_root() {
-        super::inspect::running_install(&none).map_err(|error| {
-            eprintln!("infraternal up: {error}");
-            Refused::Running
-        })?;
+        super::inspect::running_install(&none).map_err(Refused::Conflict)?;
     }
     let mut retiring = Vec::new();
     for entry in entries.iter().filter(|entry| entry.place == Place::Units) {
         retiring.push(path_of(folders, entry)?);
     }
-    super::inspect::installed_services_except(root, owner, systemctl, &none, &retiring)?;
+    super::inspect::installed_services_except(root, owner, systemctl, &none, &retiring)
+        .map_err(Refused::Conflict)?;
     Ok(())
 }
 
-/// Whether the service is shown stopped and, on a real root, no agent process runs.
+/// Whether the service is still shown stopped, after the unit moved. Any other conflict
+/// the checks find then is refused as itself by [`no_conflicts`], not as a start.
 fn quiet(
     root: &Path,
     owner: u32,
     systemctl: &Path,
     folders: &Folders,
     entries: &[Entry],
-) -> io::Result<bool> {
+) -> Result<bool, Refused> {
     if !super::service_stopped(systemctl)? {
         return Ok(false);
     }
-    match no_conflicts(root, owner, systemctl, folders, entries) {
-        Ok(()) => Ok(true),
-        Err(Refused::Failed(error)) => Err(error),
-        Err(
-            Refused::Running | Refused::Started(_) | Refused::Installed | Refused::UnknownUnit(_),
-        ) => Ok(false),
-    }
+    no_conflicts(root, owner, systemctl, folders, entries)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -613,10 +629,12 @@ pub(in crate::up) fn set_aside(
     if !with_files && entries.iter().any(|entry| entry.kept_as != "agent") {
         return Err(Refused::Installed);
     }
-    no_conflicts(root, owner, systemctl, &folders, &entries)?;
+    // A running service first, so it is refused as running (with "stop it" as the step)
+    // and not as the agent process or mesh interface it owns.
     if !super::service_stopped(systemctl)? {
         return Err(Refused::Running);
     }
+    no_conflicts(root, owner, systemctl, &folders, &entries)?;
     let retired = make_retired(&folders.join, owner)?;
     // Step 4: the unit and its link first, so the service manager has nothing left to start.
     let (first, mut rest): (Vec<&Entry>, Vec<&Entry>) = entries

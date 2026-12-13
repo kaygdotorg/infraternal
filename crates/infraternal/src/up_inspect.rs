@@ -1204,22 +1204,26 @@ pub(super) fn installed_services_except(
                         "An infraternal agent service is already installed. Manage that service instead of running infraternal up.",
                     ));
                 }
-                return Err(refused(
-                    match super::set_aside::agent_unit_proof(root, owner, systemctl) {
-                        Ok(super::set_aside::UnitProof::Ours) => super::UNRECORDED_INSTALL,
-                        Ok(super::set_aside::UnitProof::NotOurs(path)) => {
+                // Each cause keeps its own text: a proof that couldn't be read is that error,
+                // and shared configuration is named as shared, never as a file to move
+                // (Astra #901 r16 P2-6).
+                return Err(
+                    match super::set_aside::agent_unit_proof(root, owner, systemctl)? {
+                        super::set_aside::UnitProof::Ours => refused(super::UNRECORDED_INSTALL),
+                        super::set_aside::UnitProof::NotOurs(path) => {
                             // The exact file the refusal is about (Astra #901 r15 P2-6).
                             eprintln!(
                                 "infraternal up: {} wasn't written by infraternal up.",
                                 path.display()
                             );
-                            super::UNKNOWN_AGENT_UNIT
+                            refused(super::UNKNOWN_AGENT_UNIT)
                         }
-                        Ok(super::set_aside::UnitProof::Missing) | Err(_) => {
-                            super::UNKNOWN_AGENT_UNIT
+                        super::set_aside::UnitProof::Shared(text) => {
+                            io::Error::new(io::ErrorKind::PermissionDenied, text)
                         }
+                        super::set_aside::UnitProof::Missing => refused(super::UNKNOWN_AGENT_UNIT),
                     },
-                ));
+                );
             }
             if entry
                 .path()

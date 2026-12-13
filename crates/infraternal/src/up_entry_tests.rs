@@ -1128,6 +1128,51 @@ fn an_orphaned_drop_in_is_refused_before_anything_is_installed() {
     }
 }
 
+/// Astra #901 r16 P2-6: a set aside refused for something other than a running service says
+/// so. With the service stopped, an orphaned drop-in found by the conflict checks is an
+/// install conflict (its own text names it), never "the service is still running", whose
+/// "stop it" step would change nothing. With the service running too, running comes first.
+#[test]
+fn a_conflict_found_while_setting_aside_is_not_a_running_service() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    let join = orphaned(&machine.0);
+    let agent = machine.0.join("var/lib/infraternal/agent");
+    let drop_in = machine
+        .0
+        .join("run/systemd/system/infraternal-agent.service.d");
+    folders(&drop_in);
+    fs::write(drop_in.join("override.conf"), "[Service]\nUser=nobody\n").unwrap();
+    let (listener, server) = quiet_server();
+    machine.service_running();
+    assert_eq!(
+        up_with_flags(&listener, &server, starting_over()),
+        Err(Failure::Link(crate::up_link::LinkRefusal::AgentRunning))
+    );
+    machine.service_stopped();
+    assert_eq!(
+        up_with_flags(&listener, &server, starting_over()),
+        Err(Failure::InstallConflict)
+    );
+    let refused = super::install::set_aside::set_aside(
+        &machine.0,
+        nix::unistd::geteuid().as_raw(),
+        &machine.0.join("tools/systemctl"),
+        false,
+    );
+    assert!(
+        matches!(
+            &refused,
+            Err(super::install::set_aside::Refused::Conflict(error))
+                if error.to_string().contains(&drop_in.display().to_string())
+        ),
+        "{refused:?}"
+    );
+    assert!(agent.join("node-identity").exists());
+    assert!(!join.join("retired-1").exists());
+}
+
 /// Astra #901 r15 P2-6: an enablement link at the agent's name that points somewhere else is
 /// what the refusal names, by its own path, never the unit file beside it.
 #[test]
@@ -1623,10 +1668,17 @@ fn real_service_manager_rows() {
     );
     fs::write(shared, "[Service]\nEnvironment=LD_PRELOAD=/opt/x.so\n").unwrap();
     run(&["daemon-reload"]);
-    assert_eq!(
-        agent_unit_proof(Path::new("/"), 0, systemctl).unwrap(),
-        UnitProof::NotOurs(unit.to_owned())
+    let proof = agent_unit_proof(Path::new("/"), 0, systemctl).unwrap();
+    assert!(
+        matches!(&proof, UnitProof::Shared(text)
+            if text.contains("Environment") && text.contains(&shared.display().to_string())
+                && text.contains("every other service")),
+        "{proof:?}"
     );
+    // Named as shared, never as a file of up's to move (Astra #901 r16 P2-6).
+    let refused = set_aside(Path::new("/"), 0, systemctl, true);
+    assert!(matches!(&refused, Err(Refused::Conflict(_))), "{refused:?}");
+    left_alone();
     fs::remove_file(shared).unwrap();
     run(&["daemon-reload"]);
 

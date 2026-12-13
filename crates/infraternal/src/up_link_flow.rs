@@ -491,12 +491,15 @@ fn set_aside_unmarked(machine: &Machine) -> Result<InstallState, Failure> {
 ///
 /// # Errors
 /// [`Failure::Link`] with
-/// [`AgentRunning`](crate::up_link::LinkRefusal::AgentRunning) (the service or an agent
-/// process runs; nothing moved), [`AgentStarted`](crate::up_link::LinkRefusal::AgentStarted)
+/// [`AgentRunning`](crate::up_link::LinkRefusal::AgentRunning) (the service manager shows
+/// the service running; nothing moved), [`AgentStarted`](crate::up_link::LinkRefusal::AgentStarted)
 /// (it started after the unit moved; the unit stays set aside, the rest waits for a rerun),
 /// [`AgentInstalled`](crate::up_link::LinkRefusal::AgentInstalled) (install files and no
 /// `with_files`), or [`UnknownAgentUnit`](crate::up_link::LinkRefusal::UnknownAgentUnit) (a
-/// unit `up` didn't write, never moved); [`Failure::LocalState`] for anything else.
+/// unit `up` didn't write, never moved); [`Failure::InstallConflict`] for what a fresh
+/// install would be refused for too (another infraternal process, the mesh interface, a
+/// service using the install's paths, shared configuration that changes the agent service),
+/// printed with its own step; [`Failure::LocalState`] for anything else.
 fn set_aside(machine: &Machine, systemctl: &Path, with_files: bool) -> Result<(), Failure> {
     use super::install::set_aside::Refused;
     use crate::up_link::LinkRefusal;
@@ -527,6 +530,12 @@ fn set_aside(machine: &Machine, systemctl: &Path, with_files: bool) -> Result<()
                 path.display()
             );
             Err(Failure::Link(LinkRefusal::UnknownAgentUnit))
+        }
+        Err(Refused::Conflict(error)) => {
+            // Its own text and step; "resolve the conflict shown above" follows it, as for a
+            // fresh install refused for the same thing (Astra #901 r16 P2-6).
+            eprintln!("infraternal up: {error}");
+            Err(Failure::InstallConflict)
         }
         Err(Refused::Failed(error)) => {
             eprintln!("infraternal up: {error}");
