@@ -8594,3 +8594,37 @@ access (#341 B19).
      - **The Mac app joins a device through the CLI:** "CLI yes". The app
        never shows a join link itself (join-link §4: only a real terminal);
        its join button opens Terminal running `infraternal up <server>`.
+
+537. **Process split: browser pairs end on the device, Secrets default to
+     the server machine's own agent, no log summary without a logs device,
+     and port 443 belongs to the edge (owner, 2026-12-13, #930; answers the
+     split paper's Q2 to Q4, follows D316, D407, D477 and D517):** asked the
+     paper's questions, kayg answered "agreed" to Q2, Q3 and Q4. Asked about
+     the manual deploy steps, which had the server listen on 443 with a
+     certificate copied in, kayg said "the 443 thing is the wrong logic! we
+     decided that this is the reverse proxy feature's job right? we wanted
+     to have the edge feature?".
+     - **Q2 (a).** A device ends its browser pairs on its own relay
+       connection, one reliable stream per pair. The server is not on the
+       path.
+     - **Q3 (a).** The default Secrets host at genesis is the server
+       machine's own infraternal agent once it is enrolled. Until then,
+       Secrets says "add a device to store vaults". Never the relay or the
+       server (D491).
+     - **Q4 (a).** With no device holding the logs role, the log summary is
+       off, with a "mark a device as logs" option. The server reads nothing
+       (D491).
+     - **Port 443 is the edge's.** The reverse proxy's publish role (D316,
+       D407) owns TCP and UDP 443. On TCP it routes by name (SNI) without
+       decrypting, and every service ends its own TLS (D477). The server,
+       the relay and the web service never bind 443 or take a certificate
+       copied in by a root helper. The split paper's r2 is rewritten to
+       match.
+     - **Still open.** Q1, how a browser's stream reaches the relay. kayg
+       asked "why can't it directly talk to the relay?". With the edge
+       owning 443, the paper's r2 makes the direct path (its own name,
+       routed by the edge) the leading option. It goes to kayg after a
+       strict review.
+     - **Rejected.** Q2 (b), keeping the server on the browser path; Q3 (b),
+       no default Secrets host; Q4 (b), the server machine's agent taking
+       the log summary by default; the server owning 443.
