@@ -208,6 +208,10 @@ struct Created {
 }
 
 /// A fresh install owned by this run until the service is confirmed running.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent lifecycle facts of one install, each read on its own by rollback"
+)]
 pub(super) struct Install {
     /// Hold the system lock through activation and any rollback in Drop.
     lock: macos_service::MachineLock,

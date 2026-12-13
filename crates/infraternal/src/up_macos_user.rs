@@ -1636,6 +1636,10 @@ struct Created {
 }
 
 /// One user-mode install in progress; dropped before commit, it undoes this run.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent lifecycle facts of one install, each read on its own by rollback"
+)]
 struct Install {
     /// Where the install goes.
     paths: Paths,
