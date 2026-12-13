@@ -1069,8 +1069,9 @@ fn the_link_offer_is_this_hosts_own() {
 
 /// A fresh device's pending join makes its `WireGuard` key before the offer, so the record it
 /// offers names the key its mesh node will use; a re-run (after a rolled-back install) offers
-/// the same key and makes no second one (#801 L1).
-#[cfg(feature = "mesh")]
+/// the same key and makes no second one (#801 L1). Linux-only here: the pending join's key
+/// writer is Linux-only on this branch; the Mac one is #876's.
+#[cfg(all(feature = "mesh", target_os = "linux"))]
 #[test]
 fn a_fresh_join_offers_the_key_it_made_and_keeps_it() {
     let data = Scratch::new();
@@ -1089,8 +1090,9 @@ fn a_fresh_join_offers_the_key_it_made_and_keeps_it() {
 }
 
 /// An installed device's offer names the key its mesh node already holds, and reading it
-/// writes nothing.
-#[cfg(feature = "mesh")]
+/// writes nothing. Linux-only: it makes the key through the Linux mesh store
+/// (`node::ensure_local_key`), which a Mac's node does not use (#876).
+#[cfg(all(feature = "mesh", target_os = "linux"))]
 #[test]
 fn an_installed_device_offers_its_mesh_key_unchanged() {
     let data = Scratch::new();

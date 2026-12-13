@@ -267,6 +267,10 @@ impl Fixture {
     }
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the fixture answers at once; the trait is async for the real server"
+)]
 impl LinkServer for Fixture {
     async fn wait(&mut self, after: u32) -> Result<LinkWait, WireFailure> {
         self.waits += 1;
@@ -342,6 +346,10 @@ struct InProcess {
     signatures: Rc<Cell<u32>>,
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the in-process holder answers at once; the trait is async for the helper pipe"
+)]
 impl KeyHolder for InProcess {
     type Joined = Accepted;
 
@@ -558,7 +566,7 @@ async fn an_anchor_answer_pins_only_a_live_record() {
     let accepted = outcome.unwrap();
     assert_eq!(accepted.anchor, again.fixture.deployment.genesis);
     assert_eq!(again.signatures.get(), 0);
-    assert!(notes.is_empty());
+    assert_eq!(notes, Vec::<Note>::new());
 
     let mut stranger = Run::new(Deployment::new(), vec![Answer::Anchor]);
     let (outcome, notes) = stranger.wait().await;
