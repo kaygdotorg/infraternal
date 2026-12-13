@@ -98,20 +98,26 @@ pub(super) fn has_install_records(root: &Path) -> io::Result<bool> {
 /// ([`manual::manual_steps`], D545), worked out from what is there now: a header line, then
 /// one command per line. `None` when there is nothing foreign to move.
 ///
+/// Tests and the VM rows read the commands this way; `up` itself works them out from the
+/// records it already holds ([`RecoveryHold::manual_steps`], and the preflight), since a
+/// second open of the journal while this process holds its lock is refused.
+///
 /// # Errors
 /// The install journal or a path can't be read.
+#[cfg(test)]
 pub(super) fn manual_steps_now(root: &Path, owner: u32) -> io::Result<Option<String>> {
     let recovery = journal::inspect(root, owner)?;
     manual::manual_steps(root, owner, &recovery)
 }
 
-/// Print [`manual_steps_now`] to standard error, where the person reads them. Whether there
-/// was anything to print.
+/// Print the commands for an install `up` didn't make ([`RecoveryHold::manual_steps`]) to
+/// standard error, where the person reads them. Whether there was anything to print. Only a
+/// join settle's recovery prints them, and it holds the journal's lock while it does.
 ///
 /// # Errors
-/// The install journal or a path can't be read.
-pub(super) fn print_manual_steps(root: &Path, owner: u32) -> io::Result<bool> {
-    Ok(match manual_steps_now(root, owner)? {
+/// A path can't be read.
+pub(super) fn print_manual_steps(hold: &RecoveryHold, root: &Path, owner: u32) -> io::Result<bool> {
+    Ok(match hold.manual_steps(root, owner)? {
         Some(text) => {
             eprintln!("infraternal up: {text}");
             true
@@ -151,6 +157,22 @@ fn state_of(recovery: &journal::Snapshot) -> crate::up_link_helper::InstallState
 pub(super) struct RecoveryHold {
     /// The locked journal; nothing is written to it here.
     _journal: journal::Journal,
+    /// The records read through the lock when it was taken. Nothing else can change them
+    /// while the lock is held, so they stay current for as long as the hold lives.
+    recovery: journal::Snapshot,
+}
+
+impl RecoveryHold {
+    /// The commands for an install `up` didn't make under `root` ([`manual::manual_steps`],
+    /// D545), worked out from the records read under this lock. The journal can't be opened
+    /// again meanwhile: a second open takes its own lock, which this process's hold refuses
+    /// as another `up` still running.
+    ///
+    /// # Errors
+    /// A path can't be read.
+    pub(super) fn manual_steps(&self, root: &Path, owner: u32) -> io::Result<Option<String>> {
+        manual::manual_steps(root, owner, &self.recovery)
+    }
 }
 
 /// Lock the install journal under `root` for a join settle's recovery and say what state the
@@ -184,7 +206,13 @@ pub(super) fn hold_for_recovery(
             io::Error::other(format!("An earlier install of this device: {error}"))
         })?;
     }
-    Ok((RecoveryHold { _journal: journal }, state))
+    Ok((
+        RecoveryHold {
+            _journal: journal,
+            recovery,
+        },
+        state,
+    ))
 }
 
 /// Whether an install's records hold the infraternal agent's unit or its enablement link,

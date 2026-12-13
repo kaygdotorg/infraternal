@@ -424,13 +424,13 @@ pub(super) fn recover_settle(
             let agent = rooted(&machine.root, SERVICE_DATA);
             let recovered = match recover(&join, &agent, install) {
                 Ok(Recovered::Orphaned) if start_over => {
-                    self::set_aside(machine, &systemctl)?;
+                    self::set_aside(machine, &systemctl, &hold)?;
                     Recovered::StartOver
                 }
                 Ok(Recovered::Orphaned) => Recovered::StartOver,
                 Ok(recovered) => recovered,
                 Err(error) if pipe::foreign_agent_folder(&error) => {
-                    print_manual_steps(machine)?;
+                    print_manual_steps(machine, &hold)?;
                     return Err(Failure::Link(
                         crate::up_link::LinkRefusal::ForeignAgentFolder,
                     ));
@@ -453,7 +453,8 @@ pub(super) fn recover_settle(
 /// it, no conflicting process or unit, the service shown stopped. `up` then says where it
 /// went, on standard error, which the person sees and which a JSON result never mixes with.
 /// When something `up` didn't make is in the way, it moves nothing and prints the commands
-/// that move it aside (D545).
+/// that move it aside (D545), worked out from the records the caller's `hold` on the install
+/// journal read.
 ///
 /// # Errors
 /// [`Failure::Link`] with
@@ -466,7 +467,11 @@ pub(super) fn recover_settle(
 /// service using the install's paths, shared configuration that changes the agent service),
 /// printed with its own text, and the commands too when something `up` didn't make is part of
 /// it; [`Failure::LocalState`] for anything else.
-fn set_aside(machine: &Machine, systemctl: &Path) -> Result<(), Failure> {
+fn set_aside(
+    machine: &Machine,
+    systemctl: &Path,
+    hold: &super::install::RecoveryHold,
+) -> Result<(), Failure> {
     use super::install::set_aside::Refused;
     use crate::up_link::LinkRefusal;
     match super::install::set_aside::set_aside(&machine.root, machine.owner, systemctl) {
@@ -480,7 +485,7 @@ fn set_aside(machine: &Machine, systemctl: &Path) -> Result<(), Failure> {
         Ok(None) => Ok(()),
         Err(Refused::Running) => Err(Failure::Link(LinkRefusal::AgentRunning)),
         Err(Refused::Installed) => {
-            print_manual_steps(machine)?;
+            print_manual_steps(machine, hold)?;
             Err(Failure::Link(LinkRefusal::AgentInstalled))
         }
         Err(Refused::UnknownUnit(path)) => {
@@ -489,14 +494,14 @@ fn set_aside(machine: &Machine, systemctl: &Path) -> Result<(), Failure> {
                 "infraternal up: {} wasn't written by infraternal up.",
                 path.display()
             );
-            print_manual_steps(machine)?;
+            print_manual_steps(machine, hold)?;
             Err(Failure::Link(LinkRefusal::UnknownAgentUnit))
         }
         Err(Refused::Conflict(error)) => {
             // Its own text; "resolve the conflict shown above" follows it, as for a fresh
             // install refused for the same thing (Astra #901 r16 P2-6).
             eprintln!("infraternal up: {error}");
-            print_manual_steps(machine)?;
+            print_manual_steps(machine, hold)?;
             Err(Failure::InstallConflict)
         }
         Err(Refused::Failed(error)) => {
@@ -507,12 +512,17 @@ fn set_aside(machine: &Machine, systemctl: &Path) -> Result<(), Failure> {
 }
 
 /// Print the commands that move aside an install `up` didn't make, if there is one
-/// (`install::print_manual_steps`, D545).
+/// (`install::print_manual_steps`, D545). They are worked out from the journal records `hold`
+/// read under its lock: opening the journal again here would be refused by that same lock, as
+/// if another `up` were still running.
 ///
 /// # Errors
 /// [`Failure::LocalState`] when what is installed can't be read.
-fn print_manual_steps(machine: &Machine) -> Result<(), Failure> {
-    super::install::print_manual_steps(&machine.root, machine.owner)
+fn print_manual_steps(
+    machine: &Machine,
+    hold: &super::install::RecoveryHold,
+) -> Result<(), Failure> {
+    super::install::print_manual_steps(hold, &machine.root, machine.owner)
         .map(|_| ())
         .map_err(|error| {
             eprintln!("infraternal up: {error}");
