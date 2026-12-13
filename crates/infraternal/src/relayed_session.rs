@@ -10,14 +10,17 @@
 //! P1-1).
 //!
 //! [`session_is_relayed`] therefore also walks this process's ancestors and reads each one's
-//! start-up environment (`/proc/<pid>/environ`). The shell the shim started keeps the marker
-//! there for its whole life, whatever its children scrub. sudo's own processes sit between
-//! that shell and `up`, but the walk passes through them.
+//! start-up environment: `/proc/<pid>/environ` on Linux, the kernel's `KERN_PROCARGS2` record
+//! on macOS (read through `infraternal_shim::process_ancestry`, because this crate forbids
+//! unsafe code, #876). The shell the shim started keeps the marker there for its whole life,
+//! whatever its children scrub. sudo's own processes sit between that shell and `up`, but the
+//! walk passes through them.
 //!
 //! Who can read what, and the one place this fails open:
 //!
-//! - A root caller (the `sudo` case this module exists for) holds `CAP_SYS_PTRACE` and reads
-//!   every ancestor's environment, so for it no ancestor is ever skipped.
+//! - A root caller (the `sudo` case this module exists for) reads every ancestor's
+//!   environment (`CAP_SYS_PTRACE` on Linux; on macOS the kernel gives root every process's
+//!   record), so for it no ancestor is ever skipped.
 //! - An ordinary account reads its own processes, and the relayed shell runs as that
 //!   account, so the walk reaches it. Only for such a caller can an ancestor be unreadable
 //!   (another account's process, such as `sshd`). That ancestor is skipped, not treated as
@@ -39,7 +42,7 @@ pub(crate) const MARKER: &str = "INFRATERNAL_SESSION";
 
 /// The most ancestors the walk reads: far more than any real login chain, and a bound on a
 /// loop over a process table that may change while it runs.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_ANCESTORS: usize = 64;
 
 /// Whether `value` is a set session marker: present and not empty, as the shim sets it.
@@ -48,7 +51,7 @@ fn marks(value: Option<&OsStr>) -> bool {
 }
 
 /// Whether this process runs in a relayed terminal: its own environment carries the session
-/// marker, or (on Linux) any ancestor's start-up environment does.
+/// marker, or (on Linux and macOS) any ancestor's start-up environment does.
 pub(crate) fn session_is_relayed() -> bool {
     if marks(std::env::var_os(MARKER).as_deref()) {
         return true;
@@ -57,10 +60,55 @@ pub(crate) fn session_is_relayed() -> bool {
     {
         linux::ancestor_is_relayed(std::process::id())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::ancestor_is_relayed(std::process::id())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         false
     }
+}
+
+/// Whether a macOS `KERN_PROCARGS2` record's environment holds a non-empty marker.
+///
+/// The record is a native-endian 32-bit argument count, the executable path, NUL padding,
+/// that many argument strings, then the environment strings, each ending in NUL. Only the
+/// environment is searched: an argument such as `env INFRATERNAL_SESSION=x …` is not a
+/// marker. The environment ends at the first empty string or at the end of the record; any
+/// kernel strings after it carry no such name. A record too short for its own count marks
+/// nothing.
+///
+/// One known imprecision, on the safe side: the padding skip also eats an empty first
+/// argument, so the environment search then starts one argument early. That can only find a
+/// marker where there is none (and refuse to print a link), never miss one.
+#[cfg(any(target_os = "macos", test))]
+fn record_marks(record: &[u8]) -> bool {
+    let Some((count, rest)) = record.split_first_chunk::<4>() else {
+        return false;
+    };
+    let Ok(count) = usize::try_from(i32::from_ne_bytes(*count)) else {
+        return false;
+    };
+    // The executable path runs to its first NUL; the padding is the NULs after it.
+    let Some(path_end) = rest.iter().position(|&byte| byte == 0) else {
+        return false;
+    };
+    let Some(start) = rest[path_end..].iter().position(|&byte| byte != 0) else {
+        return false;
+    };
+    let mut strings = rest[path_end + start..].split(|&byte| byte == 0);
+    for _ in 0..count {
+        if strings.next().is_none() {
+            return false;
+        }
+    }
+    let prefix = format!("{MARKER}=");
+    strings.take_while(|entry| !entry.is_empty()).any(|entry| {
+        entry
+            .strip_prefix(prefix.as_bytes())
+            .is_some_and(|value| !value.is_empty())
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -108,6 +156,33 @@ mod linux {
                 .strip_prefix(prefix.as_bytes())
                 .is_some_and(|value| !value.is_empty())
         })
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::{MAX_ANCESTORS, record_marks};
+    use infraternal_shim::process_ancestry::{parent_of, startup_arguments};
+
+    /// Walk up from `pid`'s parent to the first process the walk cannot name or to launchd
+    /// (pid 1), and say whether any ancestor's start-up environment carries the marker. An
+    /// ancestor whose record the caller may not read (another account's process, or one that
+    /// just ended) does not mark, but the walk goes on past it while its parent is known.
+    pub(super) fn ancestor_is_relayed(pid: u32) -> bool {
+        let mut current = pid;
+        for _ in 0..MAX_ANCESTORS {
+            let Ok(parent) = parent_of(current) else {
+                return false;
+            };
+            if parent <= 1 {
+                return false;
+            }
+            if startup_arguments(parent).is_ok_and(|record| record_marks(&record)) {
+                return true;
+            }
+            current = parent;
+        }
+        false
     }
 }
 

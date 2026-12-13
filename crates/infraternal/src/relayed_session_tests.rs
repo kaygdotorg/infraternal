@@ -81,7 +81,7 @@ fn child_reports_what_it_sees() {
 /// A relayed shell that scrubs its child's environment the way sudo's `env_reset` does: the
 /// child no longer holds the marker, and still finds the relayed session through its
 /// ancestor. Without the marker anywhere the child finds none.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_scrubbed_environment_still_finds_the_relayed_shell() {
     assert_eq!(
@@ -104,7 +104,7 @@ fn a_scrubbed_environment_still_finds_the_relayed_shell() {
 }
 
 /// An empty marker is not a relayed session, in this process or in an ancestor.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn an_empty_marker_is_not_a_relayed_session() {
     assert!(!marks(Some(OsStr::new(""))));
@@ -117,6 +117,43 @@ fn an_empty_marker_is_not_a_relayed_session() {
             }
         );
     }
+}
+
+/// A `KERN_PROCARGS2` record as macOS lays it out: the argument count, the executable path,
+/// NUL padding, the arguments, then the environment.
+fn record(arguments: &[&str], environment: &[&str]) -> Vec<u8> {
+    let mut record = i32::try_from(arguments.len())
+        .unwrap()
+        .to_ne_bytes()
+        .to_vec();
+    record.extend_from_slice(b"/usr/local/bin/infraternal\0\0\0\0");
+    for item in arguments.iter().chain(environment) {
+        record.extend_from_slice(item.as_bytes());
+        record.push(0);
+    }
+    record
+}
+
+/// The macOS record parser finds a set marker in the environment, and nowhere else: not in
+/// an argument, not empty, not after the environment's end, not in a record shorter than its
+/// own count.
+#[test]
+fn the_startup_record_marks_only_from_its_environment() {
+    let set = "INFRATERNAL_SESSION=fixture";
+    assert!(record_marks(&record(&["sh"], &["HOME=/", set])));
+    assert!(!record_marks(&record(&["env", set, "up"], &["HOME=/"])));
+    assert!(!record_marks(&record(&["sh"], &["INFRATERNAL_SESSION="])));
+    assert!(!record_marks(&record(&["sh"], &["HOME=/", "", set])));
+    assert!(!record_marks(&record(&["sh"], &["INFRATERNAL_SESSIONS=x"])));
+    // More arguments counted than the record holds: no environment to search.
+    let mut short = record(&["sh"], &[set]);
+    short[..4].copy_from_slice(&3_i32.to_ne_bytes());
+    assert!(!record_marks(&short));
+    let mut negative = record(&["sh"], &[set]);
+    negative[..4].copy_from_slice(&(-1_i32).to_ne_bytes());
+    assert!(!record_marks(&negative));
+    assert!(!record_marks(&[]));
+    assert!(!record_marks(&1_i32.to_ne_bytes()));
 }
 
 /// The parent field is read after the last `)`, so a command name with spaces and
@@ -132,7 +169,7 @@ fn the_parent_is_read_after_the_command_name() {
 /// `env_reset`. The child runs as root without the marker, and still finds the relayed
 /// session. Run it where `sudo -n` needs no password:
 /// `cargo test -p infraternal --bin infraternal sudo_with_env_reset -- --ignored`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 #[ignore = "needs passwordless sudo -n with the default env_reset; a VM row runs it (#801)"]
 fn sudo_with_env_reset_still_finds_the_relayed_shell() {
