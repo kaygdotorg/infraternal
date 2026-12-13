@@ -1,4 +1,5 @@
-//! `up`'s join link on Linux, end to end (#801 L1, D498, D532; `contracts/join-link.md` §7).
+//! `up`'s join link on Linux and on a Mac in system mode, end to end (#801 L1, #876, D498,
+//! D532; `contracts/join-link.md` §7).
 //!
 //! Two processes take part, and this module holds both halves:
 //!
@@ -13,6 +14,12 @@
 //!
 //! The server's join-link routes are reached through [`HttpLinkServer`]. Its words for the
 //! person say "device", never "host" (D469).
+//!
+//! Both systems run the same steps. What differs is only where things are: the pending join
+//! (`up_link_helper::JOIN_DATA`), the agent's folder (`SERVICE_DATA`), the running agent's
+//! control folder ([`agent_control`]) and the service the person restarts ([`SERVICE_NAME`]).
+//! The installers differ too, and each starts its service through
+//! `up_link_helper::activate_settled`.
 
 use std::io::{self, Read};
 use std::path::Path;
@@ -29,8 +36,9 @@ use infraternal_sign_in::join_link::{
 use url::Url;
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "linux")]
 use super::install::manual::Rerun;
-use super::{Failure, JoinRefusalReason, LinkFlags, Machine, SERVICE_DATA};
+use super::{Failure, JoinRefusalReason, LinkFlags, Machine, SERVICE_DATA, SERVICE_NAME};
 use crate::up_link_helper::{
     self as pipe, InstallState, JOIN_DATA, Recovered, SETTLING, Served, Started, recover, serve,
     write_started,
@@ -283,7 +291,8 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
             ) {
                 Ok(holder) => holder,
                 // A failed first start made a link: `up` names both steps (remove, start over).
-                #[cfg(feature = "plugin-mesh")]
+                // Only a Linux device can be left so; a Mac's utun closes with the failed start.
+                #[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
                 Err(error) if infraternal_plugin_mesh::node::needs_start_over(&error) => {
                     let _ = write_started(&mut output, &Started::StartOver);
                     return Err(Failure::Link(crate::up_link::LinkRefusal::StartOver));
@@ -332,6 +341,7 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
                 eprintln!("infraternal up: {error}");
                 tell(&mut output, Failure::LocalState)
             })?;
+            name_mesh_folder();
             let offer = host_roster::own_offer(&home, name).map_err(|error| {
                 eprintln!("infraternal up: {error}");
                 tell(&mut output, Failure::LocalState)
@@ -348,7 +358,7 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
                         .map_err(|_| Failure::Partial)
                         .inspect_err(|_| {
                             eprintln!(
-                                "This device joined, but its infraternal agent did not reload. Restart infraternal-agent.service."
+                                "This device joined, but its infraternal agent did not reload. Restart {SERVICE_NAME}."
                             );
                         })
                 }
@@ -641,6 +651,26 @@ fn installed_home(machine: &Machine) -> io::Result<Option<IdentityHome>> {
     }
 }
 
+/// Tell the roster code where this installed device's mesh state is, so its offer names the
+/// `WireGuard` key its peers know it by. On Linux that is the agent's own default
+/// (`<data>/node-identity/mesh`), so nothing to name.
+#[cfg(target_os = "linux")]
+const fn name_mesh_folder() {}
+
+/// Tell the roster code where this installed Mac's mesh state is, so its offer names the
+/// `WireGuard` key its peers know it by. A Mac's system agent keeps it in the install's state
+/// folder (its launchd job's `--state`, `macos_service`), not under the agent's data folder;
+/// without this the offer would name no key, and a roster that took it would drop the Mac's
+/// key and leave it with no admitted peer.
+#[cfg(target_os = "macos")]
+fn name_mesh_folder() {
+    let folder = std::path::PathBuf::from(infraternal_plugin_mesh::macos_service::MACHINE_STATE);
+    if !host_roster::set_mesh_folder(folder) {
+        // Only this helper names it, once; another folder would be a bug, so say so.
+        eprintln!("infraternal up: the mesh folder was already named differently");
+    }
+}
+
 /// Enter the durable re-joining state for `home` (§7 "Re-joining" step 2): on disk first, then
 /// the running infraternal agent is told and its answer awaited, so no roster sync writes
 /// while this helper pins. An agent that is not running reads the state when it starts.
@@ -675,7 +705,7 @@ fn abort_rejoin(home: &IdentityHome) -> io::Result<()> {
 /// # Errors
 /// The agent answered and refused, or its socket is unsafe.
 fn tell_agent(action: &str) -> io::Result<()> {
-    let state = match crate::component_cli::agent_state(None) {
+    let state = match control_folder(agent_control()) {
         Ok(state) => state,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
@@ -697,6 +727,42 @@ fn tell_agent(action: &str) -> io::Result<()> {
         }
         Err(error) => Err(error),
     }
+}
+
+/// The control folder of the running agent: `control`, or the one the system unit names
+/// (Linux reads it from the trusted unit, as every local command does).
+///
+/// # Errors
+/// No such folder, or the unit or folder is not safe.
+#[cfg(target_os = "linux")]
+fn control_folder(control: Option<std::path::PathBuf>) -> io::Result<std::path::PathBuf> {
+    crate::component_cli::agent_state(control)
+}
+
+/// The control folder of the running agent: a Mac always names it (`agent_control`, or the
+/// user agent's `--state`). `plugin_control::call` then refuses one that is not this
+/// account's and private, and a missing one means no agent is running.
+///
+/// # Errors
+/// None for a named folder; kept for the Linux lookup's shape.
+#[cfg(target_os = "macos")]
+fn control_folder(control: Option<std::path::PathBuf>) -> io::Result<std::path::PathBuf> {
+    infraternal_agent::sessions::state_path(control)
+}
+
+/// The running system agent's control folder, when `up` must name it: on Linux the lookup
+/// reads it from the trusted system unit, so `None`.
+#[cfg(target_os = "linux")]
+const fn agent_control() -> Option<std::path::PathBuf> {
+    None
+}
+
+/// The running system agent's control folder: a Mac's launchd job passes `--state` with the
+/// install's own state folder (`macos_service`), which the lookup cannot read from a unit, so
+/// `up` names it.
+#[cfg(target_os = "macos")]
+fn agent_control() -> Option<std::path::PathBuf> {
+    Some(infraternal_plugin_mesh::macos_service::MACHINE_STATE.into())
 }
 
 /// Whether this device has a system install already: the agent's folder exists. An ordinary

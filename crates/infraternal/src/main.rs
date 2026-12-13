@@ -105,11 +105,11 @@ mod up;
 mod up_link;
 /// The root helper as the key holder of a join link, and the pipe `up` reaches it over
 /// (#801 L1).
-#[cfg(all(machine_up, target_os = "linux"))]
+#[cfg(all(machine_up, any(target_os = "linux", target_os = "macos")))]
 mod up_link_helper;
 /// Link mode for `up`: waiting for the join answer, checking its tag and handing the rest to
 /// the process that holds the identity key (#801 L1, D498).
-#[cfg(all(machine_up, target_os = "linux"))]
+#[cfg(all(machine_up, any(target_os = "linux", target_os = "macos")))]
 mod up_link_wait;
 
 #[cfg(feature = "plugin-server")]
@@ -1059,15 +1059,15 @@ fn run_up(matches: &ArgMatches, json_output: bool) -> ExitCode {
         any(feature = "plugin-server", feature = "plugin-mesh")
     )))]
     let host_firewall_allow = Vec::new();
-    // The join link's options exist only where a device joins by link (#801 L1).
-    #[cfg(target_os = "linux")]
+    // The join link's options exist only where a device joins by link (#801 L1, #876).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let flags = up::LinkFlags {
         link: matches.get_flag("link"),
         rejoin: matches.get_flag("rejoin"),
         abort: matches.get_flag("abort"),
         start_over: matches.get_flag("start-over"),
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let flags = up::LinkFlags::default();
     if flags.abort && !flags.rejoin {
         return report_failure_as(

@@ -15,13 +15,6 @@
 //! The secret, the origin, the link text, the offer, the tags and the host's checks on a
 //! proposal come from the shared join-link core (`infraternal_roster::join_link`) and the host
 //! roster; nothing here re-implements them.
-#![cfg_attr(
-    not(any(test, target_os = "linux")),
-    allow(
-        dead_code,
-        reason = "only a Linux device joins by link (#801 L1); a Mac's link mode is #876's"
-    )
-)]
 
 use std::io::{self, Write};
 

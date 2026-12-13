@@ -2523,3 +2523,22 @@ fn a_refusal_reaches_up_by_name() {
         Started::Refused(sent) if sent == code
     ));
 }
+
+/// A Mac's pending join sits beside its install's base folder, never inside it (#876). On a
+/// Mac that base folder existing means "a system install is here": `up` would refresh instead
+/// of joining, and user mode would refuse, after any join that failed and kept its key.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_macs_pending_join_is_not_inside_its_install_base() {
+    use infraternal_plugin_mesh::macos_service::MACHINE_BASE;
+    let join = std::path::Path::new(JOIN_DATA);
+    assert!(
+        !join.starts_with(MACHINE_BASE),
+        "the pending join is inside the install base"
+    );
+    assert_eq!(
+        join.parent(),
+        std::path::Path::new(MACHINE_BASE).parent(),
+        "the pending join is a sibling of the install base"
+    );
+}

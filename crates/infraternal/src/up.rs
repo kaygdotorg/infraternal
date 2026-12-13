@@ -39,8 +39,9 @@ pub(crate) mod macos_user;
 #[path = "up_termination.rs"]
 mod termination;
 
-/// `up`'s join link on Linux: the person's side and the root helper's (#801 L1).
-#[cfg(target_os = "linux")]
+/// `up`'s join link on Linux and on a Mac in system mode: the person's side and the root
+/// helper's (#801 L1, #876).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "up_link_flow.rs"]
 mod link_flow;
 
@@ -251,17 +252,9 @@ pub(crate) enum Failure {
     /// The host firewall rules given to `up`, or the SSH session, could not be read.
     HostFirewall,
     /// Join-link mode cannot start here (join-link §4, §7 "Re-joining").
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "only a Linux device joins by link (#801 L1)")
-    )]
     Link(crate::up_link::LinkRefusal),
     /// The join link's request ended without a join, and how: it expired, the server ended
     /// it, or this device signed and no commit arrived.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "only a Linux device joins by link (#801 L1)")
-    )]
     LinkEnded(crate::up_link::LinkEndKind),
 }
 
@@ -522,16 +515,13 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
 
 /// What the person asked `up` for besides the server: the join link's options (#801 L1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(
-    not(target_os = "linux"),
-    allow(dead_code, reason = "only a Linux device joins by link (#801 L1)")
-)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "four independent command-line switches, checked together in main"
 )]
 pub(crate) struct LinkFlags {
-    /// `--link`: join by link. Every Linux join does; on an installed device it re-joins.
+    /// `--link`: join by link. Every join of a Linux device or a Mac in system mode does; on an
+    /// installed device it re-joins.
     pub(crate) link: bool,
     /// `--rejoin`: join again, even with a roster (join-link §7 "Re-joining").
     pub(crate) rejoin: bool,
@@ -924,6 +914,12 @@ pub(crate) async fn run(
     // Contact the server before the system-mode refresh asks for administrator access (#802).
     #[cfg(target_os = "macos")]
     check_server(&server).await?;
+    // An installed Mac joins the roster again by link, with no new install (join-link §7
+    // "Re-joining", §9). It comes before the refresh below, which any installed Mac takes.
+    #[cfg(target_os = "macos")]
+    if link_flow::installed() && (flags.link || flags.rejoin) {
+        return link_flow::rejoin(&server, &origin, sudo, flags, json_output, cancelled).await;
+    }
     #[cfg(target_os = "macos")]
     match macos::system_install_exists() {
         Ok(true) => {
@@ -1009,8 +1005,6 @@ pub(crate) async fn run(
         check_server(&server).await?;
         return link_flow::rejoin(&server, &origin, sudo, flags, json_output, cancelled).await;
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = flags;
     #[cfg(target_os = "linux")]
     if !helper_sets_aside {
         install_preflight(&machine)?;
@@ -1036,12 +1030,11 @@ pub(crate) async fn run(
         run_sudo_helper(check, INSTALL_CHECK_REQUEST, cancelled).await?;
     }
     let hostname = local_hostname();
-    // Every Linux join is a join link (join-link §7, "Downgrade is closed"). The terminal is
-    // checked before sudo or the server is asked for anything, and the root helper holds the
-    // identity key and names the installation ID, so a second run reuses both.
-    #[cfg(target_os = "linux")]
+    // Every join of a Linux device or a Mac in system mode is a join link (join-link §7,
+    // "Downgrade is closed"; #876). The terminal is checked before sudo or the server is asked
+    // for anything, and the root helper holds the identity key and names the installation ID,
+    // so a second run reuses both.
     let terminal = link_flow::open_terminal(flags)?;
-    #[cfg(target_os = "linux")]
     let mut link = match link_flow::Link::begin(sudo, flags, &hostname, terminal, json_output)
         .await
         .inspect_err(|_| eprintln!("{}", nothing_installed()))?
@@ -1049,10 +1042,7 @@ pub(crate) async fn run(
         link_flow::Begun::Offer(link) => *link,
         link_flow::Begun::Aborted => return Ok(nothing_to_abort(json_output)),
     };
-    #[cfg(target_os = "linux")]
     let host_id = link.host_id();
-    #[cfg(not(target_os = "linux"))]
-    let host_id = uuid::Uuid::new_v4();
     #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
     let old = retire_previous::inspect(json_output);
     #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
@@ -1065,19 +1055,10 @@ pub(crate) async fn run(
             .map_err(|error| map_remote_failure(&error))?;
         let fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode(key_digest));
         let short_key = machine_key_short(&fingerprint).ok_or(Failure::Failed)?;
-        #[cfg(target_os = "linux")]
         let body = link.start_body(&server, &hostname, &fingerprint)?;
-        #[cfg(not(target_os = "linux"))]
-        let body = machine_start_body(host_id, &hostname, &fingerprint, JoinMode::System)?;
         let approval = start_approval(&server, &body).await?;
         // The link carries the join secret: only the controlling terminal sees it (§4).
-        #[cfg(target_os = "linux")]
         link.show(&server, &approval.user_code)?;
-        #[cfg(not(target_os = "linux"))]
-        {
-            let link = join_approval_link(&server, &approval.user_code);
-            print_approval(json_output, &short_key, &approval.user_code, &link)?;
-        }
         let progress = Progress::start(
             "Waiting for approval",
             infraternal_plugin_api::present::OutputStyle::for_progress(
@@ -1089,7 +1070,6 @@ pub(crate) async fn run(
         );
         // The approver's answer, this device's possession proof and the keeper's commit come
         // first; the server approves the request only once the roster took this device.
-        #[cfg(target_os = "linux")]
         link.wait(&server, &approval.poll_token, approval.lifetime)
             .await?;
         let invitation = wait_for_approval(
@@ -1119,10 +1099,7 @@ pub(crate) async fn run(
         _ => None,
     };
     invitation.wipe();
-    #[cfg(target_os = "linux")]
     let installed = link.install(&payload).await;
-    #[cfg(not(target_os = "linux"))]
-    let installed = invoke_sudo(sudo, &payload, json_output, cancelled).await;
     if cancelled.received().is_some() {
         if installed.is_ok() {
             eprintln!(
@@ -1216,7 +1193,6 @@ fn already_joined(origin: &str, json_output: bool) -> ExitCode {
 }
 
 /// `up --rejoin --abort` on a device with no install: there is no re-joining state to leave.
-#[cfg(target_os = "linux")]
 fn nothing_to_abort(json_output: bool) -> ExitCode {
     emit(
         CommandResult::new(
@@ -1340,6 +1316,22 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
     check_image(private_input)?;
     let server = server_url(server_input)?;
     let origin = server_origin(&server)?;
+    // The first four bytes say what `up` asks for: a join link's start frame keeps the pipe
+    // open for the whole link (#801 L1); anything else is one private input read to its end.
+    // They are read before a Mac's refresh below, because an installed Mac's re-join by link
+    // must reach the link, not refresh the install (#876).
+    let mut marker = [0; 4];
+    let mut marker_read = 0;
+    while marker_read < marker.len() {
+        match private_input.read(&mut marker[marker_read..]) {
+            Ok(0) => break,
+            Ok(read) => marker_read += read,
+            Err(_) => return Err(Failure::Refused(JoinRefusalReason::HandoffInvalid)),
+        }
+    }
+    if marker_read == marker.len() && marker == crate::up_link_helper::START {
+        return link_flow::helper(&machine, &origin, private_input);
+    }
     #[cfg(target_os = "macos")]
     {
         let executable =
@@ -1352,21 +1344,6 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
                 return Err(Failure::Partial);
             }
         }
-    }
-    // The first four bytes say what `up` asks for: a join link's start frame keeps the pipe
-    // open for the whole link (#801 L1); anything else is one private input read to its end.
-    let mut marker = [0; 4];
-    let mut marker_read = 0;
-    while marker_read < marker.len() {
-        match private_input.read(&mut marker[marker_read..]) {
-            Ok(0) => break,
-            Ok(read) => marker_read += read,
-            Err(_) => return Err(Failure::Refused(JoinRefusalReason::HandoffInvalid)),
-        }
-    }
-    #[cfg(target_os = "linux")]
-    if marker_read == marker.len() && marker == crate::up_link_helper::START {
-        return link_flow::helper(&machine, &origin, private_input);
     }
     let mut input = Zeroizing::new(marker[..marker_read].to_vec());
     private_input
@@ -1392,13 +1369,7 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
         return Ok(());
     }
     let handoff = read_handoff(&mut input.as_slice())?;
-    install_handoff(
-        &machine,
-        &origin,
-        handoff,
-        #[cfg(target_os = "linux")]
-        None,
-    )
+    install_handoff(&machine, &origin, handoff, None)
 }
 
 /// Install from an approved handoff as root, keeping the local install under rollback until
@@ -1409,7 +1380,7 @@ fn install_handoff(
     machine: &Machine,
     origin: &str,
     handoff: Handoff,
-    #[cfg(target_os = "linux")] settle: Option<crate::up_link_helper::Settle>,
+    settle: Option<crate::up_link_helper::Settle>,
 ) -> Result<(), Failure> {
     #[cfg(all(
         target_os = "linux",
@@ -1532,9 +1503,23 @@ fn install_handoff(
                             || crate::up_link_helper::kept_for_next_up(error)
                     });
                 }
+                // The Mac node keeps its key in the machine state folder, not beside the
+                // identity, so the join's key is moved there (`Settle::with_mesh_state`).
                 #[cfg(target_os = "macos")]
-                let activation =
-                    env::current_exe().and_then(|image| install.activate(&image, host));
+                let settle = settle.map(|settle| {
+                    settle.with_mesh_state(Path::new(
+                        infraternal_plugin_mesh::macos_service::MACHINE_STATE,
+                    ))
+                });
+                #[cfg(target_os = "macos")]
+                let activation = crate::up_link_helper::activate_settled(
+                    settle.as_ref(),
+                    Path::new(SERVICE_DATA),
+                    &mut install,
+                    |install| env::current_exe().and_then(|image| install.activate(&image, host)),
+                    // The Mac installer's own rollback unloads a job it loaded.
+                    |_| Ok(()),
+                );
                 activation.map_err(|error| activation_failure(&error))
             }
             .await;

@@ -1231,8 +1231,9 @@ fn up_action() -> ActionDefinition {
             "Administrator input rules saved for a host policy that drops by default. A joined host only opens mesh input, so these take effect only if a server policy is added; `up` records the current SSH port automatically.",
         ),
     ));
-    // Join links (#801 L1, join-link §7): every Linux join is one; these say how.
-    #[cfg(target_os = "linux")]
+    // Join links (#801 L1, join-link §7): every join of a Linux device or a Mac in system mode
+    // is one (#876); these say how.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     inputs.extend([
         (
             "link".to_owned(),
@@ -1305,10 +1306,15 @@ fn up_action() -> ActionDefinition {
         "Join the roster again from a device that is already installed.",
     );
     #[cfg(target_os = "macos")]
-    let action = action.with_example(
-        "up https://infra.example.org --system",
-        "Add a Mac that has no logged-in user, as a root system service.",
-    );
+    let action = action
+        .with_example(
+            "up https://infra.example.org --system",
+            "Add a Mac that has no logged-in user, as a root system service.",
+        )
+        .with_example(
+            "up https://infra.example.org --system --rejoin",
+            "Join the roster again from a Mac that is already installed in system mode.",
+        );
     #[cfg(not(machine_up))]
     let action = action.not_available_yet();
     action

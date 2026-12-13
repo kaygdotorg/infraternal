@@ -196,6 +196,7 @@ pub(super) fn recover_with(
 
 /// What `uninstall --system` found of a [`SETTLING`] marker in the pending join
 /// ([`proven_settle_marker`]).
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MarkerProof {
     /// No marker.
@@ -223,6 +224,7 @@ pub(crate) enum MarkerProof {
 ///
 /// # Errors
 /// Never for the marker itself; only when it can't be told whether there is one.
+#[cfg(target_os = "linux")]
 pub(crate) fn proven_settle_marker(join: &Path, agent: &Path) -> io::Result<MarkerProof> {
     let marker = join.join(SETTLING);
     match std::fs::symlink_metadata(&marker) {
@@ -320,6 +322,7 @@ fn marker_digest(contents: &[u8]) -> Option<[u8; 32]> {
 }
 
 /// The installation ID in marker `contents`, when they are this build's form.
+#[cfg(target_os = "linux")]
 fn marker_installation(contents: &[u8]) -> Option<uuid::Uuid> {
     if contents.len() == MARKER_BYTES {
         uuid::Uuid::from_slice(&contents[32..]).ok()

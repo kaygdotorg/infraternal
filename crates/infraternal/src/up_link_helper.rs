@@ -16,6 +16,9 @@
 //! limits ([`MAX_FRAME_BYTES`]), never by a number typed here. After the link phase the
 //! helper writes today's text markers (`UP_STAGE=`, `UP_RESULT=`) as before.
 //!
+//! The same helper holds the key on a Mac in system mode (#876): `up` reaches it through the
+//! same `sudo`, and only the pending join's folder differs ([`JOIN_DATA`]).
+//!
 //! **Where the key lives before the install.** The installer refuses an existing agent folder
 //! and removes it on rollback (`up_install.rs`), so a fresh host's key waits in its own
 //! folder, [`JOIN_DATA`] (root, mode 0700, never a link). Its key file names the installation
@@ -61,7 +64,17 @@ use infraternal_roster::{Digest, Pin};
 use zeroize::Zeroizing;
 
 /// The pending join of a fresh host, before the installer makes the agent's folder.
+#[cfg(target_os = "linux")]
 pub(super) const JOIN_DATA: &str = "/var/lib/infraternal/join";
+/// The pending join of a fresh Mac, before the installer makes the agent's folder (#876).
+///
+/// It sits beside the install's base folder, not inside it: on a Mac that base folder existing
+/// is what "this Mac has a system install" means (`up`'s preflight and refresh, user mode's
+/// refusal, the mesh helper), so a pending join inside it would turn the next `up` after a
+/// failed join into a refresh of an install that does not exist. `Settle::apply` removes it
+/// once the key moved into the agent's folder.
+#[cfg(target_os = "macos")]
+pub(super) const JOIN_DATA: &str = "/Library/Application Support/infraternal-join";
 
 /// The settle marker in the pending join folder: written before [`Settle::apply`] pins, and
 /// removed only once the install committed or the undo put everything back. It holds the
@@ -1618,6 +1631,7 @@ mod join_dir;
 mod recover_settle;
 pub(crate) use join_dir::FileId;
 pub(super) use recover_settle::{InstallState, Recovered, foreign_agent_folder, recover};
+#[cfg(target_os = "linux")]
 pub(crate) use recover_settle::{MarkerProof, proven_settle_marker};
 
 /// The settle, the key holder and recovery, each on a private scratch root.
