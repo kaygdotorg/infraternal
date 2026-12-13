@@ -13,7 +13,10 @@
 //!    such entry when `up` prints it, so nothing kept earlier is ever in the way or replaced.
 //! 3. One `sudo mkdir -p <kept>/<parent> && sudo mv <path> <kept>/<parent>/` per path: every
 //!    file keeps its place under `<kept>`, so no two can collide (the unit and its link share
-//!    a name).
+//!    a name). A `/usr/local/bin/infraternal` that isn't `up`'s own link is one of them (orch
+//!    on r13c). When it is the very program running `up`, a first step copies it into the
+//!    person's home (`cp /usr/local/bin/infraternal ~/infraternal`, no sudo) and the text says
+//!    to run `~/infraternal` again, so the program isn't gone when the person reruns it.
 //! 4. `sudo systemctl daemon-reload` when a service file or drop-in moved.
 //! 5. `sudo chmod 0711 /var/lib/infraternal` when the data folder is root's with another
 //!    mode: the mode an install gives it, which the preflight requires.
@@ -22,7 +25,10 @@
 //! named, and so is what a server keeps in the data folder (`server`, `join`,
 //! `host-firewall-server.json`).
 
-use super::{BASE_DATA, SERVICE_NAME, existing, journal, owns_recovery_path, remaining};
+use super::{
+    BASE_DATA, PATH_BINARY, SERVICE_BINARY, SERVICE_NAME, existing, journal, owns_recovery_path,
+    remaining,
+};
 use std::{fs, io, os::unix::fs::MetadataExt, path::Path};
 
 /// The agent's unit and its enablement link, relative to the root, in the order they move.
@@ -64,6 +70,15 @@ pub(in crate::up) fn foreign_paths(
         if remaining(&root.join(relative), recovery)?.is_some() {
             paths.push(relative.to_owned());
         }
+    }
+    // The command on the PATH, unless it is `up`'s own link to the installed program.
+    let local = PATH_BINARY.trim_start_matches('/');
+    if let Some(metadata) = remaining(&root.join(local), recovery)?
+        && !(metadata.file_type().is_symlink()
+            && metadata.uid() == owner
+            && fs::read_link(root.join(local))? == Path::new(SERVICE_BINARY))
+    {
+        paths.push(local.to_owned());
     }
     for folder in super::set_aside::DROP_IN_FOLDERS {
         for name in super::set_aside::DROP_INS {
@@ -126,6 +141,20 @@ pub(in crate::up) fn manual_steps(
     owner: u32,
     recovery: &journal::Snapshot,
 ) -> io::Result<Option<String>> {
+    let running = fs::metadata("/proc/self/exe")
+        .ok()
+        .map(|program| (program.dev(), program.ino()));
+    steps_text(root, owner, recovery, running)
+}
+
+/// [`manual_steps`] with the running program's device and inode given, so a test can make
+/// a scratch `/usr/local/bin/infraternal` the running one.
+fn steps_text(
+    root: &Path,
+    owner: u32,
+    recovery: &journal::Snapshot,
+    running: Option<(u64, u64)>,
+) -> io::Result<Option<String>> {
     let paths = foreign_paths(root, owner, recovery)?;
     if paths.is_empty() {
         return Ok(None);
@@ -141,6 +170,15 @@ pub(in crate::up) fn manual_steps(
             .ok_or_else(|| io::Error::other("no free name for the kept folder"))?;
     };
     let mut steps = Vec::new();
+    // The program running `up` is about to move: a copy the person owns stays runnable.
+    let relative = PATH_BINARY.trim_start_matches('/');
+    let local = root.join(relative);
+    let runs_from_local = paths.iter().any(|path| path == relative)
+        && fs::metadata(&local)
+            .is_ok_and(|program| Some((program.dev(), program.ino())) == running);
+    if runs_from_local {
+        steps.push(format!("cp {} ~/infraternal", word(&local)));
+    }
     if paths.iter().any(|path| path == SERVICE_FILES[0]) {
         steps.push(format!("sudo systemctl stop {SERVICE_NAME}"));
     }
@@ -170,8 +208,13 @@ pub(in crate::up) fn manual_steps(
     {
         steps.push(format!("sudo chmod 0711 {}", word(&base)));
     }
+    let again = if runs_from_local {
+        "then run ~/infraternal with the same options"
+    } else {
+        "then run the same infraternal up command again"
+    };
     let mut text = format!(
-        "This device has an infraternal agent install that infraternal up didn't make, so up stops here and changes nothing. To keep its keys and any Secrets and go on, run these commands, which move it into {}, then run the same infraternal up command again:",
+        "This device has an infraternal agent install that infraternal up didn't make, so up stops here and changes nothing. To keep its keys and any Secrets and go on, run these commands, which move it into {}, {again}:",
         kept.display()
     );
     for step in steps {
@@ -199,7 +242,11 @@ fn word(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     //! The steps text for a scratch root: the order, the kept folder and the quoting.
-    use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+        path::Path,
+    };
 
     /// A foreign unit, its link, a drop-in and an agent folder give one command each, in the
     /// module docs' order, with the service stopped first and the manager reloaded after.
@@ -267,6 +314,55 @@ mod tests {
         let text = super::manual_steps(&root, owner, &none).unwrap().unwrap();
         assert!(
             text.contains(&format!("move it into {r}/var/lib/infraternal-kept-2,")),
+            "{text}"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A `/usr/local/bin/infraternal` that isn't `up`'s own link moves into the kept folder;
+    /// `up`'s own link stays. When it is the running program, it is copied home first and the
+    /// rerun names the copy (orch on r13c).
+    #[test]
+    fn a_command_on_the_path_up_didnt_link_moves_aside() {
+        let root = std::env::temp_dir().join(format!("manual-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(root.join("usr/local/bin")).unwrap();
+        let local = root.join("usr/local/bin/infraternal");
+        let owner = nix::unistd::geteuid().as_raw();
+        let none = super::journal::Snapshot::default();
+        std::os::unix::fs::symlink(super::SERVICE_BINARY, &local).unwrap();
+        assert_eq!(super::manual_steps(&root, owner, &none).unwrap(), None);
+        fs::remove_file(&local).unwrap();
+        fs::write(&local, "#!/bin/sh\n").unwrap();
+        let r = root.display();
+        let text = super::steps_text(&root, owner, &none, None)
+            .unwrap()
+            .unwrap();
+        let steps: Vec<&str> = text.lines().skip(1).map(str::trim).collect();
+        assert_eq!(
+            steps,
+            [
+                format!("sudo mkdir -m 0700 {r}/var/lib/infraternal-kept-1"),
+                format!(
+                    "sudo mkdir -p {r}/var/lib/infraternal-kept-1/usr/local/bin && sudo mv {r}/usr/local/bin/infraternal {r}/var/lib/infraternal-kept-1/usr/local/bin/"
+                ),
+            ]
+        );
+        assert!(
+            text.contains("then run the same infraternal up command again:"),
+            "{text}"
+        );
+        let metadata = fs::metadata(&local).unwrap();
+        let text = super::steps_text(&root, owner, &none, Some((metadata.dev(), metadata.ino())))
+            .unwrap()
+            .unwrap();
+        let steps: Vec<&str> = text.lines().skip(1).map(str::trim).collect();
+        assert_eq!(
+            steps[0],
+            format!("cp {r}/usr/local/bin/infraternal ~/infraternal")
+        );
+        assert_eq!(steps.len(), 3);
+        assert!(
+            text.contains("then run ~/infraternal with the same options:"),
             "{text}"
         );
         fs::remove_dir_all(&root).unwrap();

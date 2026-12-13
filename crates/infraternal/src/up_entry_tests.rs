@@ -718,6 +718,39 @@ fn service_files_without_a_data_folder_move_aside_by_their_commands() {
     assert!(!machine.0.join("var/lib/infraternal").exists());
 }
 
+/// Orch on r13c: a `/usr/local/bin/infraternal` that isn't `up`'s own link is infraternal-
+/// shaped, so the preflight prints exact commands for it too; followed as printed, they move it
+/// into a root-only kept folder and `up` goes on.
+#[test]
+fn a_command_on_the_path_up_didnt_link_moves_aside_by_its_commands() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    folders(&machine.0.join("var/lib"));
+    folders(&machine.0.join("usr/local/bin"));
+    let local = machine.0.join("usr/local/bin/infraternal");
+    crate::test_executable::write(&local, "#!/bin/sh\n", 0o755);
+    machine.service_stopped();
+    let (listener, server) = quiet_server();
+    assert_eq!(
+        up_without_contact_at(&listener, &server),
+        Err(Failure::InstallConflict)
+    );
+    assert!(local.exists());
+    follow_manual_steps(&machine.0);
+    TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
+    assert_eq!(
+        up_without_contact_at(&listener, &server),
+        Err(Failure::Unreachable),
+        "the preflight still refused"
+    );
+    TEST_SERVER_CHECK.set(None);
+    assert!(fs::symlink_metadata(&local).is_err());
+    let kept = kept_folder(&machine.0);
+    assert!(root_only(&kept));
+    assert!(kept.join("usr/local/bin/infraternal").exists());
+}
+
 /// Astra #901 r13 P1: a set aside checks the agent folder itself first. One that others may
 /// change, or a link in its place, is refused, and nothing moves.
 #[test]
@@ -1440,7 +1473,9 @@ fn the_settle_check_says_joined_only_for_the_enrolled_server() {
 ///    its commands stop the service and move it all; preflight passes.
 /// 4. This join's own agent folder with the service running (a transient unit): refused as
 ///    running; the printed stop, as printed; then the set aside moves the folder.
-/// 5. An agent unit a package would own, in /usr/lib/systemd/system: the preflight names the
+/// 5. A `/usr/local/bin/infraternal` that isn't `up`'s link (orch on r13c): its commands move
+///    it; preflight passes.
+/// 6. An agent unit a package would own, in /usr/lib/systemd/system: the preflight names the
 ///    file and whose call it is, with no command (orch on r13c).
 ///
 /// Run only on a throwaway VM with no infraternal install, as root through sudo from a
@@ -1467,6 +1502,7 @@ fn real_service_manager_rows() {
             let _ = fs::remove_file("/etc/systemd/system/service.d/10-infraternal-row.conf");
             let _ = fs::remove_dir("/etc/systemd/system/service.d");
             let _ = fs::remove_dir_all("/var/lib/infraternal");
+            let _ = fs::remove_file("/usr/local/bin/infraternal");
             let _ = fs::remove_file("/usr/lib/systemd/system/infraternal-agent.service");
             for kept in kept_folders() {
                 let _ = fs::remove_dir_all(kept);
@@ -1706,15 +1742,21 @@ fn real_service_manager_rows() {
     assert!(fs::symlink_metadata(base.join("agent")).is_err());
     fs::remove_dir_all(base).unwrap();
 
-    // Row 5: an agent unit where a package would put it is named with whose call it is, and
+    // Row 5: a command on the PATH that isn't up's link: its commands move it aside.
+    let local = Path::new("/usr/local/bin/infraternal");
+    crate::test_executable::write(local, "#!/bin/sh\n", 0o755);
+    follow_printed("row 5");
+    assert!(fs::symlink_metadata(local).is_err());
+
+    // Row 6: an agent unit where a package would put it is named with whose call it is, and
     // no command.
     fs::write(packaged, "[Service]\nExecStart=/bin/sleep 600\n").unwrap();
     run(&["daemon-reload"]);
     let text = super::install::preflight(Path::new("/"), 0)
         .err()
-        .unwrap_or_else(|| panic!("row 5: a packaged unit passed the preflight"))
+        .unwrap_or_else(|| panic!("row 6: a packaged unit passed the preflight"))
         .to_string();
-    println!("row 5: {text}");
+    println!("row 6: {text}");
     assert!(
         text.contains(&packaged.display().to_string()) && text.contains("your call"),
         "{text}"
