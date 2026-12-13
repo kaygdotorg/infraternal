@@ -622,8 +622,9 @@ async fn an_anchor_after_an_interrupted_enrollment_is_refused_and_frees_its_plac
 }
 
 /// An anchor refusal is final even when its relay is gone (Astra slice c r4): the relay table
-/// lives in memory and can evict it while the request row is still pending. A new tap then reads
-/// the refusal kept on the row: the approver's next answer, a proposal now, gets the same
+/// lives in memory and can evict it while the request row is still pending. The host's wait
+/// reads the refusal kept on the row and is over at once, before anyone taps again. A new tap
+/// reads it too: the approver's next answer, a proposal now, gets the same
 /// refusal and way out, the host's wait is over, no checkpoint is cached or served for the
 /// proposal's pin, and the request is never approved. A request that was never refused taps,
 /// answers and commits as before.
@@ -641,6 +642,10 @@ async fn an_anchor_refusal_outlasts_its_relay() {
     assert_eq!(refused["reason"], "anchor_refused");
 
     f.auth.link_evict_for_test(&code).await;
+    assert_eq!(
+        f.auth.link_wait(&poll, 0, NOW, None).await.unwrap(),
+        LinkWait::Ended
+    );
     tap(&mut f, &code).await.unwrap();
     let proposal = add_answer(&approver, &host, &code);
     let pin = proposal.pin.clone();
@@ -676,6 +681,10 @@ async fn an_anchor_refusal_outlasts_its_relay() {
     // Another request, never refused, is unaffected by the first one's mark.
     let other = Host::new("build-02");
     let (other_poll, other_code) = start(&f, &other, true).await;
+    assert_eq!(
+        f.auth.link_wait(&other_poll, 0, NOW, None).await.unwrap(),
+        LinkWait::Pending
+    );
     tap(&mut f, &other_code).await.unwrap();
     f.auth
         .link_propose(&f.session, add_answer(&approver, &other, &other_code), NOW)

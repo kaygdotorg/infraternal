@@ -950,12 +950,18 @@ impl Auth {
 
     /// One read of what a waiting host should see now.
     async fn link_wait_read(&self, poll_hash: &str, after: u32, now: i64) -> Result<LinkWait> {
-        let code_hash = self.link_request(poll_hash, now).await?;
+        let (code_hash, refused) = self.link_request_and_refusal(poll_hash, now).await?;
         let mut relays = self.link_relays.lock().await;
         relays.prune(now);
-        // No relay yet: nobody has tapped Approve.
+        // No relay: nobody has tapped Approve yet, or the relay that refused an anchor was
+        // evicted. The refusal kept on the row ends the wait all the same, so the host stops as
+        // soon as the refusal is recorded instead of waiting out the request.
         let Some(relay) = relays.0.get(&code_hash) else {
-            return Ok(LinkWait::Pending);
+            return Ok(if refused {
+                LinkWait::Ended
+            } else {
+                LinkWait::Pending
+            });
         };
         Ok(match (&relay.stage, &relay.answer) {
             (Stage::Committed(change), _) => LinkWait::Committed {
@@ -1000,23 +1006,32 @@ impl Auth {
     /// [`FINALIZE_GRACE`] past the end ([`Relay::live`]). So a host whose request ends while the
     /// keeper orders its change keeps waiting and collects the commit, never a refusal (#801).
     async fn link_request(&self, poll_hash: &str, now: i64) -> Result<String> {
-        let code_hash: Option<String> = sqlx::query_scalar(
-            "SELECT code_hash FROM approvals WHERE token_hash=? AND expires>? \
+        self.link_request_and_refusal(poll_hash, now)
+            .await
+            .map(|(code_hash, _)| code_hash)
+    }
+
+    /// [`Self::link_request`], read in the same query with whether the request's row keeps an
+    /// anchor refusal ([`Self::link_refuse`]). A request found only through its relay reads as
+    /// not refused here: its relay says how it stands.
+    async fn link_request_and_refusal(&self, poll_hash: &str, now: i64) -> Result<(String, bool)> {
+        let row: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT code_hash,link_refused FROM approvals WHERE token_hash=? AND expires>? \
              AND kind='join_machine' AND link_offer IS NOT NULL",
         )
         .bind(poll_hash)
         .bind(now)
         .fetch_optional(&self.pool)
         .await?;
-        if let Some(code_hash) = code_hash {
-            return Ok(code_hash);
+        if let Some((code_hash, refused)) = row {
+            return Ok((code_hash, refused.as_deref() == Some(ANCHOR_REFUSED)));
         }
         let relays = self.link_relays.lock().await;
         relays
             .0
             .iter()
             .find(|(_, relay)| relay.poll_hash == poll_hash && relay.live(now))
-            .map(|(code_hash, _)| code_hash.clone())
+            .map(|(code_hash, _)| (code_hash.clone(), false))
             .ok_or(Error::Denied)
     }
 
