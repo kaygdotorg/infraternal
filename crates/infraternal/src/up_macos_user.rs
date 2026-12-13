@@ -37,8 +37,9 @@ pub(crate) mod app;
 #[path = "up_macos_permissions.rs"]
 pub(crate) mod permissions;
 
+use super::link_flow::{self, Link};
 use super::{
-    Cancellation, Failure, JoinMode, MACOS_USER_REFRESH_MESSAGE, SUDO_CANDIDATES,
+    Cancellation, Failure, JoinMode, LinkFlags, MACOS_USER_REFRESH_MESSAGE, SUDO_CANDIDATES,
     approval_display_is_terminal, check_server, join_approval_link, joined_message, local_hostname,
     machine_key_short, machine_start_body, map_remote_failure, needs_terminal, print_approval,
     server_url, start_approval, trusted_tool, wait_for_approval,
@@ -402,9 +403,15 @@ async fn install_helper(
     }
 }
 
-/// Request a fresh user-mode approval, enroll as this person, and start the `LaunchAgent`.
+/// Join this Mac in user mode by link, enroll as this person, and start the `LaunchAgent`.
+///
+/// Every user-mode join is a join link, as on Linux and in system mode (#876, D532): `up`
+/// holds the identity key itself (the agent runs as the person) in a pending join beside the
+/// user install, and the accepted roster is pinned right before the agent first starts. An
+/// installed Mac with `--link` or `--rejoin` joins the roster again instead of refreshing.
 pub(crate) async fn run(
     server_input: &str,
+    flags: LinkFlags,
     json_output: bool,
     cancelled: &Cancellation,
 ) -> Result<ExitCode, Failure> {
@@ -447,6 +454,29 @@ pub(crate) async fn run(
     // Contact the server before the administrator prompt, the helper install or a refresh,
     // so a wrong or unreachable address fails here with nothing installed (#802).
     check_server(&server).await?;
+    // An installed Mac joins the roster again by link, with no new install (join-link §7
+    // "Re-joining", §9); `--abort` leaves that state. It comes before the refresh below,
+    // which an installed Mac otherwise takes.
+    let installed = exists(&paths.data.join("identity.json")).map_err(|_| Failure::LocalState)?;
+    if installed && (flags.link || flags.rejoin) {
+        let install = link_flow::UserInstall {
+            data: &paths.data,
+            state: &paths.state,
+            uid,
+        };
+        return link_flow::rejoin_in_process(
+            &server,
+            &origin,
+            install,
+            flags,
+            json_output,
+            cancelled,
+        )
+        .await;
+    }
+    if !installed && flags.abort {
+        return Ok(super::nothing_to_abort(json_output));
+    }
     if env::var_os("INFRATERNAL_INSTALLER_JOIN").as_deref() == Some(std::ffi::OsStr::new("1")) {
         if installer_already_joined(&paths, uid, &origin, &executable)? {
             let style =
@@ -479,6 +509,10 @@ pub(crate) async fn run(
         eprintln!("{error}");
         Failure::InstallConflict
     })?;
+    let hostname = local_hostname();
+    // The terminal is checked and the key made before the administrator prompt, so a refusal
+    // asks for nothing. The pending join keeps the key and its installation ID for a retry.
+    let link = link_flow::user_link(&link_flow::user_join_folder(&paths.base), &hostname, flags)?;
     let mut install = Install::new(paths, uid, helper_existed);
     install_helper(
         &sudo,
@@ -490,7 +524,6 @@ pub(crate) async fn run(
     )
     .await?;
     cancelled.check().map_err(|_| Failure::Failed)?;
-    let hostname = local_hostname();
     let progress_style = infraternal_plugin_api::present::OutputStyle::for_progress(
         io::stdout().is_terminal(),
         io::stderr().is_terminal(),
@@ -503,6 +536,7 @@ pub(crate) async fn run(
         &origin,
         &hostname,
         &executable,
+        Some(link),
         Some(progress_style),
         |approval| {
             print_approval(
@@ -1432,21 +1466,27 @@ struct ApprovalView<'a> {
 
 /// The approval, enrollment and activation, all under the install's rollback.
 ///
-/// `present` shows the approval to the person (a terminal block, or an event for
-/// the app); a refusal there stops the join before anything is written. `approved`
-/// runs once the server accepted the person's passkey, before enrollment.
+/// With a join `link` (`up` at a terminal, #876) the link is shown on the controlling
+/// terminal, the answer and the keeper's commit are awaited before the approval, and the
+/// accepted roster is pinned right before the agent first starts. Without one (the app),
+/// `present` shows the approval to the person (an event for the app); a refusal there stops
+/// the join before anything is written. `approved` runs once the server accepted the
+/// person's passkey, before enrollment.
 async fn enroll_and_start(
     install: &mut Install,
     server: &url::Url,
     origin: &str,
     hostname: &str,
     executable: &Path,
+    link: Option<Link>,
     progress_style: Option<infraternal_plugin_api::present::OutputStyle>,
     present: impl FnOnce(&ApprovalView<'_>) -> Result<(), Failure>,
     approved: impl FnOnce(),
     cancelled: &Cancellation,
 ) -> Result<(String, String), Failure> {
-    let host_id = uuid::Uuid::new_v4();
+    let mut link = link;
+    // A join link names the installation ID its key belongs to; the server records that one.
+    let host_id = link.as_ref().map_or_else(uuid::Uuid::new_v4, Link::host_id);
     let join = JoinMode::User(install.uid);
     let approval = async {
         let (key_pkcs8, key_digest) = crate::remote::prepare_machine_join_key(origin)
@@ -1454,15 +1494,24 @@ async fn enroll_and_start(
             .map_err(|error| map_remote_failure(&error))?;
         let fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode(key_digest));
         let short_key = machine_key_short(&fingerprint).ok_or(Failure::Failed)?;
-        let body = machine_start_body(host_id, hostname, &fingerprint, join)?;
+        let body = match link.as_mut() {
+            Some(link) => link.start_body(server, hostname, &fingerprint, join)?,
+            None => machine_start_body(host_id, hostname, &fingerprint, join)?,
+        };
         let approval = start_approval(server, &body).await?;
-        let link = join_approval_link(server, &approval.user_code);
-        present(&ApprovalView {
-            machine_key: &short_key,
-            user_code: &approval.user_code,
-            link: &link,
-            lifetime: approval.lifetime,
-        })?;
+        match link.as_mut() {
+            // The link carries the join secret: only the controlling terminal sees it (§4).
+            Some(link) => link.show(server, &approval.user_code)?,
+            None => {
+                let link = join_approval_link(server, &approval.user_code);
+                present(&ApprovalView {
+                    machine_key: &short_key,
+                    user_code: &approval.user_code,
+                    link: &link,
+                    lifetime: approval.lifetime,
+                })?;
+            }
+        }
         let progress = progress_style.map(|style| {
             Progress::start(
                 "Waiting for approval",
@@ -1470,6 +1519,12 @@ async fn enroll_and_start(
                 infraternal_plugin_api::present::Tone::Attention,
             )
         });
+        // The approver's answer, this Mac's possession proof and the keeper's commit come
+        // first; the server approves the request only once the roster took this Mac.
+        if let Some(link) = link.as_mut() {
+            link.wait(server, &approval.poll_token, approval.lifetime)
+                .await?;
+        }
         let invitation = wait_for_approval(server, &approval, host_id, origin, join, None).await?;
         drop(progress);
         Ok::<_, Failure>((invitation, key_pkcs8, fingerprint, short_key))
@@ -1497,12 +1552,26 @@ async fn enroll_and_start(
         .await
         .map_err(|_| Failure::Failed)?
         .map_err(|error| map_remote_failure(&error))?;
-    install
-        .activate(executable, host_id, cancelled)
-        .map_err(|error| {
-            eprintln!("{error}");
-            Failure::Partial
-        })?;
+    // The key holder hands back the accepted roster to pin right before the agent first
+    // starts, and takes it back if that start fails, before this install's rollback.
+    let settle = match link {
+        Some(link) => match link.served(crate::up_link_helper::INSTALL).await? {
+            // The node's key goes to the user install's state folder (`Settle::with_mesh_state`).
+            crate::up_link_helper::Served::Install(_, settle) => {
+                Some(settle.with_mesh_state(&install.paths.state))
+            }
+            _ => return Err(Failure::Failed),
+        },
+        None => None,
+    };
+    let data = install.paths.data.clone();
+    crate::up_link_helper::activate_settled(settle.as_ref(), &data, || {
+        install.activate(executable, host_id, cancelled)
+    })
+    .map_err(|error| {
+        eprintln!("{error}");
+        Failure::Partial
+    })?;
     Ok((fingerprint, short_key))
 }
 

@@ -571,12 +571,15 @@ async fn join(
     emit_event(&json!({"event": "step", "step": "requesting"}))
         .map_err(|error| Stop::because("failed", error))?;
     // Keep the enrollment's TLS state out of the app command's own future.
+    // The app still joins without a link: it has no controlling terminal to show one on
+    // (join-link §4), and how an app shows a join link is not decided yet (#876).
     let enrollment = enroll_and_start(
         &mut install,
         &server,
         &origin,
         name,
         &executable,
+        None,
         None,
         |approval| {
             emit_event(&json!({

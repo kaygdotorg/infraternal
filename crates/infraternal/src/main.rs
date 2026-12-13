@@ -1096,7 +1096,7 @@ fn run_up(matches: &ArgMatches, json_output: bool) -> ExitCode {
             // User mode is the Mac default (#146, owner 2026-11-20); --system keeps root mode.
             #[cfg(target_os = "macos")]
             if !matches.get_flag("system") {
-                return up::macos_user::run(server, json_output, &cancelled).await;
+                return up::macos_user::run(server, flags, json_output, &cancelled).await;
             }
             Box::pin(up::run(
                 server,

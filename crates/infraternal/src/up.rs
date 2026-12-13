@@ -39,8 +39,8 @@ pub(crate) mod macos_user;
 #[path = "up_termination.rs"]
 mod termination;
 
-/// `up`'s join link on Linux and on a Mac in system mode: the person's side and the root
-/// helper's (#801 L1, #876).
+/// `up`'s join link on Linux and on a Mac: the person's side and the key holder's (#801 L1,
+/// #876).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "up_link_flow.rs"]
 mod link_flow;
@@ -1055,7 +1055,7 @@ pub(crate) async fn run(
             .map_err(|error| map_remote_failure(&error))?;
         let fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode(key_digest));
         let short_key = machine_key_short(&fingerprint).ok_or(Failure::Failed)?;
-        let body = link.start_body(&server, &hostname, &fingerprint)?;
+        let body = link.start_body(&server, &hostname, &fingerprint, JoinMode::System)?;
         let approval = start_approval(&server, &body).await?;
         // The link carries the join secret: only the controlling terminal sees it (§4).
         link.show(&server, &approval.user_code)?;

@@ -1,5 +1,5 @@
-//! `up`'s join link on Linux and on a Mac in system mode, end to end (#801 L1, #876, D498,
-//! D532; `contracts/join-link.md` §7).
+//! `up`'s join link on Linux and on a Mac, end to end (#801 L1, #876, D498, D532;
+//! `contracts/join-link.md` §7).
 //!
 //! Two processes take part, and this module holds both halves:
 //!
@@ -14,6 +14,10 @@
 //!
 //! The server's join-link routes are reached through [`HttpLinkServer`]. Its words for the
 //! person say "device", never "host" (D469).
+//!
+//! A Mac in user mode has no root helper: its agent and key belong to the person, so a thread
+//! of `up` holds the key over the same frames (`Link::in_process`, `user_link`,
+//! `rejoin_in_process`), and `up` still never touches the key nor the thread `s`.
 //!
 //! Both systems run the same steps. What differs is only where things are: the pending join
 //! (`up_link_helper::JOIN_DATA`), the agent's folder (`SERVICE_DATA`), the running agent's
@@ -240,7 +244,7 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
         let installed =
             installed_home(machine).map_err(|_| tell(&mut output, Failure::LocalState))?;
         if let Some(home) = &installed {
-            abort_rejoin(home).map_err(|error| {
+            abort_rejoin(home, agent_control()).map_err(|error| {
                 eprintln!("infraternal up: {error}");
                 tell(&mut output, Failure::LocalState)
             })?;
@@ -337,7 +341,7 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
                 let _ = write_started(&mut output, &Started::InRoster);
                 return Err(Failure::Link(crate::up_link::LinkRefusal::AlreadyInRoster));
             }
-            enter_rejoin(&home).map_err(|error| {
+            enter_rejoin(&home, agent_control()).map_err(|error| {
                 eprintln!("infraternal up: {error}");
                 tell(&mut output, Failure::LocalState)
             })?;
@@ -354,7 +358,7 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
                         eprintln!("infraternal up: {error}");
                         Failure::LocalState
                     })?;
-                    tell_agent("roster.rejoin.reload")
+                    block_on(tell_agent(agent_control(), "roster.rejoin.reload"))
                         .map_err(|_| Failure::Partial)
                         .inspect_err(|_| {
                             eprintln!(
@@ -672,50 +676,66 @@ fn name_mesh_folder() {
 }
 
 /// Enter the durable re-joining state for `home` (§7 "Re-joining" step 2): on disk first, then
-/// the running infraternal agent is told and its answer awaited, so no roster sync writes
-/// while this helper pins. An agent that is not running reads the state when it starts.
+/// the running infraternal agent (its control folder `control`, see [`tell_agent`]) is told
+/// and its answer awaited, so no roster sync writes while the key holder pins. An agent that
+/// is not running reads the state when it starts. For the root helper, which has no runtime.
 ///
 /// # Errors
 /// The state could not be written, or the running agent refused it.
-fn enter_rejoin(home: &IdentityHome) -> io::Result<()> {
-    if !infraternal_agent::node_identity::set_identity_home(home.clone()) {
-        return Err(io::Error::other("another identity home is set"));
-    }
-    host_roster::enter_rejoin()?;
-    tell_agent("roster.rejoin.enter")
+fn enter_rejoin(home: &IdentityHome, control: Option<std::path::PathBuf>) -> io::Result<()> {
+    rejoin_state(home, host_roster::enter_rejoin)?;
+    block_on(tell_agent(control, "roster.rejoin.enter"))
 }
 
 /// Leave the re-joining state for `home` (§7 "Re-joining" step 5): the set in force comes back
-/// on disk, then the running agent reloads it.
+/// on disk, then the running agent (control folder `control`) reloads it. For the root helper,
+/// which has no runtime.
 ///
 /// # Errors
 /// The state could not be removed, or the running agent refused.
-fn abort_rejoin(home: &IdentityHome) -> io::Result<()> {
+fn abort_rejoin(home: &IdentityHome, control: Option<std::path::PathBuf>) -> io::Result<()> {
+    rejoin_state(home, host_roster::abort_rejoin)?;
+    block_on(tell_agent(control, "roster.rejoin.abort"))
+}
+
+/// Name `home` as this process's identity home, then run `change` (enter or leave the
+/// re-joining state on disk); what `change` returns besides success is not needed here.
+///
+/// # Errors
+/// Another home is already named, or `change` failed.
+fn rejoin_state<T>(home: &IdentityHome, change: impl FnOnce() -> io::Result<T>) -> io::Result<()> {
     if !infraternal_agent::node_identity::set_identity_home(home.clone()) {
         return Err(io::Error::other("another identity home is set"));
     }
-    host_roster::abort_rejoin()?;
-    tell_agent("roster.rejoin.abort")
+    change().map(drop)
 }
 
-/// Call `action` (a `roster.rejoin.*` step, input `{}`) on the running system infraternal
-/// agent's local socket. No agent running is not an error: it reads the state from disk when
-/// it starts.
+/// Run one agent call to its end on a small runtime of its own: the root helper is plain
+/// blocking code.
+///
+/// # Errors
+/// The runtime could not start, or the call's own error.
+fn block_on(call: impl std::future::Future<Output = io::Result<()>>) -> io::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(call)
+}
+
+/// Call `action` (a `roster.rejoin.*` step, input `{}`) on the running infraternal agent's
+/// local socket, in its control folder `control` (`None`: the one the lookup finds, the system
+/// unit's on Linux). No agent running is not an error: it reads the state from disk when it
+/// starts.
 ///
 /// # Errors
 /// The agent answered and refused, or its socket is unsafe.
-fn tell_agent(action: &str) -> io::Result<()> {
-    let state = match control_folder(agent_control()) {
+async fn tell_agent(control: Option<std::path::PathBuf>, action: &str) -> io::Result<()> {
+    let state = match control_folder(control) {
         Ok(state) => state,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    match runtime.block_on(infraternal_agent::plugin_control::call(
-        &state, action, b"{}",
-    )) {
+    match infraternal_agent::plugin_control::call(&state, action, b"{}").await {
         Ok(_) => Ok(()),
         Err(error)
             if matches!(
@@ -815,13 +835,31 @@ pub(super) fn open_terminal(flags: LinkFlags) -> Result<std::fs::File, Failure> 
     terminal.map_err(|_| Failure::Link(crate::up_link::LinkRefusal::NoTerminal))
 }
 
-/// The root helper during one join link, as `up` holds it: the pipe, the helper process, the
-/// offer, the controlling terminal and, once drawn, the half of the request that holds `s`.
+/// The key holder's side of the pipe as `up` reads it: the root helper's stdout, or a socket.
+type HolderOutput = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
+/// The key holder's side of the pipe as `up` writes it: the root helper's stdin, or a socket.
+type HolderInput = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
+
+/// Where the key holder of one join link runs.
+enum Keeper {
+    /// The root helper `up` started through `sudo`: the identity key belongs to root.
+    Root(tokio::process::Child),
+    /// A thread of this `up` (a Mac in user mode, #876): the identity key belongs to the person
+    /// who runs `up`, so no other process would add a boundary. The thread still keeps the key
+    /// and `up` keeps `s`, over the same frames, so neither half ever holds both. It ends with
+    /// what the holder served.
+    #[cfg(target_os = "macos")]
+    Thread(std::thread::JoinHandle<io::Result<Served>>),
+}
+
+/// The key holder during one join link, as `up` holds it: the pipe, the holder (the root
+/// helper, or a thread in user mode), the offer, the controlling terminal and, once drawn, the
+/// half of the request that holds `s`.
 pub(super) struct Link {
-    /// The helper's stdout and stdin.
-    pipe: pipe::PipeHolder<tokio::process::ChildStdout, tokio::process::ChildStdin>,
-    /// The helper process.
-    child: tokio::process::Child,
+    /// The key holder's output and input.
+    pipe: pipe::PipeHolder<HolderOutput, HolderInput>,
+    /// Where the key holder runs.
+    keeper: Keeper,
     /// The offer the helper built.
     offer: infraternal_roster::join_link::HostOffer,
     /// `s` and the digests every tag covers; dropped (and wiped) once the join is decided.
@@ -861,7 +899,7 @@ impl Link {
             .kill_on_drop(true)
             .spawn()
             .map_err(|_| Failure::SudoUnavailable)?;
-        let input = child.stdout.take().ok_or(Failure::Runtime)?;
+        let input: HolderOutput = Box::new(child.stdout.take().ok_or(Failure::Runtime)?);
         let mut output = child.stdin.take().ok_or(Failure::Runtime)?;
         // First the identity of the program `up` is, which the helper checks against its own
         // before it does anything as root (#901).
@@ -878,6 +916,7 @@ impl Link {
                 });
             }
         }
+        let output: HolderInput = Box::new(output);
         let mut pipe = pipe::PipeHolder::new(input, output);
         let started = pipe
             .start(flags.rejoin, flags.abort, flags.start_over, name)
@@ -894,7 +933,7 @@ impl Link {
         match started {
             Started::Offer(offer) => Ok(Begun::Offer(Box::new(Self {
                 pipe,
-                child,
+                keeper: Keeper::Root(child),
                 offer,
                 tags: None,
                 terminal,
@@ -928,6 +967,65 @@ impl Link {
         }
     }
 
+    /// Start the key holder as a thread of this `up`: a Mac in user mode (#876), where the
+    /// identity key belongs to the person who runs `up`. `holder` already has its key and
+    /// offer (a fresh pending join, or the installed agent's folder for a re-join). The thread
+    /// serves the same frames as the root helper over a socket pair, so `up` keeps `s` and
+    /// the thread keeps the key, as with the root helper.
+    ///
+    /// # Errors
+    /// The socket pair or the thread could not be made.
+    #[cfg(target_os = "macos")]
+    pub(super) fn in_process(
+        holder: pipe::Holder,
+        terminal: std::fs::File,
+    ) -> Result<Self, Failure> {
+        let offer = holder.offer().clone();
+        let (ours, theirs) =
+            std::os::unix::net::UnixStream::pair().map_err(|_| Failure::Runtime)?;
+        let thread = std::thread::Builder::new()
+            .name("join-key-holder".to_owned())
+            .spawn(move || {
+                let mut input = theirs.try_clone()?;
+                let mut output = theirs;
+                serve(&mut input, &mut output, holder)
+            })
+            .map_err(|_| Failure::Runtime)?;
+        ours.set_nonblocking(true).map_err(|_| Failure::Runtime)?;
+        let (input, output) = tokio::net::UnixStream::from_std(ours)
+            .map_err(|_| Failure::Runtime)?
+            .into_split();
+        Ok(Self {
+            pipe: pipe::PipeHolder::new(Box::new(input), Box::new(output)),
+            keeper: Keeper::Thread(thread),
+            offer,
+            tags: None,
+            terminal,
+        })
+    }
+
+    /// End a link whose key holder is a thread ([`Link::in_process`]) with `tag` (`INSTALL`
+    /// for a fresh join, `PIN` for a re-join) and take what it served: the settle step to run
+    /// around the agent's first start, or the accepted roster to pin.
+    ///
+    /// # Errors
+    /// The thread is gone or refused (nothing accepted), or this link's key holder is the root
+    /// helper.
+    #[cfg(target_os = "macos")]
+    pub(super) async fn served(self, tag: [u8; 4]) -> Result<Served, Failure> {
+        let Keeper::Thread(thread) = self.keeper else {
+            return Err(Failure::Runtime);
+        };
+        let pipe = self.pipe.finish(tag, &[]).await;
+        // Close both ends first, so a thread still reading sees the end and returns.
+        drop(pipe);
+        let joined = tokio::task::spawn_blocking(move || thread.join())
+            .await
+            .map_err(|_| Failure::Runtime)?
+            .map_err(|_| Failure::Runtime)?;
+        joined.map_err(|_| Failure::Partial)
+    }
+
     /// The installation ID the helper offers: the host ID of the start request.
     pub(super) fn host_id(&self) -> uuid::Uuid {
         uuid::Uuid::from_bytes(self.offer.installation_id.0)
@@ -936,6 +1034,9 @@ impl Link {
     /// Draw `s` (after forbidding core dumps) and build the start request with the offer, the
     /// identity key and `tag_machine` (§7 step 1).
     ///
+    /// `mode` is the install the request is for: system mode, or a Mac's user mode for one
+    /// account.
+    ///
     /// # Errors
     /// No random source, or the machine facts are not the server's shape.
     pub(super) fn start_body(
@@ -943,6 +1044,7 @@ impl Link {
         server: &Url,
         hostname: &str,
         fingerprint: &str,
+        mode: super::JoinMode,
     ) -> Result<Vec<u8>, Failure> {
         let secret = crate::up_link::draw_secret().map_err(|_| Failure::Runtime)?;
         let origin = infraternal_roster::join_link::canonical_origin(server.as_str())
@@ -959,8 +1061,8 @@ impl Link {
             self.host_id(),
             hostname,
             fingerprint,
-            super::JoinMode::System.wire_mode(),
-            super::JoinMode::System.invitation().1,
+            mode.wire_mode(),
+            mode.invitation().1,
             Some(&link),
         )
         .map_err(|_| Failure::Failed)
@@ -1039,9 +1141,15 @@ impl Link {
         self.finish(pipe::PIN, &[]).await
     }
 
-    /// Send the last frame, close the pipe and judge the helper's markers.
-    async fn finish(mut self, tag: [u8; 4], payload: &[u8]) -> Result<(), Failure> {
+    /// Send the last frame, close the pipe and judge the root helper's markers.
+    async fn finish(self, tag: [u8; 4], payload: &[u8]) -> Result<(), Failure> {
         use tokio::io::AsyncReadExt as _;
+        let mut child = match self.keeper {
+            Keeper::Root(child) => child,
+            // A thread key holder ends through `served`, never here.
+            #[cfg(target_os = "macos")]
+            Keeper::Thread(_) => return Err(Failure::Runtime),
+        };
         let (mut input, output) = self
             .pipe
             .finish(tag, payload)
@@ -1053,7 +1161,7 @@ impl Link {
             .read_to_end(&mut markers)
             .await
             .map_err(|_| Failure::Partial)?;
-        let status = self.child.wait().await.map_err(|_| Failure::Partial)?;
+        let status = child.wait().await.map_err(|_| Failure::Partial)?;
         super::judge_helper(&markers, status, true)
     }
 }
@@ -1082,19 +1190,32 @@ pub(super) async fn rejoin(
     let hostname = super::local_hostname();
     let mut link = match Link::begin(sudo, flags, &hostname, terminal, json_output).await? {
         Begun::Offer(link) => *link,
-        Begun::Aborted => {
-            return Ok(super::emit(
-                super::CommandResult::new(
-                    "up",
-                    super::CommandState::Ready,
-                    "This device left the re-joining state and uses its earlier roster again.",
-                    serde_json::json!({"server": origin, "rejoin": "aborted"}),
-                ),
-                json_output,
-                super::Exit::Ok,
-            ));
-        }
+        Begun::Aborted => return Ok(rejoin_aborted(origin, json_output)),
     };
+    approve_rejoin(
+        &mut link,
+        server,
+        &hostname,
+        super::JoinMode::System,
+        cancelled,
+    )
+    .await?;
+    link.pin().await?;
+    Ok(rejoined(origin, json_output))
+}
+
+/// The approval half of a re-join: the start request, the link on the terminal, and the wait
+/// for the answer and the commit, all inside `cancelled`.
+///
+/// # Errors
+/// The [`Failure`] that ended the wait, or the cancellation.
+async fn approve_rejoin(
+    link: &mut Link,
+    server: &Url,
+    hostname: &str,
+    mode: super::JoinMode,
+    cancelled: &super::Cancellation,
+) -> Result<(), Failure> {
     let approval = async {
         // The start request names a key fingerprint for the approval screen. A re-joining
         // device keeps its enrollment and gets no new client key, so it names its identity
@@ -1104,7 +1225,7 @@ pub(super) async fn rejoin(
             base64::engine::general_purpose::STANDARD_NO_PAD
                 .encode(link.offer.identity_key.sha256())
         );
-        let body = link.start_body(server, &hostname, &fingerprint)?;
+        let body = link.start_body(server, hostname, &fingerprint, mode)?;
         let approval = super::start_approval(server, &body).await?;
         link.show(server, &approval.user_code)?;
         link.wait(server, &approval.poll_token, approval.lifetime)
@@ -1113,9 +1234,26 @@ pub(super) async fn rejoin(
     cancelled
         .during(approval)
         .await
-        .unwrap_or(Err(Failure::Failed))?;
-    link.pin().await?;
-    Ok(super::emit(
+        .unwrap_or(Err(Failure::Failed))
+}
+
+/// The result of `--rejoin --abort` on an installed device.
+fn rejoin_aborted(origin: &str, json_output: bool) -> std::process::ExitCode {
+    super::emit(
+        super::CommandResult::new(
+            "up",
+            super::CommandState::Ready,
+            "This device left the re-joining state and uses its earlier roster again.",
+            serde_json::json!({"server": origin, "rejoin": "aborted"}),
+        ),
+        json_output,
+        super::Exit::Ok,
+    )
+}
+
+/// The result of a finished re-join.
+fn rejoined(origin: &str, json_output: bool) -> std::process::ExitCode {
+    super::emit(
         super::CommandResult::new(
             "up",
             super::CommandState::Ready,
@@ -1127,5 +1265,116 @@ pub(super) async fn rejoin(
         ]),
         json_output,
         super::Exit::Ok,
-    ))
+    )
+}
+
+/// Where a Mac's user-mode install keeps what a join link touches (#876). The infraternal agent
+/// runs as the person, so `up` itself holds the key ([`Link::in_process`]).
+#[cfg(target_os = "macos")]
+pub(super) struct UserInstall<'a> {
+    /// The agent's data folder (its enrollment and `node-identity`).
+    pub(super) data: &'a Path,
+    /// The agent's state folder: its control socket, and its mesh state.
+    pub(super) state: &'a Path,
+    /// The person's account.
+    pub(super) uid: u32,
+}
+
+/// The pending join of a fresh user-mode Mac, beside the user install's base folder `base`
+/// (never inside it: that folder existing is what "this account has a user install" means to
+/// `up`'s preflight).
+#[cfg(target_os = "macos")]
+pub(super) fn user_join_folder(base: &Path) -> std::path::PathBuf {
+    let mut name = base.file_name().unwrap_or_default().to_owned();
+    name.push("-join");
+    base.with_file_name(name)
+}
+
+/// A fresh user-mode Mac's join link (#876): check the terminal, then hold the key in the
+/// pending join `join` on a thread of this `up`. The caller runs the link's approval, then
+/// takes the settle step with [`Link::served`] and starts the agent through
+/// `up_link_helper::activate_settled`.
+///
+/// # Errors
+/// The terminal refuses link mode, or the pending join cannot be opened or offered.
+#[cfg(target_os = "macos")]
+pub(super) fn user_link(join: &Path, hostname: &str, flags: LinkFlags) -> Result<Link, Failure> {
+    let terminal = open_terminal(flags)?;
+    let holder =
+        pipe::fresh_holder(join, hostname.to_owned(), flags.start_over).map_err(|error| {
+            eprintln!("infraternal up: {error}");
+            Failure::LocalState
+        })?;
+    Link::in_process(holder, terminal)
+}
+
+/// `up --link` or `--rejoin` on a Mac installed in user mode (#876): the re-joining flow of
+/// [`rejoin`], with `up` itself as the key holder, since the agent and its key belong to the
+/// person. The running agent is told through its own control folder. Nothing is redeemed.
+///
+/// # Errors
+/// The [`Failure`] that ended the re-join; the Mac stays re-joining after a failed link.
+#[cfg(target_os = "macos")]
+pub(super) async fn rejoin_in_process(
+    server: &Url,
+    origin: &str,
+    install: UserInstall<'_>,
+    flags: LinkFlags,
+    json_output: bool,
+    cancelled: &super::Cancellation,
+) -> Result<std::process::ExitCode, Failure> {
+    let local = |error: io::Error| {
+        eprintln!("infraternal up: {error}");
+        Failure::LocalState
+    };
+    let terminal = open_terminal(flags)?;
+    let home = IdentityHome {
+        data: install.data.to_owned(),
+        installation: crate::remote::local_enrolled_host(install.data, install.uid)
+            .map_err(local)?,
+    };
+    let control = Some(install.state.to_owned());
+    if flags.abort {
+        rejoin_state(&home, host_roster::abort_rejoin).map_err(local)?;
+        tell_agent(control, "roster.rejoin.abort")
+            .await
+            .map_err(local)?;
+        return Ok(rejoin_aborted(origin, json_output));
+    }
+    // Starting over is for a pending join; an installed device re-joins instead.
+    if flags.start_over || (!flags.rejoin && host_roster::holds_anchor(&home).map_err(local)?) {
+        return Err(Failure::Link(crate::up_link::LinkRefusal::AlreadyInRoster));
+    }
+    rejoin_state(&home, host_roster::enter_rejoin).map_err(local)?;
+    tell_agent(control.clone(), "roster.rejoin.enter")
+        .await
+        .map_err(local)?;
+    // The user agent keeps its mesh state in its state folder, as the system one does.
+    if !host_roster::set_mesh_folder(install.state.to_owned()) {
+        eprintln!("infraternal up: the mesh folder was already named differently");
+    }
+    let hostname = super::local_hostname();
+    let offer = host_roster::own_offer(&home, hostname.clone()).map_err(local)?;
+    let mut link = Link::in_process(pipe::Holder::new(home.clone(), offer), terminal)?;
+    approve_rejoin(
+        &mut link,
+        server,
+        &hostname,
+        super::JoinMode::User(install.uid),
+        cancelled,
+    )
+    .await?;
+    let Served::Pin(accepted) = link.served(pipe::PIN).await? else {
+        return Err(Failure::Failed);
+    };
+    host_roster::pin_link_join(&home, &accepted).map_err(local)?;
+    tell_agent(control, "roster.rejoin.reload")
+        .await
+        .map_err(|_| Failure::Partial)
+        .inspect_err(|_| {
+            eprintln!(
+                "This Mac joined, but its infraternal agent did not reload. Log out and back in to restart it."
+            );
+        })?;
+    Ok(rejoined(origin, json_output))
 }
