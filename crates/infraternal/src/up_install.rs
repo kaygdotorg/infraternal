@@ -110,17 +110,6 @@ pub(super) fn manual_steps_now(root: &Path, owner: u32) -> io::Result<Option<Str
     manual::manual_steps(root, owner, &recovery, manual::Rerun::Same)
 }
 
-/// [`manual_steps_now`] as a join settle's recovery prints them when only `--start-over` can
-/// go on once they are done (Astra r17 P2-9).
-///
-/// # Errors
-/// As [`manual_steps_now`].
-#[cfg(test)]
-pub(super) fn settle_steps_now(root: &Path, owner: u32) -> io::Result<Option<String>> {
-    let recovery = journal::inspect(root, owner)?;
-    manual::manual_steps(root, owner, &recovery, manual::Rerun::StartOver)
-}
-
 /// Print the commands for an install `up` didn't make ([`RecoveryHold::manual_steps`]) to
 /// standard error, where the person reads them, `rerun` saying how to run `up` after. Whether
 /// there was anything to print. Only a join settle's recovery prints them, and it holds the

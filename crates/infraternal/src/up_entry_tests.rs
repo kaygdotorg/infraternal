@@ -157,7 +157,26 @@ fn up_with_flags(
     server: &str,
     flags: super::LinkFlags,
 ) -> Result<(), Failure> {
-    let through_helper = flags.start_over;
+    let server = server.to_owned();
+    let result = as_the_person_runs(flags.start_over, || {
+        super::termination::scope(|cancelled| async move {
+            Box::pin(super::run(&server, &[], flags, false, &cancelled))
+                .await
+                .map(|_| ())
+        })
+        .unwrap()
+    });
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+        "up contacted the server before it refused: {result:?}"
+    );
+    result
+}
+
+/// Run `up` (`run`) on this thread's machine as [`up_with_flags`] does. With `--start-over`
+/// (`through_helper`) the server check passes, the terminal is a stand-in, and sudo starts
+/// the real root helper ([`link_helper_child`]); everything is put back after.
+fn as_the_person_runs<R>(through_helper: bool, run: impl FnOnce() -> R) -> R {
     let plain_sudo = TEST_MACHINE.with_borrow_mut(|machine| {
         let machine = machine.as_mut().unwrap();
         let plain = machine.sudo.clone();
@@ -176,23 +195,98 @@ fn up_with_flags(
                 .unwrap(),
         ));
     }
-    let server = server.to_owned();
-    let result = super::termination::scope(|cancelled| async move {
-        Box::pin(super::run(&server, &[], flags, false, &cancelled))
-            .await
-            .map(|_| ())
-    })
-    .unwrap();
+    let result = run();
     TEST_MACHINE.with_borrow_mut(|machine| machine.as_mut().unwrap().sudo = plain_sudo);
     if through_helper {
         TEST_SERVER_CHECK.set(server_check);
         super::link_flow::TEST_TERMINAL.set(None);
     }
+    result
+}
+
+/// `infraternal <arguments>` as a person types it, run in a child of this test binary
+/// ([`up_cli_child`]) on `machine`: the real command-line parsing and dispatch, and what it
+/// printed, both streams, as the person reads it (Astra r18 P2-c). Fails if anything
+/// connected to `listener`.
+fn up_cli(machine: &Substitute, listener: &TcpListener, arguments: &[&str]) -> String {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "up::entry_tests::up_cli_child",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("UP_TEST_CLI_ROOT", &machine.0)
+        .env(
+            "UP_TEST_CLI_ARGS",
+            ["infraternal"]
+                .iter()
+                .chain(arguments)
+                .copied()
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .output()
+        .unwrap();
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{printed}");
+    assert!(printed.contains("test result: ok. 1 passed"), "{printed}");
     assert!(
         matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
-        "up contacted the server before it refused: {result:?}"
+        "up contacted the server before it refused: {printed}"
     );
-    result
+    printed
+}
+
+/// The child [`up_cli`] starts: this test binary again, on the machine the parent made. It
+/// parses `UP_TEST_CLI_ARGS` (one argument per line) with the real command tree and
+/// dispatches it as `main` does. Run alone it does nothing.
+#[test]
+#[ignore = "the command-line child of up_cli; the parent starts it with its environment"]
+fn up_cli_child() {
+    let (Some(root), Ok(arguments)) = (
+        std::env::var_os("UP_TEST_CLI_ROOT"),
+        std::env::var("UP_TEST_CLI_ARGS"),
+    ) else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    super::TEST_EXECUTABLE.set(Some(root.join("tools/infraternal")));
+    TEST_MACHINE.set(Some(machine_at(&root, true)));
+    let arguments = arguments.split('\n').collect::<Vec<_>>();
+    let registry = crate::cli::actions::registry_for(Some("up")).unwrap();
+    let matches = crate::cli::command_tree::build(&registry)
+        .try_get_matches_from(arguments.iter().copied())
+        .unwrap();
+    let selected = crate::cli::command_tree::selected(&matches);
+    let json = matches.get_flag("json");
+    // What the person reads is the output; the exit status is the harness's.
+    let _ = as_the_person_runs(arguments.contains(&"--start-over"), || {
+        crate::dispatch_selected_action(&registry, &selected, json)
+    });
+}
+
+/// The steps text in what [`up_cli`] printed: the line that starts it and every command
+/// line under it.
+fn printed_steps(printed: &str) -> String {
+    let start = printed
+        .find(&format!(
+            "infraternal up: {}",
+            super::install::manual::HEADER
+        ))
+        .unwrap_or_else(|| panic!("no steps printed: {printed}"));
+    let mut lines = printed[start..].lines();
+    let mut text = lines.next().unwrap().to_owned();
+    for line in lines.take_while(|line| line.starts_with("  ")) {
+        text.push('\n');
+        text.push_str(line);
+    }
+    text
 }
 
 /// The private input of a root helper for a fresh join. The invitation is not valid, so
@@ -628,11 +722,11 @@ fn a_foreign_agent_folder_is_never_moved_by_up() {
         );
     }
     assert_eq!(foreign.text().1, super::MANUAL_STEPS_NEXT);
-    // Printed by the settle's recovery without --start-over, the commands say to rerun with
-    // it: once they move the folder, the settle marker is all that is left (Astra r17 P2-9).
-    let text = super::install::settle_steps_now(&machine.0, nix::unistd::geteuid().as_raw())
-        .unwrap()
-        .unwrap();
+    // `infraternal up <server>` as the person types it: the settle's recovery prints the
+    // commands, which say to rerun with --start-over, since once they move the folder the
+    // settle marker is all that is left (Astra r17 P2-9, r18 P2-c).
+    let printed = up_cli(&machine, &listener, &[&server]);
+    let text = printed_steps(&printed);
     assert!(
         text.contains("then run the same infraternal up command again with --start-over:"),
         "{text}"
@@ -645,19 +739,21 @@ fn a_foreign_agent_folder_is_never_moved_by_up() {
         kept.join("var/lib/infraternal/agent/node-identity")
             .exists()
     );
-    // The retry, through `up` itself: without --start-over it is the start-over refusal
-    // (why the text says it), and with it, as printed, `up` goes on past the preflight.
-    assert_eq!(
-        up_with_flags(&listener, &server, super::LinkFlags::default()),
-        Err(Failure::Link(crate::up_link::LinkRefusal::StartOver))
+    // The retry, typed: without --start-over it is the start-over refusal (why the text
+    // says it), and with it, as printed, `up` goes on past the preflight to the server.
+    let printed = up_cli(&machine, &listener, &[&server]);
+    let (start_over, _) = Failure::Link(crate::up_link::LinkRefusal::StartOver).text();
+    assert!(printed.contains(start_over), "{printed}");
+    let printed = up_cli(&machine, &listener, &[&server, "--start-over"]);
+    assert!(
+        !printed.contains(super::install::manual::HEADER),
+        "{printed}"
     );
-    TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
-    assert_eq!(
-        up_with_flags(&listener, &server, starting_over()),
-        Err(Failure::Unreachable),
-        "the retry as printed was refused"
+    // Wrapped or not, the server check's refusal names the server.
+    assert!(
+        printed.contains("Couldn't reach") && printed.contains(&server),
+        "the retry as printed was refused: {printed}"
     );
-    TEST_SERVER_CHECK.set(None);
 }
 
 /// JU5 on r10, D545: what another install left with no settle marker and no install journal,

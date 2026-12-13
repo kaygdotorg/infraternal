@@ -380,7 +380,7 @@ pub(super) fn manual_steps(
 }
 
 /// The first sentence of every text here.
-const HEADER: &str = "This device has an infraternal agent install that infraternal up didn't make, so up stops here and changes nothing.";
+pub(in crate::up) const HEADER: &str = "This device has an infraternal agent install that infraternal up didn't make, so up stops here and changes nothing.";
 
 /// [`manual_steps`] with the running program's device and inode and the manager's answer
 /// ([`manager_steps`]) given, so a test can make a scratch file the running one.
