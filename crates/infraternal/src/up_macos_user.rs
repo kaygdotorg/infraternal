@@ -409,7 +409,8 @@ pub(crate) async fn run(
     cancelled: &Cancellation,
 ) -> Result<ExitCode, Failure> {
     let server = server_url(server_input)?;
-    let origin = server.origin().ascii_serialization();
+    // The join link's canonical form, as on Linux (Astra #901 r14 P2-5).
+    let origin = super::server_origin(&server)?;
     if !approval_display_is_terminal(json_output) {
         return Ok(needs_terminal(&origin, json_output));
     }
@@ -560,7 +561,7 @@ pub(crate) async fn run(
 /// An unreadable identity is left to the refresh path, which reports its own error.
 fn joined_elsewhere(paths: &Paths, origin: &str) -> Option<CommandResult<serde_json::Value>> {
     let joined = crate::remote::local_enrollment_origin(&paths.data).ok()??;
-    (joined != origin).then(|| joined_elsewhere_result(&joined, origin))
+    (!super::same_server(&joined, origin)).then(|| joined_elsewhere_result(&joined, origin))
 }
 
 /// The words of [`joined_elsewhere`]: both servers named, and the two commands that switch.

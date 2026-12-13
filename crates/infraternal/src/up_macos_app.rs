@@ -537,7 +537,8 @@ async fn join(
     cancelled: &Cancellation,
 ) -> Result<Value, Stop> {
     let server = server_url(server_input)?;
-    let origin = server.origin().ascii_serialization();
+    // The join link's canonical form, as on Linux (Astra #901 r14 P2-5).
+    let origin = super::super::server_origin(&server)?;
     if !acceptable_name(name) {
         return Err(Stop::new("invalid_name"));
     }
@@ -548,7 +549,7 @@ async fn join(
     let _lock = paths.lock().map_err(|_| Stop::new("busy"))?;
     if install_state(&paths, uid).map_err(|error| Stop::because("local_state", error))? == "user" {
         return match saved_server(&paths.data, uid) {
-            Some(joined) if joined == origin => Ok(json!({
+            Some(joined) if super::super::same_server(&joined, &origin) => Ok(json!({
                 "event": "done", "result": "already_joined", "server": origin,
             })),
             joined => Err(Stop::because(

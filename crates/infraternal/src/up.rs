@@ -1559,6 +1559,20 @@ fn server_origin(server: &Url) -> Result<String, Failure> {
         .map_err(|_| Failure::InvalidServer)
 }
 
+/// Whether a stored origin and a requested one name the same server once both are in the join
+/// link's canonical form ([`server_origin`]'s), so `https://example.org.` and
+/// `https://example.org` match whichever side has the dot (Astra #901 r14 P2-5). A stored
+/// value that does not parse is compared as it is, so it never matches a canonical one by
+/// accident.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn same_server(stored: &str, requested: &str) -> bool {
+    let canonical = |origin: &str| {
+        infraternal_roster::join_link::canonical_origin(origin)
+            .unwrap_or_else(|_| origin.to_owned())
+    };
+    canonical(stored) == canonical(requested)
+}
+
 /// Pass on how a join ended. When its service never started, first remove the server's
 /// record, signed with the identity under `data`, and say which of the two happened (#713).
 #[cfg(target_os = "linux")]
@@ -2551,6 +2565,31 @@ mod tests {
         approval_qr, encode_handoff, install_system_service, invoke_sudo, machine_key_short,
         map_remote_failure, named_failure, read_handoff, sudo_command, trusted_program,
     };
+
+    /// A stored and a requested origin are one server with or without a trailing DNS dot,
+    /// in either order, and as the Mac entry points read them: the requested side in
+    /// `server_origin`'s form, the stored side as written (Astra #901 r14 P2-5).
+    #[test]
+    fn a_trailing_dot_names_the_same_server_both_ways() {
+        let dotted = super::server_url("https://Infra.Example.org.:443/").unwrap();
+        let plain = super::server_url("https://infra.example.org").unwrap();
+        for requested in [&dotted, &plain] {
+            let requested = super::server_origin(requested).unwrap();
+            assert_eq!(requested, "https://infra.example.org");
+            for stored in ["https://infra.example.org.", "https://infra.example.org"] {
+                assert!(super::same_server(stored, &requested), "{stored}");
+                assert!(super::same_server(&requested, stored), "{stored}");
+            }
+            assert!(!super::same_server(
+                "https://other.example.org.",
+                &requested
+            ));
+        }
+        assert!(!super::same_server(
+            "not an origin",
+            "https://infra.example.org"
+        ));
+    }
 
     /// A join that must start over reaches the person as that typed refusal, with the
     /// server's real address in the command, both on the first failure (the failed start in
