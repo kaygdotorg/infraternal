@@ -72,9 +72,10 @@ const args = Bun.argv.slice(2);
  */
 const release = args[0] === "--release";
 /**
- * `--server <output>` is the preview build plus one zip per browser, named without a version: the packages a server
- * offers at /downloads/ for loading by hand (scripts/release/web-archive, #784). No Firefox update feed: an add-on
- * loaded by hand never updates from it, and a newer server ships a newer zip.
+ * `--server <output>` is the preview build plus one zip per browser, named without a version. The name is historical:
+ * servers offered these at /downloads/ until #952 (#931 Q10). Now scripts/release/extension-store builds them as the
+ * packages the owner uploads to the browser stores, and no server serves them. No Firefox update feed: a store-listed
+ * add-on is updated by its store.
  */
 const server = args[0] === "--server";
 const [output = "dist", releaseVersion, ...extra] = release || server ? args.slice(1) : args;

@@ -17,9 +17,15 @@ directory's manifest through `about:debugging`.
 
 `bun run build.ts --server <output>` makes the same build plus one zip
 per browser, `infraternal-browser-extension-chromium.zip` and
-`-firefox.zip`, with no update feed. The release's web payload carries
-them (`scripts/release/web-archive`), so every server offers its own
-build at `/downloads/` and the install steps page links there (#784).
+`-firefox.zip`, with no update feed. A release builds them with
+`scripts/release/extension-store` into `target/extension-store/<version>/`
+for upload to the browser stores. No server serves them: the extension
+comes only from the stores and infraternal.com (#952, #931 Q10, owner
+2026-12-13), because a hostile server admin could swap a served package
+for a fake. Servers answer `404` for everything under `/downloads/`, where
+#784 used to put them. The web app's install prompt opens the store
+listing for the browser, or the install steps on infraternal.com while
+there is none (`apps/tracer/src/browser-extension-install.ts`).
 
 One package works with any server (#580, owner 2026-12-08). It installs
 with no host access. The first toolbar press opens the setup page

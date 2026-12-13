@@ -348,27 +348,20 @@ async fn no_other_site_may_frame_the_app() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// #784: no response may be read as another type than it is sent as, and the extension packages under `/downloads/`
-/// are saved, never opened in the tab. `nosniff` is on every answer, including the app page, a docs miss and a `404`;
-/// `attachment` only on a download that exists.
+/// #784: no response may be read as another type than it is sent as. `nosniff` is on every answer, including the app
+/// page, a docs miss, a `404` and a refused download, and no answer is marked as a file to save.
 #[tokio::test]
-async fn every_answer_says_nosniff_and_downloads_are_attachments() {
+async fn every_answer_says_nosniff() {
     let (root, app) = fixture();
-    for (path, status, attachment) in [
-        ("/", StatusCode::OK, false),
-        ("/approve/anything", StatusCode::OK, false),
-        ("/chunk-1234abcd.js", StatusCode::OK, false),
-        ("/docs/nonexistent-page/", StatusCode::NOT_FOUND, false),
-        ("/missing.png", StatusCode::NOT_FOUND, false),
+    for (path, status) in [
+        ("/", StatusCode::OK),
+        ("/approve/anything", StatusCode::OK),
+        ("/chunk-1234abcd.js", StatusCode::OK),
+        ("/docs/nonexistent-page/", StatusCode::NOT_FOUND),
+        ("/missing.png", StatusCode::NOT_FOUND),
         (
             "/downloads/infraternal-browser-extension-chromium.zip",
-            StatusCode::OK,
-            true,
-        ),
-        (
-            "/downloads/infraternal-browser-extension-firefox.zip",
             StatusCode::NOT_FOUND,
-            false,
         ),
     ] {
         let response = get(&app, path, &[]).await;
@@ -378,16 +371,92 @@ async fn every_answer_says_nosniff_and_downloads_are_attachments() {
             "nosniff",
             "{path}"
         );
-        assert_eq!(
+        assert!(
             response
                 .headers()
                 .get(header::CONTENT_DISPOSITION)
-                .map(|value| value.to_str().unwrap()),
-            attachment.then_some("attachment"),
+                .is_none(),
             "{path}"
         );
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// #931 Q10: the browser extension comes only from the browser stores and infraternal.com, never from a server. The
+/// fixture's web root still holds a package under `downloads/` (as an older release's payload kept on disk does), and
+/// every spelling the file service would resolve to it is a bare `404`: plain, percent-escaped, doubled or `.`
+/// slashes, a `HEAD`, the folder itself and a name that is not there. A file merely named like the folder elsewhere is
+/// untouched.
+#[tokio::test]
+async fn extension_downloads_are_never_served() {
+    let (root, app) = fixture();
+    std::fs::write(
+        root.join("downloads/infraternal-browser-extension-firefox.zip"),
+        b"PK\x03\x04zip",
+    )
+    .unwrap();
+    for path in [
+        "/downloads/infraternal-browser-extension-chromium.zip",
+        "/downloads/infraternal-browser-extension-firefox.zip",
+        "/downloads/infraternal-browser-extension-chromium.zip.br",
+        "/download%73/infraternal-browser-extension-chromium.zip",
+        "/%64ownloads/infraternal-browser-extension-chromium.zip",
+        "/downloads%2Finfraternal-browser-extension-chromium.zip",
+        "//downloads/infraternal-browser-extension-chromium.zip",
+        "/./downloads/infraternal-browser-extension-chromium.zip",
+        "/downloads/",
+        "/downloads",
+        "/downloads/other.zip",
+    ] {
+        for method in [axum::http::Method::GET, axum::http::Method::HEAD] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(body.is_empty(), "{method} {path}");
+        }
+    }
+    // Only the first folder is refused: the app's own routes and files keep working.
+    assert_eq!(
+        get(&app, "/settings/downloads", &[]).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(get(&app, "/main.js", &[]).await.status(), StatusCode::OK);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The path reading the refusal relies on: percent escapes decoded, empty and `.` segments skipped, a broken escape
+/// kept as it is.
+#[test]
+fn first_folder_reads_the_path_as_the_file_service_does() {
+    for (path, first) in [
+        ("/", None),
+        ("", None),
+        ("/downloads/a.zip", Some("downloads")),
+        ("/download%73/a.zip", Some("downloads")),
+        ("/DOWNLOAD%53/a.zip", Some("DOWNLOADS")),
+        ("///./downloads", Some("downloads")),
+        ("/%2E/downloads/", Some("downloads")),
+        ("/..downloads", Some("..downloads")),
+        ("/down%6", Some("down%6")),
+        ("/down%zzloads", Some("down%zzloads")),
+        ("/docs/downloads/", Some("docs")),
+    ] {
+        assert_eq!(
+            super::first_folder(path).map(|bytes| String::from_utf8(bytes).unwrap()),
+            first.map(str::to_owned),
+            "{path}"
+        );
+    }
 }
 
 /// A bundle holding only `main.js` (and its brotli copy), with every file given the one fixed file time that

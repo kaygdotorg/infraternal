@@ -13,11 +13,9 @@
 #
 # The web app comes from scripts/release/web-build, which also builds the Secrets vault
 # module scripts/release/feature-sets expects and refuses a build without it (#830).
-# It also holds the browser extension, one zip per browser under downloads/ (#784), so
-# every server offers the extension built from its own release at a fixed address:
-# /downloads/infraternal-browser-extension-chromium.zip and -firefox.zip. The install
-# steps page links there. The extension's signer WASM builds into CARGO_TARGET_DIR,
-# which the release build already sets.
+# It never holds the browser extension (#952, #931 Q10): the extension comes only from the
+# browser stores and infraternal.com, so a server has no copy to hand out (or to have
+# swapped for a fake). scripts/release/extension-store builds the store packages apart.
 set -euo pipefail
 [[ $# == 1 ]] || { printf 'usage: scripts/release/web-archive <output file>\n' >&2; exit 2; }
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -27,15 +25,9 @@ scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
 "$root/scripts/release/web-build" "$scratch/web"
 [[ -f "$scratch/web/index.html" ]] || { printf 'the web build has no index.html\n' >&2; exit 1; }
-# The extension's signer WASM is always built here from this checkout: a folder named in the
-# environment (a developer's shortcut for local builds) must never reach the signed release tar.
-(cd "$root/apps/browser-extension" && env -u INFRATERNAL_EXTENSION_SIGNATURE_ASSETS bun run build.ts --server "$scratch/extension" >&2)
-mkdir "$scratch/web/downloads"
-for browser in chromium firefox; do
-    package="infraternal-browser-extension-$browser.zip"
-    [[ -f "$scratch/extension/$package" ]] || { printf 'the extension build has no %s\n' "$package" >&2; exit 1; }
-    cp -- "$scratch/extension/$package" "$scratch/web/downloads/$package"
-done
+# A downloads/ folder in the build would be refused by every server anyway (web_assets.rs);
+# refusing it here keeps an extension package out of the signed payload altogether.
+[[ ! -e "$scratch/web/downloads" ]] || { printf 'the web build holds a downloads folder\n' >&2; exit 1; }
 if find "$scratch/web" ! -type f ! -type d | grep -q .; then
     printf 'the web build holds something that is not a file or a folder\n' >&2; exit 1
 fi

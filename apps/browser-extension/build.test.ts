@@ -45,9 +45,9 @@ function zipNames(bytes: Uint8Array): string[] {
   return names;
 }
 
-// The server download (#784): the packages a server offers at /downloads/ for loading by hand. They are the plain
-// preview build zipped, with no Firefox update feed (a hand-loaded add-on is never updated from it) and the fixed
-// preview version, which is never shown to people.
+// The store packages (`--server`, #952): what scripts/release/extension-store builds for upload to the browser stores
+// (servers served them at /downloads/ until #931 Q10). They are the plain preview build zipped, with no Firefox update
+// feed (a store-listed add-on is updated by its store) and the fixed preview version, which is never shown to people.
 test("the server download is one reproducible, loadable zip per browser with no update feed", async () => {
   const temporary = await mkdtemp(join(tmpdir(), "extension-download-"));
   try {

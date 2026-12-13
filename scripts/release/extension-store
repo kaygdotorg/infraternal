@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Builds the browser extension's store packages for a release (#952, #931 Q10).
+#
+#   scripts/release/extension-store <output folder>
+#
+# The extension is installed only from the browser stores and infraternal.com (owner,
+# 2026-12-13): a server never hands it out, because a hostile server admin could swap the
+# package for a fake. So these zips are not part of the signed web payload
+# (scripts/release/web-archive) and not part of the published bundle. They are artifacts
+# for the owner to upload to each store: infraternal-browser-extension-chromium.zip and
+# -firefox.zip, nothing else, in a folder this script creates.
+#
+# The extension's signer WASM is always built here from this checkout: a folder named in
+# the environment (a developer's shortcut for local builds) must never reach a package
+# that goes to a store. It builds into CARGO_TARGET_DIR, which the release build sets.
+set -euo pipefail
+[[ $# == 1 ]] || { printf 'usage: scripts/release/extension-store <output folder>\n' >&2; exit 2; }
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+output="$1"
+[[ ! -e "$output" ]] || { printf 'the store package folder already exists\n' >&2; exit 1; }
+scratch="$(mktemp -d)"
+trap 'rm -rf -- "$scratch"' EXIT
+(cd "$root/apps/browser-extension" && env -u INFRATERNAL_EXTENSION_SIGNATURE_ASSETS bun run build.ts --server "$scratch/extension" >&2)
+mkdir "$scratch/store"
+for browser in chromium firefox; do
+    package="infraternal-browser-extension-$browser.zip"
+    [[ -f "$scratch/extension/$package" ]] || { printf 'the extension build has no %s\n' "$package" >&2; exit 1; }
+    cp -- "$scratch/extension/$package" "$scratch/store/$package"
+done
+mv -T -- "$scratch/store" "$output"
