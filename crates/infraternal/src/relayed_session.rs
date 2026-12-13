@@ -16,15 +16,18 @@
 //! whatever its children scrub. sudo's own processes sit between that shell and `up`, but the
 //! walk passes through them.
 //!
-//! Who can read what, and the one place this fails open:
+//! Who can read what, and where this fails open. The walk never asks who it runs as: any
+//! ancestor whose environment it cannot read is skipped, not treated as relayed, so a plain
+//! SSH login (whose `sshd` is another account's process) still joins.
 //!
-//! - A root caller (the `sudo` case this module exists for) reads every ancestor's
-//!   environment (`CAP_SYS_PTRACE` on Linux; on macOS the kernel gives root every process's
-//!   record), so for it no ancestor is ever skipped.
+//! - A root caller (the `sudo` case this module exists for) can normally read every
+//!   ancestor's environment (`CAP_SYS_PTRACE` on Linux; on macOS the kernel gives root every
+//!   process's record), so in practice nothing is skipped for it. A root without that
+//!   capability (some containers), a security module that denies the read, or an ancestor
+//!   that ends during the walk still makes a read fail, and then that ancestor is skipped
+//!   like any other.
 //! - An ordinary account reads its own processes, and the relayed shell runs as that
-//!   account, so the walk reaches it. Only for such a caller can an ancestor be unreadable
-//!   (another account's process, such as `sshd`). That ancestor is skipped, not treated as
-//!   relayed, so a plain SSH login still joins.
+//!   account, so the walk reaches it; other accounts' ancestors are skipped.
 //!
 //! What this does not catch, all by the person's own deliberate choice; the link page says
 //! to run `up` over SSH or at the console:
