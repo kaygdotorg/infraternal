@@ -1579,13 +1579,16 @@ const ROSTER_SYNC_STEPS: usize = 513;
 const ROSTER_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Most waits in a row, with no progress between them, for a host still working on a call the
-/// server stopped waiting for (#801 L1 d).
+/// server stopped waiting for, or that refuses a call (#801 L1 d).
 ///
 /// The infraternal agent verifies one roster call at a time and refuses any other call while
-/// it works, so a host slower than [`ROSTER_SYNC_CALL`] refuses the next call as busy. Each
-/// wait is one [`ROSTER_SYNC_CALL`]; three cover a host up to four times slower than the call
-/// bound, and the count starts over each time the host moves forward. A host that is still
-/// busy after that is left alone until the next commit or link, as a stalled host is.
+/// it works, so a host slower than [`ROSTER_SYNC_CALL`] refuses the next call as busy. The
+/// dropped call may be another caller's (a mesh catch-up before a configuration uses the same
+/// slot), so this side cannot tell a busy refusal from any other. Each wait is one
+/// [`ROSTER_SYNC_CALL`]; three cover a host up to four times slower than the call bound, and
+/// the count starts over each time the host moves forward. A host that is still busy after
+/// that is left alone until the next commit or link, as a stalled host is. A host that refuses
+/// `roster.sync` outright costs three more one-line calls per commit, ten seconds apart.
 const ROSTER_BUSY_WAITS: u32 = 3;
 
 /// Follow one connected host: offer it the keeper's head when it links, after every commit,
@@ -1757,9 +1760,13 @@ impl CatchUp {
     ///
     /// A call the server stopped waiting for ([`Exchange::cancelled`]) leaves the host working
     /// on it, and the infraternal agent refuses any other call until it is done. So a cancelled
-    /// call, and a refusal right after a wait for one, mean "busy": wait one
-    /// [`ROSTER_SYNC_CALL`] and try again. Before, the busy refusal read as a stall and the host
-    /// waited for the next commit, which may never come, with a revocation unread.
+    /// call and any refusal ([`Exchange::refused`]) mean "maybe busy": wait one
+    /// [`ROSTER_SYNC_CALL`], never less, and try again. Before, a busy refusal read as a stall
+    /// and the host waited for the next commit, which may never come, with a revocation unread.
+    ///
+    /// A refusal counts even with no dropped call in this catch-up: the call the host is
+    /// still working on can be another caller's, such as a mesh catch-up whose own call bound
+    /// ran out just before this follower took the host's turn.
     pub(crate) fn next(&mut self, exchange: &Exchange) -> Resume {
         if exchange.sent > self.sent {
             self.sent = exchange.sent;
@@ -1769,7 +1776,7 @@ impl CatchUp {
         if exchange.cut_while_moving {
             return Resume::Now;
         }
-        let busy = exchange.cancelled || (exchange.refused && self.waits > 0);
+        let busy = exchange.cancelled || exchange.refused;
         if busy && self.waits < ROSTER_BUSY_WAITS {
             self.waits += 1;
             return Resume::After(ROSTER_SYNC_CALL);

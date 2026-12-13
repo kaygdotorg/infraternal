@@ -1036,7 +1036,12 @@ fn busy_host(
 /// change, in a deployment whose ID is `id_byte` repeated.
 /// Returns the host's state after ten minutes on the paused clock, with no commit or relink
 /// after the follower starts.
-async fn follow_a_busy_host(id_byte: u8, verify_time: Duration) -> BusyHost {
+///
+/// With `preflight`, another caller first runs one exchange with the host (as the mesh
+/// catch-up before a configuration does) and stops waiting for its call while the host is
+/// still verifying, so the follower starts against a host that is busy with a call that is
+/// not its own.
+async fn follow_a_busy_host(id_byte: u8, verify_time: Duration, preflight: bool) -> BusyHost {
     let (deployment, keeper) = Deployment::new(id_byte);
     let slot = KeeperSlot::holding(JoinKeys::new(keeper));
     let feed = RosterFeed::over(Arc::clone(&slot));
@@ -1046,6 +1051,20 @@ async fn follow_a_busy_host(id_byte: u8, verify_time: Duration) -> BusyHost {
     }
     deployment.remove_host(slot.get().unwrap(), 10);
     let host = BusyHost::at(1);
+    if preflight {
+        let head = feed.head().await.unwrap();
+        let exchange = crate::remote_runtime::sync_roster_position(
+            &feed,
+            head,
+            None,
+            busy_host(verify_time, 8, Arc::clone(&host)),
+        )
+        .await;
+        assert!(
+            exchange.cancelled,
+            "the preflight's call did not outlast its bound"
+        );
+    }
     let (_entry, relinked) = tokio::sync::watch::channel(uuid::Uuid::nil());
     let follower = tokio::spawn({
         let host = Arc::clone(&host);
@@ -1074,7 +1093,7 @@ async fn follow_a_busy_host(id_byte: u8, verify_time: Duration) -> BusyHost {
 /// was dropped at 60 s, the host was still busy with it, and the next call was refused.
 #[tokio::test(start_paused = true)]
 async fn a_call_starts_only_when_it_fits_before_the_catch_up_bound() {
-    let host = follow_a_busy_host(58, Duration::from_millis(9_900)).await;
+    let host = follow_a_busy_host(58, Duration::from_millis(9_900), false).await;
     assert_eq!(host.at, 8, "the host was left behind");
     assert_eq!(
         host.dropped, 0,
@@ -1089,7 +1108,7 @@ async fn a_call_starts_only_when_it_fits_before_the_catch_up_bound() {
 /// refusal for a stall and waiting for a commit that may never come.
 #[tokio::test(start_paused = true)]
 async fn a_host_busy_after_its_call_is_dropped_still_gets_the_revocation() {
-    let host = follow_a_busy_host(59, Duration::from_secs(25)).await;
+    let host = follow_a_busy_host(59, Duration::from_secs(25), false).await;
     assert_eq!(host.at, 8, "a busy host was left without the head");
     assert!(host.dropped > 0, "no call outlasted the per-call timeout");
     assert!(host.refused > 0, "the host was never asked while busy");
@@ -1196,11 +1215,26 @@ async fn a_forgotten_host_is_not_caught_up_any_further() {
 /// committed last was never sent.
 #[tokio::test(start_paused = true)]
 async fn a_change_asked_for_as_the_bound_cuts_is_sent_by_the_continuation() {
-    let host = follow_a_busy_host(62, Duration::from_millis(9_900)).await;
+    let host = follow_a_busy_host(62, Duration::from_millis(9_900), false).await;
     assert_eq!(
         host.taken,
         [2, 3, 4, 5, 6, 7, 8],
         "each change once, up to the revocation"
     );
     assert_eq!(host.at, 8, "the revocation was never sent");
+}
+
+/// A host left busy by another caller's dropped call is still caught up: the follower takes
+/// the host's turn right after a mesh catch-up gave up on its call, and the host refuses the
+/// follower's first call because it is still verifying. Before, a first refusal with no
+/// dropped call of the follower's own read as a stall, and the host waited for a commit that
+/// may never come, with the revocation unread.
+#[tokio::test(start_paused = true)]
+async fn a_host_busy_with_another_callers_call_still_gets_the_revocation() {
+    let host = follow_a_busy_host(63, Duration::from_secs(25), true).await;
+    assert_eq!(
+        host.at, 8,
+        "a host busy with another caller's call was left behind"
+    );
+    assert!(host.refused > 0, "the follower never met the busy host");
 }
