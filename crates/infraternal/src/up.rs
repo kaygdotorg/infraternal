@@ -2292,10 +2292,10 @@ pub(in crate::up) fn fresh_copy_commands() -> Option<[&'static str; 5]> {
     (arch == "x86_64").then_some(FRESH_COPY_COMMANDS)
 }
 
-/// Tests only: the architecture [`fresh_copy_commands`] takes this device to have, on this
-/// thread; `None` is x86-64, whatever the runner is.
 #[cfg(all(test, target_os = "linux"))]
 thread_local! {
+    /// Tests only: the architecture [`fresh_copy_commands`] takes this device to have, on
+    /// this thread; `None` is x86-64, whatever the runner is.
     pub(in crate::up) static TEST_ARCH: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
 }
