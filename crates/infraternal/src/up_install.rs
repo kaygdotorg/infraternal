@@ -241,6 +241,30 @@ fn service_stopped(systemctl: &Path) -> io::Result<bool> {
     Ok(matches!(state, "inactive" | "failed") && main == 0)
 }
 
+/// Leave a finished, committed install under the private `root`: its service answered
+/// active and the journal holds the commit. Tests add the leftover settle marker themselves.
+#[cfg(test)]
+pub(super) fn committed_install(root: &Path) {
+    let manager = root.join("systemctl-active");
+    crate::test_executable::write(
+        &manager,
+        "#!/bin/sh\n[ \"$1\" != is-active ] || echo active\n",
+        0o700,
+    );
+    let source = root.join("test-binary");
+    fs::write(&source, b"fixture executable").expect("fixture source");
+    let owner = nix::unistd::geteuid().as_raw();
+    let mut install = Install::begin(root, owner, &manager).expect("fixture install");
+    let image = install
+        .stage_image(&source)
+        .expect("staged fixture")
+        .copy()
+        .expect("copied fixture");
+    install
+        .activate_copied_in(image, None)
+        .expect("the service answers active");
+}
+
 /// Leave the install under the private `root` as an abrupt stop before its commit does.
 #[cfg(test)]
 pub(super) fn cut_off_before_commit(root: &Path) {

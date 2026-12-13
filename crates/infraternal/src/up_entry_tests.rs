@@ -294,3 +294,53 @@ fn a_marker_is_reconciled_only_under_the_journal_lock() {
         Err(Failure::LocalState)
     );
 }
+
+/// Astra #901 r10, case b: an install that committed and left only its settle marker. As
+/// root, `up` clears the marker and ends in the calm "already joined" outcome, never the
+/// refusal an existing install gets.
+#[test]
+fn a_committed_install_with_a_leftover_marker_is_already_joined() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    super::install::committed_install(&machine.0);
+    let join = machine.0.join("var/lib/infraternal/join");
+    fs::DirBuilder::new().mode(0o700).create(&join).unwrap();
+    fs::write(join.join("settling"), [7; 32]).unwrap();
+    assert_eq!(up_without_contact(), Ok(()));
+    assert!(!join.exists(), "the leftover marker stayed");
+    assert_eq!(machine.sudo_runs(), "");
+}
+
+/// The same as an ordinary account: the root helper says the device had joined, and `up`
+/// ends there instead of going on to the preflight's refusal.
+#[test]
+fn an_ordinary_account_hears_from_root_that_the_device_had_joined() {
+    let machine = Substitute::new(false);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    marked(&machine.0);
+    crate::test_executable::write(
+        &machine.0.join("tools/sudo"),
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\ncat >/dev/null\nprintf 'UP_SETTLE_INSTALLED\\nUP_RESULT=0\\n'\n",
+            machine.0.join("sudo-ran").display()
+        ),
+        0o700,
+    );
+    assert_eq!(up_without_contact(), Ok(()));
+    assert_eq!(machine.sudo_runs().lines().count(), 1);
+}
+
+/// The root helper names a committed install it found behind a marker on its own result
+/// line, and clears the marker.
+#[test]
+fn the_root_helper_says_when_the_marker_was_only_left_over() {
+    let machine = Substitute::new(true);
+    super::install::committed_install(&machine.0);
+    let join = machine.0.join("var/lib/infraternal/join");
+    fs::DirBuilder::new().mode(0o700).create(&join).unwrap();
+    fs::write(join.join("settling"), [7; 32]).unwrap();
+    assert_eq!(helper(b"UPSETTL\0"), Ok(()));
+    assert!(!join.exists());
+}

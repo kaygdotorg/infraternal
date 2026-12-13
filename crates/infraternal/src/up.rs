@@ -91,6 +91,10 @@ const INSTALL_CHECK_REQUEST: &[u8] = b"UPCHECK1";
 /// Astra #901 r10 P1-1). The last byte says whether `--start-over` was given.
 #[cfg(target_os = "linux")]
 const SETTLE_CHECK_REQUEST: &[u8] = b"UPSETTL";
+/// The root helper's result line when the settle check found a committed install and only
+/// cleared its leftover marker: the device had already joined.
+#[cfg(target_os = "linux")]
+const SETTLED_INSTALLED_MARKER: &str = "UP_SETTLE_INSTALLED";
 /// The root helper's result line for a machine without `nft` (#713).
 const MISSING_NFT_MARKER: &str = "UP_MISSING_NFT";
 /// The root helper's result line for a join that must start over (#801 L1, Astra #901 r8):
@@ -890,12 +894,21 @@ pub(crate) async fn run(
     // the link helper.
     #[cfg(target_os = "linux")]
     if !flags.abort && link_flow::settle_marker_seen(&machine.root) {
-        if machine.is_root {
-            link_flow::recover_settle(&machine, flags.start_over)?;
+        let installed = if machine.is_root {
+            link_flow::recover_settle(&machine, flags.start_over)?.0
+                == crate::up_link_helper::Recovered::Installed
         } else {
             let check = sudo_command(&machine, &executable, &origin, json_output)?;
             let request = [SETTLE_CHECK_REQUEST, &[u8::from(flags.start_over)]].concat();
-            run_sudo_helper(check, &request, cancelled).await?;
+            run_sudo_helper(check, &request, cancelled)
+                .await?
+                .split(|byte| *byte == b'\n')
+                .any(|line| line == SETTLED_INSTALLED_MARKER.as_bytes())
+        };
+        // The install had committed and only its marker was left: the device joined, and
+        // `up` says so calmly instead of refusing an existing install (Astra #901 r10).
+        if installed {
+            return Ok(already_joined(&origin, json_output));
         }
     }
     #[cfg(target_os = "linux")]
@@ -1073,6 +1086,36 @@ pub(crate) async fn run(
     ))
 }
 
+/// `up` on a device whose join had already committed, with only the settle marker left
+/// behind (a crash after the commit): recovery cleared the marker, and this is the same
+/// calm outcome as a finished join, never the refusal an existing install gets (Astra #901
+/// r10). `data.joined` is true; the service's state is read by `infraternal status`.
+#[cfg(target_os = "linux")]
+fn already_joined(origin: &str, json_output: bool) -> ExitCode {
+    let hostname = local_hostname();
+    emit(
+        CommandResult::new(
+            "up",
+            CommandState::Ready,
+            "This device had already joined the server.",
+            json!({
+                "server": origin,
+                "hostname": hostname,
+                "mode": "system",
+                "joined": true,
+                "service": SERVICE_NAME,
+                "path": PATH_BINARY,
+            }),
+        )
+        .with_body(format!("Server   {origin}\nCommand  {PATH_BINARY}"))
+        .with_text_next(vec![
+            "Check this device with infraternal status.".to_owned(),
+        ]),
+        json_output,
+        Exit::Ok,
+    )
+}
+
 /// `up --rejoin --abort` on a device with no install: there is no re-joining state to leave.
 #[cfg(target_os = "linux")]
 fn nothing_to_abort(json_output: bool) -> ExitCode {
@@ -1239,7 +1282,11 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
             _ => None,
         })
     {
-        return link_flow::recover_settle(&machine, start_over).map(|_| ());
+        let (recovered, _) = link_flow::recover_settle(&machine, start_over)?;
+        if recovered == crate::up_link_helper::Recovered::Installed {
+            println!("{SETTLED_INSTALLED_MARKER}");
+        }
+        return Ok(());
     }
     let handoff = read_handoff(&mut input.as_slice())?;
     install_handoff(
@@ -2076,15 +2123,18 @@ async fn invoke_sudo(
         return Err(Failure::Failed);
     }
     system_elevation_prompt().print_to_stderr(json_output);
-    run_sudo_helper(command, payload, cancelled).await
+    run_sudo_helper(command, payload, cancelled)
+        .await
+        .map(|_| ())
 }
 
-/// Run one root helper through `sudo` with its private input, and read its bounded result.
+/// Run one root helper through `sudo` with its private input, read its bounded result, and
+/// return its output when it succeeded, for result lines beyond the shared ones.
 async fn run_sudo_helper(
     command: Command,
     payload: &[u8],
     cancelled: &Cancellation,
-) -> Result<(), Failure> {
+) -> Result<Vec<u8>, Failure> {
     let mut child = tokio::process::Command::from(command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2101,7 +2151,7 @@ async fn run_sudo_helper(
     );
     let status = status.map_err(|_| Failure::Partial)?;
     read.map_err(|_| Failure::Partial)?;
-    judge_helper(&output, status, sent.is_ok())
+    judge_helper(&output, status, sent.is_ok()).map(|()| output)
 }
 
 /// Read the root helper's result from its text markers (`UP_RESULT=`, `UP_STAGE=`,
