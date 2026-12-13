@@ -1644,8 +1644,8 @@ pub(crate) fn sync_embedded_roster(
     }
 }
 
-/// Admit and catch up an unanchored embedded host, or just sync its existing roster. The admit
-/// is off until #801 L1 ([`SERVER_HOST_ANCHORS_AT_GENESIS`]).
+/// Admit and catch up an unanchored embedded host, or just sync its existing roster. See
+/// [`SERVER_HOST_ANCHORS_AT_GENESIS`] for the admit.
 #[cfg(target_os = "linux")]
 async fn sync_embedded_once(
     actor: &crate::embedded::WeakEmbeddedAgent,
@@ -1666,18 +1666,23 @@ async fn sync_embedded_once(
     }
 }
 
-/// Whether the server host takes its anchor from the setup genesis. Not until hosts can take an
-/// anchor through the join link (#801 L1, #994): anchored on the setup genesis, which lists only
-/// the server's own host, its peer gate would refuse every other host, and no other host can
-/// anchor yet. Unanchored, it admits every mesh peer like every other host (`host_roster.rs`).
-/// The cost: a role the genesis gives the server host (Relay) is not in force until L1, as on a
-/// server with no genesis at all. The L1 land sets this back to `true`.
+/// Whether the server host takes its anchor from the setup genesis: yes, since #801 L1 slice d.
+///
+/// The setup genesis lists only the server's own host, so once anchored its peer gate admits
+/// only that host until the roster lists more. That is right now that every other host joins
+/// by link (L1 slice a, `pin_link_join`): its approval commits `AddMachine`, and the keeper's
+/// commit wakes this host's follower ([`sync_embedded_roster`]), so the new host is admitted
+/// within one `roster.sync`. Anchored, the server host also verifies the roles the genesis gives
+/// it (Relay, `genesis_inventory.rs`); unanchored, none was in force.
+///
+/// It was `false` from #994 (r3f) until slice d, while no other host could anchor. Kept as a
+/// named switch so the reason stays next to the one place that offers the genesis.
 #[cfg(target_os = "linux")]
-const SERVER_HOST_ANCHORS_AT_GENESIS: bool = false;
+const SERVER_HOST_ANCHORS_AT_GENESIS: bool = true;
 
-/// Offer only the keeper's signed generation zero over the server's inherited socket. While
-/// [`SERVER_HOST_ANCHORS_AT_GENESIS`] is off it offers nothing and returns `false`, for both
-/// callers: the setup finish (`genesis_inventory.rs`) and the follower in this file.
+/// Offer only the keeper's signed generation zero over the server's inherited socket, for both
+/// callers: the setup finish (`genesis_inventory.rs`) and the follower in this file. `false`
+/// when nothing was offered or the host did not accept it.
 #[cfg(target_os = "linux")]
 pub(crate) async fn admit_embedded_genesis(
     actor: &crate::embedded::WeakEmbeddedAgent,

@@ -14,11 +14,10 @@
 //! is verified and stored. A host with no anchor yet has no verified roster (`None`). Exception
 //! dated 2026-12-12, extended 2026-12-13 (#994): such a host admits every mesh peer
 //! ([`Published::admits`]) until hosts can take an anchor through the join link (#801 L1). The
-//! setup genesis alone does not end it: no host but the server's own can anchor from it, so
-//! refusing unanchored peers now would cut every host off from every other. Until L1 the server
-//! does not offer its own host that genesis either (`remote_runtime.rs`,
-//! `SERVER_HOST_ANCHORS_AT_GENESIS`), so the server's host admits other hosts too. The L1 land
-//! removes this exception.
+//! L1 land removes this exception. The server's own host no longer relies on it: since L1
+//! slice d it anchors on the setup genesis (`remote_runtime.rs`,
+//! `SERVER_HOST_ANCHORS_AT_GENESIS`) and admits each host the roster lists, which a host joined
+//! by link is as soon as its approval commits and the server offers the new head.
 //!
 //! Linux and macOS hosts run the same module and the same admission rule, the exception above
 //! included (#876, D531): the mesh peer gate that asks it (`plugins.rs`, `roster_peer_gate`) is
@@ -27,7 +26,8 @@
 //!
 //! # Sync on reconnect (`roster.sync`)
 //!
-//! When the server links to this host it calls `roster.sync` with its head tuple and at most one
+//! When the server links to this host, and after every change its keeper commits while the host
+//! is linked (#801 L1 slice d), it calls `roster.sync` with its head tuple and at most one
 //! change (the control channel carries at most 32 KiB of JSON, and one change with its
 //! composite signatures is about 14 KB raw). [`sync`] compares heads first: with equal heads it
 //! answers at once, with no signature check and no disk access. Only when the host is behind
@@ -50,10 +50,10 @@
 //! The one exception is the server's own host (D436): the server's deliberate re-genesis
 //! clears its lock with [`genesis_reset`], accepted only on the socketpair the server started
 //! this infraternal agent on. After the keeper installs the new genesis, the same socket
-//! offers the generation-zero head and signed genesis to [`genesis_admit`] (switched off on the
-//! server side until #801 L1, #994). The host verifies its own record before pinning the roster
-//! and uses `roster.sync` for later changes. Every
-//! other host comes back by link re-pair.
+//! offers the generation-zero head and signed genesis to [`genesis_admit`] (off on the server
+//! side from #994 until #801 L1 slice d). The host verifies its own record before pinning the
+//! roster and uses `roster.sync` for later changes. Every other host comes back by link
+//! re-pair.
 
 use std::io;
 use std::path::{Path, PathBuf};

@@ -313,6 +313,10 @@ fn reconnect_sync_does_nothing_on_equal_heads_and_verifies_newer_ones() {
     server.push(op, Some(proof));
     let newest = server.changes.last().unwrap().clone();
 
+    // Until the change reaches it, an anchored host's peer gate refuses the new host: this is
+    // why the server offers every commit, not only the head at link time (#801 L1 slice d).
+    assert!(!admits_peer_in(&held, &[0x22; 32]));
+
     // Told about it with no change attached: the host asks for the changes after 1.
     let ask = answer(&sync_in(&held, &server.sync_input(None)).unwrap());
     assert_eq!(ask["after"], 1);
@@ -329,6 +333,7 @@ fn reconnect_sync_does_nothing_on_equal_heads_and_verifies_newer_ones() {
     let view = held.view.borrow().verified().cloned().unwrap();
     assert_eq!(view.generation(), 2);
     assert!(view.peer_by_wireguard(&[0x22; 32]).is_some());
+    assert!(admits_peer_in(&held, &[0x22; 32]));
     // Stored before it was published.
     assert_eq!(load(&home).unwrap().unwrap().head(), server.verifier.head());
 }
