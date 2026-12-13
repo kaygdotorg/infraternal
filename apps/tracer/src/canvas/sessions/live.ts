@@ -626,6 +626,16 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
     }
   }
 
+  /**
+   * The server's own computer once it is linked as an ordinary device (D512, #901 G3): the one device in the inventory
+   * named like the server. Its infraternal agent opens terminals like any other device, so it takes the place of the
+   * built-in row that can't. With none, or with two of that name (no way to tell which), there is no such device.
+   */
+  const linkedOwnDevice = (): (HostEntry & { address?: string }) | undefined => {
+    const named = [...remotes.values()].filter((entry) => entry.name === host.name);
+    return named.length === 1 ? named[0] : undefined;
+  };
+
   return {
     bind(model, env): SessionBinding {
       const b = new Binding(model, env.changed, env.exited, env.showSessions, env.refused, env.connectionChanged, env.unreachable);
@@ -637,8 +647,11 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
       const explicit = opts?.from?.hostId ?? (isCanonicalUuid(hostName) ? hostName : undefined);
       const embeddedTarget = hostName === "embedded" || Boolean(opts?.from && !opts.from.hostId && !opts.from.noAccess && opts.from.host === host.name);
       const matches = [...remotes.values()].filter((entry) => entry.name === hostName);
-      const remote = explicit ? remotes.get(explicit) : !embeddedTarget && matches.length === 1 && hostName !== host.name ? matches[0] : undefined;
-      const local = !explicit && (embeddedTarget || hostName === host.name && matches.length === 0);
+      // The server's name, or a split of its built-in row, goes to the linked own computer when there is one (D512).
+      const linked = linkedOwnDevice();
+      const ownName = embeddedTarget || hostName === host.name;
+      const remote = explicit ? remotes.get(explicit) : ownName ? linked : matches.length === 1 ? matches[0] : undefined;
+      const local = !explicit && !linked && (embeddedTarget || hostName === host.name && matches.length === 0);
       return {
         id: `t-${randomUuid()}`, kind: "terminal", host: remote?.name ?? (local ? host.name : hostName),
         ...(remote ? { hostId: remote.id, ...(remote.user ? { user: remote.user } : {}), ...(remote.os ? { os: remote.os } : {}), ...(remote.address ? { address: remote.address } : {}) } : local ? { ...(host.user ? { user: host.user } : {}), ...(host.os ? { os: host.os } : {}) } : { noAccess: true }),
@@ -674,12 +687,15 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
     devices(): HostEntry[] { return [...deviceHosts.values()]; },
     hosts(): HostEntry[] {
       // The server's own device can't serve private terminals yet (plan r2 §3): its terminals always wait "not yet",
-      // except in a preview build against the test double, which plays that device (`ownDevicePrivate`).
-      const embedded: HostEntry = { id: "embedded", name: host.name, ...(ownDevicePrivate ? {} : { privatePath: "not-yet" as const }), ...(host.user ? { user: host.user } : {}), ...(host.os ? { os: host.os } : {}) };
-      return [embedded, ...[...remotes.values()].map((entry) => {
+      // except in a preview build against the test double, which plays that device (`ownDevicePrivate`). Once that
+      // computer is linked as an ordinary device (D512), its row is the only one: a second "not yet" row would hide it.
+      const withPrivatePath = (entry: HostEntry): HostEntry => {
         const privatePath = privatePaths.get(entry.id);
         return privatePath ? { ...entry, privatePath } : entry;
-      })];
+      };
+      if (linkedOwnDevice()) return [...remotes.values()].map(withPrivatePath);
+      const embedded: HostEntry = { id: "embedded", name: host.name, ...(ownDevicePrivate ? {} : { privatePath: "not-yet" as const }), ...(host.user ? { user: host.user } : {}), ...(host.os ? { os: host.os } : {}) };
+      return [embedded, ...[...remotes.values()].map(withPrivatePath)];
     },
     onChange(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     activeClient: () => active?.client,
