@@ -15,7 +15,9 @@
 //! and `WireGuard` key. What it finds, and what it does:
 //!
 //! - **The install committed.** The crash came after the commit: the device is installed. The
-//!   pending folder (only the marker) goes.
+//!   marker goes once it is shown to be this install's ([`proven_settle_marker`]), then the
+//!   pending folder when nothing else is in it. Anything else there stays and is named, as
+//!   `uninstall --system` does (`clear_pending_join`).
 //! - **The install is unfinished** (records, no commit). The settle is undone the way
 //!   [`Settle::undo`](super::Settle::undo) does it, without the accepted roster in memory:
 //!   reset the mesh folder where the identity is, move the identity back into the pending
@@ -45,7 +47,7 @@ use std::path::Path;
 use infraternal_agent::browser_peers::IdentityHome;
 use infraternal_agent::host_roster;
 
-use super::{IDENTITY_FOLDER, SETTLING, open_join_folder, remove_join_folder, unmark};
+use super::{IDENTITY_FOLDER, SETTLING, clear_pending_join, left_lines, open_join_folder, unmark};
 
 /// The state of the install a marker's settle belonged to, read from the installer's journal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,7 +130,13 @@ pub(super) fn recover_with(
     }
     open_join_folder(join)?;
     if install == InstallState::Committed {
-        remove_join_folder(join)?;
+        // The marker goes only once it is shown to be this install's; anything else in the
+        // pending join stays and is named, as `uninstall --system` does (#801 L1).
+        let marker = proven_settle_marker(join, agent)?;
+        let cleared = clear_pending_join(join, marker == MarkerProof::Proven)?;
+        for line in left_lines(join, marker, cleared) {
+            eprintln!("infraternal up: {line}");
+        }
         return Ok(Recovered::Installed);
     }
     let recorded = read_marker(&marker)?;

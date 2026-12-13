@@ -606,6 +606,75 @@ async fn a_committed_install_only_loses_its_leftover_marker() {
     assert!(host_roster::holds_anchor(&settled).unwrap());
 }
 
+/// A file `up` didn't make in the pending join survives every way the folder is cleared
+/// (#801 L1): a finished settle, recovery beside a committed install, `uninstall --system`,
+/// and the next join's `--start-over`. Each removes only what it shows is its own (the
+/// marker, the join's own identity) and keeps the folder, named, for the rest.
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn files_up_did_not_make_survive_every_clear_of_the_pending_join() {
+    let root = Scratch::new();
+    let (join, _, settle, agent) = settled_join(&root).await;
+    let notes = join.join("notes");
+    std::fs::write(&notes, b"mine").unwrap();
+    let kept = |join: &Path| {
+        assert_eq!(std::fs::read(join.join("notes")).unwrap(), b"mine");
+    };
+
+    settle.apply(&agent).unwrap();
+    assert_eq!(settle.finish().unwrap(), Cleared::KeptUnknown);
+    assert!(!marked(&join));
+    kept(&join);
+
+    // Power lost after the commit, before the marker went.
+    settle.mark().unwrap();
+    assert_eq!(
+        recovered(&join, &agent, InstallState::Committed).unwrap(),
+        Recovered::Installed
+    );
+    assert!(!marked(&join), "recovery kept a marker it proves");
+    kept(&join);
+
+    // `uninstall --system`, with a marker left again.
+    settle.mark().unwrap();
+    let marker = proven_settle_marker(&join, &agent).unwrap();
+    assert_eq!(marker, MarkerProof::Proven);
+    let cleared = clear_pending_join(&join, true).unwrap();
+    assert_eq!(cleared, Cleared::KeptUnknown);
+    assert!(!marked(&join));
+    kept(&join);
+    assert_eq!(
+        left_lines(&join, marker, cleared),
+        vec![format!(
+            "Left {} because it holds files this install didn't make.",
+            join.display()
+        )]
+    );
+
+    // A marker recovery can't prove is this install's stays beside the committed install.
+    write_marker(&join, &[7; 32]);
+    assert_eq!(
+        recovered(&join, &agent, InstallState::Committed).unwrap(),
+        Recovered::Installed
+    );
+    assert!(marked(&join), "recovery removed a marker it can't prove");
+    kept(&join);
+
+    // The next join: its start-over retires only the join's own identity and that marker.
+
+    let holder = fresh_holder(&join, "build-01".to_owned(), true).unwrap();
+    kept(&join);
+    assert!(!marked(&join));
+    assert_eq!(
+        infraternal_agent::browser_peers::stored_installation(&join).unwrap(),
+        Some(uuid::Uuid::from_bytes(holder.offer().installation_id.0))
+    );
+    drop(holder);
+    start_over(&join).unwrap();
+    kept(&join);
+    assert!(std::fs::symlink_metadata(join.join(IDENTITY_FOLDER)).is_err());
+}
+
 /// An undo that failed before it moved anything (#901), so the installer's
 /// rollback then took the agent's folder and the identity with it: the marker stays, and the
 /// next run is told to start over, never offered fresh keys while the record is live. Only

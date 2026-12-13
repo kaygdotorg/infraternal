@@ -308,23 +308,7 @@ pub(super) fn remove_at(
         remove_entry(root, owner, entry, &mut left)?;
     }
     manager(&["daemon-reload"])?;
-    if marker == crate::up_link_helper::MarkerProof::Unproven {
-        left.push(format!(
-            "Left {} because up can't tell it is this install's join marker.",
-            join.join(crate::up_link_helper::SETTLING).display()
-        ));
-    }
-    match cleared {
-        crate::up_link_helper::Cleared::KeptRetired => left.push(format!(
-            "Left {} because it keeps folders an earlier up set aside.",
-            join.display()
-        )),
-        crate::up_link_helper::Cleared::KeptUnknown => left.push(format!(
-            "Left {} because it holds files this install didn't make.",
-            join.display()
-        )),
-        crate::up_link_helper::Cleared::Nothing | crate::up_link_helper::Cleared::Removed => {}
-    }
+    left.extend(crate::up_link_helper::left_lines(&join, marker, cleared));
     drop(join_lock);
     // Do not take the PATH link away until all other substantive cleanup is done.
     let command = root.join("usr/local/bin/infraternal");
