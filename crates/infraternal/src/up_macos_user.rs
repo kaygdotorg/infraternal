@@ -1499,18 +1499,17 @@ async fn enroll_and_start(
             None => machine_start_body(host_id, hostname, &fingerprint, join)?,
         };
         let approval = start_approval(server, &body).await?;
-        match link.as_mut() {
-            // The link carries the join secret: only the controlling terminal sees it (§4).
-            Some(link) => link.show(server, &approval.user_code)?,
-            None => {
-                let link = join_approval_link(server, &approval.user_code);
-                present(&ApprovalView {
-                    machine_key: &short_key,
-                    user_code: &approval.user_code,
-                    link: &link,
-                    lifetime: approval.lifetime,
-                })?;
-            }
+        // The link carries the join secret: only the controlling terminal sees it (§4).
+        if let Some(link) = link.as_mut() {
+            link.show(server, &approval.user_code)?;
+        } else {
+            let link = join_approval_link(server, &approval.user_code);
+            present(&ApprovalView {
+                machine_key: &short_key,
+                user_code: &approval.user_code,
+                link: &link,
+                lifetime: approval.lifetime,
+            })?;
         }
         let progress = progress_style.map(|style| {
             Progress::start(

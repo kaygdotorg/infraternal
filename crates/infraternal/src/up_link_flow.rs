@@ -781,6 +781,10 @@ const fn agent_control() -> Option<std::path::PathBuf> {
 /// install's own state folder (`macos_service`), which the lookup cannot read from a unit, so
 /// `up` names it.
 #[cfg(target_os = "macos")]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as the Linux build, where the lookup finds the folder"
+)]
 fn agent_control() -> Option<std::path::PathBuf> {
     Some(infraternal_plugin_mesh::macos_service::MACHINE_STATE.into())
 }
