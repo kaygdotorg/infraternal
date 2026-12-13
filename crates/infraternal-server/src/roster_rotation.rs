@@ -57,6 +57,11 @@ impl Channel {
         // One roster exchange with this host at a time: its commit follower may be offering
         // the same head right now (`RosterFeed::host_turn`).
         let _turn = self.feed.host_turn(self.host).await;
+        // A host the roster does not list (a legacy peer) is never offered the signed chain
+        // (Astra P1). Its configuration goes on as before; it has no rotation to order.
+        if !self.feed.lists_live_host(self.host).await {
+            return Ok(());
+        }
         match action {
             "mesh.rotation.commit" => self.order_pending(actor).await,
             "mesh.configure" => self.sync_before_configure(actor).await?,

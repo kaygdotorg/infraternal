@@ -1561,6 +1561,10 @@ const ROSTER_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(60);
 /// link would stay refused by every already linked host's peer gate until that host linked
 /// again, because their verified rosters would still predate its `AddMachine`.
 ///
+/// Only a live member of the roster is offered anything ([`crate::auth::RosterFeed::lists_live_host`]):
+/// a host the transport still admits on a legacy authority, but that the roster does not list,
+/// never reads the chain.
+///
 /// Each host has its own follower, so a host that stalls delays only itself: a revocation
 /// reaches every other host as soon as it commits. A burst of commits wakes a follower once,
 /// and it then offers the newest head. `relinked` is the host's registry entry: it changes
@@ -1598,7 +1602,12 @@ pub(crate) async fn follow_roster<F, Fut>(
     loop {
         {
             let _turn = feed.host_turn(host).await;
-            sync_roster_steps(feed, &mut call).await;
+            // Only a live roster member is offered the chain: a host linked by a legacy
+            // authority but missing from the roster (never joined, or removed) gets nothing,
+            // not even the head (Astra P1). Checked each round, so a removal stops the offers.
+            if feed.lists_live_host(host).await {
+                sync_roster_steps(feed, &mut call).await;
+            }
         }
         let woke = tokio::select! {
             result = changes.changed() => result.is_ok(),
@@ -1625,6 +1634,10 @@ pub(crate) async fn roster_call(
 /// sync when the server starts, the keeper is installed, the keeper commits a change (#801
 /// L1 d), or the embedded infraternal agent is replaced. No timer. Ends with the embedded
 /// actor.
+///
+/// Unlike [`follow_host_roster`], this offers the chain without checking membership: the
+/// server's own host is this process's child on an inherited socket, it holds nothing the
+/// server does not, and before its genesis admission it is not anchored to any roster yet.
 ///
 /// `host` is the server host's installation, once known: each round then takes its roster
 /// turn, so it never collides with the mesh catch-up on the same socket

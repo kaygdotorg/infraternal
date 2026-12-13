@@ -356,3 +356,78 @@ async fn a_slow_host_catch_up_is_bounded_in_time() {
     assert!(made <= 7, "{made} calls ran past the catch-up bound");
     assert!(started.elapsed() <= Duration::from_secs(61));
 }
+
+/// A host the roster does not list is offered nothing, not even the head, however often the
+/// keeper commits: the transport may still admit it on a legacy authority, but the signed
+/// chain names every machine and key (Astra P1 on slice d r1). Once it is listed, it is offered
+/// the head at once.
+#[tokio::test]
+async fn a_host_missing_from_the_roster_is_offered_nothing() {
+    let (deployment, keeper) = Deployment::new(46);
+    let slot = KeeperSlot::holding(JoinKeys::new(keeper));
+    let feed = RosterFeed::over(Arc::clone(&slot));
+    let (offers, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let (entry, relinked) = tokio::sync::watch::channel(uuid::Uuid::nil());
+    let follower = tokio::spawn({
+        let feed = feed.clone();
+        async move {
+            crate::remote_runtime::follow_roster(
+                &feed,
+                InstallationId([9; 16]),
+                relinked,
+                timed_host(Duration::ZERO, |_| None, Arc::new(Mutex::new(0)), offers),
+            )
+            .await;
+        }
+    });
+    deployment.join_host(slot.get().unwrap(), 7, [0x22; 32]);
+    entry.send_replace(uuid::Uuid::new_v4());
+    deployment.join_host(slot.get().unwrap(), 9, [0x99; 32]);
+    let first = tokio::time::timeout(WAIT, seen.recv())
+        .await
+        .expect("the host was not offered the head once listed");
+    assert_eq!(
+        first,
+        Some(2),
+        "a host outside the roster was offered the chain"
+    );
+    follower.abort();
+}
+
+/// The mesh catch-up before a configuration and a rotation offer nothing to a host the roster
+/// does not list, and the configuration still goes on; a listed host is caught up first.
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn the_mesh_catch_up_offers_nothing_to_a_host_missing_from_the_roster() {
+    let (deployment, keeper) = Deployment::new(47);
+    let slot = KeeperSlot::holding(JoinKeys::new(keeper));
+    let feed = RosterFeed::over(Arc::clone(&slot));
+    deployment.join_host(slot.get().unwrap(), 7, [0x22; 32]);
+
+    let mut outsider = StandIn::new(current);
+    let channel =
+        crate::roster_rotation::Channel::new(feed.clone(), uuid::Uuid::from_bytes([9; 16]));
+    assert_eq!(
+        channel.before_call(&outsider.agent, "mesh.configure").await,
+        Ok(())
+    );
+    assert_eq!(
+        channel
+            .before_call(&outsider.agent, "mesh.rotation.commit")
+            .await,
+        Ok(())
+    );
+    tokio::task::yield_now().await;
+    assert!(
+        outsider.seen.try_recv().is_err(),
+        "a host outside the roster was offered the chain"
+    );
+
+    let mut member = StandIn::new(current);
+    let channel = crate::roster_rotation::Channel::new(feed, uuid::Uuid::from_bytes([7; 16]));
+    let _ = channel.before_call(&member.agent, "mesh.configure").await;
+    assert_eq!(
+        member.next("the head before its configuration").await,
+        "sync:1"
+    );
+}

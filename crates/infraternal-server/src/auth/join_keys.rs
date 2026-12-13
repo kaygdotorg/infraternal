@@ -923,6 +923,27 @@ impl RosterFeed {
         turn.lock_owned().await
     }
 
+    /// Whether `host` is a live machine in the keeper's roster right now: listed and not
+    /// removed. `false` with no keeper, or when the keeper cannot be read.
+    ///
+    /// The server offers a host the signed chain only when this holds (#801 L1 d, Astra P1).
+    /// The chain names every machine, admin and key, and a host with a legacy transport
+    /// authority but no roster row must not read it. Fails closed, unlike
+    /// [`RosterFeed::contains_host`], which only tells a legacy peer apart.
+    pub(crate) async fn lists_live_host(&self, host: InstallationId) -> bool {
+        let Some(keys) = self.slot.get() else {
+            return false;
+        };
+        let keeper = keys.keeper.clone();
+        tokio::task::spawn_blocking(move || {
+            keeper
+                .lock()
+                .is_ok_and(|keeper| keeper.view().machine(&host).is_some())
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// The generation-zero pin and signed genesis for first admission over the local socket.
     #[cfg(target_os = "linux")]
     pub(crate) async fn genesis_for_admission(
