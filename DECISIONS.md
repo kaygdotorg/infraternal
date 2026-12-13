@@ -8279,3 +8279,45 @@ access (#341 B19).
        separate open question.
      - **Rejected.** aws-lc-rs on the server (faster, but a second
        verifier that the browser cannot run); RustCrypto and fips204.
+
+524. **App-wide control belongs to the admin, a person's own information
+     belongs to that person; the admin assigns roles on every device
+     (owner, 2026-12-13 ~11:10 IST, #951; amends D520):** shown that a role
+     only gives a device a job for the mesh (storing encrypted vaults,
+     relaying, proxying) and never opens it, kayg asked "so if I mark a few
+     nodes as secrets, all users can store secrets/their vaults in there? of
+     course they're encrypted by their keys?" and then said "agreed, always
+     think about it from a enterprise's perspective, the admin should be
+     able to do most things but the user's own info stays private to them /
+     app-wide control belongs to the admin / user-wide control belongs to
+     the user".
+     - **The admin controls the product.** Members, devices, who may reach
+       which device, and the roles of every device, a person's own devices
+       included. The person does not co-sign a role change.
+     - **A person's own information stays theirs.** Nobody, the admin
+       included, can read what a person does or what is in their Secrets,
+       or act inside a person's own device.
+     - **No role may open a device.** A role only adds work for the mesh. A
+       role that would let anyone into a device or its data is never added.
+     - **Roles are visible.** A device shows the roles it has, so the owner
+       of a personal device sees what it stores or relays for others.
+     - **Amends D520.** "An admin cannot act on another person's devices"
+       keeps its meaning for access and data; setting roles is the one
+       exception.
+     - **Every trust question is also asked from a company's view.**
+     - **Rejected.** The person co-signing role changes on their own device.
+
+525. **The browser tab is a convenience client, on by default, and not
+     private from the server's operator (owner, 2026-12-13 ~11:10 IST, #931,
+     #970):** a pinned web app at a fixed infraternal address was studied as
+     a way to make the tab private from the operator, and parked after two
+     strict security reviews (the first visit cannot prove current
+     membership, and browser recovery cannot be limited). kayg said "then
+     there's no point, we have to accept the wasm tab as a convenience
+     thing by default on".
+     - **The tab stays available by default.** It is a convenience client,
+       not a private one: the operator serves its code on every load.
+     - **Private use goes through installed code.** The apps, the CLI and
+       the extension are the private clients.
+     - **Rejected for now.** The pinned app (#970, revisit if browsers can
+       check page code against a public log, or when kayg asks).
