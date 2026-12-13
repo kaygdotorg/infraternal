@@ -1,5 +1,6 @@
 //! The Mac's printed steps on a scratch root (D545, #876): what gets steps, what only gets a
-//! name, the order, the kept folder and the quoting. The steps are then run exactly as printed,
+//! name (a job `up` didn't write, a folder it can't prove), the order, the kept folder, the
+//! installer as the way back when the running program moves, and the quoting. The steps are then run exactly as printed,
 //! but without `sudo` (the test's account owns the scratch root) and with `~` as a scratch
 //! home, and the install's three places must be free after them, as a fresh install needs.
 //! The `launchctl` step is only checked as text: a test can't unload a launchd job.
@@ -58,6 +59,23 @@ impl Root {
         ] {
             std::fs::create_dir_all(root.path(folder)).unwrap();
         }
+        // Every folder is the account's and not writable by group or others, whatever the
+        // umask, as `manual` proves on the way.
+        for folder in [
+            "",
+            "Library",
+            "Library/Application Support",
+            "Library/Application Support/infraternal",
+            "Library/Application Support/infraternal/bin",
+            "Library/Application Support/infraternal/agent",
+            "Library/LaunchDaemons",
+            "usr",
+            "usr/local",
+            "usr/local/bin",
+            "home",
+        ] {
+            root.chmod(folder, 0o755);
+        }
         std::fs::write(root.program(), b"program").unwrap();
         std::fs::write(
             root.path("Library/Application Support/infraternal/agent/key"),
@@ -67,6 +85,12 @@ impl Root {
         std::fs::write(root.plist(LABEL), OUR_PLIST).unwrap();
         std::os::unix::fs::symlink(root.program(), root.path("usr/local/bin/infraternal")).unwrap();
         root
+    }
+
+    /// Set the mode of `relative` under the root.
+    fn chmod(&self, relative: &str, mode: u32) {
+        std::fs::set_permissions(self.path(relative), std::fs::Permissions::from_mode(mode))
+            .unwrap();
     }
 
     /// `relative` under the root.
@@ -94,6 +118,7 @@ impl Root {
                 leave: &[HELPER],
                 ours,
                 loaded,
+                owner: nix::unistd::Uid::effective().as_raw(),
             },
             running,
         )
@@ -146,11 +171,12 @@ fn steps(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// A whole install `up` didn't make gets one step each, in the module docs' order: the copy
-/// of the running program's folder first, `bootout` while the job is loaded, the kept folder,
-/// then the property list, the command and the install folder. Followed as printed, they free
-/// all three places a fresh install needs, keep everything in the kept folder, and leave a
-/// copy of the program to run again.
+/// A whole install `up` didn't make gets one step each, in the module docs' order: `bootout`
+/// while the job is loaded, the kept folder, then the property list, the command and the
+/// install folder. Followed as printed, they free all three places a fresh install needs and
+/// keep everything in the kept folder. The program running `up` is in what moves, so nothing
+/// of it is copied: the text sends the person to the installer for a fresh, checked download
+/// (Astra #901 r17 P1-1).
 #[test]
 fn a_whole_install_gets_one_quoted_step_each_and_following_them_frees_it() {
     let root = Root::installed();
@@ -162,10 +188,6 @@ fn a_whole_install_gets_one_quoted_step_each_and_following_them_frees_it() {
     assert_eq!(
         steps(&text),
         [
-            format!(
-                "cp -R {} ~/infraternal",
-                quoted(&root.path("Library/Application Support/infraternal/bin"))
-            ),
             format!("sudo launchctl bootout system/{LABEL}"),
             format!("sudo mkdir -m 0700 {}", quoted(&kept)),
             format!(
@@ -185,10 +207,8 @@ fn a_whole_install_gets_one_quoted_step_each_and_following_them_frees_it() {
             ),
         ]
     );
-    assert!(
-        text.contains("then run ~/infraternal/infraternal with the same options:"),
-        "{text}"
-    );
+    assert!(text.contains(super::REINSTALL), "{text}");
+    assert!(!text.contains("cp "), "{text}");
 
     root.follow(&text);
     for gone in [
@@ -207,10 +227,7 @@ fn a_whole_install_gets_one_quoted_step_each_and_following_them_frees_it() {
         OUR_PLIST
     );
     assert!(Root::has(&kept.join("usr/local/bin/infraternal")));
-    assert_eq!(
-        std::fs::read(root.path("home/infraternal/infraternal")).unwrap(),
-        b"program"
-    );
+    assert!(!Root::has(&root.path("home/infraternal")));
     assert_eq!(
         std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777,
         0o700
@@ -220,8 +237,8 @@ fn a_whole_install_gets_one_quoted_step_each_and_following_them_frees_it() {
     assert_eq!(root.manual(false, None), None);
 }
 
-/// With the job not loaded there is no `bootout`, and run from elsewhere there is no copy and
-/// the rerun is the same command. A kept folder from before is never in the way: the next
+/// With the job not loaded there is no `bootout`, and run from elsewhere the rerun is the same
+/// command. A kept folder from before is never in the way: the next
 /// number is used.
 #[test]
 fn no_bootout_unless_loaded_and_the_next_kept_folder_is_free() {
@@ -236,7 +253,7 @@ fn no_bootout_unless_loaded_and_the_next_kept_folder_is_free() {
         steps.iter().all(|step| !step.contains("launchctl")),
         "{text}"
     );
-    assert!(steps.iter().all(|step| !step.starts_with("cp ")), "{text}");
+    assert!(!text.contains(super::REINSTALL), "{text}");
     assert_eq!(
         steps[0],
         format!(
@@ -251,10 +268,10 @@ fn no_bootout_unless_loaded_and_the_next_kept_folder_is_free() {
 }
 
 /// A file at the command's place that `up` didn't link is moved too, since a fresh install
-/// needs the place free. When it is the running program, it is copied home first and the
-/// rerun names the copy.
+/// needs the place free. When it is the running program, nothing of it is copied: the text
+/// sends the person to the installer.
 #[test]
-fn a_command_file_up_did_not_link_moves_and_is_copied_when_it_runs() {
+fn a_command_file_up_did_not_link_moves_and_the_installer_replaces_it() {
     let root = Root::installed();
     let command = root.path("usr/local/bin/infraternal");
     std::fs::remove_file(&command).unwrap();
@@ -262,20 +279,11 @@ fn a_command_file_up_did_not_link_moves_and_is_copied_when_it_runs() {
     let Some(Manual::Steps(text)) = root.manual(false, Some(&command)) else {
         panic!("no steps");
     };
-    assert_eq!(
-        steps(&text)[0],
-        format!("cp {} ~/infraternal", quoted(&command))
-    );
-    assert!(
-        text.contains("then run ~/infraternal with the same options:"),
-        "{text}"
-    );
+    assert!(steps(&text)[0].starts_with("sudo mkdir -m 0700 "), "{text}");
+    assert!(text.contains(super::REINSTALL), "{text}");
     root.follow(&text);
     assert!(!Root::has(&command));
-    assert_eq!(
-        std::fs::read(root.path("home/infraternal")).unwrap(),
-        b"another program"
-    );
+    assert!(!Root::has(&root.path("home/infraternal")));
 }
 
 /// A launchd job that isn't infraternal's to move is named, with why `up` can't go on, and no
@@ -354,8 +362,8 @@ fn a_path_is_one_shell_word() {
     }
 }
 
-/// A launchd file name or a program path with a control character is never printed: it could
-/// start or hide a second line in what the person runs with sudo. The refusal shows it escaped
+/// A launchd file name with a control character is never printed: it could start or hide a
+/// second line beside what the person runs with sudo. The refusal shows it escaped
 /// (orch on r13f, as on Linux).
 #[test]
 fn a_name_with_a_control_character_is_refused_escaped() {
@@ -372,6 +380,7 @@ fn a_name_with_a_control_character_is_refused_escaped() {
             leave: &[HELPER],
             ours,
             loaded: false,
+            owner: nix::unistd::Uid::effective().as_raw(),
         },
         None,
     )
@@ -379,18 +388,67 @@ fn a_name_with_a_control_character_is_refused_escaped() {
     let text = error.to_string();
     assert!(text.contains(r"x\nsudo rm.plist"), "{text}");
     assert!(!text.contains('\n'), "{text}");
+}
 
-    let root = Root::installed();
-    let error = manual(
-        &root.0,
-        &Launchd {
-            label: LABEL,
-            leave: &[HELPER],
-            ours,
-            loaded: false,
-        },
-        Some(Path::new("/elsewhere/a\nb/infraternal")),
-    )
-    .unwrap_err();
-    assert!(!error.to_string().contains('\n'), "{error}");
+/// A folder `up` can't prove (a link, or one group or others may change) gets its name and
+/// no command: a listing or a move in it could be of something else by the time the person
+/// runs it (Astra #901 r17 P1-2).
+#[test]
+fn a_folder_up_cannot_prove_is_named_with_no_command() {
+    let links: [(&str, fn(&Root)); 2] = [
+        ("Library/LaunchDaemons", |root| {
+            let elsewhere = root.path("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            std::fs::rename(
+                root.path("Library/LaunchDaemons/kayg.infraternal.mesh.plist"),
+                elsewhere.join("kayg.infraternal.mesh.plist"),
+            )
+            .unwrap();
+            std::fs::remove_dir(root.path("Library/LaunchDaemons")).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, root.path("Library/LaunchDaemons")).unwrap();
+        }),
+        ("Library/Application Support/infraternal", |root| {
+            let elsewhere = root.path("elsewhere");
+            std::fs::rename(
+                root.path("Library/Application Support/infraternal"),
+                &elsewhere,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                &elsewhere,
+                root.path("Library/Application Support/infraternal"),
+            )
+            .unwrap();
+        }),
+    ];
+    for (folder, change) in links {
+        let root = Root::installed();
+        change(&root);
+        let Some(Manual::Other(text)) = root.manual(true, None) else {
+            panic!("{folder}: not named");
+        };
+        assert!(
+            text.contains(&root.path(folder).display().to_string()),
+            "{text}"
+        );
+        assert!(!text.contains("sudo"), "{text}");
+    }
+    for folder in [
+        "Library/Application Support",
+        "usr/local/bin",
+        "Library/LaunchDaemons",
+    ] {
+        for mode in [0o775, 0o757] {
+            let root = Root::installed();
+            root.chmod(folder, mode);
+            let Some(Manual::Other(text)) = root.manual(true, None) else {
+                panic!("{folder} {mode:o}: not named");
+            };
+            assert!(
+                text.contains(&root.path(folder).display().to_string()),
+                "{text}"
+            );
+            assert!(!text.contains("sudo"), "{text}");
+        }
+    }
 }

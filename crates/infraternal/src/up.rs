@@ -514,11 +514,12 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
             "This device has an infraternal-agent.service file that infraternal up didn't write, so up won't move it.",
             MANUAL_STEPS_NEXT,
         ),
-        // Each launchd job is named above, with why, and no command (D545, #876).
+        // Each launchd job up didn't write, or folder up can't prove, is named above, with
+        // why, and no command (D545, #876, Astra #901 r17 P1-2).
         #[cfg(target_os = "macos")]
         LinkRefusal::UnknownAgentUnit => (
-            "This device has a launchd job for infraternal that infraternal up didn't make, so up can't go on. It is named above.",
-            "Run this again once it is gone.",
+            "This device has infraternal files that infraternal up didn't make, or a folder it can't check, so up can't go on. Each is named above, with why.",
+            "Run this again once that is dealt with.",
         ),
         // The label is `macos_service::LABEL`; a Mac test checks the two agree (#876).
         #[cfg(target_os = "macos")]

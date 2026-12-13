@@ -17,17 +17,21 @@
 //! user-mode helper's is `up`'s own and is left alone. While one of those is there, the steps
 //! would not let `up` go on, so none are printed.
 //!
+//! Every folder involved is proven first (no link, root's, not writable by group or others);
+//! one that isn't is named with no command.
+//!
 //! The steps, in order:
-//! 1. `cp -R '<folder>' ~/infraternal` (or `cp '<file>' ~/infraternal`), with no sudo, when
-//!    the program running `up` is inside what moves, so the person still has a program to
-//!    run again; the text then says to run the copy.
-//! 2. `sudo launchctl bootout system/<label>`, only when launchd shows the job loaded.
-//! 3. `sudo mkdir -m 0700 '<kept>'`: a new folder only root can read, for the keys and any
+//! 1. `sudo launchctl bootout system/<label>`, only when launchd shows the job loaded.
+//! 2. `sudo mkdir -m 0700 '<kept>'`: a new folder only root can read, for the keys and any
 //!    Secrets. `<kept>` is `/Library/Application Support/infraternal-kept-<n>`, the first `n`
 //!    from 1 with no such entry when `up` prints it, so nothing kept earlier is in the way.
-//! 4. One `sudo mkdir -p '<kept>/<parent>' && sudo mv '<path>' '<kept>/<parent>'/` per path,
+//! 3. One `sudo mkdir -p '<kept>/<parent>' && sudo mv '<path>' '<kept>/<parent>'/` per path,
 //!    the property list first, so launchd can't load the job again, then the command, then
 //!    the install folder. Every path keeps its place under `<kept>`.
+//!
+//! When the program running `up` is in what moves, nothing of it is copied or run again: it
+//! belongs to the install `up` didn't make. The text says to add this Mac again with the
+//! installer ([`REINSTALL`]), which downloads and checks a fresh copy.
 //!
 //! Every path is one shell word, quoted when it needs it: the Mac's install paths hold a space.
 
@@ -37,6 +41,7 @@ use std::{
 };
 
 use super::set_aside::{APP_SUPPORT, BASE, COMMAND, DAEMONS, infraternal_plists};
+use crate::up::pinned::{Folder, open_folder, open_root, walk};
 
 /// What `up` says about software it didn't make, after naming it: the same words as on Linux
 /// (`install::inspect::OTHER_SOFTWARE`).
@@ -65,50 +70,77 @@ pub(in crate::up) struct Launchd<'a> {
     pub(in crate::up) ours: fn(&[u8]) -> bool,
     /// Whether launchd shows the job loaded, so the steps unload it first.
     pub(in crate::up) loaded: bool,
+    /// The owner every folder on the way must have: root (0), or the test account.
+    pub(in crate::up) owner: u32,
 }
+
+/// The installer line that adds this Mac again from a fresh, checked download: the installer
+/// verifies the publisher's signature and notarization before it runs `up` (`--root` is the
+/// system mode these steps are for). The person fills in their server's address.
+pub(in crate::up) const REINSTALL: &str = "curl -fsSL https://infraternal.com/install.sh | sh -s -- --join <your server's address> --root";
 
 /// What to print for the install under `root` (see the module docs), or `None` when there is
 /// nothing of one. `running` is where the program running `up` is now
 /// (`macos::set_aside::held_path`), when that is known.
 ///
+/// Every folder a step names or that is listed is proven first, from `root` down: opened
+/// without following a link, owned by `job.owner` and not writable by group or others
+/// (`pinned::walk`). One that isn't is named with no command, since a listing or a move in it
+/// could be of something else by the time the person runs it. Only the three install places
+/// move, by their fixed names; a name read from a listing is only ever named.
+///
 /// # Errors
-/// A path can't be inspected or read, or a name from disk or the program's path holds a
-/// control character (no printed line can carry it safely).
+/// A path can't be inspected or read, or a name from disk holds a control character (no
+/// printed line can carry it safely).
 pub(in crate::up) fn manual(
     root: &Path,
     job: &Launchd<'_>,
     running: Option<&Path>,
 ) -> io::Result<Option<Manual>> {
-    let plist = format!("{}.plist", job.label);
-    let daemons = root.join(DAEMONS);
-    let names = match infraternal_plists(&daemons, job.leave) {
-        Ok(names) => names,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error),
+    let proven = |relative: &str| -> io::Result<Result<Option<Folder>, String>> {
+        match walk(&open_root(root, job.owner)?, relative, job.owner) {
+            Ok(folder) => Ok(Ok(folder)),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                Ok(Err(untrusted_folder(&root.join(relative))))
+            }
+            Err(error) => Err(error),
+        }
     };
-    // Every name from disk goes into a printed line, a command the person runs with sudo or
-    // a name the person reads. One with a control character (a line break, a carriage
-    // return, an escape sequence) could start or hide a second line, so it is never printed:
-    // the refusal shows it escaped, as on Linux (`install::manual`, orch on r13f). The Mac
-    // escapes with `str::escape_debug`, since `inspect::shown` is built on Linux only.
+    let daemons = match proven(DAEMONS)? {
+        Ok(folder) => folder,
+        Err(text) => return Ok(Some(Manual::Other(text))),
+    };
+    let app_support = match proven(APP_SUPPORT)? {
+        Ok(folder) => folder,
+        Err(text) => return Ok(Some(Manual::Other(text))),
+    };
+    let command_folder = Path::new(COMMAND)
+        .parent()
+        .and_then(Path::to_str)
+        .unwrap_or_default();
+    let commands = match proven(command_folder)? {
+        Ok(folder) => folder,
+        Err(text) => return Ok(Some(Manual::Other(text))),
+    };
+
+    let plist = format!("{}.plist", job.label);
+    let names = match &daemons {
+        Some(daemons) => infraternal_plists(&daemons.path, job.leave)?,
+        None => Vec::new(),
+    };
+    // Every name from disk goes into a printed line the person reads beside commands they run
+    // with sudo. One with a control character (a line break, a carriage return, an escape
+    // sequence) could start or hide a second line, so it is never printed: the refusal shows
+    // it escaped, as on Linux (`install::manual`, orch on r13f). The Mac escapes with
+    // `str::escape_debug`, since `inspect::shown` is built on Linux only.
+    let daemons_path = root.join(DAEMONS);
     if let Some(name) = names.iter().find(|name| has_control(name)) {
-        return Err(unprintable(&daemons, name));
-    }
-    if let Some(running) = running
-        && has_control(&running.to_string_lossy())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "This program's path, \"{}\", can't be printed as a command. Run infraternal up from a folder with a plain name.",
-                running.to_string_lossy().escape_debug()
-            ),
-        ));
+        return Err(unprintable(&daemons_path, name));
     }
     let mut paths = Vec::new();
     let mut other = Vec::new();
     for name in names {
-        let path = daemons.join(&name);
+        let path = daemons_path.join(&name);
         if name == plist && written(&path, job.ours)? {
             paths.push(format!("{DAEMONS}/{name}"));
         } else if name.starts_with("org.infraternal.") {
@@ -126,32 +158,42 @@ pub(in crate::up) fn manual(
     if !other.is_empty() {
         return Ok(Some(Manual::Other(other.join("\ninfraternal up: "))));
     }
-    if present(&root.join(COMMAND))? {
+    if commands.is_some() && present(&root.join(COMMAND))? {
         paths.push(COMMAND.to_owned());
     }
     let base = format!("{APP_SUPPORT}/{BASE}");
-    if present(&root.join(&base))? {
-        paths.push(base.clone());
+    if let Some(app_support) = &app_support {
+        // The install folder moves whole, so it is proven like the others: a link or a folder
+        // someone else may change in its place is named, not moved.
+        match open_folder(app_support, BASE, job.owner) {
+            Ok(Some(_)) => paths.push(base.clone()),
+            Ok(None) => {}
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(Some(Manual::Other(untrusted_folder(&root.join(&base)))));
+            }
+            Err(error) => return Err(error),
+        }
     }
     if paths.is_empty() {
         return Ok(None);
     }
     let kept = next_kept(&root.join(format!("{APP_SUPPORT}/infraternal-kept")))?;
 
+    // The program running `up` is about to move with an install `up` didn't make, so it is
+    // no program to trust: the person adds this Mac again from a fresh, checked download, and
+    // nothing of the refused install is copied or run again (Astra #901 r17 P1-1).
+    let moves_running = running.is_some_and(|running| {
+        (paths.contains(&base) && running.starts_with(root.join(&base)))
+            || (paths.iter().any(|path| path == COMMAND) && running == root.join(COMMAND))
+    });
+    let again = if moves_running {
+        format!(
+            "then add this Mac again with a fresh download, which the installer checks: {REINSTALL}"
+        )
+    } else {
+        "then run the same infraternal up command again".to_owned()
+    };
     let mut before = Vec::new();
-    // The program running `up` is about to move: a copy the person owns stays runnable. A
-    // signed Mac build needs its companions beside it, so the whole folder is copied.
-    let mut again = "then run the same infraternal up command again";
-    if let Some(running) = running {
-        if paths.contains(&base) && running.starts_with(root.join(&base)) {
-            let folder = running.parent().unwrap_or(running);
-            before.push(format!("cp -R {} ~/infraternal", word(folder)));
-            again = "then run ~/infraternal/infraternal with the same options";
-        } else if paths.iter().any(|path| path == COMMAND) && running == root.join(COMMAND) {
-            before.push(format!("cp {} ~/infraternal", word(running)));
-            again = "then run ~/infraternal with the same options";
-        }
-    }
     if job.loaded {
         before.push(format!("sudo launchctl bootout system/{}", job.label));
     }
@@ -169,8 +211,16 @@ pub(in crate::up) fn manual(
         &before,
         &moves,
         &[],
-        again,
+        &again,
     ))))
+}
+
+/// What `up` says about a folder it can't prove (see [`manual`]): named, with no command.
+fn untrusted_folder(path: &Path) -> String {
+    format!(
+        "{} isn't a folder owned by root that only root can change, so up prints no commands that move anything in it. Check what it is, then run infraternal up again.",
+        path.display()
+    )
 }
 
 /// The first `<base>-<n>`, `n` from 1, with nothing at it, so nothing kept earlier is in the
@@ -193,7 +243,7 @@ fn next_kept(base: &Path) -> io::Result<PathBuf> {
 }
 
 /// The refusal text with its steps, in the shape both systems print: the header naming
-/// `kept` and the rerun (`again`), then `before` (copy and unload lines), then the kept
+/// `kept` and the rerun (`again`), then `before` (the unload line), then the kept
 /// folder made root-only, then one `mkdir -p` and `mv` per `(from, into)`, then `after`. This
 /// is a local copy of the renderer `up` is to share across systems (JL1-UP, after Astra #901
 /// r17), so the header and the rerun words stay the same on both.

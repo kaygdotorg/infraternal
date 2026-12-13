@@ -191,6 +191,7 @@ pub(super) fn preflight() -> io::Result<()> {
             leave: &[infraternal_plugin_mesh::macos_user_mode::HELPER_LABEL],
             ours: macos_service::is_written_machine_plist,
             loaded,
+            owner: 0,
         },
         super::own_image()
             .and_then(set_aside::held_path)

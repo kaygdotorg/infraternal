@@ -374,7 +374,8 @@ fn refuse_with_steps(
     use super::macos::manual::{Launchd, Manual, manual};
     use crate::up_link::LinkRefusal;
     use infraternal_plugin_mesh::{macos_service, macos_user_mode};
-    // Where the program running `up` is now, so the commands copy it first if it moves.
+    // Where the program running `up` is now, so the text sends the person to a fresh
+    // download when it moves (`macos::manual::REINSTALL`).
     let running = super::own_image()
         .and_then(super::macos::set_aside::held_path)
         .ok();
@@ -385,6 +386,7 @@ fn refuse_with_steps(
             leave: &[macos_user_mode::HELPER_LABEL],
             ours: macos_service::is_written_machine_plist,
             loaded,
+            owner: 0,
         },
         running.as_deref(),
     );
