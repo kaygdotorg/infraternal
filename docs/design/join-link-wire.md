@@ -193,8 +193,11 @@ own enrollment key. Until the host proves possession for an anchor too, the
 server ends a request the approver answers with an anchor:
 
 - the approver reads `ended` with `reason` `anchor_refused` and a `message`
-  with the way out: remove the device in Devices, then run
-  `sudo infraternal up --start-over` on it;
+  with the way out: "This device is already in your roster, and it can't be
+  trusted again from here. To join it again as a new device, run sudo
+  infraternal up --start-over on it." start-over gives the device a new
+  installation ID and new keys, so it joins as a new device; the old record
+  stays, harmless, since its key is gone;
 - nothing is approved, so no redeem succeeds; `link-wait` answers `ended`, and
   no checkpoint is served;
 - the request holds none of its approver's 8 places.
@@ -202,7 +205,8 @@ server ends a request the approver answers with an anchor:
 A host the server already has a row for (live or revoked) but no roster record,
 one that predates the roster (§9 of the contract), re-joins with an ordinary
 proposal that adds its record, signed with its own key. The change reads
-`committed` like any other. The redeem only issues a receipt for a row the
+`committed`, and `link-status` adds `"rejoined": true` so the approver's page
+can show a returning device. The redeem only issues a receipt for a row the
 approval itself made, so it never succeeds for that host, and the host keeps
 the certificate it has. The server neither touches nor vouches for the old row.
 Since no redeem will come, the request holds none of its approver's 8 places

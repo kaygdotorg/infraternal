@@ -32,7 +32,7 @@
 //! request, have it anchored and redeem a certificate for that host with an enrollment key of
 //! their own (#801). Until the host proves possession for the anchor too, the server ends such a
 //! request as refused ([`ANCHOR_REFUSED`]): nothing is approved, relayed or served, and the
-//! approver's place is freed. The person removes the device and sets it up again.
+//! approver's place is freed. The device joins again as a new one after `up --start-over`.
 //!
 //! Relay state lives in memory only ([`LinkRelays`]): one entry per request a person has tapped
 //! to approve, at most [`MAX_LINK_RELAYS`] of them and at most [`MAX_RELAYS_PER_APPROVER`] for
@@ -100,8 +100,11 @@ const FINALIZE_GRACE: i64 = 60;
 /// (module docs).
 const ANCHOR_REFUSED: &str = "anchor_refused";
 
-/// What the approver shows for [`ANCHOR_REFUSED`]: the way out that needs no anchor.
-const ANCHOR_REFUSED_TEXT: &str = "This device is already in your roster, and it can't be trusted again from here. Remove it in Devices, then run sudo infraternal up --start-over on it.";
+/// What the approver shows for [`ANCHOR_REFUSED`]: the way out that needs no anchor and works
+/// today. `up --start-over` gives the device a new installation ID and new keys, so it joins as
+/// a new device, and the old record, whose key is gone with the old install, is harmless. The
+/// web page shows this exact sentence.
+const ANCHOR_REFUSED_TEXT: &str = "This device is already in your roster, and it can't be trusted again from here. To join it again as a new device, run sudo infraternal up --start-over on it.";
 
 /// Most relays one person holds at once, so one account tapping Approve on many requests (and
 /// never answering) cannot fill [`MAX_LINK_RELAYS`] and lock everyone else out for the
@@ -418,6 +421,12 @@ fn status(relay: &Relay) -> Value {
         "state": relay.stage.word(),
         "resigns_left": (1 + MAX_RESIGNS).saturating_sub(relay.sent).min(MAX_RESIGNS),
     });
+    // A committed change for a host the server already has a row for (§9) is released at the
+    // commit ([`Auth::link_order_proof`]): that is a device coming back, which the approver's
+    // page shows as such. A released relay that ended later says `ended` and nothing more.
+    if relay.released && matches!(relay.stage, Stage::Committed(_)) {
+        value["rejoined"] = json!(true);
+    }
     if let Stage::Ended(reason) = relay.stage {
         value["reason"] = json!(reason);
         if reason == ANCHOR_REFUSED {

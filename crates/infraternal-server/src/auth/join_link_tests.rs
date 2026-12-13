@@ -522,7 +522,7 @@ async fn assert_anchor_refused(
     assert!(
         status["message"]
             .as_str()
-            .is_some_and(|text| text.contains("Devices")),
+            .is_some_and(|text| text.contains("sudo infraternal up --start-over")),
         "{case}: {status}"
     );
     let read = f
@@ -658,12 +658,13 @@ fn anchor_answer(approver: &Approver, host: &Host, code: &str) -> LinkPropose {
     }
 }
 
-/// The way out the refusal names works when followed (D545, #801): after a refused anchor the
-/// person removes the device (its roster record goes, and a server row it has is revoked), and
-/// `up --start-over` on it gives a new installation ID and new keys (slice a's
-/// `starting_over_gives_a_new_installation_and_keys`). That fresh offer's link join commits
-/// and is approved, with no server row in the way of its redeem. Both for an interrupted
-/// enrollment (no row) and for a host enrolled before.
+/// The way out the refusal names works when followed (D545, #801): after a refused anchor,
+/// `up --start-over` on the device gives it a new installation ID and new keys (slice a's
+/// `starting_over_gives_a_new_installation_and_keys`), and that fresh offer's link join commits
+/// and is approved, with no server row in the way of its redeem. The old record stays in the
+/// roster, harmless, since its key went with the old install (its removal is follow-up work:
+/// a roster-only removal needs a signer). Both for an interrupted enrollment (no row) and for a
+/// host enrolled before. The fresh device is new to the server, so it never reads `rejoined`.
 #[tokio::test]
 async fn the_way_out_of_a_refused_anchor_joins_the_device_again() {
     for enrolled in [false, true] {
@@ -688,21 +689,6 @@ async fn the_way_out_of_a_refused_anchor_joins_the_device_again() {
         assert_eq!(status["reason"], "anchor_refused", "enrolled {enrolled}");
         assert!(!f.auth.device_join_approved(&poll, NOW).await.unwrap());
 
-        // Remove it in Devices.
-        commit(
-            &f,
-            &mut approver,
-            Operation::RemoveMachine(host.offer.installation_id),
-            None,
-        )
-        .await;
-        sqlx::query("UPDATE remote_hosts SET revoked_at=? WHERE id=?")
-            .bind(NOW)
-            .bind(host.id.as_bytes().as_slice())
-            .execute(&f.auth.pool)
-            .await
-            .unwrap();
-
         // `up --start-over` on it: a new installation ID and new keys, under the same name.
         let fresh = Host::new(&host.name);
         let (poll, code) = start(&f, &fresh, true).await;
@@ -720,6 +706,17 @@ async fn the_way_out_of_a_refused_anchor_joins_the_device_again() {
             "enrolled {enrolled}"
         );
         assert!(f.auth.device_join_approved(&poll, NOW).await.unwrap());
+        let status = f
+            .auth
+            .link_status(&f.session, &code, NOW, None)
+            .await
+            .unwrap();
+        assert_eq!(status["state"], "committed");
+        assert!(status.get("rejoined").is_none(), "{status}");
+        assert!(
+            host.offer.is_live_in(&approver.view()),
+            "the old record went"
+        );
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM remote_hosts WHERE id=?")
             .bind(fresh.id.as_bytes().as_slice())
             .fetch_one(&f.auth.pool)
@@ -965,6 +962,7 @@ async fn a_host_with_a_server_row_joins_the_roster_and_frees_its_place() {
                 .await
                 .unwrap();
             assert_eq!(status["state"], "committed", "revoked {revoked}");
+            assert_eq!(status["rejoined"], true, "revoked {revoked}");
         }
         assert!(matches!(
             f.auth.link_wait(&poll, 1, NOW, None).await,
