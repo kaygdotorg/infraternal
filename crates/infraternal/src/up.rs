@@ -916,10 +916,10 @@ pub(crate) async fn run(
     // Find both privileged programs before an approval is requested, so a
     // missing or replaceable one never wastes the owner's passkey approval.
     let executable = own_executable()?;
-    // Only root or the person running `up` may be able to change the program sudo runs as
-    // root, or anything on the way to it (Astra #901 r15 P1-3).
+    // Only root may be able to change the program sudo runs as root, or anything on the way
+    // to it (Astra #901 r15 P1-3, r16 P1-2).
     #[cfg(target_os = "linux")]
-    trusted_image(&executable)?;
+    trusted_image(&machine, &executable)?;
     #[cfg(target_os = "macos")]
     if let Err(error) = macos::validate_desktop_source(&executable) {
         eprintln!("{error}");
@@ -2222,52 +2222,62 @@ fn own_executable() -> Result<PathBuf, Failure> {
     env::current_exe().map_err(|_| Failure::Refused(JoinRefusalReason::LocalExecutable))
 }
 
-/// Refuse to ask sudo to run `executable` as root unless only root or the person running `up`
-/// can change it or anything on the way to it (Astra #901 r15 P1-3): every folder from `/`
-/// down, and the program itself, must be a real folder or file (never a link) owned by root
-/// or that person, that group and others cannot write to. A folder others may write to is
-/// accepted only when it is sticky (as `/tmp` is), because there only the owner of the next
-/// entry, checked in turn, can replace it. Run as root through sudo, the person is
-/// `SUDO_UID` as well. Anyone else who could change the program could make root run their
-/// code; the person themselves gains nothing by it. The program at that path must also be the
-/// file this process runs (same device and inode), which the helper checks again from its side.
+/// The way out [`trusted_image`] prints: the one folder every device has that only root can
+/// change and that is on the person's `PATH`.
+#[cfg(target_os = "linux")]
+const MOVE_TO_LOCAL_BIN: &str = "Move infraternal to /usr/local/bin and run it from there.";
+
+/// Refuse to ask sudo to run `executable` as root unless only root can change it or any
+/// folder on the way to it (Astra #901 r15 P1-3, r16 P1-2). The walk starts at the machine's
+/// root and goes down one held folder at a time ([`pinned::walk`], never following a link),
+/// so no folder can be swapped between two checks; every folder and the program must be
+/// root's and not writable by group or others, and the program a regular file. Because only
+/// root can change anything on that path, sudo finding the same file again when it runs it is
+/// not a race anyone else can win. Last, the file must be the one this process runs (same
+/// device and inode); the helper checks that again from its side, as a consistency check.
+///
+/// A program the person keeps in their own folders is refused: the person, or anything
+/// running as them, could swap it between this check and sudo's start. The printed way out,
+/// [`MOVE_TO_LOCAL_BIN`], is a folder only root can change.
 ///
 /// # Errors
-/// [`JoinRefusalReason::LocalExecutable`], with the path that failed printed.
+/// [`JoinRefusalReason::LocalExecutable`], with the path and the way out printed.
 #[cfg(target_os = "linux")]
-fn trusted_image(executable: &Path) -> Result<(), Failure> {
-    let euid = nix::unistd::geteuid().as_raw();
-    let invoker = if euid == 0 {
-        env::var("SUDO_UID")
-            .ok()
-            .and_then(|uid| uid.parse::<u32>().ok())
-    } else {
-        None
-    };
-    let allowed = |uid: u32| uid == 0 || uid == euid || Some(uid) == invoker;
-    let refuse = |path: &Path| {
+fn trusted_image(machine: &Machine, executable: &Path) -> Result<(), Failure> {
+    let refuse = || {
         eprintln!(
-            "infraternal up: {} can be changed by another account, so up won't ask for administrator access to run it. Run infraternal from a folder only you or root can change.",
-            path.display()
+            "infraternal up: {} can be changed by an account other than root, so up won't ask for administrator access to run it. {MOVE_TO_LOCAL_BIN}",
+            executable.display()
         );
         Failure::Refused(JoinRefusalReason::LocalExecutable)
     };
-    if !executable.is_absolute() {
-        return Err(refuse(executable));
-    }
-    for folder in executable.ancestors().skip(1) {
-        let metadata = fs::symlink_metadata(folder).map_err(|_| refuse(folder))?;
-        let writable = metadata.mode() & 0o022 != 0;
-        if !metadata.is_dir()
-            || !allowed(metadata.uid())
-            || (writable && metadata.mode() & 0o1000 == 0)
-        {
-            return Err(refuse(folder));
-        }
-    }
-    let metadata = fs::symlink_metadata(executable).map_err(|_| refuse(executable))?;
-    if !metadata.is_file() || !allowed(metadata.uid()) || metadata.mode() & 0o022 != 0 {
-        return Err(refuse(executable));
+    let relative = executable
+        .strip_prefix(&machine.root)
+        .map_err(|_| refuse())?;
+    let (Some(name), Some(folders)) = (
+        relative.file_name().and_then(std::ffi::OsStr::to_str),
+        relative.parent().and_then(Path::to_str),
+    ) else {
+        return Err(refuse());
+    };
+    let root = pinned::open_root(&machine.root, machine.owner).map_err(|_| refuse())?;
+    let folder = if folders.is_empty() {
+        root
+    } else {
+        pinned::walk(&root, folders, machine.owner)
+            .ok()
+            .flatten()
+            .ok_or_else(refuse)?
+    };
+    let program = pinned::stat_at(&folder, name)
+        .ok()
+        .flatten()
+        .ok_or_else(refuse)?;
+    if !pinned::is(&program, nix::libc::S_IFREG)
+        || program.st_uid != machine.owner
+        || program.st_mode & 0o022 != 0
+    {
+        return Err(refuse());
     }
     // The file checked must be the one this process runs, whose device and inode go to the
     // helper in `image_frame`; otherwise the path was changed since `up` started.
@@ -2276,8 +2286,8 @@ fn trusted_image(executable: &Path) -> Result<(), Failure> {
     #[cfg(not(test))]
     let substituted = false;
     if !substituted {
-        let running = fs::metadata("/proc/self/exe").map_err(|_| refuse(executable))?;
-        if (running.dev(), running.ino()) != (metadata.dev(), metadata.ino()) {
+        let running = fs::metadata("/proc/self/exe").map_err(|_| refuse())?;
+        if (running.dev(), running.ino()) != pinned::identity(&program) {
             eprintln!(
                 "infraternal up: {} changed since infraternal up started. Nothing was changed. Run infraternal up again.",
                 executable.display()
@@ -2291,7 +2301,8 @@ fn trusted_image(executable: &Path) -> Result<(), Failure> {
 /// The first bytes of every private input `up` gives its root helper: [`IMAGE_FRAME`] and the
 /// device and inode of the program this process runs. The helper compares them with its own
 /// before it does anything as root, so the program sudo started is the very file `up` was
-/// started from, checked by [`trusted_image`] (Astra #901 r15 P1-3).
+/// started from, checked by [`trusted_image`] (Astra #901 r15 P1-3). It is a consistency check
+/// only: the trust comes from the root-only path `trusted_image` proved.
 ///
 /// # Errors
 /// This process's own program cannot be read.

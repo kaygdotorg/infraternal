@@ -1176,9 +1176,11 @@ fn a_set_aside_asks_sudo_once_and_the_helper_moves_the_install() {
     assert!(!agent.exists());
 }
 
-/// Astra #901 r15 P1-3: `up` asks for administrator access only to run a program no other
-/// account can change. A folder above it that its group may write is refused, and sudo is
-/// never asked.
+/// Astra #901 r15 P1-3, r16 P1-2: `up` asks for administrator access only to run a program
+/// that only root can change, on a path only root can change (here the substitute machine's
+/// owner stands in for root). A folder above it others may write to, even a sticky one, a
+/// link on the way, or a program its group may write are refused, and sudo is never asked.
+/// The printed way out works as printed: the same program in `/usr/local/bin` runs.
 #[test]
 fn a_program_another_account_can_change_is_not_run_as_root() {
     let machine = Substitute::new(false);
@@ -1204,6 +1206,46 @@ fn a_program_another_account_can_change_is_not_run_as_root() {
         Err(Failure::Refused(JoinRefusalReason::LocalExecutable))
     );
     assert_eq!(machine.sudo_runs(), "");
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    // A sticky folder others may write to, as a shared temporary folder is.
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+    assert_eq!(
+        up_with_flags(&listener, &server, setting_aside()),
+        Err(Failure::Refused(JoinRefusalReason::LocalExecutable))
+    );
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o700)).unwrap();
+    // A link on the way.
+    let linked = machine.0.join("linked");
+    std::os::unix::fs::symlink(&shared, &linked).unwrap();
+    super::TEST_EXECUTABLE.set(Some(linked.join("infraternal")));
+    assert_eq!(
+        up_with_flags(&listener, &server, setting_aside()),
+        Err(Failure::Refused(JoinRefusalReason::LocalExecutable))
+    );
+    assert_eq!(machine.sudo_runs(), "");
+    // The printed way out, as printed.
+    assert_eq!(
+        super::MOVE_TO_LOCAL_BIN,
+        "Move infraternal to /usr/local/bin and run it from there."
+    );
+    let local_bin = machine.0.join("usr/local/bin");
+    folders(&local_bin);
+    fs::rename(&program, local_bin.join("infraternal")).unwrap();
+    super::TEST_EXECUTABLE.set(Some(local_bin.join("infraternal")));
+    assert_eq!(
+        up_with_flags(&listener, &server, setting_aside()),
+        Err(Failure::Unreachable),
+        "the helper ran and went on past its preflight"
+    );
+    let runs = machine.sudo_runs();
+    assert_eq!(runs.lines().count(), 1, "{runs}");
+    assert!(
+        runs.starts_with(&format!(
+            "-- {} __up-system ",
+            local_bin.join("infraternal").display()
+        )),
+        "{runs}"
+    );
 }
 
 /// Astra #901 r15 P1-3: the root helper first checks that it is the very program `up` was
