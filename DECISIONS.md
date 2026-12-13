@@ -8436,3 +8436,31 @@ access (#341 B19).
      - **No expiry in the free product.** Grants last until an admin removes
        them, so devices need no trusted clock. Time-limited grants stay
        enterprise (D235 Q11) and must not depend on a server-supplied clock.
+
+530. **Tab signing gets built, in two parallel lanes; Settings says
+     "End-to-end encrypted" (owner, 2026-12-13 ~14:10 IST, #931; follows
+     D527, D528):** shown the strictly reviewed tab-signing plan, kayg said
+     "agreed! please parallelise". Shown three ways to word the Settings
+     line after calling the earlier draft "again terrible UI copy", kayg
+     said "sure" to option A, and "sure" to putting the details on a help
+     page.
+     - **A, signed files only.** An official server serves only page files
+       that match the signed release of the executable that is running,
+       held as unchangeable bytes in memory. A changed file on disk is
+       never served.
+     - **D, installed clients check the server.** The app, CLI and
+       extension fetch the server's complete signed file list and compare
+       it with our signed release. There are three results: match,
+       mismatch (shown, and it wins over everything else), and "couldn't
+       check", which is shown and never reads as checked. The server cannot
+       mark itself self-built or make the check go quiet. Every verifier
+       uses `SHA256SUMS.csig` with embedded keys.
+     - **A and D run at the same time.** They are separate lanes, and each
+       gets its own strict review before it lands.
+     - **Settings → Security** shows the title "End-to-end encrypted" and
+       one line: "Your Secrets and terminals are encrypted on this device
+       before they're sent." Then a "Learn more" link. The page says
+       nothing about the server serving the code. That stays on the help
+       page, written plainly.
+     - **Rejected.** A service worker that pins the code, and isolated web
+       apps (C and F in the plan).
