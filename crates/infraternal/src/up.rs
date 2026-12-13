@@ -2222,17 +2222,26 @@ fn own_executable() -> Result<PathBuf, Failure> {
 ///    before (`mktemp -d`), so the copy never replaces anything already there;
 /// 2. the documented installer, saved to a file there; `curl -f` fails on any error, where
 ///    `curl | sh` would hand `sh` nothing, which exits 0 and lets the next command run;
-/// 3. the installer, which checks the signed channel and the payload's checksum and fails
-///    unless it saved the copy.
+/// 3. a check that the installer isn't empty: an answer of 200 with no body saves an empty
+///    file, which `sh` runs as nothing and exits 0;
+/// 4. the installer, which checks the signed channel and the payload's checksum and fails
+///    unless it saved the copy;
+/// 5. a check that the copy is there, a regular file (not a link) that can run, so an
+///    installer that exits 0 without saving one stops the list too.
+///
+/// Every command that stops a service or moves a file comes after these, so a download that
+/// gives nothing to run leaves the install as it was.
 ///
 /// The person runs the copy from that folder only, by the path [`fresh_copy_run`] prints.
 /// Copying the refused program instead would trust a file `up` just found it couldn't trust,
 /// and print a path from disk into a shell command, so `up` never does that.
 #[cfg(target_os = "linux")]
-pub(in crate::up) const FRESH_COPY_COMMANDS: [&str; 3] = [
+pub(in crate::up) const FRESH_COPY_COMMANDS: [&str; 5] = [
     r#"fresh=$(mktemp -d "$HOME/infraternal.XXXXXX")"#,
     r#"curl -fsSL https://infraternal.com/install.sh -o "$fresh/install.sh""#,
+    r#"test -s "$fresh/install.sh""#,
     r#"sh "$fresh/install.sh" --output "$fresh/infraternal""#,
+    r#"test -f "$fresh/infraternal" && test ! -L "$fresh/infraternal" && test -x "$fresh/infraternal""#,
 ];
 
 /// The last command after [`FRESH_COPY_COMMANDS`] and anything chained after them: it prints

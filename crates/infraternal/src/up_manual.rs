@@ -731,9 +731,13 @@ mod tests {
             .unwrap()
             .unwrap();
         let steps = steps(&text);
-        assert_eq!(steps[..3], super::super::super::FRESH_COPY_COMMANDS);
-        assert_eq!(steps.len(), 6);
-        assert_eq!(steps[5], super::super::super::fresh_copy_run(false));
+        let fresh = super::super::super::FRESH_COPY_COMMANDS;
+        assert_eq!(steps[..fresh.len()], fresh);
+        assert_eq!(steps.len(), fresh.len() + 3);
+        assert_eq!(
+            steps.last().unwrap(),
+            super::super::super::fresh_copy_run(false)
+        );
         assert!(!text.contains("cp "), "{text}");
         assert!(
             text.contains(
@@ -774,7 +778,8 @@ mod tests {
             .unwrap()
             .unwrap();
         let steps = steps(&text);
-        assert_eq!(steps[..3], super::super::super::FRESH_COPY_COMMANDS);
+        let fresh = super::super::super::FRESH_COPY_COMMANDS;
+        assert_eq!(steps[..fresh.len()], fresh);
         assert_eq!(
             steps.last().unwrap(),
             super::super::super::fresh_copy_run(true)
@@ -902,6 +907,48 @@ mod tests {
             "{printed}"
         );
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A download that gives nothing to run stops the list before anything is stopped or
+    /// moved (#801 L1): an answer of 200 with an empty body (`curl` saves an empty installer,
+    /// which `sh` would run as nothing and exit 0), an installer that exits 0 without saving a
+    /// copy, and one that leaves a link where the copy should be. Nothing moves, no kept
+    /// folder is made, and no path to run is printed.
+    #[test]
+    fn a_download_with_nothing_to_run_moves_nothing() {
+        let saves = |installer: &str| {
+            format!("#!/bin/sh\n[ \"$3\" = -o ] && cat > \"$4\" <<'END'\n{installer}END\n")
+        };
+        for (case, fetch) in [
+            (
+                "empty body",
+                "#!/bin/sh\n[ \"$3\" = -o ] && : > \"$4\"\n".to_owned(),
+            ),
+            ("no copy saved", saves("#!/bin/sh\nexit 0\n")),
+            (
+                "a link for a copy",
+                saves("#!/bin/sh\n[ \"$1\" = --output ] && ln -s /bin/sh \"$2\"\n"),
+            ),
+            (
+                "a copy that can't run",
+                saves("#!/bin/sh\n[ \"$1\" = --output ] && printf 'x' > \"$2\"\n"),
+            ),
+        ] {
+            let (root, home, text) = running_program_moves();
+            let local = root.join("usr/local/bin/infraternal");
+            let (ok, printed) = paste(&root, &home, &text, &fetch);
+            assert!(!ok, "{case}: {text}");
+            assert_eq!(printed, "", "{case}: {text}");
+            assert!(
+                fs::symlink_metadata(&local).is_ok(),
+                "{case}: moved: {text}"
+            );
+            assert!(
+                !root.join("var/lib/infraternal-kept-1").exists(),
+                "{case}: {text}"
+            );
+            fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     /// Nothing foreign, nothing printed; a server's entries are never named.
