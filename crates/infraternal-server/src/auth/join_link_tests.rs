@@ -519,11 +519,12 @@ async fn assert_anchor_refused(
 ) {
     assert_eq!(status["state"], "ended", "{case}");
     assert_eq!(status["reason"], "anchor_refused", "{case}");
-    assert!(
-        status["message"]
-            .as_str()
-            .is_some_and(|text| text.contains("sudo infraternal up --start-over")),
-        "{case}: {status}"
+    assert_eq!(
+        status["message"],
+        format!(
+            "This device is already in your roster, and it can't be trusted again from here. To join it again as a new device, run sudo infraternal uninstall --system, then sudo infraternal up {ORIGIN} on it."
+        ),
+        "{case}"
     );
     let read = f
         .auth
@@ -658,13 +659,40 @@ fn anchor_answer(approver: &Approver, host: &Host, code: &str) -> LinkPropose {
     }
 }
 
-/// The way out the refusal names works when followed (D545, #801): after a refused anchor,
-/// `up --start-over` on the device gives it a new installation ID and new keys (slice a's
-/// `starting_over_gives_a_new_installation_and_keys`), and that fresh offer's link join commits
-/// and is approved, with no server row in the way of its redeem. The old record stays in the
-/// roster, harmless, since its key went with the old install (its removal is follow-up work:
-/// a roster-only removal needs a signer). Both for an interrupted enrollment (no row) and for a
-/// host enrolled before. The fresh device is new to the server, so it never reads `rejoined`.
+/// Redeem the approved join of the request whose poll token is `poll` through the server's own
+/// redeem, as the host's `up` does once its link join committed, and say whether it was issued.
+/// The redeem makes the host's server row; it refuses an approval for a host that had one.
+async fn redeem(f: &Fixture, poll: &str) -> bool {
+    let material = crate::ca::tests::test_material();
+    let source = std::sync::Arc::new(crate::ca_memory::MemoryCaSource::cold_start(
+        material.issuer().clone(),
+    ));
+    let endpoint = crate::remote_http::EnrollmentEndpoint {
+        ca_der: material.issuer().to_der().unwrap(),
+        endpoint: "127.0.0.1:4443".parse().unwrap(),
+        server_name: "localhost".into(),
+    };
+    let issuer = crate::remote_http::InvitationIssuer::new(
+        f.auth.clone(),
+        f.auth.pool.clone(),
+        crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
+        crate::remote_http::EnrollmentService { source, endpoint },
+    );
+    let approval = f.auth.approved_device_join(poll, NOW).await.unwrap();
+    issuer
+        .issue_approved_machine_join(poll, approval, NOW)
+        .await
+        .is_ok()
+}
+
+/// The way out the refusal names works when followed (D545, #801), for an interrupted
+/// enrollment (no server row) and for a host enrolled before. `uninstall --system` removes the
+/// old install with its installation ID and keys, and `up` on the same computer makes new ones
+/// under the same name (slice a's uninstall-then-up test proves that side). That fresh offer's
+/// link join commits, is approved and redeems through the server's own redeem, which makes its
+/// server row. The old record stays in the roster, harmless, since its key went with the old
+/// install (its cleanup is #1008), and the old server row is left as it was. The fresh device is
+/// new to the server, so it never reads `rejoined`.
 #[tokio::test]
 async fn the_way_out_of_a_refused_anchor_joins_the_device_again() {
     for enrolled in [false, true] {
@@ -689,7 +717,8 @@ async fn the_way_out_of_a_refused_anchor_joins_the_device_again() {
         assert_eq!(status["reason"], "anchor_refused", "enrolled {enrolled}");
         assert!(!f.auth.device_join_approved(&poll, NOW).await.unwrap());
 
-        // `up --start-over` on it: a new installation ID and new keys, under the same name.
+        // `uninstall --system`, then `up` on it: a new installation ID and new keys, under the
+        // same name.
         let fresh = Host::new(&host.name);
         let (poll, code) = start(&f, &fresh, true).await;
         tap(&mut f, &code).await.unwrap();
@@ -717,12 +746,18 @@ async fn the_way_out_of_a_refused_anchor_joins_the_device_again() {
             host.offer.is_live_in(&approver.view()),
             "the old record went"
         );
-        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM remote_hosts WHERE id=?")
-            .bind(fresh.id.as_bytes().as_slice())
-            .fetch_one(&f.auth.pool)
-            .await
-            .unwrap();
-        assert_eq!(rows, 0, "a row is in the way of the fresh device's redeem");
+        assert!(
+            redeem(&f, &poll).await,
+            "enrolled {enrolled}: the redeem was refused"
+        );
+        for (id, rows) in [(fresh.id, 1), (host.id, i64::from(enrolled))] {
+            let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM remote_hosts WHERE id=?")
+                .bind(id.as_bytes().as_slice())
+                .fetch_one(&f.auth.pool)
+                .await
+                .unwrap();
+            assert_eq!(held, rows, "enrolled {enrolled}");
+        }
     }
 }
 

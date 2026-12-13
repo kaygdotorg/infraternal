@@ -6,7 +6,7 @@
 
 use super::{
     ANCHOR_REFUSED, COMMITTED_GRACE, FINALIZE_GRACE, LinkRelays, MAX_LINK_RELAYS,
-    MAX_RELAYS_PER_APPROVER, Relay, Stage,
+    MAX_RELAYS_PER_APPROVER, Relay, Stage, with_way_out,
 };
 use crate::auth::Error;
 use infraternal_roster::{CompositeKey, InstallMode, InstallationId, join_link::HostOffer};
@@ -189,14 +189,15 @@ fn a_released_relay_frees_its_approvers_place() {
     assert_eq!(relays.0.len(), MAX_RELAYS_PER_APPROVER + 1);
 
     for _ in 0..2 {
-        let read = relays.read_status("code-0", "alice", "session").unwrap();
+        let read = with_way_out(
+            relays.read_status("code-0", "alice", "session").unwrap(),
+            "https://example.org",
+        );
         assert_eq!(read["state"], "ended");
         assert_eq!(read["reason"], ANCHOR_REFUSED);
-        assert!(
-            read["message"]
-                .as_str()
-                .is_some_and(|text| !text.is_empty())
-        );
+        assert!(read["message"].as_str().is_some_and(|text| {
+            text.ends_with("then sudo infraternal up https://example.org on it.")
+        }));
     }
     relays.redeem("poll-0", 100);
     assert!(!relays.0.contains_key("code-0"));
