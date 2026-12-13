@@ -10,7 +10,7 @@
 //! the next mesh configuration. The mesh coordinator retries failed deliveries.
 //! The fence is the keeper's head, not only its rotations: a configuration that
 //! names a host which just joined must reach a peer whose roster lists that host,
-//! or the peer's gate drops it and nothing adds it back (#801 L1 d, Astra P1).
+//! or the peer's gate drops it and nothing adds it back (#801 L1 d).
 //! A peer that is behind keeps using its verified predecessor through the
 //! staged overlap, and receives the accepted position before the new key
 //! configuration. This avoids a second data-plane trust path or any grace
@@ -62,11 +62,11 @@ impl Channel {
         // One roster exchange with this host at a time: its commit follower may be offering
         // the same head right now (`RosterFeed::host_turn`).
         let _turn = self.feed.host_turn(self.host).await;
-        // Membership and head come from one keeper read (Astra r2): a host removed between
+        // Membership and head come from one keeper read: a host removed between
         // two reads could otherwise be offered a head past its removal.
         let head = match self.feed.standing(self.host).await {
             // No keeper: the existing mesh behavior stays available. A host the roster never
-            // listed (a legacy peer) is never offered the signed chain (Astra P1); its
+            // listed (a legacy peer) is never offered the signed chain; its
             // configuration goes on as before, and it has no rotation to order.
             None | Some(Standing::Unlisted) => return Ok(()),
             // A removed host takes no mesh configuration and orders no rotation, even while its
@@ -88,7 +88,7 @@ impl Channel {
     ///
     /// `member_head` is the head this host was read as a member at. Without a rotation window
     /// (the keeper has no clock, or the host left the roster since), the host is caught up to
-    /// that head only: never to whatever head the keeper holds by now (Astra r2).
+    /// that head only: never to whatever head the keeper holds by now.
     async fn order_pending(&self, actor: &EmbeddedAgent, member_head: HeadTuple) {
         let (head, window) =
             if let Some((head, now, next_at)) = self.feed.rotation_window(self.host).await {
@@ -124,7 +124,7 @@ impl Channel {
     ///
     /// The view may name a host whose `AddMachine` this peer has not verified yet. Its gate
     /// would drop that peer from the view, and roster reconciliation only ever removes, so the
-    /// new host would stay unreachable from this peer until some later view (Astra P1). Every
+    /// new host would stay unreachable from this peer until some later view. Every
     /// host in a view joined before the view was made, so the head read here lists it. With
     /// equal heads this costs one 108-byte call. A peer that does not catch up gets no view;
     /// the coordinator retries.

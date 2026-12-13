@@ -756,7 +756,7 @@ impl RemoteHosts {
             );
             let changed = tokio::sync::watch::channel(generation).0;
             // The roster follower starts with the entry, before anything below can fail or be
-            // cancelled: a later link reuses this entry and never starts one (Astra r2). It
+            // cancelled: a later link reuses this entry and never starts one. It
             // ends when the entry is dropped.
             if let Some(feed) = &self.9 {
                 tokio::spawn(follow_host_roster(
@@ -865,7 +865,7 @@ impl RemoteHosts {
         // not the retired connection's expiry.
         host.authority = authority;
         // A promotion is a new link to the same actor: its roster follower offers the head
-        // again, as after any relink (Astra r2).
+        // again, as after any relink.
         host.changed.send_replace(generation);
         self.5.publish();
         // A parked underlay is a path replacement, not a new discovery source.
@@ -1566,7 +1566,7 @@ const ROSTER_SYNC_CALL: std::time::Duration = std::time::Duration::from_secs(10)
 /// one, so a host far behind still catches up and a misbehaving one cannot loop forever.
 const ROSTER_SYNC_STEPS: usize = 513;
 
-/// Longest one catch-up may take for one host, all calls together (#801 L1 d, Astra P1).
+/// Longest one catch-up may take for one host, all calls together (#801 L1 d).
 ///
 /// [`ROSTER_SYNC_STEPS`] alone bounds the calls, not the time: a host that answers each call
 /// just before [`ROSTER_SYNC_CALL`] runs out could hold one catch-up for 513 × 10 s. A host
@@ -1627,8 +1627,8 @@ pub(crate) async fn follow_roster<F, Fut>(
             // later round offers the same head again, never one past it.
             let exchange = sync_host_roster(feed, host, &mut call).await;
             // A host still taking changes when its exchange was cut goes on at once, after
-            // its turn is released: a revocation must not wait for the next commit (Astra
-            // r2). Each continuation needs the host to have moved, and the chain is finite.
+            // its turn is released: a revocation must not wait for the next commit. Each
+            // continuation needs the host to have moved, and the chain is finite.
             if exchange.cut_while_moving {
                 continue;
             }
@@ -1773,7 +1773,7 @@ pub(crate) async fn admit_embedded_genesis(
 /// The rule is [`crate::auth::RosterFeed::head_for_host`]: a live member is offered the
 /// keeper's head; a removed host the head its own removal produced, so it can verify its
 /// signed `RemoveMachine` and uninstall itself (D522, #965), and nothing the keeper committed
-/// after; a host the roster never listed nothing, not even the head (Astra P1). Use this for
+/// after; a host the roster never listed nothing, not even the head. Use this for
 /// every host the server knows by installation, the cleanup link of a removed host included.
 /// Callers hold the host's turn ([`crate::auth::RosterFeed::host_turn`]).
 pub(crate) async fn sync_host_roster<F, Fut>(
@@ -1815,7 +1815,7 @@ pub(crate) struct Exchange {
     pub(crate) reply: Option<serde_json::Value>,
     /// The exchange was cut by [`ROSTER_SYNC_STEPS`] or [`ROSTER_CATCH_UP`] while the host was
     /// still taking changes. The follower then runs another exchange at once instead of
-    /// waiting for the next commit ([`follow_roster`], Astra r2).
+    /// waiting for the next commit ([`follow_roster`]).
     pub(crate) cut_while_moving: bool,
 }
 
@@ -1883,7 +1883,7 @@ where
         };
         // Each change the host takes moves it forward. A host that asks for the same change
         // again (or an older one) refused it or is stalling: stop here, and the next commit
-        // offers the head again (Astra P1).
+        // offers the head again.
         if last_after.is_some_and(|last| after <= last) {
             break;
         }

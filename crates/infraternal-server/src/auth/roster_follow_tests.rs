@@ -293,7 +293,7 @@ async fn offered(seen: &mut tokio::sync::mpsc::UnboundedReceiver<u64>) -> u64 {
 
 /// A host that answers every call just before the per-call timeout and never moves forward
 /// gets two calls, not 513, and delays no other host: a second host is offered each commit at
-/// once while the first one stalls (Astra P1 on slice d r1).
+/// once while the first one stalls.
 #[tokio::test(start_paused = true)]
 async fn a_stalling_host_delays_only_itself() {
     let (deployment, keeper) = Deployment::new(44);
@@ -397,13 +397,13 @@ async fn a_slow_host_catch_up_is_bounded_in_time() {
 
 /// A host the roster does not list is offered nothing, not even the head, however often the
 /// keeper commits: the transport may still admit it on a legacy authority, but the signed
-/// chain names every machine and key (Astra P1 on slice d r1). Once it is listed, it is offered
+/// chain names every machine and key. Once it is listed, it is offered
 /// the head at once.
 ///
 /// On the paused clock, each `settle` returns only once the follower has finished its round,
 /// its keeper read included (a blocking task holds the clock), and waits again. So the rounds
 /// at generations 0 and 1 run while the host is outside the roster: a follower that offered
-/// the chain to anyone would offer generation 0 first (Astra r2).
+/// the chain to anyone would offer generation 0 first.
 #[tokio::test(start_paused = true)]
 async fn a_host_missing_from_the_roster_is_offered_nothing() {
     let (deployment, keeper) = Deployment::new(46);
@@ -485,7 +485,7 @@ async fn the_mesh_catch_up_offers_nothing_to_a_host_missing_from_the_roster() {
 
 /// A removed host takes no mesh configuration and orders no rotation while its transport
 /// authority lasts, and the refusal offers it nothing of the chain: before, the catch-up
-/// skipped it like a legacy host and the configuration went on (Astra r2).
+/// skipped it like a legacy host and the configuration went on.
 #[cfg(feature = "mesh")]
 #[tokio::test]
 async fn a_removed_host_takes_no_mesh_configuration() {
@@ -531,8 +531,7 @@ fn acknowledging(action: &str, input: &[u8]) -> &'static [u8] {
 /// A join moves the mesh fence, not only a rotation: after a host joins, the next
 /// configuration to an already configured peer first catches that peer up to the new head.
 /// Before, the fence was the newest rotation, so the peer received a view naming the new host
-/// before its roster listed it; its gate dropped the host and nothing added it back (Astra P1
-/// on slice d r1).
+/// before its roster listed it; its gate dropped the host and nothing added it back.
 #[cfg(feature = "mesh")]
 #[tokio::test]
 async fn a_join_moves_the_mesh_fence() {
@@ -738,7 +737,7 @@ async fn an_offline_host_removed_while_away_gets_every_commit_up_to_its_removal(
 
 /// A removed host's removal is looked up once, not on every commit: a later commit, a second
 /// lookup and the host's next round all read the kept head instead of walking the keeper's
-/// changes again under its lock (Astra r2).
+/// changes again under its lock.
 #[tokio::test]
 async fn a_removal_is_looked_up_once() {
     let (deployment, keeper) = Deployment::new(53);
@@ -784,7 +783,7 @@ pub(crate) fn roster_that_removed(host: uuid::Uuid) -> RemovedRoster {
 
 /// A host that keeps taking changes, one just before each call's timeout, is cut at the
 /// minute bound and then goes on at once: it reaches the head with no further commit or relink,
-/// so a revocation committed last is not left waiting for some later commit (Astra r2).
+/// so a revocation committed last is not left waiting for some later commit.
 #[tokio::test(start_paused = true)]
 async fn a_slow_host_still_moving_is_caught_up_without_another_commit() {
     let (deployment, keeper) = Deployment::new(55);

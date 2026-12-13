@@ -932,7 +932,7 @@ impl RosterFeed {
         self.slot.moved.subscribe()
     }
 
-    /// Wait for `host`'s roster turn and hold it until the guard drops (#801 L1 d, Astra).
+    /// Wait for `host`'s roster turn and hold it until the guard drops (#801 L1 d).
     ///
     /// A host's infraternal agent answers one `roster.sync` at a time and refuses a second one
     /// while the first runs. Without a turn, a mesh configuration's catch-up and the host's
@@ -960,7 +960,7 @@ impl RosterFeed {
     }
 
     /// Where `host` stands in the keeper's roster, read with the head in one keeper read
-    /// (#801 L1 d, Astra r2), or `None` with no keeper or when it cannot be read.
+    /// (#801 L1 d), or `None` with no keeper or when it cannot be read.
     ///
     /// One read matters: with membership and head read apart, a host removed between the two
     /// reads, followed by a join, would be offered a head past its removal and could fetch the

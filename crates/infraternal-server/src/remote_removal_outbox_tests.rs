@@ -717,7 +717,7 @@ async fn connected_publish_keeps_uninstall_pending_until_reconnect() {
 /// #965 B4 through the real cleanup admission: a host that went offline right after it joined
 /// comes back after its removal and one more commit. After the receipt and before the
 /// uninstall request, it is offered every change from where it stopped up to and including
-/// its own removal under the removal's head, and nothing after (#801 L1 d, Astra r2).
+/// its own removal under the removal's head, and nothing after (#801 L1 d).
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn outbox_offers_the_chain_up_to_the_removal_between_the_receipt_and_the_uninstall() {

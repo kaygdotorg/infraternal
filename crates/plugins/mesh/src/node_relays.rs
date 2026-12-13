@@ -131,7 +131,7 @@ static HANDED_SOCKET: OnceLock<std::net::UdpSocket> = OnceLock::new();
 /// The socket must be bound exactly where the server's socket unit binds it, every IPv4
 /// address on `port` ([`check_relay_address`]). A kept socket satisfies the Relay role's port
 /// check ([`holds_relay_socket`]), so an unbound, loopback or other-port socket from a process
-/// started some other way must not (#801 L1 d, Astra P2). The roster's signed Relay role is
+/// started some other way must not (#801 L1 d). The roster's signed Relay role is
 /// still required on top.
 /// # Errors
 /// `InvalidInput` for a socket that is not UDP or not bound to the relay's address,
@@ -2723,7 +2723,7 @@ fn spawn(future: impl std::future::Future<Output = ()> + Send + 'static) {
     }
 }
 
-/// Only a socket bound where the relay's socket unit binds it is kept (#801 L1 d, Astra P2).
+/// Only a socket bound where the relay's socket unit binds it is kept (#801 L1 d).
 #[cfg(test)]
 mod handed_socket_tests {
     #![allow(clippy::unwrap_used)]
