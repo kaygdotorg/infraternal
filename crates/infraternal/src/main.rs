@@ -1084,7 +1084,7 @@ fn run_up(matches: &ArgMatches, json_output: bool) -> ExitCode {
             "--start-over is for a device that couldn't finish joining, not for a re-join.",
             format!(
                 "run sudo infraternal up {} --start-over",
-                server.trim_end_matches('/')
+                up::command_address(server).unwrap_or_else(|| "<address>".to_owned())
             ),
             json_output,
             Exit::Usage,

@@ -785,7 +785,7 @@ mod tests {
             super::super::super::fresh_copy_run(true)
         );
         assert!(
-            text.ends_with(r#"with the same options and --start-over.\n' "$fresh/infraternal""#),
+            text.ends_with(r#"with the same options and --start-over.\n' "${fresh##*/}""#),
             "{text}"
         );
         fs::remove_dir_all(&root).unwrap();
@@ -794,22 +794,24 @@ mod tests {
     /// A scratch root whose PATH command is the running program, with a home folder only
     /// this account can open, and the text `up` prints for it.
     fn running_program_moves() -> (PathBuf, PathBuf, String) {
+        running_program_moves_home("home")
+    }
+
+    /// [`running_program_moves`] with the home folder at `home` under the scratch root.
+    fn running_program_moves_home(home: &str) -> (PathBuf, PathBuf, String) {
         let root = scratch();
         folders(&root, "usr/local/bin");
         folders(&root, "var/lib");
         let local = root.join("usr/local/bin/infraternal");
         fs::write(&local, "#!/bin/sh\n").unwrap();
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(root.join("home"))
-            .unwrap();
+        let home = root.join(home);
+        fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
         let none = super::journal::Snapshot::default();
         let metadata = fs::metadata(&local).unwrap();
         let running = Some((metadata.dev(), metadata.ino()));
         let text = super::steps_text(&root, owner(), &none, Rerun::Same, running, QUIET)
             .unwrap()
             .unwrap();
-        let home = root.join("home");
         (root, home, text)
     }
 
@@ -861,11 +863,7 @@ mod tests {
         let (ok, printed) = paste(&root, &home, &text, &serving_installer());
         assert!(ok, "{text}");
         assert!(fs::symlink_metadata(&local).is_err(), "not moved: {text}");
-        let copy = printed
-            .strip_prefix("Now run ")
-            .and_then(|rest| rest.strip_suffix(" up with the same options.\n"))
-            .unwrap_or_else(|| panic!("{printed:?}"));
-        let copy = Path::new(copy);
+        let copy = home.join(printed_folder(&printed)).join("infraternal");
         let folder = copy.parent().unwrap();
         assert_eq!(folder.parent().unwrap(), home);
         assert!(
@@ -906,6 +904,52 @@ mod tests {
             !printed.contains(&format!("{}/infraternal ", home.display())),
             "{printed}"
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The folder name in the line the last printed command prints, `Now run
+    /// "$HOME/<folder>/infraternal" up with the same options.`: a name `mktemp` made from
+    /// `infraternal.XXXXXX`, so letters, digits and the dot only.
+    fn printed_folder(printed: &str) -> String {
+        let folder = printed
+            .strip_prefix(r#"Now run "$HOME/"#)
+            .and_then(|rest| rest.strip_suffix("/infraternal\" up with the same options.\n"))
+            .unwrap_or_else(|| panic!("{printed:?}"));
+        assert!(folder.starts_with("infraternal."), "{printed}");
+        assert!(
+            folder
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.'),
+            "{printed}"
+        );
+        folder.to_owned()
+    }
+
+    /// The command the last line prints is one shell word the person can paste as it is,
+    /// whatever their home folder's name holds: a space, a quote, a `$`. Run in a shell with
+    /// that home, the printed word is the fresh copy.
+    #[test]
+    fn the_printed_copy_is_one_word_whatever_the_home_folder_holds() {
+        let (root, home, text) = running_program_moves_home("a home's $name");
+        let (ok, printed) = paste(&root, &home, &text, &serving_installer());
+        assert!(ok, "{text}");
+        let word = printed
+            .strip_prefix("Now run ")
+            .and_then(|rest| rest.strip_suffix(" up with the same options.\n"))
+            .unwrap_or_else(|| panic!("{printed:?}"));
+        let output = std::process::Command::new("sh")
+            .args(["-c", &format!("set -- {word}; printf '%s' \"$#:$1\"")])
+            .env_clear()
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        let copy = home.join(printed_folder(&printed)).join("infraternal");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("1:{}", copy.display()),
+            "{printed}"
+        );
+        assert_eq!(fs::read(&copy).unwrap(), b"#!/bin/sh\n");
         fs::remove_dir_all(&root).unwrap();
     }
 

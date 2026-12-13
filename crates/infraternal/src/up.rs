@@ -2245,14 +2245,20 @@ pub(in crate::up) const FRESH_COPY_COMMANDS: [&str; 5] = [
 ];
 
 /// The last command after [`FRESH_COPY_COMMANDS`] and anything chained after them: it prints
-/// the fresh copy's full path and what to run, so the person sees a path to run only when
-/// every command before it worked. `start_over` adds `--start-over` to that line.
+/// what to run, so the person sees a path to run only when every command before it worked.
+/// `start_over` adds `--start-over` to that line.
+///
+/// The path it prints is one shell word the person can paste as it is, whatever their home
+/// folder's name holds (a space, a quote, a `$`): `"$HOME/<folder>/infraternal"`, in double
+/// quotes, with `$HOME` left for their shell to fill in and only the folder's name filled in
+/// here. That name is the one `mktemp` made from `infraternal.XXXXXX`, letters and digits
+/// only, so nothing in it is shell syntax.
 #[cfg(target_os = "linux")]
 pub(in crate::up) fn fresh_copy_run(start_over: bool) -> &'static str {
     if start_over {
-        r#"printf 'Now run %s up with the same options and --start-over.\n' "$fresh/infraternal""#
+        r#"printf 'Now run "$HOME/%s/infraternal" up with the same options and --start-over.\n' "${fresh##*/}""#
     } else {
-        r#"printf 'Now run %s up with the same options.\n' "$fresh/infraternal""#
+        r#"printf 'Now run "$HOME/%s/infraternal" up with the same options.\n' "${fresh##*/}""#
     }
 }
 
@@ -2781,18 +2787,76 @@ fn named_failure(failure: Failure, server: &str) -> Option<String> {
 /// The next step for `failure` with the server's real address in the command, when the step
 /// is a command that needs it: starting over takes the address (#901), and so does
 /// the fresh `up` after an uninstall that joins an installed device again as a new one
-/// (#801 L1). `None` keeps the generic step, which names `<address>`.
+/// (#801 L1). `None` keeps the generic step, which names `<address>`, as it does when the
+/// address can't stand in a command ([`command_address`]).
 fn named_next(failure: Failure, server: &str) -> Option<String> {
-    let server = server.trim_end_matches('/');
     match failure {
         Failure::Link(crate::up_link::LinkRefusal::StartOver) => Some(format!(
-            "Remove it in Devices, then run sudo infraternal up {server} --start-over."
+            "Remove it in Devices, then run sudo infraternal up {} --start-over.",
+            command_address(server)?
         )),
         Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver) => Some(format!(
-            "To join it again as a new device, run sudo infraternal uninstall --system, then sudo infraternal up {server}."
+            "To join it again as a new device, run sudo infraternal uninstall --system, then sudo infraternal up {}.",
+            command_address(server)?
         )),
         _ => None,
     }
+}
+
+/// The server's address as `up` prints it in a command a person pastes into a root shell:
+/// the join link's canonical origin (`server_origin`'s form: `https://`, the host in lower
+/// case with no trailing dot, the port only when it isn't 443), never the text the person
+/// typed, as one shell word. `None` when it can't be one, and the caller then names
+/// `<address>`.
+///
+/// The word follows the server's and the web page's rule for the same sentence (keep the
+/// three the same): the origin must be `https://`, then DNS labels (lower-case letters,
+/// digits and inner hyphens, 1 to 63 characters each, at most 253 in all) or a bracketed IPv6
+/// literal (hex digits, colons and dots), then an optional port of one to five digits, and
+/// nothing else, so no shell syntax can pass. A bracketed address comes back in single quotes,
+/// since a shell reads the brackets as a pattern; nothing inside can break out of them. A name
+/// comes back as it is.
+pub(crate) fn command_address(server: &str) -> Option<String> {
+    let origin = infraternal_roster::join_link::canonical_origin(server).ok()?;
+    let rest = origin.strip_prefix("https://")?;
+    let (bracketed, port) = if let Some(inside) = rest.strip_prefix('[') {
+        let (literal, port) = inside.split_once(']')?;
+        let literal_ok = !literal.is_empty()
+            && literal
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f' | b':' | b'.'));
+        if !literal_ok {
+            return None;
+        }
+        (true, port)
+    } else {
+        let end = rest.find(':').unwrap_or(rest.len());
+        let (host, port) = rest.split_at(end);
+        let label = |label: &str| {
+            (1..=63).contains(&label.len())
+                && label
+                    .bytes()
+                    .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        };
+        if host.is_empty() || host.len() > 253 || !host.split('.').all(label) {
+            return None;
+        }
+        (false, port)
+    };
+    let port_ok = port.is_empty()
+        || port.strip_prefix(':').is_some_and(|digits| {
+            (1..=5).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
+        });
+    if !port_ok {
+        return None;
+    }
+    Some(if bracketed {
+        format!("'{origin}'")
+    } else {
+        origin
+    })
 }
 
 /// The two `up` entry points over a private machine (#713, #714).
@@ -2874,6 +2938,60 @@ mod tests {
         assert!(
             generic.contains("sudo infraternal up <address> --start-over"),
             "{generic}"
+        );
+    }
+
+    /// The address in a printed command is the canonical origin as one shell word, never
+    /// the text typed (#801 L1): a name in lower case with no trailing dot or default port,
+    /// a bracketed IPv6 address in single quotes (a shell would read the brackets as a
+    /// pattern), and nothing at all for an address that can't stand in a command, so the
+    /// step names `<address>` instead.
+    #[test]
+    fn a_printed_address_is_the_canonical_origin_as_one_shell_word() {
+        for (typed, word) in [
+            (
+                "https://infra.example.org/",
+                Some("https://infra.example.org"),
+            ),
+            (
+                "https://Infra.Example.ORG.:443/",
+                Some("https://infra.example.org"),
+            ),
+            (
+                "https://infra.example.org:8443",
+                Some("https://infra.example.org:8443"),
+            ),
+            ("https://192.0.2.7:8443/", Some("https://192.0.2.7:8443")),
+            (
+                "https://[2001:DB8::1]:8443/",
+                Some("'https://[2001:db8::1]:8443'"),
+            ),
+            ("https://[::1]", Some("'https://[::1]'")),
+            ("http://infra.example.org", None),
+            ("https://infra.example.org/path", None),
+            ("https://user@infra.example.org", None),
+            (
+                "https://xn--bcher-kva.example",
+                Some("https://xn--bcher-kva.example"),
+            ),
+            (
+                "https://bücher.example",
+                Some("https://xn--bcher-kva.example"),
+            ),
+            ("https://under_score.example", None),
+            ("not an address; rm -rf ~", None),
+        ] {
+            assert_eq!(super::command_address(typed).as_deref(), word, "{typed}");
+        }
+        let start_over = Failure::Link(crate::up_link::LinkRefusal::StartOver);
+        let next = super::named_next(start_over, "https://[2001:db8::1]/").unwrap();
+        assert!(
+            next.contains("sudo infraternal up 'https://[2001:db8::1]' --start-over."),
+            "{next}"
+        );
+        assert_eq!(
+            super::named_next(start_over, "https://under_score.example"),
+            None
         );
     }
 
