@@ -1,24 +1,53 @@
 //! The exact commands `up` prints when it finds an infraternal agent install it didn't make
 //! (D545). In this release `up` never moves such an install itself: it stops, changes
 //! nothing, and prints one command per step. The person runs them as printed (each with
-//! sudo), then runs the same `up` command again, which goes on. Every step is tested as
+//! sudo), then runs `up` again as the text says, which goes on. Every step is tested as
 //! printed, by a person who isn't root, on a real device (the vm-row program and install
 //! rows).
 //!
+//! Only the files an agent install makes are ever given a command, each by its fixed name:
+//! the agent's unit and its enablement link, the agent unit's own drop-in folder, a
+//! `/usr/local/bin/infraternal` that isn't one `up` keeps, and the data folder's `agent`,
+//! `bin` and `host-firewall-agent.json`. No name read from a folder listing ever goes into a
+//! command (Astra r17 P1-2). Before any command is worked out, the root and every folder on
+//! the way to each of those files must be a real folder (no link), root's, and closed to
+//! other accounts' writes; otherwise nobody but root decides what a path names by the time the
+//! person runs the command, and `up` names the folder and why, with no command.
+//!
+//! What `up` names with no command (the other-software rule, `inspect::OTHER_SOFTWARE`):
+//! - a folder on the way that fails that check;
+//! - anything else in the data folder that no agent or server install makes, its name
+//!   escaped (`inspect::shown`);
+//! - the drop-in folder for every unit whose name starts `infraternal-`
+//!   (`infraternal-.service.d`), which a server's units share (Astra r17 P2-6), and one for
+//!   the firewall loader's unit (`infraternal-firewall.service.d`), which a server's install
+//!   may own.
+//!
 //! The steps, in order:
-//! 1. `sudo systemctl stop infraternal-agent.service`, when its unit file is in /etc, so
+//! 1. When the program running `up` is among the files to move (the PATH command, or the
+//!    data folder's `bin` it links to), the install command that saves a fresh, verified copy
+//!    into the person's home (`FRESH_COPY_COMMAND`, no sudo), and the text says to run
+//!    `~/infraternal` (Astra r17 P1-1, P2-5). Never a copy of the file found on disk.
+//! 2. `sudo systemctl stop infraternal-agent.service`, when its unit file is in /etc or the
+//!    service manager shows it running (a transient unit has no file; Astra r17 P2-7), so
 //!    nothing runs from the files about to move.
-//! 2. `sudo mkdir -m 0700 <kept>`: a new folder only root can read, for the keys and any
+//! 3. `sudo mkdir -m 0700 <kept>`: a new folder only root can read, for the keys and any
 //!    Secrets. `<kept>` is `/var/lib/infraternal-kept-<n>`, the first `n` from 1 with no
 //!    such entry when `up` prints it, so nothing kept earlier is ever in the way or replaced.
-//! 3. One `sudo mkdir -p <kept>/<parent> && sudo mv <path> <kept>/<parent>/` per path: every
+//! 4. One `sudo mkdir -p <kept>/<parent> && sudo mv <path> <kept>/<parent>/` per path: every
 //!    file keeps its place under `<kept>`, so no two can collide (the unit and its link share
-//!    a name). A `/usr/local/bin/infraternal` that isn't `up`'s own link is one of them (orch
-//!    on r13c). When it is the very program running `up`, a first step copies it into the
-//!    person's home (`cp /usr/local/bin/infraternal ~/infraternal`, no sudo) and the text says
-//!    to run `~/infraternal` again, so the program isn't gone when the person reruns it.
-//! 4. `sudo systemctl daemon-reload` when a service file or drop-in moved.
-//! 5. `sudo chmod 0711 /var/lib/infraternal` when the data folder is root's with another
+//!    a name). `up`'s own `/usr/local/bin/infraternal` link moves too when the `bin` it points
+//!    into moves, so no command is left pointing at nothing (Astra r17 P2-5). One file
+//!    reached by two paths (`/lib` and `/usr/lib` on a merged `/usr`) moves once (P2-6).
+//! 5. `sudo systemctl daemon-reload` when a service file or drop-in moved, or the service
+//!    manager still has the agent's unit loaded from a file that is gone (a person stopped
+//!    after the moves; Astra r17 P2-7).
+//! 6. `sudo systemctl reset-failed infraternal-agent.service` when the manager shows a unit
+//!    with no file failed: it stays known after its file is gone, which the preflight refuses.
+//!
+//! The service manager is asked only on the real root ([`manager_steps`]); steps 2, 5 and 6
+//! come from it only for a unit with no file on disk, so a packaged unit never gets one.
+//! 7. `sudo chmod 0711 /var/lib/infraternal` when the data folder is root's with another
 //!    mode: the mode an install gives it, which the preflight requires.
 //!
 //! Paths an unfinished install of `up`'s own records are left to its recovery and never
@@ -28,7 +57,7 @@
 use super::{
     BASE_DATA, PATH_BINARY, SERVICE_NAME, existing, journal, owns_recovery_path, remaining,
 };
-use std::{fs, io, os::unix::fs::MetadataExt, path::Path};
+use std::{collections::BTreeSet, ffi::OsStr, fs, io, os::unix::fs::MetadataExt, path::Path};
 
 /// The agent's unit and its enablement link, relative to the root, in the order they move.
 const SERVICE_FILES: [&str; 2] = [
@@ -39,9 +68,15 @@ const SERVICE_FILES: [&str; 2] = [
 /// What a server keeps in the shared data folder: never an agent install's, never named.
 const SERVER_ENTRIES: [&str; 3] = ["server", "join", "host-firewall-server.json"];
 
-/// The data folder entries an agent install makes. An account that isn't root can't list
-/// the 0711 data folder, so its pass checks these by name; the root pass lists them all.
+/// The data folder entries an agent install makes: the only ones a command moves.
 const AGENT_ENTRIES: [&str; 3] = ["agent", "bin", "host-firewall-agent.json"];
+
+/// The agent unit's own drop-in folder: an install's, so it moves.
+const AGENT_DROP_IN: &str = "infraternal-agent.service.d";
+
+/// Drop-in folders `up` names but never moves: the one for every `infraternal-` unit,
+/// shared with a server's, and the firewall loader's, which a server's install may own.
+const SHARED_DROP_INS: [&str; 2] = ["infraternal-.service.d", "infraternal-firewall.service.d"];
 
 /// The folders whose files the service manager reads, relative to the root: moving anything
 /// from them needs a reload.
@@ -52,18 +87,87 @@ const MANAGER_FOLDERS: [&str; 4] = [
     "lib/systemd/",
 ];
 
-/// Every path under `root` an infraternal agent install `up` didn't make left, relative to
-/// `root`, in the order the steps move them: the unit and its link, the drop-ins for the
-/// agent's unit, then the data folder's entries other than a server's, sorted.
+/// How the person runs `up` once the commands are done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::up) enum Rerun {
+    /// The same command again.
+    Same,
+    /// The same command with `--start-over`: a join settle's recovery whose agent folder the
+    /// commands move can only start over (Astra r17 P2-9).
+    StartOver,
+}
+
+/// What [`foreign_paths`] found that `up` didn't make.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Found {
+    /// The paths to move, relative to the root, in the order the steps move them; empty when
+    /// there is nothing.
+    Move(Vec<String>),
+    /// Something `up` names with no command, and why, as the sentence the text prints.
+    Name(String),
+}
+
+/// Why the folder at `path` can't be named in a command run as root, if it can't: a link,
+/// not a folder, not `owner`'s, or open to other accounts' writes. `None` for a folder that
+/// passes, or none there.
 ///
 /// # Errors
-/// A path can't be inspected, or the data folder holds a name that isn't text or holds a
-/// control character (no printed command can name it safely).
+/// The folder can't be inspected.
+fn untrusted(path: &Path, owner: u32) -> io::Result<Option<&'static str>> {
+    let Some(metadata) = existing(path)? else {
+        return Ok(None);
+    };
+    Ok(if metadata.file_type().is_symlink() {
+        Some("is a link")
+    } else if !metadata.is_dir() {
+        Some("isn't a folder")
+    } else if metadata.uid() != owner {
+        Some("isn't root's")
+    } else if metadata.mode() & 0o022 != 0 {
+        Some("can be changed by accounts other than root")
+    } else {
+        None
+    })
+}
+
+/// The first folder from `root` down to the parent of `relative` that fails [`untrusted`],
+/// as the sentence `up` prints, or `None` when they all pass. The root itself is checked too.
+///
+/// # Errors
+/// A folder can't be inspected.
+fn untrusted_on_the_way(root: &Path, relative: &str, owner: u32) -> io::Result<Option<String>> {
+    let mut folder = root.to_path_buf();
+    let parents = Path::new(relative)
+        .parent()
+        .into_iter()
+        .flat_map(Path::components);
+    for next in std::iter::once(None).chain(parents.map(Some)) {
+        if let Some(next) = next {
+            folder.push(next);
+        }
+        if let Some(reason) = untrusted(&folder, owner)? {
+            return Ok(Some(format!(
+                "{} {reason}, so up won't print commands that run as root there.",
+                super::inspect::shown(&folder.to_string_lossy())
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Everything under `root` an infraternal agent install `up` didn't make left
+/// ([`Found::Move`], relative to `root`, in the order the steps move them: the unit and its
+/// link, the command on the PATH, the agent unit's drop-ins, then the data folder's agent
+/// entries), or the first thing `up` names with no command ([`Found::Name`]); see the module
+/// docs.
+///
+/// # Errors
+/// A path can't be inspected.
 pub(super) fn foreign_paths(
     root: &Path,
     owner: u32,
     recovery: &journal::Snapshot,
-) -> io::Result<Vec<String>> {
+) -> io::Result<Found> {
     let mut paths = Vec::new();
     for relative in SERVICE_FILES {
         if remaining(&root.join(relative), recovery)?.is_some() {
@@ -73,73 +177,172 @@ pub(super) fn foreign_paths(
     // The command on the PATH, unless it is one `up` keeps (its own link, or a server's
     // published CLI; `known_path_link`).
     let local = PATH_BINARY.trim_start_matches('/');
-    if let Some(metadata) = remaining(&root.join(local), recovery)?
-        && !super::known_path_link(root, &root.join(local), &metadata, owner)?
+    let path_link = remaining(&root.join(local), recovery)?;
+    if let Some(metadata) = &path_link
+        && !super::known_path_link(root, &root.join(local), metadata, owner)?
     {
         paths.push(local.to_owned());
     }
     for folder in super::set_aside::DROP_IN_FOLDERS {
-        for name in super::set_aside::DROP_INS {
-            let relative = format!("{folder}/{name}");
-            if remaining(&root.join(&relative), recovery)?.is_some() {
-                paths.push(relative);
+        for name in SHARED_DROP_INS {
+            let path = root.join(folder).join(name);
+            if remaining(&path, recovery)?.is_some() {
+                return Ok(Found::Name(shared_drop_in_text(&path, name)));
             }
+        }
+        let relative = format!("{folder}/{AGENT_DROP_IN}");
+        if remaining(&root.join(&relative), recovery)?.is_some() {
+            paths.push(relative);
         }
     }
     let base = root.join(BASE_DATA);
-    let mut names = Vec::new();
+    if let Some(sentence) = untrusted_on_the_way(root, &format!("{BASE_DATA}/agent"), owner)? {
+        // The data folder or one above it: nothing in it can be named in a command.
+        if existing(&base)?.is_some() {
+            return Ok(Found::Name(sentence));
+        }
+    }
+    let mut unknown = BTreeSet::new();
     match fs::read_dir(&base) {
         Ok(entries) => {
+            // Only to name what no install makes; never a name for a command.
             for entry in entries {
                 let entry = entry?;
-                if owns_recovery_path(root, recovery, &entry.path()) {
+                let name = entry.file_name();
+                if owns_recovery_path(root, recovery, &entry.path())
+                    || SERVER_ENTRIES
+                        .iter()
+                        .chain(&AGENT_ENTRIES)
+                        .any(|known| name.as_os_str() == OsStr::new(known))
+                {
                     continue;
                 }
-                let name = entry.file_name();
-                // Each name goes into a printed command, one per line, that the person runs
-                // with sudo. A name that isn't text can't be printed, and one with a control
-                // character (a line break, a carriage return, an escape sequence) could start
-                // or hide a second line inside the quoted path, so neither is ever printed.
-                // The refusal shows the name escaped (`inspect::shown`), never as it is.
-                let Some(name) = name
-                    .to_str()
-                    .filter(|name| !name.chars().any(char::is_control))
-                else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "{} holds an entry named {}, which can't be printed as a command. Move it out of that folder, then run infraternal up again.",
-                            base.display(),
-                            super::inspect::shown(&name.to_string_lossy())
-                        ),
-                    ));
-                };
-                if !SERVER_ENTRIES.contains(&name) {
-                    names.push(name.to_owned());
-                }
+                unknown.insert(super::inspect::shown(&name.to_string_lossy()).into_owned());
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        // An ordinary account can pass through the 0711 data folder but not list it.
+        // An ordinary account can pass through the 0711 data folder but not list it; the
+        // root pass that follows lists it.
         Err(error)
             if error.kind() == io::ErrorKind::PermissionDenied
-                && nix::unistd::geteuid().as_raw() != owner =>
-        {
-            for name in AGENT_ENTRIES {
-                if remaining(&base.join(name), recovery)?.is_some() {
-                    names.push(name.to_owned());
-                }
-            }
-        }
+                && nix::unistd::geteuid().as_raw() != owner => {}
         Err(error) => return Err(error),
     }
-    names.sort();
-    paths.extend(names.into_iter().map(|name| format!("{BASE_DATA}/{name}")));
-    Ok(paths)
+    if !unknown.is_empty() {
+        let names: Vec<String> = unknown.into_iter().collect();
+        return Ok(Found::Name(format!(
+            "{} holds {}, which no infraternal install makes.",
+            super::inspect::shown(&base.to_string_lossy()),
+            names.join(", ")
+        )));
+    }
+    for name in AGENT_ENTRIES {
+        if remaining(&base.join(name), recovery)?.is_some() {
+            paths.push(format!("{BASE_DATA}/{name}"));
+        }
+    }
+    // `up`'s own PATH link points into `bin`: when `bin` moves, the link moves with it.
+    let bin = format!("{BASE_DATA}/bin");
+    if paths.contains(&bin)
+        && !paths.iter().any(|path| path == local)
+        && path_link.is_some()
+        && fs::read_link(root.join(local))
+            .is_ok_and(|target| target == Path::new(super::super::SERVICE_BINARY))
+    {
+        let at = paths
+            .iter()
+            .position(|path| path.starts_with(BASE_DATA))
+            .unwrap_or(paths.len());
+        paths.insert(at, local.to_owned());
+    }
+    // One file reached by two paths moves once: the first path, in the order above.
+    let mut seen = BTreeSet::new();
+    let mut unique = Vec::new();
+    for relative in paths {
+        let identity =
+            existing(&root.join(&relative))?.map(|metadata| (metadata.dev(), metadata.ino()));
+        if identity.is_none_or(|identity| seen.insert(identity)) {
+            unique.push(relative);
+        }
+    }
+    // The kept folder the steps make sits in /var/lib too.
+    let kept = (!unique.is_empty()).then_some("var/lib/infraternal-kept-1");
+    for relative in unique.iter().map(String::as_str).chain(kept) {
+        if let Some(sentence) = untrusted_on_the_way(root, relative, owner)? {
+            return Ok(Found::Name(sentence));
+        }
+    }
+    Ok(Found::Move(unique))
+}
+
+/// The sentence naming a drop-in folder `up` never moves (see [`SHARED_DROP_INS`]).
+fn shared_drop_in_text(path: &Path, name: &str) -> String {
+    let path = super::inspect::shown(&path.to_string_lossy()).into_owned();
+    if name == SHARED_DROP_INS[0] {
+        format!(
+            "{path} changes every service whose name starts with infraternal-, a server's too, so up won't give a command that moves it."
+        )
+    } else {
+        format!(
+            "{path} changes infraternal-firewall.service, which a server's install may own, so up won't give a command that moves it."
+        )
+    }
+}
+
+/// What the service manager says about the agent's unit, as steps: (stop it, reload, reset
+/// its failed state). From `systemctl show` lines for `LoadState`, `ActiveState` and
+/// `FragmentPath`; `exists` says whether a file is there. Only a unit with no file on disk
+/// gets a step: one loaded from a file that is gone (moved, with no reload after), a
+/// transient one, or one the manager still lists after its file went. A unit with a file is
+/// the preflight's to name: its own text, never a command for a packaged service. Anything
+/// this can't read asks for nothing, and the preflight that follows refuses on its own.
+fn manager_steps(answer: &str, exists: impl Fn(&Path) -> bool) -> (bool, bool, bool) {
+    let property = |name: &str| super::inspect::property(answer, name);
+    let fragment = property("FragmentPath=").unwrap_or("");
+    let gone = !fragment.is_empty() && !exists(Path::new(fragment));
+    let off_disk = fragment.is_empty() || gone || fragment.starts_with("/run/systemd/transient/");
+    let active = property("ActiveState=");
+    // Anything but stopped or failed still runs, or is about to.
+    let stop = off_disk && active.is_some_and(|state| !matches!(state, "inactive" | "failed"));
+    let reload = gone && property("LoadState=") == Some("loaded");
+    let reset = off_disk && active == Some("failed");
+    (stop, reload, reset)
+}
+
+/// Ask the device's trusted service manager about the agent's unit ([`manager_steps`]). Only
+/// on the real root, and never while an unfinished install of `up`'s own records the unit:
+/// its recovery deals with that one. Nothing when there is no trusted manager or it can't
+/// answer.
+fn manager_state(root: &Path, recovery: &journal::Snapshot) -> (bool, bool, bool) {
+    if root != Path::new("/") || recovery.owns(&root.join(SERVICE_FILES[0])) {
+        return (false, false, false);
+    }
+    let Ok(systemctl) = super::super::trusted_tool(
+        &super::super::SYSTEMCTL_CANDIDATES,
+        super::super::Failure::NoSystemd,
+    ) else {
+        return (false, false, false);
+    };
+    let arguments = [
+        "show",
+        "--no-pager",
+        "--property=LoadState",
+        "--property=ActiveState",
+        "--property=FragmentPath",
+        SERVICE_NAME,
+    ]
+    .map(OsStr::new);
+    match super::inspect::manager(&systemctl, &arguments) {
+        Ok(answer) => manager_steps(&answer, |path| {
+            existing(path).is_ok_and(|found| found.is_some())
+        }),
+        Err(_) => (false, false, false),
+    }
 }
 
 /// The refusal text with the steps for what [`foreign_paths`] found under `root`, or `None`
-/// when it found nothing. See the module docs for the steps and their order.
+/// when it found nothing. See the module docs for the steps and their order; `rerun` is how
+/// the text says to run `up` once they are done.
 ///
 /// # Errors
 /// As [`foreign_paths`].
@@ -147,83 +350,131 @@ pub(super) fn manual_steps(
     root: &Path,
     owner: u32,
     recovery: &journal::Snapshot,
+    rerun: Rerun,
 ) -> io::Result<Option<String>> {
     let running = fs::metadata("/proc/self/exe")
         .ok()
         .map(|program| (program.dev(), program.ino()));
-    steps_text(root, owner, recovery, running)
+    steps_text(
+        root,
+        owner,
+        recovery,
+        rerun,
+        running,
+        manager_state(root, recovery),
+    )
 }
 
-/// [`manual_steps`] with the running program's device and inode given, so a test can make
-/// a scratch `/usr/local/bin/infraternal` the running one.
+/// The first sentence of every text here.
+const HEADER: &str = "This device has an infraternal agent install that infraternal up didn't make, so up stops here and changes nothing.";
+
+/// [`manual_steps`] with the running program's device and inode and the manager's answer
+/// ([`manager_steps`]) given, so a test can make a scratch file the running one.
 fn steps_text(
     root: &Path,
     owner: u32,
     recovery: &journal::Snapshot,
+    rerun: Rerun,
     running: Option<(u64, u64)>,
+    (stop, reload, reset): (bool, bool, bool),
 ) -> io::Result<Option<String>> {
-    let paths = foreign_paths(root, owner, recovery)?;
-    if paths.is_empty() {
+    let paths = match foreign_paths(root, owner, recovery)? {
+        Found::Name(sentence) => {
+            return Ok(Some(format!(
+                "{HEADER} {sentence} {}",
+                super::inspect::OTHER_SOFTWARE
+            )));
+        }
+        Found::Move(paths) => paths,
+    };
+    if paths.is_empty() && !stop && !reload && !reset {
         return Ok(None);
     }
-    let mut number = 1_u32;
-    let kept = loop {
-        let kept = root.join(format!("var/lib/infraternal-kept-{number}"));
-        if existing(&kept)?.is_none() {
-            break kept;
-        }
-        number = number
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("no free name for the kept folder"))?;
-    };
     let mut steps = Vec::new();
-    // The program running `up` is about to move: a copy the person owns stays runnable.
-    let relative = PATH_BINARY.trim_start_matches('/');
-    let local = root.join(relative);
-    let runs_from_local = paths.iter().any(|path| path == relative)
-        && fs::metadata(&local)
-            .is_ok_and(|program| Some((program.dev(), program.ino())) == running);
-    if runs_from_local {
-        steps.push(format!("cp {} ~/infraternal", word(&local)));
+    // The program running `up` is about to move: the person downloads a fresh copy first.
+    let moves = |relative: &str| paths.iter().any(|path| path == relative);
+    let is_running = |relative: &str| {
+        fs::metadata(root.join(relative))
+            .is_ok_and(|program| Some((program.dev(), program.ino())) == running)
+    };
+    let local = PATH_BINARY.trim_start_matches('/');
+    let program = super::super::SERVICE_BINARY.trim_start_matches('/');
+    let fresh = (moves(local) && is_running(local))
+        || (moves(&format!("{BASE_DATA}/bin")) && is_running(program));
+    if fresh {
+        steps.push(super::super::FRESH_COPY_COMMAND.to_owned());
     }
-    if paths.iter().any(|path| path == SERVICE_FILES[0]) {
+    if stop || moves(SERVICE_FILES[0]) {
         steps.push(format!("sudo systemctl stop {SERVICE_NAME}"));
     }
-    steps.push(format!("sudo mkdir -m 0700 {}", word(&kept)));
-    for relative in &paths {
-        let into = Path::new(relative)
-            .parent()
-            .map_or_else(|| kept.clone(), |parent| kept.join(parent));
-        steps.push(format!(
-            "sudo mkdir -p {into} && sudo mv {from} {into}/",
-            into = word(&into),
-            from = word(&root.join(relative)),
-        ));
-    }
-    if paths.iter().any(|path| {
-        MANAGER_FOLDERS
-            .iter()
-            .any(|folder| path.starts_with(folder))
-    }) {
+    let kept = if paths.is_empty() {
+        None
+    } else {
+        let mut number = 1_u32;
+        let kept = loop {
+            let kept = root.join(format!("var/lib/infraternal-kept-{number}"));
+            if existing(&kept)?.is_none() {
+                break kept;
+            }
+            number = number
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("no free name for the kept folder"))?;
+        };
+        steps.push(format!("sudo mkdir -m 0700 {}", word(&kept)));
+        for relative in &paths {
+            let into = Path::new(relative)
+                .parent()
+                .map_or_else(|| kept.clone(), |parent| kept.join(parent));
+            steps.push(format!(
+                "sudo mkdir -p {into} && sudo mv {from} {into}/",
+                into = word(&into),
+                from = word(&root.join(relative)),
+            ));
+        }
+        Some(kept)
+    };
+    if reload
+        || paths.iter().any(|path| {
+            MANAGER_FOLDERS
+                .iter()
+                .any(|folder| path.starts_with(folder))
+        })
+    {
         steps.push("sudo systemctl daemon-reload".to_owned());
     }
+    if reset {
+        steps.push(format!("sudo systemctl reset-failed {SERVICE_NAME}"));
+    }
     let base = root.join(BASE_DATA);
-    if let Some(metadata) = existing(&base)?
+    if !paths.is_empty()
+        && let Some(metadata) = existing(&base)?
         && metadata.is_dir()
         && metadata.uid() == owner
         && metadata.mode() & 0o7777 != 0o711
     {
         steps.push(format!("sudo chmod 0711 {}", word(&base)));
     }
-    let again = if runs_from_local {
-        "then run ~/infraternal with the same options"
-    } else {
-        "then run the same infraternal up command again"
+    let again = match (fresh, rerun) {
+        (true, Rerun::Same) => {
+            "then run ~/infraternal, the fresh copy the first command saves, with the same options"
+        }
+        (true, Rerun::StartOver) => {
+            "then run ~/infraternal, the fresh copy the first command saves, with the same options and --start-over"
+        }
+        (false, Rerun::Same) => "then run the same infraternal up command again",
+        (false, Rerun::StartOver) => {
+            "then run the same infraternal up command again with --start-over"
+        }
     };
-    let mut text = format!(
-        "This device has an infraternal agent install that infraternal up didn't make, so up stops here and changes nothing. To keep its keys and any Secrets and go on, run these commands, which move it into {}, {again}:",
-        kept.display()
-    );
+    let mut text = match &kept {
+        Some(kept) => format!(
+            "{HEADER} To keep its keys and any Secrets and go on, run these commands, which move it into {}, {again}:",
+            super::inspect::shown(&kept.to_string_lossy())
+        ),
+        None => format!(
+            "{HEADER} The service manager still has its service. To go on, run these commands, {again}:"
+        ),
+    };
     for step in steps {
         text.push_str("\n  ");
         text.push_str(&step);
@@ -232,7 +483,7 @@ fn steps_text(
 }
 
 /// `path` as one shell word: as it is when it has only characters a shell leaves alone,
-/// else in single quotes.
+/// else in single quotes. Every path here is a fixed name under the root `up` was given.
 fn word(path: &Path) -> String {
     let text = path.display().to_string();
     if !text.is_empty()
@@ -248,46 +499,89 @@ fn word(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    //! The steps text for a scratch root: the order, the kept folder and the quoting.
+    //! The steps text for a scratch root: the order, the kept folder, the quoting, and every
+    //! case Astra r17 found where a command must not be printed.
+    use super::{Found, Rerun};
     use std::{
         fs,
-        os::unix::fs::{MetadataExt as _, PermissionsExt as _},
-        path::Path,
+        os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _},
+        path::{Path, PathBuf},
     };
+
+    /// No answer from the service manager (a scratch root is never asked).
+    const QUIET: (bool, bool, bool) = (false, false, false);
+
+    /// A scratch root, mode 0755 like `/`, whatever this process's umask.
+    fn scratch() -> PathBuf {
+        let root = std::env::temp_dir().join(format!("manual-{}", uuid::Uuid::new_v4().simple()));
+        fs::DirBuilder::new().mode(0o755).create(&root).unwrap();
+        root
+    }
+
+    /// Make `relative` and every folder above it under `root`, each mode 0755.
+    fn folders(root: &Path, relative: &str) {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(root.join(relative))
+            .unwrap();
+    }
+
+    /// This test's account, the owner a scratch root stands in for root with.
+    fn owner() -> u32 {
+        nix::unistd::geteuid().as_raw()
+    }
+
+    /// The text's commands, one per line after the first.
+    fn steps(text: &str) -> Vec<String> {
+        text.lines()
+            .skip(1)
+            .map(|line| line.trim().to_owned())
+            .collect()
+    }
+
+    /// The text names something and gives no command, under the other-software rule.
+    fn named_only(text: &str) {
+        super::super::inspect::assert_no_command(text);
+        assert!(
+            text.ends_with(super::super::inspect::OTHER_SOFTWARE),
+            "{text}"
+        );
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+    }
 
     /// A foreign unit, its link, a drop-in and an agent folder give one command each, in the
     /// module docs' order, with the service stopped first and the manager reloaded after.
     #[test]
     fn every_foreign_path_gets_one_command_in_order() {
-        let root = std::env::temp_dir().join(format!("manual-{}", uuid::Uuid::new_v4().simple()));
+        let root = scratch();
         for folder in [
             "etc/systemd/system/multi-user.target.wants",
             "etc/systemd/system/infraternal-agent.service.d",
             "var/lib/infraternal/agent",
             "var/lib/infraternal/server",
         ] {
-            fs::create_dir_all(root.join(folder)).unwrap();
+            folders(&root, folder);
         }
         fs::write(root.join(super::SERVICE_FILES[0]), "[Service]\n").unwrap();
         std::os::unix::fs::symlink("/elsewhere", root.join(super::SERVICE_FILES[1])).unwrap();
-        fs::set_permissions(
-            root.join("var/lib/infraternal"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-        let owner = nix::unistd::geteuid().as_raw();
         let none = super::journal::Snapshot::default();
         assert_eq!(
-            super::foreign_paths(&root, owner, &none).unwrap(),
-            [
-                super::SERVICE_FILES[0],
-                super::SERVICE_FILES[1],
-                "etc/systemd/system/infraternal-agent.service.d",
-                "var/lib/infraternal/agent",
-            ]
+            super::foreign_paths(&root, owner(), &none).unwrap(),
+            Found::Move(
+                [
+                    super::SERVICE_FILES[0],
+                    super::SERVICE_FILES[1],
+                    "etc/systemd/system/infraternal-agent.service.d",
+                    "var/lib/infraternal/agent",
+                ]
+                .map(str::to_owned)
+                .to_vec()
+            )
         );
-        let text = super::manual_steps(&root, owner, &none).unwrap().unwrap();
-        let steps: Vec<&str> = text.lines().skip(1).map(str::trim).collect();
+        let text = super::manual_steps(&root, owner(), &none, Rerun::Same)
+            .unwrap()
+            .unwrap();
         let kept = text
             .split_once("move it into ")
             .and_then(|(_, rest)| rest.split_once(", then"))
@@ -295,7 +589,7 @@ mod tests {
             .unwrap();
         let r = root.display();
         assert_eq!(
-            steps,
+            steps(&text),
             [
                 "sudo systemctl stop infraternal-agent.service".to_owned(),
                 format!("sudo mkdir -m 0700 {kept}"),
@@ -316,25 +610,39 @@ mod tests {
             ]
         );
         assert_eq!(kept, format!("{r}/var/lib/infraternal-kept-1"));
+        assert!(
+            text.contains("then run the same infraternal up command again:"),
+            "{text}"
+        );
         // One kept earlier is never in the way: the next number is used.
         fs::create_dir(root.join("var/lib/infraternal-kept-1")).unwrap();
-        let text = super::manual_steps(&root, owner, &none).unwrap().unwrap();
+        let text = super::manual_steps(&root, owner(), &none, Rerun::Same)
+            .unwrap()
+            .unwrap();
         assert!(
             text.contains(&format!("move it into {r}/var/lib/infraternal-kept-2,")),
+            "{text}"
+        );
+        // A join settle's recovery whose agent folder these move can only start over, so
+        // the text says so (Astra r17 P2-9).
+        let text = super::manual_steps(&root, owner(), &none, Rerun::StartOver)
+            .unwrap()
+            .unwrap();
+        assert!(
+            text.contains("then run the same infraternal up command again with --start-over:"),
             "{text}"
         );
         fs::remove_dir_all(&root).unwrap();
     }
 
     /// A `/usr/local/bin/infraternal` that isn't `up`'s own link moves into the kept folder;
-    /// `up`'s own link stays. When it is the running program, it is copied home first and the
-    /// rerun names the copy (orch on r13c).
+    /// `up`'s own link stays. When it is the running program, the first step is the install
+    /// command that saves a fresh copy, never a copy of that file (Astra r17 P1-1).
     #[test]
     fn a_command_on_the_path_up_didnt_link_moves_aside() {
-        let root = std::env::temp_dir().join(format!("manual-{}", uuid::Uuid::new_v4().simple()));
-        fs::create_dir_all(root.join("usr/local/bin")).unwrap();
+        let root = scratch();
+        folders(&root, "usr/local/bin");
         let local = root.join("usr/local/bin/infraternal");
-        let owner = nix::unistd::geteuid().as_raw();
         let none = super::journal::Snapshot::default();
         // up's own link and a server's published CLI (its image proven) are kept; any other
         // target, or a server image others could change, is named.
@@ -345,23 +653,24 @@ mod tests {
         ] {
             std::os::unix::fs::symlink(kept, &local).unwrap();
             assert_eq!(
-                super::manual_steps(&root, owner, &none).unwrap(),
+                super::manual_steps(&root, owner(), &none, Rerun::Same).unwrap(),
                 None,
                 "{kept}"
             );
             fs::remove_file(&local).unwrap();
         }
+        let moves_local = |root: &Path| {
+            matches!(
+                super::foreign_paths(root, owner(), &none).unwrap(),
+                Found::Move(paths) if paths.contains(&"usr/local/bin/infraternal".to_owned())
+            )
+        };
         for target in [
             "/usr/local/lib/infraternal/other",
             "usr/local/lib/infraternal/infraternal",
         ] {
             std::os::unix::fs::symlink(target, &local).unwrap();
-            assert!(
-                super::foreign_paths(&root, owner, &none)
-                    .unwrap()
-                    .contains(&"usr/local/bin/infraternal".to_owned()),
-                "{target}"
-            );
+            assert!(moves_local(&root), "{target}");
             fs::remove_file(&local).unwrap();
         }
         let image = root.join("usr/local/lib/infraternal/infraternal");
@@ -372,24 +681,17 @@ mod tests {
         ] {
             let before = fs::metadata(&path).unwrap().permissions().mode();
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-            assert!(
-                super::foreign_paths(&root, owner, &none)
-                    .unwrap()
-                    .contains(&"usr/local/bin/infraternal".to_owned()),
-                "{} at {mode:o}",
-                path.display()
-            );
+            assert!(moves_local(&root), "{} at {mode:o}", path.display());
             fs::set_permissions(&path, fs::Permissions::from_mode(before)).unwrap();
         }
         fs::remove_file(&local).unwrap();
         fs::write(&local, "#!/bin/sh\n").unwrap();
         let r = root.display();
-        let text = super::steps_text(&root, owner, &none, None)
+        let text = super::steps_text(&root, owner(), &none, Rerun::Same, None, QUIET)
             .unwrap()
             .unwrap();
-        let steps: Vec<&str> = text.lines().skip(1).map(str::trim).collect();
         assert_eq!(
-            steps,
+            steps(&text),
             [
                 format!("sudo mkdir -m 0700 {r}/var/lib/infraternal-kept-1"),
                 format!(
@@ -397,22 +699,56 @@ mod tests {
                 ),
             ]
         );
-        assert!(
-            text.contains("then run the same infraternal up command again:"),
-            "{text}"
-        );
         let metadata = fs::metadata(&local).unwrap();
-        let text = super::steps_text(&root, owner, &none, Some((metadata.dev(), metadata.ino())))
+        let running = Some((metadata.dev(), metadata.ino()));
+        let text = super::steps_text(&root, owner(), &none, Rerun::Same, running, QUIET)
             .unwrap()
             .unwrap();
-        let steps: Vec<&str> = text.lines().skip(1).map(str::trim).collect();
-        assert_eq!(
-            steps[0],
-            format!("cp {r}/usr/local/bin/infraternal ~/infraternal")
-        );
+        let steps = steps(&text);
+        assert_eq!(steps[0], super::super::super::FRESH_COPY_COMMAND);
         assert_eq!(steps.len(), 3);
+        assert!(!text.contains("cp "), "{text}");
         assert!(
-            text.contains("then run ~/infraternal with the same options:"),
+            text.contains(
+                "then run ~/infraternal, the fresh copy the first command saves, with the same options:"
+            ),
+            "{text}"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `up`'s own PATH link points into the data folder's `bin`: when `bin` moves, the link
+    /// moves with it, so no command is left pointing at nothing; and when the running program
+    /// is the one in `bin`, the fresh copy comes first (Astra r17 P2-5).
+    #[test]
+    fn the_path_link_moves_with_the_program_it_points_to() {
+        let root = scratch();
+        folders(&root, "usr/local/bin");
+        folders(&root, "var/lib/infraternal/bin");
+        let program = root.join("var/lib/infraternal/bin/infraternal");
+        fs::write(&program, "#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink(
+            super::super::super::SERVICE_BINARY,
+            root.join("usr/local/bin/infraternal"),
+        )
+        .unwrap();
+        let none = super::journal::Snapshot::default();
+        assert_eq!(
+            super::foreign_paths(&root, owner(), &none).unwrap(),
+            Found::Move(
+                ["usr/local/bin/infraternal", "var/lib/infraternal/bin"]
+                    .map(str::to_owned)
+                    .to_vec()
+            )
+        );
+        let metadata = fs::metadata(&program).unwrap();
+        let running = Some((metadata.dev(), metadata.ino()));
+        let text = super::steps_text(&root, owner(), &none, Rerun::StartOver, running, QUIET)
+            .unwrap()
+            .unwrap();
+        assert_eq!(steps(&text)[0], super::super::super::FRESH_COPY_COMMAND);
+        assert!(
+            text.contains("with the same options and --start-over:"),
             "{text}"
         );
         fs::remove_dir_all(&root).unwrap();
@@ -421,11 +757,13 @@ mod tests {
     /// Nothing foreign, nothing printed; a server's entries are never named.
     #[test]
     fn a_server_alone_needs_no_steps() {
-        let root = std::env::temp_dir().join(format!("manual-{}", uuid::Uuid::new_v4().simple()));
-        fs::create_dir_all(root.join("var/lib/infraternal/server")).unwrap();
-        let owner = nix::unistd::geteuid().as_raw();
+        let root = scratch();
+        folders(&root, "var/lib/infraternal/server");
         let none = super::journal::Snapshot::default();
-        assert_eq!(super::manual_steps(&root, owner, &none).unwrap(), None);
+        assert_eq!(
+            super::manual_steps(&root, owner(), &none, Rerun::Same).unwrap(),
+            None
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -440,54 +778,208 @@ mod tests {
         assert_eq!(super::word(Path::new("/tmp/it's")), r"'/tmp/it'\''s'");
     }
 
-    /// Names in the data folder go into commands the person runs with sudo, one per line
-    /// (orch on r13f). A space, a quote, `$` and a backtick are quoted into one shell word;
-    /// a line break, a carriage return or an escape character refuses instead, so no name
-    /// can start or hide a second command, and the refusal shows the name escaped.
+    /// A name in the data folder that no install makes is never put into a command, whatever
+    /// it is (Astra r17 P1-2): it is named, escaped, with no command, and nothing else in the
+    /// folder gets one either.
     #[test]
-    fn a_name_is_quoted_or_refused_never_split() {
-        let owner = nix::unistd::geteuid().as_raw();
-        let none = super::journal::Snapshot::default();
-        for (name, quoted) in [
-            ("a b", "'a b'"),
-            ("it's", r"'it'\''s'"),
-            ("$HOME", "'$HOME'"),
-            ("`id`", "'`id`'"),
-        ] {
-            let root =
-                std::env::temp_dir().join(format!("manual-{}", uuid::Uuid::new_v4().simple()));
-            let base = root.join("var/lib/infraternal");
-            fs::create_dir_all(&base).unwrap();
-            fs::write(base.join(name), "").unwrap();
-            let text = super::manual_steps(&root, owner, &none).unwrap().unwrap();
-            let line = text
-                .lines()
-                .find(|line| line.contains("sudo mv"))
-                .unwrap_or_else(|| panic!("{text}"));
-            // The whole path is one quoted word: the scratch folder's path is plain.
-            let expected = format!("'{}/{}", base.display(), &quoted[1..]);
-            assert_eq!(super::word(&base.join(name)), expected);
-            assert!(
-                line.contains(&format!("sudo mv {expected} ")),
-                "{name}: {line}"
-            );
-            fs::remove_dir_all(&root).unwrap();
-        }
-        for (name, escaped) in [
+    fn an_unknown_name_is_named_never_moved() {
+        for (name, shown) in [
+            ("a b", "a b"),
+            ("$HOME", "$HOME"),
+            ("`id`", "`id`"),
             ("x\nsudo id #", r"x\nsudo id #"),
             ("x\rsudo id #", r"x\rsudo id #"),
             ("x\u{1b}[2Ky", r"x\u{1b}[2Ky"),
         ] {
-            let root =
-                std::env::temp_dir().join(format!("manual-{}", uuid::Uuid::new_v4().simple()));
+            let root = scratch();
+            folders(&root, "var/lib/infraternal/agent");
             let base = root.join("var/lib/infraternal");
-            fs::create_dir_all(&base).unwrap();
             fs::write(base.join(name), "").unwrap();
-            let error = super::manual_steps(&root, owner, &none).unwrap_err();
-            let text = error.to_string();
-            assert!(text.contains(escaped), "{text}");
-            assert!(!text.chars().any(char::is_control), "{text:?}");
+            let none = super::journal::Snapshot::default();
+            let text = super::manual_steps(&root, owner(), &none, Rerun::Same)
+                .unwrap()
+                .unwrap();
+            assert!(text.contains(shown), "{name:?}: {text}");
+            assert!(
+                text.contains("which no infraternal install makes"),
+                "{text}"
+            );
+            named_only(&text);
             fs::remove_dir_all(&root).unwrap();
         }
+    }
+
+    /// The root and every folder on the way to a file a command would move must be a real
+    /// folder, root's, closed to other accounts' writes; otherwise the folder is named with
+    /// why, and no command is printed at all (Astra r17 P1-2). The data folder as a link to
+    /// another folder, a data folder others can write to, `/var/lib` open to the group, and a
+    /// unit folder that is a link each refuse that way.
+    #[test]
+    fn an_untrusted_folder_on_the_way_gets_no_command() {
+        let none = super::journal::Snapshot::default();
+        // The data folder is a link: its target's contents are never listed or moved.
+        let root = scratch();
+        folders(&root, "elsewhere/agent");
+        folders(&root, "var/lib");
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("var/lib/infraternal"))
+            .unwrap();
+        let text = super::manual_steps(&root, owner(), &none, Rerun::Same)
+            .unwrap()
+            .unwrap();
+        assert!(
+            text.contains(&format!("{}/var/lib/infraternal is a link", root.display())),
+            "{text}"
+        );
+        named_only(&text);
+        fs::remove_dir_all(&root).unwrap();
+        // The data folder, or a folder above it, open to other accounts' writes.
+        for (folder, mode) in [("var/lib/infraternal", 0o777), ("var/lib", 0o775)] {
+            let root = scratch();
+            folders(&root, "var/lib/infraternal/agent");
+            fs::set_permissions(root.join(folder), fs::Permissions::from_mode(mode)).unwrap();
+            let text = super::manual_steps(&root, owner(), &none, Rerun::Same)
+                .unwrap()
+                .unwrap();
+            assert!(
+                text.contains(&format!(
+                    "{}/{folder} can be changed by accounts other than root",
+                    root.display()
+                )),
+                "{text}"
+            );
+            named_only(&text);
+            fs::remove_dir_all(&root).unwrap();
+        }
+        // The unit's folder is a link.
+        let root = scratch();
+        folders(&root, "real/system");
+        folders(&root, "etc/systemd");
+        std::os::unix::fs::symlink(root.join("real/system"), root.join("etc/systemd/system"))
+            .unwrap();
+        fs::write(root.join(super::SERVICE_FILES[0]), "[Service]\n").unwrap();
+        let text = super::manual_steps(&root, owner(), &none, Rerun::Same)
+            .unwrap()
+            .unwrap();
+        assert!(
+            text.contains(&format!("{}/etc/systemd/system is a link", root.display())),
+            "{text}"
+        );
+        named_only(&text);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The drop-in folder for every `infraternal-` unit is a server's too, and the firewall
+    /// unit's may be a server's: each is named, never moved (Astra r17 P2-6). One drop-in
+    /// folder reached through `/lib` and `/usr/lib` on a merged `/usr` moves once.
+    #[test]
+    fn shared_drop_ins_are_named_and_one_folder_moves_once() {
+        let none = super::journal::Snapshot::default();
+        for name in super::SHARED_DROP_INS {
+            let root = scratch();
+            folders(&root, &format!("etc/systemd/system/{name}"));
+            let text = super::manual_steps(&root, owner(), &none, Rerun::Same)
+                .unwrap()
+                .unwrap();
+            assert!(text.contains(name), "{text}");
+            assert!(
+                text.contains("won't give a command that moves it"),
+                "{text}"
+            );
+            named_only(&text);
+            fs::remove_dir_all(&root).unwrap();
+        }
+        let root = scratch();
+        folders(&root, "usr/lib/systemd/system/infraternal-agent.service.d");
+        std::os::unix::fs::symlink("usr/lib", root.join("lib")).unwrap();
+        assert_eq!(
+            super::foreign_paths(&root, owner(), &none).unwrap(),
+            Found::Move(vec![
+                "usr/lib/systemd/system/infraternal-agent.service.d".to_owned()
+            ])
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The service manager's answer gives a step only for a unit with no file on disk
+    /// (Astra r17 P2-7): loaded from a file that is gone (reload), transient and running
+    /// (stop), or failed after its file went (reset). A unit with a file gets none.
+    #[test]
+    fn the_manager_gives_steps_only_for_a_unit_with_no_file() {
+        let unit = "/etc/systemd/system/infraternal-agent.service";
+        let answer = |load: &str, active: &str, fragment: &str| {
+            format!("LoadState={load}\nActiveState={active}\nFragmentPath={fragment}\n")
+        };
+        for (answer, exists, steps) in [
+            (
+                answer("loaded", "inactive", unit),
+                false,
+                (false, true, false),
+            ),
+            (answer("loaded", "active", unit), false, (true, true, false)),
+            (
+                answer("loaded", "inactive", unit),
+                true,
+                (false, false, false),
+            ),
+            (
+                answer("loaded", "active", unit),
+                true,
+                (false, false, false),
+            ),
+            (
+                answer(
+                    "loaded",
+                    "active",
+                    "/run/systemd/transient/infraternal-agent.service",
+                ),
+                true,
+                (true, false, false),
+            ),
+            (
+                answer(
+                    "loaded",
+                    "active",
+                    "/usr/lib/systemd/system/infraternal-agent.service",
+                ),
+                true,
+                (false, false, false),
+            ),
+            (
+                answer("not-found", "failed", ""),
+                false,
+                (false, false, true),
+            ),
+            (
+                answer("not-found", "inactive", ""),
+                false,
+                (false, false, false),
+            ),
+            (String::new(), false, (false, false, false)),
+        ] {
+            assert_eq!(
+                super::manager_steps(&answer, |_| exists),
+                steps,
+                "{answer} {exists}"
+            );
+        }
+        // With nothing left to move, the steps are the manager's alone, and say so.
+        let root = scratch();
+        let none = super::journal::Snapshot::default();
+        let text = super::steps_text(&root, owner(), &none, Rerun::Same, None, (true, true, true))
+            .unwrap()
+            .unwrap();
+        assert!(
+            text.contains("The service manager still has its service."),
+            "{text}"
+        );
+        assert_eq!(
+            steps(&text),
+            [
+                "sudo systemctl stop infraternal-agent.service",
+                "sudo systemctl daemon-reload",
+                "sudo systemctl reset-failed infraternal-agent.service",
+            ]
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 }

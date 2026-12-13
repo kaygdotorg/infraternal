@@ -107,17 +107,34 @@ pub(super) fn has_install_records(root: &Path) -> io::Result<bool> {
 #[cfg(test)]
 pub(super) fn manual_steps_now(root: &Path, owner: u32) -> io::Result<Option<String>> {
     let recovery = journal::inspect(root, owner)?;
-    manual::manual_steps(root, owner, &recovery)
+    manual::manual_steps(root, owner, &recovery, manual::Rerun::Same)
+}
+
+/// [`manual_steps_now`] as a join settle's recovery prints them when only `--start-over` can
+/// go on once they are done (Astra r17 P2-9).
+///
+/// # Errors
+/// As [`manual_steps_now`].
+#[cfg(test)]
+pub(super) fn settle_steps_now(root: &Path, owner: u32) -> io::Result<Option<String>> {
+    let recovery = journal::inspect(root, owner)?;
+    manual::manual_steps(root, owner, &recovery, manual::Rerun::StartOver)
 }
 
 /// Print the commands for an install `up` didn't make ([`RecoveryHold::manual_steps`]) to
-/// standard error, where the person reads them. Whether there was anything to print. Only a
-/// join settle's recovery prints them, and it holds the journal's lock while it does.
+/// standard error, where the person reads them, `rerun` saying how to run `up` after. Whether
+/// there was anything to print. Only a join settle's recovery prints them, and it holds the
+/// journal's lock while it does.
 ///
 /// # Errors
 /// A path can't be read.
-pub(super) fn print_manual_steps(hold: &RecoveryHold, root: &Path, owner: u32) -> io::Result<bool> {
-    Ok(match hold.manual_steps(root, owner)? {
+pub(super) fn print_manual_steps(
+    hold: &RecoveryHold,
+    root: &Path,
+    owner: u32,
+    rerun: manual::Rerun,
+) -> io::Result<bool> {
+    Ok(match hold.manual_steps(root, owner, rerun)? {
         Some(text) => {
             eprintln!("infraternal up: {text}");
             true
@@ -170,8 +187,13 @@ impl RecoveryHold {
     ///
     /// # Errors
     /// A path can't be read.
-    pub(super) fn manual_steps(&self, root: &Path, owner: u32) -> io::Result<Option<String>> {
-        manual::manual_steps(root, owner, &self.recovery)
+    pub(super) fn manual_steps(
+        &self,
+        root: &Path,
+        owner: u32,
+        rerun: manual::Rerun,
+    ) -> io::Result<Option<String>> {
+        manual::manual_steps(root, owner, &self.recovery, rerun)
     }
 }
 
@@ -479,7 +501,7 @@ fn check_preflight(
     validate_recovery(root, recovery)?;
     // An install `up` didn't make stops everything here, with the exact commands that move
     // it aside (D545), before any check that would refuse a part of it with a vaguer text.
-    if let Some(text) = manual::manual_steps(root, owner, recovery)? {
+    if let Some(text) = manual::manual_steps(root, owner, recovery, manual::Rerun::Same)? {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, text));
     }
     // The early user check cannot read other users' executable descriptors. Only

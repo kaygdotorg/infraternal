@@ -506,7 +506,7 @@ fn unresolved(unit: &OsStr) -> io::Error {
 }
 
 /// Read a manager property with locale-stable formatting and no inherited terminal input.
-fn manager(systemctl: &Path, arguments: &[&OsStr]) -> io::Result<String> {
+pub(in crate::up) fn manager(systemctl: &Path, arguments: &[&OsStr]) -> io::Result<String> {
     let output = Command::new(systemctl)
         .args(arguments)
         .env_clear()
@@ -777,7 +777,7 @@ const EXEC_PROPERTIES: &[(&str, &str)] = &[
 ];
 
 /// Read one systemd display property without interpreting any unit-file text.
-fn property<'a>(output: &'a str, name: &str) -> Option<&'a str> {
+pub(in crate::up) fn property<'a>(output: &'a str, name: &str) -> Option<&'a str> {
     output.lines().find_map(|line| line.strip_prefix(name))
 }
 

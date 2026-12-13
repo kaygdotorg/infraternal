@@ -14,8 +14,8 @@
 //! The server's join-link routes are reached through [`HttpLinkServer`]. Its words for the
 //! person say "device", never "host" (D469).
 
+use super::install::manual::Rerun;
 use std::io::{self, Read};
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -29,6 +29,7 @@ use infraternal_sign_in::join_link::{
 use url::Url;
 use zeroize::Zeroizing;
 
+use super::install::manual::Rerun;
 use super::{Failure, JoinRefusalReason, LinkFlags, Machine, SERVICE_DATA};
 use crate::up_link_helper::{
     self as pipe, InstallState, JOIN_DATA, Recovered, SETTLING, Served, Started, recover, serve,
@@ -430,7 +431,15 @@ pub(super) fn recover_settle(
                 Ok(Recovered::Orphaned) => Recovered::StartOver,
                 Ok(recovered) => recovered,
                 Err(error) if pipe::foreign_agent_folder(&error) => {
-                    print_manual_steps(machine, &hold)?;
+                    // Once the commands move the foreign folder, this join's settle marker is
+                    // all that is left, which only `--start-over` goes on from (Astra r17
+                    // P2-9).
+                    let rerun = if start_over {
+                        Rerun::Same
+                    } else {
+                        Rerun::StartOver
+                    };
+                    print_manual_steps(machine, &hold, rerun)?;
                     return Err(Failure::Link(
                         crate::up_link::LinkRefusal::ForeignAgentFolder,
                     ));
@@ -485,7 +494,8 @@ fn set_aside(
         Ok(None) => Ok(()),
         Err(Refused::Running) => Err(Failure::Link(LinkRefusal::AgentRunning)),
         Err(Refused::Installed) => {
-            print_manual_steps(machine, hold)?;
+            // A set aside runs only with `--start-over`, so the same command has it.
+            print_manual_steps(machine, hold, Rerun::Same)?;
             Err(Failure::Link(LinkRefusal::AgentInstalled))
         }
         Err(Refused::UnknownUnit(path)) => {
@@ -494,14 +504,14 @@ fn set_aside(
                 "infraternal up: {} wasn't written by infraternal up.",
                 path.display()
             );
-            print_manual_steps(machine, hold)?;
+            print_manual_steps(machine, hold, Rerun::Same)?;
             Err(Failure::Link(LinkRefusal::UnknownAgentUnit))
         }
         Err(Refused::Conflict(error)) => {
             // Its own text; "resolve the conflict shown above" follows it, as for a fresh
             // install refused for the same thing (Astra #901 r16 P2-6).
             eprintln!("infraternal up: {error}");
-            print_manual_steps(machine, hold)?;
+            print_manual_steps(machine, hold, Rerun::Same)?;
             Err(Failure::InstallConflict)
         }
         Err(Refused::Failed(error)) => {
@@ -521,8 +531,9 @@ fn set_aside(
 fn print_manual_steps(
     machine: &Machine,
     hold: &super::install::RecoveryHold,
+    rerun: Rerun,
 ) -> Result<(), Failure> {
-    super::install::print_manual_steps(hold, &machine.root, machine.owner)
+    super::install::print_manual_steps(hold, &machine.root, machine.owner, rerun)
         .map(|_| ())
         .map_err(|error| {
             eprintln!("infraternal up: {error}");

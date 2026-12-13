@@ -533,6 +533,11 @@ fn follow_manual_steps(root: &Path) {
     let text = super::install::manual_steps_now(root, nix::unistd::geteuid().as_raw())
         .unwrap()
         .unwrap();
+    follow_steps(root, &text);
+}
+
+/// Run the commands in `text` as [`follow_manual_steps`] does.
+fn follow_steps(root: &Path, text: &str) {
     let systemctl = format!("{} ", root.join("tools/systemctl").display());
     let mut ran = 0;
     for step in text.lines().skip(1) {
@@ -620,7 +625,16 @@ fn a_foreign_agent_folder_is_never_moved_by_up() {
         );
     }
     assert_eq!(foreign.text().1, super::MANUAL_STEPS_NEXT);
-    follow_manual_steps(&machine.0);
+    // Printed by the settle's recovery without --start-over, the commands say to rerun with
+    // it: once they move the folder, the settle marker is all that is left (Astra r17 P2-9).
+    let text = super::install::settle_steps_now(&machine.0, nix::unistd::geteuid().as_raw())
+        .unwrap()
+        .unwrap();
+    assert!(
+        text.contains("then run the same infraternal up command again with --start-over:"),
+        "{text}"
+    );
+    follow_steps(&machine.0, &text);
     assert!(!agent.exists());
     let kept = kept_folder(&machine.0);
     assert!(root_only(&kept));
@@ -628,6 +642,19 @@ fn a_foreign_agent_folder_is_never_moved_by_up() {
         kept.join("var/lib/infraternal/agent/node-identity")
             .exists()
     );
+    // The retry, through `up` itself: without --start-over it is the start-over refusal
+    // (why the text says it), and with it, as printed, `up` goes on past the preflight.
+    assert_eq!(
+        up_with_flags(&listener, &server, super::LinkFlags::default()),
+        Err(Failure::Link(crate::up_link::LinkRefusal::StartOver))
+    );
+    TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
+    assert_eq!(
+        up_with_flags(&listener, &server, starting_over()),
+        Err(Failure::Unreachable),
+        "the retry as printed was refused"
+    );
+    TEST_SERVER_CHECK.set(None);
 }
 
 /// JU5 on r10, D545: what another install left with no settle marker and no install journal,
