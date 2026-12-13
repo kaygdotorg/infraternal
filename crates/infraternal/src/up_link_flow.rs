@@ -518,7 +518,7 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
                 return Err(tell(&mut output, Failure::Unreachable));
             }
             let holder = match pipe::fresh_holder_locked(
-                &rooted(&machine.root, JOIN_DATA),
+                &pending_join(machine),
                 name,
                 start_over,
                 &lock,
@@ -901,6 +901,20 @@ fn join_lock_root(machine: &Machine) -> std::path::PathBuf {
 #[cfg(target_os = "macos")]
 fn join_lock_root(_machine: &Machine) -> std::path::PathBuf {
     crate::up_link_helper::mac_join_lock_root()
+}
+
+/// The pending join's folder ([`JOIN_DATA`]) under the namespace root (`machine.root`, a
+/// scratch root in tests), as recovery, the settle and the uninstall name it (#801 L1 r21).
+#[cfg(target_os = "linux")]
+fn pending_join(machine: &Machine) -> std::path::PathBuf {
+    rooted(&machine.root, JOIN_DATA)
+}
+
+/// [`pending_join`] on a Mac (#876): a Mac has no scratch root, so the pending join is the
+/// fixed [`JOIN_DATA`] beside the agent's base, the one `recover_mac_join` reads.
+#[cfg(target_os = "macos")]
+fn pending_join(_machine: &Machine) -> std::path::PathBuf {
+    Path::new(JOIN_DATA).to_owned()
 }
 
 /// `up`'s settle check, as root: reconcile a marked root ([`recover_settle`]) and say whether
