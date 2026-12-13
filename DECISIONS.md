@@ -8534,3 +8534,17 @@ access (#341 B19).
        browser tab's access on or off. The setting lives in the signed
        device list, so each device enforces it and the server cannot
        flip it.
+
+534. **The join-link approver grows the tab's signer module (owner,
+     2026-12-13, #801 L1, D533):** asked where the join-link approval
+     code lives, kayg agreed with the recommendation to keep it in the
+     signer module.
+     - The approval (`TabSigner.answer_join`, which checks the signed
+       checkpoint itself) stays in the signer module that loads only
+       when the tab signs as an admin. Measured: +171,790 B raw,
+       +43,899 B gzip, +33,834 B brotli (454 to 625 KB raw).
+     - The signer's size row is set to the build-std measurement plus
+       5%: about 190.5 KB gzip and 134.2 KB brotli.
+     - **Rejected:** folding it into the browser peer, which every tab
+       loads (+6 to 7 KB gzip on the everyday path); a server-supplied
+       digest instead of checking the checkpoint (it trusts the server).
