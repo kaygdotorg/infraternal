@@ -128,6 +128,8 @@ pub(crate) enum Answer {
     ProposeWithAnchorTag,
     /// The anchor alone, for a record that is already live.
     Anchor,
+    /// The anchor alone, tagged under another request's secret (a forged anchor).
+    AnchorWrongSecret,
     /// A correctly tagged proposal whose record is some other host's offer: only the key
     /// holder's own offer check catches it.
     ProposeOtherHost,
@@ -247,12 +249,17 @@ impl Fixture {
                     genesis_digest: B64.encode(genesis.0),
                 }
             }
-            Answer::Anchor => {
+            Answer::Anchor | Answer::AnchorWrongSecret => {
                 self.proposal = None;
+                let other = JoinSecret::random().unwrap();
                 LinkWait::Anchor {
                     seq,
                     tag_anchor: B64.encode(join_link::tag_anchor(
-                        &self.secret,
+                        if matches!(answer, Answer::AnchorWrongSecret) {
+                            &other
+                        } else {
+                            &self.secret
+                        },
                         &self.offer.digest(),
                         &pin,
                         &genesis,
@@ -576,6 +583,31 @@ async fn an_anchor_answer_pins_only_a_live_record() {
         vec![Note::Refused(
             "this device is no longer in the approver's device list".to_owned()
         )]
+    );
+}
+
+/// An anchor answer tagged under another request's secret is ignored before the key holder
+/// sees it, even for a host whose record is live: a forged anchor never pins. (A failed
+/// proposal tag is caught twice, by the tag and by the answer's kind; an anchor has only its
+/// tag.)
+#[tokio::test]
+async fn an_anchor_answer_whose_tag_fails_never_pins() {
+    let mut first = Run::new(Deployment::new(), vec![Answer::Propose]);
+    first.wait().await.0.unwrap();
+    let joiner = Joiner {
+        secret: first.holder.secret,
+        offer: first.offer,
+    };
+    let mut again = Run::for_joiner(
+        first.fixture.deployment,
+        joiner,
+        vec![Answer::AnchorWrongSecret],
+    );
+    let (outcome, notes) = again.wait().await;
+    assert!(matches!(outcome, Err(LinkEnd::Ended)), "{outcome:?}");
+    assert_eq!(
+        notes,
+        vec![Note::Refused("the anchor tag does not check".to_owned())]
     );
 }
 
