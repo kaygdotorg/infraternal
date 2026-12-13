@@ -941,3 +941,70 @@ fn removing_your_own_account_moves_nothing() {
         own
     );
 }
+
+// ---------------------------------------------------------------------------
+// Only the owning account re-keys an admin's devices (optional, for kayg)
+
+/// A device owned by an account with a live admin key is added and re-keyed
+/// only by an admin of that account. Another admin may still remove it.
+#[test]
+fn only_the_owning_admin_adds_or_rekeys_an_admins_device() {
+    let fx = Fixture::new();
+    let mut verifier = fx.verifier();
+    let yara_account = AccountId::random().unwrap();
+    let yara = LocalAdminKey::generate(yara_account).unwrap();
+    let op = Operation::AddAdmin(yara.record());
+    let statement = possession_statement(&fx.deployment, &op).unwrap();
+    let proof =
+        infraternal_roster::AdminSigner::sign(&yara, contexts::ADMIN_POSSESSION, &statement.0)
+            .unwrap();
+    let change = order(
+        propose(&verifier.view(), op, &fx.admin, Some(proof)).unwrap(),
+        &fx.keeper,
+    );
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+
+    // The fixture's admin cannot add a device to Yara's account; Yara can.
+    let (mut device, secret) = machine(vec![]);
+    device.owner = yara_account;
+    let add = Operation::AddMachine(device.clone());
+    let add_proof = prove_possession(&fx.deployment, &add, &secret).unwrap();
+    assert!(matches!(
+        propose(
+            &verifier.view(),
+            add.clone(),
+            &fx.admin,
+            Some(add_proof.clone())
+        ),
+        Err(RosterError::Refused(_))
+    ));
+    let change = order(
+        propose(&verifier.view(), add, &yara, Some(add_proof)).unwrap(),
+        &fx.keeper,
+    );
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+
+    // Each admin re-keys only their own account's devices.
+    let own = admin_adds_device(&fx, &mut verifier, fx.admin.record().account_id);
+    for (target, stranger, owner) in [(&device, &fx.admin, &yara), (&own, &yara, &fx.admin)] {
+        let (fresh, secret) = machine(vec![]);
+        let op = Operation::ReplaceMachineKey(MachineKeyReplacement {
+            installation_id: target.installation_id,
+            identity_key: fresh.identity_key,
+            wireguard_key: fresh.wireguard_key,
+        });
+        let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+        assert!(matches!(
+            propose(&verifier.view(), op.clone(), stranger, Some(proof.clone())),
+            Err(RosterError::Refused(_))
+        ));
+        let change = order(
+            propose(&verifier.view(), op, owner, Some(proof)).unwrap(),
+            &fx.keeper,
+        );
+        assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+    }
+
+    // Removal stays open to any admin.
+    admin_removes(&fx, &mut verifier, device.installation_id);
+}

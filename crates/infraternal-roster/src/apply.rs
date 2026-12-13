@@ -229,6 +229,13 @@ fn check_header_and_approver<'d>(
 /// - **No admin key on another account that is a person's or owns devices.**
 ///   An admin key on that account would pass the own-account exemption above.
 ///
+/// The same holds between admins: a device whose owner account holds a live
+/// admin key is added or re-keyed only by an admin of that account. Without
+/// this, any admin could swap the key of a device another admin owns, a
+/// removed person's kept devices included (D531). Optional rule, a question
+/// for kayg under D524: it also stops admins re-keying each other's devices,
+/// the owner's genesis hosts included.
+///
 /// These rules only refuse, so the roster format and the genesis bytes stay
 /// as they are. Telling a re-added person apart from the one removed
 /// (incarnation) comes with access grants (#951 A6), which change the format
@@ -278,6 +285,11 @@ fn check_admin_scope(
     if owner != *admin_account && state.person(&owner).is_some() {
         return Err(RosterError::Refused(
             "an admin never adds or re-keys a person's own device; the person approves it",
+        ));
+    }
+    if owner != *admin_account && state.admins().any(|admin| admin.account_id == owner) {
+        return Err(RosterError::Refused(
+            "an admin never adds or re-keys another admin's device; that admin approves it",
         ));
     }
     Ok(())
