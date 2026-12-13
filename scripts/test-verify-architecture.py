@@ -75,6 +75,42 @@ def verify_resolves_cargo():
     print("verify resolves Cargo on PATH despite an inherited adapter override PASS")
 
 
+def verify_rows_start_with_clean_shell_options():
+    """A caller's exported SHELLOPTS never reaches the rows (#960).
+
+    Job launchers ran `set -eo pipefail; export SHELLOPTS` before the gate. Every bash below then
+    started with errexit (and nounset, from verify's own `set -u`), and the hold-cap, pin-check,
+    test-pool and browser-reporter rows failed on every run that used such a launcher. The row
+    here is a stand-in that records the options a child bash starts with.
+    """
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        scripts = root / "scripts"
+        (scripts / "verify.d").mkdir(parents=True)
+        shutil.copy2(ROOT / "scripts/verify", scripts)
+        # The gate's exit reaper runs for real, so the stand-in proves nothing leaks either.
+        shutil.copy2(ROOT / "scripts/verify.d/reap-run.py", scripts / "verify.d")
+        setup = scripts / "auth-toolchain"
+        setup.write_text("#!/bin/sh\nexit 0\n")
+        setup.chmod(0o700)
+        for file in ("rust.sh", "ts.sh"):
+            (scripts / "verify.d" / file).touch()
+        (scripts / "verify.d/quick.sh").write_text(
+            "verify_quick() { bash -c 'printf \"child-options=%s\\n\" \"$-\"; env | grep \"^SHELLOPTS=\" || true'; }\n"
+        )
+        result = subprocess.run(
+            [str(scripts / "verify"), "quick"], cwd=root, capture_output=True, text=True,
+            env=dict(os.environ, SHELLOPTS="errexit:pipefail", BASHOPTS="nullglob",
+                     CARGO_TARGET_DIR=str(root / "target")),
+        )
+        assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+        options = re.search(r"child-options=(\S*)", result.stdout)
+        assert options, result.stdout + result.stderr
+        assert not set("eu") & set(options[1]), (options[1], result.stdout)
+        assert "SHELLOPTS=" not in result.stdout, result.stdout
+    print("verify rows start without the caller's exported shell options PASS")
+
+
 def cargo_target_dispatch():
     """Use the explicit path, caller path and gate default in order of precedence."""
     cargo = ROOT / "scripts/verify.d/bin/cargo"
@@ -148,6 +184,7 @@ def cargo_preserves_runner():
 def main():
     """Exercise dispatch without compiling or executing foreign artifacts."""
     verify_resolves_cargo()
+    verify_rows_start_with_clean_shell_options()
     cargo_target_dispatch()
     cargo_preserves_runner()
     test_row_pool()
@@ -572,6 +609,8 @@ def test_row_pool():
             cwd=ROOT, capture_output=True, text=True, env=env, timeout=120,
         )
         assert result.returncode == 124, result.stdout + result.stderr
+        # Check for the section first, so a run without it shows the output it did print (#960).
+        assert "Slow tests with no result:" in result.stdout, result.stdout + result.stderr
         unfinished = result.stdout.split("Slow tests with no result:", 1)[1]
         assert "s::stuck" in unfinished and "s::done" not in unfinished, result.stdout
         assert "stopped by the test row's hang bound" in result.stdout, result.stdout

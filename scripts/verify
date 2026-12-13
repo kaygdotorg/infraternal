@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # Dispatch repository verification modes and report which gate is not ready yet.
 set -euo pipefail
+# Every row's scripts choose their own shell options. A caller that exports SHELLOPTS (for
+# example `set -eo pipefail; export SHELLOPTS` in a job launcher) would force errexit on every
+# bash below us, and because the variable is exported, the `set -euo` above would pass nounset on
+# too. Scripts that rely on a failing command not ending them then die early: hold-cap.sh exits 2
+# right after its cap fires, check-pins.sh exits 127 on a missing binary, the test pool never
+# prints its summary (#960). So the gate stops exporting both option lists. Our own shell keeps
+# the options it set; children start clean.
+export -n SHELLOPTS BASHOPTS
 
 # Ghostty VT and vendored C share the one checksum-pinned Zig [94][213].
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
