@@ -1629,7 +1629,10 @@ async fn an_answer_nobody_may_send_costs_no_keeper_work() {
 
 /// When the checkpoint at a host's answer was let go because the roster moved on past it,
 /// the host is told to keep waiting (409, `LinkStale`), not that its request is over (401), and
-/// the approver sees the answer go stale so it can sign again.
+/// the approver sees the answer go stale so it can sign again. That answer keeps its own
+/// outcome: once the re-signed answer commits, a late proof for the evicted one reads `stale`,
+/// never the other answer's commit, and a number never sent is refused (Astra slice c r4 P2
+/// #3).
 #[tokio::test]
 async fn an_evicted_checkpoint_makes_the_answer_stale_not_the_request_over() {
     let (mut f, mut approver) = keeper_fixture().await;
@@ -1638,6 +1641,8 @@ async fn an_evicted_checkpoint_makes_the_answer_stale_not_the_request_over() {
     tap(&mut f, &code).await.unwrap();
     let answer = add_answer(&approver, &host, &code);
     let pin = answer.pin.clone();
+    // The host's proof for the first answer, made now and sent only after the second commits.
+    let late = subject_sig(&host, &approver);
     f.auth.link_propose(&f.session, answer, NOW).await.unwrap();
     // Newer heads, each given an answer, push the old checkpoint out of the cache.
     for n in 0..crate::auth::join_link::CHECKPOINT_CACHE {
@@ -1673,6 +1678,21 @@ async fn an_evicted_checkpoint_makes_the_answer_stale_not_the_request_over() {
         f.auth.link_wait(&poll, 1, NOW, None).await.unwrap(),
         LinkWait::Proposal { seq: 2, .. }
     ));
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 2, &subject_sig(&host, &approver), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Committed
+    );
+    assert_eq!(
+        f.auth.link_subject(&poll, 1, &late, NOW).await.unwrap(),
+        LinkSubjectReply::Stale
+    );
+    assert_eq!(
+        f.auth.link_subject(&poll, 3, &late, NOW).await.unwrap(),
+        LinkSubjectReply::Refused
+    );
 }
 
 /// A long poll that outlives its request answers as the request is when the wait ends: a

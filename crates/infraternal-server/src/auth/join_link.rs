@@ -504,14 +504,25 @@ fn subject_reply(stage: &Stage) -> LinkSubjectReply {
 }
 
 /// What a host's proof for the answer numbered `seq` reads once that answer is no longer
-/// waiting for it: the keeper's outcome for that answer when one was recorded (each answer
-/// keeps its own after re-signs), else what the relay's stage says.
+/// waiting for it: the outcome recorded for that answer (each answer keeps its own after
+/// re-signs), else, for the relay's current answer, what its stage says. Every answer that was
+/// decided has its outcome recorded, by the keeper or by its checkpoint going stale. So a
+/// number with none that isn't the current answer was never sent, or its outcome has gone: it
+/// is refused, and never reads another answer's commit (Astra slice c r4 P2 #3). A commit is
+/// only ever read from its own record: a committed relay holds no current answer.
 fn reply_for(relay: &Relay, seq: u32) -> LinkSubjectReply {
-    relay
-        .outcomes
-        .iter()
-        .find(|(ordered, _)| *ordered == seq)
-        .map_or_else(|| subject_reply(&relay.stage), |(_, reply)| *reply)
+    if let Some((_, reply)) = relay.outcomes.iter().find(|(ordered, _)| *ordered == seq) {
+        return *reply;
+    }
+    if relay
+        .answer
+        .as_ref()
+        .is_some_and(|(current, _)| *current == seq)
+    {
+        subject_reply(&relay.stage)
+    } else {
+        LinkSubjectReply::Refused
+    }
 }
 
 /// Most answers one request has: the first plus [`MAX_RESIGNS`] re-signs. Bounds
@@ -1003,16 +1014,22 @@ impl Auth {
         let mut relays = self.link_relays.lock().await;
         let relay = relays.0.get_mut(&code_hash).ok_or(Error::Denied)?;
         // Only the answer that is still current goes stale; one replaced meanwhile is left as
-        // it is, and the host reads the newer one from `link-wait`.
-        if is_current(relay) {
-            match relay.stage {
-                Stage::WaitingHost if relay.sent <= MAX_RESIGNS => relay.stage = Stage::Stale,
-                Stage::WaitingHost => {
-                    relay.answer = None;
-                    relay.stage = Stage::Ended("roster_kept_changing");
-                }
-                _ => {}
-            }
+        // it is, and the host reads the newer one from `link-wait`. The answer's outcome is
+        // recorded as the keeper's would be, so a proof for it that comes after a re-sign
+        // committed reads `stale`, never that commit ([`reply_for`]).
+        if is_current(relay)
+            && let (Stage::WaitingHost, Some((seq, _))) = (&relay.stage, &relay.answer)
+        {
+            let seq = *seq;
+            let reply = if relay.sent <= MAX_RESIGNS {
+                relay.stage = Stage::Stale;
+                LinkSubjectReply::Stale
+            } else {
+                relay.answer = None;
+                relay.stage = Stage::Ended("roster_kept_changing");
+                LinkSubjectReply::Refused
+            };
+            record_outcome(relay, seq, reply);
         }
         let poll_hash = relay.poll_hash.clone();
         drop(relays);
