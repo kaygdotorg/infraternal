@@ -58,8 +58,9 @@ mod move_to_system;
 ))]
 mod output;
 /// Whether `up` runs in a terminal the infraternal agent relays, also under sudo's scrubbed
-/// environment (#801 L1, #901 review r5 P1-1).
-#[cfg(all(machine_up, any(target_os = "linux", target_os = "macos")))]
+/// environment (#801 L1, #901 review r5 P1-1). Only Linux link mode asks yet; on macOS the
+/// module builds for its tests until the Mac link flow (#876) calls it.
+#[cfg(all(machine_up, any(target_os = "linux", all(target_os = "macos", test))))]
 mod relayed_session;
 #[cfg(feature = "remote")]
 mod remote;
