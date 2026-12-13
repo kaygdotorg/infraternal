@@ -109,8 +109,12 @@ pub(crate) fn registry_at(
 /// anchor through the join link, #801 L1, #994), or when its verified roster lists the key for
 /// a live host. Each check is one map lookup on the view published last (no signature check,
 /// no lock held across the node's apply), and roster publications also remove any installed
-/// peers that have lost admission.
-#[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
+/// peers that have lost admission. Linux and macOS hosts use this one gate (#876, D531).
+#[cfg(all(
+    feature = "remote",
+    feature = "mesh",
+    any(target_os = "linux", target_os = "macos")
+))]
 fn roster_peer_gate() -> infraternal_plugin_mesh::peer_gate::PeerGate {
     infraternal_plugin_mesh::peer_gate::PeerGate::new(crate::host_roster::admits_peer)
 }
@@ -146,8 +150,12 @@ fn protect_mesh_roles(
 
 /// Whether a mesh node in `mode` checks peers against this host's verified roster. Every host
 /// does: other hosts, and the server's own host, which keeps a roster of its own (U5, #801,
-/// D436).
-#[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
+/// D436). A Mac is always a remote host, so it always gates (#876).
+#[cfg(all(
+    feature = "remote",
+    feature = "mesh",
+    any(target_os = "linux", target_os = "macos")
+))]
 const fn gates_peers(mode: ExecutionMode) -> bool {
     matches!(mode, ExecutionMode::Remote | ExecutionMode::Embedded)
 }
@@ -341,6 +349,8 @@ pub(crate) fn registry_at_with_mesh_state(
             installation,
             #[cfg(feature = "remote")]
             network_changes,
+            #[cfg(feature = "remote")]
+            darwin_peer_gate(mode),
         )?))?;
     } else {
         match infraternal_plugin_mesh::macos_helper::registration_for_current_user() {
@@ -359,6 +369,8 @@ pub(crate) fn registry_at_with_mesh_state(
                     installation,
                     #[cfg(feature = "remote")]
                     network_changes,
+                    #[cfg(feature = "remote")]
+                    darwin_peer_gate(mode),
                 )?))?;
             }
             // A helper is installed but its registration cannot be checked: say so, instead
@@ -387,9 +399,22 @@ pub(crate) fn registry_at_with_mesh_state(
     Ok(registry)
 }
 
+/// The roster peer gate a Mac mesh node in `mode` gets: the host roster's, for every mode that
+/// gates peers ([`gates_peers`]), so for every Mac (#876, D531).
+#[cfg(all(feature = "remote", feature = "mesh", target_os = "macos"))]
+fn darwin_peer_gate(mode: ExecutionMode) -> Option<infraternal_plugin_mesh::peer_gate::PeerGate> {
+    gates_peers(mode).then(roster_peer_gate)
+}
+
 /// The Darwin Mesh node, restored before registration so its utun is back
 /// before the coordinator is dialed. The proxy's firewall ingress hook is
 /// Linux-only (nftables), so it is not connected here.
+///
+/// With `peer_gate` (every remote Mac, #876, D531) the node accepts only the peers this host's
+/// verified roster lists, exactly as a Linux host does: the saved peers are filtered before the
+/// utun comes back, each chunk and complete revision is filtered, and each roster publication
+/// removes installed peers that lost admission. A Mac with no anchor admits every peer until hosts
+/// can take an anchor through the join link, like a Linux host (#801 L1, #994, D532).
 #[cfg(all(feature = "mesh", target_os = "macos"))]
 fn darwin_mesh_plugin(
     state: Option<&std::path::Path>,
@@ -397,6 +422,7 @@ fn darwin_mesh_plugin(
     #[cfg(feature = "remote")] network_changes: Option<
         &infraternal_plugin_api::network_change::NetworkChanges,
     >,
+    #[cfg(feature = "remote")] peer_gate: Option<infraternal_plugin_mesh::peer_gate::PeerGate>,
 ) -> Result<infraternal_plugin_mesh::node_actions::MeshNodePlugin, PluginError> {
     #[cfg(feature = "remote")]
     if let Some(changes) = network_changes {
@@ -408,10 +434,29 @@ fn darwin_mesh_plugin(
         infraternal_plugin_mesh::node_actions::load_protected_dns_relay_hosts(state);
     }
     infraternal_plugin_api::startup::mark(infraternal_plugin_api::startup::Step::MeshRestore);
+    // This host's genesis record names the key in this folder (U5); see host_roster.
+    #[cfg(feature = "remote")]
+    if let Some(state) = state
+        && !crate::host_roster::set_mesh_folder(state.to_owned())
+    {
+        infraternal_plugin_api::log_line!(
+            "Infraternal Mesh node state folder differs from the one the host roster names"
+        );
+    }
     let node = state
         .map_or_else(
             || Ok(infraternal_plugin_mesh::node::Node::default()),
-            |state| infraternal_plugin_mesh::node::Node::restore(state, enrolment),
+            |state| {
+                #[cfg(feature = "remote")]
+                if let Some(gate) = &peer_gate {
+                    return infraternal_plugin_mesh::node::Node::restore_with_peer_gate(
+                        state,
+                        enrolment,
+                        gate.clone(),
+                    );
+                }
+                infraternal_plugin_mesh::node::Node::restore(state, enrolment)
+            },
         )
         .map_err(|error| {
             infraternal_plugin_api::log_line!(
@@ -427,7 +472,7 @@ fn darwin_mesh_plugin(
     );
     #[cfg(not(feature = "remote"))]
     let network_changes = None;
-    Ok(if let Some(state) = state {
+    let plugin = if let Some(state) = state {
         infraternal_plugin_mesh::node_actions::MeshNodePlugin::from_node_at(
             node,
             state,
@@ -439,7 +484,16 @@ fn darwin_mesh_plugin(
             Some(changes) => plugin.with_network_changes(changes),
             None => plugin,
         }
-    })
+    };
+    // The same gate and roster follower as the Linux node (U5 S3, #801, D491, #876).
+    #[cfg(feature = "remote")]
+    let plugin = match peer_gate {
+        Some(gate) => plugin
+            .with_peer_gate(gate)
+            .watch_peer_admission(crate::host_roster::watch()),
+        None => plugin,
+    };
+    Ok(plugin)
 }
 
 /// The Secrets plugin this registry hosts, for a registry built on node state `state`.
@@ -1279,3 +1333,8 @@ mod secrets_registry_tests {
         assert_eq!(chunk["done"], true);
     }
 }
+
+/// The Mac mesh node's roster gate wiring (#876, D531). Mac-only, run on mac01.
+#[cfg(all(test, feature = "remote", feature = "mesh", target_os = "macos"))]
+#[path = "plugins_macos_tests.rs"]
+mod macos_tests;

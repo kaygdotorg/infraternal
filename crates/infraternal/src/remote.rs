@@ -1781,10 +1781,11 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
     // start leaves none behind, a refusal that needs no key reports its own reason (never a
     // clash with a home set earlier), and a test process can check several stored identities.
     // The node identity key lives in this data folder, bound to this host ID, so it survives
-    // reboots and upgrades instead of changing with the runtime folder (#801 U5). Browser peers
-    // end only on Linux hosts, where the infraternal agent builds them. The home is set once per
-    // process and still precedes the first link.
-    #[cfg(target_os = "linux")]
+    // reboots and upgrades instead of changing with the runtime folder (#801 U5). Linux and macOS
+    // hosts both set it: the host roster keeps its anchor and pin store there, and a Mac gates
+    // its mesh peers on that roster too (#876, D531). Browser peers end only on Linux hosts. The
+    // home is set once per process and still precedes the first link.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if !infraternal_agent::node_identity::set_identity_home(
         infraternal_agent::node_identity::IdentityHome {
             data: data.to_owned(),

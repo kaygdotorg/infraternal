@@ -71,7 +71,7 @@ const MAX_ENDING_TERMINALS: usize = 4;
 
 /// Tasks the roster blocking slot may hold at once on one control link (#801 U5): one roster
 /// sync or genesis admission, plus one of the server's own genesis calls (proof or reset).
-#[cfg(all(feature = "remote", target_os = "linux"))]
+#[cfg(all(feature = "remote", any(target_os = "linux", target_os = "macos")))]
 const MAX_ROSTER_BLOCKING: usize = 2;
 /// Bound a hung shim handshake or exit so it cannot hold an end slot indefinitely.
 pub(crate) const TERMINAL_END_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
@@ -1937,7 +1937,10 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
         // One roster request at a time per control link, plus at most one of the
         // server's genesis calls (MAX_ROSTER_BLOCKING). Signature checks, signing,
         // journal writes and fsyncs run away from the terminal dispatcher.
-        #[cfg_attr(not(all(feature = "remote", target_os = "linux")), allow(unused_mut))]
+        #[cfg_attr(
+            not(all(feature = "remote", any(target_os = "linux", target_os = "macos"))),
+            allow(unused_mut)
+        )]
         let mut roster_sync: JoinSet<(u32, io::Result<Vec<u8>>)> = JoinSet::new();
         // Capability checks and signatures have their own bounded slot.
         #[cfg_attr(not(all(feature = "remote", target_os = "linux")), allow(unused_mut))]
@@ -2360,8 +2363,9 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                             }
                         }
                         // Admission is local-only. Both it and roster sync verify and write the
-                        // same pin, so they share a single blocking slot.
-                        #[cfg(all(feature = "remote", target_os = "linux"))]
+                        // same pin, so they share a single blocking slot. A Mac host follows its
+                        // roster the same way as a Linux host (#876).
+                        #[cfg(all(feature = "remote", any(target_os = "linux", target_os = "macos")))]
                         Frame::Call {call_id, action_id: action @ ("roster.sync" | "roster.genesis_admit"), input_json} if !SESSION_ONLY && stream == 0 => {
                             let admit = action == "roster.genesis_admit";
                             if !roster_sync.is_empty()
@@ -2413,7 +2417,7 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                         // because each holds the pin lock for its whole run, and the server waits
                         // for the reset's reply before it asks for a proof. While both are queued,
                         // a roster sync or admission on this link is refused until one finishes.
-                        #[cfg(all(feature = "remote", target_os = "linux"))]
+                        #[cfg(all(feature = "remote", any(target_os = "linux", target_os = "macos")))]
                         Frame::Call {call_id, action_id: action @ ("roster.genesis_proof" | "roster.genesis_reset"), input_json} if !SESSION_ONLY && stream == 0 => {
                             if execution_uid.is_some()
                                 || roster_sync.len() >= MAX_ROSTER_BLOCKING

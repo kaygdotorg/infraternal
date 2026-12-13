@@ -179,7 +179,7 @@ fn a_refused_roster_never_turns_into_unanchored_peer_admission() {
 }
 
 /// Rotation reads the selected roster set after a re-join and refuses a missing set anchor.
-#[cfg(feature = "mesh")]
+#[cfg(all(feature = "mesh", target_os = "linux"))]
 #[test]
 fn rotation_uses_the_rejoined_roster_and_refuses_its_missing_anchor() {
     let data = Scratch::new();
@@ -456,7 +456,7 @@ fn genesis_record(bytes: &[u8]) -> MachineRecord {
 /// `<server data>/host` and its mesh key in `<server data>/mesh`. Its genesis record is a
 /// `Host` that names that mesh key, and after a restart (a new holder, the key read back from
 /// disk) it names the same installation ID, identity key and mesh key.
-#[cfg(feature = "mesh")]
+#[cfg(all(feature = "mesh", target_os = "linux"))]
 #[test]
 fn the_server_hosts_genesis_record_is_a_host_and_survives_a_restart() {
     let server = Scratch::new();
@@ -1226,7 +1226,7 @@ fn a_crash_between_pin_and_reload_is_recovered() {
 
 /// Rotation preflight extends the existing sync envelope. An unanchored host
 /// acknowledges the request without offering a proposal.
-#[cfg(feature = "mesh")]
+#[cfg(all(feature = "mesh", target_os = "linux"))]
 #[test]
 fn host_rotation_preflight_uses_the_roster_sync_envelope() {
     let data = Scratch::new();

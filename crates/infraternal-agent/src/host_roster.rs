@@ -20,9 +20,10 @@
 //! `SERVER_HOST_ANCHORS_AT_GENESIS`), so the server's host admits other hosts too. The L1 land
 //! removes this exception.
 //!
-//! The roster check is Linux-only today: this module, and the mesh peer gate that asks it
-//! (`plugins.rs`, `roster_peer_gate`), compile only for Linux builds with `remote` and `mesh`.
-//! A macOS host has no host roster yet and does not run this check.
+//! Linux and macOS hosts run the same module and the same admission rule, the exception above
+//! included (#876, D531): the mesh peer gate that asks it (`plugins.rs`, `roster_peer_gate`) is
+//! wired into the Linux node and the Mac node alike. Only identity rotation under the roster
+//! (`host_rotation`) is Linux-only; its hooks below are compiled out on macOS.
 //!
 //! # Sync on reconnect (`roster.sync`)
 //!
@@ -89,7 +90,7 @@ struct Held {
 pub enum Published {
     /// No anchor has been installed yet. Exception dated 2026-12-12, extended 2026-12-13 (#994):
     /// it admits every mesh peer until a host can take an anchor through the join link (#801
-    /// L1); the L1 land removes it. (Linux only, like this whole module; see the module docs.)
+    /// L1); the L1 land removes it, on Linux and macOS at once (#876, D532).
     Unanchored,
     /// The holder verified and stored this roster.
     Verified(Arc<PinnedView>),
@@ -148,7 +149,7 @@ fn held_from_disk(home: Option<&IdentityHome>) -> Held {
             return Ok((None, Published::Rejoining));
         }
         let pin = load(home)?;
-        #[cfg(feature = "mesh")]
+        #[cfg(all(feature = "mesh", target_os = "linux"))]
         if let Some(pin) = &pin
             && let Err(error) = crate::host_rotation::reconcile(home, &pin.view())
         {
@@ -325,14 +326,14 @@ pub fn verified() -> Option<Arc<PinnedView>> {
 }
 
 /// Read the rotation authority without treating a refused anchor as an unanchored host.
-#[cfg(feature = "mesh")]
+#[cfg(all(feature = "mesh", target_os = "linux"))]
 pub(crate) fn rotation_view() -> io::Result<Option<(&'static IdentityHome, Arc<PinnedView>)>> {
     let home = crate::node_identity::identity_home();
     rotation_view_in(held(), home)
 }
 
 /// Read one authoritative roster publication, including after a layout switch.
-#[cfg(feature = "mesh")]
+#[cfg(all(feature = "mesh", target_os = "linux"))]
 fn rotation_view_in<'a>(
     held: &Held,
     home: Option<&'a IdentityHome>,
@@ -869,7 +870,7 @@ struct SyncRequest {
     #[serde(default)]
     change: Option<String>,
     /// Present only on a keeper-backed rotation preflight.
-    #[cfg(feature = "mesh")]
+    #[cfg(all(feature = "mesh", target_os = "linux"))]
     #[serde(default)]
     rotation: Option<crate::host_rotation::Window>,
 }
@@ -882,7 +883,7 @@ struct SyncReply {
     /// Set when this host is behind: send the change after this generation next.
     after: Option<u64>,
     /// Standard base64 of a host-only op 16 proposal, without the keeper signature.
-    #[cfg(feature = "mesh")]
+    #[cfg(all(feature = "mesh", target_os = "linux"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     proposal: Option<String>,
 }
@@ -910,7 +911,7 @@ fn sync_in(held: &Held, input: &[u8]) -> io::Result<Vec<u8>> {
         return reply(&SyncReply {
             head: None,
             after: None,
-            #[cfg(feature = "mesh")]
+            #[cfg(all(feature = "mesh", target_os = "linux"))]
             proposal: None,
         });
     };
@@ -934,7 +935,7 @@ fn sync_in(held: &Held, input: &[u8]) -> io::Result<Vec<u8>> {
             .is_none_or(|view| view.head != local)
     {
         let view = pin.view();
-        #[cfg(feature = "mesh")]
+        #[cfg(all(feature = "mesh", target_os = "linux"))]
         if let Some(home) = crate::node_identity::identity_home()
             && let Err(error) = crate::host_rotation::reconcile(home, &view)
         {
@@ -948,7 +949,7 @@ fn sync_in(held: &Held, input: &[u8]) -> io::Result<Vec<u8>> {
     reply(&SyncReply {
         head: Some(BASE64.encode(local.to_bytes())),
         after,
-        #[cfg(feature = "mesh")]
+        #[cfg(all(feature = "mesh", target_os = "linux"))]
         proposal: match (
             request.rotation.as_ref(),
             crate::node_identity::identity_home(),
@@ -1062,13 +1063,20 @@ pub fn ensure_join_wireguard_key(home: &IdentityHome) -> io::Result<[u8; 32]> {
 
 /// The `WireGuard` public key of the mesh store in `folder`, or `None` when there is no folder
 /// or no key yet.
-#[cfg(feature = "mesh")]
+#[cfg(all(feature = "mesh", target_os = "linux"))]
 fn wireguard_key_in(folder: &Path) -> io::Result<Option<[u8; 32]>> {
     if !folder.try_exists()? {
         return Ok(None);
     }
     let (store, _) = infraternal_plugin_mesh::node_state::Store::open(folder)?;
     Ok(store.public_key()?.map(|key| key.0))
+}
+
+/// The Mac node's `WireGuard` public key from its state folder `folder`, read-only, or `None`
+/// before it made one (#876).
+#[cfg(all(feature = "mesh", target_os = "macos"))]
+fn wireguard_key_in(folder: &Path) -> io::Result<Option<[u8; 32]>> {
+    Ok(infraternal_plugin_mesh::macos_key::public_key(folder)?.map(|key| key.0))
 }
 
 /// Without the mesh feature a host has no `WireGuard` key.
