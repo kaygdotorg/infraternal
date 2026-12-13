@@ -90,8 +90,10 @@ pub(crate) enum State {
     /// Not joined yet: no request was made, or the last one ended. The durable keys, if any,
     /// stay in `join/`, and `sudo infraternal up <address>` continues.
     Pending,
-    /// A failed first start made a link, so its keys can't be kept: remove the device in
-    /// Devices, then `sudo infraternal up <address> --start-over`. Never done automatically.
+    /// A failed first start made a link, so its keys can't be kept:
+    /// `sudo infraternal up <address> --start-over` joins it again as a new device, with a new
+    /// ID and keys, so the earlier record can't be used by anything (its cleanup is #1008).
+    /// Never done automatically, and no step in Devices: nothing there can remove it yet.
     StartOver,
     /// The install once finished, but its service isn't active now or it holds no enrollment.
     Unhealthy,
@@ -158,11 +160,11 @@ impl State {
                 "This computer isn't a device yet. Run sudo infraternal up {address} in a terminal here to add it."
             ),
             Self::StartOver => format!(
-                "This computer couldn't finish joining. Remove it in Devices, then run sudo infraternal up {address} --start-over."
+                "This computer couldn't finish joining. To join it again as a new device, run sudo infraternal up {address} --start-over."
             ),
             Self::Unhealthy => "This computer was added as a device, but its service isn't running. Run sudo systemctl status infraternal-agent.service.".to_owned(),
             Self::OtherServer => format!(
-                "This computer is already a device of another server, so it wasn't added here. Remove it in that server's Devices, then run sudo infraternal uninstall --system and sudo infraternal up {address}."
+                "This computer is already a device of another server, so it wasn't added here. Run sudo infraternal uninstall --system, then sudo infraternal up {address}."
             ),
             // The commands above are `up`'s own (D545); "the same infraternal up command" in
             // their first line is the one named here.

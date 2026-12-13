@@ -585,9 +585,15 @@ fn copy_says_device_and_names_the_next_command() {
     // A start-over names the address, as `up` takes it (Astra r7 P2-7).
     let start_over = State::StartOver.text(address, "box");
     assert!(
-        start_over.contains("sudo infraternal up https://example.org --start-over"),
+        start_over.ends_with("To join it again as a new device, run sudo infraternal up https://example.org --start-over."),
         "{start_over}"
     );
+    // No step in Devices: nothing there can remove a device yet (#801 slice c, #1008), and a
+    // way out must be one the person can carry out (D545).
+    for state in [State::StartOver, State::OtherServer] {
+        let text = state.text(address, "box");
+        assert!(!text.contains("Devices"), "{text}");
+    }
     // The trusted-terminal lines are part of the prompt before Enter (Astra r7 P2-3).
     // `up` and `server init` print one shared text, slice a's (paper r10 §6.1).
     assert!(crate::up_link::TRUSTED_TERMINAL.contains("a terminal you trust"));

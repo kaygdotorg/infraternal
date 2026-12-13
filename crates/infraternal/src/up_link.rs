@@ -58,7 +58,7 @@ pub(crate) enum LinkRefusal {
     /// An earlier join's first start made a link and failed, so its keys cannot be kept:
     /// `up --start-over` joins it again as a new device, with a new ID and keys, so the
     /// earlier record can't be used by anything (its cleanup is #1008). No step in Devices:
-    /// nothing can carry it out (#801 L1, #901 G -r23).
+    /// nothing there can remove it yet (#801 L1).
     StartOver,
     /// The agent's folder holds keys this join did not make, with no install records: it
     /// may hold Secrets, so `up` never changes it. It prints the exact commands that move it,
