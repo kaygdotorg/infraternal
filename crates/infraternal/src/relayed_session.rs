@@ -12,15 +12,25 @@
 //! [`session_is_relayed`] therefore also walks this process's ancestors and reads each one's
 //! start-up environment (`/proc/<pid>/environ`). The shell the shim started keeps the marker
 //! there for its whole life, whatever its children scrub. sudo's own processes sit between
-//! that shell and `up`, but the walk passes through them. Root can read every ancestor. An
-//! ordinary account reads its own processes, and the relayed shell runs as that account.
-//! An ancestor whose environment cannot be read (another account's process, such as `sshd`)
-//! is skipped, not treated as relayed, so a plain SSH login still joins.
+//! that shell and `up`, but the walk passes through them.
 //!
-//! What this does not catch: a terminal multiplexer started outside a relayed session and
-//! attached to from inside one. The pane's shell then descends from the multiplexer's
-//! server, not from the relayed shell. The person chose to attach; the link page says to
-//! run `up` over SSH or at the console.
+//! Who can read what, and the one place this fails open:
+//!
+//! - A root caller (the `sudo` case this module exists for) holds `CAP_SYS_PTRACE` and reads
+//!   every ancestor's environment, so for it no ancestor is ever skipped.
+//! - An ordinary account reads its own processes, and the relayed shell runs as that
+//!   account, so the walk reaches it. Only for such a caller can an ancestor be unreadable
+//!   (another account's process, such as `sshd`). That ancestor is skipped, not treated as
+//!   relayed, so a plain SSH login still joins.
+//!
+//! What this does not catch, all by the person's own deliberate choice; the link page says
+//! to run `up` over SSH or at the console:
+//!
+//! - a terminal multiplexer started outside a relayed session and attached to from inside
+//!   one. The pane's shell descends from the multiplexer's server, and the pane's pty master
+//!   is the multiplexer's too, so no process-side check can tie it to the relayed session;
+//! - a relayed shell replaced in place by one with a scrubbed environment
+//!   (`exec env -i sh`), or `up` started from a daemon that left the shell's process tree.
 
 use std::ffi::OsStr;
 
