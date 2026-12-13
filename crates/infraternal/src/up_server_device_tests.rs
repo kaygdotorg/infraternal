@@ -234,9 +234,9 @@ fn a_journal_of_the_wrong_kind_is_unreadable_never_foreign() {
 }
 
 /// A name in the agent's base that holds a control character can't be printed as a command
-/// (`up` refuses it and shows it escaped, orch on r13f). `server init` prints nothing read from
-/// disk for it: the facts are unreadable, and its line names only the server's address, so
-/// `up` is the one that shows the name, escaped.
+/// (orch on r13f): `up` names it, escaped, with no command (Astra r17). `server init` prints
+/// nothing read from disk for it and hands over no commands: the facts are unreadable, and its
+/// line names only the server's address, so `up` is the one that shows the name, escaped.
 #[test]
 fn a_name_with_a_control_character_is_unreadable_and_never_printed() {
     for name in ["x\nsudo id #", "x\rsudo id #", "x\u{1b}[2Ky"] {
@@ -461,8 +461,9 @@ fn a_start_over_is_reported_and_never_run() {
 }
 
 /// An install `up` refused to change ends as foreign, whose line says to run the commands `up`
-/// printed above, then `up`; nothing runs `up` again (Astra #901 r12 P2-5, D545). With the
-/// marker kept, the facts alone would only say "run up".
+/// printed above, then `up --start-over`, as those commands say (Astra #901 r17 P2-9);
+/// nothing runs `up` again (r12 P2-5, D545). With the marker kept, the facts alone would only
+/// say "run up". The `--json` state is the same `foreign`.
 #[test]
 fn a_refused_agent_folder_is_foreign_and_never_moved_or_retried() {
     let mut person = Script {
@@ -483,15 +484,17 @@ fn a_refused_agent_folder_is_foreign_and_never_moved_or_retried() {
             })
         },
     );
-    assert_eq!(state, State::Foreign);
+    assert_eq!(state, State::ForeignSettle);
+    assert_eq!(state.code(), "foreign");
     assert_eq!(runs, 1);
-    let text = State::Foreign.text("https://example.org", "box");
+    let text = State::ForeignSettle.text("https://example.org", "box");
     assert!(
-        text.ends_with("Run the commands above, which keep its keys and any Secrets, then run sudo infraternal up https://example.org."),
+        text.ends_with("Run the commands above, which keep its keys and any Secrets, then run sudo infraternal up https://example.org --start-over."),
         "{text}"
     );
-    // No flag `up` doesn't take, and no step of its own: the commands are `up`'s.
-    for word in ["--", "uninstall", "rm ", "Remove", "sudo mv", "systemctl"] {
+    // No other flag, and no step of its own: the commands are `up`'s.
+    assert_eq!(text.matches("--").count(), 1, "{text}");
+    for word in ["uninstall", "rm ", "Remove", "sudo mv", "systemctl"] {
         assert!(!text.contains(word), "{text}");
     }
 }
@@ -595,6 +598,7 @@ fn copy_says_device_and_names_the_next_command() {
         State::Unhealthy,
         State::OtherServer,
         State::Foreign,
+        State::ForeignSettle,
         State::PackagedAgent,
         State::Unreadable,
     ];

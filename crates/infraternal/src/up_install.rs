@@ -139,6 +139,18 @@ pub(super) fn state_and_manual_steps(
     let records = journal::inspect(root, owner)?;
     let state = state_of(&records);
     let steps = if state == crate::up_link_helper::InstallState::Absent {
+        // A path `up` only names, with no command (an unknown name, or a folder on the way
+        // another account may change), is nothing setup can hand over as commands to run.
+        // It reads as unreadable, and `up`, which the line says to run, names it itself.
+        if matches!(
+            manual::foreign_paths(root, owner, &records)?,
+            manual::Found::Name(_)
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "an install path up names with no command",
+            ));
+        }
         // `server init` is run again as it was, so the steps end with the same command.
         manual::manual_steps(root, owner, &records, manual::Rerun::Same)?
     } else {

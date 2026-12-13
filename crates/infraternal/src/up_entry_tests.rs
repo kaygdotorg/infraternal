@@ -2796,8 +2796,10 @@ fn printed_foreign_steps(root: &Path, server: &str) -> String {
 /// Astra #901 r12 P2-5 and r13 P2, D545, through the production dispatch: a marked root whose
 /// agent folder this join didn't make goes from `server init` to `up`, whose root recovery
 /// refuses, moves nothing and prints its commands, even with `--start-over`; `server init`
-/// reads that as foreign, whose line says to run those commands, then `up`. Run as printed,
-/// they move the folder, whole, into a root-only kept folder.
+/// reads that as foreign, whose line says to run those commands, then `up --start-over`, as
+/// the commands `up` printed for it (run without the flag) say (Astra r17 P2-9). Run as
+/// printed, they move the folder, whole, into a root-only kept folder, and `up --start-over`
+/// then goes on past the preflight. Only the `--start-over` run asks sudo, for the root helper.
 #[test]
 fn server_init_and_up_take_a_foreign_agent_folder_through_the_printed_steps() {
     let machine = Substitute::new(true);
@@ -2818,12 +2820,29 @@ fn server_init_and_up_take_a_foreign_agent_folder_through_the_printed_steps() {
             super::server_device::Ended::ForeignAgent
         );
     }
+    let runs = machine.sudo_runs();
+    assert_eq!(runs.lines().count(), 1, "{runs}");
+    assert!(runs.contains(" __up-system "), "{runs}");
     let agent = machine.0.join("var/lib/infraternal/agent");
     assert!(agent.join("node-identity").exists());
     assert!(join.join("settling").exists());
-    let steps = printed_foreign_steps(&machine.0, &server);
+    let line = super::server_device::State::ForeignSettle.text(&server, "box");
+    assert!(
+        line.ends_with(&format!(
+            "then run sudo infraternal up {server} --start-over."
+        )),
+        "{line}"
+    );
+    // What `up` prints when `server init` runs it, without --start-over: its settle's
+    // recovery prints the commands on standard error, which the person sees above the line.
+    let printed = up_cli(&machine, &listener, &["up", &server]);
+    let steps = printed_steps(&printed.stderr);
     assert!(steps.contains(&agent.display().to_string()), "{steps}");
-    follow_manual_steps(&machine.0);
+    assert!(
+        steps.contains("then run the same infraternal up command again with --start-over:"),
+        "{steps}"
+    );
+    follow_steps(&machine.0, &steps);
     assert!(!agent.exists());
     let kept = kept_folder(&machine.0);
     assert!(root_only(&kept));
@@ -2831,7 +2850,19 @@ fn server_init_and_up_take_a_foreign_agent_folder_through_the_printed_steps() {
         kept.join("var/lib/infraternal/agent/node-identity")
             .exists()
     );
-    assert_eq!(machine.sudo_runs(), "");
+    // The line's `up`: without --start-over it is the start-over refusal (why the line names
+    // the flag), and as printed it goes on past the preflight.
+    assert_eq!(
+        up_with_flags(&listener, &server, super::LinkFlags::default()),
+        Err(Failure::Link(crate::up_link::LinkRefusal::StartOver))
+    );
+    TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
+    assert_eq!(
+        up_with_flags(&listener, &server, starting_over()),
+        Err(Failure::Unreachable),
+        "the retry as printed was refused"
+    );
+    TEST_SERVER_CHECK.set(None);
 }
 
 /// Orch on JL1-UP r11, D545: what another install left with no marker and no journal, `up`'s

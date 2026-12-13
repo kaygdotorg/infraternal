@@ -105,6 +105,12 @@ pub(crate) enum State {
     /// (`install::state_and_manual_steps`) are printed on the lines before the text, so the two
     /// never disagree; the person runs them, then `up`.
     Foreign,
+    /// [`Self::Foreign`] as `up` refused it for a join settle's marker (the agent folder this
+    /// join didn't make, `Ended::ForeignAgent`). `up`'s recovery printed its commands for a
+    /// rerun with `--start-over`: once they move the folder, the marker is all that is left,
+    /// which only `--start-over` goes on from (Astra #901 r17 P2-9). So the line names that
+    /// flag too, and the `--json` state is the same `foreign`.
+    ForeignSettle,
     /// An agent unit outside /etc/systemd/system (/run, /usr/lib or /lib): a package or
     /// another tool owns it. Like `up`'s refusal for it, the text names it with no command:
     /// whether to remove it is the person's call (orch on r13c). Once it's gone, `server init`
@@ -128,7 +134,7 @@ impl State {
             Self::StartOver => "start_over",
             Self::Unhealthy => "unhealthy",
             Self::OtherServer => "other_server",
-            Self::Foreign => "foreign",
+            Self::Foreign | Self::ForeignSettle => "foreign",
             Self::PackagedAgent => "packaged_agent",
             Self::Unreadable => "unreadable",
             Self::Skipped(_) => "skipped",
@@ -162,6 +168,9 @@ impl State {
             // their first line is the one named here.
             Self::Foreign => format!(
                 "This computer has an infraternal agent install that this setup didn't make, so it wasn't added as a device and nothing was changed. Run the commands above, which keep its keys and any Secrets, then run sudo infraternal up {address}."
+            ),
+            Self::ForeignSettle => format!(
+                "This computer has an infraternal agent install that this setup didn't make, so it wasn't added as a device and nothing was changed. Run the commands above, which keep its keys and any Secrets, then run sudo infraternal up {address} --start-over."
             ),
             // Another tool's install, so no command, as `up` says for it (orch on r13c).
             Self::PackagedAgent => "This computer already has an infraternal agent service that a package or another tool installed, so it wasn't added as a device. Setup didn't make it, so whether to stop or remove it is your call; setup won't touch it.".to_owned(),
@@ -480,9 +489,10 @@ pub(crate) fn drive(
                 prompt = "Your server ended this request. Press Enter for a new link.";
             }
             Ok(Ended::StartOver) => return State::StartOver,
-            // `up` printed its commands on the terminal above; the facts may only say "run up"
-            // (a kept marker), so the state is foreign, whose line says to run them first.
-            Ok(Ended::ForeignAgent) => return State::Foreign,
+            // `up` printed its commands on the terminal above, for a rerun with --start-over;
+            // the facts may only say "run up" (a kept marker), so the state is foreign, whose
+            // line says to run them first, then `up` with that flag.
+            Ok(Ended::ForeignAgent) => return State::ForeignSettle,
             Ok(Ended::Other(message)) => {
                 person.say(&message);
                 return settle(&facts()).unwrap_or(State::Pending);
