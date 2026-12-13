@@ -172,8 +172,8 @@ function mountInventory(context: ViewContext, { sessions, inventory, authority, 
 function mountTerminalWindow(context: ViewContext, services: ConsoleServices): MountedView {
   const pending = context.target.kind === "new-terminal";
   const target = pending ? undefined : terminalIdentity(context.target.ref);
-  const hostId = pending ? context.target.ref : target?.hostId;
-  if (!hostId || !isConsoleHostId(hostId)) {
+  const routed = pending ? context.target.ref : target?.hostId;
+  if (!routed || !isConsoleHostId(routed)) {
     context.body.textContent = "This terminal link is invalid. Open a session from Console.";
     return { dispose() {} };
   }
@@ -181,9 +181,17 @@ function mountTerminalWindow(context: ViewContext, services: ConsoleServices): M
   let visible = true;
   let attachment: ReturnType<typeof mountTerminal>;
   const setup = mountSetupStatus(context, services.setupHandoffs);
+  /**
+   * The device this window opens on. The built-in row's route (`embedded`, a window or link from before the server's
+   * computer was chosen as a device, §7.4) goes to the chosen device's ID while there is a choice: its row has then
+   * taken the built-in one's place. Read again at every try, so a choice cleared meanwhile falls back to the built-in
+   * row, and the window never binds to the built-in row while a choice waits for its device to be listed (#901 G3).
+   */
+  const resolveHost = (): string => routed === "embedded" ? services.ownDevice?.get() ?? routed : routed;
   /** A direct link may arrive before the live host list. Mount when its host becomes known. */
   const connect = (): void => {
     if (context.signal.aborted || attachment) return;
+    const hostId = resolveHost();
     const host = services.sessions.hosts().find((entry) => entry.id === hostId && !entry.state && !entry.device);
     if (!host) {
       context.body.textContent = "This device is unavailable. Check the device in Console, then try again.";
@@ -202,6 +210,8 @@ function mountTerminalWindow(context: ViewContext, services: ConsoleServices): M
       openSessions: () => context.open(consoleTarget),
       close: () => context.close(),
     });
+    // The address names the device it opened on, so a reload or a split keeps that ID, not the built-in route.
+    if (attachment && hostId !== routed && target) context.replaceTarget(terminalTarget(hostId, target.sessionId));
     attachment?.binding.setActive(active);
     attachment?.binding.setVisible(visible);
   };
