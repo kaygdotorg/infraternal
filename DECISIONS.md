@@ -8251,10 +8251,17 @@ access (#341 B19).
        unsigned server message never does.
      - **Offline.** The device is removed and revoked; its infraternal
        agent stays installed and can reach nothing.
-     - **Still open.** Whether a device removed while offline uninstalls
-       itself when it later comes back and sees its signed removal, and
-       whether the browser's roster signer may open for a removal (it is
-       limited to setup, adding a device and approvals today).
+     - **Back online later (owner, 2026-12-13 ~11:00 IST).** Asked whether
+       a device removed while offline uninstalls itself when it comes
+       back, kayg said "if this is possible without too much effort then
+       yes". It was: on reconnect the server sends the signed roster
+       first, the device sees its own removal and uninstalls itself as in
+       the online case. If an admin forgets the device before that (D369),
+       its infraternal agent stays installed and inert.
+     - **Signing a removal in the browser (owner, same time).** Asked
+       whether the browser's roster signer may open for a removal, which
+       D508 limited to setup, adding a device and approvals, kayg said
+       "agreed": a removal counts as an approval.
 
 523. **libcrux verifies ML-DSA everywhere, and our Rust crate signs on
      the Mac and iPhone (owner, 2026-12-13 10:33 IST, #931; under
