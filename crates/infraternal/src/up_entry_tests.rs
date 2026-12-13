@@ -1408,3 +1408,151 @@ fn the_settle_check_says_joined_only_for_the_enrolled_server() {
         Ok(true)
     );
 }
+
+/// The real service manager on a lane test VM (Astra #901 r15, VM rows): the unit proof and
+/// the set aside on `/`, as root, against systemd itself. Three rows: a unit `up` didn't
+/// write, a drop-in for `up`'s own unit, and `up`'s own unit with its service running. Each
+/// is refused with the files left as they were; once the service is stopped the set aside
+/// goes through, which also shows systemd's own answers pass the proof.
+///
+/// Run only on a throwaway VM with no infraternal install, as root, with
+/// `UP_REAL_SYSTEMD=1` and `--ignored`. It refuses to start if any infraternal file is
+/// already there, and removes everything it made, its retired folders too.
+#[test]
+#[ignore = "changes the real /etc/systemd and /var/lib; lane VM only"]
+fn real_service_manager_rows() {
+    use super::install::set_aside::{Refused, UnitProof, agent_unit_proof, set_aside};
+    /// Puts the VM back as it was, whatever the rows did.
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let systemctl = &self.0;
+            let _ = std::process::Command::new(systemctl)
+                .args(["stop", "infraternal-agent.service"])
+                .status();
+            let _ = fs::remove_file(
+                "/etc/systemd/system/multi-user.target.wants/infraternal-agent.service",
+            );
+            let _ = fs::remove_file("/etc/systemd/system/infraternal-agent.service");
+            let _ = fs::remove_dir_all("/etc/systemd/system/infraternal-agent.service.d");
+            let _ = fs::remove_dir_all("/var/lib/infraternal");
+            let _ = std::process::Command::new(systemctl)
+                .arg("daemon-reload")
+                .status();
+        }
+    }
+    if std::env::var_os("UP_REAL_SYSTEMD").is_none() {
+        return;
+    }
+    assert!(nix::unistd::geteuid().is_root(), "run as root");
+    let unit = Path::new("/etc/systemd/system/infraternal-agent.service");
+    let wants = Path::new("/etc/systemd/system/multi-user.target.wants/infraternal-agent.service");
+    let drop_in = Path::new("/etc/systemd/system/infraternal-agent.service.d");
+    let base = Path::new("/var/lib/infraternal");
+    for path in [
+        unit,
+        wants,
+        drop_in,
+        base,
+        Path::new("/usr/local/bin/infraternal"),
+    ] {
+        assert!(
+            fs::symlink_metadata(path).is_err(),
+            "{} is already there; use a VM with no infraternal install",
+            path.display()
+        );
+    }
+    let systemctl = ["/usr/bin/systemctl", "/bin/systemctl"]
+        .into_iter()
+        .map(Path::new)
+        .find(|path| path.exists())
+        .unwrap();
+    let run = |args: &[&str]| {
+        let status = std::process::Command::new(systemctl)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "systemctl {args:?}");
+    };
+    let _cleanup = Cleanup(systemctl.to_owned());
+    let left_alone = || {
+        assert!(fs::symlink_metadata(unit).is_ok());
+        assert!(!base.join("join/retired-1").exists());
+    };
+
+    // Row 1: a unit up didn't write is named and never moved.
+    fs::write(unit, "[Service]\nExecStart=/bin/sleep 600\n").unwrap();
+    run(&["daemon-reload"]);
+    assert_eq!(
+        agent_unit_proof(Path::new("/"), 0, systemctl).unwrap(),
+        UnitProof::NotOurs(unit.to_owned())
+    );
+    let refused = set_aside(Path::new("/"), 0, systemctl, true);
+    assert!(
+        matches!(&refused, Err(Refused::UnknownUnit(path)) if path == unit),
+        "{refused:?}"
+    );
+    left_alone();
+
+    // Row 2: up's own unit with a drop-in that overrides its command.
+    fs::write(unit, super::systemd_unit()).unwrap();
+    fs::DirBuilder::new().mode(0o755).create(drop_in).unwrap();
+    fs::write(
+        drop_in.join("override.conf"),
+        "[Service]\nExecStart=\nExecStart=/bin/sleep 600\n",
+    )
+    .unwrap();
+    run(&["daemon-reload"]);
+    assert_eq!(
+        agent_unit_proof(Path::new("/"), 0, systemctl).unwrap(),
+        UnitProof::NotOurs(drop_in.to_owned())
+    );
+    let refused = set_aside(Path::new("/"), 0, systemctl, true);
+    assert!(
+        matches!(&refused, Err(Refused::UnknownUnit(path)) if path == drop_in),
+        "{refused:?}"
+    );
+    left_alone();
+    fs::remove_dir_all(drop_in).unwrap();
+    run(&["daemon-reload"]);
+    assert_eq!(
+        agent_unit_proof(Path::new("/"), 0, systemctl).unwrap(),
+        UnitProof::Ours,
+        "systemd's own answers for up's unit pass the proof"
+    );
+
+    // Row 3: up's own install with its service running is refused; stopped, it is set aside.
+    let bin = base.join("bin");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(&bin)
+        .unwrap();
+    fs::set_permissions(base, fs::Permissions::from_mode(0o711)).unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(base.join("agent"))
+        .unwrap();
+    crate::test_executable::write(
+        &bin.join("infraternal"),
+        "#!/bin/sh\nexec sleep 600\n",
+        0o755,
+    );
+    run(&["enable", "infraternal-agent.service"]);
+    run(&["start", "infraternal-agent.service"]);
+    let refused = set_aside(Path::new("/"), 0, systemctl, true);
+    assert!(matches!(refused, Err(Refused::Running)), "{refused:?}");
+    left_alone();
+    assert!(fs::symlink_metadata(wants).is_ok());
+    run(&["stop", "infraternal-agent.service"]);
+    let done = set_aside(Path::new("/"), 0, systemctl, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.retired, base.join("join/retired-1"));
+    assert!(done.retired.join("unit").exists());
+    assert!(fs::symlink_metadata(done.retired.join("wants")).is_ok());
+    assert!(done.retired.join("bin/infraternal").exists());
+    assert!(done.retired.join("agent").exists());
+    assert!(fs::symlink_metadata(unit).is_err());
+    assert!(fs::symlink_metadata(wants).is_err());
+}
