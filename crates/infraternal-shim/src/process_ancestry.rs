@@ -25,6 +25,7 @@ use std::mem::MaybeUninit;
 
 /// `pid`'s parent process ID, from `proc_pidinfo(PROC_PIDTBSDINFO)`.
 ///
+/// # Errors
 /// `NotFound` when no such process exists, `InvalidInput` for a PID the kernel cannot name,
 /// and the kernel's error otherwise (for example `EPERM` for a process the caller may not
 /// inspect).
@@ -67,8 +68,11 @@ pub fn parent_of(pid: u32) -> io::Result<u32> {
 /// ending in NUL. The caller parses it.
 ///
 /// The buffer is `KERN_ARGMAX` bytes, the most the kernel copies for any process, and is
-/// cut to the length the kernel reports. Errors are the kernel's (`EINVAL` or `EPERM` for a
-/// process the caller may not read or that has ended).
+/// cut to the length the kernel reports.
+///
+/// # Errors
+/// `InvalidInput` for a PID the kernel cannot name, and otherwise the kernel's (`EINVAL` or
+/// `EPERM` for a process the caller may not read or that has ended).
 pub fn startup_arguments(pid: u32) -> io::Result<Vec<u8>> {
     let pid = kernel_pid(pid)?;
     let mut buffer = vec![0_u8; argument_limit()?];
