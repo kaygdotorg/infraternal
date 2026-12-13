@@ -112,6 +112,10 @@ impl MacProbe {
 
     /// A build without app windows has no capture app to ask.
     #[cfg(not(feature = "desktop"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the same signature as the desktop build's, which reads this terminal's helper"
+    )]
     fn capture_states(&self, _request: Option<Permission>) -> [State; 2] {
         [State::Unknown; 2]
     }

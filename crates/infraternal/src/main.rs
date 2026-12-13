@@ -3714,7 +3714,7 @@ fn run_shim(
 mod adopt_skip_tests {
     //! Keeps the server's socket adoption away from the app file server (D436, #892).
 
-    use super::{WEB_FILES_COMMAND, adopts_server_listeners};
+    use super::adopts_server_listeners;
     use std::ffi::OsStr;
 
     /// The file server keeps `LISTEN_*` for itself; every other command adopts.
@@ -3738,7 +3738,11 @@ mod adopt_skip_tests {
     #[cfg(all(feature = "release", target_os = "linux"))]
     #[test]
     fn web_files_command_matches_the_file_server() {
-        assert_eq!(WEB_FILES_COMMAND, infraternal_server::web_files::COMMAND);
+        // By path: the import would be unused where this test isn't built (a Mac).
+        assert_eq!(
+            super::WEB_FILES_COMMAND,
+            infraternal_server::web_files::COMMAND
+        );
     }
 }
 
