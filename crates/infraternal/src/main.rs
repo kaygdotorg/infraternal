@@ -98,14 +98,14 @@ mod up;
 /// Link mode for `up`: the join link's secret, link text, QR code and refusals (#801, D498).
 #[cfg(machine_up)]
 mod up_link;
-/// Link mode for `up`: waiting for the join answer, checking its tag and handing the rest to
-/// the process that holds the identity key (#801 L1, D498).
-#[cfg(all(machine_up, target_os = "linux"))]
-mod up_link_wait;
 /// The root helper as the key holder of a join link, and the pipe `up` reaches it over
 /// (#801 L1).
 #[cfg(all(machine_up, target_os = "linux"))]
 mod up_link_helper;
+/// Link mode for `up`: waiting for the join answer, checking its tag and handing the rest to
+/// the process that holds the identity key (#801 L1, D498).
+#[cfg(all(machine_up, target_os = "linux"))]
+mod up_link_wait;
 
 #[cfg(feature = "plugin-server")]
 mod install;
@@ -1054,6 +1054,24 @@ fn run_up(matches: &ArgMatches, json_output: bool) -> ExitCode {
         any(feature = "plugin-server", feature = "plugin-mesh")
     )))]
     let host_firewall_allow = Vec::new();
+    // The join link's options exist only where a device joins by link (#801 L1).
+    #[cfg(target_os = "linux")]
+    let flags = up::LinkFlags {
+        link: matches.get_flag("link"),
+        rejoin: matches.get_flag("rejoin"),
+        abort: matches.get_flag("abort"),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let flags = up::LinkFlags::default();
+    if flags.abort && !flags.rejoin {
+        return report_failure_as(
+            "up",
+            "--abort only stops a re-join.",
+            "run infraternal up --rejoin --abort".to_owned(),
+            json_output,
+            Exit::Usage,
+        );
+    }
     up::with_cancellation(
         Some(server.as_str()),
         |cancelled| async move {
@@ -1062,7 +1080,7 @@ fn run_up(matches: &ArgMatches, json_output: bool) -> ExitCode {
             if !matches.get_flag("system") {
                 return up::macos_user::run(server, json_output, &cancelled).await;
             }
-            up::run(server, &host_firewall_allow, json_output, &cancelled).await
+            up::run(server, &host_firewall_allow, flags, json_output, &cancelled).await
         },
         json_output,
     )

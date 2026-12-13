@@ -27,6 +27,11 @@ pub(crate) mod macos_user;
 #[path = "up_termination.rs"]
 mod termination;
 
+/// `up`'s join link on Linux: the person's side and the root helper's (#801 L1).
+#[cfg(target_os = "linux")]
+#[path = "up_link_flow.rs"]
+mod link_flow;
+
 /// Exercise private setup-key input while the roster installer handoff is being built.
 #[cfg(test)]
 #[path = "up_setup_key.rs"]
@@ -38,9 +43,10 @@ use base64::{
 };
 use hyper::StatusCode;
 use infraternal_plugin_remote::enrollment::{JoinInvitation, JoinRefusalReason, Mode};
-use infraternal_sign_in::{
-    DeviceApproval, DeviceRedeemRequest, join_approval_link, parse_start_response,
-};
+/// A Mac still shows the plain approval link; a Linux device shows only its join link.
+#[cfg(not(target_os = "linux"))]
+use infraternal_sign_in::join_approval_link;
+use infraternal_sign_in::{DeviceApproval, DeviceRedeemRequest, parse_start_response};
 use serde_json::json;
 use std::{
     env, fs,
@@ -172,6 +178,18 @@ pub(crate) enum Failure {
     MissingNft(Distribution),
     /// The host firewall rules given to `up`, or the SSH session, could not be read.
     HostFirewall,
+    /// Join-link mode cannot start here (join-link §4, §7 "Re-joining").
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "only a Linux device joins by link (#801 L1)")
+    )]
+    Link(crate::up_link::LinkRefusal),
+    /// The join link's request ended without a join: it expired, or nobody approved it.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "only a Linux device joins by link (#801 L1)")
+    )]
+    LinkEnded,
 }
 
 impl Failure {
@@ -187,7 +205,9 @@ impl Failure {
             | Self::HostFirewall
             | Self::SudoDenied
             | Self::UntrustedTool
-            | Self::InstallConflict => CommandState::Refused,
+            | Self::InstallConflict
+            | Self::Link(_)
+            | Self::LinkEnded => CommandState::Refused,
             Self::Unreachable | Self::Certificate => CommandState::Unknown,
             Self::Partial
             | Self::Throttled
@@ -210,7 +230,9 @@ impl Failure {
             | Self::SudoDenied
             | Self::UntrustedTool
             | Self::InstallConflict
-            | Self::HostFirewall => Exit::NotAllowed,
+            | Self::HostFirewall
+            | Self::Link(_)
+            | Self::LinkEnded => Exit::NotAllowed,
             Self::Unsupported
             | Self::NotInfraternal
             | Self::SudoUnavailable
@@ -263,6 +285,8 @@ impl Failure {
             Self::NoSystemd => {
                 "infraternal up installs a systemd system service, and systemctl is not installed in a system directory."
             }
+            Self::Link(refusal) => link_refusal_text(refusal).0,
+            Self::LinkEnded => "The join link ended before this device joined.",
         }
     }
 
@@ -340,6 +364,11 @@ impl Failure {
                 "This host doesn't have systemd.",
                 "Run infraternal up on a host that uses systemd.",
             ),
+            Self::Link(refusal) => link_refusal_text(refusal),
+            Self::LinkEnded => (
+                self.message(),
+                "Run infraternal up again for a new link, and approve it within ten minutes.",
+            ),
         }
     }
 
@@ -361,6 +390,41 @@ impl Failure {
             _ => None,
         }
     }
+}
+
+/// Why link mode refused to start, and what to do instead, in the words a person reads (D469:
+/// "device"; join-link §4 and §7 "Re-joining").
+const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static str, &'static str) {
+    use crate::up_link::LinkRefusal;
+    match refusal {
+        LinkRefusal::NoTerminal => (
+            "Joining shows a link on this device's terminal, and there is no terminal here.",
+            "Run infraternal up in a terminal on this device, or use a setup key.",
+        ),
+        LinkRefusal::RelayedSession => (
+            "This terminal passes through the infraternal server, so it can't show the join link.",
+            "Run infraternal up over SSH or at the console, or use a setup key.",
+        ),
+        LinkRefusal::AlreadyInRoster => (
+            "This device is already in a roster.",
+            "Run infraternal up --rejoin to join again.",
+        ),
+    }
+}
+
+/// What the person asked `up` for besides the server: the join link's options (#801 L1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "only a Linux device joins by link (#801 L1)")
+)]
+pub(crate) struct LinkFlags {
+    /// `--link`: join by link. Every Linux join does; on an installed device it re-joins.
+    pub(crate) link: bool,
+    /// `--rejoin`: join again, even with a roster (join-link §7 "Re-joining").
+    pub(crate) rejoin: bool,
+    /// `--rejoin --abort`: leave the re-joining state for the roster in force.
+    pub(crate) abort: bool,
 }
 
 /// The Linux family of this machine, only to name the command that installs a missing tool.
@@ -680,6 +744,7 @@ impl Machine {
 pub(crate) async fn run(
     server_input: &str,
     host_firewall_allow: &[String],
+    flags: LinkFlags,
     json_output: bool,
     cancelled: &Cancellation,
 ) -> Result<ExitCode, Failure> {
@@ -785,6 +850,15 @@ pub(crate) async fn run(
     machine.tool(&machine.systemctl, Failure::NoSystemd)?;
     #[cfg(target_os = "linux")]
     require_system_tools(&machine)?;
+    // An installed device joins the roster again by link, with no new install (join-link §7
+    // "Re-joining", §9).
+    #[cfg(target_os = "linux")]
+    if link_flow::installed() && (flags.link || flags.rejoin) {
+        check_server(&server).await?;
+        return link_flow::rejoin(&server, &origin, sudo, flags, json_output, cancelled).await;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = flags;
     install_preflight(&machine)?;
     // The local refusals above need neither the network nor privileges, so they still come
     // first (#713). Everything below asks for administrator access or the server's approval,
@@ -804,6 +878,22 @@ pub(crate) async fn run(
         run_sudo_helper(check, INSTALL_CHECK_REQUEST, cancelled).await?;
     }
     let hostname = local_hostname();
+    // Every Linux join is a join link (join-link §7, "Downgrade is closed"). The terminal is
+    // checked before sudo or the server is asked for anything, and the root helper holds the
+    // identity key and names the installation ID, so a second run reuses both.
+    #[cfg(target_os = "linux")]
+    let terminal = link_flow::open_terminal(flags)?;
+    #[cfg(target_os = "linux")]
+    let mut link = match link_flow::Link::begin(sudo, flags, &hostname, terminal, json_output)
+        .await
+        .inspect_err(|_| eprintln!("{}", nothing_installed()))?
+    {
+        link_flow::Begun::Offer(link) => link,
+        link_flow::Begun::Aborted => return Ok(nothing_to_abort(json_output)),
+    };
+    #[cfg(target_os = "linux")]
+    let host_id = link.host_id();
+    #[cfg(not(target_os = "linux"))]
     let host_id = uuid::Uuid::new_v4();
     #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
     let old = retire_previous::inspect(json_output);
@@ -817,10 +907,19 @@ pub(crate) async fn run(
             .map_err(|error| map_remote_failure(&error))?;
         let fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode(key_digest));
         let short_key = machine_key_short(&fingerprint).ok_or(Failure::Failed)?;
+        #[cfg(target_os = "linux")]
+        let body = link.start_body(&server, &hostname, &fingerprint)?;
+        #[cfg(not(target_os = "linux"))]
         let body = machine_start_body(host_id, &hostname, &fingerprint, JoinMode::System)?;
         let approval = start_approval(&server, &body).await?;
-        let link = join_approval_link(&server, &approval.user_code);
-        print_approval(json_output, &short_key, &approval.user_code, &link)?;
+        // The link carries the join secret: only the controlling terminal sees it (§4).
+        #[cfg(target_os = "linux")]
+        link.show(&server, &approval.user_code)?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let link = join_approval_link(&server, &approval.user_code);
+            print_approval(json_output, &short_key, &approval.user_code, &link)?;
+        }
         let progress = Progress::start(
             "Waiting for approval",
             infraternal_plugin_api::present::OutputStyle::for_progress(
@@ -830,6 +929,11 @@ pub(crate) async fn run(
             ),
             infraternal_plugin_api::present::Tone::Attention,
         );
+        // The approver's answer, this device's possession proof and the keeper's commit come
+        // first; the server approves the request only once the roster took this device.
+        #[cfg(target_os = "linux")]
+        link.wait(&server, &approval.poll_token, approval.lifetime)
+            .await?;
         let invitation = wait_for_approval(
             &server,
             &approval,
@@ -857,6 +961,9 @@ pub(crate) async fn run(
         _ => None,
     };
     invitation.wipe();
+    #[cfg(target_os = "linux")]
+    let installed = link.install(&payload).await;
+    #[cfg(not(target_os = "linux"))]
     let installed = invoke_sudo(sudo, &payload, json_output, cancelled).await;
     if cancelled.received().is_some() {
         if installed.is_ok() {
@@ -918,6 +1025,21 @@ pub(crate) async fn run(
         json_output,
         Exit::Ok,
     ))
+}
+
+/// `up --rejoin --abort` on a device with no install: there is no re-joining state to leave.
+#[cfg(target_os = "linux")]
+fn nothing_to_abort(json_output: bool) -> ExitCode {
+    emit(
+        CommandResult::new(
+            "up",
+            CommandState::Ready,
+            "This device has no install, so it is not re-joining.",
+            json!({"rejoin": "none"}),
+        ),
+        json_output,
+        Exit::Ok,
+    )
 }
 
 /// Parse the small administrator-rule list used by a fresh system installation.
@@ -1035,9 +1157,24 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
             }
         }
     }
-    let mut input = Zeroizing::new(Vec::new());
+    // The first four bytes say what `up` asks for: a join link's start frame keeps the pipe
+    // open for the whole link (#801 L1); anything else is one private input read to its end.
+    let mut marker = [0; 4];
+    let mut marker_read = 0;
+    while marker_read < marker.len() {
+        match private_input.read(&mut marker[marker_read..]) {
+            Ok(0) => break,
+            Ok(read) => marker_read += read,
+            Err(_) => return Err(Failure::Refused(JoinRefusalReason::HandoffInvalid)),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if marker_read == marker.len() && marker == crate::up_link_helper::START {
+        return link_flow::helper(&machine, &origin, private_input);
+    }
+    let mut input = Zeroizing::new(marker[..marker_read].to_vec());
     private_input
-        .take((MAX_HANDOFF_BYTES + 1) as u64)
+        .take((MAX_HANDOFF_BYTES + 1 - marker_read) as u64)
         .read_to_end(&mut input)
         .map_err(|_| Failure::Refused(JoinRefusalReason::HandoffInvalid))?;
     if input.as_slice() == INSTALL_CHECK_REQUEST {
@@ -1045,6 +1182,25 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
         return Ok(());
     }
     let handoff = read_handoff(&mut input.as_slice())?;
+    install_handoff(
+        &machine,
+        &origin,
+        handoff,
+        #[cfg(target_os = "linux")]
+        None,
+    )
+}
+
+/// Install from an approved handoff as root, keeping the local install under rollback until
+/// the service is active. A join link's accepted roster (`settle`) is pinned into the agent's
+/// folder right before the service first starts, and taken back if that start fails
+/// (`up_link_helper::activate_settled`).
+fn install_handoff(
+    machine: &Machine,
+    origin: &str,
+    handoff: Handoff,
+    #[cfg(target_os = "linux")] settle: Option<crate::up_link_helper::Settle>,
+) -> Result<(), Failure> {
     #[cfg(all(
         target_os = "linux",
         any(feature = "plugin-mesh", feature = "plugin-server")
@@ -1143,9 +1299,15 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
             let finished: Result<(), Failure> = async {
                 cancelled.check().map_err(|_| Failure::Failed)?;
                 #[cfg(target_os = "linux")]
-                let activation = copied
-                    .map_err(io::Error::other)
-                    .and_then(|image| install.activate_copied(image?));
+                let activation = crate::up_link_helper::activate_settled(
+                    settle.as_ref(),
+                    Path::new(SERVICE_DATA),
+                    || {
+                        copied
+                            .map_err(io::Error::other)
+                            .and_then(|image| install.activate_copied(image?))
+                    },
+                );
                 #[cfg(target_os = "macos")]
                 let activation =
                     env::current_exe().and_then(|image| install.activate(&image, host));
@@ -1266,6 +1428,13 @@ fn joined_message(hostname: &str) -> String {
 
 /// The device-approval request body for one fresh machine, built by the shared sign-in crate
 /// from this join mode's wire text and execution uid.
+#[cfg_attr(
+    target_os = "linux",
+    allow(
+        dead_code,
+        reason = "a Linux device joins by link (#801 L1); macOS and the tests still use it"
+    )
+)]
 fn machine_start_body(
     host_id: uuid::Uuid,
     hostname: &str,
@@ -1300,6 +1469,13 @@ fn machine_key_short(fingerprint: &str) -> Option<String> {
 }
 
 /// Draw the same terminal QR used for other browser approval links.
+#[cfg_attr(
+    target_os = "linux",
+    allow(
+        dead_code,
+        reason = "a Linux device joins by link (#801 L1); macOS and the tests still use it"
+    )
+)]
 fn approval_qr(link: &str) -> Result<String, Failure> {
     crate::sign_in::terminal_qr(link).ok_or(Failure::Failed)
 }
@@ -1341,6 +1517,13 @@ fn nothing_installed() -> String {
 }
 
 /// Print the link and matching codes on the interactive stream used for approval.
+#[cfg_attr(
+    target_os = "linux",
+    allow(
+        dead_code,
+        reason = "a Linux device joins by link (#801 L1); macOS and the tests still use it"
+    )
+)]
 fn print_approval(
     json_output: bool,
     short_key: &str,
@@ -1785,6 +1968,13 @@ fn trusted_tool(candidates: &[&str], missing: Failure) -> Result<PathBuf, Failur
 }
 
 /// Send enrollment input privately and preserve local preflight refusals from the helper.
+#[cfg_attr(
+    target_os = "linux",
+    allow(
+        dead_code,
+        reason = "a Linux device joins by link (#801 L1); macOS and the tests still use it"
+    )
+)]
 async fn invoke_sudo(
     command: Command,
     payload: &[u8],
@@ -1821,6 +2011,20 @@ async fn run_sudo_helper(
     );
     let status = status.map_err(|_| Failure::Partial)?;
     read.map_err(|_| Failure::Partial)?;
+    judge_helper(&output, status, sent.is_ok())
+}
+
+/// Read the root helper's result from its text markers (`UP_RESULT=`, `UP_STAGE=`,
+/// `UP_REASON=` and the preflight markers) and its exit status. `sent` says whether its
+/// private input was written in full, which tells a refused sudo from a helper that failed.
+///
+/// # Errors
+/// The helper's [`Failure`].
+fn judge_helper(
+    output: &[u8],
+    status: std::process::ExitStatus,
+    sent: bool,
+) -> Result<(), Failure> {
     if output
         .split(|byte| *byte == b'\n')
         .any(|line| line == b"UP_PREFLIGHT_REFUSED")
@@ -1836,7 +2040,7 @@ async fn run_sudo_helper(
     let installation_started = output
         .split(|byte| *byte == b'\n')
         .any(|line| line == b"UP_STAGE=installation");
-    if let Some(code) = parse_result_marker(&output) {
+    if let Some(code) = parse_result_marker(output) {
         if code == 0 {
             return Ok(());
         }
@@ -1844,7 +2048,7 @@ async fn run_sudo_helper(
             eprintln!("{}", nothing_installed());
         }
         if code == Failure::Permission.exit_code()
-            && let Some(reason) = parse_reason_marker(&output)
+            && let Some(reason) = parse_reason_marker(output)
         {
             return Err(Failure::Refused(reason));
         }
@@ -1861,7 +2065,7 @@ async fn run_sudo_helper(
     } else {
         eprintln!("{}", nothing_installed());
     }
-    if status.code() == Some(1) && sent.is_ok() {
+    if status.code() == Some(1) && sent {
         Err(Failure::SudoDenied)
     } else {
         Err(Failure::Partial)

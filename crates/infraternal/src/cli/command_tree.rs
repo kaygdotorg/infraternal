@@ -540,6 +540,26 @@ mod tests {
         );
     }
 
+    /// The join link's options parse as flags on Linux `up` (#801 L1).
+    #[cfg(all(feature = "remote", target_os = "linux"))]
+    #[test]
+    fn up_accepts_the_join_link_flags() {
+        let registry = registry().expect("action registry");
+        let matches = build(&registry)
+            .try_get_matches_from([
+                "infraternal",
+                "up",
+                "https://mesh.example.org",
+                "--rejoin",
+                "--abort",
+            ])
+            .expect("join link flags");
+        let selected = selected(&matches);
+        assert!(selected.matches.get_flag("rejoin"));
+        assert!(selected.matches.get_flag("abort"));
+        assert!(!selected.matches.get_flag("link"));
+    }
+
     #[test]
     fn sign_in_accepts_repeated_additional_scopes() {
         let registry = registry().expect("action registry");

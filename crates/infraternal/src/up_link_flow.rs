@@ -1,0 +1,667 @@
+//! `up`'s join link on Linux, end to end (#801 L1, D498, D532; `contracts/join-link.md` §7).
+//!
+//! Two processes take part, and this module holds both halves:
+//!
+//! - **`up`, as the person's account** ([`join`]): checks the terminal, starts the root helper,
+//!   draws `s`, sends the start request with the offer and `tag_machine`, shows the link and
+//!   its QR code on the controlling terminal only, waits for the approver's answer
+//!   (`up_link_wait`), then redeems the approved request.
+//! - **The root helper** ([`helper`]): holds the identity key, answers the offer and each
+//!   possession proof (`up_link_helper`), and then installs a fresh device (pinning its roster
+//!   right before the service first starts, `up_link_helper::activate_settled`) or pins the roster of an
+//!   installed one, inside the durable re-joining state (§7 "Re-joining").
+//!
+//! The server's join-link routes are reached through [`HttpLinkServer`]. Its words for the
+//! person say "device", never "host" (D469).
+
+use std::io::{self, Read};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use infraternal_agent::browser_peers::IdentityHome;
+use infraternal_agent::host_roster;
+use infraternal_sign_in::join_link::{
+    LinkCheckpoint, LinkCheckpointRequest, LinkSubjectReply, LinkSubjectRequest, LinkWait,
+    LinkWaitRequest,
+};
+use url::Url;
+use zeroize::Zeroizing;
+
+use super::{Failure, JoinRefusalReason, LinkFlags, Machine, SERVICE_DATA};
+use crate::up_link_helper::{self as pipe, JOIN_DATA, Served, Started, serve, write_started};
+use crate::up_link_wait::{LinkServer, WireFailure};
+
+/// The shortest time between two `link-wait` calls. The server holds a call open for up to ten
+/// seconds when nothing is new, so this only paces answers it gives at once (a committed
+/// change the key holder refused, or a passing error).
+const MIN_WAIT_GAP: Duration = Duration::from_secs(1);
+
+/// The longest JSON reply the small join-link routes send.
+const MAX_ANSWER_BYTES: usize = 64 * 1024;
+
+/// The longest `link-checkpoint` reply: the largest snapshot a verifier reads, in unpadded
+/// base64url, plus the JSON around it.
+const MAX_CHECKPOINT_REPLY_BYTES: usize =
+    infraternal_roster::limits::MAX_SNAPSHOT_BYTES.div_ceil(3) * 4 + 64;
+
+/// How long one join-link call may take, beyond the server's own ten-second wait.
+const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The server's join-link routes for one request, with its poll token.
+pub(super) struct HttpLinkServer<'a> {
+    /// The configured server.
+    server: &'a Url,
+    /// The poll token from the start reply.
+    token: &'a str,
+    /// When the last `link-wait` call started.
+    last_wait: Option<Instant>,
+}
+
+impl<'a> HttpLinkServer<'a> {
+    /// The routes of `server` for the request whose poll token is `token`.
+    pub(super) const fn new(server: &'a Url, token: &'a str) -> Self {
+        Self {
+            server,
+            token,
+            last_wait: None,
+        }
+    }
+
+    /// POST `body` to `path` and read at most `max` bytes back.
+    async fn post(
+        &self,
+        path: &'static str,
+        body: &impl serde::Serialize,
+        preference: Option<&str>,
+        max: usize,
+    ) -> Result<(hyper::StatusCode, Zeroizing<Vec<u8>>), WireFailure> {
+        let body = Zeroizing::new(serde_json::to_vec(body).map_err(|_| WireFailure::Transient)?);
+        let mut started = false;
+        match tokio::time::timeout(
+            CALL_TIMEOUT,
+            crate::remote::post_json(
+                self.server,
+                path,
+                bytes::Bytes::copy_from_slice(&body),
+                None,
+                max,
+                &mut started,
+                preference,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(response)) => Ok((response.status, response.body)),
+            Ok(Err(_)) | Err(_) => Err(WireFailure::Transient),
+        }
+    }
+}
+
+/// What a refused call means for the wait: an unknown poll token is a request that is over;
+/// anything else is passing.
+fn refused(status: hyper::StatusCode) -> WireFailure {
+    match status {
+        hyper::StatusCode::UNAUTHORIZED
+        | hyper::StatusCode::FORBIDDEN
+        | hyper::StatusCode::NOT_FOUND
+        | hyper::StatusCode::GONE => WireFailure::Gone,
+        _ => WireFailure::Transient,
+    }
+}
+
+impl LinkServer for HttpLinkServer<'_> {
+    async fn wait(&mut self, after: u32) -> Result<LinkWait, WireFailure> {
+        if let Some(last) = self.last_wait {
+            tokio::time::sleep_until((last + MIN_WAIT_GAP).into()).await;
+        }
+        self.last_wait = Some(Instant::now());
+        let request = LinkWaitRequest {
+            token: self.token.to_owned(),
+            after,
+        };
+        let (status, body) = self
+            .post(
+                "/auth/link-wait",
+                &request,
+                Some("wait=10"),
+                MAX_ANSWER_BYTES,
+            )
+            .await?;
+        if status != hyper::StatusCode::OK {
+            return Err(refused(status));
+        }
+        serde_json::from_slice(&body).map_err(|_| WireFailure::Transient)
+    }
+
+    async fn checkpoint(&mut self, pin: &str) -> Result<Vec<u8>, WireFailure> {
+        let request = LinkCheckpointRequest {
+            token: self.token.to_owned(),
+            pin: pin.to_owned(),
+        };
+        let (status, body) = self
+            .post(
+                "/auth/link-checkpoint",
+                &request,
+                None,
+                MAX_CHECKPOINT_REPLY_BYTES,
+            )
+            .await?;
+        // A checkpoint the server no longer has makes the answer stale: keep waiting for the
+        // next one, never end the request on it.
+        if status != hyper::StatusCode::OK {
+            return Err(WireFailure::Transient);
+        }
+        let reply: LinkCheckpoint =
+            serde_json::from_slice(&body).map_err(|_| WireFailure::Transient)?;
+        URL_SAFE_NO_PAD
+            .decode(reply.checkpoint)
+            .map_err(|_| WireFailure::Transient)
+    }
+
+    async fn subject(
+        &mut self,
+        seq: u32,
+        subject_sig: &str,
+    ) -> Result<LinkSubjectReply, WireFailure> {
+        let request = LinkSubjectRequest {
+            token: self.token.to_owned(),
+            seq,
+            subject_sig: subject_sig.to_owned(),
+        };
+        let (status, body) = self
+            .post("/auth/link-subject", &request, None, MAX_ANSWER_BYTES)
+            .await?;
+        if status != hyper::StatusCode::OK {
+            return Err(refused(status));
+        }
+        serde_json::from_slice(&body).map_err(|_| WireFailure::Transient)
+    }
+}
+
+/// The root helper's whole join link: see the module docs. `input` is the helper's stdin right
+/// after the start frame's tag; the frames go out on stdout, and today's text markers follow
+/// them once the link phase ends.
+///
+/// # Errors
+/// The [`Failure`] the run ends with; `up` has already been told why when it can be.
+pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> Result<(), Failure> {
+    let invalid = || Failure::Refused(JoinRefusalReason::HandoffInvalid);
+    let mut length = [0; 4];
+    input.read_exact(&mut length).map_err(|_| invalid())?;
+    let length = usize::try_from(u32::from_be_bytes(length)).map_err(|_| invalid())?;
+    if length > 1 + 128 {
+        return Err(invalid());
+    }
+    let mut payload = vec![0; length];
+    input.read_exact(&mut payload).map_err(|_| invalid())?;
+    let pipe::Start {
+        rejoin,
+        abort,
+        name,
+    } = pipe::parse_start(&payload).map_err(|_| invalid())?;
+    let mut output = io::stdout();
+    let tell = |output: &mut io::Stdout, failure: Failure| {
+        // The person reads the reason from `up`; a broken pipe here changes nothing.
+        let _ = write_started(output, &Started::Failed(failure.exit_code()));
+        failure
+    };
+    let installed = installed_home().map_err(|_| tell(&mut output, Failure::LocalState))?;
+    if abort {
+        // §7 "Re-joining" step 5: back to the set in force (no anchor for a device that never
+        // had one). A device with no install has nothing to leave.
+        if let Some(home) = &installed {
+            abort_rejoin(home).map_err(|error| {
+                eprintln!("infraternal up: {error}");
+                tell(&mut output, Failure::LocalState)
+            })?;
+        }
+        return write_started(&mut output, &Started::Aborted).map_err(|_| Failure::Failed);
+    }
+    match installed {
+        None => {
+            super::install_preflight(machine).map_err(|failure| tell(&mut output, failure))?;
+            let holder = pipe::fresh_holder(Path::new(JOIN_DATA), name).map_err(|error| {
+                eprintln!("infraternal up: {error}");
+                tell(&mut output, Failure::LocalState)
+            })?;
+            write_started(&mut output, &Started::Offer(holder.offer().clone()))
+                .map_err(|_| Failure::Failed)?;
+            match serve(&mut ReadAdapter(input), &mut output, holder) {
+                Ok(Served::Install(handoff, settle)) => {
+                    let handoff = super::read_handoff(&mut handoff.as_slice())?;
+                    super::install_handoff(machine, origin, handoff, Some(settle))
+                }
+                Ok(Served::Pin(_) | Served::Closed) | Err(_) => Err(Failure::Failed),
+            }
+        }
+        Some(home) => {
+            if !rejoin && host_roster::holds_anchor(&home).map_err(|_| Failure::LocalState)? {
+                let _ = write_started(&mut output, &Started::InRoster);
+                return Err(Failure::Link(crate::up_link::LinkRefusal::AlreadyInRoster));
+            }
+            enter_rejoin(&home).map_err(|error| {
+                eprintln!("infraternal up: {error}");
+                tell(&mut output, Failure::LocalState)
+            })?;
+            let offer = host_roster::own_offer(&home, name).map_err(|error| {
+                eprintln!("infraternal up: {error}");
+                tell(&mut output, Failure::LocalState)
+            })?;
+            let holder = pipe::Holder::new(home.clone(), offer.clone());
+            write_started(&mut output, &Started::Offer(offer)).map_err(|_| Failure::Failed)?;
+            match serve(&mut ReadAdapter(input), &mut output, holder) {
+                Ok(Served::Pin(accepted)) => {
+                    host_roster::pin_link_join(&home, &accepted).map_err(|error| {
+                        eprintln!("infraternal up: {error}");
+                        Failure::LocalState
+                    })?;
+                    tell_agent("roster.rejoin.reload")
+                        .map_err(|_| Failure::Partial)
+                        .inspect_err(|_| {
+                            eprintln!(
+                                "This device joined, but its infraternal agent did not reload. Restart infraternal-agent.service."
+                            );
+                        })
+                }
+                // The device stays re-joining (§7 step 5): `up --rejoin` starts again.
+                Ok(Served::Install(..) | Served::Closed) | Err(_) => Err(Failure::Failed),
+            }
+        }
+    }
+}
+
+/// `&mut dyn Read` as a sized reader for the frame functions.
+struct ReadAdapter<'a>(&'a mut dyn Read);
+
+impl Read for ReadAdapter<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+/// The installed agent's identity home, or `None` on a device with no install yet. The host ID
+/// comes from the agent's own enrollment, read as the agent reads it.
+///
+/// # Errors
+/// An enrollment that exists but cannot be read safely.
+fn installed_home() -> io::Result<Option<IdentityHome>> {
+    let data = Path::new(SERVICE_DATA);
+    match crate::remote::local_enrolled_host(data, 0) {
+        Ok(installation) => Ok(Some(IdentityHome {
+            data: data.to_owned(),
+            installation,
+        })),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Enter the durable re-joining state for `home` (§7 "Re-joining" step 2): on disk first, then
+/// the running infraternal agent is told and its answer awaited, so no roster sync writes
+/// while this helper pins. An agent that is not running reads the state when it starts.
+///
+/// # Errors
+/// The state could not be written, or the running agent refused it.
+fn enter_rejoin(home: &IdentityHome) -> io::Result<()> {
+    if !infraternal_agent::browser_peers::set_identity_home(home.clone()) {
+        return Err(io::Error::other("another identity home is set"));
+    }
+    host_roster::enter_rejoin()?;
+    tell_agent("roster.rejoin.enter")
+}
+
+/// Leave the re-joining state for `home` (§7 "Re-joining" step 5): the set in force comes back
+/// on disk, then the running agent reloads it.
+///
+/// # Errors
+/// The state could not be removed, or the running agent refused.
+fn abort_rejoin(home: &IdentityHome) -> io::Result<()> {
+    if !infraternal_agent::browser_peers::set_identity_home(home.clone()) {
+        return Err(io::Error::other("another identity home is set"));
+    }
+    host_roster::abort_rejoin()?;
+    tell_agent("roster.rejoin.abort")
+}
+
+/// Call `action` (a `roster.rejoin.*` step, input `{}`) on the running system infraternal
+/// agent's local socket. No agent running is not an error: it reads the state from disk when
+/// it starts.
+///
+/// # Errors
+/// The agent answered and refused, or its socket is unsafe.
+fn tell_agent(action: &str) -> io::Result<()> {
+    let state = match crate::component_cli::agent_state(None) {
+        Ok(state) => state,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    match runtime.block_on(infraternal_agent::plugin_control::call(
+        &state, action, b"{}",
+    )) {
+        Ok(_) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether this device has a system install already: the agent's folder exists. An ordinary
+/// account can see it through the shared base's search permission, and the root helper
+/// decides again from the agent's own enrollment.
+pub(super) fn installed() -> bool {
+    std::fs::symlink_metadata(SERVICE_DATA).is_ok()
+}
+
+/// Check where `up` runs before anything is drawn or asked for (§4, §7 "Re-joining" step 1),
+/// and open the controlling terminal the link goes to.
+///
+/// # Errors
+/// [`Failure::Link`] with the first refusal that applies.
+pub(super) fn open_terminal(flags: LinkFlags) -> Result<std::fs::File, Failure> {
+    let terminal = std::fs::OpenOptions::new().write(true).open("/dev/tty");
+    let relayed = std::env::var_os("INFRATERNAL_SESSION").is_some_and(|value| !value.is_empty());
+    crate::up_link::check_link_mode(crate::up_link::LinkSituation {
+        terminal: terminal.is_ok(),
+        relayed,
+        // The root helper reads the anchor and refuses a device in a roster (`Started::InRoster`).
+        holds_anchor: false,
+        rejoin: flags.rejoin,
+    })
+    .map_err(Failure::Link)?;
+    terminal.map_err(|_| Failure::Link(crate::up_link::LinkRefusal::NoTerminal))
+}
+
+/// The root helper during one join link, as `up` holds it: the pipe, the helper process, the
+/// offer, the controlling terminal and, once drawn, the half of the request that holds `s`.
+pub(super) struct Link {
+    /// The helper's stdout and stdin.
+    pipe: pipe::PipeHolder<tokio::process::ChildStdout, tokio::process::ChildStdin>,
+    /// The helper process.
+    child: tokio::process::Child,
+    /// The offer the helper built.
+    offer: infraternal_roster::join_link::HostOffer,
+    /// `s` and the digests every tag covers; dropped (and wiped) once the join is decided.
+    tags: Option<infraternal_agent::host_roster::link::LinkTags>,
+    /// The controlling terminal, where the link and QR code go.
+    terminal: std::fs::File,
+}
+
+/// What starting the helper gave.
+pub(super) enum Begun {
+    /// The helper offered: run the link.
+    Offer(Link),
+    /// `--rejoin --abort` finished in the helper; nothing more to do.
+    Aborted,
+}
+
+impl Link {
+    /// Start the root helper through `sudo` in link mode and read its offer. The sudo prompt
+    /// comes here, before any link exists, so no approval waits on a password.
+    ///
+    /// # Errors
+    /// sudo could not start the helper, or the helper refused: a device in a roster
+    /// ([`Failure::Link`]), or the [`Failure`] it reported.
+    pub(super) async fn begin(
+        sudo: std::process::Command,
+        flags: LinkFlags,
+        name: &str,
+        terminal: std::fs::File,
+        json_output: bool,
+    ) -> Result<Begun, Failure> {
+        super::system_elevation_prompt().print_to_stderr(json_output);
+        let mut child = tokio::process::Command::from(sudo)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| Failure::SudoUnavailable)?;
+        let input = child.stdout.take().ok_or(Failure::Runtime)?;
+        let output = child.stdin.take().ok_or(Failure::Runtime)?;
+        let mut pipe = pipe::PipeHolder::new(input, output);
+        let started = pipe.start(flags.rejoin, flags.abort, name).await;
+        let started = match started {
+            Ok(started) => started,
+            // The helper never answered: sudo refused, or the helper failed before its frame.
+            Err(_) => {
+                let status = child.wait().await.map_err(|_| Failure::Partial)?;
+                return Err(if status.code() == Some(1) {
+                    Failure::SudoDenied
+                } else {
+                    Failure::Partial
+                });
+            }
+        };
+        match started {
+            Started::Offer(offer) => Ok(Begun::Offer(Self {
+                pipe,
+                child,
+                offer,
+                tags: None,
+                terminal,
+            })),
+            Started::Aborted => {
+                drop(pipe);
+                let _ = child.wait().await;
+                Ok(Begun::Aborted)
+            }
+            Started::InRoster => {
+                let _ = child.wait().await;
+                Err(Failure::Link(crate::up_link::LinkRefusal::AlreadyInRoster))
+            }
+            Started::Failed(code) => {
+                let _ = child.wait().await;
+                Err(Failure::from_code(code).unwrap_or(Failure::Failed))
+            }
+        }
+    }
+
+    /// The installation ID the helper offers: the host ID of the start request.
+    pub(super) fn host_id(&self) -> uuid::Uuid {
+        uuid::Uuid::from_bytes(self.offer.installation_id.0)
+    }
+
+    /// Draw `s` (after forbidding core dumps) and build the start request with the offer, the
+    /// identity key and `tag_machine` (§7 step 1).
+    ///
+    /// # Errors
+    /// No random source, or the machine facts are not the server's shape.
+    pub(super) fn start_body(
+        &mut self,
+        server: &Url,
+        hostname: &str,
+        fingerprint: &str,
+    ) -> Result<Vec<u8>, Failure> {
+        let secret = crate::up_link::draw_secret().map_err(|_| Failure::Runtime)?;
+        let origin = infraternal_roster::join_link::canonical_origin(server.as_str())
+            .map_err(|_| Failure::InvalidServer)?;
+        let tags =
+            infraternal_agent::host_roster::link::LinkTags::new(secret, &self.offer, &origin);
+        let link = infraternal_sign_in::join_link::LinkStart {
+            offer: URL_SAFE_NO_PAD.encode(self.offer.to_bytes()),
+            identity_key: URL_SAFE_NO_PAD.encode(&self.offer.identity_key.0[..]),
+            tag_machine: URL_SAFE_NO_PAD.encode(tags.tag_machine()),
+        };
+        self.tags = Some(tags);
+        infraternal_sign_in::machine_link_start_body(
+            self.host_id(),
+            hostname,
+            fingerprint,
+            super::JoinMode::System.wire_mode(),
+            super::JoinMode::System.invitation().1,
+            Some(&link),
+        )
+        .map_err(|_| Failure::Failed)
+    }
+
+    /// Show the link and its QR code on the controlling terminal only (§4).
+    ///
+    /// # Errors
+    /// The link cannot be built, or the terminal cannot be written.
+    pub(super) fn show(&mut self, server: &Url, user_code: &str) -> Result<(), Failure> {
+        let tags = self.tags.as_ref().ok_or(Failure::Runtime)?;
+        let link = crate::up_link::link_text(server.as_str(), user_code, tags.secret())
+            .map_err(|_| Failure::Failed)?;
+        let qr = crate::up_link::link_qr(&link).ok_or(Failure::Failed)?;
+        crate::up_link::show_on_terminal(&mut self.terminal, &link, &qr)
+            .map_err(|_| Failure::Link(crate::up_link::LinkRefusal::NoTerminal))
+    }
+
+    /// Wait for the approver's answer and the keeper's commit (§7 steps 4 to 6), then wipe
+    /// `s`. Each refusal is a "still waiting" line on stderr.
+    ///
+    /// # Errors
+    /// [`Failure::LinkEnded`] when the request ends without a join, or [`Failure::Partial`]
+    /// when the helper can no longer answer.
+    pub(super) async fn wait(
+        &mut self,
+        server: &Url,
+        poll_token: &str,
+        lifetime: Duration,
+    ) -> Result<(), Failure> {
+        let tags = self.tags.take().ok_or(Failure::Runtime)?;
+        let mut routes = HttpLinkServer::new(server, poll_token);
+        let joined = crate::up_link_wait::wait_for_join(
+            &tags,
+            &mut routes,
+            &mut self.pipe,
+            Instant::now() + lifetime,
+            Instant::now,
+            |note| eprintln!("{note}"),
+        )
+        .await;
+        drop(tags);
+        joined.map_err(|end| match end {
+            crate::up_link_wait::LinkEnd::Ended | crate::up_link_wait::LinkEnd::Expired => {
+                Failure::LinkEnded
+            }
+            crate::up_link_wait::LinkEnd::Holder(_) => Failure::Partial,
+        })
+    }
+
+    /// Hand the approved install to the helper (a fresh device) and read its markers as
+    /// before; the helper pins the roster right before the service first starts.
+    ///
+    /// # Errors
+    /// The helper's [`Failure`].
+    pub(super) async fn install(self, payload: &[u8]) -> Result<(), Failure> {
+        self.finish(pipe::INSTALL, payload).await
+    }
+
+    /// Ask the helper to pin on an installed device, which re-joined.
+    ///
+    /// # Errors
+    /// The helper's [`Failure`].
+    pub(super) async fn pin(self) -> Result<(), Failure> {
+        self.finish(pipe::PIN, &[]).await
+    }
+
+    /// Send the last frame, close the pipe and judge the helper's markers.
+    async fn finish(mut self, tag: [u8; 4], payload: &[u8]) -> Result<(), Failure> {
+        use tokio::io::AsyncReadExt as _;
+        let (mut input, output) = self
+            .pipe
+            .finish(tag, payload)
+            .await
+            .map_err(|_| Failure::Partial)?;
+        drop(output);
+        let mut markers = Vec::new();
+        input
+            .read_to_end(&mut markers)
+            .await
+            .map_err(|_| Failure::Partial)?;
+        let status = self.child.wait().await.map_err(|_| Failure::Partial)?;
+        super::judge_helper(&markers, status, true)
+    }
+}
+
+/// `up --link` or `up --rejoin` on a device that is already installed: the re-joining flow of
+/// §7 and §9. The root helper enters the durable re-joining state first; after the commit it
+/// pins the new roster and the running agent reloads. The approved request is redeemed so the
+/// server's request ends the same way as a fresh join, and this device keeps its enrollment:
+/// nothing is installed. `--rejoin --abort` only leaves the re-joining state.
+///
+/// # Errors
+/// The [`Failure`] that ended the re-join; the device stays re-joining after a failed link
+/// (§7 "Re-joining" step 5).
+pub(super) async fn rejoin(
+    server: &Url,
+    origin: &str,
+    sudo: std::process::Command,
+    flags: LinkFlags,
+    json_output: bool,
+    cancelled: &super::Cancellation,
+) -> Result<std::process::ExitCode, Failure> {
+    let terminal = open_terminal(flags)?;
+    let hostname = super::local_hostname();
+    let mut link = match Link::begin(sudo, flags, &hostname, terminal, json_output).await? {
+        Begun::Offer(link) => link,
+        Begun::Aborted => {
+            return Ok(super::emit(
+                super::CommandResult::new(
+                    "up",
+                    super::CommandState::Ready,
+                    "This device left the re-joining state and uses its earlier roster again.",
+                    serde_json::json!({"server": origin, "rejoin": "aborted"}),
+                ),
+                json_output,
+                super::Exit::Ok,
+            ));
+        }
+    };
+    let approval = async {
+        // The start request names a key fingerprint for the approval screen. A re-joining
+        // device keeps its enrollment and gets no new client key, so it names its identity
+        // key, the one the approver sees in the offer.
+        let fingerprint = format!(
+            "SHA256:{}",
+            base64::engine::general_purpose::STANDARD_NO_PAD
+                .encode(link.offer.identity_key.sha256())
+        );
+        let body = link.start_body(server, &hostname, &fingerprint)?;
+        let approval = super::start_approval(server, &body).await?;
+        link.show(server, &approval.user_code)?;
+        link.wait(server, &approval.poll_token, approval.lifetime)
+            .await?;
+        let mut invitation = super::wait_for_approval(
+            server,
+            &approval,
+            link.host_id(),
+            origin,
+            super::JoinMode::System,
+            None,
+        )
+        .await?;
+        invitation.wipe();
+        Ok::<_, Failure>(())
+    };
+    cancelled
+        .during(approval)
+        .await
+        .unwrap_or(Err(Failure::Failed))?;
+    link.pin().await?;
+    Ok(super::emit(
+        super::CommandResult::new(
+            "up",
+            super::CommandState::Ready,
+            "This device joined the roster again.",
+            serde_json::json!({"server": origin, "rejoin": "joined"}),
+        )
+        .with_text_next(vec![
+            "Check this device with infraternal status.".to_owned(),
+        ]),
+        json_output,
+        super::Exit::Ok,
+    ))
+}
