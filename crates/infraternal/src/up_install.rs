@@ -39,7 +39,7 @@ fn existing(path: &Path) -> io::Result<Option<fs::Metadata>> {
 
 /// Kernel and manager inspection stays separate from filesystem installation writes.
 #[path = "up_inspect.rs"]
-mod inspect;
+pub(super) mod inspect;
 /// The check that a refusal about other software prints no command, for `up`'s tests.
 #[cfg(test)]
 pub(super) use inspect::assert_no_command;
@@ -49,8 +49,8 @@ pub(super) use inspect::assert_no_command;
 #[path = "up_set_aside.rs"]
 pub(super) mod set_aside;
 
-/// What the service manager would really run for the agent's unit, checked before it
-/// starts (Astra #901 r16 P1-3, P2-5).
+/// What the service manager would really run for `up`'s two root units, the agent's and the
+/// firewall loader's, checked before either starts (Astra #901 r16 P1-3, P2-5; r17 P1-3).
 #[path = "up_effective_unit.rs"]
 pub(super) mod effective_unit;
 

@@ -2210,16 +2210,25 @@ fn own_executable() -> Result<PathBuf, Failure> {
     env::current_exe().map_err(|_| Failure::Refused(JoinRefusalReason::LocalExecutable))
 }
 
-/// The way out [`trusted_image`] prints for `executable`: copy it into the person's home
-/// folder, which only they and root can change, and run the copy. Not `/usr/local/bin`: the
-/// install's preflight refuses an `infraternal` there that isn't its own link, so that step
-/// would be refused again when followed (D545). `cp`, not `mv`, so it works for a file another
-/// account owns too (in a shared temporary folder the person may not remove it).
+/// The documented install command, saving a fresh, verified copy of infraternal into the
+/// person's home folder (`--output`): the way out whenever `up` won't run, or is about to
+/// move, the program running now (Astra r17 P1-1). It runs as the person, never with sudo.
+/// The installer checks the signed channel and the payload's checksum, then renames the copy
+/// into place, which replaces whatever entry has that name instead of following it.
+///
+/// Copying the refused program instead would trust a file `up` just found it couldn't trust,
+/// and print a path from disk into a shell command, so `up` never does that.
 #[cfg(target_os = "linux")]
-fn copy_home_step(executable: &Path) -> String {
+pub(in crate::up) const FRESH_COPY_COMMAND: &str =
+    "curl -fsSL https://infraternal.com/install.sh | sh -s -- --output ~/infraternal";
+
+/// The way out [`trusted_image`] prints: download a fresh copy with [`FRESH_COPY_COMMAND`]
+/// and run that. Not `/usr/local/bin`: the install's preflight refuses an `infraternal`
+/// there that isn't its own link, so that step would be refused again when followed (D545).
+#[cfg(target_os = "linux")]
+fn fresh_copy_step() -> String {
     format!(
-        "Copy it into your home folder and run it from there:\n  cp {} ~/infraternal\nThen run ~/infraternal with the same options.",
-        executable.display()
+        "Download a fresh copy into your home folder with the install command:\n  {FRESH_COPY_COMMAND}\nThen run ~/infraternal with the same options."
     )
 }
 
@@ -2236,7 +2245,7 @@ fn copy_home_step(executable: &Path) -> String {
 /// change it in between, and that is no new power: anything running as the person can
 /// already change what their `sudo` runs (their shell, its startup files, their `PATH`). So a
 /// program in the person's own folders, where the install script puts it, is run. One that
-/// any other account could change is refused, with [`copy_home_step`] as the way out.
+/// any other account could change is refused, with [`fresh_copy_step`] as the way out.
 ///
 /// # Errors
 /// [`JoinRefusalReason::LocalExecutable`], with the path and the way out printed.
@@ -2245,8 +2254,8 @@ fn trusted_image(machine: &Machine, executable: &Path, person: u32) -> Result<()
     let refuse = || {
         eprintln!(
             "infraternal up: {} can be changed by an account other than root or yours, so up won't ask for administrator access to run it. {}",
-            executable.display(),
-            copy_home_step(executable)
+            install::inspect::shown(&executable.to_string_lossy()),
+            fresh_copy_step()
         );
         Failure::Refused(JoinRefusalReason::LocalExecutable)
     };

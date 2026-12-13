@@ -1159,8 +1159,9 @@ fn a_set_aside_asks_sudo_once_and_the_helper_moves_the_install() {
 /// substitute machine's owner and the person are this test's account). A folder above it
 /// others may write to, even a sticky one, a
 /// link on the way, or a program its group may write are refused, and sudo is never asked.
-/// The printed way out works as printed: the program copied into the person's home folder
-/// runs (not `/usr/local/bin`, whose `infraternal` the install's preflight refuses).
+/// The printed way out is the install command into the person's home folder, never a copy
+/// of the refused file (Astra r17 P1-1); the program it leaves there runs (not
+/// `/usr/local/bin`, whose `infraternal` the install's preflight refuses).
 #[test]
 fn a_program_another_account_can_change_is_not_run_as_root() {
     let machine = Substitute::new(false);
@@ -1203,25 +1204,25 @@ fn a_program_another_account_can_change_is_not_run_as_root() {
         Err(Failure::Refused(JoinRefusalReason::LocalExecutable))
     );
     assert_eq!(machine.sudo_runs(), "");
-    // The printed way out, as printed, with `~` the person's home folder (D545).
-    let step = super::copy_home_step(&program);
+    // The printed way out is the install command, which saves a fresh, verified copy in the
+    // person's home folder; never a copy of the refused file, whose path it doesn't print
+    // (Astra r17 P1-1).
+    let step = super::fresh_copy_step();
     assert_eq!(
         step,
         format!(
-            "Copy it into your home folder and run it from there:\n  cp {} ~/infraternal\nThen run ~/infraternal with the same options.",
-            program.display()
+            "Download a fresh copy into your home folder with the install command:\n  {}\nThen run ~/infraternal with the same options.",
+            super::FRESH_COPY_COMMAND
         )
     );
+    assert!(!step.contains(&program.display().to_string()), "{step}");
+    assert!(!step.contains("cp "), "{step}");
+    // What the install command leaves (this test can't download): a program in a folder only
+    // the person can change, which `up` then runs.
     let home = machine.0.join("home/person");
     folders(&home);
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
-    let command = step.lines().nth(1).unwrap().trim();
-    let status = std::process::Command::new("sh")
-        .args(["-c", command])
-        .env("HOME", &home)
-        .status()
-        .unwrap();
-    assert!(status.success(), "{command}");
+    crate::test_executable::write(&home.join("infraternal"), "#!/bin/sh\n", 0o755);
     super::TEST_EXECUTABLE.set(Some(home.join("infraternal")));
     assert_eq!(
         up_with_flags(&listener, &server, starting_over()),
