@@ -359,3 +359,85 @@ fn a_plist_published_before_its_record_is_still_stopped() {
         "a job that stayed loaded was taken for stopped"
     );
 }
+
+/// A loaded job that no journal records as this build's (Astra #901 r13 P1 on the Mac) is
+/// never stopped: with no journal, or a journal that never named the plist, recovery stops
+/// with [`UnrecordedJob`], which `up` turns into the `AgentRunning` refusal. A job `up` did
+/// record and stop, still loaded after the stop, is the other error, never that one.
+#[test]
+fn a_loaded_job_no_journal_records_is_never_stopped() {
+    let launchd = Launchd::new(true, true);
+    let error = settle_hold(None, || Ok(true), || launchd.stop(), || launchd.status()).unwrap_err();
+    assert!(unrecorded_job(&error));
+    assert!(!launchd.stopped.get(), "a job with no record was stopped");
+
+    let join = Join::new();
+    let journal = join.journal(&install_up_to("receipt"));
+    let launchd = Launchd::new(true, true);
+    let error = settle_hold(
+        Some(&journal),
+        || Ok(true),
+        || launchd.stop(),
+        || launchd.status(),
+    )
+    .unwrap_err();
+    assert!(unrecorded_job(&error));
+    assert!(
+        !launchd.stopped.get(),
+        "a job the journal never named was stopped"
+    );
+
+    let journal = join.journal(&install_up_to("running"));
+    let launchd = Launchd::new(true, false);
+    let error = settle_hold(
+        Some(&journal),
+        || Ok(true),
+        || launchd.stop(),
+        || launchd.status(),
+    )
+    .unwrap_err();
+    assert!(launchd.stopped.get());
+    assert!(!unrecorded_job(&error));
+}
+
+/// The install files a set aside looks for are listed only when they are there, and the
+/// command link only while it points at the install's program (Astra #901 r13 on the Mac).
+#[test]
+fn unrecorded_install_files_are_listed_only_when_there() {
+    let join = Join::new();
+    let base = join.0.join("base");
+    let plist = join.0.join("job.plist");
+    let command = join.0.join("infraternal");
+    let binary = base.join("bin").join("infraternal");
+    fs::create_dir(&base).unwrap();
+    assert!(
+        unrecorded_files_at(&base, &plist, &command, &binary)
+            .unwrap()
+            .is_empty()
+    );
+
+    fs::create_dir(base.join("bin")).unwrap();
+    fs::write(&binary, b"program").unwrap();
+    fs::write(base.join(macos_service::MACHINE_OWNER), b"receipt").unwrap();
+    fs::write(&plist, b"plist").unwrap();
+    std::os::unix::fs::symlink(&binary, &command).unwrap();
+    let names: Vec<_> = unrecorded_files_at(&base, &plist, &command, &binary)
+        .unwrap()
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect();
+    assert_eq!(names, ["bin", "receipt", "plist", "command"]);
+
+    fs::remove_file(&command).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/true", &command).unwrap();
+    let names: Vec<_> = unrecorded_files_at(&base, &plist, &command, &binary)
+        .unwrap()
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect();
+    assert_eq!(
+        names,
+        ["bin", "receipt", "plist"],
+        "another command was listed"
+    );
+}

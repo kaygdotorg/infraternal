@@ -939,6 +939,7 @@ pub(super) fn hold_for_recovery(join: &Path) -> io::Result<RecoveryHold> {
 ///
 /// # Errors
 /// The plist can't be read, the stop failed, launchd can't be read or still shows the job.
+/// A job shown loaded that no journal records as this build's is [`UnrecordedJob`].
 pub(super) fn settle_hold(
     journal: Option<&Journal>,
     plist_is_ours: impl FnOnce() -> io::Result<bool>,
@@ -948,11 +949,17 @@ pub(super) fn settle_hold(
     if journal.is_some_and(Journal::committed) {
         return Ok(InstallState::Committed);
     }
-    if journal.is_some_and(|journal| journal.records(Path::new(PLIST))) && plist_is_ours()? {
+    let ours = journal.is_some_and(|journal| journal.records(Path::new(PLIST))) && plist_is_ours()?;
+    if ours {
         stop()?;
     }
     let status = status()?;
     if status.loaded || status.running || status.pid.is_some() {
+        // A job no journal records as this build's own was not stopped here, and never is:
+        // the person stops it, and `up` names how (`LinkRefusal::AgentRunning`).
+        if !ours {
+            return Err(io::Error::new(ErrorKind::ResourceBusy, UnrecordedJob));
+        }
         return Err(io::Error::new(
             ErrorKind::ResourceBusy,
             "the infraternal launchd job of an unfinished install is still loaded, so up changed nothing. Run infraternal up again; if this repeats, the device needs a look before it can finish joining.",
@@ -963,6 +970,91 @@ pub(super) fn settle_hold(
     } else {
         InstallState::Absent
     })
+}
+
+/// A loaded infraternal launchd job that no install journal records as this build's own
+/// (Astra #901 r13 P1 on the Mac, #876). `up` never stops a job it has no record of starting,
+/// so recovery stops here and `up` tells the person how to stop it
+/// (`LinkRefusal::AgentRunning`).
+#[derive(Debug)]
+pub(super) struct UnrecordedJob;
+
+impl std::fmt::Display for UnrecordedJob {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "the infraternal launchd job is loaded and no install up started records it, so up won't stop it",
+        )
+    }
+}
+
+impl std::error::Error for UnrecordedJob {}
+
+/// Whether `error` is [`settle_hold`]'s [`UnrecordedJob`].
+pub(super) fn unrecorded_job(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<UnrecordedJob>())
+}
+
+/// Whether launchd shows this build's system job stopped: not loaded, not running, no
+/// process. This is the proof `up --set-aside-foreign` and a start-over need before an agent
+/// folder no journal records is set aside (Astra #901 r13 P1 on the Mac). Nothing is stopped
+/// here, since no record says `up` started the job.
+///
+/// # Errors
+/// launchd can't be read; an answer that can't be read is never taken for stopped.
+pub(super) fn agent_job_stopped() -> io::Result<bool> {
+    Ok(shown_stopped(&job_status()?).is_ok())
+}
+
+/// The install files a Mac's set aside looks for when no journal records the install (Astra
+/// #901 r13 on the Mac): [`unrecorded_files_at`] at this Mac's paths.
+///
+/// # Errors
+/// A path can't be inspected.
+pub(super) fn unrecorded_files() -> io::Result<Vec<(PathBuf, &'static str)>> {
+    unrecorded_files_at(
+        Path::new(MACHINE_BASE),
+        Path::new(PLIST),
+        Path::new(super::PATH_BINARY),
+        Path::new(MACHINE_BINARY),
+    )
+}
+
+/// The system install's files under `base` (its program folder and ownership receipt), its
+/// launchd property list `plist`, and the command link `command` while it is a link to the
+/// install's program `binary`, the one `up` makes; each with the name it gets in a retired
+/// folder, and only those that exist. Any other file at `command` is the preflight's to
+/// refuse, never moved.
+///
+/// The caller runs this only where no journal records the install, so every file listed is
+/// one `up` cannot account for: a plain start-over refuses on any of them, and
+/// `--set-aside-foreign` sets them aside. Paths are given so tests run it on a scratch folder.
+///
+/// # Errors
+/// A path can't be inspected.
+pub(super) fn unrecorded_files_at(
+    base: &Path,
+    plist: &Path,
+    command: &Path,
+    binary: &Path,
+) -> io::Result<Vec<(PathBuf, &'static str)>> {
+    let mut files = Vec::new();
+    for (path, name) in [
+        (base.join("bin"), "bin"),
+        (base.join(macos_service::MACHINE_OWNER), "receipt"),
+        (plist.to_owned(), "plist"),
+    ] {
+        if existing(&path)?.is_some() {
+            files.push((path, name));
+        }
+    }
+    if existing(command)?.is_some_and(|metadata| metadata.file_type().is_symlink())
+        && fs::read_link(command)? == binary
+    {
+        files.push((command.to_owned(), "command"));
+    }
+    Ok(files)
 }
 
 /// Whether the launchd property list is there and is the one this build writes: root's, a
