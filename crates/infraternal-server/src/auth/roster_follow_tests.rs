@@ -88,6 +88,15 @@ impl Deployment {
             keeper.order(&proposal.to_bytes(), &NoWall).unwrap();
         });
     }
+
+    /// Commit the removal of host `id`, signed by the admin, through the same lock.
+    fn remove_host(&self, keys: &JoinKeys, id: u8) {
+        let op = Operation::RemoveMachine(InstallationId([id; 16]));
+        keys.with_keeper(|keeper| {
+            let proposal = propose(&keeper.view(), op, &self.admin, None).unwrap();
+            keeper.order(&proposal.to_bytes(), &NoWall).unwrap();
+        });
+    }
 }
 
 /// A stand-in host on a local socket. It records the generation of every `roster.sync` head
@@ -489,5 +498,130 @@ async fn a_join_moves_the_mesh_fence() {
         peer.next("the head after a join, before the next view")
             .await,
         "sync:2"
+    );
+}
+
+/// One `roster.sync` call as a removed host saw it: the generation of the head it was offered,
+/// and of the change the call carried, if any.
+type Offered = (u64, Option<u64>);
+
+/// A host that is always one change behind whatever it last took, so it keeps asking for the
+/// next change, past any head it is offered. It records what each call carried on `offers`.
+/// Only the server's cap ends its catch-up.
+fn greedy_host(
+    offers: tokio::sync::mpsc::UnboundedSender<Offered>,
+) -> impl FnMut(Vec<u8>) -> Answer {
+    move |input| {
+        let input: Value = serde_json::from_slice(&input).unwrap();
+        let head = STANDARD.decode(input["head"].as_str().unwrap()).unwrap();
+        let head = HeadTuple::from_bytes(&head).unwrap().generation;
+        let change = input["change"].as_str().map(|change| {
+            let bytes = STANDARD.decode(change).unwrap();
+            infraternal_roster::Delta::from_bytes(&bytes)
+                .unwrap()
+                .header
+                .generation
+        });
+        let _ = offers.send((head, change));
+        let after = change.unwrap_or(0);
+        Box::pin(async move {
+            Some(serde_json::to_vec(&serde_json::json!({ "after": after })).unwrap())
+        })
+    }
+}
+
+/// Every call the host saw, in order, until it has seen nothing new for a moment.
+async fn drained(seen: &mut tokio::sync::mpsc::UnboundedReceiver<Offered>) -> Vec<Offered> {
+    let mut calls = Vec::new();
+    while let Ok(Some(call)) = tokio::time::timeout(Duration::from_millis(200), seen.recv()).await {
+        calls.push(call);
+    }
+    calls
+}
+
+/// A linked host that is removed is offered the commit that removes it, so it can verify its
+/// own signed removal and uninstall itself (D522, #965), and then nothing past it: a join
+/// after the removal is never offered, however far the host asks.
+#[tokio::test]
+async fn a_removed_host_is_offered_its_own_removal_and_nothing_after() {
+    let (deployment, keeper) = Deployment::new(49);
+    let slot = KeeperSlot::holding(JoinKeys::new(keeper));
+    let feed = RosterFeed::over(Arc::clone(&slot));
+    deployment.join_host(slot.get().unwrap(), 9, [0x99; 32]);
+    let (offers, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let (_entry, relinked) = tokio::sync::watch::channel(uuid::Uuid::nil());
+    let follower = tokio::spawn({
+        let feed = feed.clone();
+        async move {
+            crate::remote_runtime::follow_roster(
+                &feed,
+                InstallationId([9; 16]),
+                relinked,
+                greedy_host(offers),
+            )
+            .await;
+        }
+    });
+    // A member: offered the head (generation 1) and its one change.
+    assert_eq!(drained(&mut seen).await, vec![(1, None), (1, Some(1))]);
+
+    deployment.remove_host(slot.get().unwrap(), 9);
+    assert_eq!(
+        drained(&mut seen).await,
+        vec![(2, None), (2, Some(1)), (2, Some(2))],
+        "the removed host was not offered exactly the chain up to its own removal"
+    );
+
+    deployment.join_host(slot.get().unwrap(), 7, [0x22; 32]);
+    let later = drained(&mut seen).await;
+    assert!(
+        later
+            .iter()
+            .all(|&(head, change)| head == 2 && change <= Some(2)),
+        "a removed host was offered a commit after its removal: {later:?}"
+    );
+    follower.abort();
+}
+
+/// A host removed before the server ever offered it anything (it was offline, and comes back
+/// on its cleanup link) is offered the chain up to its own removal and not the commits after
+/// it, through the same rule as a linked host.
+#[tokio::test]
+async fn a_host_removed_earlier_is_offered_only_up_to_its_removal() {
+    let (deployment, keeper) = Deployment::new(50);
+    let slot = KeeperSlot::holding(JoinKeys::new(keeper));
+    let feed = RosterFeed::over(Arc::clone(&slot));
+    deployment.join_host(slot.get().unwrap(), 9, [0x99; 32]);
+    deployment.join_host(slot.get().unwrap(), 7, [0x22; 32]);
+    deployment.remove_host(slot.get().unwrap(), 9);
+    deployment.join_host(slot.get().unwrap(), 8, [0x33; 32]);
+    deployment.remove_host(slot.get().unwrap(), 7);
+
+    let (offers, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let calls = crate::remote_runtime::sync_host_roster(
+        &feed,
+        InstallationId([9; 16]),
+        greedy_host(offers),
+    )
+    .await;
+    assert_eq!(calls, 4);
+    assert_eq!(
+        drained(&mut seen).await,
+        vec![(3, None), (3, Some(1)), (3, Some(2)), (3, Some(3))],
+        "a host removed earlier was not offered exactly the chain up to its own removal"
+    );
+
+    // A host the roster never listed is still offered nothing.
+    let (offers, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let calls = crate::remote_runtime::sync_host_roster(
+        &feed,
+        InstallationId([5; 16]),
+        greedy_host(offers),
+    )
+    .await;
+    assert_eq!(calls, 0);
+    assert!(
+        seen.try_recv().is_err(),
+        "a host never listed was offered the chain"
     );
 }

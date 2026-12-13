@@ -1561,9 +1561,9 @@ const ROSTER_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(60);
 /// link would stay refused by every already linked host's peer gate until that host linked
 /// again, because their verified rosters would still predate its `AddMachine`.
 ///
-/// Only a live member of the roster is offered anything ([`crate::auth::RosterFeed::lists_live_host`]):
-/// a host the transport still admits on a legacy authority, but that the roster does not list,
-/// never reads the chain.
+/// What a host is offered is [`sync_host_roster`]'s rule: a live member the keeper's head, a
+/// removed host up to its own removal and never past it, and a host the roster never listed
+/// nothing, though the transport may still admit it on a legacy authority.
 ///
 /// Each host has its own follower, so a host that stalls delays only itself: a revocation
 /// reaches every other host as soon as it commits. A burst of commits wakes a follower once,
@@ -1602,12 +1602,9 @@ pub(crate) async fn follow_roster<F, Fut>(
     loop {
         {
             let _turn = feed.host_turn(host).await;
-            // Only a live roster member is offered the chain: a host linked by a legacy
-            // authority but missing from the roster (never joined, or removed) gets nothing,
-            // not even the head (Astra P1). Checked each round, so a removal stops the offers.
-            if feed.lists_live_host(host).await {
-                sync_roster_steps(feed, &mut call).await;
-            }
+            // Checked each round: the round a removal wakes offers that removal, and every
+            // later round offers the same head again, never one past it.
+            sync_host_roster(feed, host, &mut call).await;
         }
         let woke = tokio::select! {
             result = changes.changed() => result.is_ok(),
@@ -1743,9 +1740,34 @@ pub(crate) async fn admit_embedded_genesis(
     )
 }
 
-/// The loop behind [`follow_host_roster`], with the host call passed in so tests can stand in
-/// for a host. `call` sends one `roster.sync` input and returns the reply, or `None` when the
-/// host did not answer. Returns how many calls were made.
+/// Offer `host` the part of the chain it may read, and catch it up to that head (#801 L1 d).
+///
+/// The rule is [`crate::auth::RosterFeed::head_for_host`]: a live member is offered the
+/// keeper's head; a removed host the head its own removal produced, so it can verify its
+/// signed `RemoveMachine` and uninstall itself (D522, #965), and nothing the keeper committed
+/// after; a host the roster never listed nothing, not even the head (Astra P1). Use this for
+/// every host the server knows by installation, the cleanup link of a removed host included.
+/// Callers hold the host's turn ([`crate::auth::RosterFeed::host_turn`]). Returns how many
+/// calls were made.
+pub(crate) async fn sync_host_roster<F, Fut>(
+    feed: &crate::auth::RosterFeed,
+    host: infraternal_roster::InstallationId,
+    call: F,
+) -> usize
+where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = Option<Vec<u8>>>,
+{
+    let Some(head) = feed.head_for_host(host).await else {
+        return 0;
+    };
+    sync_roster_position(feed, head, None, call).await.0
+}
+
+/// Offer the keeper's head with no membership check: only for the server's own child on its
+/// inherited socket, which needs its genesis before the roster can list it, and for tests.
+/// Every other host goes through [`sync_host_roster`]. `call` sends one `roster.sync` input and
+/// returns the reply, or `None` when the host did not answer. Returns how many calls were made.
 pub(crate) async fn sync_roster_steps<F, Fut>(feed: &crate::auth::RosterFeed, call: F) -> usize
 where
     F: FnMut(Vec<u8>) -> Fut,
@@ -1774,6 +1796,7 @@ where
     Fut: std::future::Future<Output = Option<Vec<u8>>>,
 {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let target = head.generation;
     let head = STANDARD.encode(head.to_bytes());
     let deadline = tokio::time::Instant::now() + ROSTER_CATCH_UP;
     let mut change: Option<Vec<u8>> = None;
@@ -1804,6 +1827,11 @@ where
         // again (or an older one) refused it or is stalling: stop here, and the next commit
         // offers the head again (Astra P1).
         if last_after.is_some_and(|last| after <= last) {
+            break;
+        }
+        // Never a change past the offered head: that head is all this host may read (a removed
+        // host's own removal), whatever generation it claims to be at.
+        if after >= target {
             break;
         }
         last_after = Some(after);

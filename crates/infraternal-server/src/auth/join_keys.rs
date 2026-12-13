@@ -924,9 +924,12 @@ impl RosterFeed {
     /// Whether `host` is a live machine in the keeper's roster right now: listed and not
     /// removed. `false` with no keeper, or when the keeper cannot be read.
     ///
-    /// The server offers a host the signed chain only when this holds (#801 L1 d, Astra P1).
-    /// The chain names every machine, admin and key, and a host with a legacy transport
-    /// authority but no roster row must not read it. Fails closed.
+    /// The mesh catch-up before a configuration or rotation runs only when this holds (#801
+    /// L1 d, Astra P1): the chain names every machine, admin and key, and a host with a legacy
+    /// transport authority but no roster row must not read it. A removed host gets its own
+    /// removal from its follower or its cleanup link ([`Self::head_for_host`]), not here: it
+    /// has no mesh to configure. Fails closed.
+    #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
     pub(crate) async fn lists_live_host(&self, host: InstallationId) -> bool {
         let Some(keys) = self.slot.get() else {
             return false;
@@ -939,6 +942,41 @@ impl RosterFeed {
         })
         .await
         .unwrap_or(false)
+    }
+
+    /// The head `host` may be caught up to, or `None` when it may be offered nothing.
+    ///
+    /// - A live machine is offered the keeper's head.
+    /// - A removed machine is offered the head its own removal produced, and never one past
+    ///   it (#801 L1 d, with #965). That commit is how a removed host learns it was removed
+    ///   and uninstalls itself (D522), whether it was linked when the removal was signed or
+    ///   comes back later on the cleanup link. Everything up to it the host could already read
+    ///   while it was a member; nothing the keeper commits after the removal reaches it.
+    /// - A host the roster never listed, or whose removal is no longer in the keeper's
+    ///   changes, is offered nothing. Fails closed.
+    ///
+    /// For a removed host the keeper's changes are read from the newest down until its
+    /// removal, under the keeper lock. A removal is the last change a removed host is part of,
+    /// and the follower that asks is usually woken by that very commit, so the walk is short.
+    pub(crate) async fn head_for_host(
+        &self,
+        host: InstallationId,
+    ) -> Option<infraternal_roster::HeadTuple> {
+        let keeper = self.slot.get()?.keeper.clone();
+        tokio::task::spawn_blocking(move || {
+            let keeper = keeper.lock().ok()?;
+            let view = keeper.view();
+            if view.machine(&host).is_some() {
+                return Some(keeper.head());
+            }
+            if !view.is_retired(&host) {
+                return None;
+            }
+            removal_head(&keeper, host)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// The generation-zero pin and signed genesis for first admission over the local socket.
@@ -976,6 +1014,35 @@ impl RosterFeed {
         .ok()
         .flatten()
     }
+}
+
+/// The head right after the change that removed `host`, read from the keeper's changes from
+/// the newest down. `None` when no stored change removes it or the changes cannot be read.
+fn removal_head(keeper: &Keeper, host: InstallationId) -> Option<infraternal_roster::HeadTuple> {
+    for generation in (1..=keeper.head().generation).rev() {
+        let bytes = keeper
+            .changes_page(generation - 1, 1)
+            .ok()?
+            .into_iter()
+            .next()?;
+        // A stored change the server cannot decode removes no one it can name: keep looking.
+        let Ok(delta) = Delta::from_bytes(&bytes) else {
+            continue;
+        };
+        let removes = match &delta.op {
+            Operation::RemoveMachine(id) => *id == host,
+            Operation::RemoveOfflineSetupMachine(removal) => removal.installation_id == host,
+            _ => false,
+        };
+        if removes {
+            return Some(infraternal_roster::HeadTuple {
+                deployment: delta.header.deployment,
+                generation: delta.header.generation,
+                digest: delta.digest(),
+            });
+        }
+    }
+    None
 }
 
 #[cfg(test)]
