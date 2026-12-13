@@ -943,6 +943,11 @@ fn system_plan(_caller: u32) -> io::Result<Plan> {
     use infraternal_plugin_mesh::macos_service as service;
     let review = service::review_removal()?;
     let mut targets = paths(review.paths);
+    // The pending join `up` left beside the install goes with it (#876, #801 L1, D545).
+    let join = PathBuf::from(crate::up_link_helper::JOIN_DATA);
+    if fs::symlink_metadata(&join).is_ok() {
+        targets.extend(paths([join]));
+    }
     if !review.retired {
         targets.push("Mesh tunnel and its routes, if active".into());
         targets.extend(paths(
@@ -983,8 +988,10 @@ fn system_binary(_plan: &Plan) -> PathBuf {
 /// Share the existing launchd, helper and file cleanup paths.
 fn remove(plan: &Plan, host: &str, keep: bool) -> io::Result<Vec<String>> {
     if plan.system {
-        infraternal_plugin_mesh::macos_service::remove_installation(host, keep)?;
-        Ok(Vec::new())
+        let join = std::path::Path::new(crate::up_link_helper::JOIN_DATA);
+        remove_with_pending_join(join, &crate::up_link_helper::mac_join_lock_root(), || {
+            infraternal_plugin_mesh::macos_service::remove_installation(host, keep)
+        })
     } else {
         crate::up::macos_user::remove_user_install(
             nix::unistd::Uid::effective().as_raw(),
@@ -994,11 +1001,137 @@ fn remove(plan: &Plan, host: &str, keep: bool) -> io::Result<Vec<String>> {
     }
 }
 
+/// A Mac's system uninstall: `remove` takes the install away, then the pending join `join`
+/// that `up` left beside it goes too, keeping only folders an earlier `up` set aside (#876,
+/// as `uninstall --system` does on Linux, #801 L1). No install journal records the pending
+/// join, so without this a settle marker left there (an install that committed while its
+/// finish didn't run) would send the next `up` into recovery's start-over, which is the
+/// detour "uninstall, then up" exists to avoid. The folder is `up`'s own, so D545 allows it.
+///
+/// The pending join's lock (under `lock_root`) is taken before `remove` takes the install's,
+/// in the order `up` takes them (Astra #901 r12 P1-2). With no pending join nothing is
+/// locked, so no lock file is made. It returns the lines the uninstall prints about what it
+/// left.
+///
+/// # Errors
+/// What `remove` returns, with the pending join left as it was; another `up` holding the
+/// pending join; a pending join that is not a private folder of this account's; or a
+/// filesystem error.
+#[cfg(target_os = "macos")]
+fn remove_with_pending_join(
+    join: &std::path::Path,
+    lock_root: &std::path::Path,
+    remove: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Vec<String>> {
+    use crate::up_link_helper::{Cleared, clear_pending_join, lock_join};
+    let join_lock = match fs::symlink_metadata(join) {
+        Ok(_) => Some(lock_join(lock_root)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    remove()?;
+    let mut left = Vec::new();
+    if join_lock.is_some() && clear_pending_join(join)? == Cleared::KeptRetired {
+        left.push(format!(
+            "Left {} because it keeps folders an earlier up set aside.",
+            safe_text(&join.to_string_lossy())
+        ));
+    }
+    drop(join_lock);
+    Ok(left)
+}
+
 #[cfg(test)]
 mod tests {
     //! Consent and preview behave consistently in interactive and scripted use.
 
     use super::*;
+
+    /// A private scratch folder for one Mac test, made under `INFRATERNAL_TEST_STATE_ROOT`
+    /// (or the temporary folder), with a pending join folder in it the way `up` makes one
+    /// (mode 0700). It returns the scratch folder and the pending join.
+    #[cfg(target_os = "macos")]
+    fn scratch_join() -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let root = std::env::var_os("INFRATERNAL_TEST_STATE_ROOT")
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let scratch = nix::unistd::mkdtemp(&root.join("unj-XXXXXX")).unwrap();
+        let join = scratch.join("infraternal-join");
+        fs::DirBuilder::new().mode(0o700).create(&join).unwrap();
+        (scratch, join)
+    }
+
+    /// A Mac's `uninstall --system` takes away the pending join a committed install left with
+    /// a settle marker in it, after the install itself, and keeps the folders an earlier `up`
+    /// set aside, saying so (#876, as on Linux, #801 L1). The next `up` then finds no settle
+    /// to recover and joins as a new device.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_macs_system_uninstall_removes_the_pending_join_and_keeps_retired_folders() {
+        let (scratch, join) = scratch_join();
+        crate::up_link_helper::write_marker(&join, b"left by a finish that didn't run");
+        fs::write(join.join("install-journal"), b"committed").unwrap();
+        let retired = join.join("retired-1");
+        fs::create_dir(&retired).unwrap();
+        fs::write(retired.join("agent-data"), b"kept").unwrap();
+        let removed = std::cell::Cell::new(false);
+        let left = remove_with_pending_join(&join, &scratch, || {
+            // The install goes first, while the pending join is still there.
+            assert!(join.join(crate::up_link_helper::SETTLING).exists());
+            removed.set(true);
+            Ok(())
+        })
+        .unwrap();
+        assert!(removed.get());
+        let names: Vec<_> = fs::read_dir(&join)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["retired-1"]);
+        assert_eq!(fs::read(retired.join("agent-data")).unwrap(), b"kept");
+        assert_eq!(
+            left,
+            [format!(
+                "Left {} because it keeps folders an earlier up set aside.",
+                join.display()
+            )]
+        );
+        // Without a folder set aside, the whole pending join goes, and nothing is said.
+        fs::remove_dir_all(&retired).unwrap();
+        crate::up_link_helper::write_marker(&join, b"again");
+        let left = remove_with_pending_join(&join, &scratch, || Ok(())).unwrap();
+        assert!(left.is_empty());
+        assert!(!join.exists());
+        fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    /// With no pending join the Mac's uninstall makes no lock file; when the install's own
+    /// removal fails, the pending join stays as it was, so a retry finds it (#876).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_macs_system_uninstall_leaves_the_pending_join_when_the_install_stays() {
+        let (scratch, join) = scratch_join();
+        crate::up_link_helper::write_marker(&join, b"marker");
+        let failed = remove_with_pending_join(&join, &scratch, || {
+            Err(io::Error::other("the system service did not stop"))
+        });
+        assert!(failed.is_err());
+        assert!(join.join(crate::up_link_helper::SETTLING).exists());
+        fs::remove_dir_all(&join).unwrap();
+        fs::remove_file(scratch.join(crate::up_link_helper::JOIN_LOCK)).unwrap();
+        assert!(
+            remove_with_pending_join(&join, &scratch, || Ok(()))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!scratch.join(crate::up_link_helper::JOIN_LOCK).exists());
+        fs::remove_dir_all(&scratch).unwrap();
+    }
 
     /// A repeated scripted user removal cannot escalate to a remaining system service.
     #[test]

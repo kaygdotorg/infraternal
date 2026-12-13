@@ -76,6 +76,17 @@ pub(super) const JOIN_DATA: &str = "/var/lib/infraternal/join";
 #[cfg(target_os = "macos")]
 pub(super) const JOIN_DATA: &str = "/Library/Application Support/infraternal-join";
 
+/// The folder a Mac's pending-join lock ([`JOIN_LOCK`]) lives in (#876): its system volume is
+/// read-only, so the lock sits in the folder that holds the pending join. `up` and
+/// `uninstall --system` both lock here, so they never work on the pending join at once.
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_join_lock_root() -> std::path::PathBuf {
+    Path::new(JOIN_DATA)
+        .parent()
+        .unwrap_or_else(|| Path::new("/"))
+        .to_owned()
+}
+
 /// The settle marker in the pending join folder: written before [`Settle::apply`] pins, and
 /// removed only once the install committed or the undo put everything back. It holds the
 /// settled offer's [`settle_digest`] (32 bytes), so recovery takes back only the identity this
