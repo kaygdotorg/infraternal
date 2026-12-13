@@ -710,7 +710,6 @@ impl RemoteHosts {
             }
         }
         let rootful = authority.identity.mode == crate::enrollment::Mode::Rootful;
-        let mut inserted = false;
         if let Some(host) = hosts.get_mut(&id) {
             if host.uid != uid {
                 return Err(io::ErrorKind::PermissionDenied.into());
@@ -755,7 +754,18 @@ impl RemoteHosts {
                 actor.clone(),
                 caps & infraternal_plugin_api::channel::LIVE_IDENTITY_ROTATION != 0,
             );
-            inserted = true;
+            let changed = tokio::sync::watch::channel(generation).0;
+            // The roster follower starts with the entry, before anything below can fail or be
+            // cancelled: a later link reuses this entry and never starts one (Astra r2). It
+            // ends when the entry is dropped.
+            if let Some(feed) = &self.9 {
+                tokio::spawn(follow_host_roster(
+                    actor.downgrade(),
+                    feed.clone(),
+                    infraternal_roster::InstallationId(id.into_bytes()),
+                    changed.subscribe(),
+                ));
+            }
             hosts.insert(
                 id,
                 Host {
@@ -775,7 +785,7 @@ impl RemoteHosts {
                     actor,
                     accepts,
                     generation,
-                    changed: tokio::sync::watch::channel(generation).0,
+                    changed,
                     retirement,
                 },
             );
@@ -796,19 +806,6 @@ impl RemoteHosts {
             && let Some(host) = hosts.get_mut(&id)
         {
             self.attach(&runtime, id, host).await?;
-        }
-        // A new entry gets its roster follower; a host that linked again already has one,
-        // which `host.changed` just woke.
-        if inserted
-            && let Some(feed) = &self.9
-            && let Some(host) = hosts.get(&id)
-        {
-            tokio::spawn(follow_host_roster(
-                host.actor.downgrade(),
-                feed.clone(),
-                infraternal_roster::InstallationId(id.into_bytes()),
-                host.changed.subscribe(),
-            ));
         }
         self.5.publish();
         Ok(())
@@ -867,6 +864,9 @@ impl RemoteHosts {
         // The host follows the promoted certificate and its renewals from here,
         // not the retired connection's expiry.
         host.authority = authority;
+        // A promotion is a new link to the same actor: its roster follower offers the head
+        // again, as after any relink (Astra r2).
+        host.changed.send_replace(generation);
         self.5.publish();
         // A parked underlay is a path replacement, not a new discovery source.
         // The existing remote registry retains the authoritative observed IP.

@@ -350,6 +350,8 @@ async fn primed_fixture(
     let live_binding = remote_quic::negotiate_binding(&live_connection, &hello()).unwrap();
     let prior_authority = hosts.0.lock().await[&host_id].authority.clone();
     let generation = hosts.0.lock().await[&host_id].generation;
+    // The host's roster follower listens here for every new link (#801 L1 d).
+    let relinked = hosts.0.lock().await[&host_id].changed.subscribe();
     let (warm_endpoint, connection, warm) = connect_control(address, &node, &root).await;
     let mut receive = Receive::default();
     let mut transmit = Transmit::default();
@@ -716,6 +718,10 @@ async fn primed_fixture(
     })
     .await
     .unwrap();
+    assert!(
+        relinked.has_changed().unwrap(),
+        "a promotion did not wake the host's roster follower"
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(25), async {
             loop {
