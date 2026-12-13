@@ -1238,7 +1238,7 @@ fn a_program_another_account_can_change_is_not_run_as_root() {
     assert_eq!(
         step,
         format!(
-            "Download a fresh copy into your home folder with the install command:\n  {}\nThen run ~/infraternal with the same options.",
+            "Get a fresh copy, which the installer checks:\n  {}\nThen run ~/infraternal up with the same options.",
             super::FRESH_COPY_COMMAND
         )
     );

@@ -456,10 +456,10 @@ fn steps_text(
     }
     let again = match (fresh, rerun) {
         (true, Rerun::Same) => {
-            "then run ~/infraternal, the fresh copy the first command saves, with the same options"
+            "then run ~/infraternal up with the same options (this program moves too, so the first command gets a fresh copy, which the installer checks)"
         }
         (true, Rerun::StartOver) => {
-            "then run ~/infraternal, the fresh copy the first command saves, with the same options and --start-over"
+            "then run ~/infraternal up with the same options and --start-over (this program moves too, so the first command gets a fresh copy, which the installer checks)"
         }
         (false, Rerun::Same) => "then run the same infraternal up command again",
         (false, Rerun::StartOver) => {
@@ -710,7 +710,7 @@ mod tests {
         assert!(!text.contains("cp "), "{text}");
         assert!(
             text.contains(
-                "then run ~/infraternal, the fresh copy the first command saves, with the same options:"
+                "then run ~/infraternal up with the same options (this program moves too, so the first command gets a fresh copy, which the installer checks):"
             ),
             "{text}"
         );
@@ -748,7 +748,7 @@ mod tests {
             .unwrap();
         assert_eq!(steps(&text)[0], super::super::super::FRESH_COPY_COMMAND);
         assert!(
-            text.contains("with the same options and --start-over:"),
+            text.contains("with the same options and --start-over (this program moves too"),
             "{text}"
         );
         fs::remove_dir_all(&root).unwrap();

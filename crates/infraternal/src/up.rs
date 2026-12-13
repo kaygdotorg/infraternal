@@ -2222,13 +2222,13 @@ fn own_executable() -> Result<PathBuf, Failure> {
 pub(in crate::up) const FRESH_COPY_COMMAND: &str =
     "curl -fsSL https://infraternal.com/install.sh | sh -s -- --output ~/infraternal";
 
-/// The way out [`trusted_image`] prints: download a fresh copy with [`FRESH_COPY_COMMAND`]
-/// and run that. Not `/usr/local/bin`: the install's preflight refuses an `infraternal`
+/// The way out [`trusted_image`] prints: a fresh copy from [`FRESH_COPY_COMMAND`], then that
+/// copy run. The wording is shared with the Mac's way out (JMAC, orch on r17 P1-1). Not `/usr/local/bin`: the install's preflight refuses an `infraternal`
 /// there that isn't its own link, so that step would be refused again when followed (D545).
 #[cfg(target_os = "linux")]
 fn fresh_copy_step() -> String {
     format!(
-        "Download a fresh copy into your home folder with the install command:\n  {FRESH_COPY_COMMAND}\nThen run ~/infraternal with the same options."
+        "Get a fresh copy, which the installer checks:\n  {FRESH_COPY_COMMAND}\nThen run ~/infraternal up with the same options."
     )
 }
 
