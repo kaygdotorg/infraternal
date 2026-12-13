@@ -2147,6 +2147,32 @@ fn the_root_helper_says_when_the_marker_was_only_left_over() {
     assert!(!join.exists());
 }
 
+/// A marker an older build wrote (#801 L1) holds the settle digest alone, 32 bytes, with no
+/// installation ID. Beside a committed install whose identity still has that digest,
+/// recovery proves it by the digest and clears it, and the device is already joined.
+#[test]
+fn a_digest_only_marker_beside_a_committed_install_is_cleared() {
+    let machine = Substitute::new(true);
+    let substitute = Machine::this();
+    super::install::committed_install(&machine.0, Some("https://mesh.example.org"));
+    let join = machine.0.join("var/lib/infraternal/join");
+    let holder = crate::up_link_helper::fresh_holder(&join, "build-01".to_owned(), false).unwrap();
+    let digest = crate::up_link_helper::settle_digest(holder.offer());
+    drop(holder);
+    fs::rename(
+        join.join("node-identity"),
+        machine.0.join("var/lib/infraternal/agent/node-identity"),
+    )
+    .unwrap();
+    crate::up_link_helper::write_marker(&join, &digest);
+    assert_eq!(fs::read(join.join("settling")).unwrap().len(), 32);
+    assert_eq!(
+        super::link_flow::settle_check(&substitute, "https://mesh.example.org", false),
+        Ok(true)
+    );
+    assert!(!join.exists(), "the digest-only marker stayed");
+}
+
 /// The root helper's answer to the settle check names the device joined only to the server
 /// it was asked about; the marker goes either way.
 #[test]
