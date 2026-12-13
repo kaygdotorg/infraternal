@@ -16,10 +16,15 @@ import { expect, test, type Page } from "playwright/test";
 import { DOUBLE_HOSTNAME } from "./double-hostname";
 import { tracerEvidencePath } from "./evidence-path";
 
-/** Reset the double, list the server's computer as a linked device when `linked`, and open the Console; gives the device ID. */
+/**
+ * Reset the double, list the server's computer as a linked device when `linked`, and open the Console; gives the device
+ * ID. The double stops playing the server's own computer (`ownDevice: "none"`), as in production: a window that has no
+ * device of its own then gets none, so only the page's own choice can make an open reach the device.
+ */
 async function openConsole(page: Page, linked: boolean): Promise<string> {
   const request = page.context().request;
   await request.post("/__mock/reset");
+  expect((await request.post("/__mock/private-path", { data: { ownDevice: "none" } })).ok()).toBe(true);
   const { device } = await (await request.get("/__mock/private-path")).json() as { device: string };
   const hosts = linked ? [{ id: device, name: DOUBLE_HOSTNAME, online: true, user: "kayg", os: "Linux" }] : [];
   expect((await request.post("/__mock/remote-hosts", { data: { hosts } })).ok()).toBe(true);
@@ -44,7 +49,7 @@ test("a device named like the server is not taken for it until the person choose
   await expect(root.locator('[data-id="own-device:change"]')).toHaveCount(0);
 });
 
-test("the person chooses the server's device; it becomes the one row, and the built-in route opens on its ID (D512, #901 G3)", async ({ page }) => {
+test("the person chooses the server's device; it becomes the one row and the choice outlives a reload (D512, #901 G3)", async ({ page }) => {
   const device = await openConsole(page, true);
   const root = list(page);
   await expect(root.locator(`[data-id="new:${device}"]`)).toBeVisible({ timeout: 30_000 });
@@ -67,17 +72,49 @@ test("the person chooses the server's device; it becomes the one row, and the bu
   await page.reload();
   await expect(root.locator(`[data-id="new:${device}"]`)).toBeVisible({ timeout: 30_000 });
   await expect(devices(page).locator('[data-group="embedded"]')).toHaveCount(0);
-  // An open through the built-in row's own route (a window saved before the choice) reaches the chosen device: one
-  // lease, for its ID, and one relay.
+});
+
+/** Leases and relay connections the page asks for from now on. */
+function watchOpens(page: Page) {
   const relays: string[] = [];
   page.on("websocket", (socket) => { if (socket.url().includes("/__mock/private-relay")) relays.push(socket.url()); });
   const leases: Array<{ target_host_id?: string }> = [];
   page.on("request", (request) => { if (request.url().endsWith("/v1/mesh/browser-lease")) leases.push(request.postDataJSON() as { target_host_id?: string }); });
-  await page.goto(`/?mock=1&proto=product&theme=ink#/console/terminal/${encodeURIComponent(`embedded/${crypto.randomUUID()}`)}`);
-  await expect.poll(() => leases.length, { timeout: 30_000 }).toBe(1);
-  expect(leases[0]!.target_host_id).toBe(device);
-  await expect.poll(() => relays.length, { timeout: 30_000 }).toBe(1);
-});
+  return { relays, leases };
+}
+
+/** The built-in row's own route: a window saved before the choice, on one of its sessions. */
+const builtInRoute = (session: string): string => `#/console/terminal/${encodeURIComponent(`embedded/${session}`)}`;
+
+/** Choose `device` as the server's computer through the Console. */
+async function choose(page: Page, device: string): Promise<void> {
+  const root = list(page);
+  await expect(root.locator(`[data-id="new:${device}"]`)).toBeVisible({ timeout: 30_000 });
+  await root.locator('[data-id="own-device:choose"]').click();
+  await root.getByRole("listbox", { name: "Devices", exact: true }).locator(`[data-id="${device}"]`).click();
+  await expect(devices(page).locator('[data-group="embedded"]')).toHaveCount(0);
+}
+
+for (const order of ["device list first", "route first"] as const) {
+  test(`the built-in route opens on the chosen device's ID, ${order} (#901 G3)`, async ({ page }) => {
+    const device = await openConsole(page, true);
+    await choose(page, device);
+    const session = crypto.randomUUID();
+    const opens = watchOpens(page);
+    if (order === "device list first") {
+      // The list is on the page already; the route comes after it.
+      await page.evaluate((hash) => { location.hash = hash; }, builtInRoute(session));
+    } else {
+      // A fresh page on the route: the window mounts before the device list arrives.
+      await page.goto(`/?mock=1&proto=product&theme=ink${builtInRoute(session)}`);
+    }
+    // One lease, for the chosen device's ID (the double no longer supplies one), one relay, and the address names it.
+    await expect.poll(() => opens.leases.length, { timeout: 30_000 }).toBe(1);
+    expect(opens.leases[0]!.target_host_id).toBe(device);
+    await expect.poll(() => opens.relays.length, { timeout: 30_000 }).toBe(1);
+    await expect.poll(() => decodeURIComponent(new URL(page.url()).hash), { timeout: 30_000 }).toBe(`#/console/terminal/${device}/${session}`);
+  });
+}
 
 test("removing the chosen device brings the built-in row back, and choosing \"None of these\" does too", async ({ page }) => {
   const device = await openConsole(page, true);

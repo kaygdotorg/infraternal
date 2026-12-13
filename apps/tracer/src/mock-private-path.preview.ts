@@ -49,16 +49,23 @@ import type { MeshOpenDeps } from "./browser-peer.on-demand";
  */
 export const MOCK_PATH_MARKER = "infraternal-mock-private-path-v1";
 
-/** The double's probe answer: the device its own terminals run on, and the pin code to adopt (`null` for none). */
+/**
+ * The double's probe answer: the device its own terminals run on, the pin code to adopt (`null` for none), and whether
+ * it plays the server's own computer (`own_device`; absent means it does).
+ */
 interface Probe {
   device: string;
   anchor: string | null;
+  ownDevice: boolean;
 }
 
 /** What the preview path gives a terminal connection: the device for the server's own terminals, and the open's deps. */
 export interface PreviewPrivatePath {
-  /** The device the double's own terminals run on, used when a window has no device of its own. */
-  ownDevice: string;
+  /**
+   * The device the double's own terminals run on, used when a window has no device of its own; absent when the double
+   * doesn't play the server's own computer.
+   */
+  ownDevice?: string;
   /** The real deps with the anchor's arrival and the tunnel replaced (see the module comment). */
   mesh: MeshOpenDeps;
 }
@@ -71,9 +78,9 @@ async function probe(): Promise<Probe | undefined> {
   try {
     const response = await fetch("/__mock/private-path", { cache: "no-store", headers: { "X-Infraternal-Mock-Path": MOCK_PATH_MARKER } });
     if (!response.ok || response.headers.get("X-Infraternal-Test-Double") !== "true") return undefined;
-    const body = (await response.json()) as Partial<Probe>;
+    const body = (await response.json()) as Partial<Omit<Probe, "ownDevice">> & { own_device?: unknown };
     if (typeof body.device !== "string" || (body.anchor !== null && typeof body.anchor !== "string")) return undefined;
-    return { device: body.device, anchor: body.anchor };
+    return { device: body.device, anchor: body.anchor, ownDevice: body.own_device !== false };
   } catch {
     return undefined;
   }
@@ -230,7 +237,7 @@ async function mockOpen(options: MeshPeerOptions): Promise<MeshPeerSocket> {
  * the same probe as {@link previewPrivatePath}, so the gate's `/__mock/private-path` sign covers it too.
  */
 export async function previewOwnDevice(): Promise<boolean> {
-  return (await (probing ??= probe())) !== undefined;
+  return (await (probing ??= probe()))?.ownDevice === true;
 }
 
 /**
@@ -241,7 +248,7 @@ export async function previewPrivatePath(real: MeshOpenDeps): Promise<PreviewPri
   const found = await (probing ??= probe());
   if (!found) return undefined;
   return {
-    ownDevice: found.device,
+    ...(found.ownDevice ? { ownDevice: found.device } : {}),
     mesh: {
       ...real,
       trustedAnchor: async () => {
