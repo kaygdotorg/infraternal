@@ -106,11 +106,10 @@ test("the shipped budgets name the five modules the tracer builds, each with who
   ]);
 });
 
-test("the roster signer row is a placeholder until build-std measures it: nothing carrying the signer passes yet", () => {
-  // #801 U5: the owner pre-approved measured + 5%; until the measured values are committed, the row is 0 B, so a
-  // build with the real signer fails its budget instead of shipping unmeasured.
+test("the roster signer row is the build-std measurement plus 5%, as the owner approved", () => {
+  // #801 U5: measured 138487 B gzip / 93851 B Brotli in jsetup3o; the owner pre-approved measured + 5% (2026-12-12).
   const row = WASM_BUDGETS.find((budget) => budget.label === "roster signer")!;
-  expect([row.gzip, row.brotli]).toEqual([0, 0]);
+  expect([row.gzip, row.brotli]).toEqual([145412, 98544]);
   expect(row.path.test("infraternal_browser_peer_bg-a2dyspaa.wasm")).toBe(false);
 });
 

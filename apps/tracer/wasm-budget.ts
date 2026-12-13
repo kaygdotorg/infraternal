@@ -80,14 +80,13 @@ export const WASM_BUDGETS: readonly WasmBudget[] = [
     // server says a genesis is needed (roster-genesis.on-demand.ts), never at sign-in. Its own module apart from the
     // browser peer (D-M4, provisional until D-M4's layout is final). The owner pre-approved this row at measured + 5%
     // (2026-12-12), not the + 4 KiB of the rows above.
-    // PLACEHOLDER: 0 B until build-std measures the real module. Runner JSIGNER-R4 prints the measured gzip and Brotli
-    // sizes and the values to commit (measured x 1.05, rounded up); a build carrying the signer fails this row until
-    // then, so an unmeasured signer can never ship.
+    // Measured 138,487 B gzip / 93,851 B Brotli (453,684 B as written) on build-std (aarch64) in run jsetup3o
+    // (#801); the row is that + 5%, rounded up.
     label: "roster signer",
     path: /^infraternal_browser_signer_bg-[0-9a-z]{8}\.wasm$/,
     loads: "on demand",
-    gzip: 0,
-    brotli: 0,
+    gzip: 145412,
+    brotli: 98544,
   },
   {
     // Search (search-wire.ts): loaded by the search worker on the first search. Measured 88,745 B gzip /
