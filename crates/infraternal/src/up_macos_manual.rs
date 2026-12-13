@@ -29,9 +29,11 @@
 //!    the property list first, so launchd can't load the job again, then the command, then
 //!    the install folder. Every path keeps its place under `<kept>`.
 //!
-//! When the program running `up` is in what moves, nothing of it is copied or run again: it
-//! belongs to the install `up` didn't make. The text says to add this Mac again with the
-//! installer ([`REINSTALL`]), which downloads and checks a fresh copy.
+//! 4. When the program running `up` is in what moves, the installer line ([`REINSTALL`]),
+//!    with no sudo: it downloads a fresh copy, checks it, and runs `up` with it. Nothing of
+//!    the program found on disk is copied or run again: it belongs to the install `up` didn't
+//!    make (Astra #901 r17 P1-1; Linux prints `FRESH_COPY_COMMAND` first instead, since its
+//!    installer only saves the copy).
 //!
 //! Every path is one shell word, quoted when it needs it: the Mac's install paths hold a space.
 
@@ -184,18 +186,23 @@ pub(in crate::up) fn manual(
     let kept = next_kept(&root.join(format!("{APP_SUPPORT}/infraternal-kept")))?;
 
     // The program running `up` is about to move with an install `up` didn't make, so it is
-    // no program to trust: the person adds this Mac again from a fresh, checked download, and
-    // nothing of the refused install is copied or run again (Astra #901 r17 P1-1).
+    // no program to trust: the last step adds this Mac again from a fresh, checked download,
+    // and nothing of the refused install is copied or run again (Astra #901 r17 P1-1).
     let moves_running = running.is_some_and(|running| {
         (paths.contains(&base) && running.starts_with(root.join(&base)))
             || (paths.iter().any(|path| path == COMMAND) && running == root.join(COMMAND))
     });
-    let again = if moves_running {
-        format!(
-            "then add this Mac again with a fresh download, which the installer checks: {REINSTALL}"
+    // Linux saves the fresh copy first and the person runs it after the moves
+    // (`FRESH_COPY_COMMAND`); a Mac's installer runs `up` itself, so its line comes last, once
+    // nothing of the old install is in the way. The parenthesis is Linux's, word for word but
+    // for which command (JL1-UP r14 9a29999fe4).
+    let (again, after) = if moves_running {
+        (
+            "and the last one runs up for you (this program moves too, so that command gets a fresh copy, which the installer checks)",
+            vec![REINSTALL.to_owned()],
         )
     } else {
-        "then run the same infraternal up command again".to_owned()
+        ("then run the same infraternal up command again", Vec::new())
     };
     let mut before = Vec::new();
     if job.loaded {
@@ -211,11 +218,7 @@ pub(in crate::up) fn manual(
         })
         .collect();
     Ok(Some(Manual::Steps(steps_text(
-        &kept,
-        &before,
-        &moves,
-        &[],
-        &again,
+        &kept, &before, &moves, &after, again,
     ))))
 }
 

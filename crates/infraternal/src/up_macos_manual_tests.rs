@@ -125,12 +125,13 @@ impl Root {
         .unwrap()
     }
 
-    /// Run every printed step but the `launchctl` one as printed, without `sudo` and with
-    /// `~` as this root's `home`. Each must succeed.
+    /// Run every printed step but the `launchctl` one and the installer line (it needs the
+    /// network) as printed, without `sudo` and with `~` as this root's `home`. Each must
+    /// succeed.
     fn follow(&self, text: &str) {
         let home = self.path("home");
         for step in text.lines().skip(1).map(str::trim) {
-            if step.starts_with("sudo launchctl ") {
+            if step.starts_with("sudo launchctl ") || step == super::REINSTALL {
                 continue;
             }
             let command = step.replace("sudo ", "");
@@ -175,8 +176,8 @@ fn steps(text: &str) -> Vec<String> {
 /// while the job is loaded, the kept folder, then the property list, the command and the
 /// install folder. Followed as printed, they free all three places a fresh install needs and
 /// keep everything in the kept folder. The program running `up` is in what moves, so nothing
-/// of it is copied: the text sends the person to the installer for a fresh, checked download
-/// (Astra #901 r17 P1-1).
+/// of it is copied: the last step is the installer line, which downloads a fresh, checked
+/// copy and runs `up` with it (Astra #901 r17 P1-1).
 #[test]
 fn a_whole_install_gets_one_quoted_step_each_and_following_them_frees_it() {
     let root = Root::installed();
@@ -205,9 +206,15 @@ fn a_whole_install_gets_one_quoted_step_each_and_following_them_frees_it() {
                 quoted(&root.path("Library/Application Support/infraternal")),
                 d = into("Library/Application Support"),
             ),
+            super::REINSTALL.to_owned(),
         ]
     );
-    assert!(text.contains(super::REINSTALL), "{text}");
+    assert!(
+        text.contains(
+            "and the last one runs up for you (this program moves too, so that command gets a fresh copy, which the installer checks):"
+        ),
+        "{text}"
+    );
     assert!(!text.contains("cp "), "{text}");
 
     root.follow(&text);
@@ -279,8 +286,9 @@ fn a_command_file_up_did_not_link_moves_and_the_installer_replaces_it() {
     let Some(Manual::Steps(text)) = root.manual(false, Some(&command)) else {
         panic!("no steps");
     };
-    assert!(steps(&text)[0].starts_with("sudo mkdir -m 0700 "), "{text}");
-    assert!(text.contains(super::REINSTALL), "{text}");
+    let steps = steps(&text);
+    assert!(steps[0].starts_with("sudo mkdir -m 0700 "), "{text}");
+    assert_eq!(steps.last().map(String::as_str), Some(super::REINSTALL));
     root.follow(&text);
     assert!(!Root::has(&command));
     assert!(!Root::has(&root.path("home/infraternal")));
