@@ -64,9 +64,15 @@ fn up_without_contact() -> Result<(), Failure> {
     listener.set_nonblocking(true).unwrap();
     let server = format!("https://{}", listener.local_addr().unwrap());
     let result = super::termination::scope(|cancelled| async move {
-        super::run(&server, &[], super::LinkFlags::default(), false, &cancelled)
-            .await
-            .map(|_| ())
+        Box::pin(super::run(
+            &server,
+            &[],
+            super::LinkFlags::default(),
+            false,
+            &cancelled,
+        ))
+        .await
+        .map(|_| ())
     })
     .unwrap();
     assert!(
@@ -151,13 +157,13 @@ fn up_asks_for_no_administrator_access_when_the_server_does_not_answer() {
         .unwrap()
         .port();
     let result = super::termination::scope(|cancelled| async move {
-        super::run(
+        Box::pin(super::run(
             &format!("https://127.0.0.1:{port}"),
             &[],
             super::LinkFlags::default(),
             false,
             &cancelled,
-        )
+        ))
         .await
         .map(|_| ())
     })

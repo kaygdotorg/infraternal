@@ -109,6 +109,10 @@ impl Drop for Scratch {
 
 /// The enrolment a test install binds the fresh mesh key to; tests have no enrolled identity.
 #[cfg(feature = "plugin-mesh")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "it stands in for Settle's enrolment source, whose fn type can fail"
+)]
 fn test_enrolment(_agent: &Path) -> io::Result<infraternal_plugin_mesh::node::Enrolment> {
     Ok(infraternal_plugin_mesh::node::Enrolment::new(
         b"coordinator",
