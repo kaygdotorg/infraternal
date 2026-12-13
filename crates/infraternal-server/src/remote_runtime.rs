@@ -1589,6 +1589,14 @@ const ROSTER_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(60);
 /// the count starts over each time the host moves forward. A host that is still busy after
 /// that is left alone until the next commit or link, as a stalled host is. A host that refuses
 /// `roster.sync` outright costs three more one-line calls per commit, ten seconds apart.
+///
+/// Every refusal waits, not only a busy one, because the two cannot be told apart here: the
+/// infraternal agent answers a call that finds its roster slot taken and a sync that failed
+/// (a change it would not verify, a pin it could not write) with the same empty refusal, and
+/// [`roster_call`] sees both as `None`. Waiting only on a busy refusal needs the agent to say
+/// which it was, a change to the reply every host sends. The cost of waiting on the rest is
+/// the bound above: a sync that fails for good costs three more calls, ten seconds apart,
+/// and then waits for the next commit like a stalled host.
 const ROSTER_BUSY_WAITS: u32 = 3;
 
 /// Follow one connected host: offer it the keeper's head when it links, after every commit,
@@ -1988,7 +1996,7 @@ pub(crate) struct Exchange {
     /// host may still be working on it ([`CatchUp::next`]).
     pub(crate) cancelled: bool,
     /// The host refused the last call (busy with an earlier one, or an error), or the link is
-    /// gone.
+    /// gone. Which one is not known here ([`ROSTER_BUSY_WAITS`]).
     pub(crate) refused: bool,
 }
 
