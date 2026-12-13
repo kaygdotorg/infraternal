@@ -86,9 +86,9 @@ today.
 |---|---|---|
 | `pending` | — | No answer newer than `after` yet. Call again at once (the server held the reply for up to 10 s). |
 | `proposal` | `seq`, `proposal`, `tag_approver`, `pin`, `genesis_digest` | A proposal to check (§7 step 4). `proposal` is the IFR2 delta with both signature presence bytes at 0. `pin` is 172 bytes. `genesis_digest` is 64 bytes. |
-| `anchor` | `seq`, `tag_anchor`, `pin`, `genesis_digest` | An anchor-only answer (§7 "A record only a person can recover from"). It has no proposal. |
+| `anchor` | `seq`, `tag_anchor`, `pin`, `genesis_digest` | An anchor-only answer (§7 "A record only a person can recover from"). It has no proposal. Not sent in L1: the server refuses anchors (§5). |
 | `committed` | `change` | The keeper committed the host's change. `change` is the full keeper-signed IFR2 delta (see §5). |
-| `ended` | — | Nothing more can happen for this request: the roster kept changing (more than 3 re-signs), or the keeper refused. Stop and wipe `s`. |
+| `ended` | — | Nothing more can happen for this request: the roster kept changing (more than 3 re-signs), the keeper refused, or the approver sent an anchor, which the server refuses (§5). Stop and wipe `s`. |
 
 - Answers are numbered. A newer `seq` replaces any earlier answer: after a
   stale proposal the approver signs again, and the host sees a new `proposal`
@@ -99,7 +99,7 @@ today.
   `infraternal_roster::join_link::check_answer`.
 
 **Don't poll `device-redeem` while waiting.** The request row is approved only
-once the change is committed (or the anchor sent). Redeem once afterwards, as
+once the change is committed. Redeem once afterwards, as
 §6 below says.
 
 ## 3. Checkpoint at a pin
@@ -138,8 +138,15 @@ Once every check of step 4 has passed, call `POST /auth/link-subject`:
   for this installation ID with other keys, is `refused`.
 - One answer is ordered once. A second `link-subject` for the same `seq` while
   the first is with the keeper waits for that outcome (up to 10 seconds) and
-  gets the same reply. If it is still waiting then, it gets `stale`: keep
-  waiting on `link-wait`, where the commit arrives.
+  gets the same reply. If it is still waiting then, or the server has no wait
+  place free for it, it gets `stale`: keep waiting on `link-wait`, where the
+  commit arrives.
+- A later `link-subject` for a `seq` the keeper already decided gets that
+  outcome, even after the approver signed again: a retried stale proof reads
+  `stale`, never `refused`.
+- If the request's 10 minutes end while the keeper orders the change, the
+  server still records the outcome (it keeps the relay up to 60 seconds past
+  the end for that), so a commit is served for its 600 seconds as below.
 
 The reply has a `state`:
 
@@ -178,42 +185,38 @@ the outcome, for the approver's next `link-status` read, and `link-wait`
 answers `ended`. It goes at that read, 600 seconds after the redeem at the
 latest, or sooner when a new tap needs its place.
 
-A host the server already enrolled that asks only to trust the roster again
-re-joins without a redeem. The approver answers with an anchor, and the
-server's check at the keeper's head proves the offer equals the host's live
-record, keys included. The server's own row for that installation ID must be
-live too: a revoked enrollment is over. The redeem only issues a receipt for
-a row the approval itself made, so it would always be refused, and the host
-keeps the certificate it has. The request ends as `rejoined` once the anchor's
-approval is written.
+**Anchors are refused in L1** (#801). An anchor approves a request with no
+change ordered and nothing the host signs, so nothing ties it to the host that
+owns the live record: anyone who copied that record's offer could start a
+request, have it anchored, and redeem a certificate for that host with their
+own enrollment key. Until the host proves possession for an anchor too, the
+server ends a request the approver answers with an anchor:
 
-- `link-wait` answers `anchor`, and the checkpoint at its pin is served, for
-  the 600 seconds after the anchor, past the request's own 10 minutes if need
-  be. At 600 seconds it is `401`.
-- The approver reads `rejoined` on every `link-status` until then.
-- A rejoined request holds none of its approver's 8 places, even if it ends
-  sooner.
-- The 600 seconds are the longest the relay keeps the anchor, not a promise.
-  If the roster moves past the anchor's checkpoint before the host fetches it,
-  the request ends with `roster_kept_changing`, as any anchor does (§3).
+- the approver reads `ended` with `reason` `anchor_refused` and a `message`
+  with the way out: remove the device in Devices, then run
+  `sudo infraternal up --start-over` on it;
+- nothing is approved, so no redeem succeeds; `link-wait` answers `ended`, and
+  no checkpoint is served;
+- the request holds none of its approver's 8 places.
 
-A change never rejoins. The installation ID is the requester's choice, and a
-change always adds a record or gives the host new keys, so it never proves
-the old enrollment. A change for an ID the server already knows reads
-`committed` and waits for a redeem like any other.
+A host the server already has a row for (live or revoked) but no roster record,
+one that predates the roster (§9 of the contract), re-joins with an ordinary
+proposal that adds its record, signed with its own key. The change reads
+`committed` like any other. The redeem only issues a receipt for a row the
+approval itself made, so it never succeeds for that host, and the host keeps
+the certificate it has. The server neither touches nor vouches for the old row.
+Since no redeem will come, the request holds none of its approver's 8 places
+from the commit on; `link-wait` still serves the commit for its 600 seconds.
 
-Until an anchor's approval is written, neither side sees it: the approver
-reads `approved` and the host `pending`. If the approval fails (the request
-went away), the request ends instead.
 If the server restarts mid-join, `link-wait` answers `pending` until the
 approver taps again, or `401` once the request has expired. The host then
 starts a new request with a new `s`.
 
 ## 6. After `committed` or `anchor`
 
-- Once the host has accepted a commit, or an anchor that passed §7 recovery
-  step 3, it calls today's `POST /auth/device-redeem` once. A host that is
-  already enrolled pins and stops instead (§5, `rejoined`). It may send
+- Once the host has accepted a commit, it calls today's
+  `POST /auth/device-redeem` once. A host that is already enrolled pins and
+  stops instead (§5). It may send
   `Prefer: wait=10` as it does today. The request row is approved by then, so
   the redeem returns the certificate exactly as before.
 - If the host refused the answer, it doesn't redeem. It keeps waiting, or it
@@ -228,7 +231,8 @@ Who sends answers (D533, which amends kayg's 2026-12-11 "web never" for this
 one action):
 
 - Every answer, a `proposal` (adds a host or gives it new keys) or an `anchor`
-  (a host already live asks to trust the roster again), comes from the
+  (a host already live asks to trust the roster again, refused in L1, §5),
+  comes from the
   infraternal app, the CLI or the browser extension on one of the person's
   devices, or, for now, from the web app. The web app signs with the admin
   key it already holds from setup, and checks the signed checkpoint itself
@@ -240,7 +244,10 @@ one action):
 |---|---|
 | `device-approve-start` / `-finish` | The passkey tap. For a host it binds the person to the request. |
 | `link-propose` | The approver sends its answer. |
-| `link-status` | The approver follows the answer, with `Prefer: wait=10`. After the host redeemed, the first read still says `committed` (or `anchored`); the next is a `401`. For an enrolled host's anchor it says `rejoined`, which is done: that host never redeems (§5). |
+| `link-status` | The approver follows the answer, with `Prefer: wait=10`. After the host redeemed, the first read still says `committed`; the next is a `401`. A refused anchor reads `ended` with `reason` `anchor_refused` and a `message` (§5). |
 
 The server holds at most 64 requests a person tapped at one time, and at most
-8 for one person. A tap past either cap gets `429`.
+8 for one person. A request that is over for its approver without a redeem (a
+refused anchor, or a commit for a host the server already has a row for) counts
+against no one's 8, and gives up its place among the 64 when a new tap needs
+it. A tap past either cap gets `429`.

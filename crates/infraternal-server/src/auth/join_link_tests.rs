@@ -1,8 +1,8 @@
 //! The server's part of the join link, end to end against a real keeper (D498, #801):
 //! storing the start fields unchanged, the closed legacy path for hosts, the relay between
 //! the approver and the host, the checkpoint at the answer's pin, ordering with the host's
-//! possession proof, stale proposals and their re-sign limit, anchor-only answers, and how
-//! long a relay lives.
+//! possession proof, stale proposals and their re-sign limit, the refusal of anchor-only
+//! answers, and how long a relay lives.
 //!
 //! The approver and host sides here are written with the roster crate's join-link functions,
 //! as the real page and `up` use them; the server under test sees only their bytes.
@@ -505,11 +505,62 @@ async fn the_roster_kept_changing_ends_the_request() {
     );
 }
 
-/// A host whose record is already live gets the anchor alone: nothing is ordered, the request
-/// is approved, and the host sees `tag_anchor` with the approver's current pin. An answer that
-/// mixes the two shapes is refused.
+/// What every refused anchor leaves (#801 L1 slice c, module docs of `join_link`): the approver
+/// reads `ended` for `anchor_refused` with the way out, the request is not approved (so no redeem
+/// can ever collect a certificate for it), the host's wait is over and no checkpoint is served
+/// for the anchor's pin, and the approver can send nothing more into it.
+async fn assert_anchor_refused(
+    f: &Fixture,
+    status: &Value,
+    answer: LinkPropose,
+    poll: &str,
+    code: &str,
+    case: &str,
+) {
+    assert_eq!(status["state"], "ended", "{case}");
+    assert_eq!(status["reason"], "anchor_refused", "{case}");
+    assert!(
+        status["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("Devices")),
+        "{case}: {status}"
+    );
+    let read = f
+        .auth
+        .link_status(&f.session, code, NOW, None)
+        .await
+        .unwrap();
+    assert_eq!(&read, status, "{case}");
+    assert!(
+        !f.auth.device_join_approved(poll, NOW).await.unwrap(),
+        "{case}: the request was approved"
+    );
+    assert_eq!(
+        f.auth.link_wait(poll, 0, NOW, None).await.unwrap(),
+        LinkWait::Ended,
+        "{case}: the host saw an answer"
+    );
+    assert!(
+        f.auth
+            .link_checkpoint(poll, &answer.pin, NOW)
+            .await
+            .is_err(),
+        "{case}: a checkpoint was served"
+    );
+    assert!(
+        f.auth.link_propose(&f.session, answer, NOW).await.is_err(),
+        "{case}: the ended request took another answer"
+    );
+}
+
+/// An interrupted enrollment (#801): the host's change committed, but it never redeemed, so the
+/// server has no row for it; it starts again with the same offer and the approver answers with
+/// the anchor alone. Nothing ties that anchor to the host that owns the record, so it is refused
+/// as [`assert_anchor_refused`] says, and the relay frees its approver's place: with the first
+/// request's committed relay still held, seven more taps fill the person's eight. An answer that
+/// mixes the two shapes, or names a proposal tag without a proposal, is refused as invalid.
 #[tokio::test]
-async fn an_anchor_only_answer_approves_without_a_change() {
+async fn an_anchor_after_an_interrupted_enrollment_is_refused_and_frees_its_place() {
     let (mut f, mut approver) = keeper_fixture().await;
     let host = Host::new("build-01");
     let (poll, code) = start(&f, &host, true).await;
@@ -528,53 +579,44 @@ async fn an_anchor_only_answer_approves_without_a_change() {
     };
     approver.changes.push(B64.decode(change).unwrap());
 
-    // The same host starts again, for example after it lost the commit.
+    // The same host starts again, after it lost the commit and before it redeemed.
     let again = Host {
         secret: JoinSecret::random().unwrap(),
         ..host
     };
     let (poll, code) = start(&f, &again, true).await;
     tap(&mut f, &code).await.unwrap();
-    let pin = approver.pin();
-    let tag = join_link::tag_anchor(
-        &again.secret,
-        &join_link::offer_digest(&again.offer.to_bytes()),
-        &pin,
-        &approver.genesis_pin.digest,
-        &origin_digest(),
-    );
+    let anchor = anchor_answer(&approver, &again, &code);
     let mixed = LinkPropose {
-        tag_anchor: Some(B64.encode(tag)),
+        tag_anchor: anchor.tag_anchor.clone(),
         ..add_answer(&approver, &Host::new("build-03"), &code)
     };
     assert!(matches!(
         f.auth.link_propose(&f.session, mixed, NOW).await,
         Err(Error::Invalid)
     ));
-    let answer = |approver_tag: bool| LinkPropose {
-        code: code.clone(),
-        proposal: None,
-        tag_approver: approver_tag.then(|| B64.encode(tag)),
-        tag_anchor: (!approver_tag).then(|| B64.encode(tag)),
-        pin: B64.encode(pin.to_bytes()),
-        genesis_digest: B64.encode(approver.genesis_pin.digest.0),
+    let approver_tag = LinkPropose {
+        tag_approver: anchor.tag_anchor.clone(),
+        tag_anchor: None,
+        ..anchor_answer(&approver, &again, &code)
     };
     assert!(matches!(
-        f.auth.link_propose(&f.session, answer(true), NOW).await,
+        f.auth.link_propose(&f.session, approver_tag, NOW).await,
         Err(Error::Invalid)
     ));
-    let status = f
-        .auth
-        .link_propose(&f.session, answer(false), NOW)
+    let status = f.auth.link_propose(&f.session, anchor, NOW).await.unwrap();
+    let anchor = anchor_answer(&approver, &again, &code);
+    assert_anchor_refused(&f, &status, anchor, &poll, &code, "interrupted").await;
+
+    tap_more(&mut f, super::join_link::MAX_RELAYS_PER_APPROVER - 1)
         .await
         .unwrap();
-    assert_eq!(status["state"], "anchored");
-    assert!(f.auth.device_join_approved(&poll, NOW).await.unwrap());
-    let LinkWait::Anchor { tag_anchor, .. } = f.auth.link_wait(&poll, 0, NOW, None).await.unwrap()
-    else {
-        panic!("the host saw no anchor");
-    };
-    assert_eq!(tag_anchor, B64.encode(tag));
+    let last = Host::new("build-last");
+    let last_code = start_from(&f, &last, 200).await;
+    assert!(matches!(
+        tap(&mut f, &last_code).await,
+        Err(Error::Throttled)
+    ));
 }
 
 /// Commit `op` on the server's keeper as the approver's admin, with `subject`'s possession
@@ -616,20 +658,13 @@ fn anchor_answer(approver: &Approver, host: &Host, code: &str) -> LinkPropose {
     }
 }
 
-/// An anchor-only answer stands for "this host's record is already live" (§7, recovery step
-/// 2: "a live record equal to the offer on every offer field already exists"). The server
-/// approves the request on it, with no change ordered, so it must hold for the keeper's head.
-/// Each state in which it doesn't is refused, nothing reaches the host and the request stays
-/// unapproved:
-///
-/// - no record: the installation ID was never added (an `AddMachine` case, §7 "Which
-///   operation");
-/// - retired: the host was removed, and "a retired ID never returns" (§7, `apply.rs`);
-/// - superseded: the record is live but its keys were replaced, so it no longer equals the
-///   offer on every offer field (§5, §7 "Which operation").
+/// An anchor is refused whatever the roster holds for its offer (#801): no record, a retired
+/// one, one whose keys were replaced, or a live one equal to the offer. Before, the server
+/// approved an anchor for a live equal record; that check proved what the record says, never
+/// who sent the request. Each case ends as [`assert_anchor_refused`] says.
 #[tokio::test]
-async fn an_anchor_for_a_record_that_is_not_live_and_equal_is_refused() {
-    for state in ["no record", "retired", "superseded"] {
+async fn an_anchor_is_refused_whatever_the_roster_holds() {
+    for state in ["no record", "retired", "superseded", "live and equal"] {
         let (mut f, mut approver) = keeper_fixture().await;
         let host = Host::new("build-01");
         if state != "no record" {
@@ -666,23 +701,13 @@ async fn an_anchor_for_a_record_that_is_not_live_and_equal_is_refused() {
         };
         let (poll, code) = start(&f, &host, true).await;
         tap(&mut f, &code).await.unwrap();
-        let refused = f
+        let status = f
             .auth
             .link_propose(&f.session, anchor_answer(&approver, &host, &code), NOW)
-            .await;
-        assert!(
-            matches!(refused, Err(Error::Invalid)),
-            "{state}: the anchor was not refused: {refused:?}"
-        );
-        assert!(
-            !f.auth.device_join_approved(&poll, NOW).await.unwrap(),
-            "{state}: the request was approved"
-        );
-        assert_eq!(
-            f.auth.link_wait(&poll, 0, NOW, None).await.unwrap(),
-            LinkWait::Pending,
-            "{state}: the host saw an answer"
-        );
+            .await
+            .unwrap();
+        let anchor = anchor_answer(&approver, &host, &code);
+        assert_anchor_refused(&f, &status, anchor, &poll, &code, state).await;
     }
 }
 
@@ -837,197 +862,92 @@ async fn tap_more(f: &mut Fixture, count: usize) -> Result<()> {
     last
 }
 
-/// A change never rejoins (Astra slice c r1 P1): the server row's installation ID is the
-/// requester's choice, and a change always adds a record or gives the host new keys, so it
-/// never proves the old enrollment. A host with a live server row whose change commits reads
-/// `committed` like any other, and its relay keeps its approver's place while it waits.
+/// A host the server already has a row for, live or revoked, but no roster record (one that
+/// predates the roster, §9) re-joins with `AddMachine` on its own possession proof. The change
+/// commits and the approver reads `committed`; the old row is neither touched nor vouched for,
+/// and since a redeem never collects a certificate over an existing row, the relay is released
+/// for its approver at the commit: eight more taps still fit, the ninth does not (#801).
 #[tokio::test]
-async fn an_enrolled_id_whose_change_commits_is_never_reported_rejoined() {
-    let (mut f, approver) = keeper_fixture().await;
-    let host = Host::new("build-01");
-    enroll(&f, &host, false).await;
-    let (poll, code) = start(&f, &host, true).await;
-    tap(&mut f, &code).await.unwrap();
-    f.auth
-        .link_propose(&f.session, add_answer(&approver, &host, &code), NOW)
-        .await
-        .unwrap();
-    assert_eq!(
+async fn a_host_with_a_server_row_joins_the_roster_and_frees_its_place() {
+    for revoked in [false, true] {
+        let (mut f, approver) = keeper_fixture().await;
+        let host = Host::new("build-01");
+        enroll(&f, &host, revoked).await;
+        let (poll, code) = start(&f, &host, true).await;
+        tap(&mut f, &code).await.unwrap();
         f.auth
-            .link_subject(&poll, 1, &subject_sig(&host, &approver), NOW)
-            .await
-            .unwrap(),
-        LinkSubjectReply::Committed
-    );
-    let status = f
-        .auth
-        .link_status(&f.session, &code, NOW, None)
-        .await
-        .unwrap();
-    assert_eq!(status["state"], "committed");
-    // It still holds its place: seven more taps fill the person's eight, and one more is refused.
-    tap_more(&mut f, super::join_link::MAX_RELAYS_PER_APPROVER - 1)
-        .await
-        .unwrap();
-    let last = Host::new("build-last");
-    let last_code = start_from(&f, &last, 200).await;
-    assert!(matches!(
-        tap(&mut f, &last_code).await,
-        Err(Error::Throttled)
-    ));
-}
-
-/// The fixture for an anchor rejoin: `host` live in the roster with its keys and enrolled on
-/// the server (revoked or not), and its new request tapped. Returns its poll token and code.
-async fn anchored_again(
-    f: &mut Fixture,
-    approver: &mut Approver,
-    host: &Host,
-    revoked: bool,
-) -> (String, String) {
-    let add = Operation::AddMachine(record(approver, host));
-    commit(f, approver, add, Some(&host.key)).await;
-    enroll(f, host, revoked).await;
-    let (poll, code) = start(f, host, true).await;
-    tap(f, &code).await.unwrap();
-    (poll, code)
-}
-
-/// A host the server already enrolled, whose record is live in the roster, asks only to trust
-/// it again, and the approver answers with an anchor (#801 L1 slice c, orch). The keeper's check
-/// proves the offer equals that live record, keys included, and the server row is live: the
-/// existing enrollment. That host never redeems, so the request ends as `rejoined` at the
-/// anchor: the approver reads it on every read, the relay holds none of the approver's places,
-/// and the host collects its anchor (and the checkpoint at its pin) for the grace.
-#[tokio::test]
-async fn an_enrolled_host_anchored_again_rejoins_and_frees_its_approvers_place() {
-    let (mut f, mut approver) = keeper_fixture().await;
-    let host = Host::new("build-01");
-    let (poll, code) = anchored_again(&mut f, &mut approver, &host, false).await;
-    let status = f
-        .auth
-        .link_propose(&f.session, anchor_answer(&approver, &host, &code), NOW)
-        .await
-        .unwrap();
-    assert_eq!(status["state"], "rejoined");
-    let LinkWait::Anchor { pin, .. } = f.auth.link_wait(&poll, 0, NOW, None).await.unwrap() else {
-        panic!("the host saw no anchor");
-    };
-    f.auth.link_checkpoint(&poll, &pin, NOW).await.unwrap();
-    for wait in [None, Some(std::time::Duration::from_secs(10))] {
-        let status = f
-            .auth
-            .link_status(&f.session, &code, NOW, wait)
+            .link_propose(&f.session, add_answer(&approver, &host, &code), NOW)
             .await
             .unwrap();
-        assert_eq!(status["state"], "rejoined");
-    }
-    tap_more(&mut f, super::join_link::MAX_RELAYS_PER_APPROVER)
-        .await
-        .unwrap();
-    let last = Host::new("build-last");
-    let last_code = start_from(&f, &last, 200).await;
-    assert!(matches!(
-        tap(&mut f, &last_code).await,
-        Err(Error::Throttled)
-    ));
-}
-
-/// The grace runs from the anchor, not from the request's start (Astra slice c r1 P3): an
-/// anchor sent halfway through the request serves its host past the request's own end, up to
-/// 600 seconds after the anchor and not at that second; another poll token never reads it.
-#[tokio::test]
-async fn a_rejoined_anchor_serves_its_host_for_the_grace_after_the_anchor() {
-    let (mut f, mut approver) = keeper_fixture().await;
-    let host = Host::new("build-01");
-    let (poll, code) = anchored_again(&mut f, &mut approver, &host, false).await;
-    let anchored = NOW + 300;
-    let status = f
-        .auth
-        .link_propose(&f.session, anchor_answer(&approver, &host, &code), anchored)
-        .await
-        .unwrap();
-    assert_eq!(status["state"], "rejoined");
-    // Past the request's own end (NOW + 600), still in the grace.
-    for now in [NOW + 599, NOW + 601, anchored + 599] {
-        assert!(
-            matches!(
-                f.auth.link_wait(&poll, 0, now, None).await,
-                Ok(LinkWait::Anchor { .. })
-            ),
-            "at {now}"
+        assert_eq!(
+            f.auth
+                .link_subject(&poll, 1, &subject_sig(&host, &approver), NOW)
+                .await
+                .unwrap(),
+            LinkSubjectReply::Committed,
+            "revoked {revoked}"
         );
+        for _ in 0..2 {
+            let status = f
+                .auth
+                .link_status(&f.session, &code, NOW, None)
+                .await
+                .unwrap();
+            assert_eq!(status["state"], "committed", "revoked {revoked}");
+        }
+        assert!(matches!(
+            f.auth.link_wait(&poll, 1, NOW, None).await,
+            Ok(LinkWait::Committed { .. })
+        ));
+        tap_more(&mut f, super::join_link::MAX_RELAYS_PER_APPROVER)
+            .await
+            .unwrap();
+        let last = Host::new("build-last");
+        let last_code = start_from(&f, &last, 200).await;
+        assert!(matches!(
+            tap(&mut f, &last_code).await,
+            Err(Error::Throttled)
+        ));
     }
-    assert!(matches!(
-        f.auth.link_wait(&poll, 0, anchored + 600, None).await,
-        Err(Error::Denied)
-    ));
-    let stranger = "z".repeat(43);
-    assert!(matches!(
-        f.auth.link_wait(&stranger, 0, anchored + 1, None).await,
-        Err(Error::Denied)
-    ));
 }
 
-/// A revoked enrollment is over, so an anchor for its host is an ordinary anchor: the request
-/// reads `anchored`, never `rejoined`, and keeps its approver's place (Astra slice c r1 P1).
+/// A copied offer (#801): someone who read a host's offer (its ID, name and public key) starts a
+/// request with it and their own secret, and asks for the anchor alone, whether or not the
+/// server holds a live row for that host. Before, an anchor for a live equal record was
+/// approved, and with no row yet the copier could redeem first with an enrollment key of their
+/// own. Now it is refused as [`assert_anchor_refused`] says, and nothing is approved to redeem.
+/// The copier can't take the proposal path either: its possession proof needs the host's key.
 #[tokio::test]
-async fn a_revoked_enrollment_never_rejoins() {
-    let (mut f, mut approver) = keeper_fixture().await;
-    let host = Host::new("build-01");
-    let (_, code) = anchored_again(&mut f, &mut approver, &host, true).await;
-    let status = f
-        .auth
-        .link_propose(&f.session, anchor_answer(&approver, &host, &code), NOW)
-        .await
-        .unwrap();
-    assert_eq!(status["state"], "anchored");
-    tap_more(&mut f, super::join_link::MAX_RELAYS_PER_APPROVER - 1)
-        .await
-        .unwrap();
-    let last = Host::new("build-last");
-    let last_code = start_from(&f, &last, 200).await;
-    assert!(matches!(
-        tap(&mut f, &last_code).await,
-        Err(Error::Throttled)
-    ));
+async fn an_anchor_for_a_copied_offer_is_refused() {
+    for enrolled in [false, true] {
+        let (mut f, mut approver) = keeper_fixture().await;
+        let host = Host::new("build-01");
+        let add = Operation::AddMachine(record(&approver, &host));
+        commit(&f, &mut approver, add, Some(&host.key)).await;
+        if enrolled {
+            enroll(&f, &host, false).await;
+        }
+        let copier = Host {
+            secret: JoinSecret::random().unwrap(),
+            key: infraternal_sig::SecretKey::generate().unwrap(),
+            offer: host.offer.clone(),
+            id: host.id,
+            name: host.name.clone(),
+        };
+        let (poll, code) = start(&f, &copier, true).await;
+        tap(&mut f, &code).await.unwrap();
+        let status = f
+            .auth
+            .link_propose(&f.session, anchor_answer(&approver, &copier, &code), NOW)
+            .await
+            .unwrap();
+        let case = format!("enrolled {enrolled}");
+        let anchor = anchor_answer(&approver, &copier, &code);
+        assert_anchor_refused(&f, &status, anchor, &poll, &code, &case).await;
+    }
 }
 
-/// The installation ID of an enrolled host with fresh keys proves nothing (Astra slice c r1
-/// P1): an anchor for such an offer is refused, since the live record has other keys, and
-/// nothing reaches the host or rejoins.
-#[tokio::test]
-async fn an_enrolled_id_with_other_keys_gets_no_anchor() {
-    let (mut f, mut approver) = keeper_fixture().await;
-    let host = Host::new("build-01");
-    let add = Operation::AddMachine(record(&approver, &host));
-    commit(&f, &mut approver, add, Some(&host.key)).await;
-    enroll(&f, &host, false).await;
-    let mut impostor = Host::new("build-01");
-    impostor.id = host.id;
-    impostor.offer.installation_id = host.offer.installation_id;
-    let (poll, code) = start(&f, &impostor, true).await;
-    tap(&mut f, &code).await.unwrap();
-    assert!(matches!(
-        f.auth
-            .link_propose(&f.session, anchor_answer(&approver, &impostor, &code), NOW)
-            .await,
-        Err(Error::Invalid)
-    ));
-    let status = f
-        .auth
-        .link_status(&f.session, &code, NOW, None)
-        .await
-        .unwrap();
-    assert_eq!(status["state"], "approved");
-    assert_eq!(
-        f.auth.link_wait(&poll, 0, NOW, None).await.unwrap(),
-        LinkWait::Pending
-    );
-    assert!(!f.auth.device_join_approved(&poll, NOW).await.unwrap());
-}
-
-/// A proposal is ordered only for the request whose offer it carries (Astra slice c r1 P1).
+/// A proposal is ordered only for the request whose offer it carries (#801).
 /// An approver who also holds a poll token sends another host's proposal, with that host's
 /// proof, on this request; or a proposal for this installation ID with other keys. The keeper
 /// refuses both under its lock, nothing commits, the request ends and stays unapproved.
@@ -1088,8 +1008,7 @@ async fn a_proposal_for_another_offer_is_refused() {
 }
 
 /// Two proofs for one answer at once (a host retrying): the answer is ordered once, and both
-/// read `committed`, never a stale or refused retry that lost a race with the commit (Astra
-/// slice c r1 P2).
+/// read `committed`, never a stale or refused retry that lost a race with the commit (#801).
 #[tokio::test]
 async fn two_proofs_for_one_answer_order_it_once() {
     let (mut f, approver) = keeper_fixture().await;
@@ -1112,6 +1031,89 @@ async fn two_proofs_for_one_answer_order_it_once() {
         LinkWait::Committed { .. }
     ));
     assert!(f.auth.device_join_approved(&poll, NOW).await.unwrap());
+}
+
+/// A retried proof reads what became of its own answer (#801): a proof for answer 1 went stale,
+/// the approver re-signed (answer 2 now waits for the host), and the host's retry of its first
+/// proof reads `stale` again, never `refused`, which would tell it its request is over.
+#[tokio::test]
+async fn a_retried_proof_after_a_resign_reads_its_own_outcome() {
+    let (mut f, mut approver) = keeper_fixture().await;
+    let first = Host::new("build-01");
+    let second = Host::new("build-02");
+    let (first_poll, first_code) = start(&f, &first, true).await;
+    let (poll, code) = start(&f, &second, true).await;
+    tap(&mut f, &first_code).await.unwrap();
+    tap(&mut f, &code).await.unwrap();
+    for (host, code) in [(&first, &first_code), (&second, &code)] {
+        f.auth
+            .link_propose(&f.session, add_answer(&approver, host, code), NOW)
+            .await
+            .unwrap();
+    }
+    f.auth
+        .link_subject(&first_poll, 1, &subject_sig(&first, &approver), NOW)
+        .await
+        .unwrap();
+    let stale_sig = subject_sig(&second, &approver);
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 1, &stale_sig, NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Stale
+    );
+    let LinkWait::Committed { change } = f.auth.link_wait(&first_poll, 1, NOW, None).await.unwrap()
+    else {
+        panic!("the first host saw no commit");
+    };
+    approver.changes.push(B64.decode(change).unwrap());
+    let status = f
+        .auth
+        .link_propose(&f.session, add_answer(&approver, &second, &code), NOW)
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "waiting_host");
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 1, &stale_sig, NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Stale
+    );
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 2, &subject_sig(&second, &approver), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Committed
+    );
+}
+
+/// A second proof for an answer already with the keeper waits for its outcome in one of the
+/// long-poll places every wait shares (#801). With none free it is told `stale` at once, which
+/// sends the host back to `link-wait`, instead of waiting outside the cap. The bound below is
+/// half of the wait it would otherwise take, a liveness check, not a speed claim.
+#[tokio::test]
+async fn a_second_proof_with_no_wait_place_free_reads_stale() {
+    let (mut f, approver) = keeper_fixture().await;
+    let host = Host::new("build-01");
+    let (poll, code) = start(&f, &host, true).await;
+    tap(&mut f, &code).await.unwrap();
+    f.auth
+        .link_propose(&f.session, add_answer(&approver, &host, &code), NOW)
+        .await
+        .unwrap();
+    f.auth.link_hold_ordering_for_test(&code, 1).await;
+    let _all = f.auth.join_approval_waiters.try_acquire_many(128).unwrap();
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        f.auth
+            .link_subject(&poll, 1, &subject_sig(&host, &approver), NOW),
+    )
+    .await
+    .expect("the second proof waited without a place");
+    assert_eq!(reply.unwrap(), LinkSubjectReply::Stale);
 }
 
 /// Once a request is decided its answer is let go: the checkpoint at its pin is no longer

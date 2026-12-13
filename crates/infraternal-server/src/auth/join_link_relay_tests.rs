@@ -1,9 +1,13 @@
 //! The relay table's own rules (D498, #801): it holds at most [`MAX_LINK_RELAYS`] relays and at
 //! most [`MAX_RELAYS_PER_APPROVER`] for one person, an expired relay frees its place, a
-//! redeemed request's relay keeps only its outcome, until its approver reads it, and a rejoined
-//! host's relay frees its approver's place for good while it keeps the anchor for the host.
+//! redeemed request's relay keeps only its outcome, until its approver reads it, a released
+//! relay frees its approver's place for good and gives up its place in a full table, and a relay
+//! whose proof is with the keeper outlives its request by the finalization grace.
 
-use super::{COMMITTED_GRACE, LinkRelays, MAX_LINK_RELAYS, MAX_RELAYS_PER_APPROVER, Relay, Stage};
+use super::{
+    ANCHOR_REFUSED, COMMITTED_GRACE, FINALIZE_GRACE, LinkRelays, MAX_LINK_RELAYS,
+    MAX_RELAYS_PER_APPROVER, Relay, Stage,
+};
 use crate::auth::Error;
 use infraternal_roster::{CompositeKey, InstallMode, InstallationId, join_link::HostOffer};
 use std::sync::Arc;
@@ -23,6 +27,7 @@ fn relay(offer: &Arc<HostOffer>, approver: &str, poll_hash: &str, expires: i64) 
         answer: None,
         stage: Stage::Approved,
         released: false,
+        outcome: None,
     }
 }
 
@@ -143,7 +148,7 @@ fn redeemed_relays_give_up_their_place() {
     let mut relays = LinkRelays::default();
     for n in 0..MAX_LINK_RELAYS {
         let mut held = relay(&offer, "alice", &format!("poll-{n}"), 1_000);
-        held.stage = Stage::Anchored;
+        held.stage = Stage::Committed(vec![]);
         relays.0.insert(format!("code-{n}"), held);
         relays.redeem(&format!("poll-{n}"), 100);
     }
@@ -155,12 +160,11 @@ fn redeemed_relays_give_up_their_place() {
     assert_eq!(relays.0["code-new"].stage, Stage::Approved);
 }
 
-/// A rejoined relay (a host the server already enrolled, anchored again) holds none of its
-/// approver's places, so a person who rejoined [`MAX_RELAYS_PER_APPROVER`] devices still taps
-/// one more (#801 L1 slice c). Its approver reads `rejoined` without dropping it, since its
-/// host may still be collecting the anchor; a redeem that somehow comes keeps the word.
+/// A released relay (here an anchor the server refused) holds none of its approver's places,
+/// so a person with [`MAX_RELAYS_PER_APPROVER`] requests over still taps one more (#801 L1 slice
+/// c). Its approver reads the refusal on every read; a redeem never turns it into anything else.
 #[test]
-fn a_rejoined_relay_frees_its_approvers_place() {
+fn a_released_relay_frees_its_approvers_place() {
     let offer = offer();
     let mut relays = LinkRelays::default();
     for n in 0..MAX_RELAYS_PER_APPROVER {
@@ -175,9 +179,9 @@ fn a_rejoined_relay_frees_its_approvers_place() {
         relays.admit("code-more", relay(&offer, "alice", "poll-more", 1_000)),
         Err(Error::Throttled)
     ));
-    let rejoined = relays.0.get_mut("code-0").unwrap();
-    rejoined.stage = Stage::Rejoined;
-    rejoined.released = true;
+    let refused = relays.0.get_mut("code-0").unwrap();
+    refused.stage = Stage::Ended(ANCHOR_REFUSED);
+    refused.released = true;
     relays
         .admit("code-more", relay(&offer, "alice", "poll-more", 1_000))
         .unwrap();
@@ -185,25 +189,30 @@ fn a_rejoined_relay_frees_its_approvers_place() {
 
     for _ in 0..2 {
         let read = relays.read_status("code-0", "alice", "session").unwrap();
-        assert_eq!(read["state"], "rejoined");
+        assert_eq!(read["state"], "ended");
+        assert_eq!(read["reason"], ANCHOR_REFUSED);
+        assert!(
+            read["message"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+        );
     }
-    assert_eq!(relays.0["code-0"].stage, Stage::Rejoined);
     relays.redeem("poll-0", 100);
-    assert_eq!(relays.0["code-0"].stage, Stage::Redeemed("rejoined"));
+    assert!(!relays.0.contains_key("code-0"));
 }
 
-/// A rejoined relay that ends later (its checkpoint was evicted, so the anchor can no longer
-/// be served) stays released: it never counts against its approver again. With the person at
-/// their cap of open relays beside it, one of those ending frees exactly one place (Astra slice
-/// c r1 P2: the ended relay used to count again, putting the person at nine).
+/// A released relay that ends later (a committed change for a host the server has a row for,
+/// whose checkpoint went) stays released: it never counts against its approver again. With the
+/// person at their cap of open relays beside it, one of those ending frees exactly one place
+/// (#801: the ended relay used to count again, putting the person at nine).
 #[test]
-fn a_rejoined_relay_that_ends_stays_released() {
+fn a_released_relay_that_ends_stays_released() {
     let offer = offer();
     let mut relays = LinkRelays::default();
-    let mut rejoined = relay(&offer, "alice", "poll-r", 1_000);
-    rejoined.stage = Stage::Rejoined;
-    rejoined.released = true;
-    relays.admit("code-r", rejoined).unwrap();
+    let mut released = relay(&offer, "alice", "poll-r", 1_000);
+    released.stage = Stage::Committed(vec![]);
+    released.released = true;
+    relays.admit("code-r", released).unwrap();
     for n in 0..MAX_RELAYS_PER_APPROVER {
         relays
             .admit(
@@ -212,7 +221,6 @@ fn a_rejoined_relay_that_ends_stays_released() {
             )
             .unwrap();
     }
-    // What link_checkpoint does to a rejoined relay whose checkpoint is gone.
     relays.0.get_mut("code-r").unwrap().stage = Stage::Ended("roster_kept_changing");
     assert!(matches!(
         relays.admit("code-more", relay(&offer, "alice", "poll-more", 1_000)),
@@ -222,4 +230,71 @@ fn a_rejoined_relay_that_ends_stays_released() {
     relays
         .admit("code-more", relay(&offer, "alice", "poll-more", 1_000))
         .unwrap();
+}
+
+/// One person's released relays never fill the table for everyone else (#801): with
+/// [`MAX_LINK_RELAYS`] of alice's released relays held, a 65th tap by bob is taken, and the one
+/// that gives up its place is an ended relay before one whose host may still collect its
+/// commit. An open relay is never evicted: a table of open relays still refuses.
+#[test]
+fn released_relays_give_up_their_place_in_a_full_table() {
+    let offer = offer();
+    let mut relays = LinkRelays::default();
+    for n in 0..MAX_LINK_RELAYS {
+        let mut held = relay(&offer, "alice", &format!("poll-{n}"), 1_000);
+        held.stage = if n == 7 {
+            Stage::Ended(ANCHOR_REFUSED)
+        } else {
+            Stage::Committed(vec![])
+        };
+        held.released = true;
+        relays.admit(&format!("code-{n}"), held).unwrap();
+    }
+    assert_eq!(relays.0.len(), MAX_LINK_RELAYS);
+    relays
+        .admit("code-bob", relay(&offer, "bob", "poll-bob", 1_000))
+        .unwrap();
+    assert_eq!(relays.0.len(), MAX_LINK_RELAYS);
+    assert!(!relays.0.contains_key("code-7"));
+    assert!(relays.0.contains_key("code-bob"));
+    relays
+        .admit("code-carol", relay(&offer, "carol", "poll-carol", 1_000))
+        .unwrap();
+    assert_eq!(relays.0.len(), MAX_LINK_RELAYS);
+
+    let mut open = LinkRelays::default();
+    for n in 0..MAX_LINK_RELAYS {
+        open.admit(
+            &format!("code-{n}"),
+            relay(&offer, &format!("person-{n}"), &format!("poll-{n}"), 1_000),
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        open.admit("code-bob", relay(&offer, "bob", "poll-bob", 1_000)),
+        Err(Error::Throttled)
+    ));
+}
+
+/// A relay whose proof is with the keeper outlives its request by [`FINALIZE_GRACE`], so the
+/// keeper's outcome is still recorded when the request ends during ordering (#801); any other
+/// relay goes at its expiry, and an ordering one goes too once the grace is over.
+#[test]
+fn a_relay_being_ordered_outlives_its_request_by_the_grace() {
+    let offer = offer();
+    let mut relays = LinkRelays::default();
+    let mut ordering = relay(&offer, "alice", "poll-o", 1_000);
+    ordering.stage = Stage::Ordering(1);
+    relays.admit("code-o", ordering).unwrap();
+    let mut waiting = relay(&offer, "alice", "poll-w", 1_000);
+    waiting.stage = Stage::WaitingHost;
+    relays.admit("code-w", waiting).unwrap();
+
+    relays.prune(1_000);
+    assert!(relays.0.contains_key("code-o"));
+    assert!(!relays.0.contains_key("code-w"));
+    relays.prune(1_000 + FINALIZE_GRACE - 1);
+    assert!(relays.0.contains_key("code-o"));
+    relays.prune(1_000 + FINALIZE_GRACE);
+    assert!(!relays.0.contains_key("code-o"));
 }
