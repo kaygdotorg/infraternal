@@ -322,10 +322,14 @@ mod tests {
         host.abort();
     }
 
-    /// Installing the keeper wakes the local link and admits a host without a pin.
+    /// Installing the keeper wakes the local link, but the server host stays unanchored after the
+    /// setup genesis until hosts can take an anchor through the join link (#801 L1, #994): the
+    /// follower offers `roster.sync` and never `roster.genesis_admit`, and the setup finish's
+    /// direct admit offers nothing either. So its peer gate keeps admitting every host. The L1
+    /// land turns this test back into "offers its pin".
     #[cfg(all(feature = "remote", target_os = "linux"))]
     #[tokio::test]
-    async fn installing_genesis_wakes_the_embedded_host_and_offers_its_pin() {
+    async fn the_server_host_stays_unanchored_after_setup_genesis_until_link_join() {
         use base64::engine::general_purpose::STANDARD;
         use infraternal_roster::keeper::Keeper;
         use infraternal_roster::{
@@ -337,6 +341,7 @@ mod tests {
         let dir = storage.path().join("keeper");
         auth.join_keeper = super::super::join_keys::KeeperSlot::opened(dir.clone()).await;
         let feed = auth.roster_feed().unwrap();
+        let feed_for_finish = feed.clone();
         let admin = LocalAdminKey::generate(AccountId::random().unwrap()).unwrap();
         let role = RoleKey::generate().unwrap();
         let builder = GenesisBuilder::new(DeploymentId([34; 32]))
@@ -375,15 +380,20 @@ mod tests {
             auth.join_keeper
                 .install(super::super::join_keys::JoinKeys::new(keeper))
         );
-        for action in ["roster.sync", "roster.genesis_admit"] {
-            let (answered, _) =
-                tokio::time::timeout(std::time::Duration::from_secs(5), seen.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-            assert_eq!(action, answered);
-        }
+        let (answered, _) = tokio::time::timeout(std::time::Duration::from_secs(5), seen.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(answered, "roster.sync");
+        assert!(
+            !crate::remote_runtime::admit_embedded_genesis(&agent.downgrade(), &feed_for_finish)
+                .await
+        );
         sync.abort();
+        let _ = sync.await;
+        while let Ok((answered, _)) = seen.try_recv() {
+            assert_ne!(answered, "roster.genesis_admit");
+        }
         drop(agent);
         host.abort();
     }

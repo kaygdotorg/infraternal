@@ -15,8 +15,10 @@
 //! dated 2026-12-12, extended 2026-12-13 (#994): such a host admits every mesh peer
 //! ([`Published::admits`]) until hosts can take an anchor through the join link (#801 L1). The
 //! setup genesis alone does not end it: no host but the server's own can anchor from it, so
-//! refusing unanchored peers now would cut every host off from every other. The L1 land removes
-//! this exception.
+//! refusing unanchored peers now would cut every host off from every other. Until L1 the server
+//! does not offer its own host that genesis either (`remote_runtime.rs`,
+//! `SERVER_HOST_ANCHORS_AT_GENESIS`), so the server's host admits other hosts too. The L1 land
+//! removes this exception.
 //!
 //! The roster check is Linux-only today: this module, and the mesh peer gate that asks it
 //! (`plugins.rs`, `roster_peer_gate`), compile only for Linux builds with `remote` and `mesh`.
@@ -47,8 +49,9 @@
 //! The one exception is the server's own host (D436): the server's deliberate re-genesis
 //! clears its lock with [`genesis_reset`], accepted only on the socketpair the server started
 //! this infraternal agent on. After the keeper installs the new genesis, the same socket
-//! offers the generation-zero head and signed genesis to [`genesis_admit`]. The host verifies
-//! its own record before pinning the roster and uses `roster.sync` for later changes. Every
+//! offers the generation-zero head and signed genesis to [`genesis_admit`] (switched off on the
+//! server side until #801 L1, #994). The host verifies its own record before pinning the roster
+//! and uses `roster.sync` for later changes. Every
 //! other host comes back by link re-pair.
 
 use std::io;
