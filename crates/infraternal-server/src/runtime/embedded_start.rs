@@ -87,9 +87,10 @@ pub(super) fn create_private_mesh_folder(mesh_state: &Path) -> Result<(), Server
 }
 
 /// The relay's `relay-udp` socket for the embedded infraternal agent, claimed for
-/// `0.0.0.0:<relay port>` (D436, #892 plan r8, r9), or `None` when the relay is off or the
-/// service manager passed no such socket. The server keeps it only to hand duplicates to
-/// its children; it never binds the relay port in its place.
+/// `0.0.0.0:<relay port>` (D436, #892 plan r8, r9), with that port, or `None` when the relay
+/// is off or the service manager passed no such socket. The server keeps it only to hand
+/// duplicates to its children, each with the port it must be bound to (`--relay-port`, #801
+/// L1 d); it never binds the relay port in its place.
 ///
 /// # Errors
 /// `SocketActivation` when a passed socket is of the wrong type or on the wrong address or
@@ -109,12 +110,13 @@ pub(super) fn create_private_mesh_folder(mesh_state: &Path) -> Result<(), Server
 )]
 pub(super) fn relay_child_socket(
     inherited: &crate::InheritedListeners,
-) -> Result<Option<std::os::fd::OwnedFd>, ServerError> {
+) -> Result<Option<(std::os::fd::OwnedFd, u16)>, ServerError> {
     #[cfg(all(feature = "remote", feature = "mesh"))]
     if let Some(port) = crate::relay_role::port() {
         let expected = std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port));
         return inherited
             .relay(expected)
+            .map(|socket| socket.map(|socket| (socket, port)))
             .map_err(ServerError::SocketActivation);
     }
     let _ = inherited;

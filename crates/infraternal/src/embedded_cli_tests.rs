@@ -30,6 +30,7 @@ fn inherited_flags_keep_public_parser_validation_and_values() {
             identity_data: None,
             installation: None,
             relay_fd: None,
+            relay_port: None,
             refuse_own_account: false,
         };
         let inherited = Inherited::try_parse_from(
@@ -155,21 +156,43 @@ fn dispatch_keeps_public_help_operator_modes_and_foreign_commands() {
 }
 
 /// The server hands the relay's socket only to the inherited-fd child, so `--relay-fd`
-/// needs `--fd` and a descriptor number (D436, #892 plan r8).
+/// needs `--fd`, a descriptor number and the relay port it must be bound to (D436, #892 plan
+/// r8, #801 L1 d).
 #[test]
-fn inherited_agent_accepts_a_relay_fd_only_with_fd() {
-    let parsed = Inherited::try_parse_from(["infraternal agent", "--fd=3", "--relay-fd=9"])
-        .expect("parse the relay socket");
+fn inherited_agent_accepts_a_relay_fd_only_with_fd_and_port() {
+    let parsed = Inherited::try_parse_from([
+        "infraternal agent",
+        "--fd=3",
+        "--relay-fd=9",
+        "--relay-port=3479",
+    ])
+    .expect("parse the relay socket");
     assert_eq!(parsed.options.relay_fd, Some(9));
+    assert_eq!(parsed.options.relay_port, Some(3479));
+    let plain = Inherited::try_parse_from(["infraternal agent", "--fd=3"]).unwrap();
     assert_eq!(
-        Inherited::try_parse_from(["infraternal agent", "--fd=3"])
-            .unwrap()
-            .options
-            .relay_fd,
-        None
+        (plain.options.relay_fd, plain.options.relay_port),
+        (None, None)
     );
-    assert!(Inherited::try_parse_from(["infraternal agent", "--relay-fd=9"]).is_err());
-    assert!(Inherited::try_parse_from(["infraternal agent", "--fd=3", "--relay-fd=x"]).is_err());
+    for refused in [
+        &["infraternal agent", "--relay-fd=9", "--relay-port=3479"][..],
+        &["infraternal agent", "--fd=3", "--relay-fd=9"],
+        &["infraternal agent", "--fd=3", "--relay-port=3479"],
+        &[
+            "infraternal agent",
+            "--fd=3",
+            "--relay-fd=x",
+            "--relay-port=3479",
+        ],
+        &[
+            "infraternal agent",
+            "--fd=3",
+            "--relay-fd=9",
+            "--relay-port=70000",
+        ],
+    ] {
+        assert!(Inherited::try_parse_from(refused).is_err(), "{refused:?}");
+    }
 }
 
 /// Only the server's inherited-fd child can be told to refuse its own account's shells.

@@ -4332,6 +4332,11 @@ pub(crate) struct ChildGrants {
     /// `--relay-fd <n>`, so the socket outlives every child restart.
     #[cfg(unix)]
     pub(crate) relay_socket: Option<Arc<std::os::fd::OwnedFd>>,
+    /// The relay port `relay_socket` is bound to, from the server's options. Each child is
+    /// told it as `--relay-port` and keeps the socket only when it is bound there (#801 L1 d).
+    /// Without it the socket is not handed on.
+    #[cfg(unix)]
+    pub(crate) relay_port: Option<u16>,
     /// Tell the child to refuse logins and shells as its own account
     /// (`--refuse-own-account`). Only the unprivileged system server sets it: its child runs
     /// as `infraternal-server`, and a shell there could read the server's data (D422).
@@ -4374,13 +4379,14 @@ fn spawn_socketpair_agent_with_paths(
     let control = infraternal_shim::inherit_child_descriptor(&mut command, &child)
         .map_err(|_| AgentError::Unavailable)?;
     command.arg("agent").arg("--fd").arg(control.to_string());
-    if let Some(relay) = grants.relay_socket.as_deref() {
+    if let (Some(relay), Some(port)) = (grants.relay_socket.as_deref(), grants.relay_port) {
         // The same mechanism as the control socket: a close-on-exec duplicate in this process
         // whose flag is cleared only in the child, so no other program the server starts
         // inherits the relay's port (plan r10: two calls on one command are fine).
         let relay = infraternal_shim::inherit_child_descriptor(&mut command, relay)
             .map_err(|_| AgentError::Unavailable)?;
         command.arg("--relay-fd").arg(relay.to_string());
+        command.arg("--relay-port").arg(port.to_string());
     }
     if grants.refuse_own_account {
         command.arg("--refuse-own-account");

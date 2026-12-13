@@ -906,8 +906,10 @@ async fn build_router_core(
             {
                 server_roster_id = Some(identity.installation);
             }
+            let relay = relay_child_socket(&config.inherited)?;
             let grants = crate::embedded::ChildGrants {
-                relay_socket: relay_child_socket(&config.inherited)?.map(Arc::new),
+                relay_port: relay.as_ref().map(|(_, port)| *port),
+                relay_socket: relay.map(|(socket, _)| Arc::new(socket)),
                 refuse_own_account: startup.refuse_own_account,
             };
             EmbeddedAgent::spawn_for_server(

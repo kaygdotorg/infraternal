@@ -1451,6 +1451,7 @@ async fn relay_fd_passed_to_every_child_spawn() {
         .ino();
     let grants = ChildGrants {
         relay_socket: Some(Arc::new(std::os::fd::OwnedFd::from(relay))),
+        relay_port: Some(3479),
         refuse_own_account: false,
     };
     let mut outputs = Vec::new();
@@ -1494,6 +1495,11 @@ async fn relay_fd_passed_to_every_child_spawn() {
         assert!(
             lines.contains(&format!("relay {inode}").as_str()),
             "the child holds the server's relay socket: {lines:?}"
+        );
+        assert_eq!(
+            lines[at + 2..at + 4],
+            ["--relay-port", "3479"],
+            "the child is told the relay's port: {lines:?}"
         );
     }
 }
