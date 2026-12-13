@@ -279,8 +279,9 @@ fn a_marker_is_reconciled_only_under_the_journal_lock() {
     let held =
         super::install::hold_for_recovery(&machine.0, owner, &machine.0.join("tools/systemctl"))
             .unwrap();
+    let lock = crate::up_link_helper::lock_join(&machine.0).unwrap();
     assert_eq!(
-        super::link_flow::recover_settle(&substitute, true),
+        super::link_flow::recover_settle(&substitute, true, &lock),
         Err(Failure::LocalState)
     );
     assert!(join.join("settling").exists());
@@ -295,16 +296,56 @@ fn a_marker_is_reconciled_only_under_the_journal_lock() {
     fs::write(&join, b"not a folder").unwrap();
     assert!(super::link_flow::settle_marker_seen(&machine.0));
     assert_eq!(
-        super::link_flow::recover_settle(&substitute, true),
+        super::link_flow::recover_settle(&substitute, true, &lock),
         Err(Failure::LocalState)
     );
     drop(held);
     // With the lock free, the failed probe still goes the locked way and fails on the
     // pending join it cannot read, never "nothing to recover".
     assert_eq!(
-        super::link_flow::recover_settle(&substitute, true),
+        super::link_flow::recover_settle(&substitute, true, &lock),
         Err(Failure::LocalState)
     );
+}
+
+/// Astra #901 r12 P1-2: while one run owns the pending join (a link helper waiting for its
+/// approval, or settling), every other run that would recover or retire it stops at once
+/// and changes nothing: a second lock, `up`'s settle check in process, and the root helper's.
+#[test]
+fn only_one_run_at_a_time_owns_the_pending_join() {
+    let machine = Substitute::new(true);
+    let join = marked(&machine.0);
+    let substitute = Machine::this();
+    let owner = crate::up_link_helper::lock_join(&machine.0).unwrap();
+    let second = crate::up_link_helper::lock_join(&machine.0).unwrap_err();
+    assert_eq!(second.kind(), io::ErrorKind::WouldBlock);
+    for start_over in [false, true] {
+        assert_eq!(
+            super::link_flow::settle_check(&substitute, "https://mesh.example.org", start_over),
+            Err(Failure::LocalState)
+        );
+    }
+    assert_eq!(helper(b"UPSETTL\x01"), Err(Failure::LocalState));
+    assert!(join.join("settling").exists());
+    assert!(
+        machine
+            .0
+            .join("var/lib/infraternal/agent/node-identity")
+            .exists()
+    );
+    drop(owner);
+    drop(crate::up_link_helper::lock_join(&machine.0).unwrap());
+}
+
+/// The pending join's lock is only ever the file `up` keeps: a link at its name is refused,
+/// never followed.
+#[test]
+fn a_link_at_the_join_lock_is_refused() {
+    let machine = Substitute::new(true);
+    let target = machine.0.join("elsewhere");
+    fs::write(&target, b"").unwrap();
+    std::os::unix::fs::symlink(&target, machine.0.join(crate::up_link_helper::JOIN_LOCK)).unwrap();
+    assert!(crate::up_link_helper::lock_join(&machine.0).is_err());
 }
 
 /// Astra #901 r10, case b: an install that committed and left only its settle marker. As

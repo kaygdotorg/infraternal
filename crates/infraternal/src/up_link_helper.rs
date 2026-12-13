@@ -32,6 +32,13 @@
 //! it decides anything else ([`recover`], Astra #901 r7): it never mistakes a half-finished
 //! install for a joined device, and never makes fresh keys while the approved record is live.
 //!
+//! **One `up` at a time owns the pending join.** Every run that reads or changes it (the link
+//! helper from recovery through the offer, a start-over, the settle and its undo; `up`'s own
+//! settle check) holds [`JoinLock`] throughout (Astra #901 r12 P1-2). Without it a second
+//! helper could pass recovery, pause, then remove a join another helper had just marked and
+//! moved. The lock is always taken before the install journal's, never after, so the two
+//! cannot deadlock.
+//!
 //! **An installed host** re-joins (§7 "Re-joining", §9): the helper enters the durable
 //! re-joining state through the running agent's `roster.rejoin.enter` (written to disk first),
 //! so no roster sync writes while it pins; after the pin it asks the agent to `reload`.
@@ -848,6 +855,74 @@ fn remove_join_folder(join: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The pending-join lock's file, beside the install journal under the namespace root: root's,
+/// 0600, never removed, so every run locks the same inode.
+pub(crate) const JOIN_LOCK: &str = ".infraternal-up.join-lock";
+
+/// The pending join's exclusive lock (Astra #901 r12 P1-2; see the module docs). Holding one is
+/// what lets a run recover, offer, retire or settle the pending join; dropping it lets go.
+#[derive(Debug)]
+pub(crate) struct JoinLock {
+    /// The locked file; nothing is written to it.
+    _file: std::fs::File,
+}
+
+/// Take the pending join's lock under the namespace root `root` (`/` in production), waiting
+/// for nobody: a run that holds it is still working, and this one stops instead.
+///
+/// The file is opened without following a link and without blocking, and must be a regular
+/// file of this user's, mode 0600, with one link, still at its name: a planted file is
+/// refused, never fixed.
+///
+/// # Errors
+/// Another run holds the lock (the error says so), the file breaks a rule, or a filesystem
+/// error.
+pub(crate) fn lock_join(root: &Path) -> io::Result<JoinLock> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let path = root.join(JOIN_LOCK);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(&path)?;
+    let check = |file: &std::fs::File| -> io::Result<()> {
+        let metadata = file.metadata()?;
+        let named = std::fs::symlink_metadata(&path)?;
+        if !metadata.is_file()
+            || metadata.uid() != nix::unistd::geteuid().as_raw()
+            || metadata.mode() & 0o7777 != 0o600
+            || metadata.nlink() != 1
+            || (metadata.dev(), metadata.ino()) != (named.dev(), named.ino())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is not the lock infraternal up keeps. Nothing was changed; report this before you run infraternal up again",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(())
+    };
+    check(&file)?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "another infraternal up is still joining this device. Wait for it to finish, then run infraternal up again",
+            ));
+        }
+        Err(std::fs::TryLockError::Error(error)) => return Err(error),
+    }
+    // The name may have been replaced between the open and the lock.
+    check(&file)?;
+    Ok(JoinLock { _file: file })
+}
+
 /// Tests only: leave `contents` as the [`SETTLING`] marker in the pending join `join`, as
 /// [`Settle::mark`] writes it (mode 0600), so recovery reads it like a crash's.
 #[cfg(test)]
@@ -946,6 +1021,42 @@ pub(super) fn fresh_holder(
     name: String,
     start_over_first: bool,
 ) -> io::Result<Holder> {
+    fresh_holder_checked(join, name, start_over_first, None)
+}
+
+/// [`fresh_holder`] for the link helper, under the pending join's lock (Astra #901 r12 P1-2).
+/// `recovered` is what [`recover`] found under the same lock. A start-over removes a marked
+/// pending join only when that recovery said the join must start over; a marker it did not
+/// see is checked again here and refused, never removed.
+///
+/// # Errors
+/// [`fresh_holder`]'s, and a marker the locked recovery did not leave for a start-over.
+pub(super) fn fresh_holder_locked(
+    join: &Path,
+    name: String,
+    start_over_first: bool,
+    _lock: &JoinLock,
+    recovered: Recovered,
+) -> io::Result<Holder> {
+    fresh_holder_checked(join, name, start_over_first, Some(recovered))
+}
+
+/// [`fresh_holder`] with the locked recovery's result, when there is one.
+fn fresh_holder_checked(
+    join: &Path,
+    name: String,
+    start_over_first: bool,
+    recovered: Option<Recovered>,
+) -> io::Result<Holder> {
+    if start_over_first
+        && recovered.is_some_and(|recovered| recovered != Recovered::StartOver)
+        && std::fs::symlink_metadata(join.join(SETTLING)).is_ok()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the pending join has an unfinished settle that this run did not recover",
+        ));
+    }
     if start_over_first {
         start_over(join)?;
     }

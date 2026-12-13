@@ -883,6 +883,34 @@ fn a_marker_up_did_not_write_is_an_error_not_a_start_over() {
     assert!(marked(&join), "the marker goes only with --start-over");
 }
 
+/// Astra #901 r12 P1-2: under the pending join's lock, a start-over removes a marked join only
+/// when the recovery under that same lock said the join must start over. A marker that
+/// recovery did not leave for it is refused and kept, never removed with the join.
+#[test]
+fn a_start_over_removes_a_marked_join_only_after_its_own_recovery() {
+    let root = Scratch::new();
+    let join = root.0.join("join");
+    open_join_folder(&join).unwrap();
+    write_marker(&join, &[7; 32]);
+    let lock = lock_join(&root.0).unwrap();
+    for recovered in [Recovered::Nothing, Recovered::Fresh, Recovered::Installed] {
+        assert!(
+            fresh_holder_locked(&join, "build-01".to_owned(), true, &lock, recovered).is_err(),
+            "{recovered:?}"
+        );
+        assert!(marked(&join), "{recovered:?}: the marker went");
+    }
+    fresh_holder_locked(
+        &join,
+        "build-01".to_owned(),
+        true,
+        &lock,
+        Recovered::StartOver,
+    )
+    .unwrap();
+    assert!(!marked(&join));
+}
+
 /// Starting over on a device with no pending join changes nothing and joins fresh.
 #[tokio::test]
 async fn starting_over_with_nothing_pending_joins_fresh() {

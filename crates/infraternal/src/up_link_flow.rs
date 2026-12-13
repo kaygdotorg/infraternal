@@ -211,6 +211,13 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
         let _ = write_started(output, &Started::Failed(failure.exit_code()));
         failure
     };
+    // This run owns the pending join until it returns: recovery, the offer, a start-over,
+    // the wait for the approval and the settle all happen under one lock, taken before the
+    // install journal's (Astra #901 r12 P1-2).
+    let lock = pipe::lock_join(&machine.root).map_err(|error| {
+        eprintln!("infraternal up: {error}");
+        tell(&mut output, Failure::LocalState)
+    })?;
     if abort {
         // §7 "Re-joining" step 5: back to the set in force (no anchor for a device that never
         // had one). A device with no install has nothing to leave.
@@ -226,8 +233,8 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
     // A settle a crash or a failed undo left behind is reconciled before anything else, so a
     // half-finished install is never taken for a joined device and `--start-over` never
     // discards keys this could recover (Astra #901 r7; `up_link_helper::recover`).
-    let install = match recover_settle(machine, start_over) {
-        Ok((_, install)) => install,
+    let (recovered, install) = match recover_settle(machine, start_over, &lock) {
+        Ok(found) => found,
         Err(Failure::Link(crate::up_link::LinkRefusal::StartOver)) => {
             let _ = write_started(&mut output, &Started::StartOver);
             return Err(Failure::Link(crate::up_link::LinkRefusal::StartOver));
@@ -250,7 +257,13 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
     match installed {
         None => {
             super::install_preflight(machine).map_err(|failure| tell(&mut output, failure))?;
-            let holder = match pipe::fresh_holder(Path::new(JOIN_DATA), name, start_over) {
+            let holder = match pipe::fresh_holder_locked(
+                Path::new(JOIN_DATA),
+                name,
+                start_over,
+                &lock,
+                recovered,
+            ) {
                 Ok(holder) => holder,
                 // A failed first start made a link: `up` names both steps (remove, start over).
                 #[cfg(feature = "plugin-mesh")]
@@ -351,6 +364,9 @@ pub(super) fn settle_marker_seen(root: &Path) -> bool {
 /// the marker read again and reconciled ([`recover`]); the lock is held throughout. A
 /// concurrent install holds that lock, so its fresh marker is never taken for a crash.
 ///
+/// The caller holds the pending join's lock (`lock`, Astra #901 r12 P1-2) and keeps it for
+/// whatever it does with the result, so no other run changes the pending join in between.
+///
 /// Paths are under `machine.root`, so tests run this on a scratch root.
 ///
 /// # Errors
@@ -360,6 +376,7 @@ pub(super) fn settle_marker_seen(root: &Path) -> bool {
 pub(super) fn recover_settle(
     machine: &Machine,
     start_over: bool,
+    _lock: &pipe::JoinLock,
 ) -> Result<(Recovered, InstallState), Failure> {
     let local = |error: io::Error| {
         eprintln!("infraternal up: {error}");
@@ -413,7 +430,11 @@ pub(super) fn settle_check(
     origin: &str,
     start_over: bool,
 ) -> Result<bool, Failure> {
-    if recover_settle(machine, start_over)?.0 != Recovered::Installed {
+    let lock = pipe::lock_join(&machine.root).map_err(|error| {
+        eprintln!("infraternal up: {error}");
+        Failure::LocalState
+    })?;
+    if recover_settle(machine, start_over, &lock)?.0 != Recovered::Installed {
         return Ok(false);
     }
     let enrolled = enrolled_origin(&machine.root).map_err(|error| {
