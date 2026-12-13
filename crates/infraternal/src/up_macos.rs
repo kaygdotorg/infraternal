@@ -219,6 +219,9 @@ pub(super) struct Install {
     alias_created: bool,
     /// Set after launchd reports the service running; rollback is then skipped.
     committed: bool,
+    /// Set when [`Install::quiesce`] could not show the job stopped: rollback then changes
+    /// nothing and the journal stays, so the next `up` recovers once the job is stopped.
+    held: bool,
     /// Raised by the helper's signal scope; checked between steps.
     interrupted: Option<Arc<AtomicBool>>,
     /// A join link's durable journal (`up_link_helper::mac_install`); `None` for an install without a link.
@@ -256,6 +259,7 @@ impl Install {
             service: false,
             alias_created: false,
             committed: false,
+            held: false,
             interrupted: None,
             journal,
         };
@@ -565,8 +569,36 @@ impl Install {
         Ok(())
     }
 
-    /// Stop the service if this run started it, then remove only this run's own paths.
+    /// After a failed activation, before a join's undo moves its key and identity back out of
+    /// the folders the job reads: stop the job this run asked launchd to start and prove it
+    /// stopped (Astra #901 r10 P1-2 on the Mac). A failure after the job was loaded, such as an
+    /// interruption, a start that was never reported or a journal error, can leave it running,
+    /// and the undo must not move the identity or the key under it. Nothing to do when the job
+    /// was never asked to start or the install committed.
+    ///
+    /// # Errors
+    /// [`ServiceStillRunning`] when the stop failed or launchd still shows the job. The
+    /// installer is then held: its rollback changes nothing and keeps the journal.
+    pub(super) fn quiesce(&mut self) -> io::Result<()> {
+        if self.committed || !self.service {
+            return Ok(());
+        }
+        let lock = &self.lock;
+        stop_job(|| lock.stop_service(), job_status).map_err(|error| {
+            self.held = true;
+            io::Error::other(ServiceStillRunning(error))
+        })
+    }
+
+    /// Stop the service if this run started it, then remove only this run's own paths. A held
+    /// install ([`Install::quiesce`]) changes nothing.
     fn rollback(&mut self) {
+        if self.held {
+            eprintln!(
+                "The system service could not be shown stopped, so its installation files and this device's keys were kept. Run infraternal up again; it checks them first."
+            );
+            return;
+        }
         let mut removed = true;
         if self.service {
             // Bootout and disable; a job that never loaded is already stopped.
@@ -760,6 +792,67 @@ pub(super) fn stage_binary(
     infraternal_plugin_mesh::macos_image::check_file(staging)
 }
 
+/// [`Install::quiesce`]'s error: a failed start left the launchd job in place, so nothing of
+/// the join moved.
+#[derive(Debug)]
+pub(super) struct ServiceStillRunning(io::Error);
+
+impl std::fmt::Display for ServiceStillRunning {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the failed start left this device's service in place: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ServiceStillRunning {}
+
+/// Whether `error` is [`Install::quiesce`]'s [`ServiceStillRunning`].
+pub(super) fn service_still_running(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<ServiceStillRunning>())
+}
+
+/// launchd's answer for this build's system job.
+///
+/// # Errors
+/// launchd can't be read or gave no status.
+fn job_status() -> io::Result<macos_service::Status> {
+    macos_service::control("status", false, Path::new(MACHINE_BINARY), false)?
+        .ok_or_else(|| io::Error::other("launchd gave no status"))
+}
+
+/// Run `stop`, then require `status` to show the job not loaded, not running and with no
+/// process. A stop that fails is the error; a status that can't be read is never taken for
+/// stopped. The stop and the status are given so tests run it without root.
+///
+/// # Errors
+/// The stop failed, launchd can't be read, or it still shows the job.
+fn stop_job(
+    stop: impl FnOnce() -> io::Result<()>,
+    status: impl FnOnce() -> io::Result<macos_service::Status>,
+) -> io::Result<()> {
+    stop()?;
+    shown_stopped(&status()?)
+}
+
+/// Whether launchd's `status` shows the job gone: not loaded, not running, no process.
+///
+/// # Errors
+/// `ResourceBusy` naming the job when any of the three says otherwise.
+fn shown_stopped(status: &macos_service::Status) -> io::Result<()> {
+    if status.loaded || status.running || status.pid.is_some() {
+        return Err(io::Error::new(
+            ErrorKind::ResourceBusy,
+            "the infraternal launchd job is still loaded",
+        ));
+    }
+    Ok(())
+}
+
 /// The lifecycle lock held while a join settle is recovered, and what the install journal in
 /// the pending join says (#876, #801 L1). Drop it once the recovery is done, before an install
 /// takes the lock again.
@@ -818,10 +911,7 @@ pub(super) fn hold_for_recovery(join: &Path) -> io::Result<RecoveryHold> {
         journal.as_ref(),
         own_plist,
         || lock.stop_service(),
-        || {
-            macos_service::control("status", false, Path::new(MACHINE_BINARY), false)?
-                .ok_or_else(|| io::Error::other("launchd gave no status"))
-        },
+        job_status,
     )?;
     Ok(RecoveryHold {
         _lock: lock,

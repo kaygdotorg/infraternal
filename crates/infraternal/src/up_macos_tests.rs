@@ -266,3 +266,59 @@ fn without_a_journal_a_loaded_job_still_refuses() {
     assert!(settle_hold(None, || Ok(true), || launchd.stop(), || launchd.status()).is_err());
     assert!(!launchd.stopped.get());
 }
+
+/// A failed first start (Astra #901 r10 P1-2 on the Mac): the job is stopped, and only a
+/// launchd that shows it gone lets the join's undo move anything.
+#[test]
+fn a_failed_start_stops_the_job_and_shows_it_gone() {
+    let launchd = Launchd::new(true, true);
+    stop_job(|| launchd.stop(), || launchd.status()).unwrap();
+    assert!(launchd.stopped.get());
+}
+
+/// A job still shown in any way, a failed stop or an unreadable answer is never taken for a
+/// stopped job, and the error says the service stayed so `up` reports a partial install.
+#[test]
+fn a_job_not_shown_stopped_holds_the_install() {
+    let launchd = Launchd::new(true, false);
+    assert!(stop_job(|| launchd.stop(), || launchd.status()).is_err());
+    for status in [
+        Status {
+            loaded: true,
+            running: false,
+            pid: None,
+        },
+        Status {
+            loaded: false,
+            running: true,
+            pid: None,
+        },
+        Status {
+            loaded: false,
+            running: false,
+            pid: Some(4242),
+        },
+    ] {
+        assert!(stop_job(|| Ok(()), || Ok(status)).is_err());
+    }
+    let asked = Cell::new(false);
+    assert!(
+        stop_job(
+            || Err(io::ErrorKind::PermissionDenied.into()),
+            || {
+                asked.set(true);
+                Ok(Status {
+                    loaded: false,
+                    running: false,
+                    pid: None,
+                })
+            },
+        )
+        .is_err()
+    );
+    assert!(!asked.get(), "a failed stop was followed by a look");
+    assert!(stop_job(|| Ok(()), || Err(io::ErrorKind::PermissionDenied.into())).is_err());
+    let held = io::Error::other(ServiceStillRunning(io::Error::other("still loaded")));
+    assert!(service_still_running(&held));
+    assert!(!service_still_running(&io::Error::other("still loaded")));
+}

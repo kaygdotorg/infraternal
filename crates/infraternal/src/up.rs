@@ -1578,8 +1578,7 @@ fn install_handoff(
                     Path::new(SERVICE_DATA),
                     &mut install,
                     |install| env::current_exe().and_then(|image| install.activate(&image, host)),
-                    // The Mac installer's own rollback unloads a job it loaded.
-                    |_| Ok(()),
+                    macos::Install::quiesce,
                 );
                 activation.map_err(|error| activation_failure(&error))
             }
@@ -1621,6 +1620,10 @@ fn activation_failure(error: &io::Error) -> Failure {
     // `activate_settled` has already said why and that the keys stay.
     #[cfg(target_os = "linux")]
     if install::service_still_running(error) || crate::up_link_helper::kept_for_next_up(error) {
+        return Failure::Partial;
+    }
+    #[cfg(target_os = "macos")]
+    if macos::service_still_running(error) {
         return Failure::Partial;
     }
     eprintln!("{error}");
