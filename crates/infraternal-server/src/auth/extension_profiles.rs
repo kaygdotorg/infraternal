@@ -587,6 +587,8 @@ async fn terminal(
 impl Auth {
     /// Link `key` as a browser profile of `user`, approved by the web session whose cookie is
     /// `token` and live until `expires`, as `approve` and `redeem` would. Returns its id.
+    /// Only the browser mesh tests link one this way, so it needs `mesh` as they do.
+    #[cfg(feature = "mesh")]
     pub(crate) fn test_link_extension_profile(
         &self,
         user: &str,

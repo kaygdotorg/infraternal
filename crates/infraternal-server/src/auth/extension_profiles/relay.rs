@@ -88,6 +88,10 @@ pub(crate) struct ExtensionRelay {
 /// `Infraternal-Extension` ticket and a fixed-size composite proof. Routes that take the
 /// ticket check this before they read or parse a body, so a request without them costs
 /// nothing; [`Auth::extension_terminal`] still verifies both in full.
+///
+/// Its only callers are the browser mesh routes, so it has the gate of its re-export in
+/// `extension_profiles`: a no-mesh test build compiles this module but has no caller.
+#[cfg(all(feature = "mesh", any(test, feature = "remote")))]
 pub(crate) fn extension_proof_headers_well_formed(headers: &HeaderMap) -> bool {
     proof_headers(headers).is_ok()
 }
