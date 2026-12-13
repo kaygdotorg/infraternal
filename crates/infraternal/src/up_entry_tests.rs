@@ -97,6 +97,8 @@ impl Drop for Substitute {
     fn drop(&mut self) {
         TEST_MACHINE.set(None);
         TEST_SERVER_CHECK.set(None);
+        super::TEST_EXECUTABLE.set(None);
+        super::link_flow::TEST_TERMINAL.set(None);
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -861,6 +863,57 @@ fn a_set_aside_refuses_folders_above_it_that_others_could_change() {
     assert!(agent.join("node-identity").exists());
     assert!(elsewhere.join("settling").exists());
     assert!(!elsewhere.join("retired-1").exists());
+}
+
+/// Astra #901 r14 P2-3: `up` run from the installed command is the very program
+/// `--set-aside-foreign` moves into `retired-<n>`. It still starts its root helper: sudo is
+/// pointed at where the program is now, and the helper that runs is that same file. Here a
+/// stand-in program records how it was started, and a sudo that runs what it is given starts it.
+#[test]
+fn the_installed_command_still_starts_its_helper_after_setting_itself_aside() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    installed(&machine.0);
+    let agent = machine.0.join("var/lib/infraternal/agent");
+    fs::create_dir(agent.join("node-identity")).unwrap();
+    unrecorded_service_files(&machine.0);
+    let bin = machine.0.join("var/lib/infraternal/bin");
+    folders(&bin);
+    let program = bin.join("infraternal");
+    let ran = machine.0.join("ran");
+    crate::test_executable::write(
+        &program,
+        format!("#!/bin/sh\necho \"$0 $*\" > '{}'\nexit 3\n", ran.display()),
+        0o700,
+    );
+    super::TEST_EXECUTABLE.set(Some(fs::File::open(&program).unwrap()));
+    crate::test_executable::write(
+        &machine.0.join("tools/sudo"),
+        "#!/bin/sh\n[ \"$1\" != -- ] || shift\nexec \"$@\"\n",
+        0o700,
+    );
+    super::link_flow::TEST_TERMINAL.set(Some(
+        fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .unwrap(),
+    ));
+    machine.service_stopped();
+    TEST_SERVER_CHECK.set(Some(Ok(())));
+    let (listener, server) = quiet_server();
+    let result = up_with_flags(&listener, &server, setting_aside());
+    let moved = machine
+        .0
+        .join("var/lib/infraternal/join/retired-1/bin/infraternal");
+    assert!(!program.exists());
+    assert_eq!(
+        fs::read_to_string(&ran).unwrap(),
+        format!("{} __up-system {server}\n", moved.display()),
+        "the helper ran from where the program is now"
+    );
+    // The stand-in exits before its first frame, as a helper that failed to start.
+    assert_eq!(result, Err(Failure::Partial));
 }
 
 /// Astra #901 r12 P1-2: while one run owns the pending join (a link helper waiting for its

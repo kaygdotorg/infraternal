@@ -790,6 +790,10 @@ thread_local! {
     /// so entry tests can stand in for a healthy server without TLS.
     static TEST_SERVER_CHECK: std::cell::Cell<Option<Result<(), Failure>>> =
         const { std::cell::Cell::new(None) };
+    /// The program a test on this thread stands in for `up`'s own, held open so that, like
+    /// the kernel's link to a running program, its path follows a rename (Astra #901 r14 P2-3).
+    static TEST_EXECUTABLE: std::cell::RefCell<Option<fs::File>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 impl Machine {
@@ -884,13 +888,14 @@ pub(crate) async fn run(
     };
     // Find both privileged programs before an approval is requested, so a
     // missing or replaceable one never wastes the owner's passkey approval.
-    let executable =
-        env::current_exe().map_err(|_| Failure::Refused(JoinRefusalReason::LocalExecutable))?;
+    let executable = running_executable()?;
     #[cfg(target_os = "macos")]
     if let Err(error) = macos::validate_desktop_source(&executable) {
         eprintln!("{error}");
         return Err(Failure::Refused(JoinRefusalReason::LocalExecutable));
     }
+    // Linux finds sudo after the settle check below, which may move this program.
+    #[cfg(not(target_os = "linux"))]
     let sudo = sudo_command(&machine, &executable, &origin, json_output)?;
     // Contact the server before the system-mode refresh asks for administrator access (#802).
     #[cfg(target_os = "macos")]
@@ -976,6 +981,15 @@ pub(crate) async fn run(
             return Ok(already_joined(&origin, json_output));
         }
     }
+    // A set aside just now may have moved this very program: run from the installed command,
+    // `up` is `/var/lib/infraternal/bin/infraternal`, which `--set-aside-foreign` moves into
+    // `retired-<n>`. The folder only ever moves by rename, so the running program keeps its
+    // file, and the kernel's link to it names the new place; sudo is pointed there, so the
+    // helper this run starts is still this build (Astra #901 r14 P2-3).
+    #[cfg(target_os = "linux")]
+    let executable = running_executable()?;
+    #[cfg(target_os = "linux")]
+    let sudo = sudo_command(&machine, &executable, &origin, json_output)?;
     #[cfg(target_os = "linux")]
     if link_flow::installed() && (flags.link || flags.rejoin) {
         check_server(&server).await?;
@@ -2165,6 +2179,32 @@ const fn system_elevation_prompt() -> ElevationPrompt {
     {
         ElevationPrompt::MacosSystemInstall
     }
+}
+
+/// The path of the program this run is, read when asked: the kernel's link to the running
+/// program follows a rename, so after a set aside moved it this names where it is now
+/// (Astra #901 r14 P2-3). A program whose file is gone has no path sudo could run.
+///
+/// # Errors
+/// [`JoinRefusalReason::LocalExecutable`] when the path cannot be read or no longer exists.
+fn running_executable() -> Result<PathBuf, Failure> {
+    let unusable = || Failure::Refused(JoinRefusalReason::LocalExecutable);
+    #[cfg(all(test, target_os = "linux"))]
+    let substitute = TEST_EXECUTABLE.with_borrow(|file| {
+        file.as_ref().map(|file| {
+            use std::os::fd::AsRawFd as _;
+            fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        })
+    });
+    #[cfg(not(all(test, target_os = "linux")))]
+    let substitute: Option<io::Result<PathBuf>> = None;
+    let path = substitute
+        .unwrap_or_else(env::current_exe)
+        .map_err(|_| unusable())?;
+    if fs::symlink_metadata(&path).is_err() {
+        return Err(unusable());
+    }
+    Ok(path)
 }
 
 /// The one sudo invocation: a root-owned sudo runs this binary's hidden helper.

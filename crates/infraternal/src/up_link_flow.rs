@@ -646,12 +646,24 @@ pub(super) fn installed() -> bool {
     std::fs::symlink_metadata(SERVICE_DATA).is_ok()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The file a test on this thread hands [`open_terminal`] as the controlling terminal, so
+    /// an entry test can follow `up` as far as starting the root helper (Astra #901 r14 P2-3).
+    pub(super) static TEST_TERMINAL: std::cell::RefCell<Option<std::fs::File>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Check where `up` runs before anything is drawn or asked for (§4, §7 "Re-joining" step 1),
 /// and open the controlling terminal the link goes to.
 ///
 /// # Errors
 /// [`Failure::Link`] with the first refusal that applies.
 pub(super) fn open_terminal(flags: LinkFlags) -> Result<std::fs::File, Failure> {
+    #[cfg(test)]
+    if let Some(terminal) = TEST_TERMINAL.take() {
+        return Ok(terminal);
+    }
     let terminal = std::fs::OpenOptions::new().write(true).open("/dev/tty");
     // Not only this process's environment: under `sudo infraternal up` sudo's env_reset drops
     // the marker while the terminal is still the relayed one (#901 review r5 P1-1).
