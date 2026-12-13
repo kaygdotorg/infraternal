@@ -35,6 +35,27 @@ fn add_person(fx: &Fixture, verifier: &mut Verifier, person: &LocalPersonKey) {
     assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
 }
 
+/// The person adds a fresh host to their own account, as a person adds any
+/// device: no tags and no mesh addresses. Returns the record and its secret.
+fn person_adds_host(
+    fx: &Fixture,
+    verifier: &mut Verifier,
+    person: &LocalPersonKey,
+) -> (MachineRecord, infraternal_sig::SecretKey) {
+    let (mut host, secret) = machine(vec![]);
+    host.owner = person.account_id();
+    host.mesh_v4 = None;
+    host.mesh_v6 = None;
+    let op = Operation::AddMachine(host.clone());
+    let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+    let change = order(
+        propose_as_person(&verifier.view(), op, person, Some(proof)).unwrap(),
+        &fx.keeper,
+    );
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+    (host, secret)
+}
+
 /// Fresh replacement keys for `host`: a new identity key and `WireGuard`
 /// key, with the new identity secret.
 fn new_keys(host: &MachineRecord) -> (MachineKeyReplacement, infraternal_sig::SecretKey) {
@@ -297,21 +318,13 @@ fn the_owner_replaces_their_hosts_key_and_nobody_else_can() {
     let mut verifier = fx.verifier();
     let owner = LocalPersonKey::generate(AccountId::random().unwrap()).unwrap();
     let stranger = LocalPersonKey::generate(AccountId::random().unwrap()).unwrap();
-    // The admin adds the host while its account has no person key yet: once
-    // it has one, only the person adds or re-keys their devices (D520).
-    let (mut host, host_secret) = machine(vec![]);
-    host.owner = owner.account_id();
-    verifier
-        .offer(&add_machine_change(
-            &fx,
-            &verifier.view(),
-            &host,
-            &host_secret,
-        ))
-        .unwrap();
+    // The person enrols first and adds their own host: an admin neither adds
+    // a person's device (D520) nor gives a person key to an account that
+    // already owns one (#976).
     for person in [&owner, &stranger] {
         add_person(&fx, &mut verifier, person);
     }
+    let (host, _) = person_adds_host(&fx, &mut verifier, &owner);
 
     let (replacement, secret) = new_keys(&host);
     let op = Operation::ReplaceMachineKey(replacement.clone());
@@ -521,16 +534,12 @@ fn an_admin_never_adds_or_rekeys_a_persons_own_device() {
     let fx = Fixture::new();
     let mut verifier = fx.verifier();
     let mira = LocalPersonKey::generate(AccountId::random().unwrap()).unwrap();
-    // Two hosts of Mira's account, added before it has a person key.
-    let mut hosts = Vec::new();
-    for _ in 0..2 {
-        let (mut host, secret) = machine(vec![]);
-        host.owner = mira.account_id();
-        let change = add_machine_change(&fx, &verifier.view(), &host, &secret);
-        assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
-        hosts.push(host);
-    }
+    // Mira enrols, then adds two hosts of her own.
     add_person(&fx, &mut verifier, &mira);
+    let hosts = [
+        person_adds_host(&fx, &mut verifier, &mira).0,
+        person_adds_host(&fx, &mut verifier, &mira).0,
+    ];
 
     // The admin can neither replace the key of Mira's host...
     let (replacement, secret) = new_keys(&hosts[0]);

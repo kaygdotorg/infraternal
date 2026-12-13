@@ -612,3 +612,225 @@ fn a_persons_changes_are_counted_and_survive_a_checkpoint() {
     assert_eq!(reloaded.view().person_changes(&account), Some(1));
     const { assert!(infraternal_roster::limits::MAX_PERSON_HOST_CHANGES >= 256) };
 }
+
+// ---------------------------------------------------------------------------
+// An admin never takes over another account (#976, #951 A4′)
+
+/// An admin-approved `AddPerson` for `person`, proved by the person's key:
+/// the proposal, or the builder's refusal.
+fn propose_add_person(
+    fx: &Fixture,
+    state: &RosterState,
+    person: &LocalPersonKey,
+) -> Result<Delta, RosterError> {
+    let op = Operation::AddPerson(person.record());
+    let statement = possession_statement(&fx.deployment, &op).unwrap();
+    let proof = PersonSigner::sign(person, contexts::PERSON_POSSESSION, &statement.0).unwrap();
+    propose(state, op, &fx.admin, Some(proof))
+}
+
+/// An admin-approved `AddAdmin` of a fresh admin key on `account`, proved by
+/// that key: the proposal, or the builder's refusal.
+fn propose_add_admin(
+    fx: &Fixture,
+    state: &RosterState,
+    account: AccountId,
+) -> Result<Delta, RosterError> {
+    let key = LocalAdminKey::generate(account).unwrap();
+    let op = Operation::AddAdmin(key.record());
+    let statement = possession_statement(&fx.deployment, &op).unwrap();
+    let proof =
+        infraternal_roster::AdminSigner::sign(&key, contexts::ADMIN_POSSESSION, &statement.0)
+            .unwrap();
+    propose(state, op, &fx.admin, Some(proof))
+}
+
+/// The admin adds a device for `owner` (an account with no person key) and
+/// returns its record.
+fn admin_adds_device(
+    fx: &Fixture,
+    verifier: &mut Verifier,
+    owner: AccountId,
+) -> infraternal_roster::MachineRecord {
+    let (mut record, secret) = machine(vec![]);
+    record.owner = owner;
+    let change = add_machine_change(fx, &verifier.view(), &record, &secret);
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+    record
+}
+
+/// The person adds a device of their own and returns its record.
+fn person_adds_device(
+    fx: &Fixture,
+    verifier: &mut Verifier,
+    person: &LocalPersonKey,
+) -> infraternal_roster::MachineRecord {
+    let (record, secret) = host_of(person.account_id());
+    let op = Operation::AddMachine(record.clone());
+    let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+    let change = order(
+        propose_as_person(&verifier.view(), op, person, Some(proof)).unwrap(),
+        &fx.keeper,
+    );
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+    record
+}
+
+/// Remove `id` with an admin's approval (removal stays open to admins).
+fn admin_removes(fx: &Fixture, verifier: &mut Verifier, id: infraternal_roster::InstallationId) {
+    let change = plain_change(fx, &verifier.view(), Operation::RemoveMachine(id));
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+}
+
+/// The takeover #976 describes is refused. The admin removes Mira, keeps her
+/// device (D-M3) and tries to add her back under a key the admin holds. The
+/// verifier refuses that while she still owns a live device. Once her kept
+/// devices are removed, she can come back, and the new key owns nothing.
+#[test]
+fn a_removed_person_comes_back_only_without_their_old_devices() {
+    for removal in [Operation::RemovePerson, Operation::RemoveAccount] {
+        let fx = Fixture::new();
+        let (mut verifier, mira) = with_person(&fx);
+        let kept = person_adds_device(&fx, &mut verifier, &mira);
+        let change = plain_change(&fx, &verifier.view(), removal(mira.account_id()));
+        assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+        assert!(verifier.view().machine(&kept.installation_id).is_some());
+
+        let impostor = LocalPersonKey::generate(mira.account_id()).unwrap();
+        assert!(matches!(
+            propose_add_person(&fx, &verifier.view(), &impostor),
+            Err(RosterError::Refused(_))
+        ));
+        // A hand-built change with the admin's signature is refused by the
+        // verifier too, not only by the builder.
+        let mut delta = propose_add_person(&fx, &fx.verifier().view(), &impostor).unwrap();
+        delta.header.parent = verifier.view().head();
+        delta.header.generation = verifier.view().generation() + 1;
+        let digest = delta.digest();
+        delta.approver_sig = Some(
+            infraternal_roster::AdminSigner::sign(&fx.admin, contexts::CHANGE, &digest.0).unwrap(),
+        );
+        assert!(matches!(
+            verifier.offer(&order(delta, &fx.keeper)),
+            Err(RosterError::Refused(_))
+        ));
+
+        admin_removes(&fx, &mut verifier, kept.installation_id);
+        let change = order(
+            propose_add_person(&fx, &verifier.view(), &impostor).unwrap(),
+            &fx.keeper,
+        );
+        assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+        assert!(
+            verifier
+                .view()
+                .machines()
+                .all(|machine| machine.owner != mira.account_id())
+        );
+    }
+}
+
+/// Edge cases of the `AddPerson` rule, each on its own roster:
+/// - only retired devices: allowed, since a retired device can never return;
+/// - devices removed just before: refused on the parent that still has the
+///   device, allowed on the next one. Each change carries one operation, so
+///   there is no batch where both could land together, and a proposal built
+///   on the older parent is not ordered after the removal;
+/// - the admin's own account: allowed even when it owns devices (the
+///   deployment's own hosts belong to the owner).
+#[test]
+fn add_person_edge_cases() {
+    // Only retired devices.
+    let fx = Fixture::new();
+    let mut verifier = fx.verifier();
+    let account = AccountId::random().unwrap();
+    let device = admin_adds_device(&fx, &mut verifier, account);
+    admin_removes(&fx, &mut verifier, device.installation_id);
+    assert!(verifier.view().is_retired(&device.installation_id));
+    let person = LocalPersonKey::generate(account).unwrap();
+    let change = order(
+        propose_add_person(&fx, &verifier.view(), &person).unwrap(),
+        &fx.keeper,
+    );
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+
+    // Devices removed in the very next change.
+    let fx = Fixture::new();
+    let mut verifier = fx.verifier();
+    let account = AccountId::random().unwrap();
+    let device = admin_adds_device(&fx, &mut verifier, account);
+    let person = LocalPersonKey::generate(account).unwrap();
+    assert!(matches!(
+        propose_add_person(&fx, &verifier.view(), &person),
+        Err(RosterError::Refused(_))
+    ));
+    let before = verifier.view();
+    admin_removes(&fx, &mut verifier, device.installation_id);
+    // A change signed on the parent that still had the device is stale. It
+    // is a second ordered child of that parent, so a verifier records it
+    // as fork evidence and halts for good. Offer it to a copy, so the real
+    // verifier can still take the next change.
+    let mut stale = propose_add_person(&fx, &verifier.view(), &person).unwrap();
+    stale.header.parent = before.head();
+    stale.header.generation = before.generation() + 1;
+    let digest = stale.digest();
+    stale.approver_sig = Some(
+        infraternal_roster::AdminSigner::sign(&fx.admin, contexts::CHANGE, &digest.0).unwrap(),
+    );
+    let mut copy = verifier.clone();
+    assert!(copy.offer(&order(stale, &fx.keeper)).is_err());
+    assert!(verifier.halted().is_none());
+    let change = order(
+        propose_add_person(&fx, &verifier.view(), &person).unwrap(),
+        &fx.keeper,
+    );
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+
+    // The admin's own account, which owns a device.
+    let fx = Fixture::new();
+    let mut verifier = fx.verifier();
+    let own = fx.admin.record().account_id;
+    admin_adds_device(&fx, &mut verifier, own);
+    let person = LocalPersonKey::generate(own).unwrap();
+    let change = order(
+        propose_add_person(&fx, &verifier.view(), &person).unwrap(),
+        &fx.keeper,
+    );
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+}
+
+/// An admin key never lands on another person's account. That covers an
+/// account with a person key and no devices, and an account with devices
+/// and no person key. A fresh account, and a second key on the admin's own
+/// account, stay allowed.
+#[test]
+fn add_admin_edge_cases() {
+    let fx = Fixture::new();
+    let (mut verifier, person) = with_person(&fx);
+    assert!(
+        verifier
+            .view()
+            .machines()
+            .all(|machine| machine.owner != person.account_id())
+    );
+    assert!(matches!(
+        propose_add_admin(&fx, &verifier.view(), person.account_id()),
+        Err(RosterError::Refused(_))
+    ));
+
+    let devices_only = AccountId::random().unwrap();
+    admin_adds_device(&fx, &mut verifier, devices_only);
+    assert!(verifier.view().person(&devices_only).is_none());
+    assert!(matches!(
+        propose_add_admin(&fx, &verifier.view(), devices_only),
+        Err(RosterError::Refused(_))
+    ));
+
+    for account in [AccountId::random().unwrap(), fx.admin.record().account_id] {
+        let change = order(
+            propose_add_admin(&fx, &verifier.view(), account).unwrap(),
+            &fx.keeper,
+        );
+        assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+    }
+}

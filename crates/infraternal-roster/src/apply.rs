@@ -210,28 +210,60 @@ fn check_header_and_approver<'d>(
 /// Everything else stays as it was:
 /// - Removal stays open to admins, because it only takes access away
 ///   (D-M3: a removed person's kept devices are under admin-only control).
-/// - Tag and role changes stay admin-signed (D491 Q4, owner Q2 of 2026-12-10).
-///   Whether role tags on a person's own device also need that person is an
-///   open owner question (#951).
+/// - Tag and role changes stay admin-signed, a person's own devices included
+///   (D524: the admin assigns roles on every device; the person does not
+///   co-sign).
 /// - An account with no live person key (the deployment's own machines, and
 ///   a removed person's kept devices) is not a person's, so admins still add
 ///   and re-key there. Company devices proper come with #951 OQ2.
 ///
-/// Not closed here: an admin who removes a person, re-keys their kept devices
-/// and adds the person back under a key the admin holds. That needs the
-/// person's identity to be their key set (D520), which changes the roster
-/// format (#951 A4).
+/// An admin also never takes over another account (#976, #951 A4′):
+/// - **No person key for an account that owns devices.** Otherwise an admin
+///   could remove a person, add them back under a key the admin holds, and so
+///   own the person's kept devices and act as them. A removed person comes
+///   back only after their kept devices are removed, so the new key inherits
+///   nothing. Every account's first person key comes before its devices, and
+///   the admin's own account is exempt (the deployment's own hosts belong to
+///   the owner).
+/// - **No admin key on another account that is a person's or owns devices.**
+///   An admin key on that account would pass the own-account exemption above.
+///
+/// These rules only refuse, so the roster format and the genesis bytes stay
+/// as they are. Telling a re-added person apart from the one removed
+/// (incarnation) comes with access grants (#951 A6), which change the format
+/// anyway, and a person replacing their own key comes in a later slice.
 ///
 /// # Errors
 ///
 /// [`RosterError::Refused`] for an admin-approved add or key replacement of a
-/// device whose owner is another account with a live person key.
+/// device whose owner is another account with a live person key, or an
+/// admin-approved person or admin key for another account that holds a
+/// person key or owns a live device.
 fn check_admin_scope(
     state: &RosterState,
     op: &Operation,
     admin_account: &crate::ids::AccountId,
 ) -> Result<(), RosterError> {
     let owner = match op {
+        Operation::AddPerson(record) => {
+            if record.account_id != *admin_account && owns_live_device(state, &record.account_id) {
+                return Err(RosterError::Refused(
+                    "an admin never gives a person key to an account that owns devices; remove its devices first",
+                ));
+            }
+            return Ok(());
+        }
+        Operation::AddAdmin(record) => {
+            if record.account_id != *admin_account
+                && (state.person(&record.account_id).is_some()
+                    || owns_live_device(state, &record.account_id))
+            {
+                return Err(RosterError::Refused(
+                    "an admin never adds an admin key to another person's account",
+                ));
+            }
+            return Ok(());
+        }
         Operation::AddMachine(record) => record.owner,
         Operation::ReplaceMachineKey(MachineKeyReplacement {
             installation_id, ..
@@ -248,6 +280,13 @@ fn check_admin_scope(
         ));
     }
     Ok(())
+}
+
+/// Whether `account` owns a live device. A linear scan: person and admin
+/// additions are rare, and an owner index would grow every state copy and
+/// the browser verifier's WebAssembly.
+fn owns_live_device(state: &RosterState, account: &crate::ids::AccountId) -> bool {
+    state.machines().any(|machine| machine.owner == *account)
 }
 
 /// Check that a host approves only the rotation of its own keys, that it
