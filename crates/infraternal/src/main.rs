@@ -1066,7 +1066,6 @@ fn run_up(matches: &ArgMatches, json_output: bool) -> ExitCode {
         rejoin: matches.get_flag("rejoin"),
         abort: matches.get_flag("abort"),
         start_over: matches.get_flag("start-over"),
-        set_aside_foreign: matches.get_flag("set-aside-foreign"),
     };
     #[cfg(not(target_os = "linux"))]
     let flags = up::LinkFlags::default();
@@ -1079,7 +1078,7 @@ fn run_up(matches: &ArgMatches, json_output: bool) -> ExitCode {
             Exit::Usage,
         );
     }
-    if (flags.start_over || flags.set_aside_foreign) && (flags.rejoin || flags.abort) {
+    if flags.start_over && (flags.rejoin || flags.abort) {
         return report_failure_as(
             "up",
             "--start-over is for a device that couldn't finish joining, not for a re-join.",

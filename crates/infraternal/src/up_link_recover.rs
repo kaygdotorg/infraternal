@@ -30,8 +30,8 @@
 //!   P2-5). When it is this settle's own identity (it matches the marker), nothing ever ran
 //!   there: [`Recovered::Orphaned`], and `--start-over` sets the whole agent folder aside into
 //!   the pending join, never deleting it (`up::install::set_aside`). When it does not match,
-//!   the folder is someone else's and may hold Secrets: [`ForeignAgentFolder`], and only
-//!   `--set-aside-foreign` sets it aside the same way. Either set aside first needs the
+//!   the folder is someone else's and may hold Secrets: [`ForeignAgentFolder`]. `up` never
+//!   moves it, and prints the exact commands that do (D545). The set aside first needs the
 //!   service shown stopped and the folder's owner, mode and type checked (r13).
 //! - **An identity in both places.** Nothing can tell which is the device's: `up` stops and
 //!   names both folders, and changes nothing.

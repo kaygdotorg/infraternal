@@ -51,11 +51,7 @@ async fn join_through_helper(
     std::thread::JoinHandle<io::Result<Served>>,
 ) {
     let (mut pipe, thread) = helper(join.to_owned());
-    let Started::Offer(offer) = pipe
-        .start(false, false, false, false, "build-01")
-        .await
-        .unwrap()
-    else {
+    let Started::Offer(offer) = pipe.start(false, false, false, "build-01").await.unwrap() else {
         panic!("a fresh pending join offers");
     };
     let tags = LinkTags::new(JoinSecret::random().unwrap(), &offer, ORIGIN);
@@ -1048,37 +1044,32 @@ fn frames_are_bounded_and_exact() {
     trailing.push(0);
     assert!(split(&trailing, [1, 2]).is_err(), "trailing bytes");
     assert_eq!(
-        parse_start(&start_payload(true, true, false, false, "a")).unwrap(),
+        parse_start(&start_payload(true, true, false, "a")).unwrap(),
         Start {
             rejoin: true,
             abort: true,
             start_over: false,
-            set_aside: false,
             name: "a".to_owned(),
         }
     );
     assert!(
-        parse_start(&start_payload(false, false, true, false, "a"))
+        parse_start(&start_payload(false, false, true, "a"))
             .unwrap()
             .start_over
     );
-    // `--set-aside-foreign` is a start-over that may also set aside (Astra #901 r13).
-    let set_aside = parse_start(&start_payload(false, false, false, true, "a")).unwrap();
-    assert!(set_aside.start_over && set_aside.set_aside);
+    // D545: `up` never sets aside a foreign install, so the bit that asked for it once is
+    // refused, alone and with a start-over.
+    assert!(parse_start(&[8, b'a']).is_err(), "the old set-aside bit");
     assert!(
-        parse_start(&[8, b'a']).is_err(),
-        "set aside without start over"
+        parse_start(&[4 | 8, b'a']).is_err(),
+        "the old set-aside bit with --start-over"
     );
     assert!(
-        parse_start(&[1 | 4 | 8, b'a']).is_err(),
-        "set aside with --rejoin"
-    );
-    assert!(
-        parse_start(&start_payload(false, true, false, false, "a")).is_err(),
+        parse_start(&start_payload(false, true, false, "a")).is_err(),
         "--abort without --rejoin"
     );
     assert!(
-        parse_start(&start_payload(true, false, true, false, "a")).is_err(),
+        parse_start(&start_payload(true, false, true, "a")).is_err(),
         "--start-over with --rejoin"
     );
     assert!(parse_start(&[16, b'a']).is_err(), "an unknown flag");

@@ -1258,12 +1258,6 @@ fn up_action() -> ActionDefinition {
                 "For a device that couldn't finish joining: clear what the earlier try left on this device, then join again with new keys. Remove the device in Devices first.",
             ),
         ),
-        (
-            "set-aside-foreign".to_owned(),
-            JsonSchema::boolean(
-                "Like --start-over, for an agent folder an unfinished install left: once its service is stopped, move the folder and its service files into a root-only folder, never deleted, then join again.",
-            ),
-        ),
     ]);
     #[cfg(target_os = "macos")]
     inputs.push((

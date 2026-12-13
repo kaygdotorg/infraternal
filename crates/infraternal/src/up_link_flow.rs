@@ -203,7 +203,6 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
         rejoin,
         abort,
         start_over,
-        set_aside,
         name,
     } = pipe::parse_start(&payload).map_err(|_| invalid())?;
     let mut output = io::stdout();
@@ -241,7 +240,7 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
     // A settle a crash or a failed undo left behind is reconciled before anything else, so a
     // half-finished install is never taken for a joined device and `--start-over` never
     // discards keys this could recover (Astra #901 r7; `up_link_helper::recover`).
-    let (recovered, install) = match recover_settle(machine, start_over, set_aside, &lock) {
+    let (recovered, install) = match recover_settle(machine, start_over, &lock) {
         Ok(found) => found,
         Err(Failure::Link(crate::up_link::LinkRefusal::StartOver)) => {
             let _ = write_started(&mut output, &Started::StartOver);
@@ -385,22 +384,21 @@ pub(super) fn settle_marker_seen(root: &Path) -> bool {
 ///
 /// Paths are under `machine.root`, so tests run this on a scratch root.
 ///
-/// An agent folder no install journal records is set aside whole into the pending join under
-/// both locks ([`set_aside`], Astra #901 r12 P2-5, r13): this join's own identity there
-/// ([`Recovered::Orphaned`]) with `start_over`, and an identity this join did not make
-/// (`ForeignAgentFolder`) only with `set_aside` (`--set-aside-foreign`, which is a start-over
-/// too). The result is then `StartOver`: the install begins again on an empty agent folder.
+/// An agent folder no install journal records holding this join's own identity
+/// ([`Recovered::Orphaned`]) is set aside whole into the pending join under both locks with
+/// `start_over` ([`set_aside`], Astra #901 r12 P2-5, r13). The result is then `StartOver`:
+/// the install begins again on an empty agent folder. One holding an identity this join did
+/// not make is never moved: `up` prints the commands that move it aside (D545).
 ///
 /// # Errors
 /// [`Failure::Link`] with `StartOver` when the join must start over and `start_over` is not
-/// set; with `ForeignAgentFolder` for an agent folder this join did not make, without
-/// `set_aside`; with `AgentRunning` or `AgentInstalled` when a set aside is refused
-/// ([`set_aside`]). [`Failure::NoSystemd`] without a trusted service manager;
+/// set; with `ForeignAgentFolder` for an agent folder this join did not make, its commands
+/// printed; with `AgentRunning`, `AgentInstalled` or `UnknownAgentUnit` when a set aside is
+/// refused ([`set_aside`]). [`Failure::NoSystemd`] without a trusted service manager;
 /// [`Failure::LocalState`] for any other error, the marker kept.
 pub(super) fn recover_settle(
     machine: &Machine,
     start_over: bool,
-    set_aside: bool,
     _lock: &pipe::JoinLock,
 ) -> Result<(Recovered, InstallState), Failure> {
     let local = |error: io::Error| {
@@ -410,9 +408,6 @@ pub(super) fn recover_settle(
     let join = rooted(&machine.root, JOIN_DATA);
     let marker = join.join(SETTLING);
     let (recovered, install) = match std::fs::symlink_metadata(&marker) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound && set_aside => {
-            (Recovered::Nothing, set_aside_unmarked(machine)?)
-        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => (
             Recovered::Nothing,
             super::install::install_state(&machine.root, machine.owner).map_err(local)?,
@@ -428,17 +423,14 @@ pub(super) fn recover_settle(
                     .map_err(local)?;
             let agent = rooted(&machine.root, SERVICE_DATA);
             let recovered = match recover(&join, &agent, install) {
-                Ok(Recovered::Orphaned) if start_over || set_aside => {
-                    self::set_aside(machine, &systemctl, set_aside)?;
+                Ok(Recovered::Orphaned) if start_over => {
+                    self::set_aside(machine, &systemctl)?;
                     Recovered::StartOver
                 }
                 Ok(Recovered::Orphaned) => Recovered::StartOver,
                 Ok(recovered) => recovered,
-                Err(error) if pipe::foreign_agent_folder(&error) && set_aside => {
-                    self::set_aside(machine, &systemctl, true)?;
-                    Recovered::StartOver
-                }
                 Err(error) if pipe::foreign_agent_folder(&error) => {
+                    print_manual_steps(machine)?;
                     return Err(Failure::Link(
                         crate::up_link::LinkRefusal::ForeignAgentFolder,
                     ));
@@ -449,64 +441,37 @@ pub(super) fn recover_settle(
             (recovered, install)
         }
     };
-    if recovered == Recovered::StartOver && !(start_over || set_aside) {
+    if recovered == Recovered::StartOver && !start_over {
         return Err(Failure::Link(crate::up_link::LinkRefusal::StartOver));
     }
     Ok((recovered, install))
 }
 
-/// `--set-aside-foreign` with no settle marker (JU5 on r10): an agent folder or agent service
-/// files that another install left, with no install journal at all, the state `server init`
-/// calls foreign. Under the install journal's lock, and only when the journal records nothing
-/// ([`InstallState::Absent`]), whatever of the two is there is set aside ([`set_aside`], the
-/// same proofs). The join then goes on as a fresh one: there is no pending join to start over.
-/// An unfinished or committed install is left to its own recovery and refusals.
-///
-/// # Errors
-/// As [`set_aside`]; [`Failure::NoSystemd`] without a trusted service manager.
-fn set_aside_unmarked(machine: &Machine) -> Result<InstallState, Failure> {
-    let local = |error: io::Error| {
-        eprintln!("infraternal up: {error}");
-        Failure::LocalState
-    };
-    super::install::set_aside::trusted_folders(&machine.root, machine.owner).map_err(local)?;
-    let systemctl = machine.tool(&machine.systemctl, Failure::NoSystemd)?;
-    let (hold, install) =
-        super::install::hold_for_recovery(&machine.root, machine.owner, &systemctl)
-            .map_err(local)?;
-    if install == InstallState::Absent {
-        set_aside(machine, &systemctl, true)?;
-    }
-    drop(hold);
-    Ok(install)
-}
-
-/// Set aside the agent folder, and with `with_files` (`--set-aside-foreign`) the install
-/// files, that no install journal records, into a root-only `retired-<n>` in the pending
-/// join (Astra #901 r12 P2-5, r13, r14), with every proof `install::set_aside` makes first:
-/// trusted folders held open, files proven `up`'s own, no conflicting process or unit, the
-/// service shown stopped, its unit moved away before the last check so nothing restarts it.
-/// `up` then says where everything went, on standard error, which the person sees and which a
-/// JSON result never mixes with.
+/// Set aside this join's own agent folder, which no install journal records, into a
+/// root-only `retired-<n>` in the pending join (Astra #901 r12 P2-5, r13, r14), with every
+/// proof `install::set_aside` makes first: trusted folders held open, no install files beside
+/// it, no conflicting process or unit, the service shown stopped. `up` then says where it
+/// went, on standard error, which the person sees and which a JSON result never mixes with.
+/// When something `up` didn't make is in the way, it moves nothing and prints the commands
+/// that move it aside (D545).
 ///
 /// # Errors
 /// [`Failure::Link`] with
 /// [`AgentRunning`](crate::up_link::LinkRefusal::AgentRunning) (the service manager shows
-/// the service running; nothing moved), [`AgentStarted`](crate::up_link::LinkRefusal::AgentStarted)
-/// (it started after the unit moved; the unit stays set aside, the rest waits for a rerun),
-/// [`AgentInstalled`](crate::up_link::LinkRefusal::AgentInstalled) (install files and no
-/// `with_files`), or [`UnknownAgentUnit`](crate::up_link::LinkRefusal::UnknownAgentUnit) (a
-/// unit `up` didn't write, never moved); [`Failure::InstallConflict`] for what a fresh
+/// the service running; nothing moved),
+/// [`AgentInstalled`](crate::up_link::LinkRefusal::AgentInstalled) (install files beside it)
+/// or [`UnknownAgentUnit`](crate::up_link::LinkRefusal::UnknownAgentUnit) (a unit `up` didn't
+/// write), both with their commands printed; [`Failure::InstallConflict`] for what a fresh
 /// install would be refused for too (another infraternal process, the mesh interface, a
 /// service using the install's paths, shared configuration that changes the agent service),
-/// printed with its own step; [`Failure::LocalState`] for anything else.
-fn set_aside(machine: &Machine, systemctl: &Path, with_files: bool) -> Result<(), Failure> {
+/// printed with its own text, and the commands too when something `up` didn't make is part of
+/// it; [`Failure::LocalState`] for anything else.
+fn set_aside(machine: &Machine, systemctl: &Path) -> Result<(), Failure> {
     use super::install::set_aside::Refused;
     use crate::up_link::LinkRefusal;
-    match super::install::set_aside::set_aside(&machine.root, machine.owner, systemctl, with_files)
-    {
+    match super::install::set_aside::set_aside(&machine.root, machine.owner, systemctl) {
         Ok(Some(done)) => {
-            eprintln!("{}", set_aside_text(&done.retired, done.folder, done.files));
+            eprintln!("{}", set_aside_text(&done.retired));
             if let Some(text) = kept_text(&done.kept, &done.retired) {
                 eprintln!("{text}");
             }
@@ -514,27 +479,24 @@ fn set_aside(machine: &Machine, systemctl: &Path, with_files: bool) -> Result<()
         }
         Ok(None) => Ok(()),
         Err(Refused::Running) => Err(Failure::Link(LinkRefusal::AgentRunning)),
-        Err(Refused::Started(retired)) => {
-            eprintln!(
-                "infraternal up: The old agent service files are set aside at {}.",
-                retired.display()
-            );
-            Err(Failure::Link(LinkRefusal::AgentStarted))
+        Err(Refused::Installed) => {
+            print_manual_steps(machine)?;
+            Err(Failure::Link(LinkRefusal::AgentInstalled))
         }
-        Err(Refused::Installed) => Err(Failure::Link(LinkRefusal::AgentInstalled)),
         Err(Refused::UnknownUnit(path)) => {
-            // The exact file, so the person keeps or moves that one and nothing else (Astra
-            // #901 r15 P2-6).
+            // The exact file (Astra #901 r15 P2-6), then the commands that move it aside.
             eprintln!(
                 "infraternal up: {} wasn't written by infraternal up.",
                 path.display()
             );
+            print_manual_steps(machine)?;
             Err(Failure::Link(LinkRefusal::UnknownAgentUnit))
         }
         Err(Refused::Conflict(error)) => {
-            // Its own text and step; "resolve the conflict shown above" follows it, as for a
-            // fresh install refused for the same thing (Astra #901 r16 P2-6).
+            // Its own text; "resolve the conflict shown above" follows it, as for a fresh
+            // install refused for the same thing (Astra #901 r16 P2-6).
             eprintln!("infraternal up: {error}");
+            print_manual_steps(machine)?;
             Err(Failure::InstallConflict)
         }
         Err(Refused::Failed(error)) => {
@@ -544,24 +506,27 @@ fn set_aside(machine: &Machine, systemctl: &Path, with_files: bool) -> Result<()
     }
 }
 
+/// Print the commands that move aside an install `up` didn't make, if there is one
+/// (`install::print_manual_steps`, D545).
+///
+/// # Errors
+/// [`Failure::LocalState`] when what is installed can't be read.
+fn print_manual_steps(machine: &Machine) -> Result<(), Failure> {
+    super::install::print_manual_steps(&machine.root, machine.owner)
+        .map(|_| ())
+        .map_err(|error| {
+            eprintln!("infraternal up: {error}");
+            Failure::LocalState
+        })
+}
+
 /// What `up` says after [`set_aside`]: where the folder went and that its keys and any
-/// Secrets stay there, and, when install files went too, that the old service no longer
-/// starts. With only files (`folder` false) it names those.
-pub(super) fn set_aside_text(retired: &Path, folder: bool, files: bool) -> String {
-    if !folder {
-        return format!(
-            "infraternal up: Set aside the old agent service files at {}, so the old service doesn't start again.",
-            retired.display()
-        );
-    }
-    let mut text = format!(
+/// Secrets stay there.
+pub(super) fn set_aside_text(retired: &Path) -> String {
+    format!(
         "infraternal up: Set aside the old agent folder at {}. Its keys and any Secrets stay there.",
         retired.display()
-    );
-    if files {
-        text.push_str(" Its service files are there too, so the old service doesn't start again.");
-    }
-    text
+    )
 }
 
 /// The line `up` adds after [`set_aside_text`] when the pending join keeps set-aside files in
@@ -604,13 +569,12 @@ pub(super) fn settle_check(
     machine: &Machine,
     origin: &str,
     start_over: bool,
-    set_aside: bool,
 ) -> Result<bool, Failure> {
     let lock = pipe::lock_join(&machine.root).map_err(|error| {
         eprintln!("infraternal up: {error}");
         Failure::LocalState
     })?;
-    if recover_settle(machine, start_over, set_aside, &lock)?.0 != Recovered::Installed {
+    if recover_settle(machine, start_over, &lock)?.0 != Recovered::Installed {
         return Ok(false);
     }
     let enrolled = enrolled_origin(&machine.root).map_err(|error| {
@@ -808,13 +772,7 @@ impl Link {
         }
         let mut pipe = pipe::PipeHolder::new(input, output);
         let started = pipe
-            .start(
-                flags.rejoin,
-                flags.abort,
-                flags.start_over,
-                flags.set_aside_foreign,
-                name,
-            )
+            .start(flags.rejoin, flags.abort, flags.start_over, name)
             .await;
         // The helper never answered: sudo refused, or the helper failed before its frame.
         let Ok(started) = started else {

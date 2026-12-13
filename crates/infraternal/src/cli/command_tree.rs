@@ -568,18 +568,16 @@ mod tests {
             ])
             .expect("the start-over flag");
         assert!(super::selected(&matches).matches.get_flag("start-over"));
-        let matches = build(&registry)
-            .try_get_matches_from([
-                "infraternal",
-                "up",
-                "https://mesh.example.org",
-                "--set-aside-foreign",
-            ])
-            .expect("the set-aside flag");
+        // D545: no command sets aside an install up didn't make in this release.
         assert!(
-            super::selected(&matches)
-                .matches
-                .get_flag("set-aside-foreign")
+            build(&registry)
+                .try_get_matches_from([
+                    "infraternal",
+                    "up",
+                    "https://mesh.example.org",
+                    "--set-aside-foreign",
+                ])
+                .is_err()
         );
     }
 

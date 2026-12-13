@@ -70,9 +70,8 @@ pub(crate) enum LinkRefusal {
     /// remove the device in Devices, then `up --start-over` (#801 L1).
     StartOver,
     /// The agent's folder holds keys this join did not make, with no install records: it
-    /// may hold Secrets, so a plain `up` or `--start-over` never changes it. `up
-    /// --set-aside-foreign` moves it, whole, into a root-only folder and keeps it there
-    /// (Astra #901 r12 P2-5, r13).
+    /// may hold Secrets, so `up` never changes it. It prints the exact commands that move it,
+    /// and whatever else that install left, into a root-only folder the person keeps (D545).
     ForeignAgentFolder,
     /// An agent folder no install journal records is to be set aside, and the infraternal
     /// agent service is not shown stopped: nothing moves until the person stops it (Astra
@@ -80,16 +79,11 @@ pub(crate) enum LinkRefusal {
     AgentRunning,
     /// `--start-over` found the infraternal agent's install files (its unit, enablement link,
     /// program folder or command link) with no install journal: they are not this join's, so
-    /// only `--set-aside-foreign` moves them, with the folder (Astra #901 r13 P1).
+    /// `up` never moves them. It prints the exact commands that do (D545).
     AgentInstalled,
-    /// The agent's unit in /etc, or its enablement link, is not one `up` writes: a set aside
-    /// never moves it, and its owner removes it (Astra #901 r14 P1-1).
+    /// The agent's unit in /etc, or a drop-in or enablement link for it, is not one `up`
+    /// writes: `up` never moves it, and prints the exact commands that do (D545).
     UnknownAgentUnit,
-    /// The infraternal agent service started while a set aside was moving its unit away: the
-    /// unit and its enablement link are already set aside, so it won't start again at boot,
-    /// but it keeps running until the person stops it. The rerun after that stop finishes the
-    /// set aside (Astra #901 r15 P1-2; a set aside only goes forward, never back).
-    AgentStarted,
 }
 
 /// Every refusal, in the order of [`LinkRefusal::code`]: the root helper sends a refusal to
@@ -101,7 +95,7 @@ pub(crate) enum LinkRefusal {
         reason = "only the Linux root helper sends refusals as bytes"
     )
 )]
-const LINK_REFUSALS: [LinkRefusal; 9] = [
+const LINK_REFUSALS: [LinkRefusal; 8] = [
     LinkRefusal::NoTerminal,
     LinkRefusal::RelayedSession,
     LinkRefusal::AlreadyInRoster,
@@ -110,7 +104,6 @@ const LINK_REFUSALS: [LinkRefusal; 9] = [
     LinkRefusal::AgentRunning,
     LinkRefusal::AgentInstalled,
     LinkRefusal::UnknownAgentUnit,
-    LinkRefusal::AgentStarted,
 ];
 
 #[cfg_attr(

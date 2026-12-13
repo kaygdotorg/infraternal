@@ -1196,9 +1196,9 @@ pub(super) fn installed_services_except(
                 continue;
             }
             if entry.file_name() == SERVICE_NAME {
-                // Only an /etc unit `up` wrote is one `--set-aside-foreign` moves (JU5 on r10,
-                // Astra #901 r14 P1-1, r15 P1-1); another one there is named for its owner to
-                // keep or move, and one a package put elsewhere is the package's.
+                // An /etc unit is told apart as `up`'s or not (JU5 on r10, Astra #901 r14
+                // P1-1, r15 P1-1); the preflight's printed commands name it first (D545). One a
+                // package put elsewhere is the package's.
                 if relative != "etc/systemd/system" {
                     return Err(refused(
                         "An infraternal agent service is already installed. Manage that service instead of running infraternal up.",

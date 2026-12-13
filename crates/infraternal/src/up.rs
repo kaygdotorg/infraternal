@@ -128,12 +128,9 @@ const AGENT_INSTALLED_MARKER: &str = "UP_AGENT_INSTALLED";
 /// The root helper's result line for a set aside refused over an agent unit `up` did not
 /// write (`LinkRefusal::UnknownAgentUnit`, Astra #901 r14).
 const UNKNOWN_AGENT_UNIT_MARKER: &str = "UP_UNKNOWN_AGENT_UNIT";
-/// The root helper's result line for a set aside that found the service started after its
-/// unit moved (`LinkRefusal::AgentStarted`, Astra #901 r15 P1-2).
-const AGENT_STARTED_MARKER: &str = "UP_AGENT_STARTED";
 /// The link refusals the root helper reports by a result line of their own, since an exit
 /// code alone reads as a refused permission (Astra #901 r8, r12, r13).
-const LINK_REFUSAL_MARKERS: [(crate::up_link::LinkRefusal, &str); 6] = [
+const LINK_REFUSAL_MARKERS: [(crate::up_link::LinkRefusal, &str); 5] = [
     (crate::up_link::LinkRefusal::StartOver, START_OVER_MARKER),
     (
         crate::up_link::LinkRefusal::ForeignAgentFolder,
@@ -151,17 +148,14 @@ const LINK_REFUSAL_MARKERS: [(crate::up_link::LinkRefusal, &str); 6] = [
         crate::up_link::LinkRefusal::UnknownAgentUnit,
         UNKNOWN_AGENT_UNIT_MARKER,
     ),
-    (
-        crate::up_link::LinkRefusal::AgentStarted,
-        AGENT_STARTED_MARKER,
-    ),
 ];
-/// What `up` says about an agent folder this join did not make: it names the folder, and it
-/// never tells the person to move or delete it by hand, since it may hold Secrets (D539).
+/// What `up` says about an agent folder this join did not make: it names the folder and
+/// changes nothing in it, since it may hold Secrets (D539).
 const FOREIGN_AGENT_TEXT: &str = "This device's agent folder, /var/lib/infraternal/agent, holds keys from an install that infraternal up didn't finish, and up won't change it.";
-/// The next step for [`FOREIGN_AGENT_TEXT`]: the one supported way out, which sets the folder
-/// aside whole and never deletes it (Astra #901 r13 P2).
-const FOREIGN_AGENT_NEXT: &str = "Its keys and any Secrets stay in a folder up sets aside, never deleted. Run sudo infraternal up <address> --set-aside-foreign.";
+/// The next step for an install `up` didn't make (D545): the exact commands, printed above it
+/// by `install::manual_steps`, that move it into a root-only folder the person keeps. Each
+/// one is tested as printed, by a person who isn't root, on a real device.
+const MANUAL_STEPS_NEXT: &str = "To keep its keys and any Secrets and go on, run the commands printed above, then run this again.";
 #[cfg(any(target_os = "macos", test))]
 /// User-mode Mac refresh message shared with a Linux regression test.
 const MACOS_USER_REFRESH_MESSAGE: &str = "this Mac already runs infraternal in user mode with another build; updating its CLI, mesh helper, infraternal-desktop-helper, InfraternalCaptureHelper.app, and infraternal agent to this one.";
@@ -501,22 +495,18 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
             "This device couldn't finish joining.",
             "Remove it in Devices, then run sudo infraternal up <address> --start-over.",
         ),
-        LinkRefusal::ForeignAgentFolder => (FOREIGN_AGENT_TEXT, FOREIGN_AGENT_NEXT),
+        LinkRefusal::ForeignAgentFolder => (FOREIGN_AGENT_TEXT, MANUAL_STEPS_NEXT),
         LinkRefusal::AgentRunning => (
             "The infraternal agent service is still running, so its folder wasn't set aside.",
             "Stop it with sudo systemctl stop infraternal-agent.service, then run this again.",
         ),
         LinkRefusal::UnknownAgentUnit => (
-            "This device has an infraternal-agent.service file that infraternal up didn't write, so up won't move it. The file is named above.",
-            "Keep that file. If its service is no longer needed, run sudo systemctl disable --now infraternal-agent.service and move the file to a folder you keep, then run this again.",
-        ),
-        LinkRefusal::AgentStarted => (
-            "The infraternal agent service started while up was setting it aside. Its service files are already set aside (named above), so it won't start again at boot, but it keeps running until it is stopped.",
-            "Stop it with sudo systemctl stop infraternal-agent.service, then run this again to finish.",
+            "This device has an infraternal-agent.service file that infraternal up didn't write, so up won't move it.",
+            MANUAL_STEPS_NEXT,
         ),
         LinkRefusal::AgentInstalled => (
-            "This device has infraternal agent service files that up didn't install, so its folder wasn't set aside.",
-            "Run sudo infraternal up <address> --set-aside-foreign to set them aside with the folder.",
+            "This device has infraternal agent service files that up didn't install, so up won't move them.",
+            MANUAL_STEPS_NEXT,
         ),
     }
 }
@@ -529,7 +519,7 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
 )]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "five independent command-line switches, checked together in main"
+    reason = "four independent command-line switches, checked together in main"
 )]
 pub(crate) struct LinkFlags {
     /// `--link`: join by link. Every Linux join does; on an installed device it re-joins.
@@ -540,10 +530,6 @@ pub(crate) struct LinkFlags {
     pub(crate) abort: bool,
     /// `--start-over`: retire a pending join whose first start failed, then join fresh.
     pub(crate) start_over: bool,
-    /// `--set-aside-foreign`: a start-over that also sets aside an agent folder no install
-    /// journal records, whoever made it, with its service files, once the service is shown
-    /// stopped (Astra #901 r13).
-    pub(crate) set_aside_foreign: bool,
 }
 
 /// The Linux family of this machine, only to name the command that installs a missing tool.
@@ -983,16 +969,15 @@ pub(crate) async fn run(
     // before it is recovered (Astra #901 r10 P1-1). Only `--rejoin --abort` skips it, as in
     // the link helper.
     //
-    // `--start-over` and `--set-aside-foreign` skip this check and the preflight below: the
-    // root helper this run starts recovers, sets aside and runs the preflight itself, before
-    // it offers a link (Astra #901 r15 P1-3, P2-5). So nothing moves before the one sudo
-    // launch, and the program sudo starts is never one a set aside has moved.
+    // `--start-over` skips this check and the preflight below: the root helper this run
+    // starts recovers, sets aside and runs the preflight itself, before it offers a link
+    // (Astra #901 r15 P1-3, P2-5). So nothing moves before the one sudo launch.
     #[cfg(target_os = "linux")]
-    let helper_sets_aside = flags.start_over || flags.set_aside_foreign;
+    let helper_sets_aside = flags.start_over;
     #[cfg(target_os = "linux")]
     if !flags.abort && !helper_sets_aside && link_flow::settle_marker_seen(&machine.root) {
         let installed = if machine.is_root {
-            link_flow::settle_check(&machine, &origin, false, false)?
+            link_flow::settle_check(&machine, &origin, false)?
         } else {
             let check = sudo_command(&machine, &executable, &origin, json_output)?;
             // 0: neither flag (`server init` may still ask for 1 and 2 itself).
@@ -1384,17 +1369,15 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
         return Ok(());
     }
     #[cfg(target_os = "linux")]
-    if let Some((start_over, set_aside)) =
-        input
-            .strip_prefix(SETTLE_CHECK_REQUEST)
-            .and_then(|rest| match rest {
-                [0] => Some((false, false)),
-                [1] => Some((true, false)),
-                [2] => Some((true, true)),
-                _ => None,
-            })
+    if let Some(start_over) = input
+        .strip_prefix(SETTLE_CHECK_REQUEST)
+        .and_then(|rest| match rest {
+            [0] => Some(false),
+            [1] => Some(true),
+            _ => None,
+        })
     {
-        if link_flow::settle_check(&machine, &origin, start_over, set_aside)? {
+        if link_flow::settle_check(&machine, &origin, start_over)? {
             println!("{SETTLED_INSTALLED_MARKER}");
         }
         return Ok(());
@@ -2222,10 +2205,18 @@ fn own_executable() -> Result<PathBuf, Failure> {
     env::current_exe().map_err(|_| Failure::Refused(JoinRefusalReason::LocalExecutable))
 }
 
-/// The way out [`trusted_image`] prints: the one folder every device has that only root can
-/// change and that is on the person's `PATH`, for a program some other account could change.
+/// The way out [`trusted_image`] prints for `executable`: copy it into the person's home
+/// folder, which only they and root can change, and run the copy. Not `/usr/local/bin`: the
+/// install's preflight refuses an `infraternal` there that isn't its own link, so that step
+/// would be refused again when followed (D545). `cp`, not `mv`, so it works for a file another
+/// account owns too (in a shared temporary folder the person may not remove it).
 #[cfg(target_os = "linux")]
-const MOVE_TO_LOCAL_BIN: &str = "Move infraternal to /usr/local/bin and run it from there.";
+fn copy_home_step(executable: &Path) -> String {
+    format!(
+        "Copy it into your home folder and run it from there:\n  cp {} ~/infraternal\nThen run ~/infraternal with the same options.",
+        executable.display()
+    )
+}
 
 /// Refuse to ask sudo to run `executable` as root unless only root or `person` (the account
 /// running `up`, which asks sudo) can change it or any folder on the way to it (Astra #901 r15
@@ -2240,7 +2231,7 @@ const MOVE_TO_LOCAL_BIN: &str = "Move infraternal to /usr/local/bin and run it f
 /// change it in between, and that is no new power: anything running as the person can
 /// already change what their `sudo` runs (their shell, its startup files, their `PATH`). So a
 /// program in the person's own folders, where the install script puts it, is run. One that
-/// any other account could change is refused, with [`MOVE_TO_LOCAL_BIN`] as the way out.
+/// any other account could change is refused, with [`copy_home_step`] as the way out.
 ///
 /// # Errors
 /// [`JoinRefusalReason::LocalExecutable`], with the path and the way out printed.
@@ -2248,8 +2239,9 @@ const MOVE_TO_LOCAL_BIN: &str = "Move infraternal to /usr/local/bin and run it f
 fn trusted_image(machine: &Machine, executable: &Path, person: u32) -> Result<(), Failure> {
     let refuse = || {
         eprintln!(
-            "infraternal up: {} can be changed by an account other than root or yours, so up won't ask for administrator access to run it. {MOVE_TO_LOCAL_BIN}",
-            executable.display()
+            "infraternal up: {} can be changed by an account other than root or yours, so up won't ask for administrator access to run it. {}",
+            executable.display(),
+            copy_home_step(executable)
         );
         Failure::Refused(JoinRefusalReason::LocalExecutable)
     };
@@ -2732,12 +2724,6 @@ fn named_next(failure: Failure, server: &str) -> Option<String> {
     match failure {
         Failure::Link(crate::up_link::LinkRefusal::StartOver) => Some(format!(
             "Remove it in Devices, then run sudo infraternal up {server} --start-over."
-        )),
-        Failure::Link(crate::up_link::LinkRefusal::ForeignAgentFolder) => Some(format!(
-            "Its keys and any Secrets stay in a folder up sets aside, never deleted. Run sudo infraternal up {server} --set-aside-foreign."
-        )),
-        Failure::Link(crate::up_link::LinkRefusal::AgentInstalled) => Some(format!(
-            "Run sudo infraternal up {server} --set-aside-foreign to set them aside with the folder."
         )),
         _ => None,
     }

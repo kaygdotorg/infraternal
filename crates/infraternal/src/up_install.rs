@@ -50,6 +50,10 @@ pub(super) mod set_aside;
 #[path = "up_effective_unit.rs"]
 pub(super) mod effective_unit;
 
+/// The exact commands `up` prints for an install it didn't make (D545).
+#[path = "up_manual.rs"]
+pub(super) mod manual;
+
 /// Durable ownership records permit a later privileged run to recover an interrupted install.
 #[path = "up_journal.rs"]
 mod journal;
@@ -84,6 +88,32 @@ pub(super) struct Accepted {
 pub(super) fn has_install_records(root: &Path) -> io::Result<bool> {
     Ok(existing(&root.join(journal::NAME))?
         .is_some_and(|metadata| metadata.is_file() && metadata.len() > 0))
+}
+
+/// The commands for an infraternal agent install `up` didn't make under `root`
+/// ([`manual::manual_steps`], D545), worked out from what is there now: a header line, then
+/// one command per line. `None` when there is nothing foreign to move.
+///
+/// # Errors
+/// The install journal or a path can't be read.
+pub(super) fn manual_steps_now(root: &Path, owner: u32) -> io::Result<Option<String>> {
+    let recovery = journal::inspect(root, owner)?;
+    manual::manual_steps(root, owner, &recovery)
+}
+
+/// Print [`manual_steps_now`] to standard error, where the person reads them. Whether there
+/// was anything to print.
+///
+/// # Errors
+/// The install journal or a path can't be read.
+pub(super) fn print_manual_steps(root: &Path, owner: u32) -> io::Result<bool> {
+    Ok(match manual_steps_now(root, owner)? {
+        Some(text) => {
+            eprintln!("infraternal up: {text}");
+            true
+        }
+        None => false,
+    })
 }
 
 /// The state of the install under `root` as a join settle's recovery needs it (#801 L1,
@@ -366,15 +396,14 @@ pub(super) fn cut_off_before_commit(root: &Path) {
 const BASE_DATA: &str = "var/lib/infraternal";
 
 /// The preflight's refusal of an `infraternal-agent.service` unit in /etc that `up` did not
-/// write (`set_aside::agent_unit_proof`): `--set-aside-foreign` never moves it, so the way
-/// out is the unit owner's own (Astra #901 r14 P1-1). It names the exact file and says to
-/// keep it, never to delete it (r15 P2-6), as `LinkRefusal::UnknownAgentUnit` does.
-pub(super) const UNKNOWN_AGENT_UNIT: &str = "This device has an infraternal-agent.service file that infraternal up didn't write, so up won't move it. The file is named above. Keep that file. If its service is no longer needed, run sudo systemctl disable --now infraternal-agent.service and move the file to a folder you keep, then run infraternal up again.";
+/// write (`set_aside::agent_unit_proof`), when only a later check finds it:
+/// [`manual::manual_steps`] names such a unit first, with its commands (D545).
+pub(super) const UNKNOWN_AGENT_UNIT: &str = "This device has an infraternal-agent.service file that infraternal up didn't write, so up won't move it. The file is named above. Run infraternal up again to see the commands that move it aside.";
 
-/// The preflight's refusal of an agent folder or service file that no install journal
-/// records: the way out is the command that sets them aside, never deleted (Astra #901 r13,
-/// JU5 on r10), the same one `server init` names for this state.
-pub(super) const UNRECORDED_INSTALL: &str = "An infraternal agent install that infraternal up has no record of is already on this device. Stop its service, then run sudo infraternal up <address> --set-aside-foreign to set it aside; its keys and any Secrets are kept.";
+/// The preflight's refusal of an /etc agent unit `up` wrote that no install journal records.
+/// [`manual::manual_steps`] names every such install first, with its commands (D545); this
+/// is the text for one only a later check finds.
+pub(super) const UNRECORDED_INSTALL: &str = "An infraternal agent install that infraternal up has no record of is already on this device, so up stops here and changes nothing. Run infraternal up again to see the commands that move it aside, keeping its keys and any Secrets.";
 
 /// Check every installation destination and its ancestry before the first write.
 /// Existing shared bases must already be 0711: this command never repairs their modes.
@@ -416,19 +445,17 @@ fn check_preflight(
         ));
     }
     validate_recovery(root, recovery)?;
+    // An install `up` didn't make stops everything here, with the exact commands that move
+    // it aside (D545), before any check that would refuse a part of it with a vaguer text.
+    if let Some(text) = manual::manual_steps(root, owner, recovery)? {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, text));
+    }
     // The early user check cannot read other users' executable descriptors. Only
     // the privileged repeat can authorize writes, and it inspects the whole host.
     if root == Path::new("/") && nix::unistd::geteuid().is_root() {
         inspect::running_install(recovery)?;
     }
     inspect::installed_services(root, owner, systemctl, recovery)?;
-    // What `--set-aside-foreign` moves out of the data folder is refused with that command,
-    // before the shared folder's own check would refuse it with a generic text (JU5 on r10).
-    for name in ["agent", "bin", "host-firewall-agent.json"] {
-        if remaining(&root.join(BASE_DATA).join(name), recovery)?.is_some() {
-            return Err(refused(UNRECORDED_INSTALL));
-        }
-    }
     let base = root.join("var/lib/infraternal");
     if let Some(metadata) = remaining(&base, recovery)? {
         check_directory(&metadata, owner)?;
@@ -436,17 +463,6 @@ fn check_preflight(
             return Err(refused(
                 "The system infraternal data directory is already in use. Manage the existing service or move legacy server data into a dedicated directory before retrying infraternal up.",
             ));
-        }
-    }
-
-    for relative in [
-        "var/lib/infraternal/bin",
-        "var/lib/infraternal/agent",
-        "etc/systemd/system/infraternal-agent.service",
-        "etc/systemd/system/multi-user.target.wants/infraternal-agent.service",
-    ] {
-        if remaining(&root.join(relative), recovery)?.is_some() {
-            return Err(refused(UNRECORDED_INSTALL));
         }
     }
     let link = root.join(PATH_BINARY.trim_start_matches('/'));
