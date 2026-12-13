@@ -1741,11 +1741,13 @@ fn real_service_manager_rows() {
                 && text.contains("every other service")),
         "{proof:?}"
     );
-    // The exact setting and value, whose call it is, and no command (orch on r13c).
+    // The exact setting and the variable's name, never its value (Astra r17 P2-8), whose
+    // call it is, and no command (orch on r13c).
     let UnitProof::Shared(text) = &proof else {
         unreachable!()
     };
-    assert!(text.contains("LD_PRELOAD=/opt/x.so"), "{text}");
+    assert!(text.contains("Environment set to LD_PRELOAD=…"), "{text}");
+    assert!(!text.contains("/opt/x.so"), "{text}");
     super::install::assert_no_command(text);
     let refused = set_aside(Path::new("/"), 0, systemctl);
     assert!(matches!(&refused, Err(Refused::Conflict(_))), "{refused:?}");
