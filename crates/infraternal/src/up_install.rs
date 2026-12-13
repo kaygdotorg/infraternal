@@ -111,14 +111,20 @@ pub(super) struct RecoveryHold {
 
 /// Lock the install journal under `root` for a join settle's recovery and say what state the
 /// install is in. When an unfinished install registered its service, that service may still
-/// be running from a first start whose helper died (Astra #901 r8): it is stopped through
-/// `systemctl` first, exactly as the rollback would, so recovery never moves keys under a
-/// running infraternal agent. Only the service this install's own unit file names is
-/// stopped, never one it did not create.
+/// be running from a first start whose helper died (Astra #901 r8): recovery must never move
+/// keys under a running infraternal agent.
+///
+/// This fails closed (Astra #901 r9 P2-4). When the unit file is the one this install
+/// created, the service is stopped through `systemctl` first, exactly as the rollback would.
+/// Whether or not it was stopped, the service manager must then report the service inactive
+/// with no main process; a service can outlive its unit file, so a missing, replaced or
+/// unreadable unit proves nothing by itself. Anything else, including an answer that cannot
+/// be read, is an error.
 ///
 /// # Errors
-/// The journal is locked by another run, cannot be read, or the stop failed. The caller then
-/// keeps the settle marker and changes nothing.
+/// The journal is locked by another run or cannot be read, the stop failed, or the service
+/// cannot be shown to be stopped. The caller then keeps the settle marker and changes
+/// nothing.
 pub(super) fn hold_for_recovery(
     root: &Path,
     owner: u32,
@@ -134,10 +140,59 @@ pub(super) fn hold_for_recovery(
                 .flatten()
                 .is_some_and(|metadata| entry.identity == (metadata.dev(), metadata.ino()))
     });
-    if state == crate::up_link_helper::InstallState::Unfinished && recovery.registered && own_unit {
-        run_systemctl(systemctl, &["stop", SERVICE_NAME], None)?;
+    if state == crate::up_link_helper::InstallState::Unfinished && recovery.registered {
+        if own_unit {
+            run_systemctl(systemctl, &["stop", SERVICE_NAME], None)?;
+        }
+        if !service_stopped(systemctl)? {
+            return Err(io::Error::other(format!(
+                "{SERVICE_NAME} from an earlier install is still running. Stop it with sudo systemctl stop {SERVICE_NAME}, then run infraternal up again."
+            )));
+        }
     }
     Ok((RecoveryHold { _journal: journal }, state))
+}
+
+/// Whether the service manager reports the infraternal agent service as stopped: its state
+/// is `inactive` or `failed` and it has no main process. Every other state, `deactivating`
+/// included, counts as running. Only the two properties asked for are read; a missing one
+/// or one that appears twice is an error, so an unexpected answer never reads as stopped.
+///
+/// # Errors
+/// The service manager cannot be run, fails, or answers in an unexpected shape.
+fn service_stopped(systemctl: &Path) -> io::Result<bool> {
+    let unclear = || io::Error::other(format!("couldn't tell whether {SERVICE_NAME} is stopped"));
+    let output = std::process::Command::new(systemctl)
+        .args([
+            "show",
+            "--property=ActiveState",
+            "--property=MainPID",
+            SERVICE_NAME,
+        ])
+        .env_clear()
+        .env("PATH", super::HELPER_PATH)
+        .env("LC_ALL", "C")
+        .output()?;
+    if !output.status.success() {
+        return Err(unclear());
+    }
+    let text = std::str::from_utf8(&output.stdout).map_err(|_| unclear())?;
+    let (mut state, mut main) = (None, None);
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        let slot = match line.split_once('=') {
+            Some(("ActiveState", value)) => (&mut state, value),
+            Some(("MainPID", value)) => (&mut main, value),
+            _ => return Err(unclear()),
+        };
+        if slot.0.replace(slot.1).is_some() {
+            return Err(unclear());
+        }
+    }
+    let (Some(state), Some(main)) = (state, main) else {
+        return Err(unclear());
+    };
+    let main = main.parse::<u32>().map_err(|_| unclear())?;
+    Ok(matches!(state, "inactive" | "failed") && main == 0)
 }
 
 /// Leave the install under the private `root` as an abrupt stop before its commit does.
@@ -1609,30 +1664,103 @@ mod tests {
         let owner = nix::unistd::geteuid().as_raw();
         super::cut_off_before_commit(&fixture.0);
         let calls = fixture.0.join("calls");
+        let answer = fixture.0.join("show-answer");
         let manager = fixture.0.join("recovery-systemctl");
         crate::test_executable::write(
             &manager,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
-                calls.display()
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" != show ] || cat '{}'\n",
+                calls.display(),
+                answer.display()
             ),
             0o700,
         );
-        let (hold, state) = super::hold_for_recovery(&fixture.0, owner, &manager).unwrap();
+        let show = format!("show --property=ActiveState --property=MainPID {SERVICE_NAME}\n");
+        let stop = format!("stop {SERVICE_NAME}\n");
+        let recover = |answer_text: &str| {
+            fs::write(&answer, answer_text).unwrap();
+            let _ = fs::remove_file(&calls);
+            let result = super::hold_for_recovery(&fixture.0, owner, &manager);
+            (result, fs::read_to_string(&calls).unwrap_or_default())
+        };
+
+        // Its own unit: stopped first, then shown to be stopped, all under the lock.
+        let (result, called) = recover("ActiveState=inactive\nMainPID=0\n");
+        let (hold, state) = result.unwrap();
         assert_eq!(state, InstallState::Unfinished);
-        assert_eq!(
-            fs::read_to_string(&calls).unwrap(),
-            format!("stop {SERVICE_NAME}\n")
-        );
+        assert_eq!(called, format!("{stop}{show}"));
         assert!(
             super::journal::Journal::open(&fixture.0, owner).is_err(),
             "another run opened the journal during recovery"
         );
         drop(hold);
+        assert_eq!(
+            recover("ActiveState=failed\nMainPID=0\n").0.unwrap().1,
+            InstallState::Unfinished
+        );
 
+        // A stop that leaves it running, or an answer that cannot be read, never reads as
+        // stopped (Astra #901 r9 P2-4).
+        for running in [
+            "ActiveState=active\nMainPID=4242\n",
+            "ActiveState=deactivating\nMainPID=0\n",
+            "ActiveState=inactive\nMainPID=4242\n",
+            "ActiveState=inactive\n",
+            "MainPID=0\n",
+            "ActiveState=inactive\nActiveState=inactive\nMainPID=0\n",
+            "ActiveState=inactive\nMainPID=none\n",
+            "ActiveState=inactive\nMainPID=0\nUser=root\n",
+            "",
+        ] {
+            let (result, called) = recover(running);
+            assert!(result.is_err(), "{running:?} read as stopped");
+            assert_eq!(called, format!("{stop}{show}"));
+        }
+
+        // A failed stop keeps everything.
         let failing = fixture.0.join("failing-systemctl");
         crate::test_executable::write(&failing, "#!/bin/sh\nexit 1\n", 0o700);
         assert!(super::hold_for_recovery(&fixture.0, owner, &failing).is_err());
+
+        // A service can outlive its unit file: with the unit missing, replaced or unreadable
+        // nothing is stopped, and recovery goes on only when the service is shown stopped.
+        let unit = fixture
+            .0
+            .join("etc/systemd/system/infraternal-agent.service");
+        let units = unit.parent().unwrap().to_owned();
+        let kept = fixture.0.join("kept-units");
+        let unit_cases: [(&str, &dyn Fn()); 3] = [
+            ("missing", &|| fs::remove_file(&unit).unwrap()),
+            ("replaced", &|| {
+                let _ = fs::remove_file(&unit);
+                fs::write(&unit, b"[Service]\n").unwrap();
+            }),
+            ("unreadable", &|| {
+                fs::rename(&units, &kept).unwrap();
+                fs::write(&units, b"not a folder").unwrap();
+            }),
+        ];
+        for (case, change) in unit_cases {
+            change();
+            let (result, called) = recover("ActiveState=active\nMainPID=4242\n");
+            assert!(
+                result.is_err(),
+                "{case} unit: a running service read as stopped"
+            );
+            assert_eq!(
+                called, show,
+                "{case} unit: stopped a service it does not own"
+            );
+            let (result, called) = recover("ActiveState=inactive\nMainPID=0\n");
+            assert_eq!(
+                result.unwrap().1,
+                InstallState::Unfinished,
+                "{case} unit: a stopped service blocked recovery"
+            );
+            assert_eq!(called, show, "{case} unit");
+        }
+        fs::remove_file(&units).unwrap();
+        fs::rename(&kept, &units).unwrap();
     }
 
     /// #713: a service that does not start is reported with the unit's result and log, not
