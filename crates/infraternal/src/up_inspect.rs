@@ -1678,12 +1678,15 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
             b"harmless\0--unknown-output\0value\0server\0",
         )
         .unwrap();
+        // A program whose role can't be told is named, with no command (orch on r13c).
+        let text = processes(&root, &super::super::journal::Snapshot::default())
+            .unwrap_err()
+            .to_string();
         assert!(
-            processes(&root, &super::super::journal::Snapshot::default())
-                .unwrap_err()
-                .to_string()
-                .contains("Could not resolve")
+            text.contains("Couldn't tell what the running infraternal program process 123 ("),
+            "{text}"
         );
+        assert_no_command(&text);
         fs::remove_file(root.join("123/exe")).unwrap();
         std::os::unix::fs::symlink("/usr/bin/true", root.join("123/exe")).unwrap();
         fs::write(root.join("123/cmdline"), b"infraternal\0server\0").unwrap();
