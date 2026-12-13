@@ -2359,10 +2359,16 @@ async fn a_macs_failed_start_keeps_its_key_and_starts_over_only_on_request() {
     let root = Scratch::new();
     let (join, offer, settle, agent) = settled_join(&root).await;
     let state = mac_mesh_state(&root.0);
-    let result = activate_settled(Some(&settle), &agent, || {
-        std::fs::write(state.join("mesh-public.json"), b"{}").unwrap();
-        Err(io::Error::other("the service did not start"))
-    });
+    let result = activate_settled(
+        Some(&settle),
+        &agent,
+        &mut (),
+        |_| {
+            std::fs::write(state.join("mesh-public.json"), b"{}").unwrap();
+            Err(io::Error::other("the service did not start"))
+        },
+        |_| Ok(()),
+    );
     assert_eq!(result.unwrap_err().to_string(), "the service did not start");
     assert!(mesh_key_back_in_join(&root.0, &join));
     assert!(
@@ -2532,9 +2538,13 @@ async fn a_macs_failed_undo_makes_the_next_run_start_over() {
     let root = Scratch::new();
     let (join, offer, settle, agent) = settled_join(&root).await;
     let settle = settle.failing_undo_at(UndoStep::Reset);
-    let result = activate_settled(Some(&settle), &agent, || {
-        Err(io::Error::other("the service did not start"))
-    });
+    let result = activate_settled(
+        Some(&settle),
+        &agent,
+        &mut (),
+        |_| Err(io::Error::other("the service did not start")),
+        |_| Ok(()),
+    );
     assert_eq!(result.unwrap_err().to_string(), "the service did not start");
     assert!(marked(&join));
     std::fs::remove_dir_all(&agent).unwrap();
@@ -2556,9 +2566,13 @@ async fn a_macs_undo_cut_off_after_the_move_back_is_finished_next_time() {
     let root = Scratch::new();
     let (join, offer, settle, agent) = settled_join(&root).await;
     let settle = settle.failing_undo_at(UndoStep::Unpin);
-    activate_settled(Some(&settle), &agent, || {
-        Err(io::Error::other("the service did not start"))
-    })
+    activate_settled(
+        Some(&settle),
+        &agent,
+        &mut (),
+        |_| Err(io::Error::other("the service did not start")),
+        |_| Ok(()),
+    )
     .unwrap_err();
     assert!(marked(&join));
     assert!(host_roster::holds_anchor(&settle.join).unwrap());

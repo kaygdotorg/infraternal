@@ -101,19 +101,25 @@ async fn a_user_mode_join_keeps_the_key_on_a_thread_and_pins_before_the_first_st
         installation,
     };
     let mut started = false;
-    activate_settled(Some(&settle), &agent, || {
-        started = true;
-        assert!(
-            host_roster::holds_anchor(&settled).unwrap(),
-            "the agent started before its anchor was pinned"
-        );
-        assert_eq!(
-            infraternal_plugin_mesh::macos_key::public_key(&state).unwrap(),
-            Some(made),
-            "the agent started without the key its roster record names"
-        );
-        Ok(())
-    })
+    activate_settled(
+        Some(&settle),
+        &agent,
+        &mut (),
+        |_| {
+            started = true;
+            assert!(
+                host_roster::holds_anchor(&settled).unwrap(),
+                "the agent started before its anchor was pinned"
+            );
+            assert_eq!(
+                infraternal_plugin_mesh::macos_key::public_key(&state).unwrap(),
+                Some(made),
+                "the agent started without the key its roster record names"
+            );
+            Ok(())
+        },
+        |_| Ok(()),
+    )
     .unwrap();
     assert!(started);
     assert!(
