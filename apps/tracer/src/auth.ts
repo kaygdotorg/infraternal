@@ -86,6 +86,9 @@ const PEOPLE_ERROR_MESSAGES = {
   invite_signed_in: "You're already signed in.",
   // The setup account of a setup that never finished (D26 amended 2026-12-12); `roster-setup.ts` SETUP_EXPIRED.
   setup_unfinished: "Setup didn't finish. Run the setup command again at the server's console.",
+  // The roster genesis start's 503 while the server's own infraternal agent isn't answering (the K1 gate, #801):
+  // still a retry, but `failedAttempt` reports it so the setup line can say so; `roster-setup.ts` SETUP_HOST_SILENT.
+  server_host_silent: "The server's own device isn't answering yet.",
 } as const;
 
 /** Carries safe guidance, HTTP status, and a deadline or People code when available. */
@@ -1509,9 +1512,11 @@ function genesisRun(userId: string, opened: Uint8Array, base: CryptoKey | undefi
 /**
  * What a failed genesis attempt comes to (review P3-3). Only what a later attempt can get past is retried: the
  * server or network unreachable (including a module or WebAssembly fetch that failed, a `TypeError`), a 5xx (the
- * server or its host still starting, K1) and 429. A server that finished another roster than the one signed is a
- * security answer, not a hiccup: it flags the D498 question for the session and stops. Anything else (signed out,
- * refused, an offer the signer refuses) stops too. Exported for its unit test.
+ * server or its host still starting, K1) and 429. The K1 gate's own 503 (`server_host_silent`: the server's own
+ * infraternal agent isn't answering yet) is retried too, as `silent`, so the setup line can say what it waits for
+ * after a few of them in a row (`roster-setup.ts` SETUP_HOST_SILENT). A server that finished another roster than the
+ * one signed is a security answer, not a hiccup: it flags the D498 question for the session and stops. Anything else
+ * (signed out, refused, an offer the signer refuses) stops too. Exported for its unit test.
  */
 export function failedAttempt(userId: string, error: unknown): SetupOutcome {
   if (error instanceof Error && error.name === "RosterMismatchError") {
@@ -1522,6 +1527,7 @@ export function failedAttempt(userId: string, error: unknown): SetupOutcome {
   const status = error instanceof AuthError ? error.status : undefined;
   console.warn("ROSTER_GENESIS_FAILED", status ?? "");
   if (error instanceof UnreachableError || error instanceof TypeError) return "retry";
+  if (status !== undefined && status >= 500 && error instanceof AuthError && error.code === "server_host_silent") return "silent";
   if (status !== undefined && (status >= 500 || status === 429)) return "retry";
   return "stop";
 }
@@ -1792,7 +1798,8 @@ export async function post<Result = unknown>(action: string, body: unknown, head
     throw new UnreachableError();
   }
   if (!response.ok) {
-    if (action.startsWith("people-") || action === "registration-finish" || action === "login-start" || action === "login-finish") {
+    if (action.startsWith("people-") || action === "registration-finish" || action === "login-start" || action === "login-finish"
+      || action === "roster-genesis-start") {
       const answer = await response.json().catch(() => undefined) as { code?: unknown } | undefined;
       if (typeof answer?.code === "string" && Object.hasOwn(PEOPLE_ERROR_MESSAGES, answer.code)) {
         const code = answer.code as keyof typeof PEOPLE_ERROR_MESSAGES;

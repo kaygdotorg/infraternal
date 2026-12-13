@@ -16,7 +16,7 @@ import type { GenesisSigner } from "./roster-genesis.on-demand";
 import {
   bindSetupToken, endRosterSetup, finishRosterSetup, genesisOutcome, noteUnfinishedSetup, offerContinueStep, offerSetupContinue, recheckRosterSetup,
   rosterSetupPhase, rosterSetupSettled, runSetupCeremony, SETUP_CONTINUE, SETUP_CONTINUE_PROMPT_MS, SETUP_ATTEMPT_FLOOR_MS, SETUP_ATTEMPT_LIMIT_MS, SETUP_BACKOFF_MS, SETUP_FINISH,
-  SETUP_EXPIRED, SETUP_GIVE_UP_MS, setupAction, setupLine, type SetupCeremony, type SetupOutcome, type SetupPhase, type SetupRun, stopForPageHide,
+  SETUP_EXPIRED, SETUP_FINISHING, SETUP_GIVE_UP_MS, SETUP_HOST_SILENT, SETUP_HOST_SILENT_AFTER, setupAction, setupLine, type SetupCeremony, type SetupOutcome, type SetupPhase, type SetupRun, stopForPageHide,
   useSetupClock, watchRosterSetup,
 } from "./roster-setup";
 
@@ -391,6 +391,51 @@ describe("unfinished server setup (#801 U5, review P2-B)", () => {
     await noteUnfinishedSetup(async () => { throw new Error("offline"); });
     expect(rosterSetupPhase()).toBe("none");
     await rosterSetupSettled();
+  });
+});
+
+describe("the server's own device isn't answering (#801, K1 gate's server_host_silent)", () => {
+  beforeEach(() => { endRosterSetup(); posted.length = 0; answers = {}; useSetupClock(); });
+
+  test("the words are pinned, and three silent starts in a row are the threshold", () => {
+    expect(SETUP_HOST_SILENT).toBe("The server's own device isn't answering yet.");
+    expect(SETUP_FINISHING).toBe("Finishing server setup…");
+    expect(SETUP_HOST_SILENT_AFTER).toBe(3);
+    expect(setupLine("host-silent")).toEqual({ message: SETUP_HOST_SILENT });
+  });
+
+  test("after three silent starts the line says so, the attempts go on, and the roster clears it", async () => {
+    const outcomes: SetupOutcome[] = ["silent", "silent", "silent", "silent", "done"];
+    const waits = fakeClock();
+    const seen = phases();
+    const lines: (string | undefined)[] = [];
+    watchRosterSetup((phase) => { lines.push(setupLine(phase)?.message); });
+    const run = windowOf(async () => outcomes.shift()!);
+    await finishRosterSetup(run, unused);
+    // Same backoff as any retry: the silent answers change only the words.
+    expect(waits).toEqual([2_000, 4_000, 8_000, 16_000]);
+    expect(seen).toEqual(["none", "finishing", "host-silent", "none"]);
+    expect(lines).toEqual([undefined, SETUP_FINISHING, SETUP_HOST_SILENT, undefined]);
+    expect(run.released.count).toBe(1);
+  });
+
+  test("two silent starts are not enough, and any other answer starts the count again", async () => {
+    const outcomes: SetupOutcome[] = ["silent", "silent", "retry", "silent", "silent", "silent", "retry", "done"];
+    const after: SetupPhase[] = [];
+    fakeClock(() => { after.push(rosterSetupPhase()); });
+    const seen = phases();
+    await finishRosterSetup(windowOf(async () => outcomes.shift()!), unused);
+    // The phase seen at each wait, after attempts 1 to 7.
+    expect(after).toEqual(["finishing", "finishing", "finishing", "finishing", "finishing", "host-silent", "finishing"]);
+    expect(seen).toEqual(["none", "finishing", "host-silent", "finishing", "none"]);
+  });
+
+  test("a window that keeps finding the device silent still gives up and offers Finish setup", async () => {
+    fakeClock();
+    const seen = phases();
+    await finishRosterSetup(windowOf(async () => "silent"), async () => undefined);
+    expect(seen).toEqual(["none", "finishing", "host-silent", "stopped"]);
+    expect(setupAction()).toBe(SETUP_FINISH);
   });
 });
 

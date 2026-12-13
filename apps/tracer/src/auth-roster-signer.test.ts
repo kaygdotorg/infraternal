@@ -20,13 +20,13 @@
 import { afterEach, beforeEach, expect, jest, test } from "bun:test";
 import { installFakeIndexedDb } from "../test/fake-indexeddb";
 import {
-  addSecondPasskey, AuthError, failedAttempt, loginWithPasskey, logout, ownerGenesisSettled, registerOwner, RIGHT_AFTER_CREATE_LIMIT_MS,
+  addSecondPasskey, AuthError, failedAttempt, loginWithPasskey, logout, ownerGenesisSettled, post, registerOwner, RIGHT_AFTER_CREATE_LIMIT_MS,
   rosterSignInSettled, setupTokenLife, UnreachableError, useSignerPublicKey,
 } from "./auth";
 import { openSignerSeed, rosterAnchorMissing, sealSignerSeed, signerOnOtherPasskey, signerPrfInput } from "./roster-signer";
 import {
   endRosterSetup, rosterSetupPhase, rosterSetupSettled, runSetupCeremony, SETUP_CONTINUE, SETUP_CONTINUE_HOLD_MS, SETUP_CONTINUE_PROMPT_MS,
-  SETUP_EXPIRED, SETUP_GIVE_UP_MS, SETUP_PRESS_AGAIN, SETUP_UNREACHABLE, setupAction, setupPressNote, type SetupPhase, useSetupClock,
+  SETUP_EXPIRED, SETUP_GIVE_UP_MS, SETUP_HOST_SILENT, SETUP_PRESS_AGAIN, SETUP_UNREACHABLE, setupAction, setupPressNote, type SetupPhase, useSetupClock,
   watchRosterSetup,
 } from "./roster-setup";
 
@@ -668,6 +668,20 @@ test("only what a later attempt can get past is retried; another roster flags th
   expect(failedAttempt(USER, new TypeError("Failed to fetch"))).toBe("retry");
   expect(failedAttempt(USER, new AuthError("starting", 503))).toBe("retry");
   expect(failedAttempt(USER, new AuthError("slow down", 429))).toBe("retry");
+  // The K1 gate's own 503 is still retried, as `silent`, so the setup line can say why it waits (#801).
+  expect(failedAttempt(USER, new AuthError("waiting", 503, undefined, "server_host_silent"))).toBe("silent");
+});
+
+test("the genesis start's server_host_silent 503 reaches failedAttempt with its code and the setup line's words (#801)", async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = Object.assign(async () => Response.json(
+    { error: "the server's own device isn't answering", code: "server_host_silent" }, { status: 503 },
+  ), { preconnect: original.preconnect }) as typeof fetch;
+  let error: unknown;
+  try { await post("roster-genesis-start", {}); } catch (caught) { error = caught; } finally { globalThis.fetch = original; }
+  expect(error).toBeInstanceOf(AuthError);
+  expect(error).toMatchObject({ status: 503, code: "server_host_silent", message: SETUP_HOST_SILENT });
+  expect(failedAttempt(USER, error)).toBe("silent");
 });
 
 /** Make `roster-signer-save` answer `status` even where a helper assigns the fake server's answers afresh (a getter). */

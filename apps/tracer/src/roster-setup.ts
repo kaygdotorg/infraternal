@@ -42,6 +42,14 @@
  * that a later attempt could get past are retried; `auth.ts` maps a final one (signed out, refused,
  * another roster finished) to `stop` (review P3-3).
  *
+ * One retried answer says why: the server's own device (its embedded infraternal agent, the default
+ * Secrets host the genesis needs, K1) isn't answering, the start's `server_host_silent` 503. After
+ * {@link SETUP_HOST_SILENT_AFTER} of those in a row the line says {@link SETUP_HOST_SILENT}
+ * (`host-silent`) in place of {@link SETUP_FINISHING}, so the owner is not left with an endless
+ * "Finishing…" (#801, jsetup8y). The attempts go on exactly as before; any other answer puts
+ * {@link SETUP_FINISHING} back, and the line goes once the roster exists. Only this page counts:
+ * the server keeps no state for it.
+ *
  * This module owns only the state and the timing, and listens only for `pagehide`; it draws
  * nothing. The signed-in shell draws the line as one persistent toast (`canvas/setup-notice.ts`),
  * and `auth.ts` supplies the ceremony.
@@ -49,6 +57,22 @@
 
 /** The line while quiet attempts run (`finishing`; orch wording for review P3-2, 2026-12-12). */
 export const SETUP_FINISHING = "Finishing server setup…";
+
+/**
+ * The line while quiet attempts run and the last {@link SETUP_HOST_SILENT_AFTER} starts in a row found the server's
+ * own device silent (`host-silent`; orch wording, #801). A statement, so it ends with a period like the other
+ * sentence lines; only the lines that name an activity in progress end with "…". Still waiting, so the clock glyph.
+ */
+export const SETUP_HOST_SILENT = "The server's own device isn't answering yet.";
+
+/**
+ * How many `server_host_silent` answers in a row turn the line into {@link SETUP_HOST_SILENT}: 3. With the backoff's
+ * first waits (2 s, 4 s) that is about 6 s of silence. One or two are the ordinary race with a host that is still
+ * starting or restarting next to the server, which {@link SETUP_BACKOFF_MS} expects to clear in its first steps;
+ * saying so then would flash a worry that is gone a moment later. A third means the host is really late, and the
+ * owner should know what the setup waits for while it keeps trying.
+ */
+export const SETUP_HOST_SILENT_AFTER = 3;
 
 /** The owner's line once the attempts gave up while the setup token is still live; it offers {@link SETUP_FINISH}. */
 export const SETUP_UNFINISHED = "This server isn't fully set up.";
@@ -121,22 +145,24 @@ export const SETUP_BACKOFF_MS: readonly number[] = [2_000, 4_000, 8_000, 16_000,
 export const SETUP_GIVE_UP_MS = 10 * 60_000;
 
 /**
- * Where the setup stands: nothing to show; quiet attempts running (`finishing`); the attempts gave
+ * Where the setup stands: nothing to show; quiet attempts running (`finishing`), or running while the
+ * server's own device keeps not answering (`host-silent`, {@link SETUP_HOST_SILENT}); the attempts gave
  * up and "Finish setup" is offered (`stopped`); a later sign-in found no roster (`unfinished`, no
  * action); a ceremony waits for the person to authenticate (`authenticating`); a passkey prompt
  * needs one more press (`continue`, with "Continue"); or the setup token ran out first (`expired`).
  */
-export type SetupPhase = "none" | "finishing" | "stopped" | "unfinished" | "authenticating" | "continue" | "expired";
+export type SetupPhase = "none" | "finishing" | "host-silent" | "stopped" | "unfinished" | "authenticating" | "continue" | "expired";
 
 /** How a setup bound to its token ended ({@link bindSetupToken}): the roster exists, or the token ran out first. */
 export type SetupResult = "done" | "expired";
 
 /**
  * What one attempt came to: the roster exists now (`done`), try again after the next wait
- * (`retry`), or stop without a line (`stop`: the ceremony's seed is gone, so there is nothing to
- * sign with). An attempt that throws counts as `retry`.
+ * (`retry`), try again because the server's own device isn't answering yet (`silent`, the K1 gate's
+ * `server_host_silent`; counted for {@link SETUP_HOST_SILENT}), or stop without a line (`stop`: the
+ * ceremony's seed is gone, so there is nothing to sign with). An attempt that throws counts as `retry`.
  */
-export type SetupOutcome = "done" | "retry" | "stop";
+export type SetupOutcome = "done" | "retry" | "silent" | "stop";
 
 /**
  * One setup ceremony's signing window: `attempt` signs with the seed the ceremony opened, and
@@ -291,6 +317,7 @@ export function setupLine(
 ): { message: string; action?: string } | undefined {
   if (phase === "none") return undefined;
   if (phase === "finishing") return { message: SETUP_FINISHING };
+  if (phase === "host-silent") return { message: SETUP_HOST_SILENT };
   if (phase === "authenticating") return { message: SETUP_AUTHENTICATE };
   if (phase === "continue") return action ? { message: SETUP_ONE_MORE, action } : undefined;
   if (phase === "expired") return { message: SETUP_EXPIRED };
@@ -419,6 +446,8 @@ async function attemptUntilDone(attempt: (signal: AbortSignal) => Promise<SetupO
   const started = clock.now();
   // A window bound to its setup token gives up no later than the token's end (D26 amended 2026-12-12).
   const giveUp = Math.min(SETUP_GIVE_UP_MS, tokenLeft());
+  // `server_host_silent` answers in a row; any other answer starts the count again.
+  let silent = 0;
   for (let failures = 1; ; failures += 1) {
     const left = giveUp - (clock.now() - started);
     const outcome = await limitedAttempt(attempt, Math.min(SETUP_ATTEMPT_LIMIT_MS, Math.max(SETUP_ATTEMPT_FLOOR_MS, left)));
@@ -432,6 +461,8 @@ async function attemptUntilDone(attempt: (signal: AbortSignal) => Promise<SetupO
       settleSetup("done");
       return;
     }
+    silent = outcome === "silent" ? silent + 1 : 0;
+    setPhase(silent >= SETUP_HOST_SILENT_AFTER ? "host-silent" : "finishing");
     const delay = setupBackoff(failures);
     if (clock.now() - started + delay > giveUp) {
       // No attempt fits before the token's end, so offering "Finish setup" would only ask for a refused authenticate.
@@ -585,7 +616,7 @@ export function offerSetupFinish(ceremony: SetupCeremony): void {
  */
 export function offerContinueStep(run: ContinueRun, drop: () => void): void {
   dropPendingStep();
-  if (phase === "finishing" || phase === "authenticating") {
+  if (phase === "finishing" || phase === "host-silent" || phase === "authenticating") {
     // Names the reason only: nothing about the account, the passkey or the seed.
     console.info("ROSTER_SETUP_CONTINUE_DROPPED", "window running");
     drop();
@@ -663,12 +694,14 @@ export function stopForPageHide(): void {
  * Preview builds only (`&setup=` on the test double's product page, `main.ts`): put the line up
  * in `phase` with attempts that never answer, so a browser spec and a screenshot can show each
  * phase without a server that fails. `stopped` and `continue` offer an action whose ceremony never
- * answers, so it shows {@link SETUP_AUTHENTICATE}; `expired` shows {@link SETUP_EXPIRED}.
+ * answers, so it shows {@link SETUP_AUTHENTICATE}; `expired` shows {@link SETUP_EXPIRED}; `host-silent`
+ * shows {@link SETUP_HOST_SILENT} over a window whose attempts never answer.
  */
 export function previewRosterSetup(phase: string | null): void {
   const never = (): Promise<never> => new Promise<never>(() => {});
   const ceremony: SetupCeremony = never;
-  if (phase === "finishing") void finishRosterSetup({ attempt: never, release: () => {} }, ceremony);
+  if (phase === "finishing" || phase === "host-silent") void finishRosterSetup({ attempt: never, release: () => {} }, ceremony);
+  if (phase === "host-silent") setPhase("host-silent");
   if (phase === "stopped") { ownerCeremony = ceremony; generation += 1; setPhase("stopped"); }
   if (phase === "unfinished") { unfinishedCheck = async () => false; setPhase("unfinished"); }
   if (phase === "expired") { generation += 1; setPhase("expired"); }

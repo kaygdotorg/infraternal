@@ -6,7 +6,8 @@
  * while that ceremony waits, asks anyone else to ask the owner, and leaves once a roster exists;
  * showing the page again asks the server again. A prompt that needs one more press says "One more
  * step to finish setting up." with "Continue" (r4 review P3-2). A setup whose token ran out says it
- * didn't finish, with no action (D26 amended 2026-12-12). The toast surface is a recorder.
+ * didn't finish, with no action (D26 amended 2026-12-12). While the server's own device keeps not
+ * answering, the same toast says so, still waiting with the clock glyph (#801). The toast surface is a recorder.
  */
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { ICON_ALERT, ICON_CLOCK } from "../../../../packages/ui/src/icons";
@@ -14,9 +15,9 @@ import type { ToastController, ToastMessage } from "../../../../packages/ui/src/
 import {
   bindSetupToken, endRosterSetup, finishRosterSetup, noteSetupPress, noteUnfinishedSetup, offerSetupContinue, offerSetupFinish,
   rosterSetupPhase, runSetupCeremony, SETUP_ASK_OWNER, SETUP_AUTHENTICATE, SETUP_CONTINUE, SETUP_EXPIRED, SETUP_FINISH, SETUP_FINISHING,
-  SETUP_ONE_MORE, SETUP_PRESS_AGAIN, SETUP_UNFINISHED, SETUP_UNREACHABLE, type SetupRun, useSetupClock,
+  SETUP_HOST_SILENT, SETUP_ONE_MORE, SETUP_PRESS_AGAIN, SETUP_UNFINISHED, SETUP_UNREACHABLE, type SetupRun, useSetupClock,
 } from "../roster-setup";
-import { SETUP_NOTICE_KEY, watchSetupNotice } from "./setup-notice";
+import { SETUP_NOTICE_KEY, setupNotice, watchSetupNotice } from "./setup-notice";
 
 /** Every toast the recorder was asked to show, in order. */
 const shown: ToastMessage[] = [];
@@ -127,5 +128,20 @@ test("a setup whose token ran out says it didn't finish, with the alert glyph an
   expect(rosterSetupPhase()).toBe("expired");
   expect(shown.at(-1)).toMatchObject({ key: SETUP_NOTICE_KEY, message: SETUP_EXPIRED, duration: 0, icon: ICON_ALERT });
   expect(shown.at(-1)?.action).toBeUndefined();
+  stop();
+});
+
+test("a silent server device updates the same toast in place, still waiting with the clock glyph (#801)", async () => {
+  let now = 0;
+  const outcomes = ["silent", "silent", "silent", "done"] as const;
+  let next = 0;
+  useSetupClock({ now: () => now, wait: async (ms) => { now += ms; } });
+  const stop = watchSetupNotice(toast, () => {});
+  await finishRosterSetup({ attempt: async () => outcomes[next++]!, release() {} }, async () => undefined);
+  expect(shown.map((line) => line.message)).toEqual([SETUP_FINISHING, SETUP_HOST_SILENT]);
+  expect(shown[1]).toMatchObject({ key: SETUP_NOTICE_KEY, duration: 0, icon: ICON_CLOCK });
+  expect(shown[1]?.action).toBeUndefined();
+  expect(dismissed).toEqual([SETUP_NOTICE_KEY]);
+  expect(setupNotice("host-silent")).toEqual({ message: SETUP_HOST_SILENT, icon: ICON_CLOCK });
   stop();
 });

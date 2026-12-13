@@ -8,7 +8,10 @@
  * and "Pending actions come to the person"): it stays for as long as the setup is unfinished,
  * cannot be swiped away (it is a state, not news), and leaves by itself once a roster exists.
  * While quiet attempts run it says "Finishing server setup…" with the clock glyph (waiting, not
- * done). Once they gave up while the setup token is live, it says the server isn't fully set up,
+ * done). When the server's own device keeps not answering the attempts (three starts in a row,
+ * `roster-setup.ts` SETUP_HOST_SILENT_AFTER), it says "The server's own device isn't answering yet."
+ * instead, still with the clock glyph: the attempts go on, so it is a wait, not a failure (#801).
+ * Once they gave up while the setup token is live, it says the server isn't fully set up,
  * with the alert glyph and the owner's "Finish setup" action; on a later sign-in that finds no roster
  * everyone is asked to ask the owner, with no action, and once the setup token ran out it says the
  * setup didn't finish (D26 amended 2026-12-12). The action runs the owner's setup ceremony, which asks the person to
@@ -35,7 +38,7 @@ export function setupNotice(
   const line = setupLine(phase, action, note);
   if (!line) return undefined;
   // Waiting is the clock glyph; anything that needs the person (a press, the owner, a new token) is the alert glyph.
-  const waiting = phase === "finishing" || phase === "authenticating";
+  const waiting = phase === "finishing" || phase === "host-silent" || phase === "authenticating";
   return { ...line, icon: waiting ? ICON_CLOCK : ICON_ALERT };
 }
 
