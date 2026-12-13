@@ -450,6 +450,46 @@ fn system_refusals_on_a_mac_print_a_system_mode_command() {
     );
 }
 
+/// A start-over joins again as a new device, so its next step on a Mac is only the `up`
+/// command, in the shared words: no step in Devices, which nothing can carry out (#901
+/// G -r23, orch on #876). Every refusal a Mac prints about joining is checked to name no
+/// Devices step.
+#[test]
+fn a_macs_start_over_names_no_step_in_devices() {
+    use crate::up_link::LinkRefusal;
+    let (text, next) = super::super::link_refusal_text(LinkRefusal::StartOver);
+    assert_eq!(text, "This device couldn't finish joining.");
+    assert_eq!(
+        next,
+        "To join it again as a new device, run sudo infraternal up <address> --system --start-over."
+    );
+    assert_eq!(
+        super::super::named_next(
+            super::super::Failure::Link(LinkRefusal::StartOver),
+            "https://a.example/"
+        )
+        .unwrap(),
+        "To join it again as a new device, run sudo infraternal up https://a.example --system --start-over."
+    );
+    for refusal in [
+        LinkRefusal::NoTerminal,
+        LinkRefusal::RelayedSession,
+        LinkRefusal::AlreadyInRoster,
+        LinkRefusal::StartOver,
+        LinkRefusal::ForeignAgentFolder,
+        LinkRefusal::AgentRunning,
+        LinkRefusal::UnknownAgentUnit,
+        LinkRefusal::AgentInstalled,
+    ] {
+        let (text, next) = super::super::link_refusal_text(refusal);
+        for line in [text, next] {
+            assert!(!line.contains("in Devices"), "{line}");
+            assert!(!line.contains("server's Devices"), "{line}");
+        }
+    }
+    assert!(!crate::up_link_helper::START_OVER_TEXT.contains("Devices"));
+}
+
 /// The root helper installs only the file it runs (Astra #901 r15 P1-3 on the Mac): a file
 /// swapped in at the source path between the lookup and the copy (here, after its identity
 /// was taken) is refused, and the program itself is read through a handle checked to be it.

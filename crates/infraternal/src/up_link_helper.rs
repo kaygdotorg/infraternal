@@ -930,8 +930,8 @@ impl Settle {
 pub(super) enum Undone {
     /// Everything is back in the pending join; the next `up` recovers with the same keys.
     Kept,
-    /// The failed start made a link, so its `WireGuard` key cannot be kept: the device is
-    /// removed in Devices and runs `up --start-over`.
+    /// The failed start made a link, so its `WireGuard` key cannot be kept: the device runs
+    /// `up --start-over` and joins again as a new device, with a new ID and keys.
     #[cfg_attr(
         not(target_os = "linux"),
         expect(
@@ -944,7 +944,7 @@ pub(super) enum Undone {
 
 /// What the helper says when a join must start over (D469: "device"). The helper does not
 /// know the server's address, so it names the argument; `up` itself prints the real one.
-pub(super) const START_OVER_TEXT: &str = "This device couldn't finish joining. Remove it in Devices, then run `sudo infraternal up <address> --start-over`.";
+pub(super) const START_OVER_TEXT: &str = "This device couldn't finish joining. To join it again as a new device, run `sudo infraternal up <address> --start-over`.";
 
 /// The error a failed first start ends with when the join must start over: its words are
 /// [`START_OVER_TEXT`], and [`must_start_over`] finds it, so `up` reports the typed refusal

@@ -60,7 +60,9 @@ pub(crate) enum LinkRefusal {
     /// This host already keeps a roster: `up --rejoin` joins again (§7 "Re-joining").
     AlreadyInRoster,
     /// An earlier join's first start made a link and failed, so its keys cannot be kept:
-    /// remove the device in Devices, then `up --start-over` (#801 L1).
+    /// `up --start-over` joins it again as a new device, with a new ID and keys, so the
+    /// earlier record can't be used by anything (its cleanup is #1008). No step in Devices:
+    /// nothing can carry it out (#801 L1, #901 G -r23).
     StartOver,
     /// The agent's folder holds keys this join did not make, with no install records: it
     /// may hold Secrets, so `up` never changes it. It prints the exact commands that move it,

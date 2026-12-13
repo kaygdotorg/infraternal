@@ -27,7 +27,7 @@
 //! - **No unfinished install, the identity in the pending join.** An undo moved it back and
 //!   stopped before the end: take back the pin (again, harmlessly), remove the marker.
 //! - **The identity is in neither place, or it does not match the marker.** The approved keys
-//!   are gone: the device starts over, after its record is removed in Devices. The marker
+//!   are gone: the device starts over as a new device, with a new ID and keys. The marker
 //!   stays until `--start-over` removes the pending join.
 //! - **The identity is in an agent folder no unfinished install records** (#901).
 //! When it is this settle's own identity (it matches the marker), nothing ever ran

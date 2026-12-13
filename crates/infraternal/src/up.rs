@@ -494,14 +494,14 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
         #[cfg(target_os = "linux")]
         LinkRefusal::StartOver => (
             "This device couldn't finish joining.",
-            "Remove it in Devices, then run sudo infraternal up <address> --start-over.",
+            "To join it again as a new device, run sudo infraternal up <address> --start-over.",
         ),
         // A system install's refusal on a Mac names `--system`: without it `up` runs in user
         // mode, where this state does not exist (#876, Astra #901 r14).
         #[cfg(target_os = "macos")]
         LinkRefusal::StartOver => (
             "This device couldn't finish joining.",
-            "Remove it in Devices, then run sudo infraternal up <address> --system --start-over.",
+            "To join it again as a new device, run sudo infraternal up <address> --system --start-over.",
         ),
         LinkRefusal::ForeignAgentFolder => (FOREIGN_AGENT_TEXT, MANUAL_STEPS_NEXT),
         #[cfg(target_os = "linux")]
@@ -3142,7 +3142,7 @@ fn named_failure(failure: Failure, server: &str) -> Option<String> {
 fn named_next(failure: Failure, server: &str) -> Option<String> {
     match failure {
         Failure::Link(crate::up_link::LinkRefusal::StartOver) => Some(format!(
-            "Remove it in Devices, then run sudo infraternal up {}{SYSTEM_MODE_FLAG} --start-over.",
+            "To join it again as a new device, run sudo infraternal up {}{SYSTEM_MODE_FLAG} --start-over.",
             command_address(server)?
         )),
         #[cfg(target_os = "linux")]
