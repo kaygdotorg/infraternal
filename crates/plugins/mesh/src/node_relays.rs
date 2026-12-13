@@ -4,7 +4,9 @@
 //! briefly and never across an `.await`. Two independent parts:
 //!
 //! - **The relay role** ([`RelayManager::set_list`] with a `serve` part, D402 Q3/Q4): a QUIC
-//!   relay on the given UDP port with the relay leaf the coordinator handed over. Admission
+//!   relay on the given UDP port with the relay leaf the coordinator handed over. A node the
+//!   unprivileged server started runs it on the socket the server handed it
+//!   ([`set_relay_socket`], D436, #892) and never binds the port itself. Admission
 //!   is "a host leaf from the deployment CA, not revoked"; every new list re-checks live
 //!   connections, and each connection also ends when its leaf expires (`relay::Relay`). A
 //!   renewed leaf is swapped in for new handshakes without a restart. The key stays in
@@ -109,6 +111,92 @@ static CREDENTIALS: OnceLock<CredentialSource> = OnceLock::new();
 /// infraternal agent does this at start). A node without it serves the relay role at most.
 pub fn set_credentials(source: CredentialSource) {
     let _ = CREDENTIALS.set(source);
+}
+
+/// The relay's UDP socket the server handed this process (`agent --relay-fd`, D436, #892
+/// plan r8), kept as the master copy for the process's whole life. It is close-on-exec and
+/// never given to a relay itself: each relay role runs on a fresh clone of it.
+static HANDED_SOCKET: OnceLock<std::net::UdpSocket> = OnceLock::new();
+
+/// Keep `socket`, the relay's UDP socket the server handed this node, for every relay role
+/// this process runs (D436, #892 plan r8).
+///
+/// The unprivileged server's embedded infraternal agent cannot bind the relay's low port;
+/// the service manager binds it and the server passes a copy. Call this once at start. Each
+/// relay role then wraps a fresh `try_clone()`, so the socket outlives every role change and
+/// infraternal agent restart, and with no role the kernel simply drops what arrives. The
+/// socket must already be close-on-exec, as any duplicate the shim makes is.
+/// # Errors
+/// `InvalidInput` for a socket that is not a bound UDP socket, `AlreadyExists` when a socket
+/// was kept already.
+pub fn set_relay_socket(socket: std::os::fd::OwnedFd) -> io::Result<()> {
+    if socket2::SockRef::from(&socket).r#type()? != socket2::Type::DGRAM {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the relay socket from the server is not a UDP socket",
+        ));
+    }
+    let socket = std::net::UdpSocket::from(socket);
+    socket.local_addr()?;
+    HANDED_SOCKET
+        .set(socket)
+        .map_err(|_| io::ErrorKind::AlreadyExists.into())
+}
+
+/// The variable the server's unit sets when it is socket-activated, inherited by the embedded
+/// infraternal agent. It must stay equal to `infraternal_shim::listen_fds::ACTIVATED_ENV`.
+const SOCKET_ACTIVATED_ENV: &str = "INFRATERNAL_SOCKET_ACTIVATED";
+
+/// How the relay role gets its UDP socket (D436, #892 plan r8, r10).
+#[derive(Clone, Copy, Debug)]
+struct SocketSource {
+    /// A socket handed in for this manager only; `None` uses the process's
+    /// ([`set_relay_socket`]). Tests set it; production leaves it `None`.
+    handed: Option<&'static std::net::UdpSocket>,
+    /// Whether the process runs as root.
+    root: bool,
+    /// Whether the server is socket-activated ([`SOCKET_ACTIVATED_ENV`] is `1`).
+    activated: bool,
+}
+
+impl SocketSource {
+    /// This process's source, read once when the manager is made.
+    fn process() -> Self {
+        Self {
+            handed: None,
+            root: nix::unistd::Uid::effective().is_root(),
+            activated: std::env::var_os(SOCKET_ACTIVATED_ENV).is_some_and(|value| value == "1"),
+        }
+    }
+
+    /// Start a relay for `port`: on a clone of the handed socket when there is one, else on a
+    /// socket of its own, unless this node must not bind the port itself. A refusal says why,
+    /// with the OS error when there was one.
+    fn start(
+        self,
+        port: u16,
+        credentials: Credentials,
+        admission: Admission,
+    ) -> Result<Relay, (crate::relay_list::BindRefused, Option<io::Error>)> {
+        use crate::relay_list::{BindRefused, needs_socket_unit};
+        let refused = |error: io::Error| (BindRefused::from_kind(error.kind()), Some(error));
+        if let Some(handed) = self.handed.or_else(|| HANDED_SOCKET.get()) {
+            let bound = handed.local_addr().map_err(refused)?.port();
+            if port != 0 && bound != port {
+                // The socket unit names another port than the server's options: never bind
+                // the asked-for port instead.
+                return Err((BindRefused::SocketUnitMismatch, None));
+            }
+            let clone = handed.try_clone().map_err(refused)?;
+            return Relay::start_on(clone, credentials, Limits::default(), admission)
+                .map_err(refused);
+        }
+        if needs_socket_unit(port, self.root, self.activated) {
+            return Err((BindRefused::NeedsSocketUnit, None));
+        }
+        let listen = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port);
+        Relay::start(listen, credentials, Limits::default(), admission).map_err(refused)
+    }
 }
 
 /// Namespace proofs run unenrolled `agent --fd 3` nodes, which have no host leaf. A build
@@ -565,6 +653,8 @@ pub(super) struct RelayManager {
     /// Serializes `redirect` updates so rapid snapshots never install an older candidate list
     /// over a newer one (#580, P2-5).
     redirect_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Where the relay role gets its UDP socket (D436, #892).
+    socket: Mutex<SocketSource>,
     /// Waits for power and network events without a timer.
     network_watcher: Mutex<Option<tokio::task::AbortHandle>>,
     #[cfg(target_os = "linux")]
@@ -760,6 +850,7 @@ impl RelayManager {
             state: Arc::new(Mutex::new(state)),
             runtime: OnceLock::new(),
             redirect_lock: Arc::new(tokio::sync::Mutex::new(())),
+            socket: Mutex::new(SocketSource::process()),
             network_watcher: Mutex::new(None),
             #[cfg(target_os = "linux")]
             monitor: Mutex::default(),
@@ -1365,6 +1456,8 @@ impl RelayManager {
     fn set_role(&self, list: &RelayList, directory: Option<&std::path::Path>) -> SetListOutcome {
         let Some(serve) = &list.serve else {
             if let Some(role) = lock(&self.state).role.take() {
+                // Fence first, without waiting: a later role may share this socket (#892 r10).
+                role.relay.close_streams();
                 self.spawn(role.relay.close());
             }
             return SetListOutcome::unchanged();
@@ -1418,7 +1511,11 @@ impl RelayManager {
                 bind_refused: None,
             };
         }
+        // The order matters when the relay runs on a handed socket (D436, #892 r10): the old
+        // relay is fenced off the shared socket here, synchronously, before its close is
+        // spawned and before the new relay starts on another clone of the same socket.
         if let Some(old) = state.role.take() {
+            old.relay.close_streams();
             self.spawn(old.relay.close());
         }
         let Ok(credentials) = Credentials::from_pem(&serve.leaf, &serve.roots) else {
@@ -1452,8 +1549,8 @@ impl RelayManager {
             };
         };
         let _entered = runtime.enter();
-        let listen = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), serve.port);
-        match Relay::start(listen, credentials, Limits::default(), admission) {
+        let source = *lock(&self.socket);
+        match source.start(serve.port, credentials, admission) {
             Ok(relay) => {
                 let port = relay.local_addr().ok().map(|address| address.port());
                 tracing::info!(port = ?port, name = %serve.name, "relay: serving");
@@ -1480,19 +1577,19 @@ impl RelayManager {
                     bind_refused: None,
                 }
             }
-            Err(error) => {
+            Err((refused, error)) => {
                 // The relay is on by default, so a taken port is the likeliest way for it to be
-                // missing; say what happened and both ways out, not only the OS error. The
-                // cause also goes back in the reply, for the server's own journal.
-                let refused = crate::relay_list::BindRefused::from_kind(error.kind());
+                // missing; say what happened and the ways out, not only the OS error. Without
+                // its socket unit the way out is reinstalling, never root (D436). The cause
+                // also goes back in the reply, for the server's own journal.
+                let error = error.map_or_else(String::new, |error| error.to_string());
                 tracing::error!(
                     port = serve.port,
-                    %error,
-                    "relay: not serving: UDP port {} could not be bound ({}); start the \
-                     server with --relay-port <port> to use another port, or --no-relay to turn \
-                     the relay off",
+                    error = %error,
+                    "relay: not serving: UDP port {} could not be used ({}); {}",
                     serve.port,
-                    refused.reason()
+                    refused.reason(),
+                    refused.fix()
                 );
                 SetListOutcome {
                     bind_refused: Some(refused),
@@ -3544,6 +3641,151 @@ mod tests {
             Some(crate::relay_list::BindRefused::InUse)
         );
         assert!(lock(&manager.state).role.is_none());
+    }
+
+    /// A relay role for `port` with a fresh relay leaf, and a manager whose socket source is
+    /// `source` (#892): the pieces of the socket-unit tests below.
+    #[cfg(feature = "test-support")]
+    fn relay_role_fixture(port: u16, source: SocketSource) -> (Arc<RelayManager>, RelayList) {
+        use infraternal_plugin_relay::testing::{Authority, Purpose};
+
+        const NAME: &str = "relay.example.org";
+        let mut ca = Authority::new();
+        let (leaf, key) = ca.issue_pem(Purpose::Relay(NAME));
+        let owner = Arc::new(SharedOwner::new(Owner {
+            node: None,
+            path: None,
+            restore_failed: false,
+            applying: None,
+        }));
+        let manager = RelayManager::new(owner, &RelayList::default());
+        *lock(&manager.socket) = source;
+        let list = RelayList {
+            relays: Vec::new(),
+            serve: Some(crate::relay_list::ServeRelay {
+                websocket: false,
+                name: NAME.into(),
+                port,
+                leaf: format!("{leaf}{key}"),
+                roots: vec![ca.pem()],
+                revoked: Vec::new(),
+            }),
+        };
+        (manager, list)
+    }
+
+    /// Without the socket it was handed, a socket-activated node, or one without root on a low
+    /// port, leaves the relay off and says it needs its socket unit; it never binds the port
+    /// itself (#892 plan r10).
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn relay_role_no_socket_stays_off_when_it_must_not_bind() {
+        // A free high port, so a wrong bind would succeed and fail the test.
+        let free = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let activated = SocketSource {
+            handed: None,
+            root: false,
+            activated: true,
+        };
+        let (manager, list) = relay_role_fixture(free, activated);
+        let outcome = manager.set_role(&list, None);
+        assert_eq!(outcome.serving, None);
+        assert_eq!(
+            outcome.bind_refused,
+            Some(crate::relay_list::BindRefused::NeedsSocketUnit)
+        );
+        assert!(lock(&manager.state).role.is_none());
+        assert!(
+            std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, free)).is_ok(),
+            "the node did not bind the port"
+        );
+
+        let low_without_root = SocketSource {
+            handed: None,
+            root: false,
+            activated: false,
+        };
+        let (manager, list) = relay_role_fixture(443, low_without_root);
+        let outcome = manager.set_role(&list, None);
+        assert_eq!(
+            outcome.bind_refused,
+            Some(crate::relay_list::BindRefused::NeedsSocketUnit)
+        );
+        assert!(lock(&manager.state).role.is_none());
+    }
+
+    /// A node that was handed the relay's socket serves on it, reports its port, and keeps
+    /// serving on it after a role rebuild; the master copy stays open throughout (#892 r8).
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn relay_role_adopt_handed_socket_serves_on_it() {
+        let handed: &'static std::net::UdpSocket = Box::leak(Box::new(
+            std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap(),
+        ));
+        let port = handed.local_addr().unwrap().port();
+        let source = SocketSource {
+            handed: Some(handed),
+            root: false,
+            activated: true,
+        };
+        let (manager, mut list) = relay_role_fixture(port, source);
+        let outcome = manager.set_role(&list, None);
+        assert_eq!(outcome.serving, Some(port));
+        assert_eq!(outcome.bind_refused, None);
+
+        // A new name rebuilds the role on a fresh clone of the same socket.
+        list.serve.as_mut().unwrap().name = "relay-2.example.org".into();
+        let outcome = manager.set_role(&list, None);
+        assert_eq!(outcome.serving, Some(port));
+        assert_eq!(handed.local_addr().unwrap().port(), port);
+
+        // No role: the relay stops, the handed socket stays open for the next one.
+        list.serve = None;
+        manager.set_role(&list, None);
+        assert!(lock(&manager.state).role.is_none());
+        assert_eq!(handed.local_addr().unwrap().port(), port);
+    }
+
+    /// A handed socket on another port than the list asks for leaves the relay off with the
+    /// reinstall hint; the node never binds the asked-for port instead (#892 r8).
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn relay_role_adopt_refuses_a_socket_for_another_port() {
+        let handed: &'static std::net::UdpSocket = Box::leak(Box::new(
+            std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap(),
+        ));
+        let bound = handed.local_addr().unwrap().port();
+        let other = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        assert_ne!(bound, other);
+        let source = SocketSource {
+            handed: Some(handed),
+            root: true,
+            activated: false,
+        };
+        let (manager, list) = relay_role_fixture(other, source);
+        let outcome = manager.set_role(&list, None);
+        assert_eq!(outcome.serving, None);
+        assert_eq!(
+            outcome.bind_refused,
+            Some(crate::relay_list::BindRefused::SocketUnitMismatch)
+        );
+        assert!(
+            crate::relay_list::BindRefused::SocketUnitMismatch
+                .fix()
+                .contains("server init --system")
+        );
+        assert!(
+            std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, other)).is_ok(),
+            "the node did not bind the asked-for port"
+        );
     }
 
     /// Updating only the CA roots changes which host leaves the live relay accepts.

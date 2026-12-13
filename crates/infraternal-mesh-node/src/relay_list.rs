@@ -143,6 +143,15 @@ pub enum BindRefused {
     NotAllowed,
     /// Any other refusal.
     Other,
+    /// The node was not handed the relay's socket and must not bind the port itself: it runs
+    /// socket-activated, or without root on a port below 1024 (D436, #892 plan r10). The
+    /// system install's `infraternal-server-relay-udp.socket` unit is missing or could not
+    /// take the port, so reinstalling is the fix.
+    NeedsSocketUnit,
+    /// The socket the node was handed is bound to another port than the relay list asks for:
+    /// the socket unit and the server's `--relay-port` disagree (#892 plan r8). Reinstalling
+    /// writes the unit for the current options.
+    SocketUnitMismatch,
 }
 
 impl BindRefused {
@@ -163,8 +172,39 @@ impl BindRefused {
             Self::InUse => "another program already uses it",
             Self::NotAllowed => "this account may not bind it",
             Self::Other => "the system refused it",
+            Self::NeedsSocketUnit => "the relay needs its socket unit, and this server has none",
+            Self::SocketUnitMismatch => "the relay's socket unit is for another port",
         }
     }
+
+    /// What the operator can do about it, for log lines. A socket-unit problem is fixed by
+    /// reinstalling, never by root; a bind problem by another port or no relay.
+    #[must_use]
+    pub const fn fix(self) -> &'static str {
+        match self {
+            Self::InUse | Self::NotAllowed | Self::Other => {
+                "start the server with --relay-port <port> to use another port, or --no-relay to \
+                 turn the relay off"
+            }
+            Self::NeedsSocketUnit | Self::SocketUnitMismatch => {
+                "reinstall with `sudo infraternal server init --system`, or start the server with \
+                 --no-relay to turn the relay off"
+            }
+        }
+    }
+}
+
+/// Whether a node that was handed no relay socket must leave the relay off instead of binding
+/// `port` itself (D436, #892 plan r10 R10-2).
+///
+/// It must when the server is socket-activated (`activated`, from
+/// `INFRATERNAL_SOCKET_ACTIVATED=1`, which the embedded infraternal agent inherits), because
+/// the socket unit then owns the port. It must also when it runs without root (`root` false)
+/// and `port` is below 1024, which only a socket unit could give it. Port 0 (any free port,
+/// used by tests) and a high port on a development or test run still bind as before.
+#[must_use]
+pub fn needs_socket_unit(port: u16, root: bool, activated: bool) -> bool {
+    activated || (!root && (1..1024).contains(&port))
 }
 
 /// Whether `name` is a plain DNS host name: 1–253 bytes of lowercase letters, digits, dots

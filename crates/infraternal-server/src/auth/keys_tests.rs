@@ -1201,6 +1201,7 @@ async fn bearer_key_review_binds_actor_and_target_and_revocation_closes_authorit
             }),
             behind_proxy: false,
             trusted_proxies: Vec::new(),
+            inherited: crate::InheritedListeners::default(),
         },
         EmbeddedAgent::from_test_socket(agent),
     )

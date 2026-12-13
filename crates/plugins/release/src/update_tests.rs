@@ -386,3 +386,23 @@ async fn low_disk_space_prunes_older_releases_before_failing() {
     assert!(!updates.join("releases/edge-20261101T000000Z").exists());
     assert!(scratch.0.join("releases/edge-20261106T000000Z").is_dir());
 }
+
+/// The unprivileged system server never needs root to update: it needs root's release
+/// helper to be set up, and it keeps the platform and release-build rules (D436, #892).
+#[test]
+fn helper_availability_needs_a_ready_helper_not_root() {
+    let ready = Installer::Helper { ready: true };
+    let missing = Installer::Helper { ready: false };
+    if server_image().is_none() {
+        assert_eq!(availability_with(true, ready), Err(OFF_PLATFORM));
+        return;
+    }
+    assert_eq!(availability_with(true, ready), Ok(SERVER_IMAGE));
+    assert_eq!(availability_with(true, missing), Err(OFF_NO_HELPER));
+    assert_eq!(availability_with(false, ready), Err(OFF_DEVELOPMENT));
+    // The old rule is unchanged for a server that installs its own releases.
+    assert_eq!(
+        availability_with(true, Installer::Itself),
+        availability(true)
+    );
+}

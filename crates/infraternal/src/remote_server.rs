@@ -82,22 +82,33 @@ pub(crate) async fn serve(
         // a leaf this server keeps (D402 Q4, D416, D436). It is on unless `--no-relay`.
         #[cfg(feature = "plugin-mesh")]
         if let Some(port) = options.relay_port_in_effect() {
-            // The relay is a role of this host's mesh node, and the mesh node needs root to
-            // own the mesh interface and its routes. A rootless server never joins its host
-            // to the mesh, so it cannot run the relay: say so once, instead of a silent gap.
+            // The relay runs in the embedded infraternal agent, which a server without root
+            // runs without root too (D436). It cannot bind the relay's low UDP port itself;
+            // the system install hands it a socket unit instead (#892 plan r8). Root is never
+            // the answer, so the warning names the install command, said once instead of a
+            // silent gap. It is said only when that gap is real: no relay socket was passed,
+            // and the infraternal agent will not bind the port itself (socket-activated, or a
+            // port below 1024; plan r10). A development run on a high port binds as before.
             #[cfg(unix)]
-            if !nix::unistd::Uid::effective().is_root() {
+            if !nix::unistd::Uid::effective().is_root()
+                && !config.inherited.has_relay_socket()
+                && infraternal_plugin_mesh::relay_list::needs_socket_unit(
+                    port,
+                    false,
+                    config.inherited.activated(),
+                )
+            {
                 tracing::warn!(
                     port,
-                    "relay: not running: the relay runs in this host's mesh node, which needs \
-                     the server to run as root to own the mesh interface and routes; this \
-                     server runs without root, so other hosts get no relay from it. Run the \
-                     server as root, or pass --no-relay to say it should have none"
+                    "relay: not running: the relay needs its socket unit to use UDP port {port} \
+                     without root, and this server has none, so other devices get no relay \
+                     from it. Reinstall with `sudo infraternal server init --system`, or pass \
+                     --no-relay to say it should have none"
                 );
             }
             infraternal_server::relay_role::enable(port);
         }
-        infraternal_server::ca_memory::initialize_private_key_memory()?;
+        infraternal_server::ca_memory::initialize_private_key_memory_for(&config.data_dir)?;
         // Detach private stdin before cold_start can return an error or perform
         // any configuration I/O; install only after retained trust is available.
         let inherited = infraternal_server::ca_handoff::receive_stdin();

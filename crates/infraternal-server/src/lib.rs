@@ -65,6 +65,9 @@ mod release_latest;
 /// Binds release storage to the server database during the D379 port.
 #[cfg(feature = "release")]
 mod release_store;
+/// The server's side of root's roll back of the unprivileged system server (D436, #892).
+#[cfg(feature = "release")]
+pub mod root_rollback;
 mod terminal_queries;
 /// When someone last typed or attached, for the update quiet window (#211 S4).
 mod update_activity;
@@ -134,6 +137,8 @@ pub mod identity_key;
 /// Server-scheduled host identity key rotation (#285).
 #[cfg(feature = "remote")]
 mod identity_rotation;
+/// Listening sockets passed in by the service manager, used before any bind (D436, #892).
+mod inherited_listeners;
 #[cfg(all(test, feature = "mesh"))]
 mod mesh_api_tests;
 pub mod plugins;
@@ -226,6 +231,8 @@ mod server_host;
 mod server_leaf;
 mod server_tls;
 mod stream_close;
+/// Whether this server runs as the unprivileged system service (D436, #892).
+pub mod system_scope;
 /// Closes local terminal rows a fresh shim census no longer lists, on the D379 writer (#562).
 mod terminal_census;
 /// Records a session its device reported ended and sends "command finished" (#893, #770).
@@ -246,9 +253,30 @@ mod terminal_session_record;
 /// Names the certificate, key or CA file that refused TLS startup, and the rule it broke (#595).
 mod tls_problem;
 mod web_assets;
+/// The web-forward bench's two ways of serving the web build (`examples/web_forward_bench.rs`, D436, #892). Not an
+/// API: it exists so the bench measures exactly what the server runs.
+#[cfg(feature = "web-forward")]
+#[doc(hidden)]
+pub mod web_bench {
+    use std::path::PathBuf;
+
+    /// The service the server uses when it reads the web build in `root` itself.
+    pub fn in_process(root: PathBuf) -> axum::Router {
+        crate::web_assets::router(root)
+    }
+
+    /// The service the server uses when `--web-root` names the app file server's `socket`.
+    pub fn forwarded(socket: PathBuf) -> axum::Router {
+        crate::web_assets::fallback(socket)
+    }
+}
+/// The app file server, `infraternal __web-files`: serves root's web builds as its own account (D436, #892).
+#[cfg(all(feature = "release", target_os = "linux"))]
+pub mod web_files;
 mod websocket;
 mod websocket_transport;
 
+pub use inherited_listeners::InheritedListeners;
 #[cfg(feature = "remote")]
 pub use remote_runtime::RemoteService;
 #[cfg(feature = "remote")]
@@ -259,7 +287,7 @@ pub use runtime::{
 };
 #[cfg(feature = "remote")]
 pub use runtime::{serve_with_enrollment, serve_with_remote};
-pub use tls_problem::{TlsFault, TlsPart, TlsProblem};
+pub use tls_problem::{PRIVATE_FILE_LIMIT, TlsFault, TlsPart, TlsProblem, check_pem_pair};
 
 #[cfg(feature = "ssh")]
 pub mod bootstrap_api;

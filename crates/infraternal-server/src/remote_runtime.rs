@@ -1186,6 +1186,70 @@ async fn reserve_transports(
     Err(io::ErrorKind::AddrInUse.into())
 }
 
+/// Serve the remote listener on the TCP and UDP sockets the service manager
+/// passed (D436) instead of binding them. Both were already checked against
+/// the configured address, so there is nothing to reserve or retry.
+fn adopt_transports(
+    inherited: crate::inherited_listeners::InheritedRemote,
+    config: &quinn::ServerConfig,
+) -> io::Result<(
+    quinn::Endpoint,
+    TcpListener,
+    Arc<infraternal_plugin_remote::remote_bindings::Bindings>,
+)> {
+    use quinn::Runtime as _;
+    // Tokio's `from_std` needs a non-blocking socket; the service manager
+    // passes blocking ones.
+    inherited.tcp.set_nonblocking(true)?;
+    inherited.udp.set_nonblocking(true)?;
+    let tcp = TcpListener::from_std(inherited.tcp)?;
+    let bindings = infraternal_plugin_remote::remote_bindings::Bindings::new(
+        quinn::TokioRuntime.wrap_udp_socket(inherited.udp)?,
+    );
+    let endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        Some(config.clone()),
+        bindings.clone(),
+        Arc::new(quinn::TokioRuntime),
+    )?;
+    Ok((endpoint, tcp, bindings))
+}
+
+/// The lowest port a process without root may bind. Ports below it need root
+/// (or a capability the hardened server unit does not grant).
+const FIRST_UNPRIVILEGED_PORT: u16 = 1024;
+
+/// Check that this process may lease the remote listener's `port` on a mesh
+/// address. `root` is whether the process runs as root; it is a parameter so
+/// tests can check both cases without being root.
+///
+/// The service manager binds the primary remote socket for the unprivileged
+/// server (D436), so a port below 1024 works there. A lease is a fresh bind
+/// of the same port on another address at run time, which only root can do
+/// below 1024. Refusing it up front gives a clear reason in the log instead
+/// of a bare "permission denied" later. The default port, 7443, is fine.
+///
+/// # Errors
+/// `PermissionDenied` when `root` is false and `port` is below 1024.
+fn lease_port_allowed(port: u16, root: bool) -> io::Result<()> {
+    if root || port >= FIRST_UNPRIVILEGED_PORT {
+        return Ok(());
+    }
+    tracing::warn!(
+        port,
+        "cannot listen on a mesh address: the remote listener port is below 1024, which \
+         the unprivileged server cannot bind; set --remote-listen to port 1024 or above \
+         (the default is 7443)"
+    );
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "remote listener port {port} is below {FIRST_UNPRIVILEGED_PORT}; \
+             an unprivileged server cannot bind it on a mesh address"
+        ),
+    ))
+}
+
 /// A leased mesh destination: its UDP socket joins the shared endpoint and its
 /// TCP fallback listener is its own. Dropping it releases both.
 pub(crate) struct LeasedListener {
@@ -1208,6 +1272,7 @@ impl LeasedListener {
     ) -> io::Result<Self> {
         use quinn::Runtime as _;
         let address = SocketAddr::new(address, factory.address.port());
+        lease_port_allowed(address.port(), nix::unistd::geteuid().is_root())?;
         let tcp = TcpListener::bind(address).await?;
         let socket = quinn::TokioRuntime.wrap_udp_socket(std::net::UdpSocket::bind(address)?)?;
         let binding = factory.bindings.lease(socket)?;
@@ -1340,6 +1405,10 @@ impl RemoteListeners {
     }
 
     /// Start the remote listeners on `address` with this identity and its trust roots.
+    ///
+    /// Only tests bind their own listeners this way; the server goes through
+    /// [`Self::start_adopted`], which also takes socket-activated ones (D436, #892).
+    #[cfg(test)]
     pub(crate) async fn start(
         address: SocketAddr,
         identity: &Identity,
@@ -1347,11 +1416,28 @@ impl RemoteListeners {
         store: EnrollmentStore,
         hosts: RemoteHosts,
     ) -> io::Result<Self> {
-        Self::start_configured(address, identity, roots, store, hosts, None).await
+        Self::start_adopted(address, identity, roots, store, hosts, None).await
+    }
+
+    /// Start the remote listeners like [`Self::start`], on the service
+    /// manager's sockets for `address` when `inherited` holds them (D436),
+    /// otherwise on a fresh bind of `address`. First-run bootstrap uses it
+    /// to start on the sockets it was handed at startup.
+    pub(crate) async fn start_adopted(
+        address: SocketAddr,
+        identity: &Identity,
+        roots: &[X509],
+        store: EnrollmentStore,
+        hosts: RemoteHosts,
+        inherited: Option<crate::inherited_listeners::InheritedRemote>,
+    ) -> io::Result<Self> {
+        Self::start_configured(address, identity, roots, store, hosts, None, inherited).await
     }
 
     /// Start normal mTLS admission with the separate expired-certificate recovery ALPN.
     /// The recovery service never receives a host-admitted control channel.
+    /// `inherited` holds the service manager's sockets for `address` (D436);
+    /// `None` binds `address` instead.
     /// # Errors
     /// Refuses invalid TLS identity, trust or listener configuration.
     pub(crate) async fn start_with_recovery(
@@ -1362,6 +1448,7 @@ impl RemoteListeners {
         hosts: RemoteHosts,
         source: Arc<dyn crate::ca::CaKeySource>,
         clock: Arc<crate::clock_health::ClockHealth>,
+        inherited: Option<crate::inherited_listeners::InheritedRemote>,
     ) -> io::Result<Self> {
         let recovery = Arc::new(crate::remote_recovery::Service::new(
             store.clone(),
@@ -1369,10 +1456,20 @@ impl RemoteListeners {
             clock,
             Arc::new(crate::remote_recovery::Limiter::default()),
         ));
-        Self::start_configured(address, identity, roots, store, hosts, Some(recovery)).await
+        Self::start_configured(
+            address,
+            identity,
+            roots,
+            store,
+            hosts,
+            Some(recovery),
+            inherited,
+        )
+        .await
     }
 
-    /// Start the listener with or without the recovery service.
+    /// Start the listener with or without the recovery service, on the
+    /// service manager's sockets when `inherited` holds them.
     async fn start_configured(
         address: SocketAddr,
         identity: &Identity,
@@ -1380,6 +1477,7 @@ impl RemoteListeners {
         store: EnrollmentStore,
         hosts: RemoteHosts,
         recovery: Option<Arc<crate::remote_recovery::Service>>,
+        inherited: Option<crate::inherited_listeners::InheritedRemote>,
     ) -> io::Result<Self> {
         let limits = crate::remote_accept::Limits::new();
         let (listener, tls) = Self::start_with_limits(
@@ -1390,6 +1488,7 @@ impl RemoteListeners {
             hosts.clone(),
             limits.clone(),
             recovery.clone(),
+            inherited,
         )
         .await?;
         let factory = ListenerFactory {
@@ -1405,7 +1504,8 @@ impl RemoteListeners {
         Ok(listener)
     }
 
-    /// Start the listeners with explicit admission limits.
+    /// Start the listeners with explicit admission limits. `inherited` holds
+    /// the service manager's sockets for `address` (D436); `None` binds it.
     async fn start_with_limits(
         address: SocketAddr,
         identity: &Identity,
@@ -1414,17 +1514,17 @@ impl RemoteListeners {
         hosts: RemoteHosts,
         limits: Arc<crate::remote_accept::Limits>,
         recovery: Option<Arc<crate::remote_recovery::Service>>,
+        inherited: Option<crate::inherited_listeners::InheritedRemote>,
     ) -> io::Result<(Self, Arc<ServerTls>)> {
         #[cfg(test)]
         let diagnostic_hosts = hosts.clone();
         #[cfg(test)]
         let diagnostic_devices = limits.devices.clone();
-        let (endpoint, tcp, bindings) = reserve_transports(
-            address,
-            &remote_quic::server_config(identity, roots)?,
-            |_| Ok(()),
-        )
-        .await?;
+        let quic = remote_quic::server_config(identity, roots)?;
+        let (endpoint, tcp, bindings) = match inherited {
+            Some(inherited) => adopt_transports(inherited, &quic)?,
+            None => reserve_transports(address, &quic, |_| Ok(())).await?,
+        };
         let tls = Arc::new(ServerTls::new(tcp_acceptor(
             identity,
             roots,

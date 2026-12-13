@@ -52,7 +52,7 @@ pub use infraternal_plugin_relay::stream::{
 #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
 pub use relays::{
     CredentialSource as RelayCredentialSource, HostLeaf as RelayHostLeaf,
-    set_credentials as set_relay_credentials,
+    set_credentials as set_relay_credentials, set_relay_socket,
 };
 
 /// Read disposable proof credentials, with the proof's public WebSocket opener.

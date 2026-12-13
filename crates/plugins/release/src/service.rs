@@ -207,7 +207,20 @@ pub struct ReleaseService {
     writer_admission: Arc<Semaphore>,
     /// Applies a staged release and undoes the last update (S4); refuses until S4 is built in.
     applier: Arc<dyn UpdateApplier>,
+    /// Whether rolling back and changing the channel are root's alone, from the server's shell
+    /// (D436, #892, owner question 3 default): true for the unprivileged system server.
+    root_cli_only: bool,
 }
+
+/// The refusal of a channel change through the web or the API when only root may make it
+/// ([`ReleaseService::with_root_cli_only`]). It names the command that works.
+pub const CHANNEL_ROOT_CLI: &str = "On this server only root changes the release channel: run \
+     `sudo infraternal server channel <stable|edge>` on the server.";
+
+/// The refusal of a roll back through any surface but root's shell when only root may make it
+/// ([`ReleaseService::with_root_cli_only`]). It names the command that works.
+pub const ROLLBACK_ROOT_CLI: &str = "On this server only root rolls back an update: run \
+     `sudo infraternal server update rollback` on the server.";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChannelSet {
@@ -282,7 +295,29 @@ impl ReleaseService {
             lookup,
             writer_admission: Arc::new(Semaphore::new(1)),
             applier: Arc::new(Unavailable),
+            root_cli_only: false,
         }
+    }
+
+    /// Make rolling back and changing the release channel root's alone (D436, #892).
+    ///
+    /// The server sets this when it runs as the unprivileged system server. Then a channel
+    /// change through the web or the API refuses with [`CHANNEL_ROOT_CLI`], and every roll
+    /// back refuses with [`ROLLBACK_ROOT_CLI`]: a compromised server must not move itself to
+    /// an older, vulnerable release or another channel. Root changes the channel through the
+    /// control socket, where the server checks the peer is uid 0, and rolls back with
+    /// `sudo infraternal server update rollback`. Automatic undo during a trial is unaffected.
+    #[must_use]
+    pub fn with_root_cli_only(mut self, root_cli_only: bool) -> Self {
+        self.root_cli_only = root_cli_only;
+        self
+    }
+
+    /// Whether rolling back and changing the channel are root's alone (see
+    /// [`ReleaseService::with_root_cli_only`]).
+    #[must_use]
+    pub fn root_cli_only(&self) -> bool {
+        self.root_cli_only
     }
     /// Plug in the apply step (S4). Without it apply and rollback refuse with a plain reason.
     #[must_use]
@@ -346,6 +381,11 @@ impl ReleaseService {
             }
         }
         if action == CHANNEL_SET.id {
+            // A caller with a host is the web or the API. Root's own change comes through the
+            // control socket without a host, after the socket checked the peer is uid 0.
+            if host.is_some() && self.root_cli_only {
+                return Err(CHANNEL_ROOT_CLI);
+            }
             let setting = parse_channel_set(input).map_err(|_| "invalid input")?;
             check_channel_switch(&setting.channel, setting.confirmed)?;
             // BEGIN IMMEDIATE may wait on another writer for SQLite's busy timeout.
@@ -507,6 +547,10 @@ impl ReleaseService {
             return self.update_settings(input, admission.as_ref()).await;
         }
         if action == UPDATE_ROLLBACK.id {
+            // Refused inside the admitted call, so the refusal is audited like any other.
+            if self.root_cli_only {
+                return Err(ROLLBACK_ROOT_CLI);
+            }
             let review: RollbackReview =
                 serde_json::from_slice(input).map_err(|_| "invalid input")?;
             self.confirm_rollback(&review, admission.surface())?;

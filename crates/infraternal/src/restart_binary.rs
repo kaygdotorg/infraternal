@@ -1,4 +1,8 @@
 //! Admits signed immutable replacement bytes and separates root-only CA transfer from self reload [217,224,226], #157.
+//!
+//! The one exception to "root-only" is the unprivileged system-scope server (D436, #892): it
+//! may hand its CA to root-protected images inside root's release folder, and its reload
+//! follows root's `releases/current` link ([`warm_allowed`], [`current_release`]).
 
 use std::os::fd::AsRawFd;
 use std::{
@@ -58,7 +62,14 @@ impl Opened {
                 Path::new("/"),
                 RUNNING_IMAGE_LIMIT,
             )?;
-            let warm = nix::unistd::Uid::effective().is_root()
+            // An unprivileged server may give the CA back to its own running code only when
+            // that code is a root-protected release (D436): its account cannot have changed
+            // the inode it runs.
+            let running = file.metadata()?;
+            let protected = running.uid() == 0 && running.mode() & 0o022 == 0;
+            let euid = nix::unistd::Uid::effective().as_raw();
+            let allowed = euid == 0 || warm_allowed(euid, protected, &path, &system_releases());
+            let warm = allowed
                 && infraternal_server::ca_handoff_binary::capable(&image.file).unwrap_or(false);
             Ok(Self { image, path, warm })
         }
@@ -199,8 +210,7 @@ impl Opened {
         )?;
         verify(&image.file, &path)?;
         image.probe()?;
-        let warm = owner == 0
-            && root_protected
+        let warm = warm_allowed(owner, root_protected, &path, &system_releases())
             && infraternal_server::ca_handoff_binary::capable(&image.file).unwrap_or(false);
         Ok(Self { image, path, warm })
     }
@@ -211,6 +221,75 @@ impl std::ops::Deref for Opened {
     fn deref(&self) -> &Self::Target {
         &self.image
     }
+}
+
+/// The root-owned folder of installed releases in the Linux system scope (D436, #892):
+/// one `<v>/` folder per version and the `current` link, all root's and mode 0755, beside
+/// the server's own data folder (`/var/lib/infraternal/server`).
+pub(crate) fn system_releases() -> PathBuf {
+    Path::new(crate::install_paths::LINUX_SYSTEM_BASE).join("releases")
+}
+
+/// Whether a server running as `euid` may hand its unlocked CA to the admitted image at
+/// `path` in a warm restart (D217, D436, #892). `root_protected` says that the image and
+/// every folder above it belong to root and only root can write them.
+///
+/// Root may, for any root-protected image. An unprivileged server, the D436 system scope that
+/// runs as its own account, may only for a root-protected image inside `releases` (see
+/// [`system_releases`]): its account can neither change such an image nor put one there, so
+/// the CA reaches only code that root installed. Anywhere else it starts the image cold.
+pub(crate) fn warm_allowed(euid: u32, root_protected: bool, path: &Path, releases: &Path) -> bool {
+    let inside = path.starts_with(releases)
+        && !path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir));
+    root_protected && (euid == 0 || inside)
+}
+
+/// Whether a server running as `euid` with its data in `data` is the unprivileged system
+/// scope (D436): the system data folder, but not root. Its reload target is then the
+/// release root's `current` link ([`current_release`]), not the path it was started from.
+///
+/// It is the server crate's own rule ([`infraternal_server::system_scope`]), so the
+/// server's start-up and this restart code can never disagree on the scope (#892).
+pub(crate) fn unprivileged_system_scope(euid: u32, data: &Path) -> bool {
+    infraternal_server::system_scope::unprivileged_system(euid, data)
+}
+
+/// The image that `releases/current` names: `releases/<v>/infraternal` (D436, #892).
+///
+/// Root moves `current` when it installs or rolls back a release, so a reload (SIGHUP) of
+/// the unprivileged server follows it here. `owner` is the account that must own `releases`,
+/// the link and `<v>`: root (0) in production, the test's own account in tests. Neither
+/// `releases` nor `<v>` may be writable by group or others, and the link must name one plain
+/// folder beside it, never a path. The image itself is checked when it is opened.
+///
+/// # Errors
+/// `PermissionDenied` for a wrong owner, a writable folder or a `current` that is not a
+/// link; `InvalidData` for a link that names anything but one folder name; the kernel's
+/// error when something is missing.
+pub(crate) fn current_release(releases: &Path, owner: u32) -> io::Result<PathBuf> {
+    let protected_folder = |path: &Path| -> io::Result<()> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if !metadata.is_dir() || metadata.uid() != owner || metadata.mode() & 0o022 != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    };
+    protected_folder(releases)?;
+    let link = releases.join("current");
+    let metadata = std::fs::symlink_metadata(&link)?;
+    if !metadata.file_type().is_symlink() || metadata.uid() != owner {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let target = std::fs::read_link(&link)?;
+    let mut parts = target.components();
+    let (Some(Component::Normal(version)), None) = (parts.next(), parts.next()) else {
+        return Err(io::ErrorKind::InvalidData.into());
+    };
+    let folder = releases.join(version);
+    protected_folder(&folder)?;
+    Ok(folder.join(artifact_name()))
 }
 
 /// Authenticate metadata and the sealed execution descriptor, never reopen the candidate.
@@ -354,6 +433,11 @@ pub(crate) fn test_opens() -> usize {
 #[cfg(test)]
 #[path = "restart_signature_audit_tests.rs"]
 mod audit_tests;
+
+/// The unprivileged system scope's warm restart rules and `releases/current` (D436, #892).
+#[cfg(test)]
+#[path = "restart_unpriv_tests.rs"]
+mod unpriv_tests;
 
 /// Proves admission accepts exactly what the release signer Worker signs (#211 S1).
 #[cfg(test)]

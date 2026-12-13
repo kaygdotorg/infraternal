@@ -38,9 +38,17 @@ pub mod applier;
 /// World-executable CLI copy and `/usr/local/bin/infraternal` link that follow server updates (#211).
 #[cfg(feature = "server")]
 pub mod cli_link;
+/// The unprivileged server's requests to the root release helper, and its reads of root's
+/// release folder (D436, #892).
+#[cfg(feature = "server")]
+pub mod helper;
 /// The bounded update history shown in the Updates row (#211 S5).
 #[cfg(feature = "server")]
 pub mod history;
+/// Root's `installed.json` record and the request and result files the server and the
+/// root release helper trade (D436, #892).
+#[cfg(feature = "server")]
+pub mod installed;
 /// The web app build a release carries, and the rule that a release image serves it (#211 S6).
 #[cfg(feature = "server")]
 pub mod web;

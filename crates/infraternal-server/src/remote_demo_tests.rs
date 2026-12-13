@@ -555,6 +555,7 @@ async fn fixture_at_with_options(
         } else {
             vec![]
         },
+        inherited: crate::InheritedListeners::default(),
     };
     let http_tls = axum_server::tls_openssl::OpenSSLConfig::from_der(
         &identity.certificate.to_der().unwrap(),

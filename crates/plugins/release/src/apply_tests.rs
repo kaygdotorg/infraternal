@@ -1192,3 +1192,236 @@ fn there_is_nothing_to_roll_back_to_without_a_kept_release() {
     std::fs::remove_file(data.updates().join("previous").join(FROM)).unwrap();
     assert_eq!(rollback_plan(&data.0, B, IMAGE), None);
 }
+
+/// This process's effective uid, standing in for root in root's release folder.
+fn me() -> u32 {
+    nix::unistd::geteuid().as_raw()
+}
+
+/// Root's release folder for these tests: `<data>/root-releases` (0755, this account's),
+/// recording `installed`, with an image for each of A and B. Returns the helper over it.
+fn root_releases(data: &Data, installed: &Installed) -> Helper {
+    use std::os::unix::fs::PermissionsExt;
+    let releases = data.0.join("root-releases");
+    std::fs::DirBuilder::new()
+        .mode(0o755)
+        .create(&releases)
+        .unwrap();
+    for (version, bytes) in [(A, b"image-a".as_slice()), (B, b"image-b".as_slice())] {
+        let folder = releases.join(version);
+        std::fs::DirBuilder::new()
+            .mode(0o755)
+            .create(&folder)
+            .unwrap();
+        std::fs::write(folder.join(IMAGE), bytes).unwrap();
+        std::fs::set_permissions(folder.join(IMAGE), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    let folder = File::open(&releases).unwrap();
+    crate::installed::write_json(&folder, crate::installed::INSTALLED_FILE, installed).unwrap();
+    Helper::new(releases, data.updates(), me())
+}
+
+/// Root's record with `current`, `previous` and `trial`, on the edge channel.
+fn record_of(current: &str, previous: Option<&str>, trial: Option<&str>) -> Installed {
+    Installed {
+        current: current.to_owned(),
+        previous: previous.map(str::to_owned),
+        trial: trial.map(str::to_owned),
+        channel: "edge".to_owned(),
+    }
+}
+
+/// A stand-in for root's release helper: once the next request lands in `updates/`, it
+/// removes it, applies `change` to root's record and answers `outcome`, as the real
+/// helper does in that order. The watch is set before this returns, so a request that
+/// lands at once is still seen; the thread waits on inotify, never on a clock.
+#[cfg(target_os = "linux")]
+fn answer_next_request(
+    helper: &Helper,
+    updates: PathBuf,
+    outcome: crate::installed::Verdict,
+    change: impl FnOnce(&mut Installed) + Send + 'static,
+) -> std::thread::JoinHandle<crate::installed::Request> {
+    use crate::installed::{
+        Answer, INSTALLED_FILE, REQUEST_FILE, RESULT_FILE, Request, read_installed, write_json,
+    };
+    use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
+    let inotify = Inotify::init(InitFlags::IN_CLOEXEC).unwrap();
+    inotify
+        .add_watch(updates.as_path(), AddWatchFlags::IN_MOVED_TO)
+        .unwrap();
+    let releases = helper.releases().to_owned();
+    let owner = helper.owner();
+    std::thread::spawn(move || {
+        let path = updates.join(REQUEST_FILE);
+        while !path.exists() {
+            // Blocks until the next rename into `updates/`.
+            inotify.read_events().unwrap();
+        }
+        let request = Request::parse(&std::fs::read(&path).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let folder = File::open(&releases).unwrap();
+        let mut installed = read_installed(&folder, owner).unwrap().unwrap();
+        change(&mut installed);
+        write_json(&folder, INSTALLED_FILE, &installed).unwrap();
+        let answer = Answer {
+            id: request.id.clone(),
+            outcome,
+            error: None,
+        };
+        write_json(&folder, RESULT_FILE, &answer).unwrap();
+        request
+    })
+}
+
+/// A trial root records is an orphan only when no switch here is trying it and it is not
+/// the release that runs (plan r4 G6).
+#[test]
+fn orphan_trial_is_a_trial_no_switch_here_is_trying() {
+    let data = Data::new();
+    let trial = record_of(A, None, Some(B));
+    assert_eq!(orphan_trial(&data.0, A, &trial), Some(B.to_owned()));
+    // B itself on trial is never its own orphan.
+    assert_eq!(orphan_trial(&data.0, B, &trial), None);
+    // No trial, nothing to drop.
+    assert_eq!(orphan_trial(&data.0, A, &record_of(A, None, None)), None);
+    // A switch under way owns the trial.
+    data.mark(Phase::Switching);
+    assert_eq!(orphan_trial(&data.0, A, &trial), None);
+}
+
+/// After a crash left root's trial behind, the reconcile asks root's helper to abort it
+/// and returns it; root's record then has no trial.
+#[cfg(target_os = "linux")]
+#[test]
+fn orphan_trial_reconcile_asks_the_helper_to_abort() {
+    let data = Data::new();
+    let helper = root_releases(&data, &record_of(A, None, Some(B)));
+    let fake = answer_next_request(
+        &helper,
+        data.updates(),
+        crate::installed::Verdict::Done,
+        |installed| installed.trial = None,
+    );
+    assert_eq!(
+        reconcile_orphan_trial(&data.0, A, &helper),
+        Ok(Some(B.to_owned()))
+    );
+    let request = fake.join().unwrap();
+    assert_eq!(request.op, Op::Abort);
+    assert_eq!(request.version, B);
+    assert_eq!(helper.installed().unwrap().unwrap().trial, None);
+}
+
+/// With a switch in flight the reconcile leaves root's trial alone and sends nothing:
+/// no request file appears.
+#[test]
+fn orphan_trial_left_alone_while_a_switch_is_in_flight() {
+    let data = Data::new();
+    let helper = root_releases(&data, &record_of(A, None, Some(B)));
+    data.mark(Phase::Switching);
+    assert_eq!(reconcile_orphan_trial(&data.0, A, &helper), Ok(None));
+    assert!(!data.updates().join("request").exists());
+}
+
+/// Plant what B keeps after a helper-installed switch from A: `previous/` with only the
+/// database copy and `from.json` naming A (plan r4 G6).
+fn kept_previous(data: &Data) {
+    let lock = Locked::open(&data.updates()).unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(data.updates().join("previous"))
+        .unwrap();
+    write_file(
+        &data.updates().join("previous").join(DATABASE),
+        b"database copy",
+    );
+    write_from(
+        &lock,
+        A,
+        Path::new("/var/lib/infraternal/releases/current/infraternal"),
+    )
+    .unwrap();
+}
+
+/// The server's half of root's roll back marks the switch back to root's image of A,
+/// and a cancel removes the mark again (plan r5 H3, r7 J1).
+#[test]
+fn root_rollback_marks_the_switch_back_to_roots_image() {
+    let data = Data::new();
+    let helper = root_releases(&data, &record_of(B, Some(A), None));
+    kept_previous(&data);
+    let own = "bb".repeat(32);
+    let prepared = begin_root_rollback(&data.0, IMAGE, B, &own, &helper).unwrap();
+    assert_eq!(prepared.to_version(), A);
+    let pending = read_pending(&data.updates()).unwrap();
+    assert_eq!(pending.phase, Phase::Rollback);
+    assert_eq!(pending.reason.as_deref(), Some(MANUAL));
+    assert_eq!(
+        (pending.from_version.as_str(), pending.to_version.as_str()),
+        (A, B)
+    );
+    assert_eq!(pending.from_sha256, apply_digest(b"image-a"));
+    assert_eq!(pending.to_sha256, own);
+    prepared.cancel().unwrap();
+    assert!(!in_flight(&data.0));
+    // Proceeding hands over root's image of A with the digest A is admitted by.
+    let undo = begin_root_rollback(&data.0, IMAGE, B, &own, &helper)
+        .unwrap()
+        .proceed();
+    assert_eq!(undo.image, helper.image(A, IMAGE));
+    assert_eq!(undo.sha256, apply_digest(b"image-a"));
+    assert!(
+        in_flight(&data.0),
+        "A finds the marker and restores its copy"
+    );
+}
+
+/// While another update operation holds the update lock, the roll back is refused at
+/// once instead of waiting under root's lock (plan r7 J2). A record that does not run
+/// the release, or names no `previous`, is refused too.
+#[test]
+fn root_rollback_refuses_a_busy_lock_and_a_foreign_record() {
+    let data = Data::new();
+    let helper = root_releases(&data, &record_of(B, Some(A), None));
+    kept_previous(&data);
+    let own = "bb".repeat(32);
+    let busy = Locked::open(&data.updates()).unwrap();
+    assert!(matches!(
+        begin_root_rollback(&data.0, IMAGE, B, &own, &helper),
+        Err("an update operation is in progress; retry")
+    ));
+    drop(busy);
+    assert!(begin_root_rollback(&data.0, IMAGE, A, &own, &helper).is_err());
+    let none = root_releases_again(&data, &record_of(B, None, None));
+    assert!(begin_root_rollback(&data.0, IMAGE, B, &own, &none).is_err());
+    assert!(!in_flight(&data.0));
+}
+
+/// Rewrite root's record in the folder [`root_releases`] made.
+fn root_releases_again(data: &Data, installed: &Installed) -> Helper {
+    let releases = data.0.join("root-releases");
+    let folder = File::open(&releases).unwrap();
+    crate::installed::write_json(&folder, crate::installed::INSTALLED_FILE, installed).unwrap();
+    Helper::new(releases, data.updates(), me())
+}
+
+/// On root's folder the undo image of a failed trial is root's `releases/<A>/<image>`,
+/// never `previous/` (plan r5 H8).
+#[test]
+fn root_trial_undo_runs_roots_image_of_a() {
+    let data = Data::new();
+    let helper = root_releases(&data, &record_of(A, None, Some(B)));
+    let trial = data.mark(Phase::Trial);
+    let undo = begin_rollback_in(
+        &data.0,
+        &trial,
+        IMAGE,
+        UNHEALTHY,
+        &Releases::Root(helper.clone()),
+    )
+    .unwrap();
+    assert_eq!(undo.image, helper.image(A, IMAGE));
+    assert_eq!(undo.sha256, trial.from_sha256);
+}

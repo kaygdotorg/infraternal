@@ -65,6 +65,7 @@ fn fixture() -> (Directory, RemoteStartup, ServerConfig) {
         }),
         behind_proxy: false,
         trusted_proxies: vec![],
+        inherited: crate::InheritedListeners::default(),
     };
     (directory, startup, config)
 }
@@ -237,4 +238,31 @@ fn a_standalone_listener_failure_is_explained() {
     let (other, _) = crate::remote_runtime::tests::server_material();
     write(&key, &other.key.private_key_to_pem_pkcs8().unwrap());
     assert!(explain(&certificate, &key).contains("do not match"));
+}
+
+/// The unprivileged system server keeps its CA in `<data>/ca`, never under a home folder
+/// (D436, #892); every other server keeps the XDG data rule.
+#[test]
+fn unpriv_startup_ca_dir_is_under_data() {
+    use std::ffi::OsString;
+    let data = Path::new("/var/lib/infraternal/server");
+    let xdg = || Some(OsString::from("/x/data"));
+    let home = || Some(OsString::from("/home/a"));
+    assert_eq!(
+        ca_dir_default(true, data, xdg(), home()),
+        Some(data.join("ca"))
+    );
+    assert_eq!(
+        ca_dir_default(true, data, None, None),
+        Some(data.join("ca"))
+    );
+    assert_eq!(
+        ca_dir_default(false, data, xdg(), home()),
+        Some(PathBuf::from("/x/data/infraternal/ca"))
+    );
+    assert_eq!(
+        ca_dir_default(false, data, Some(OsString::from("relative")), home()),
+        Some(PathBuf::from("/home/a/.local/share/infraternal/ca"))
+    );
+    assert_eq!(ca_dir_default(false, data, None, None), None);
 }

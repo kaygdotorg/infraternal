@@ -210,6 +210,98 @@ fn too_many_entries_and_truncated_archives_are_refused() {
     assert!(extract(&file, &scratch.0.join("cut")).is_err());
 }
 
+/// Set in the environment of a child test process that runs one umask test on its own.
+///
+/// The umask is shared by every thread of a process, so a test that narrows it runs in a
+/// fresh copy of this test binary limited to that one test, never beside other tests.
+const UMASK_CHILD: &str = "INFRATERNAL_RELEASE_WEB_UMASK_CHILD";
+
+/// Run the test `name` (its path below the crate root) in a child process with a 077
+/// umask and require that exactly that one test ran and passed. Returns `true` inside
+/// that child, where the caller does the real checks.
+fn under_restrictive_umask(name: &str) -> bool {
+    if std::env::var_os(UMASK_CHILD).is_some() {
+        let _previous = nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture", "--test-threads=1"])
+        .env(UMASK_CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{name} failed under umask 077:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("1 passed"),
+        "{name} did not run in the child:\n{stdout}"
+    );
+    false
+}
+
+/// Unpack a small archive (a root entry, a file, a nested file before its folder's own
+/// entry, and that folder) with `modes`, and check every folder and file got exactly the
+/// requested mode.
+fn unpack_and_check_modes(modes: Modes) {
+    let scratch = Scratch::new("modes");
+    let file = archive(
+        &scratch.0.join("web.tar"),
+        &[
+            (b"./", tar::EntryType::Directory, b"", b""),
+            (b"./index.html", tar::EntryType::Regular, b"x", b""),
+            (b"./a/b/c.js", tar::EntryType::Regular, b"y", b""),
+            (b"./a/", tar::EntryType::Directory, b"", b""),
+        ],
+    );
+    let web = scratch.0.join("web");
+    extract_with_modes(&file, &web, modes).unwrap();
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    for folder in [web.clone(), web.join("a"), web.join("a/b")] {
+        assert_eq!(mode(&folder), modes.dir, "{}", folder.display());
+    }
+    for file in [web.join("index.html"), web.join("a/b/c.js")] {
+        assert_eq!(mode(&file), modes.file, "{}", file.display());
+    }
+}
+
+/// The root release layout comes out 0755/0644 even when the umask would make it private
+/// (D436, #892): unprivileged service accounts must be able to read it.
+#[test]
+fn extract_modes_root_release_hold_under_a_restrictive_umask() {
+    if under_restrictive_umask(
+        "web::tests::extract_modes_root_release_hold_under_a_restrictive_umask",
+    ) {
+        unpack_and_check_modes(Modes::ROOT_RELEASE);
+    }
+}
+
+/// The private layout stays 0700/0600, and [`extract`] still means exactly that, so the
+/// server's own copies are unchanged (D436, #892).
+#[test]
+fn extract_modes_private_stay_private() {
+    assert_eq!(
+        Modes::PRIVATE,
+        Modes {
+            dir: 0o700,
+            file: 0o600
+        }
+    );
+    assert_eq!(
+        Modes::ROOT_RELEASE,
+        Modes {
+            dir: 0o755,
+            file: 0o644
+        }
+    );
+    unpack_and_check_modes(Modes::PRIVATE);
+    if under_restrictive_umask("web::tests::extract_modes_private_stay_private") {
+        unpack_and_check_modes(Modes::PRIVATE);
+    }
+}
+
 /// Positional reads leave the caller's offset where it was.
 #[test]
 fn unpacking_leaves_the_callers_file_offset_alone() {

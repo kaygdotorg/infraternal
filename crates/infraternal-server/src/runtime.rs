@@ -12,7 +12,6 @@ use axum::{
     middleware::{Next, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::get,
-    serve::ListenerExt,
 };
 use infraternal_plugin_api::PluginDescriptor;
 use serde_json::json;
@@ -30,7 +29,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, UnixListener},
+    net::UnixListener,
     sync::{Mutex, Semaphore},
 };
 use tracing_subscriber::EnvFilter;
@@ -58,6 +57,19 @@ type PayloadWarmup = ();
 type KeyInitialization = crate::bootstrap_runtime::KeyInitialization;
 #[cfg(not(feature = "ssh"))]
 type KeyInitialization = ();
+
+/// How the embedded infraternal agent starts in each install scope (D436, #892).
+#[cfg(any(target_os = "linux", test))]
+mod embedded_start;
+/// The `--listen` socket and the plain-HTTP serve loop (D436, #892).
+mod listen;
+#[cfg(test)]
+use embedded_start::EmbeddedStartup;
+#[cfg(any(target_os = "linux", test))]
+use embedded_start::{create_private_mesh_folder, embedded_startup};
+#[cfg(target_os = "linux")]
+use embedded_start::{migrate_legacy_mesh_state, relay_child_socket};
+use listen::{https_listener, serve_plain};
 
 /// A CIDR network whose peers are permitted to supply `X-Forwarded-For` [keywrap.md].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,7 +172,8 @@ pub struct ServerConfig {
     /// what `None` uses: passkeys always belong to the server's own address (D416 UI1, kayg
     /// 2026-12-10, see `auth::passkey_domain`).
     pub passkey_domain: Option<String>,
-    /// Optional static web build directory.
+    /// Optional web build: a folder this process serves, or, with the `web-forward` feature, the Unix socket of the
+    /// app file server it forwards web requests to (D436, #892; see `web_assets::fallback`).
     pub web_root: Option<PathBuf>,
     /// Optional standalone TLS files. Without them, `behind_proxy` must be enabled.
     pub tls: Option<TlsFiles>,
@@ -168,6 +181,10 @@ pub struct ServerConfig {
     pub behind_proxy: bool,
     /// Explicit peer networks allowed to provide forwarded client addresses.
     pub trusted_proxies: Vec<ProxyNetwork>,
+    /// Listening sockets the service manager already bound for this server
+    /// (socket activation, D436). The default holds none, and each listener
+    /// then binds its configured address itself, as in development and tests.
+    pub inherited: crate::InheritedListeners,
 }
 
 /// Startup errors intentionally avoid printing filesystem paths, keys, or request data.
@@ -196,12 +213,17 @@ pub enum ServerError {
     /// key bytes; an admin needs the path to act, as with TLS files.
     #[error("push key file problem: {0}")]
     PushKey(String),
-    /// The configured web root is missing or is not a directory.
+    /// The configured web root is missing, or is neither a folder nor (with `web-forward`) a socket.
     #[error("web root is unavailable")]
     WebRoot,
     /// The listener could not bind or serve.
     #[error("server listener failed")]
     Listener(#[source] std::io::Error),
+    /// A listening socket from the service manager was missing or does not
+    /// match the configuration (D436). The text names the socket and what to
+    /// check; nothing is bound in its place.
+    #[error("socket activation failed: {0}")]
+    SocketActivation(infraternal_shim::listen_fds::Error),
     /// The private first-run setup-token control socket could not be created.
     #[error("setup-token control socket failed")]
     SetupTokenSocket(#[source] std::io::Error),
@@ -343,7 +365,7 @@ async fn serve_inner(
 ) -> Result<(), ServerError> {
     configure_logging(false);
     #[cfg(feature = "remote")]
-    crate::ca_memory::initialize_private_key_memory()?;
+    crate::ca_memory::initialize_private_key_memory_for(&config.data_dir)?;
     let (app, _listeners, warmup, auth) = build_router_core(
         config.clone(),
         None,
@@ -375,9 +397,7 @@ async fn serve_inner(
                         ))
                     },
                 )?;
-            let listener = bind_listener_with_retry(config.listen, std::net::TcpListener::bind)
-                .await
-                .map_err(ServerError::Listener)?;
+            let listener = https_listener(&config.inherited, config.listen).await?;
             listener
                 .set_nonblocking(true)
                 .map_err(ServerError::Listener)?;
@@ -389,31 +409,10 @@ async fn serve_inner(
                 .await
                 .map_err(ServerError::Listener)
         } else {
-            let listener = bind_listener_with_retry(config.listen, std::net::TcpListener::bind)
+            let listener = https_listener(&config.inherited, config.listen).await?;
+            serve_plain(listener, app, || warm_payloads(warmup))
                 .await
-                .map_err(ServerError::Listener)?;
-            listener
-                .set_nonblocking(true)
-                .map_err(ServerError::Listener)?;
-            let listener = TcpListener::from_std(listener)
-                .map_err(ServerError::Listener)?
-                .tap_io(|socket| {
-                    // Match the TLS acceptor: Ack and PTY Output are separate small
-                    // writes. Nagle otherwise couples echo to a delayed TCP Ack,
-                    // adding tens of milliseconds on the proxy leg [5][41].
-                    if socket.set_nodelay(true).is_err() {
-                        tracing::warn!("could not set TCP_NODELAY on accepted server socket");
-                    }
-                    // Keep video and floods out of the kernel's send buffer (#146).
-                    crate::send_queue::bound_unsent_queue(socket);
-                });
-            warm_payloads(warmup);
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            .map_err(ServerError::Listener)
+                .map_err(ServerError::Listener)
         }
     };
     let result = tokio::select! {
@@ -507,6 +506,9 @@ async fn build_router(
 
 /// Assemble configured CA authority before any listener starts; unsafe copy
 /// storage refuses startup, while an absent configuration grants no authority.
+/// `adopted` holds the remote listener's sockets from the service manager
+/// (D436) when the listener waits for first-run bootstrap; the bootstrap
+/// starts it on them.
 #[cfg(feature = "remote")]
 fn ca_router(
     remote: Option<&RemoteService>,
@@ -514,6 +516,7 @@ fn ca_router(
     pool: &SqlitePool,
     hosts: crate::remote_runtime::RemoteHosts,
     store: crate::enrollment::EnrollmentStore,
+    adopted: Option<crate::inherited_listeners::InheritedRemote>,
 ) -> Result<Router, ServerError> {
     if let Some(service) = remote {
         service.clock_health.start_monitor();
@@ -526,7 +529,7 @@ fn ca_router(
     };
     let clock_health = service.clock_health.clone();
     configuration
-        .with_runtime(auth.clone(), pool.clone(), hosts, store)
+        .with_runtime(auth.clone(), pool.clone(), hosts, store, adopted)
         .map(|authority| crate::ca_http::router(auth.clone(), authority, clock_health))
         .map_err(crate::TlsPart::CaAdministration.failed())
 }
@@ -539,6 +542,7 @@ async fn remote_router(
     mut enrollment: Option<EnrollmentService>,
     remote: Option<RemoteService>,
     trust: std::path::PathBuf,
+    inherited: &crate::InheritedListeners,
     #[cfg(all(feature = "mesh", target_os = "linux"))] relay_socket: Option<std::path::PathBuf>,
 ) -> Result<
     (
@@ -576,12 +580,33 @@ async fn remote_router(
         )
         .await
         .map_err(|_| ServerError::InvalidConfiguration)?;
+    // The service manager's `remote-tcp` and `remote-udp` sockets (D436),
+    // checked against the configured address; `None` binds it. They are
+    // claimed here, before either kind of start, so a missing or wrong socket
+    // stops the server now even when the listener has to wait for first-run
+    // bootstrap. That listener (no identity yet) gets them through the CA
+    // authority; the normal listener below takes them otherwise.
+    let mut adopted = match remote.as_ref() {
+        Some(remote) => inherited
+            .remote(remote.enrollment.endpoint.endpoint)
+            .map_err(ServerError::SocketActivation)?,
+        None => None,
+    };
+    let bootstrap_sockets = if remote
+        .as_ref()
+        .is_some_and(|remote| remote.identity.is_none())
+    {
+        adopted.take()
+    } else {
+        None
+    };
     let ca_api = ca_router(
         remote.as_ref(),
         &auth,
         &pool,
         hosts.clone(),
         enrollment_store.clone(),
+        bootstrap_sockets,
     )?;
     let listeners = if let Some(remote) = remote.filter(|remote| remote.identity.is_some()) {
         let source = remote.enrollment.source.clone();
@@ -612,6 +637,7 @@ async fn remote_router(
             hosts.clone(),
             source,
             clock_health,
+            adopted.take(),
         )
         .await
         .map_err(ServerError::Listener)?;
@@ -720,7 +746,11 @@ async fn build_router_core(
     #[cfg(not(feature = "ssh"))]
     let _ = (factory, key_setup);
     validate_config(&config)?;
-    if config.web_root.as_ref().is_some_and(|root| !root.is_dir()) {
+    if config
+        .web_root
+        .as_ref()
+        .is_some_and(|root| !crate::web_assets::usable(root))
+    {
         return Err(ServerError::WebRoot);
     }
 
@@ -847,49 +877,18 @@ async fn build_router_core(
         ));
         #[cfg(target_os = "linux")]
         {
-            let legacy_state = infraternal_agent::sessions::state_path(None).map_err(|error| {
-                tracing::error!(
-                    error_kind = ?error.kind(),
-                    "embedded Mesh runtime state location is unavailable"
-                );
-                ServerError::InvalidConfiguration
-            })?;
             let mesh_state = config.data_dir.join("mesh");
-            let migration_source = legacy_state.clone();
-            let migration_target = mesh_state.clone();
-            // A database error fails start closed: guessing "not ours" here would mint a new key.
-            let own_keys = crate::embedded_mesh_state::server_node_ownership(&pool)
-                .await
-                .map_err(|error| {
-                    tracing::error!(
-                        error_kind = ?error.kind(),
-                        "embedded Mesh identity ownership could not be read"
-                    );
-                    ServerError::InvalidConfiguration
-                })?;
-            let migration = tokio::task::spawn_blocking(move || {
-                crate::embedded_mesh_state::migrate_preserving_rotation(
-                    &migration_source,
-                    &migration_target,
-                    &|public| own_keys.keys.contains(public),
-                    own_keys.rotation_open,
-                )
-            })
-            .await
-            .map_err(|error| {
-                tracing::error!(
-                    task_panicked = error.is_panic(),
-                    "embedded Mesh state migration task failed"
-                );
-                ServerError::InvalidConfiguration
-            })?;
-            migration.map_err(|error| {
-                tracing::error!(
-                    error_kind = ?error.kind(),
-                    "embedded Mesh state migration failed"
-                );
-                ServerError::InvalidConfiguration
-            })?;
+            let startup = embedded_startup(
+                nix::unistd::geteuid().as_raw(),
+                &config.data_dir,
+                Path::new(crate::system_scope::SYSTEM_SERVER_DATA),
+            );
+            if startup.legacy_mesh_migration {
+                migrate_legacy_mesh_state(&pool, mesh_state.clone()).await?;
+            }
+            if startup.private_mesh_folder {
+                create_private_mesh_folder(&mesh_state)?;
+            }
             // The server's host is a roster host like any other (U5, #801, D436, K1): a durable
             // installation ID and identity folder in the server's data, handed to the child.
             let data = config.data_dir.clone();
@@ -907,16 +906,29 @@ async fn build_router_core(
             {
                 server_roster_id = Some(identity.installation);
             }
+            let grants = crate::embedded::ChildGrants {
+                relay_socket: relay_child_socket(&config.inherited)?.map(Arc::new),
+                refuse_own_account: startup.refuse_own_account,
+            };
             EmbeddedAgent::spawn_for_server(
                 executable,
                 Some(mesh_state),
                 Some(identity),
+                startup.sessions,
                 home_host.clone(),
+                grants,
             )
         }
         #[cfg(not(target_os = "linux"))]
         {
-            EmbeddedAgent::spawn_for_server(executable, None, None, home_host.clone())
+            EmbeddedAgent::spawn_for_server(
+                executable,
+                None,
+                None,
+                None,
+                home_host.clone(),
+                crate::embedded::ChildGrants::default(),
+            )
         }
     };
     #[cfg(feature = "remote")]
@@ -926,6 +938,7 @@ async fn build_router_core(
         enrollment,
         remote,
         config.data_dir.join("ssh-trust"),
+        &config.inherited,
         #[cfg(all(feature = "mesh", target_os = "linux"))]
         relay_socket,
     )
@@ -1135,7 +1148,7 @@ async fn build_router_core(
     ));
     let app = app.layer(from_fn_with_state(auth.clone(), auth::refresh_api_cookie));
     let app = if let Some(web_root) = config.web_root {
-        app.fallback_service(crate::web_assets::router(web_root))
+        app.fallback_service(crate::web_assets::fallback(web_root))
     } else {
         app
     };
@@ -1147,6 +1160,11 @@ async fn build_router_core(
         auth,
     ))
 }
+
+/// The unprivileged start-up rules of the embedded infraternal agent (D436, #892).
+#[cfg(test)]
+#[path = "runtime_unpriv_tests.rs"]
+mod unpriv_startup_tests;
 
 /// Listen for private setup requests only until the first owner commits enrollment.
 async fn start_setup_token_socket(
@@ -1302,6 +1320,9 @@ async fn open_database(data_dir: &std::path::Path) -> Result<SqlitePool, ServerE
     Ok(pool)
 }
 
+/// Checks the start-up options before anything is opened: the compiled plugins, the proxy and TLS settings, the
+/// public origin's shape, and that a configured web root is a folder or (with `web-forward`) the app file server's
+/// socket.
 pub(crate) fn validate_config(config: &ServerConfig) -> Result<(), ServerError> {
     if crate::compiled_plugins()
         .iter()
@@ -1326,7 +1347,7 @@ pub(crate) fn validate_config(config: &ServerConfig) -> Result<(), ServerError> 
         return Err(ServerError::InvalidConfiguration);
     }
     if let Some(web_root) = &config.web_root
-        && !web_root.is_dir()
+        && !crate::web_assets::usable(web_root)
     {
         return Err(ServerError::WebRoot);
     }
@@ -2022,6 +2043,7 @@ mod tests {
             }),
             behind_proxy: false,
             trusted_proxies: Vec::new(),
+            inherited: crate::InheritedListeners::default(),
         }
     }
 

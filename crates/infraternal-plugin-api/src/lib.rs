@@ -74,6 +74,9 @@ pub mod present;
 /// Shared publication removal request and selector validation.
 pub mod publication;
 pub mod release_version;
+/// The dedicated system accounts infraternal's services run as, with collision checks (P8, D436).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod system_account;
 /// The memory-only proof of one verified passkey tap for one fresh action (D333, D425, #835).
 pub mod tap_proof;
 pub use tap_proof::TapProof;

@@ -58,7 +58,17 @@ pub enum InstallError {
     #[cfg(target_os = "linux")]
     #[error("SELinux setup failed: {0}")]
     Selinux(String),
+    /// The unprivileged system server's units or folders cannot be set up as asked (D436).
+    /// The text is a complete sentence that says what to do.
+    #[cfg(target_os = "linux")]
+    #[error("{0}")]
+    Hardened(String),
 }
+
+/// The hardened unit set of the unprivileged system server (D436, #892).
+#[cfg(target_os = "linux")]
+#[path = "install_units.rs"]
+pub(crate) mod units;
 
 /// Install the unit and enable it, or print the exact operations in dry-run mode.
 pub fn install(args: &ServerArgs, options: &InstallArgs) -> Result<String, InstallError> {
@@ -78,6 +88,27 @@ pub fn install(args: &ServerArgs, options: &InstallArgs) -> Result<String, Insta
         .public_origin
         .clone()
         .unwrap_or_else(|| origin_for_listener(args.listen));
+    // A system server on the system data folder runs unprivileged, socket-activated (D436).
+    #[cfg(target_os = "linux")]
+    if !user {
+        if absolute(&args.data)? == Path::new(units::SERVER_DATA) {
+            return install_hardened(args, options, &origin);
+        }
+        // Any other folder would mean a server running as root, which D436 ends. Neither
+        // plan covers converting it in place (plan r3 F8 refuses `--data` on the base), so
+        // a real run refuses; a dry run still shows the old plan, with this warning.
+        let refusal = format!(
+            "a system server keeps its data in {} and runs as {} (D436); leave out --data",
+            units::SERVER_DATA,
+            units::SERVER_ACCOUNT
+        );
+        if !options.dry_run {
+            return Err(InstallError::Hardened(format!(
+                "{refusal}. Nothing was changed."
+            )));
+        }
+        eprintln!("warning: {refusal}; a real install refuses this folder");
+    }
     let unit = render_unit(args, &options.name, &origin, user)?;
     let scope_args = if user { vec!["--user"] } else { Vec::new() };
     let service = format!("{}.service", options.name);
@@ -954,35 +985,22 @@ pub(super) fn boot_pointer(data: &Path) -> Option<PathBuf> {
     .then_some(pointer)
 }
 
-/// Render the server process unit and preserve all typed runtime options.
+/// The server's `ExecStart` words after the program, starting with `server`, in the one order
+/// every unit uses: listener, data, origin, passkey domain, web root, TLS files, remote
+/// listener, relay, proxy trust and host firewall options.
 ///
-/// Every path in `ExecStart` is absolute and quoted. When the data folder holds an
-/// installed release ([`boot_pointer`]), the unit starts that image instead of the
-/// running binary, so an applied update survives the next cold start; a release that
-/// carries its own web build serves it, so `--web-root` is left out then (#211 S6).
-/// System services wait for network-online and pull that target into the boot
-/// transaction. The user manager has no system-wide network target, so its
-/// existing ordering stays unchanged; the listener's bounded bind retry covers
-/// an address that appears after either manager starts the service.
-fn render_unit(
+/// `web_root` and `tls` are passed in already decided, because the two unit kinds differ
+/// there: the root unit names the operator's folder and files, the unprivileged one the app
+/// file server's socket and the root copies of the TLS files (D436). Every other option is
+/// copied from `args`, with paths made absolute.
+fn server_words(
     args: &ServerArgs,
-    name: &str,
     origin: &str,
-    user: bool,
-) -> Result<String, InstallError> {
-    let data = absolute(&args.data)?;
-    let pointer = boot_pointer(&data);
-    let release_web = pointer.as_ref().is_some_and(|pointer| {
-        pointer
-            .parent()
-            .is_some_and(|release| release.join("web").is_dir())
-    });
-    let binary = match pointer {
-        Some(pointer) => pointer,
-        None => service_program().map_err(InstallError::Io)?,
-    };
-    let mut command = vec![binary.into_os_string()];
-    command.extend([
+    data: PathBuf,
+    web_root: Option<OsString>,
+    tls: (Option<PathBuf>, Option<PathBuf>),
+) -> Result<Vec<OsString>, InstallError> {
+    let mut command = vec![
         OsString::from("server"),
         OsString::from("--listen"),
         OsString::from(args.listen.to_string()),
@@ -990,22 +1008,23 @@ fn render_unit(
         data.into_os_string(),
         OsString::from("--public-origin"),
         OsString::from(origin),
-    ]);
+    ];
     if let Some(domain) = &args.passkey_domain {
         command.push(OsString::from("--passkey-domain"));
         command.push(OsString::from(domain));
     }
-    if let Some(web_root) = args.web_root.as_ref().filter(|_| !release_web) {
+    if let Some(web_root) = web_root {
         command.push(OsString::from("--web-root"));
-        command.push(absolute(web_root)?.into_os_string());
+        command.push(web_root);
     }
-    if let Some(certificate) = &args.tls_cert {
+    let (certificate, key) = tls;
+    if let Some(certificate) = certificate {
         command.push(OsString::from("--tls-cert"));
-        command.push(absolute(certificate)?.into_os_string());
+        command.push(certificate.into_os_string());
     }
-    if let Some(key) = &args.tls_key {
+    if let Some(key) = key {
         command.push(OsString::from("--tls-key"));
-        command.push(absolute(key)?.into_os_string());
+        command.push(key.into_os_string());
     }
     if let Some(listen) = args.remote.remote_listen {
         command.push(OsString::from("--remote-listen"));
@@ -1050,6 +1069,96 @@ fn render_unit(
         command.push(OsString::from("--host-firewall-allow"));
         command.push(OsString::from(rule));
     }
+    Ok(command)
+}
+
+/// The exit status of a root server that the root-server guard refused (#901 §5.4): D303's
+/// "not allowed", which no other failure of the server's start uses.
+///
+/// Every root server unit we write names it in `RestartPreventExitStatus=`
+/// ([`ROOT_GUARD_UNIT_LINE`]), so `Restart=on-failure` does not start a refused server again
+/// and again until systemd's start limit trips. The refusal holds until someone removes the
+/// machine-wide infraternal agent or installs the server fresh on its own account; neither
+/// happens by retrying. Rejected: a new status outside D303's list (the CLI's exit codes are fixed), and
+/// `Restart=no` (a root server that crashes should still come back).
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) const ROOT_GUARD_EXIT: crate::cli::output::Exit = crate::cli::output::Exit::NotAllowed;
+
+/// The `[Service]` line that keeps systemd from restarting a root server the guard refused.
+/// Kept in step with [`ROOT_GUARD_EXIT`] by a test.
+pub(crate) const ROOT_GUARD_UNIT_LINE: &str = "RestartPreventExitStatus=3";
+
+/// `unit` with [`ROOT_GUARD_UNIT_LINE`] added at the top of its `[Service]` section, for a root
+/// server unit written by an older build that lacks it (`server update adopt` finds those
+/// bytes). A unit that already has the line, or has no `[Service]` section, comes back
+/// unchanged, so applying it twice changes nothing.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn with_root_guard_exit(unit: &str) -> String {
+    if unit.lines().any(|line| line.trim() == ROOT_GUARD_UNIT_LINE) {
+        return unit.to_owned();
+    }
+    let mut out = String::with_capacity(unit.len() + ROOT_GUARD_UNIT_LINE.len() + 1);
+    let mut added = false;
+    for line in unit.split_inclusive('\n') {
+        out.push_str(line);
+        if !added && line.trim() == "[Service]" {
+            if !line.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(ROOT_GUARD_UNIT_LINE);
+            out.push('\n');
+            added = true;
+        }
+    }
+    out
+}
+
+/// Render the server process unit and preserve all typed runtime options.
+///
+/// A system (root) unit also carries [`ROOT_GUARD_UNIT_LINE`], so a start the root-server
+/// guard refuses is not retried in a loop.
+///
+/// Every path in `ExecStart` is absolute and quoted. When the data folder holds an
+/// installed release ([`boot_pointer`]), the unit starts that image instead of the
+/// running binary, so an applied update survives the next cold start; a release that
+/// carries its own web build serves it, so `--web-root` is left out then (#211 S6).
+/// System services wait for network-online and pull that target into the boot
+/// transaction. The user manager has no system-wide network target, so its
+/// existing ordering stays unchanged; the listener's bounded bind retry covers
+/// an address that appears after either manager starts the service.
+fn render_unit(
+    args: &ServerArgs,
+    name: &str,
+    origin: &str,
+    user: bool,
+) -> Result<String, InstallError> {
+    let data = absolute(&args.data)?;
+    let pointer = boot_pointer(&data);
+    let release_web = pointer.as_ref().is_some_and(|pointer| {
+        pointer
+            .parent()
+            .is_some_and(|release| release.join("web").is_dir())
+    });
+    let binary = match pointer {
+        Some(pointer) => pointer,
+        None => service_program().map_err(InstallError::Io)?,
+    };
+    let web_root = args
+        .web_root
+        .as_deref()
+        .filter(|_| !release_web)
+        .map(absolute)
+        .transpose()?;
+    let certificate = args.tls_cert.as_deref().map(absolute).transpose()?;
+    let key = args.tls_key.as_deref().map(absolute).transpose()?;
+    let mut command = vec![binary.into_os_string()];
+    command.extend(server_words(
+        args,
+        origin,
+        data,
+        web_root.map(PathBuf::into_os_string),
+        (certificate, key),
+    )?);
     let command = command
         .into_iter()
         .map(|part| quote_systemd(&part))
@@ -1061,9 +1170,9 @@ fn render_unit(
         "multi-user.target"
     };
     let scope = if user {
-        ""
+        String::new()
     } else {
-        "Environment=INFRATERNAL_SERVER_SERVICE_SCOPE=system\n"
+        format!("Environment=INFRATERNAL_SERVER_SERVICE_SCOPE=system\n{ROOT_GUARD_UNIT_LINE}\n")
     };
     let reload = if cfg!(feature = "remote") {
         "ExecReload=/bin/kill -HUP $MAINPID\n"
@@ -1078,6 +1187,628 @@ fn render_unit(
     Ok(format!(
         "[Unit]\nDescription=infraternal server ({name})\n{network_order}\n[Service]\nType=simple\n{scope}ExecStart={command}\n{reload}Restart=on-failure\nRestartSec=2\nKillMode=process\nDelegate=yes\n\n[Install]\nWantedBy={target}\n"
     ))
+}
+
+/// Install the unprivileged system server's unit set (D436, #892), or print the plan.
+///
+/// The order keeps every refusal ahead of every change:
+/// 1. Decide the plan and render every unit ([`hardened_plan`], [`units::render`]).
+/// 2. Refuse a different unit file that `server init` did not write, unless `--force`.
+/// 3. Look at the data folder without changing it: a root server's data or a folder of another
+///    account is refused ([`units::folder_step`]); the server is installed fresh only.
+/// 4. Run the host firewall's checks.
+/// 5. Create the accounts, the base folder (root 0711) and the data folder (the server
+///    account's, 0700).
+/// 6. On a first install, seed root's release folder from this build when it is a signed
+///    release ([`seed_from_this_build`]). That changes the plan, so the unit set is worked out
+///    again.
+/// 7. Publish the host firewall and `SELinux` labels.
+/// 8. Stop and disable the optional units the plan no longer has, write the changed units,
+///    remove the stale ones, and reload systemd.
+/// 9. Copy the TLS files once, restart the socket units whose text changed (a changed core
+///    socket also restarts the server, through `Requires=`; a changed relay socket restarts it
+///    explicitly, [`units::restarts`]), then enable and start the rest.
+///
+/// A re-run converges: units that are byte-identical are not written, a relay that was
+/// turned off (`--no-relay`, or no `--remote-listen`) loses its socket unit so systemd stops
+/// holding the port, and a moved relay port rewrites and restarts that socket and the server,
+/// which would otherwise keep the old port's descriptor (plan r9 R9-3).
+#[cfg(target_os = "linux")]
+fn install_hardened(
+    args: &ServerArgs,
+    options: &InstallArgs,
+    origin: &str,
+) -> Result<String, InstallError> {
+    // The plan and message text are built in `String`s, where writing cannot fail.
+    use std::fmt::Write as _;
+    if options.name != units::SERVER_NAME {
+        return Err(InstallError::Hardened(format!(
+            "the system server's unit is always named {}; leave out --name or pass that name",
+            units::SERVER_NAME
+        )));
+    }
+    let set = unit_set(args, options, origin)?;
+    if options.dry_run {
+        let mut plan_text = hardened_dry_run(args, &set.rendered, &set.stale, &set.plan)?;
+        if !set.plan.helper {
+            plan_text.push_str(
+                "Would first copy this build into root's release folder if it is a signed \
+                 release; otherwise updates stay off.\n",
+            );
+        }
+        return Ok(plan_text + &link_plan(false, &args.data)?);
+    }
+
+    let base = open_base(Path::new(units::BASE))?;
+    let (folder, found) = inspect_server_folder(&base)?;
+    let known = nix::unistd::User::from_name(units::SERVER_ACCOUNT)
+        .ok()
+        .flatten()
+        .map(|account| account.uid.as_raw());
+    let step = units::folder_step(found, 0, known.unwrap_or(u32::MAX));
+    match step {
+        // A server that ran as root left its data here. The unprivileged server starts from a
+        // fresh folder only; nothing converts a root server's data (owner, 2026-12-12: no
+        // backwards compatibility, existing installs are reinstalled fresh).
+        units::FolderStep::RootData => {
+            return Err(InstallError::Hardened(format!(
+                "{} holds the data of a server that ran as root; this version installs the \
+                 server fresh only. Move the folder aside and run server init again. Nothing \
+                 was changed.",
+                units::SERVER_DATA
+            )));
+        }
+        units::FolderStep::Foreign(owner) => {
+            return Err(InstallError::Hardened(format!(
+                "{} belongs to account {owner}, which is neither root nor {}; move it aside \
+                 and run server init again. Nothing was changed.",
+                units::SERVER_DATA,
+                units::SERVER_ACCOUNT
+            )));
+        }
+        units::FolderStep::Create | units::FolderStep::Adopt | units::FolderStep::Keep => {}
+    }
+    let firewall = plan_firewall(args, options)?;
+    // Executables live only in root's release folder now, so that folder is labeled, never
+    // the server's data folder: labeling `<data>/updates` would create it as root, inside a
+    // folder the server must own.
+    let selinux = crate::selinux::plan_root_releases_for_host(false)
+        .map_err(|error| InstallError::Selinux(error.to_string()))?;
+    let systemctl = systemctl_program()?;
+
+    let account = |name: &str| {
+        let ids = infraternal_plugin_api::system_account::ensure_account(name)
+            .map_err(|error| account_error(name, &error))?;
+        // Only a fresh install checks that nothing runs as the account yet: on a re-run
+        // the server itself does.
+        if step != units::FolderStep::Keep {
+            infraternal_plugin_api::system_account::verify_unshared(name, ids.0, ids.1)
+                .map_err(|error| account_error(name, &error))?;
+        }
+        Ok::<_, InstallError>(ids)
+    };
+    let server = account(units::SERVER_ACCOUNT)?;
+    // Both accounts, always and before anything changes. The plan here is not the final one:
+    // seeding below can give root's release a web build, and the plan computed after it then
+    // writes the app file server's units, whose sockets and service need `infraternal-web` to
+    // exist (#892 VM proof run 5).
+    account(units::WEB_ACCOUNT)?;
+    widen_base(&base)?;
+    let mut notes = Vec::new();
+    if !set.plan.helper {
+        notes.push(seed_from_this_build(args));
+    }
+    own_server_folder(&base, step, folder, server)?;
+    // Seeding changes the program, the web source and the helper.
+    let set = unit_set(args, options, origin)?;
+    let (plan, rendered, stale) = (&set.plan, &set.rendered, &set.stale);
+    let unit_dir = Path::new(units::UNIT_DIR);
+    let writes = set
+        .writes
+        .iter()
+        .map(|(index, existed)| {
+            let unit = &rendered[*index];
+            (unit_dir.join(unit.name), unit, *existed)
+        })
+        .collect::<Vec<_>>();
+
+    publish_planned_firewall(&firewall, &systemctl)?;
+    apply_planned_selinux(selinux.as_ref())?;
+
+    for name in stale {
+        // A unit systemd no longer knows cannot be disabled; its file is removed either way.
+        let _ = run_systemctl(&systemctl, &["disable", "--now", *name]);
+    }
+    for (path, unit, _) in &writes {
+        write_atomic(path, unit.text.as_bytes()).map_err(InstallError::Io)?;
+    }
+    for name in stale {
+        match fs::remove_file(unit_dir.join(name)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(InstallError::Io(error));
+            }
+            _ => {}
+        }
+    }
+    run_systemctl(&systemctl, &["daemon-reload"])?;
+
+    if plan.tls.is_some() {
+        run_systemctl(&systemctl, &["enable", "--now", units::TLS_PATH])?;
+        // The first copy, before the server reads the files.
+        run_systemctl(&systemctl, &["start", units::TLS_SERVICE])?;
+    }
+    let restart = units::restarts(
+        &writes
+            .iter()
+            .filter(|(_, unit, existed)| *existed && unit.name.ends_with(".socket"))
+            .map(|(_, unit, _)| unit.name)
+            .collect::<Vec<_>>(),
+    );
+    if !restart.is_empty() {
+        let mut arguments = vec!["restart"];
+        arguments.extend(&restart);
+        run_systemctl(&systemctl, &arguments)?;
+    }
+    let mut start = vec!["enable", "--now"];
+    start.extend(
+        rendered
+            .iter()
+            .map(|unit| unit.name)
+            .filter(|name| name.ends_with(".socket")),
+    );
+    if plan.web.is_some() {
+        start.push(units::WEB_SERVICE);
+    }
+    if plan.helper {
+        start.push(units::RELEASE_PATH);
+    }
+    start.push(units::SERVER_SERVICE);
+    run_systemctl(&systemctl, &start)?;
+    // Last, so a failed install never leaves a link to a service that is not there.
+    eprintln!("{}", link_note(false, &args.data));
+    let server_changed = writes
+        .iter()
+        .any(|(_, unit, existed)| *existed && unit.name == units::SERVER_SERVICE);
+    let mut message = format!(
+        "Installed and enabled {} as {} with its socket units{}.\n",
+        units::SERVER_SERVICE,
+        units::SERVER_ACCOUNT,
+        if plan.web.is_some() {
+            " and the app file server"
+        } else {
+            ""
+        }
+    );
+    if server_changed && restart.is_empty() {
+        let _ = writeln!(
+            message,
+            "The server keeps running its old settings until systemctl restart {} (its CA then \
+             needs a passkey unlock).",
+            units::SERVER_SERVICE
+        );
+    }
+    for note in notes {
+        message.push_str(&note);
+        message.push('\n');
+    }
+    Ok(message)
+}
+
+/// The unit set for one plan, and what a run does with each file.
+#[cfg(target_os = "linux")]
+struct UnitSet {
+    /// The plan the units were rendered from.
+    plan: units::Plan,
+    /// Every unit of the plan.
+    rendered: Vec<units::Unit>,
+    /// The units whose files must be written, as indexes into `rendered`, each with whether a
+    /// file is there already.
+    writes: Vec<(usize, bool)>,
+    /// Units `server init` wrote before that the plan no longer has.
+    stale: Vec<&'static str>,
+}
+
+/// Work out the unit set for `args` from root's release record as it is now, and check that
+/// every file it writes may be replaced: a unit `server init` did not write is refused unless
+/// `--force`.
+#[cfg(target_os = "linux")]
+fn unit_set(
+    args: &ServerArgs,
+    options: &InstallArgs,
+    origin: &str,
+) -> Result<UnitSet, InstallError> {
+    let plan = hardened_plan(args, origin, &units::RootRecord::system())?;
+    let rendered = units::render(&plan)?;
+    let unit_dir = Path::new(units::UNIT_DIR);
+    let mut writes = Vec::new();
+    for (index, unit) in rendered.iter().enumerate() {
+        let existing = read_unit_file(&unit_dir.join(unit.name))?;
+        if existing.as_deref() == Some(unit.text.as_bytes()) {
+            continue;
+        }
+        if !options.force && !units::replaceable(existing.as_deref(), unit.text.as_bytes()) {
+            return Err(InstallError::ExistingUnit);
+        }
+        writes.push((index, existing.is_some()));
+    }
+    let mut stale = Vec::new();
+    for name in units::UNITS {
+        if rendered.iter().any(|unit| unit.name == name) {
+            continue;
+        }
+        if read_unit_file(&unit_dir.join(name))?.is_some_and(|bytes| units::ours(&bytes)) {
+            stale.push(name);
+        }
+    }
+    Ok(UnitSet {
+        plan,
+        rendered,
+        writes,
+        stale,
+    })
+}
+
+/// Seed root's release folder from the release this build came in, on a first install (plan
+/// r3 F3): the folder of the running binary, and `--web-root` as its unpacked web build.
+/// Returns what happened, as a sentence for the operator; a dev or unsigned build is not
+/// seeded, and its updates stay off.
+#[cfg(all(target_os = "linux", feature = "release"))]
+fn seed_from_this_build(args: &ServerArgs) -> String {
+    use crate::release_install::{Hooks, Layout, SeedSource, Seeded, seed};
+    let program = match service_program() {
+        Ok(program) => program,
+        Err(error) => {
+            return format!("Updates stay off: the running binary cannot be found: {error}.");
+        }
+    };
+    let Some(folder) = program.parent().map(Path::to_path_buf) else {
+        return "Updates stay off: the running binary has no folder.".to_owned();
+    };
+    let source = SeedSource {
+        folder,
+        web: args.web_root.clone(),
+    };
+    match Layout::system().and_then(|layout| seed(&layout, &source, &Hooks::production())) {
+        Ok(Seeded::Installed(version) | Seeded::Already(version)) => {
+            format!("Root's release folder holds release {version}; updates are on.")
+        }
+        Err(reason) => format!("Updates stay off: {reason}."),
+    }
+}
+
+/// Without the release plugin there is no helper to seed for.
+#[cfg(all(target_os = "linux", not(feature = "release")))]
+fn seed_from_this_build(_args: &ServerArgs) -> String {
+    "Updates stay off: this build has no release support.".to_owned()
+}
+
+/// Decide the unit set for `args` (see [`units::Plan`]).
+///
+/// Once root's release folder is seeded (`record` says so), every unit runs
+/// [`units::ROOT_IMAGE`], the release helper is installed, and the app file server serves the
+/// releases. Before that (dev and unsigned builds), the units run the root-owned running
+/// binary, there is no helper, and a `--web-root` is served as one fixed folder; `main`
+/// already checked both are root's and made the folder canonical. The server is pointed at
+/// the app file server's socket instead of a folder, and at the root copies of its TLS files.
+#[cfg(target_os = "linux")]
+fn hardened_plan(
+    args: &ServerArgs,
+    origin: &str,
+    record: &units::RootRecord,
+) -> Result<units::Plan, InstallError> {
+    // The unprivileged server keeps its CA in `<data>/ca` (plan r2 N2).
+    if let Some(folder) = &args.remote.remote_ca_dir
+        && !absolute(folder)?.starts_with(units::SERVER_DATA)
+    {
+        return Err(InstallError::Hardened(format!(
+            "the unprivileged server keeps its CA inside {}; leave out --remote-ca-dir",
+            units::SERVER_DATA
+        )));
+    }
+    let helper = record.seeded();
+    let program = if helper {
+        PathBuf::from(units::ROOT_IMAGE)
+    } else {
+        service_program().map_err(InstallError::Io)?
+    };
+    let web = if helper && record.current_web() {
+        Some(units::Web::Releases)
+    } else {
+        args.web_root
+            .as_deref()
+            .map(absolute)
+            .transpose()?
+            .map(units::Web::Fixed)
+    };
+    let tls = match (&args.tls_cert, &args.tls_key) {
+        (Some(certificate), Some(key)) => {
+            let sources = (absolute(certificate)?, absolute(key)?);
+            for source in [&sources.0, &sources.1] {
+                if source.starts_with(units::TLS_DIR) {
+                    return Err(InstallError::Hardened(format!(
+                        "{} is the server's own copy; pass the certificate and key the copy \
+                         is made from, for example your ACME client's files",
+                        source.display()
+                    )));
+                }
+            }
+            Some(sources)
+        }
+        (None, None) => None,
+        _ => {
+            return Err(InstallError::Hardened(
+                "pass both --tls-cert and --tls-key, or neither".to_owned(),
+            ));
+        }
+    };
+    let copies = tls.as_ref().map(|_| units::tls_copies());
+    let server_words = server_words(
+        args,
+        origin,
+        PathBuf::from(units::SERVER_DATA),
+        web.as_ref().map(|_| OsString::from(units::WEB_HTTP_PATH)),
+        copies.map_or((None, None), |(certificate, key)| {
+            (Some(certificate), Some(key))
+        }),
+    )?;
+    Ok(units::Plan {
+        program,
+        server_words,
+        listen: args.listen,
+        remote_listen: args.remote.remote_listen,
+        relay_port: args.remote.relay_port_in_effect(),
+        web,
+        helper,
+        tls,
+        reload: cfg!(feature = "remote"),
+    })
+}
+
+/// The dry-run text for the unit set: folders, the host firewall, each unit file, the stale
+/// units that would go, and the commands, in the order a real run does them.
+#[cfg(target_os = "linux")]
+fn hardened_dry_run(
+    args: &ServerArgs,
+    rendered: &[units::Unit],
+    stale: &[&str],
+    plan: &units::Plan,
+) -> Result<String, InstallError> {
+    use std::fmt::Write as _;
+    let mut out = format!("Data folder: {}\n", units::SERVER_DATA);
+    if let Some(units::Web::Fixed(folder)) = &plan.web {
+        let _ = writeln!(out, "Web folder: {}", folder.display());
+    }
+    let _ = writeln!(
+        out,
+        "Would run the server as {} with no capabilities, on sockets systemd binds.",
+        units::SERVER_ACCOUNT
+    );
+    let selinux = crate::selinux::plan_root_releases_for_host(true)
+        .map_err(|error| InstallError::Selinux(error.to_string()))?;
+    let mut commands = format_selinux_dry_run_lines(selinux.as_ref());
+    if args.host_firewall_off {
+        out.push_str(
+            "Would clear the server host policy, remove only marked infraternal host table \
+             and loader state when no agent policy remains.\n",
+        );
+    } else {
+        let firewall = make_firewall_install(args)?;
+        let _ = write!(
+            out,
+            "Would replace the hand-installed {FIREWALL_SERVICE} and take over inet \
+             infraternal_host.\nWould write {}:\n{}\nWould write {FIREWALL_UNIT_PATH}:\n{}\n",
+            host_firewall::SERVER_POLICY_PATH,
+            firewall.policy_json,
+            firewall.unit,
+        );
+        let _ = write!(
+            commands,
+            "  systemctl enable {FIREWALL_SERVICE}\n  systemctl restart {FIREWALL_SERVICE}\n"
+        );
+    }
+    for unit in rendered {
+        let _ = write!(
+            out,
+            "Would write {}:\n{}\n",
+            Path::new(units::UNIT_DIR).join(unit.name).display(),
+            unit.text
+        );
+    }
+    for name in stale {
+        let _ = writeln!(
+            out,
+            "Would stop, disable and remove {}",
+            Path::new(units::UNIT_DIR).join(name).display()
+        );
+    }
+    let mut start = rendered
+        .iter()
+        .map(|unit| unit.name)
+        .filter(|name| name.ends_with(".socket"))
+        .collect::<Vec<_>>();
+    if plan.web.is_some() {
+        start.push(units::WEB_SERVICE);
+    }
+    if plan.helper {
+        start.push(units::RELEASE_PATH);
+    }
+    start.push(units::SERVER_SERVICE);
+    let _ = write!(out, "Would run:\n{commands}  systemctl daemon-reload\n");
+    if plan.tls.is_some() {
+        let _ = write!(
+            out,
+            "  systemctl enable --now {}\n  systemctl start {}\n",
+            units::TLS_PATH,
+            units::TLS_SERVICE
+        );
+    }
+    let _ = writeln!(out, "  systemctl enable --now {}", start.join(" "));
+    Ok(out)
+}
+
+/// The bytes of a unit file the set may replace, or `None` when it is missing. A link or any
+/// other non-regular file is refused rather than followed.
+#[cfg(target_os = "linux")]
+fn read_unit_file(path: &Path) -> Result<Option<Vec<u8>>, InstallError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => fs::read(path).map(Some).map_err(InstallError::Io),
+        Ok(_) => Err(InstallError::Hardened(format!(
+            "{} is not a regular file; move it aside and run server init again",
+            path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(InstallError::Io(error)),
+    }
+}
+
+/// Run one `systemctl` command; a non-zero exit is [`InstallError::Systemctl`].
+#[cfg(target_os = "linux")]
+fn run_systemctl(systemctl: &Path, arguments: &[&str]) -> Result<(), InstallError> {
+    if systemctl_command(systemctl)
+        .args(arguments)
+        .status()
+        .map_err(InstallError::Io)?
+        .success()
+    {
+        Ok(())
+    } else {
+        Err(InstallError::Systemctl)
+    }
+}
+
+/// An account that could not be created or failed its checks, as one sentence.
+#[cfg(target_os = "linux")]
+fn account_error(name: &str, error: &std::io::Error) -> InstallError {
+    InstallError::Hardened(format!(
+        "the system account {name} could not be set up: {error}; nothing runs as it until \
+         this is fixed"
+    ))
+}
+
+/// Flags for opening a folder by descriptor without following a link.
+#[cfg(target_os = "linux")]
+fn folder_flags() -> nix::fcntl::OFlag {
+    use nix::fcntl::OFlag;
+    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
+}
+
+/// Open the shared base folder, creating it root 0711 when it is missing. It must be a real
+/// folder that root owns and nobody else can write.
+#[cfg(target_os = "linux")]
+fn open_base(base: &Path) -> Result<fs::File, InstallError> {
+    use nix::{fcntl::open, sys::stat::Mode};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    match fs::DirBuilder::new().mode(0o711).create(base) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(InstallError::Io(error));
+        }
+        _ => {}
+    }
+    let folder = fs::File::from(
+        open(base, folder_flags(), Mode::empty())
+            .map_err(|error| InstallError::Io(error.into()))?,
+    );
+    let metadata = folder.metadata().map_err(InstallError::Io)?;
+    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        return Err(InstallError::Hardened(format!(
+            "{} must be a folder only root can change; fix its owner and mode, then run server \
+             init again",
+            base.display()
+        )));
+    }
+    Ok(folder)
+}
+
+/// Let the service accounts pass through the base folder to their own folders: add the
+/// search bits for group and others (0711, plan r2 layout). Nothing is ever removed, and the
+/// folder stays unreadable to them.
+#[cfg(target_os = "linux")]
+fn widen_base(base: &fs::File) -> Result<(), InstallError> {
+    use nix::sys::stat::{Mode, fchmod};
+    use std::os::unix::fs::MetadataExt;
+    let mode = base.metadata().map_err(InstallError::Io)?.mode() & 0o7777;
+    if mode & 0o011 != 0o011 {
+        fchmod(base, Mode::from_bits_truncate(mode | 0o011))
+            .map_err(|error| InstallError::Io(error.into()))?;
+    }
+    Ok(())
+}
+
+/// What [`inspect_server_folder`] found: the open data folder, and its owner's uid with
+/// whether it is empty. Both are `None` when the folder is missing.
+#[cfg(target_os = "linux")]
+type ServerFolder = (Option<fs::File>, Option<(u32, bool)>);
+
+/// Open the data folder `server` inside the base without following a link, and say who owns
+/// it and whether it is empty; `(None, None)` when it is missing.
+#[cfg(target_os = "linux")]
+fn inspect_server_folder(base: &fs::File) -> Result<ServerFolder, InstallError> {
+    use nix::{dir::Dir, errno::Errno, fcntl::openat, sys::stat::Mode};
+    use std::os::unix::fs::MetadataExt;
+    let name = data_folder_name()?;
+    let folder = match openat(base, name, folder_flags(), Mode::empty()) {
+        Ok(folder) => fs::File::from(folder),
+        Err(Errno::ENOENT) => return Ok((None, None)),
+        Err(error) => return Err(InstallError::Io(error.into())),
+    };
+    let owner = folder.metadata().map_err(InstallError::Io)?.uid();
+    let mut entries = Dir::openat(&folder, ".", folder_flags(), Mode::empty())
+        .map_err(|error| InstallError::Io(error.into()))?;
+    let mut empty = true;
+    for entry in entries.iter() {
+        let entry = entry.map_err(|error| InstallError::Io(error.into()))?;
+        if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+            empty = false;
+            break;
+        }
+    }
+    Ok((Some(folder), Some((owner, empty))))
+}
+
+/// The data folder's name inside the base (`server`).
+#[cfg(target_os = "linux")]
+fn data_folder_name() -> Result<&'static std::ffi::OsStr, InstallError> {
+    Path::new(units::SERVER_DATA)
+        .file_name()
+        .ok_or(InstallError::Invalid)
+}
+
+/// Carry out `step` for the data folder: create it, or give the empty root folder to the
+/// server account, or keep the server's own; it ends `account`'s, mode 0700. The folder is
+/// created with mode 0700 in the `mkdirat` call itself, so it is never wider, and owner and
+/// mode are set on the descriptor, never through a path.
+#[cfg(target_os = "linux")]
+fn own_server_folder(
+    base: &fs::File,
+    step: units::FolderStep,
+    folder: Option<fs::File>,
+    account: (u32, u32),
+) -> Result<(), InstallError> {
+    use nix::{
+        fcntl::openat,
+        sys::stat::{Mode, fchmod, mkdirat},
+        unistd::{Gid, Uid, fchown},
+    };
+    let io = |error: nix::errno::Errno| InstallError::Io(error.into());
+    let name = data_folder_name()?;
+    let folder = match (step, folder) {
+        (units::FolderStep::Create, _) => {
+            mkdirat(base, name, Mode::from_bits_truncate(0o700)).map_err(io)?;
+            base.sync_all().map_err(InstallError::Io)?;
+            fs::File::from(openat(base, name, folder_flags(), Mode::empty()).map_err(io)?)
+        }
+        (units::FolderStep::Adopt | units::FolderStep::Keep, Some(folder)) => folder,
+        _ => return Err(InstallError::Invalid),
+    };
+    fchown(
+        &folder,
+        Some(Uid::from_raw(account.0)),
+        Some(Gid::from_raw(account.1)),
+    )
+    .map_err(io)?;
+    // After the owner change, which may clear mode bits.
+    fchmod(&folder, Mode::from_bits_truncate(0o700)).map_err(io)?;
+    folder.sync_all().map_err(InstallError::Io)
 }
 
 fn absolute(path: &Path) -> Result<PathBuf, InstallError> {
@@ -1181,6 +1912,41 @@ mod tests {
         assert!(output.contains("systemctl --user enable --now tracer-server.service"));
         assert!(output.contains("--tls-key"));
         assert!(!output.contains("INFRATERNAL_SERVER_SERVICE_SCOPE"));
+        // A user server never runs as root, so the guard's exit line is not needed there.
+        assert!(!output.contains("RestartPreventExitStatus="));
+    }
+
+    /// The unit line and the status the guard exits with name the same number, and that
+    /// number is D303's "not allowed".
+    #[test]
+    fn root_guard_unit_line_names_the_guard_exit() {
+        assert_eq!(
+            ROOT_GUARD_UNIT_LINE,
+            format!("RestartPreventExitStatus={}", ROOT_GUARD_EXIT.code())
+        );
+        assert_eq!(ROOT_GUARD_EXIT.code(), 3);
+    }
+
+    /// An older root unit gets the guard's exit line at the top of `[Service]`, once; a unit
+    /// that has it, or has no `[Service]` section, is left as it is.
+    #[test]
+    fn root_guard_exit_is_added_to_an_old_root_unit_once() {
+        let old = "[Unit]\nDescription=old\n\n[Service]\nExecStart=/x server\nRestart=on-failure\n";
+        let added = with_root_guard_exit(old);
+        assert_eq!(
+            added,
+            format!(
+                "[Unit]\nDescription=old\n\n[Service]\n{ROOT_GUARD_UNIT_LINE}\nExecStart=/x server\n\
+                 Restart=on-failure\n"
+            )
+        );
+        assert_eq!(with_root_guard_exit(&added), added);
+        let last = "[Unit]\n[Service]";
+        assert_eq!(
+            with_root_guard_exit(last),
+            format!("[Unit]\n[Service]\n{ROOT_GUARD_UNIT_LINE}\n")
+        );
+        assert_eq!(with_root_guard_exit("[Unit]\n"), "[Unit]\n");
     }
 
     /// A system server plan includes firewall takeover and boot ordering.
@@ -1214,6 +1980,11 @@ mod tests {
 
         let output = install(&args, &options).expect("dry-run output");
         assert!(output.contains("Environment=INFRATERNAL_SERVER_SERVICE_SCOPE=system"));
+        // A root unit never restarts a server the root-server guard refused (#901 §5.4).
+        assert!(
+            output.contains(&format!("\n{ROOT_GUARD_UNIT_LINE}\n")),
+            "{output}"
+        );
         assert!(output.contains(
             "Description=infraternal server (infraternal-server)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]"
         ));

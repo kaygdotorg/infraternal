@@ -14,7 +14,10 @@ parser-checks = ["infraternal-plugin-api/parser-checks"]
 # A host without global plugin workers keeps socket-scoped lifecycle only.
 global-work = ["infraternal-plugin-api/global-work"]
 staging-trust = []
-default = ["mesh", "proxy", "cli-plugin", "ssh", "release", "canvas", "secrets"]
+default = ["mesh", "proxy", "cli-plugin", "ssh", "release", "canvas", "secrets", "web-forward"]
+# D436 (#892): forward web-app requests to the app file server (`infraternal __web-files`) when `--web-root` names
+# its socket. Without it, the web build is always read in-process.
+web-forward = ["dep:hyper", "dep:hyper-util", "dep:http-body-util"]
 # The relay of QR unlock between signed-in browsers (#609).
 secrets = ["dep:infraternal-plugin-secrets", "global-work"]
 canvas = ["dep:infraternal-plugin-canvas"]
@@ -24,7 +27,7 @@ mesh = ["infraternal-agent/logs", "dep:infraternal-plugin-logs", "dep:infraterna
 proxy = ["infraternal-agent/proxy"]
 # Opt-in namespace proof compiles the existing node engine in this test process.
 mesh-transport-proof = ["mesh", "remote", "infraternal-agent/mesh", "infraternal-plugin-mesh/test-support", "infraternal-plugin-remote/test-support"]
-remote = ["infraternal-shim/ca-handoff", "dep:infraternal-plugin-remote", "infraternal-plugin-remote/server", "infraternal-agent/remote", "dep:quinn", "dep:hyper", "dep:hyper-util", "dep:tokio-tungstenite", "dep:infraternal-link", "infraternal-link/quic", "dep:infraternal-roster"]
+remote = ["web-forward", "infraternal-shim/ca-handoff", "dep:infraternal-plugin-remote", "infraternal-plugin-remote/server", "infraternal-agent/remote", "dep:quinn", "dep:hyper", "dep:hyper-util", "dep:tokio-tungstenite", "dep:infraternal-link", "infraternal-link/quic", "dep:infraternal-roster"]
 
 ssh = ["dep:infraternal-plugin-ssh", "dep:hyper", "dep:hyper-util", "dep:tokio-openssl", "dep:http-body-util"]
 
@@ -42,6 +45,12 @@ hyper-util = { workspace = true, optional = true }
 tokio-openssl = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 httpdate = "1.0.3"
+# The app file server takes its socket-activated listeners with `pidfd_getfd`, a safe duplicate of an inherited
+# descriptor (D436, #892); already linked by the `infraternal` binary.
+rustix = { version = "1.1.6", features = ["process"] }
+# The app file server hands each request to the router of the slot it names (`ServiceExt::oneshot`); axum already
+# links this crate.
+tower.workspace = true
 infraternal-plugin-ssh = { path = "../plugins/ssh", version = "0.1.0", optional = true }
 infraternal-plugin-api = { workspace = true, features = ["socket-host"] }
 infraternal-plugin-remote = { path = "../plugins/remote", version = "0.1.0", optional = true, default-features = false }
@@ -123,7 +132,8 @@ tokio-openssl.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 aes-gcm.workspace = true
 hkdf.workspace = true
-nix = { workspace = true, features = ["time"] }
+# inotify: a stand-in for root's release helper waits for the server's request (D436).
+nix = { workspace = true, features = ["time", "inotify"] }
 tower.workspace = true
 http-body-util.workspace = true
 tokio-tungstenite.workspace = true
@@ -141,6 +151,11 @@ required-features = ["mesh-transport-proof"]
 [[example]]
 name = "mesh_relay_https_fixture"
 required-features = ["mesh-transport-proof"]
+
+# The app file server hop's price (D436, #892); run through scripts/bench/web-forward-bench.
+[[example]]
+name = "web_forward_bench"
+required-features = ["web-forward"]
 
 [[example]]
 name = "layout_bench"

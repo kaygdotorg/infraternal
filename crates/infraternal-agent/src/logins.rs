@@ -26,6 +26,10 @@ pub(crate) enum RootlessRefusal {
     ExecutionAccountMissing(u32),
     /// The account exists but is not the one this infraternal agent runs as.
     OtherAccount,
+    /// The account is this infraternal agent's own, and that account is the unprivileged
+    /// system server's (`infraternal-server`). A shell there could read the server's data,
+    /// so it never opens one (D422, D436, #892); see [`refuse_own_account`].
+    ServerAccount,
 }
 
 impl std::fmt::Display for RootlessRefusal {
@@ -34,6 +38,7 @@ impl std::fmt::Display for RootlessRefusal {
             Self::NoMatchingLogin => "preferred account is absent on a rootless host",
             Self::ExecutionAccountMissing(_) => "enrolled account is absent on a rootless host",
             Self::OtherAccount => "rootless host cannot change account",
+            Self::ServerAccount => "the server's own account never opens a shell",
         })
     }
 }
@@ -50,6 +55,51 @@ impl RootlessRefusal {
     pub(crate) fn of(error: &io::Error) -> Option<Self> {
         error.get_ref()?.downcast_ref::<Self>().copied()
     }
+}
+
+/// Set once at start when the server says this infraternal agent runs as the unprivileged
+/// system server's own account (`agent --refuse-own-account`, D436, #892).
+static REFUSES_OWN_ACCOUNT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Refuse every login and shell as this process's own account from now on (D422, D436).
+///
+/// The unprivileged system server starts its embedded infraternal agent as its own account,
+/// `infraternal-server`, which owns the server's data. A shell as that account could read it,
+/// so the server asks its agent to refuse them; the person sees the usual rootless refusal,
+/// which names installing the infraternal agent on the device as the fix. Call it before the
+/// agent serves. A root agent or a per-user agent never calls it.
+///
+/// It also turns on the proxy plugin's switch, so no Traefik child runs as that account either:
+/// the server's hardened unit has no cgroup delegation to contain one, and the account owns the
+/// server's data.
+pub fn refuse_own_account() {
+    REFUSES_OWN_ACCOUNT.store(true, std::sync::atomic::Ordering::Release);
+    #[cfg(feature = "proxy")]
+    infraternal_plugin_proxy::supervisor::refuse_own_account();
+}
+
+/// Refuse a login or shell as `uid` when it is this process's own account and
+/// [`refuse_own_account`] was called.
+/// # Errors
+/// [`RootlessRefusal::ServerAccount`] as `PermissionDenied`.
+pub(crate) fn own_account_open(uid: u32) -> io::Result<()> {
+    own_account_open_for(
+        REFUSES_OWN_ACCOUNT.load(std::sync::atomic::Ordering::Acquire),
+        uid,
+        Uid::effective().as_raw(),
+    )
+}
+
+/// [`own_account_open`] with the switch and this process's uid (`own`) passed in, so tests
+/// run it as any account.
+/// # Errors
+/// As [`own_account_open`].
+pub(crate) fn own_account_open_for(refuses: bool, uid: u32, own: u32) -> io::Result<()> {
+    if refuses && uid == own {
+        return Err(RootlessRefusal::ServerAccount.denied());
+    }
+    Ok(())
 }
 
 /// A root infraternal agent on a host without systemd refuses person logins

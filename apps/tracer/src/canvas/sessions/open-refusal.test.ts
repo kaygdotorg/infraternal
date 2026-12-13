@@ -47,11 +47,11 @@ test("a rootless server says why it cannot open a shell and what to do (#327)", 
   const permission = terminalRefusal(await refusal({ error: "terminal unavailable", reason: "permission" }), "test");
   const noLogin = terminalRefusal(await refusal({ error: "terminal unavailable", reason: "no_login" }), "test");
   expect(permission).toEqual({
-    message: "This server runs without root, so it can only open shells as its own user. Add a device to work elsewhere.",
+    message: "This server runs without root, so it can't open shells as other accounts. Install the infraternal agent on this device, or add another device.",
     sessionList: false, action: "add-host",
   });
   expect(noLogin).toEqual({
-    message: "This server runs without root, so it can only open shells as its own user. Add a device to work elsewhere.",
+    message: "This server runs without root, so it can't open shells as other accounts. Install the infraternal agent on this device, or add another device.",
     sessionList: false, action: "add-host",
   });
   // A genuinely malformed request keeps its own wording.

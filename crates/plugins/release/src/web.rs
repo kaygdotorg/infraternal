@@ -22,13 +22,18 @@
 //! **Unpacking is strict.** Only regular files and folders, with plain relative names
 //! (no `..`, no absolute paths, no links of any kind, no devices), at most
 //! [`MAX_ENTRIES`] entries and [`MAX_ARCHIVE`] bytes, each name at most
-//! [`MAX_NAME`] bytes. Everything is created fresh and private (folders 0700, files
-//! 0600, never following a link), so even a signed archive cannot write outside its
-//! folder or replace a file twice.
+//! [`MAX_NAME`] bytes. Everything is created fresh, never following a link, so even a
+//! signed archive cannot write outside its folder or replace a file twice.
+//!
+//! **Modes ([`Modes`]).** The caller picks the permission bits. The server's own copies
+//! stay private ([`Modes::PRIVATE`], folders 0700 and files 0600). The root release
+//! folder that unprivileged service accounts read from uses [`Modes::ROOT_RELEASE`]
+//! (0755 and 0644, D436). Each folder and file gets its mode with an explicit `fchmod`
+//! after it is created, so the process umask never narrows (or widens) the result.
 use std::{
-    fs::File,
+    fs::{File, Permissions},
     io::{self, Read},
-    os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -42,6 +47,35 @@ pub const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
 pub const MAX_ENTRIES: usize = 8192;
 /// The longest relative name inside the archive, in bytes.
 pub const MAX_NAME: usize = 512;
+
+/// The permission bits [`extract_with_modes`] gives each folder and file it creates.
+///
+/// Only permission bits belong here (no set-id or sticky bits). They are applied with an
+/// explicit `fchmod`, so they hold exactly whatever the process umask is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Modes {
+    /// The mode of every folder, the unpacked root folder included.
+    pub dir: u32,
+    /// The mode of every regular file.
+    pub file: u32,
+}
+
+impl Modes {
+    /// Private to the account that unpacks: folders 0700, files 0600. The server's own
+    /// release copies and add-host cache use this; [`extract`] always does.
+    pub const PRIVATE: Self = Self {
+        dir: 0o700,
+        file: 0o600,
+    };
+
+    /// The root-owned release layout under `/var/lib/infraternal/releases` (D436, #892):
+    /// folders 0755 and files 0644, so the unprivileged server and app file server
+    /// accounts can read a release that only root can change.
+    pub const ROOT_RELEASE: Self = Self {
+        dir: 0o755,
+        file: 0o644,
+    };
+}
 
 /// Whether the signed checksum list `sums` names the web archive.
 ///
@@ -59,28 +93,38 @@ pub fn listed(sums: &[u8]) -> bool {
     })
 }
 
-/// Unpack the verified web `archive` into the new folder `folder`.
+/// Unpack the verified web `archive` into the new, private folder `folder`.
 ///
-/// `folder` must not exist; it is created 0700 and holds the archive's files (0600) and
-/// folders (0700). The archive is read with positional reads, so the caller's file offset
-/// is untouched, and the caller keeps it unchanged (a private, locked folder) between its
-/// verification and this call. The contents are flushed before this returns. On any
-/// refusal the partly written folder is left for the caller to remove (it lives in a
-/// `download-*` folder that the update folder's sweep deletes).
+/// The same as [`extract_with_modes`] with [`Modes::PRIVATE`]: folders 0700, files 0600.
+/// The server's update and adopt paths use this.
+/// # Errors
+/// As [`extract_with_modes`].
+pub fn extract(archive: &File, folder: &Path) -> Result<(), &'static str> {
+    extract_with_modes(archive, folder, Modes::PRIVATE)
+}
+
+/// Unpack the verified web `archive` into the new folder `folder`, giving folders
+/// `modes.dir` and files `modes.file`.
+///
+/// `folder` must not exist; it is created with `modes.dir` and holds the archive's files
+/// and folders. Each mode is set with an explicit `fchmod` after creation, so a
+/// restrictive umask cannot narrow it. The archive is read with positional reads, so the
+/// caller's file offset is untouched, and the caller keeps it unchanged (a private, locked
+/// folder) between its verification and this call. The contents are flushed before this
+/// returns. On any refusal the partly written folder is left for the caller to remove
+/// (the server's copy lives in a `download-*` folder that the update folder's sweep
+/// deletes).
 /// # Errors
 /// A fixed public reason: the archive is not a well-formed tar, holds anything other
 /// than plain files and folders under plain relative names, is over its bounds, or could
 /// not be written.
-pub fn extract(archive: &File, folder: &Path) -> Result<(), &'static str> {
+pub fn extract_with_modes(archive: &File, folder: &Path, modes: Modes) -> Result<(), &'static str> {
     let refused = "the release's web build is malformed";
     let saved = "the release's web build could not be unpacked";
     if archive.metadata().map_err(|_| saved)?.len() > MAX_ARCHIVE {
         return Err("the release's web build is oversized");
     }
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(folder)
-        .map_err(|_| saved)?;
+    create_folder(folder, modes.dir).map_err(|_| saved)?;
     let mut entries = 0usize;
     let mut tar = tar::Archive::new(Positional {
         file: archive,
@@ -107,7 +151,7 @@ pub fn extract(archive: &File, folder: &Path) -> Result<(), &'static str> {
         let target = folder.join(&relative);
         match kind {
             tar::EntryType::Directory => {
-                match std::fs::DirBuilder::new().mode(0o700).create(&target) {
+                match create_folder(&target, modes.dir) {
                     Ok(()) => {}
                     // A folder may appear after files inside it already created it.
                     Err(error)
@@ -118,15 +162,18 @@ pub fn extract(archive: &File, folder: &Path) -> Result<(), &'static str> {
             }
             tar::EntryType::Regular | tar::EntryType::Continuous => {
                 if let Some(parent) = relative.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    make_folders(folder, parent).map_err(|()| refused)?;
+                    make_folders(folder, parent, modes.dir).map_err(|()| refused)?;
                 }
                 let mut file = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .mode(0o600)
+                    .mode(modes.file)
                     .custom_flags(nix::libc::O_NOFOLLOW)
                     .open(&target)
                     .map_err(|_| refused)?;
+                // `fchmod` on the new file: the umask may have narrowed the create mode.
+                file.set_permissions(Permissions::from_mode(modes.file))
+                    .map_err(|_| saved)?;
                 let size = entry.header().size().map_err(|_| refused)?;
                 if size > MAX_ARCHIVE {
                     return Err(refused);
@@ -244,19 +291,34 @@ fn real_folder(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
 
-/// Create each folder of `relative` under `root` (0700) that does not exist yet. An
-/// existing entry must be a real folder: nothing here follows a link.
-fn make_folders(root: &Path, relative: &Path) -> Result<(), ()> {
+/// Create each folder of `relative` under `root` (with mode `dir_mode`) that does not
+/// exist yet. An existing entry must be a real folder: nothing here follows a link.
+fn make_folders(root: &Path, relative: &Path, dir_mode: u32) -> Result<(), ()> {
     let mut path = root.to_owned();
     for part in relative.components() {
         path.push(part);
-        match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+        match create_folder(&path, dir_mode) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists && real_folder(&path) => {}
             Err(_) => return Err(()),
         }
     }
     Ok(())
+}
+
+/// Create the new folder `path` and give it exactly `mode`, whatever the umask is.
+///
+/// The folder is made with `mkdir`, then opened without following a link and set with
+/// `fchmod` on that handle, so the mode lands on the folder just made and never on a link
+/// target. An existing entry fails with [`io::ErrorKind::AlreadyExists`] from `mkdir`, as
+/// a plain `mkdir` would, and keeps its mode.
+fn create_folder(path: &Path, mode: u32) -> io::Result<()> {
+    std::fs::DirBuilder::new().mode(mode).create(path)?;
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(path)?;
+    handle.set_permissions(Permissions::from_mode(mode))
 }
 
 /// Flush the unpacked files to disk: one `syncfs` on Linux, otherwise each file.

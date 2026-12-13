@@ -17,12 +17,37 @@ pub fn initialize_private_key_memory() -> Result<(), crate::ServerError> {
     )
 }
 
-/// Applies the memory-protection result for private keys. As root it refuses to continue without locked memory and core-dump exclusion; as an unprivileged development account it only warns.
-fn enforce_private_key_memory(protection: i32, root: bool) -> Result<(), crate::ServerError> {
+/// The locked-memory limit the system server's unit grants (`LimitMEMLOCK=8M`, D436, #892).
+///
+/// The unprivileged system server has no `CAP_IPC_LOCK`, so everything it locks must fit
+/// under this limit. The OpenSSL secure heap is the only locked region it asks for.
+pub const SYSTEM_UNIT_MEMLOCK_BYTES: usize = 8 << 20;
+
+// The one locked heap must fit the unit's limit, with room left for the kernel's own
+// accounting; a larger heap would make every unprivileged system start fail closed.
+const _: () = assert!(infraternal_shim::openssl_secure::HEAP_BYTES <= SYSTEM_UNIT_MEMLOCK_BYTES);
+
+/// [`initialize_private_key_memory`] for the server serving `data`.
+///
+/// Besides root, the unprivileged system server (D436, #892) also refuses to start
+/// without locked, dump-excluded key memory: it holds the same CA as a root server did. Its
+/// unit's `LimitMEMLOCK` ([`SYSTEM_UNIT_MEMLOCK_BYTES`]) covers the secure heap. Per-user
+/// and development servers still only warn.
+/// # Errors
+/// `PrivateKeyMemory` when a strict server cannot lock and exclude its key memory.
+pub fn initialize_private_key_memory_for(data: &std::path::Path) -> Result<(), crate::ServerError> {
+    let strict = nix::unistd::geteuid().is_root() || crate::system_scope::this_process(data);
+    enforce_private_key_memory(infraternal_shim::openssl_secure::initialize(), strict)
+}
+
+/// Applies the memory-protection result for private keys. A `strict` server (root, or the
+/// unprivileged system server) refuses to continue without locked memory and core-dump
+/// exclusion; a per-user or development account only warns.
+fn enforce_private_key_memory(protection: i32, strict: bool) -> Result<(), crate::ServerError> {
     if protection == 1 {
         return Ok(());
     }
-    if root {
+    if strict {
         return Err(crate::ServerError::PrivateKeyMemory);
     }
     tracing::warn!(

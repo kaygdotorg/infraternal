@@ -329,6 +329,7 @@ async fn server() -> Server {
         }),
         behind_proxy: false,
         trusted_proxies: Vec::new(),
+        inherited: crate::InheritedListeners::default(),
     };
     let pool = open_database(&data_dir).await.expect("real SQLite");
     // The update channel is in place before the server builds its plugins; people are added

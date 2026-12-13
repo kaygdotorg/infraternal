@@ -54,6 +54,7 @@ async fn configured_startup_generates_once_and_settings_shares_its_cold_lock() {
         tls: None,
         behind_proxy: true,
         trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
+        inherited: crate::InheritedListeners::default(),
     };
     let vault = crate::ssh_key::test_custody();
     let captured = Arc::new(StdMutex::new(None));

@@ -19,6 +19,14 @@ mod host_remove;
 mod mcp;
 #[cfg(feature = "release")]
 mod release_cli;
+/// The root release helper `__release-install`: installs verified releases for the
+/// unprivileged server (D436, #892).
+#[cfg(all(feature = "release", target_os = "linux"))]
+mod release_install;
+/// The root-server guard: a server running as root never starts beside the machine-wide
+/// infraternal agent (D436, #901 §5.4).
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
+mod root_guard;
 /// `infraternal server roster regenesis`: a deliberate roster re-genesis (#801 U5, R1 (a)).
 #[cfg(all(feature = "plugin-server", feature = "remote"))]
 mod roster_regenesis_cli;
@@ -102,6 +110,10 @@ mod install_paths;
 /// `SELinux` file-context labeling so systemd can start `<data>/updates/current/infraternal` (#211).
 #[cfg(all(feature = "plugin-server", target_os = "linux"))]
 mod selinux;
+/// `__server-tls-sync`: root copies the operator's HTTPS certificate and key for an
+/// unprivileged server (D436, #892).
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
+mod tls_sync;
 
 use std::{
     io::{self, IsTerminal, Write},
@@ -187,10 +199,57 @@ struct InstallArgs {
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// The listening sockets the service manager passed to this process (socket
+/// activation, D436, #892), or why they were refused. `main` fills it before
+/// any thread exists; the server start takes it once ([`adopted_listeners`]).
+/// Other roles never look at it, and an unclaimed set closes at exit.
+#[cfg(all(feature = "plugin-server", unix))]
+static ADOPTED_LISTENERS: std::sync::Mutex<Option<AdoptedListeners>> = std::sync::Mutex::new(None);
+
+/// What [`infraternal_shim::listen_fds::adopt`] returned in `main`.
+#[cfg(all(feature = "plugin-server", unix))]
+type AdoptedListeners =
+    Result<infraternal_shim::listen_fds::ListenFds, infraternal_shim::listen_fds::Error>;
+
+/// The first argument of the app file server, `infraternal __web-files` (D436, #892).
+///
+/// It is spelled here rather than taken from `web_files::COMMAND` because the
+/// adopt in `main` is built with `plugin-server`, while the file server needs
+/// `release` as well; a test keeps the two spellings equal.
+#[cfg(all(feature = "plugin-server", unix))]
+const WEB_FILES_COMMAND: &str = "__web-files";
+
+/// Whether `main` should take the server's socket-activated listeners for a
+/// process whose first argument is `first`.
+///
+/// Every command adopts except the app file server. Its socket units pass the
+/// names `http` and `reload`, which the server's name list refuses; adopting
+/// them here would fail and also remove `LISTEN_*` before the file server reads
+/// them, so it could not start. The file server takes its own descriptors by
+/// `LISTEN_FDNAMES` (D436, #892).
+#[cfg(all(feature = "plugin-server", unix))]
+fn adopts_server_listeners(first: Option<&std::ffi::OsStr>) -> bool {
+    first != Some(std::ffi::OsStr::new(WEB_FILES_COMMAND))
+}
+
 /// The process entry point: initialize OpenSSL, then dispatch the invocation.
 fn main() -> ExitCode {
     // The start-up timeline in the status output counts from here (#580).
     infraternal_plugin_api::startup::begin();
+    // Take over sockets passed by the service manager first: adoption removes
+    // `LISTEN_*` from the environment, which is only sound while this is the
+    // only thread, and claiming descriptors 3.. before anything else opens a
+    // file keeps their numbers unambiguous (D436). Without the variables this
+    // is a no-op. A refusal is kept and reported only if this is the server.
+    // The app file server is skipped: it takes its own `http` and `reload`
+    // descriptors ([`adopts_server_listeners`]).
+    #[cfg(all(feature = "plugin-server", unix))]
+    if adopts_server_listeners(std::env::args_os().nth(1).as_deref()) {
+        let adopted = infraternal_shim::listen_fds::adopt();
+        *ADOPTED_LISTENERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(adopted);
+    }
     // Log lines carry their own UTC time when standard error is a log file (launchd's
     // agent.log); journald and terminals keep their lines as they were (#843).
     infraternal_plugin_api::log_line::init();
@@ -242,6 +301,21 @@ fn run_invocation() -> ExitCode {
     }
     #[cfg(all(feature = "plugin-server", target_os = "linux"))]
     if let Some(result) = install_move::manager::run_if_requested() {
+        return result;
+    }
+    // The root release helper's oneshot entry, before any runtime or thread (D436).
+    #[cfg(all(feature = "release", target_os = "linux"))]
+    if let Some(result) = release_install::run_if_requested() {
+        return result;
+    }
+    // The app file server's entry (D436): it takes its socket-activated listeners and builds its own small runtime.
+    #[cfg(all(feature = "release", target_os = "linux"))]
+    if let Some(result) = infraternal_server::web_files::run_if_requested() {
+        return result;
+    }
+    // The root TLS copy for an unprivileged server runs before any runtime or thread (D436).
+    #[cfg(all(feature = "plugin-server", target_os = "linux"))]
+    if let Some(result) = tls_sync::run_if_requested() {
         return result;
     }
     // The macOS PTY child's private entry runs before any runtime or thread
@@ -1718,6 +1792,10 @@ fn run_unavailable(action: &ActionDefinition, json_output: bool) -> ExitCode {
     )
 }
 
+/// `infraternal server`: read the configuration and run the server in the foreground.
+///
+/// A server running as root on the system data folder refuses to start while the
+/// machine-wide infraternal agent is set up on this device (#901 §5.4, D436).
 #[cfg(feature = "plugin-server")]
 fn run_server(matches: &ArgMatches, json_output: bool) -> ExitCode {
     if !server_configuration_was_supplied(matches) {
@@ -1744,6 +1822,12 @@ fn run_server(matches: &ArgMatches, json_output: bool) -> ExitCode {
             );
         }
     };
+    // A root server must never run beside the machine-wide infraternal agent (#901 §5.4).
+    // The refusal exits with its own status (see `GuardRefusal`).
+    #[cfg(target_os = "linux")]
+    if let Some(refusal) = GuardRefusal::from_reason(root_guard::startup_refusal(&args.data)) {
+        return refusal.report(json_output);
+    }
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
         return report_failure(
             "server",
@@ -1753,6 +1837,47 @@ fn run_server(matches: &ArgMatches, json_output: bool) -> ExitCode {
         );
     };
     run_server_foreground(args, runtime, json_output)
+}
+
+/// How `infraternal server` reports a start the root-server guard refused (#901 §5.4, D436).
+///
+/// The decision and its exit status live here, apart from `run_server`, so a unit test pins
+/// them: the status must be [`install::ROOT_GUARD_EXIT`] (3), the one every root unit names in
+/// `RestartPreventExitStatus=`. Reported as a plain failure (exit 1), the refused start would
+/// be retried by `Restart=` until systemd's start limit trips.
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
+#[derive(Debug)]
+struct GuardRefusal {
+    /// The guard's reason and what to do about it, for the journal.
+    details: String,
+    /// The exit status the server ends with.
+    exit: Exit,
+}
+
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
+impl GuardRefusal {
+    /// The refusal for the guard's `reason` (from `root_guard::startup_refusal`), or
+    /// `None` when the guard let the server start.
+    fn from_reason(reason: Option<String>) -> Option<Self> {
+        reason.map(|reason| Self {
+            details: format!(
+                "{reason}; install the server with sudo infraternal server init --system, which \
+                 runs it as its own account"
+            ),
+            exit: install::ROOT_GUARD_EXIT,
+        })
+    }
+
+    /// Print the refusal and return its exit status, [`GuardRefusal::exit`].
+    fn report(self, json_output: bool) -> ExitCode {
+        report_failure_as(
+            "server",
+            "The server refuses to start as root on this device.",
+            self.details,
+            json_output,
+            self.exit,
+        )
+    }
 }
 
 #[cfg(feature = "plugin-server")]
@@ -2068,6 +2193,18 @@ fn run_server_init(matches: &ArgMatches, json_output: bool) -> ExitCode {
         Ok(folders) => {
             args.data = folders.data;
             args.web_root = folders.web_root;
+            #[cfg(all(feature = "plugin-server", target_os = "linux"))]
+            if matches.get_one::<String>("web_root").is_none() {
+                args.web_root = rerun_web_folder(scope, args.web_root.take(), || {
+                    (
+                        std::fs::read_to_string(
+                            Path::new(install::units::UNIT_DIR).join(install::units::WEB_SERVICE),
+                        )
+                        .ok(),
+                        install_paths::bundled_web_root(&environment),
+                    )
+                });
+            }
         }
         Err(error) => {
             return report_failure(
@@ -2244,10 +2381,53 @@ fn run_server_init(matches: &ArgMatches, json_output: bool) -> ExitCode {
     install_server("server init", &args, &install_args, moved, json_output)
 }
 
+/// The web folder a re-run of `server init --system` works with, when no `--web-root` was
+/// given: `resolved` as chosen from the installed unit, except where that unit is the
+/// unprivileged server's (D436).
+///
+/// That unit's `--web-root` is the app file server's socket (`units::WEB_HTTP_PATH`), not a
+/// folder, so the root folder check refused every re-run of an install with a web build
+/// (#892, strict re-check of r4). The re-run then takes what the first run took: the fixed
+/// folder `infraternal-web.service` records for a dev build, otherwise the bundled `web/`
+/// beside the binary (or none). `installed` reads those two only when needed; it returns
+/// the app file server unit's text, if any, and the bundled folder.
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
+fn rerun_web_folder(
+    scope: install_paths::Scope,
+    resolved: Option<PathBuf>,
+    installed: impl FnOnce() -> (Option<String>, Option<PathBuf>),
+) -> Option<PathBuf> {
+    if scope != install_paths::Scope::System
+        || resolved.as_deref() != Some(Path::new(install::units::WEB_HTTP_PATH))
+    {
+        return resolved;
+    }
+    let (web_unit, bundled) = installed();
+    web_unit
+        .as_deref()
+        .and_then(install::units::fixed_web_folder)
+        .or(bundled)
+}
+
+/// Whether a re-run of `server init` keeps the recorded folder as it is: a system server
+/// whose unit already names the unprivileged server's folder (D436).
+///
+/// That folder belongs to `infraternal-server`, and the D395 move only ever handles folders
+/// root owns: its checks refuse an entry of another account, so planning a move there made a
+/// second `server init --system` on an installed server fail (#892 VM proof run 6). There is
+/// nothing to move either way, because the folder already is the standard one. The skip also
+/// hides an unfinished D395 move into that folder; under fresh-only installs such a folder is
+/// root's, and `server init --system` refuses it as a root server's data before writing units.
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
+fn keeps_unprivileged_folder(scope: install_paths::Scope, recorded: &Path) -> bool {
+    scope == install_paths::Scope::System && recorded == Path::new(install::units::SERVER_DATA)
+}
+
 /// Plan the move of an existing unit's data folder to the D395 default [#516].
 ///
-/// Nothing is planned for a fresh install, an explicit `--data`, or a unit
-/// already at the standard folder with no unfinished move.
+/// Nothing is planned for a fresh install, an explicit `--data`, a unit
+/// already at the standard folder with no unfinished move, or the unprivileged
+/// system server ([`keeps_unprivileged_folder`]).
 #[cfg(feature = "plugin-server")]
 fn plan_server_data_move(
     explicit_data: bool,
@@ -2260,6 +2440,10 @@ fn plan_server_data_move(
     let Some(recorded) = recorded else {
         return Ok(None);
     };
+    #[cfg(target_os = "linux")]
+    if keeps_unprivileged_folder(scope, recorded) {
+        return Ok(None);
+    }
     // Rewrite the unit the recorded folder was read from, found the way
     // `recorded_server_unit` finds it, so reading and rewriting never disagree.
     let file = format!("{name}.service");
@@ -2278,13 +2462,6 @@ fn plan_server_data_move(
     };
     let target =
         install_paths::server_data_dir(scope, environment).map_err(|error| error.to_string())?;
-    #[cfg(target_os = "linux")]
-    let target = if scope == install_paths::Scope::System && target == environment.linux_system_base
-    {
-        combined_server_move_target(target, recorded, &unit)?
-    } else {
-        target
-    };
     if explicit_data {
         #[cfg(target_os = "linux")]
         let requested =
@@ -2297,24 +2474,6 @@ fn plan_server_data_move(
         return Ok(None);
     }
     install_move::plan(recorded, &target, &unit).map_err(|error| error.to_string())
-}
-
-/// Keep the systemd-selected private child or resume a recorded cutover to it.
-#[cfg(all(target_os = "linux", feature = "plugin-server"))]
-fn combined_server_move_target(
-    base: PathBuf,
-    recorded: &Path,
-    unit: &Path,
-) -> Result<PathBuf, String> {
-    let child = base.join("server");
-    if recorded == child
-        || install_move::manager::requested(&child).map_err(|error| error.to_string())?
-        || install_move::pending(&child, unit).map_err(|error| error.to_string())?
-    {
-        Ok(child)
-    } else {
-        Ok(base)
-    }
 }
 
 /// The move as JSON for `--json`: folders, method and any leftover to remove.
@@ -2626,7 +2785,7 @@ fn run_server_foreground(
     let remote_requested = options.remote_listen.is_some();
     #[cfg(feature = "release")]
     let release_web = serve_release_web(&mut args);
-    let config = match server_config(args) {
+    let mut config = match server_config(args) {
         Ok(config) => config,
         Err(error) => {
             return report_failure(
@@ -2637,6 +2796,26 @@ fn run_server_foreground(
             );
         }
     };
+    // The server keeps a handle on the passed sockets: a warm restart takes them back out
+    // (`for_restart`) to hand them to the new image.
+    #[cfg(unix)]
+    let listeners = match adopted_listeners() {
+        Ok(inherited) => {
+            config.inherited = inherited.clone();
+            inherited
+        }
+        Err(error) => {
+            return report_failure(
+                "server",
+                "The server could not use the sockets the service manager passed.",
+                error,
+                json_output,
+            );
+        }
+    };
+    // Only a warm restart hands the sockets on, and builds without the remote plugin have none.
+    #[cfg(all(unix, not(feature = "remote")))]
+    drop(listeners);
     #[cfg(feature = "remote")]
     infraternal_plugin_api::name_lookup::set_bypass_hosts([config.public_origin.as_str()]);
     #[cfg(all(feature = "plugin-mesh", any(target_os = "linux", target_os = "macos")))]
@@ -2656,8 +2835,9 @@ fn run_server_foreground(
     let stopped = match block_on(&runtime, remote_server::serve(config, options)) {
         #[cfg(feature = "remote")]
         Ok(remote_server::Outcome::Restart(replacement)) => {
-            // Same-PID exec consumes the runtime after cancelling server tasks.
-            return restart::replace(runtime, *replacement, json_output);
+            // Same-PID exec consumes the runtime after cancelling server tasks. The passed
+            // sockets go with it (D436, #892).
+            return restart::replace(runtime, *replacement, listeners.for_restart(), json_output);
         }
         Ok(remote_server::Outcome::Stopped) => Ok(()),
         Err(error) => Err(error),
@@ -3269,7 +3449,55 @@ fn server_config(args: ServerArgs) -> Result<infraternal_server::ServerConfig, S
         tls,
         behind_proxy: args.behind_proxy,
         trusted_proxies: args.trusted_proxies,
+        // `run_server_foreground` puts the adopted sockets in.
+        inherited: infraternal_server::InheritedListeners::default(),
     })
+}
+
+/// The sockets `main` adopted, for this server start (D436, #892).
+///
+/// They are handed out once. A second start in the same process (a refused
+/// replacement exec re-enters the dispatch) gets none, but keeps the unit's
+/// `INFRATERNAL_SOCKET_ACTIVATED` flag, so it fails closed instead of binding
+/// ports the passed sockets still hold.
+///
+/// # Errors
+/// The reason adoption refused the passed sockets.
+#[cfg(all(feature = "plugin-server", unix))]
+fn adopted_listeners() -> Result<infraternal_server::InheritedListeners, String> {
+    use infraternal_shim::listen_fds::{ACTIVATED_ENV, ListenFds};
+    let adopted = ADOPTED_LISTENERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let set = if let Some(adopted) = adopted {
+        adopted.map_err(|error| error.to_string())?
+    } else {
+        let activated = std::env::var_os(ACTIVATED_ENV).is_some_and(|value| value == "1");
+        ListenFds::from_fds(std::iter::empty(), activated).map_err(|error| error.to_string())?
+    };
+    Ok(infraternal_server::InheritedListeners::new(set))
+}
+
+/// Put the passed sockets a refused warm restart still holds back where the next server
+/// start in this process takes them ([`adopted_listeners`]), D436, #892.
+///
+/// When neither the new image nor the recovery image could be executed, the server starts
+/// again in the code already loaded (`run_invocation`). It must serve the same sockets: the
+/// service manager will not pass them again, and an unprivileged server cannot bind them. The
+/// sockets travel as values through this process-wide slot, never through the environment.
+/// An empty list (a server that bound its own sockets) leaves the slot as it is.
+#[cfg(all(feature = "remote", feature = "plugin-server", unix))]
+fn readopt_listeners(listeners: Vec<(infraternal_shim::listen_fds::Name, std::os::fd::OwnedFd)>) {
+    use infraternal_shim::listen_fds::{ACTIVATED_ENV, ListenFds};
+    if listeners.is_empty() {
+        return;
+    }
+    let activated = std::env::var_os(ACTIVATED_ENV).is_some_and(|value| value == "1");
+    let set = ListenFds::from_fds(listeners, activated);
+    *ADOPTED_LISTENERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(set);
 }
 
 #[cfg(feature = "plugin-server")]
@@ -3429,6 +3657,38 @@ fn run_shim(
         return infraternal_shim::run_with_login_group(config, retention, group);
     }
     infraternal_shim::run_with_retention(config, retention)
+}
+
+#[cfg(all(test, feature = "plugin-server", unix))]
+mod adopt_skip_tests {
+    //! Keeps the server's socket adoption away from the app file server (D436, #892).
+
+    use super::{WEB_FILES_COMMAND, adopts_server_listeners};
+    use std::ffi::OsStr;
+
+    /// The file server keeps `LISTEN_*` for itself; every other command adopts.
+    #[test]
+    fn web_files_skips_server_adopt() {
+        for (first, adopts) in [
+            ("__web-files", false),
+            ("server", true),
+            ("__release-install", true),
+        ] {
+            assert_eq!(
+                adopts_server_listeners(Some(OsStr::new(first))),
+                adopts,
+                "{first}"
+            );
+        }
+        assert!(adopts_server_listeners(None));
+    }
+
+    /// The spelling in `main` stays the file server's own command name.
+    #[cfg(all(feature = "release", target_os = "linux"))]
+    #[test]
+    fn web_files_command_matches_the_file_server() {
+        assert_eq!(WEB_FILES_COMMAND, infraternal_server::web_files::COMMAND);
+    }
 }
 
 #[cfg(test)]
@@ -4085,5 +4345,139 @@ mod server_stop_tests {
         drop(release);
         result.expect("the runtime stop waited for detached blocking work");
         assert!(began.elapsed() < super::SERVER_STOP_BLOCKING_GRACE * 5);
+    }
+}
+
+/// Pins the root-server guard's exit status at server startup (#901 §5.4, #892 review P3-4).
+#[cfg(all(test, feature = "plugin-server", target_os = "linux"))]
+mod root_guard_exit_tests {
+    use super::{Exit, ExitCode, GuardRefusal, install};
+
+    /// A refused start exits 3 (not allowed), the status root units name in
+    /// `RestartPreventExitStatus=`; never the plain failure (1) that systemd would retry.
+    #[test]
+    fn a_refused_root_start_exits_with_the_status_units_do_not_restart() {
+        let refusal = GuardRefusal::from_reason(Some(
+            "the machine-wide infraternal agent is set up on this device".to_owned(),
+        ))
+        .expect("a reason refuses the start");
+        assert_eq!(refusal.exit, Exit::NotAllowed);
+        assert_eq!(refusal.exit.code(), 3);
+        assert_ne!(refusal.exit, Exit::Failed);
+        assert_eq!(refusal.exit, install::ROOT_GUARD_EXIT);
+        assert_eq!(
+            install::ROOT_GUARD_UNIT_LINE,
+            format!("RestartPreventExitStatus={}", refusal.exit.code())
+        );
+        assert!(
+            refusal
+                .details
+                .starts_with("the machine-wide infraternal agent is set up on this device; ")
+        );
+        assert!(refusal.details.contains("server init --system"));
+    }
+
+    /// The status the process actually ends with is the one `report` hands back to
+    /// `run_server`, so the pin goes through `report` too: a `report` that fell back to the
+    /// plain failure (exit 1) would fail here, whatever `from_reason` stores. Both output modes
+    /// are checked because they print to different streams.
+    #[test]
+    fn reporting_a_refused_root_start_returns_exit_3() {
+        for json_output in [true, false] {
+            let refusal = GuardRefusal::from_reason(Some(
+                "the machine-wide infraternal agent is set up on this device".to_owned(),
+            ))
+            .expect("a reason refuses the start");
+            let status = refusal.report(json_output);
+            assert_eq!(status, ExitCode::from(3), "json_output={json_output}");
+            assert_eq!(status, ExitCode::from(install::ROOT_GUARD_EXIT.code()));
+            assert_ne!(status, ExitCode::from(Exit::Failed.code()));
+        }
+    }
+
+    /// No reason from the guard means the server starts: there is nothing to report.
+    #[test]
+    fn no_guard_reason_lets_the_server_start() {
+        assert!(GuardRefusal::from_reason(None).is_none());
+    }
+}
+
+/// Pins which recorded folders a `server init` re-run leaves where they are (#892 VM proof
+/// run 6).
+#[cfg(all(test, feature = "plugin-server", target_os = "linux"))]
+mod keeps_unprivileged_folder_tests {
+    use super::{install_paths::Scope, keeps_unprivileged_folder};
+    use std::path::Path;
+
+    /// Only the system server on the unprivileged server's own folder skips the D395 move; a
+    /// per-user server, or a system unit naming any other folder, is still planned as before.
+    #[test]
+    fn only_the_system_server_on_its_own_folder_is_kept() {
+        let own = Path::new("/var/lib/infraternal/server");
+        assert!(keeps_unprivileged_folder(Scope::System, own));
+        assert!(!keeps_unprivileged_folder(Scope::User, own));
+        assert!(!keeps_unprivileged_folder(
+            Scope::System,
+            Path::new("/var/lib/infraternal")
+        ));
+        assert!(!keeps_unprivileged_folder(
+            Scope::System,
+            Path::new("/srv/infraternal")
+        ));
+    }
+}
+
+/// Pins which web folder a `server init --system` re-run works with when the installed unit
+/// is the unprivileged server's (#892, strict re-check of r4).
+#[cfg(all(test, feature = "plugin-server", target_os = "linux"))]
+mod rerun_web_folder_tests {
+    use super::{install, install_paths::Scope, rerun_web_folder};
+    use std::path::PathBuf;
+
+    /// The socket the server unit records is never taken for a folder: the fixed folder the
+    /// app file server unit records comes first, then the bundled one, then none. Any other
+    /// recorded folder, and a per-user install, keep what was resolved without reading more.
+    #[test]
+    fn the_app_file_server_socket_is_replaced_by_the_real_folder() {
+        let socket = Some(PathBuf::from(install::units::WEB_HTTP_PATH));
+        let fixed = format!(
+            "{}\n[Service]\nExecStart=\"/opt/i/infraternal\" \"__web-files\" \"--web-root\" \
+             \"/opt/infraternal/web\"\n",
+            install::units::MARKER
+        );
+        let releases = format!(
+            "{}\n[Service]\nExecStart=\"/opt/i/infraternal\" \"__web-files\"\n",
+            install::units::MARKER
+        );
+        let bundle = PathBuf::from("/opt/infraternal/releases/1/web");
+        assert_eq!(
+            rerun_web_folder(Scope::System, socket.clone(), || (
+                Some(fixed),
+                Some(bundle.clone())
+            )),
+            Some(PathBuf::from("/opt/infraternal/web"))
+        );
+        assert_eq!(
+            rerun_web_folder(Scope::System, socket.clone(), || (
+                Some(releases),
+                Some(bundle.clone())
+            )),
+            Some(bundle)
+        );
+        assert_eq!(
+            rerun_web_folder(Scope::System, socket.clone(), || (None, None)),
+            None
+        );
+        let unread = || -> (Option<String>, Option<PathBuf>) { panic!("read for nothing") };
+        assert_eq!(
+            rerun_web_folder(Scope::User, socket.clone(), unread),
+            socket
+        );
+        let folder = Some(PathBuf::from("/srv/web"));
+        assert_eq!(
+            rerun_web_folder(Scope::System, folder.clone(), unread),
+            folder
+        );
+        assert_eq!(rerun_web_folder(Scope::System, None, unread), None);
     }
 }

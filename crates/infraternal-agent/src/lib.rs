@@ -177,6 +177,22 @@ pub fn run_embedded(fd: i32, state: Option<std::path::PathBuf>) -> std::io::Resu
     run_embedded_with_mesh_state(fd, state, None)
 }
 
+/// Take the relay's UDP socket the server handed this process as `--relay-fd` (D436, #892
+/// plan r8) and give it to the mesh node, which runs every relay role on a clone of it.
+///
+/// The inherited number is first made close-on-exec, so no shell or helper this process
+/// starts ever holds the relay's port; the node keeps its own close-on-exec duplicate as the
+/// master copy. Call it once, before [`run_embedded_with_mesh_state`].
+/// # Errors
+/// A standard or closed descriptor, or one that is not a bound UDP socket. The caller then
+/// runs without it: the relay stays off and says why, the infraternal agent still starts.
+#[cfg(all(feature = "mesh", any(target_os = "linux", target_os = "macos")))]
+pub fn adopt_relay_socket(fd: i32) -> std::io::Result<()> {
+    infraternal_shim::protect_inherited_child_descriptor(fd)?;
+    let socket = infraternal_shim::readiness::duplicate_inherited(fd)?;
+    infraternal_plugin_mesh::node_actions::set_relay_socket(socket)
+}
+
 /// Run the inherited-fd daemon with an independent mesh state path when the server owns it.
 ///
 /// `state` still controls sessions and the other plugins. `mesh_state` changes only the Mesh

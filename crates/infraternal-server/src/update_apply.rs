@@ -26,8 +26,16 @@
 //!   [`failed_start_undo`] for the same warm undo instead of exiting. An exit would
 //!   bring the previous release back cold, which costs a passkey unlock (D217).
 //!
-//! The quiet-window task and the trial run only where the S3 check runs: a root,
-//! signed release build on Linux.
+//! The quiet-window task and the trial run only where the S3 check runs: a signed
+//! release build on Linux, running as root or as the unprivileged system server.
+//!
+//! **The unprivileged system server (D436, #892).** It cannot write the binaries it
+//! runs, so root's release helper installs them ([`releases_for`],
+//! `infraternal_plugin_release::helper`). Updates are available once root set the helper
+//! up. A switch asks the helper to `stage` the release and runs root's copy; a passed
+//! trial asks it to `commit`; an undo runs root's copy of the previous release; a trial
+//! left behind by a crash is aborted once the server serves. Rolling back a committed
+//! update is root's own command, which talks to [`crate::root_rollback`] on the control socket.
 //!
 //! **Staging hooks.** These are compiled only with the non-default `staging-trust`
 //! feature, which production builds refuse (`check-production-trust.py`).
@@ -37,9 +45,11 @@
 //! path without publishing anything.
 use infraternal_plugin_api::authority::{Admission, RestartAudit, ServerAdmin, Surface};
 use infraternal_plugin_release::{
-    apply::{self, Pending, Phase, PreparedPrevious, Resume, Switch, Undo},
+    apply::{self, Pending, Phase, PreparedPrevious, Releases, Resume, Switch, Undo},
     cli_link,
-    update::{self, Confirmed, Updater},
+    helper::{ANSWER_LIMIT, Helper},
+    installed::Op,
+    update::{self, Confirmed, Installer, Updater},
 };
 use std::{
     net::SocketAddr,
@@ -86,6 +96,70 @@ static TRIAL: Mutex<Option<Pending>> = Mutex::new(None);
 /// sockets wait in [`terminals_admitted`] until then (J1085).
 static TRIAL_OPEN: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
+
+/// Where this server's releases live and who installs them, for the data folder `data`:
+/// root's release folder and helper for the unprivileged system server (D436, #892), the
+/// server's own `updates/` folder otherwise.
+pub(crate) fn releases_for(data: &Path) -> Releases {
+    if crate::system_scope::this_process(data) {
+        Releases::Root(Helper::system(data))
+    } else {
+        Releases::Own
+    }
+}
+
+/// Whether this process may update the server at `data`, and the image it stages
+/// ([`update::availability_with`] with the installer [`releases_for`] names).
+///
+/// The unprivileged system server is available when root's helper is set up, and is
+/// never refused for not being root.
+/// # Errors
+/// The reason updates are off.
+pub(crate) fn availability(data: &Path) -> Result<&'static str, &'static str> {
+    let installer = match releases_for(data) {
+        Releases::Own => Installer::Itself,
+        Releases::Root(helper) => Installer::Helper {
+            ready: helper.ready(),
+        },
+    };
+    update::availability_with(crate::release_latest::release_build(), installer)
+}
+
+/// The folder the trial reads shim sockets from, to tell a session that ended from one
+/// the new release failed to list: `sessions/` inside the embedded infraternal agent's
+/// state folder. The unprivileged system server hands its agent `--state <data>/sessions`
+/// (plan r2 N2, N9); every other server uses the agent's default state folder.
+pub(crate) fn trial_sessions_folder(data: &Path) -> Option<PathBuf> {
+    trial_sessions_folder_in(data, crate::system_scope::this_process(data))
+}
+
+/// [`trial_sessions_folder`] with the scope given: `unprivileged` is whether `data` is
+/// served by the unprivileged system server.
+fn trial_sessions_folder_in(data: &Path, unprivileged: bool) -> Option<PathBuf> {
+    let state = unprivileged.then(|| data.join("sessions"));
+    infraternal_agent::sessions::state_path(state)
+        .ok()
+        .map(|state| state.join("sessions"))
+}
+
+/// Ask root's helper, off the async workers, to `abort` its trial of `version`: a switch
+/// the helper staged was given up before the exec (plan r4 G6). The helper's `abort` is
+/// idempotent, and the orphan reconcile at the next start catches a lost one.
+fn abort_root_trial(updates: &Path, version: String) {
+    let Some(data) = updates.parent() else {
+        return;
+    };
+    let helper = Helper::system(data);
+    drop(tokio::task::spawn_blocking(move || {
+        if let Err(error) = helper.request(Op::Abort, &version, ANSWER_LIMIT) {
+            tracing::warn!(
+                reason = error.public(),
+                detail = error.detail().unwrap_or(""),
+                "update_helper_abort_failed"
+            );
+        }
+    }));
+}
 
 /// Wait until this process may serve terminals: at once, unless it is a new release on
 /// trial, which takes no terminal traffic until its trial commits (J1085).
@@ -349,13 +423,17 @@ impl infraternal_plugin_release::applier::UpdateApplier for ServerApplier {
     }
 
     fn rollback_plan(&self) -> Option<infraternal_plugin_release::applier::RollbackPlan> {
-        apply::rollback_plan(&self.data, infraternal_plugin_api::VERSION, self.artifact).map(
-            |plan| infraternal_plugin_release::applier::RollbackPlan {
-                to: plan.to_version,
-                copy_taken_at: plan.copy_taken_at,
-                copy_id: plan.copy_id,
-            },
+        apply::rollback_plan_in(
+            &self.data,
+            infraternal_plugin_api::VERSION,
+            self.artifact,
+            &releases_for(&self.data),
         )
+        .map(|plan| infraternal_plugin_release::applier::RollbackPlan {
+            to: plan.to_version,
+            copy_taken_at: plan.copy_taken_at,
+            copy_id: plan.copy_id,
+        })
     }
 }
 
@@ -484,7 +562,7 @@ pub fn image_digest(file: &std::fs::File) -> Result<String, &'static str> {
 pub fn startup(data: &Path) -> Result<(), &'static str> {
     // A server that came back in-process after both execs failed admits terminals again.
     crate::update_activity::freeze(false);
-    if update::availability(crate::release_latest::release_build()).is_err() {
+    if availability(data).is_err() {
         return Ok(());
     }
     // Live shims keep the rolled-back release's writer cursors, so fresh attachments after
@@ -492,9 +570,12 @@ pub fn startup(data: &Path) -> Result<(), &'static str> {
     // The floor is read from the live database and written into the restored copy inside
     // the restore itself, before the copy is renamed over it (J1180 F5): only an undo that
     // restores opens the database, and a crash cannot lose the floor between the two steps.
-    let resumed = apply::resume_with(
+    // On root's folder a commit replay asks root's helper, which can take a moment; it
+    // only happens after a crash between a passed trial and its commit.
+    let resumed = apply::resume_in(
         data,
         infraternal_plugin_api::VERSION,
+        &releases_for(data),
         || {
             std::fs::File::open("/proc/self/exe")
                 .map_err(|_| "the running image could not be read")
@@ -572,6 +653,7 @@ pub(crate) fn start(
                 publish_cli_link,
             )
             .await;
+            reconcile_orphan_trial(&data).await;
         }
         if let Some(trial) = trial {
             // A trial ends in an exec (undo) or a commit; only after a commit does this
@@ -602,12 +684,35 @@ async fn recover_served_update(
     publish: impl FnOnce(&Path, &str, &str) + Send + 'static,
 ) {
     settle_served(data).await;
+    let releases = releases_for(data);
     let repair = {
         let (publish_data, publish_version, publish_artifact) =
             (data.to_owned(), running.to_owned(), artifact.to_owned());
-        apply::with_running_boot_image(data, running, artifact, running_image, move || {
-            publish(&publish_data, &publish_version, &publish_artifact);
-        })
+        let root = match &releases {
+            Releases::Own => None,
+            Releases::Root(helper) => Some(helper.clone()),
+        };
+        apply::with_running_boot_image_in(
+            data,
+            running,
+            artifact,
+            running_image,
+            &releases,
+            move || match root {
+                None => publish(&publish_data, &publish_version, &publish_artifact),
+                // The CLI on `PATH` is root's to publish: an idempotent `commit` of the
+                // running release republishes it (plan r4 G6).
+                Some(helper) => {
+                    if let Err(error) = helper.request(Op::Commit, &publish_version, ANSWER_LIMIT) {
+                        tracing::warn!(
+                            reason = error.public(),
+                            detail = error.detail().unwrap_or(""),
+                            "update_cli_link_repair_failed"
+                        );
+                    }
+                }
+            },
+        )
         .await
     };
     if let Err(reason) = repair {
@@ -621,7 +726,8 @@ async fn recover_served_update(
 async fn settle_served(data: &Path) {
     let data = data.to_owned();
     let settled = tokio::task::spawn_blocking(move || {
-        apply::settle_served(&data, infraternal_plugin_api::VERSION, || {
+        let releases = releases_for(&data);
+        apply::settle_served_in(&data, infraternal_plugin_api::VERSION, &releases, || {
             std::fs::File::open("/proc/self/exe")
                 .map_err(|_| "the running image could not be read")
                 .and_then(|file| apply::digest(&file))
@@ -633,6 +739,32 @@ async fn settle_served(data: &Path) {
         Ok(Ok(None)) => {}
         Ok(Err(reason)) => tracing::error!(reason, "update_switch_settle_failed"),
         Err(_) => tracing::error!("update_switch_settle_failed"),
+    }
+}
+
+/// On root's folder, drop a trial root still records that no switch here is trying: a
+/// crash left it behind, and it would refuse every later `stage` (plan r4 G6). This runs
+/// once the server serves, so the helper's answer never delays startup (plan r5 H6).
+async fn reconcile_orphan_trial(data: &Path) {
+    let Releases::Root(helper) = releases_for(data) else {
+        return;
+    };
+    let data = data.to_owned();
+    let reconciled = tokio::task::spawn_blocking(move || {
+        apply::reconcile_orphan_trial(&data, infraternal_plugin_api::VERSION, &helper)
+    })
+    .await;
+    match reconciled {
+        Ok(Ok(Some(trial))) => {
+            tracing::info!(trial = trial.as_str(), "update_orphan_trial_dropped");
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(error)) => tracing::warn!(
+            reason = error.public(),
+            detail = error.detail().unwrap_or(""),
+            "update_orphan_trial_not_dropped"
+        ),
+        Err(_) => tracing::warn!("update_orphan_trial_not_dropped"),
     }
 }
 
@@ -651,15 +783,21 @@ pub fn failed_start_undo(data: &Path) -> Option<Undo> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()?;
-    let artifact = update::availability(crate::release_latest::release_build()).ok()?;
+    let artifact = availability(data).ok()?;
     tracing::warn!(
         version = trial.to_version,
         reason = apply::FAILED_TO_START,
         "update_trial_failed"
     );
-    apply::begin_rollback(data, &trial, artifact, apply::FAILED_TO_START)
-        .inspect_err(|reason| tracing::error!(reason, "update_undo_not_marked"))
-        .ok()
+    apply::begin_rollback_in(
+        data,
+        &trial,
+        artifact,
+        apply::FAILED_TO_START,
+        &releases_for(data),
+    )
+    .inspect_err(|reason| tracing::error!(reason, "update_undo_not_marked"))
+    .ok()
 }
 
 /// A fault the staging proof gives one release, named in `INFRATERNAL_STAGING_FAULTS`
@@ -892,8 +1030,13 @@ async fn switch_confirmed(
     // The running release's own web build, kept with its image so a manual roll back
     // serves it again (#211 S6). Resolved before install, which may replace `current`.
     let running_web = infraternal_plugin_release::web::release_web(&running_path(), data);
+    let releases = releases_for(data);
     let prepared = tokio::task::spawn_blocking(move || {
-        let switch = apply::install(confirmed, artifact)?;
+        let switch = match &releases {
+            Releases::Own => apply::install(confirmed, artifact)?,
+            // Root's helper stages it into root's folder, which can take a few seconds.
+            Releases::Root(helper) => apply::install_by_helper(confirmed, artifact, helper)?,
+        };
         let running = std::fs::File::open("/proc/self/exe")
             .map_err(|_| "the running image could not be read")?;
         let previous = switch.prepare_previous(&running, artifact, running_web.as_deref())?;
@@ -943,10 +1086,17 @@ async fn switch_confirmed(
     publish_switch(pool, switch, previous, &pending, caller, &sender).await
 }
 
-/// Remove the unused installation and unfreeze input when no switch will happen.
+/// Remove the unused installation and unfreeze input when no switch will happen. A
+/// release root's helper installed is root's to remove: the helper is asked to `abort` it.
 fn abandon_switch(switch: Switch, reason: &'static str) -> &'static str {
+    let root = switch
+        .by_helper()
+        .then(|| (switch.updates().to_owned(), switch.version().to_owned()));
     let _ = switch.abandon(infraternal_plugin_api::VERSION, reason);
     crate::update_activity::freeze(false);
+    if let Some((updates, version)) = root {
+        abort_root_trial(&updates, version);
+    }
     reason
 }
 
@@ -966,8 +1116,14 @@ pub(crate) async fn publish_switch(
     let authority = match manual_switch_writer(pool, caller).await {
         Ok(authority) => authority,
         Err(reason) => {
+            let root = switch
+                .by_helper()
+                .then(|| (switch.updates().to_owned(), switch.version().to_owned()));
             let restored = switch.restore_stage(reason, infraternal_plugin_api::VERSION);
             crate::update_activity::freeze(false);
+            if let Some((updates, version)) = root {
+                abort_root_trial(&updates, version);
+            }
             restored?;
             return Err(reason);
         }
@@ -1000,7 +1156,7 @@ pub(crate) async fn publish_switch(
 }
 
 /// Get the live restart control without holding its lock through an await.
-fn switch_sender() -> Option<mpsc::Sender<SwitchRequest>> {
+pub(crate) fn switch_sender() -> Option<mpsc::Sender<SwitchRequest>> {
     SWITCHES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1166,11 +1322,14 @@ async fn run_trial(
     let verdict = if trial.reason.is_some() {
         Err(apply::undo_reason(trial.reason.as_deref()))
     } else {
+        let sessions = trial_sessions_folder(data);
         let check = async {
-            healthy(pool, listen, trial).await.map_err(|reason| {
-                tracing::warn!(reason, "update_health_failed");
-                apply::UNHEALTHY
-            })?;
+            healthy_in(pool, listen, trial, sessions.as_deref())
+                .await
+                .map_err(|reason| {
+                    tracing::warn!(reason, "update_health_failed");
+                    apply::UNHEALTHY
+                })?;
             #[cfg(target_os = "linux")]
             infraternal_agent::logins::check_login_image(executable)
                 .await
@@ -1203,8 +1362,14 @@ async fn run_trial(
             let committed = {
                 let (data, trial) = (data.clone(), trial.clone());
                 tokio::task::spawn_blocking(move || {
-                    apply::commit(&data, &trial)?;
-                    publish_cli_link(&data, &trial.to_version, artifact);
+                    match releases_for(&data) {
+                        Releases::Own => {
+                            apply::commit(&data, &trial)?;
+                            publish_cli_link(&data, &trial.to_version, artifact);
+                        }
+                        // Root's helper moves `current` and publishes the CLI (plan r3 F4).
+                        root @ Releases::Root(_) => apply::commit_in(&data, &trial, &root)?,
+                    }
                     Ok::<_, &'static str>(())
                 })
                 .await
@@ -1216,6 +1381,7 @@ async fn run_trial(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                     TRIAL_OPEN.send_replace(false);
+                    serve_the_committed_web_build();
                     settle_forward_receipts(pool, &data).await;
                     // Prune older downloaded releases only after the trial has committed
                     // and terminals are open, in its own blocking task under the updates
@@ -1255,14 +1421,30 @@ async fn run_trial(
     }
 }
 
+/// Points the app file server hop back at the `current` web build once this release's trial has committed (D436,
+/// #892).
+///
+/// A server that started as the trial asks the app file server for the `trial` slot, chosen once when the forwarder
+/// was built. Root's helper then moves the release to `current` and clears `trial`, so without this the server kept
+/// asking for a slot that no longer exists and every page answered 503 until the next restart (VM proof run 9). It
+/// reads root's record again rather than storing `current` outright, so the record stays the one source of the
+/// answer. Without the `web-forward` feature there is no hop and nothing to do. The undo path needs no call: it
+/// execs the previous release, whose new forwarder picks its slot afresh.
+fn serve_the_committed_web_build() {
+    #[cfg(feature = "web-forward")]
+    crate::web_assets::refresh_slot();
+}
+
 /// Ask the restart loop to exec the previous release (D295). If that is impossible this
 /// release keeps serving: the marker stays in phase `rollback`, so the next cold start
 /// of the previous release still restores its database copy.
 async fn undo(trial: &Pending, data: &Path, artifact: &'static str, reason: &'static str) {
     let marked = {
         let (data, trial) = (data.to_owned(), trial.clone());
-        tokio::task::spawn_blocking(move || apply::begin_rollback(&data, &trial, artifact, reason))
-            .await
+        tokio::task::spawn_blocking(move || {
+            apply::begin_rollback_in(&data, &trial, artifact, reason, &releases_for(&data))
+        })
+        .await
     };
     let Ok(Ok(undo)) = marked else {
         tracing::error!("update_undo_not_marked");
@@ -1289,11 +1471,27 @@ async fn undo(trial: &Pending, data: &Path, artifact: &'static str, reason: &'st
 
 /// The trial's health check: `/healthz` answers 200 on this server's own listener, a
 /// write transaction commits, and the CA is unlocked if the previous release had it
-/// unlocked (an update must never lock the CA, D217).
+/// unlocked (an update must never lock the CA, D217). It reads shim sockets from the
+/// default agent folder; the trial itself calls [`healthy_in`] with this server's folder.
+#[cfg(test)]
 async fn healthy(
     pool: &sqlx::SqlitePool,
     listen: SocketAddr,
     trial: &Pending,
+) -> Result<(), &'static str> {
+    let folder = infraternal_agent::sessions::state_path(None)
+        .ok()
+        .map(|state| state.join("sessions"));
+    healthy_in(pool, listen, trial, folder.as_deref()).await
+}
+
+/// [`healthy`] reading shim sockets from `sessions` ([`trial_sessions_folder`]), the
+/// folder the embedded infraternal agent of this server keeps them in.
+async fn healthy_in(
+    pool: &sqlx::SqlitePool,
+    listen: SocketAddr,
+    trial: &Pending,
+    sessions: Option<&Path>,
 ) -> Result<(), &'static str> {
     if trial.ca_warm && !ca_warm() {
         return Err("the new release did not receive the unlocked CA");
@@ -1327,12 +1525,9 @@ async fn healthy(
         .execute(&mut *connection)
         .await
         .map_err(|_| "the database cannot take a write")?;
-    let folder = infraternal_agent::sessions::state_path(None)
-        .ok()
-        .map(|state| state.join("sessions"));
     sessions_listed(
         &trial.sessions,
-        folder.as_deref(),
+        sessions,
         registered_inventory(),
         &SESSIONS_WAITING,
     )

@@ -65,7 +65,9 @@ variables.
    and run `systemctl daemon-reload`, so later cold boots use it. Retain the
    previous release for the rollback window.
 
-For systemd, generated installations with the remote feature include:
+For systemd, generated per-user and root installations with the remote
+feature include the lines below. The system server on its own account has a
+different unit; see [below](#the-system-server-on-its-own-account-d436).
 
 ```ini
 [Service]
@@ -120,6 +122,145 @@ late exec refusal recovers the retained current image with an independent CA
 handoff. See [safe replacement](replacement.md) for admission, recovery and
 platform qualifications. A successful exec with an invalid handoff still serves
 cold-locked; check administrator CA status after every replacement.
+
+## The system server on its own account (D436)
+
+On Linux, `sudo infraternal server init --system` runs the server as its own
+account, `infraternal-server`, with no root and no capabilities. The web app's
+files are served by a second account, `infraternal-web`. Root keeps a few small
+jobs: it binds the ports, installs verified releases and copies the HTTPS
+files. Everything on this page above, about `server restart --binary` and
+editing `ExecStart`, applies to per-user servers only.
+
+`server init --system` installs the server fresh. It does not convert a server
+that ran as root: if `/var/lib/infraternal/server` holds such a server's data,
+it refuses until the folder is moved aside.
+
+### Accounts
+
+| Account | Runs | Can write |
+|---|---|---|
+| `infraternal-server` | the server and its own infraternal agent | `/var/lib/infraternal/server` only |
+| `infraternal-web` | the app file server (`infraternal __web-files`) | nothing |
+| root | the socket units, the release helper, the HTTPS copy | as needed |
+
+`server init` creates the two accounts with IDs from 60514 to 60999, the same
+range as `infraternal-proxy`, and refuses an ID another account already uses.
+
+### Folders and modes
+
+| Path | Owner and mode | What it holds |
+|---|---|---|
+| `/var/lib/infraternal` | root, 0711 | Nothing of its own. The accounts can pass through to their folders but cannot list it. The infraternal agent's installer (`infraternal up`) expects exactly 0711 when the two share this folder, so `server init` only adds the pass-through bits and never removes any. |
+| `server/` | `infraternal-server`, 0700 | The database, keys, CA (`server/ca`), sessions and update state. The server's only writable folder. |
+| `releases/` | root, 0755 | One folder per installed release (`<version>/`, folders 0755 and files 0644, with `web/` unpacked by root), the `current` link, `installed.json` (root 0644: current, previous, trial and channel), `result.json` (root 0644) and `.lock` (root 0600). |
+| `tls/` | root:`infraternal-server`, 0750 | Copies of the HTTPS certificate and key, owned by `infraternal-server`, mode 0400. |
+
+### Units
+
+| Unit | Runs as | What it does |
+|---|---|---|
+| `infraternal-server.service` | `infraternal-server` | the server, on the sockets below |
+| `infraternal-server-https.socket` | systemd | binds `--listen` |
+| `infraternal-server-remote-tcp.socket`, `-remote-udp.socket` | systemd | bind `--remote-listen` |
+| `infraternal-server-relay-udp.socket` | systemd | binds the relay's UDP port, only while the relay is on |
+| `infraternal-web.service` | `infraternal-web` | the app file server |
+| `infraternal-web.socket`, `infraternal-web-reload.socket` | systemd | its local socket for the server's group, and root's reload socket |
+| `infraternal-release-install.path` and `.service` | root | installs a release when the server asks |
+| `infraternal-server-tls.path` and `.service` | root | copies the HTTPS files when they change |
+
+Every file starts with a line saying `server init` wrote it. A re-run only
+replaces or removes files with that line. The server unit adds this hardening:
+`NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`,
+`PrivateDevices`, the kernel and clock protections, `RestrictSUIDSGID`,
+`RestrictNamespaces`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+AF_NETLINK`, empty `CapabilityBoundingSet=` and `AmbientCapabilities=`,
+`UMask=0077`, `LimitCORE=0` and `LimitMEMLOCK=8M`. It has no `Delegate=`.
+Netlink is allowed so the server's own infraternal agent can watch network
+changes. Without capabilities it can only read links and addresses.
+
+### Ports come from systemd
+
+systemd binds every port and hands the open socket to the server, so the server
+never needs root to listen on 443. The client's real address reaches the server
+unchanged, so rate limits per source address keep working. Each socket uses
+`FreeBind=yes`, so an address the device does not have yet at boot is still
+bound. The server checks that each socket it receives is the address its flags
+name. When a socket is missing or wrong, the server refuses to start rather
+than bind something else.
+
+`systemctl reload infraternal-server` and the update switch are warm restarts:
+the new process gets the same sockets, so no connection attempt is refused
+during the switch and the CA stays unlocked. `systemctl restart` is a cold
+start, and the CA then needs a passkey unlock.
+
+### The relay socket
+
+When the server has `--remote-listen` and no `--no-relay`, `server init` writes
+`infraternal-server-relay-udp.socket`. It listens on `0.0.0.0:<relay port>`
+(443 unless `--relay-port` says otherwise). The server passes it to its own
+infraternal agent, which runs the relay. When the port is taken, the server
+still starts, the relay stays off, and the log says why. Running `server init`
+again with `--no-relay` removes the unit, so systemd lets go of the port. A
+new `--relay-port` rewrites the unit and restarts the server, which then needs
+a passkey unlock.
+
+### The HTTPS certificate and key
+
+The server cannot read files that only root can read, such as an ACME client's
+`live/` links. `infraternal-server-tls.path` watches the certificate and key
+named by `--tls-cert` and `--tls-key`. When one changes, a root job copies both
+into `/var/lib/infraternal/tls/` and asks the running server to reload. A
+renewal needs no restart and the CA stays unlocked. The copy:
+
+- follows links only through folders that root owns and no one else can write,
+  so keep the originals in such folders;
+- copies at most 8 KiB per file, the same limit the server reads with;
+- copies only a matching pair: while a renewal has replaced just one of the two
+  files, nothing changes until the second one lands;
+- asks a stopped server for nothing. It reads the new files when it starts.
+
+### Updates
+
+The server cannot change the program it runs. It downloads a release into
+`server/updates/` and asks root's helper to install it. The helper checks the
+release signature and every file, requires a newer version on the device's
+channel, unpacks it into `releases/<version>/` and records it as the trial.
+The server then switches to it warm. If the new version fails its checks, the
+server goes back to the old one by itself, as before. When it passes, the
+helper makes it `current` and updates `/usr/local/bin/infraternal`.
+
+Going back after an update was accepted, and changing the release channel, are
+root-only commands: `sudo infraternal server update rollback` and
+`sudo infraternal server channel <stable|edge>`. Asked from the web app or the
+API, the server refuses and names that command. A server that someone has broken into therefore
+cannot move itself to an older release with known bugs, or to another channel.
+See the [command line reference](../CLI.md#the-system-server-on-its-own-account-d436).
+
+A development or unsigned build gets no helper: its updates stay off and say
+why.
+
+### A root server on the system folder
+
+`server init --system` installs the unprivileged server fresh only. When
+`/var/lib/infraternal/server` already holds the data of a server that ran as
+root, it refuses and changes nothing: move that folder aside, then run it
+again. Root's data is never handed over to `infraternal-server`.
+
+A root server on `/var/lib/infraternal` refuses to start while the
+machine-wide infraternal agent is installed, enabled, running, or has its
+folder there, because the two must never run side by side as root (#901). It
+exits with status 3, and every root server unit `server init` writes has
+`RestartPreventExitStatus=3`, so systemd does not retry it in a loop. The reason is in `journalctl -u infraternal-server`.
+
+### The proxy on the server's device
+
+The server's own infraternal agent runs as `infraternal-server`, which owns
+the server's database, and its unit has no cgroup delegation. It therefore
+starts no proxy (Traefik) process: a published service on the server's device
+reports "Install the infraternal agent on this device, or add another
+device." The machine-wide infraternal agent runs the proxy as before, as its
+own `infraternal-proxy` account.
 
 ## Rolling back across a database migration
 

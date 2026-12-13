@@ -65,6 +65,10 @@ pub mod desktop_user;
 /// Durable pre-PTY launch proof for rootless macOS revocation.
 #[cfg(target_os = "macos")]
 pub mod launch_proof;
+/// Listening sockets passed in by the service manager at start, adopted and
+/// checked before the server binds anything itself (D436, #892).
+#[cfg(unix)]
+pub mod listen_fds;
 #[cfg(any(feature = "host-login", target_os = "macos"))]
 pub mod login_ready;
 /// The open-file limit of the server and the infraternal agent, and the shells that must not inherit a raised one (#562).

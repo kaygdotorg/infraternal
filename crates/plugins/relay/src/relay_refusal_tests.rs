@@ -324,7 +324,8 @@ fn wait_for_refusal_child(mut child: std::process::Child) {
 /// Start a disposable role using the same reporter as its replacement.
 fn relay_with_reporter(ca: &mut Authority, reporter: &Arc<Refusals>, limits: Limits) -> Relay {
     Relay::start_reporting(
-        "127.0.0.1:0".parse().unwrap(),
+        std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+        false,
         ca.issue(Purpose::Relay(NAME)),
         limits,
         Arc::new(|_| true),

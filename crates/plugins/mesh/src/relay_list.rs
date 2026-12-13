@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub use infraternal_mesh_node::relay_list::{
     ACTION, BindRefused, MAX_ADDRESSES, MAX_RELAYS, MAX_REVOKED, RelayEntry, RelayList,
     RelaysReply, STREAM_BRIDGE_ADMITTED, STREAM_BRIDGE_CHUNK_MAX, STREAM_BRIDGE_DATA, STREAM_PATH,
-    STREAM_SOCKET, ServeRelay, valid_name,
+    STREAM_SOCKET, ServeRelay, needs_socket_unit, valid_name,
 };
 
 #[cfg(test)]
@@ -370,15 +370,17 @@ pub(crate) async fn push(
                     // The relay is on by default (D416, 2026-12-09); nodes get no relay until
                     // the operator frees the port or picks another. The cause comes from the
                     // node: its own log goes to the infraternal agent, not this journal.
+                    // A missing or mismatched socket unit (D436, #892) is fixed by
+                    // reinstalling, not by another port, so the fix comes with the cause.
                     let cause = reply
                         .bind_refused
                         .map_or("the relay did not start", BindRefused::reason);
+                    let fix = reply.bind_refused.unwrap_or(BindRefused::Other).fix();
                     tracing::error!(
                         port = serve.port,
                         bind_refused = ?reply.bind_refused,
                         "relay: the relay on this server's host is not running: UDP {} could \
-                         not be bound ({cause}); other nodes get no relay. Start the server \
-                         with --relay-port <port> or --no-relay",
+                         not be bound ({cause}); other nodes get no relay. To fix it, {fix}",
                         serve.port
                     );
                 }
@@ -707,10 +709,40 @@ mod tests {
         );
         let quiet: RelaysReply = serde_json::from_str(r#"{"accepted":true}"#).unwrap();
         assert_eq!(quiet.bind_refused, None);
+        let unit: RelaysReply =
+            serde_json::from_str(r#"{"accepted":true,"bind_refused":"needs_socket_unit"}"#)
+                .unwrap();
+        assert_eq!(unit.bind_refused, Some(BindRefused::NeedsSocketUnit));
+        assert!(
+            BindRefused::NeedsSocketUnit
+                .fix()
+                .contains("server init --system")
+        );
+        assert!(
+            BindRefused::SocketUnitMismatch
+                .fix()
+                .contains("server init --system")
+        );
+        assert!(BindRefused::InUse.fix().contains("--relay-port"));
         assert_eq!(
             BindRefused::from_kind(std::io::ErrorKind::AddrInUse).reason(),
             "another program already uses it"
         );
+    }
+
+    /// A node without the relay's socket binds the port itself only outside socket
+    /// activation, and only when it has root or the port is not a low one (#892 r10).
+    #[test]
+    fn relay_role_no_socket_stays_off_when_activated_or_low_port_without_root() {
+        assert!(needs_socket_unit(443, false, false));
+        assert!(needs_socket_unit(1, false, false));
+        assert!(needs_socket_unit(8443, false, true));
+        assert!(needs_socket_unit(443, true, true));
+        assert!(!needs_socket_unit(443, true, false));
+        assert!(!needs_socket_unit(1024, false, false));
+        assert!(!needs_socket_unit(8443, false, false));
+        // Port 0 asks for any free port, which needs no socket unit.
+        assert!(!needs_socket_unit(0, false, false));
     }
 }
 

@@ -42,6 +42,22 @@
 //!                             (hard links), and database.sqlite, its D295 database copy
 //! pending.json                the switch in flight (see [`Pending`])
 //! ```
+//!
+//! **The unprivileged system server (D436, #892).** It cannot write a binary it runs, so
+//! releases live in root's folder and root's release helper moves them ([`Releases::Root`],
+//! [`crate::helper`]). The marker, the D295 database copy and the switch itself stay
+//! exactly as above, with these differences:
+//! - [`install_by_helper`] asks the helper to `stage` the confirmed release into
+//!   `releases/<v>` (its trial) and switches to root's copy of the image.
+//! - `previous/` keeps only the database copy and [`FROM`]; the image to go back to is
+//!   root's `releases/<previous>/<image>` (plan r4 G6, r5 H8).
+//! - The boot pointer is root's `current`: a commit asks the helper to `commit`.
+//! - A trial root still records with no switch here trying it is dropped with `abort`
+//!   ([`reconcile_orphan_trial`]), at startup and before every stage (plan r4 G6, r5 H6).
+//! - Rolling back a committed update is root's own command; [`begin_root_rollback`] is
+//!   the server's half of it (plan r5 H3, r7 J1).
+use crate::helper::{ANSWER_LIMIT, Helper, HelperError};
+use crate::installed::{Installed, Op};
 use crate::update::{
     APPLIED, Applied, Confirmed, Locked, NOT_APPLIED, UNDONE, now, open_private, status_of,
 };
@@ -106,6 +122,51 @@ pub const NOT_RESTORED: &str =
 pub const TRIAL_NOT_RECORDED: &str = "the new release could not record its trial";
 /// Why a marker that names neither the running image nor its predecessor was dropped.
 pub const INTERRUPTED: &str = "the update was interrupted by a different server binary";
+
+/// Where this server's releases are installed and who moves its boot pointer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Releases {
+    /// `<data>/updates/releases`, with the `updates/current` pointer, both moved by this
+    /// process (a root or per-user server).
+    Own,
+    /// Root's release folder, moved only by root's release helper (the unprivileged
+    /// system server, D436).
+    Root(Helper),
+}
+
+impl Releases {
+    /// The image A runs again on an undo: `previous/<artifact>` for [`Self::Own`], root's
+    /// `releases/<from_version>/<artifact>` for [`Self::Root`] (plan r5 H8).
+    fn previous_image(&self, updates: &Path, from_version: &str, artifact: &str) -> PathBuf {
+        match self {
+            Self::Own => updates.join("previous").join(artifact),
+            Self::Root(helper) => helper.image(from_version, artifact),
+        }
+    }
+
+    /// Make `version` the release that starts: point `updates/current` at it, or ask the
+    /// helper to `commit` it (idempotent once committed, plan r4 G6).
+    fn point(&self, lock: &Locked, version: &str) -> Result<(), &'static str> {
+        match self {
+            Self::Own => point_current(lock, version),
+            Self::Root(helper) => helper
+                .request(Op::Commit, version, ANSWER_LIMIT)
+                .map_err(|error| logged(&error, "commit")),
+        }
+    }
+}
+
+/// Log that the helper did not do `op`, with its own reason, and return the fixed sentence
+/// the update state records.
+fn logged(error: &HelperError, op: &'static str) -> &'static str {
+    tracing::warn!(
+        op,
+        reason = error.public(),
+        detail = error.detail().unwrap_or(""),
+        "update_helper_not_done"
+    );
+    error.public()
+}
 
 /// Where a switch is (see the module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,10 +278,14 @@ pub struct Switch {
     version: String,
     /// The open, verified image, now at [`Switch::path`].
     image: File,
-    /// `updates/releases/<version>/<artifact>`.
+    /// `updates/releases/<version>/<artifact>`, or root's `releases/<version>/<artifact>`
+    /// when the helper installed it.
     path: PathBuf,
     /// The S3 folder lock.
     lock: Locked,
+    /// Root's release helper installed this release as its trial ([`install_by_helper`]):
+    /// nothing of it lives in `updates/`, and only the helper can remove it.
+    by_helper: bool,
 }
 
 /// A private rollback copy, kept apart from the last good backup until the switch.
@@ -279,7 +344,71 @@ pub fn install(confirmed: Confirmed, artifact: &str) -> Result<Switch, &'static 
         version,
         image,
         lock,
+        by_helper: false,
     })
+}
+
+/// Install the confirmed release through root's release helper and keep the update lock
+/// (the unprivileged system server, D436, #892).
+///
+/// Under the lock `confirmed` holds, so `staged/` cannot change while root copies it:
+/// first drop a trial root still records with no switch here trying it (plan r4 G6), then
+/// ask the helper to `stage` the release. The helper copies `staged/`, checks the
+/// signature again on its own copy, and records `releases/<v>` as its trial. The switch
+/// then runs root's copy of the image, never the server's staged one. `staged/` stays in
+/// place; a later check retires it like any release that is no longer newer.
+///
+/// Blocks for up to two helper answers ([`ANSWER_LIMIT`] each); call it from a blocking
+/// task, like [`install`].
+/// # Errors
+/// The helper refused or failed (its own reason is logged), or root's image is unsafe.
+pub fn install_by_helper(
+    confirmed: Confirmed,
+    artifact: &str,
+    helper: &Helper,
+) -> Result<Switch, &'static str> {
+    let running = infraternal_plugin_api::VERSION;
+    let (version, _staged_image, lock) = confirmed.into_parts();
+    lock.sweep()?;
+    reconcile_orphan_trial_locked(&lock, running, helper)
+        .map_err(|error| logged(&error, "abort"))?;
+    helper
+        .request(Op::Stage, &version, ANSWER_LIMIT)
+        .map_err(|error| logged(&error, "stage"))?;
+    let path = helper.image(&version, artifact);
+    let image = match root_image(&path, helper.owner()) {
+        Ok(image) => image,
+        Err(reason) => {
+            // The trial is recorded but cannot run; give it back before reporting.
+            let _ = helper.request(Op::Abort, &version, ANSWER_LIMIT);
+            return Err(reason);
+        }
+    };
+    Ok(Switch {
+        version,
+        image,
+        path,
+        lock,
+        by_helper: true,
+    })
+}
+
+/// Open root's release image at `path`: a regular file of `owner` that no group or other
+/// can write. The restart loop checks it again, with its signature, before any exec.
+/// # Errors
+/// The image is missing, a link, writable by others or someone else's.
+fn root_image(path: &Path, owner: u32) -> Result<File, &'static str> {
+    use std::os::unix::fs::MetadataExt as _;
+    let unsafe_image = "root's release image is missing or unsafe";
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| unsafe_image)?;
+    let safe = file.metadata().is_ok_and(|metadata| {
+        metadata.is_file() && metadata.uid() == owner && metadata.mode() & 0o022 == 0
+    });
+    safe.then_some(file).ok_or(unsafe_image)
 }
 
 /// Unpack the staged web build, when the stage has one, into a fresh `download-*`
@@ -321,6 +450,19 @@ impl Switch {
         &self.path
     }
 
+    /// Whether root's release helper installed this release, so giving the switch up must
+    /// also ask the helper to `abort` its trial (plan r4 G6).
+    #[must_use]
+    pub fn by_helper(&self) -> bool {
+        self.by_helper
+    }
+
+    /// The locked `<data>/updates` folder this switch belongs to.
+    #[must_use]
+    pub fn updates(&self) -> &Path {
+        self.lock.directory()
+    }
+
     /// SHA-256 of the image to switch to, as hex. Reads the open verified file.
     /// # Errors
     /// The image could not be read.
@@ -339,6 +481,15 @@ impl Switch {
     ) -> Result<PreparedPrevious, &'static str> {
         let saved = "the previous release could not be kept";
         let folder = self.lock.download()?;
+        if self.by_helper {
+            // Root keeps the running release in `releases/` until the next commit prunes
+            // it, so `previous/` holds only the database copy and `from.json` (plan r4 G6).
+            sync(&folder.path).map_err(|()| saved)?;
+            return Ok(PreparedPrevious {
+                folder,
+                sha256: digest(running)?,
+            });
+        }
         let mut copy = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -415,6 +566,13 @@ impl Switch {
     /// # Errors
     /// The verified release could not be moved back to staging.
     pub fn restore_stage(self, reason: &'static str, current: &str) -> Result<(), &'static str> {
+        if self.by_helper {
+            // `staged/` never moved; the caller asks the helper to drop its trial.
+            let updates = self.lock.directory();
+            let mut state = status_of(updates, current);
+            state.applied = Some(record(&self.version, NOT_APPLIED, Some(reason)));
+            return self.lock.write_state(&state);
+        }
         let release = self
             .path
             .parent()
@@ -438,7 +596,8 @@ impl Switch {
     }
 
     /// Give the switch up before the exec: remove the marker and the installed release,
-    /// and record `reason`. Nothing that ran is changed.
+    /// and record `reason`. Nothing that ran is changed. A release the helper installed
+    /// is root's to remove: the caller asks for `abort` ([`Self::by_helper`]).
     /// # Errors
     /// The update folder could not be cleaned up.
     pub fn abandon(self, current: &str, reason: &'static str) -> Result<(), &'static str> {
@@ -560,6 +719,21 @@ pub fn resume_with(
     own: impl FnOnce() -> Result<String, &'static str>,
     before_swap: impl FnOnce(&Path, &Path),
 ) -> Result<Resume, &'static str> {
+    resume_in(data, current, &Releases::Own, own, before_swap)
+}
+
+/// [`resume_with`] for a server whose releases `releases` names. Only the replay of a
+/// commit differs: on [`Releases::Root`] it asks the helper to `commit` again, which is
+/// idempotent and may block for up to [`ANSWER_LIMIT`].
+/// # Errors
+/// As [`resume`].
+pub fn resume_in(
+    data: &Path,
+    current: &str,
+    releases: &Releases,
+    own: impl FnOnce() -> Result<String, &'static str>,
+    before_swap: impl FnOnce(&Path, &Path),
+) -> Result<Resume, &'static str> {
     let updates = data.join("updates");
     if std::fs::symlink_metadata(updates.join(PENDING)).is_err()
         && std::fs::symlink_metadata(updates.join(HANDOFF)).is_err()
@@ -589,7 +763,7 @@ pub fn resume_with(
                 Ok(Resume::Trial(pending))
             }
             Phase::Commit => {
-                commit_locked(&lock, &pending)?;
+                commit_locked(&lock, &pending, releases)?;
                 Ok(Resume::ForwardSettled {
                     pending,
                     outcome: APPLIED,
@@ -691,6 +865,19 @@ pub fn settle_served(
     current: &str,
     own: impl FnOnce() -> Result<String, &'static str>,
 ) -> Result<Option<&'static str>, &'static str> {
+    settle_served_in(data, current, &Releases::Own, own)
+}
+
+/// [`settle_served`] for a server whose releases `releases` names; a commit replay asks
+/// root's helper on [`Releases::Root`].
+/// # Errors
+/// As [`settle_served`].
+pub fn settle_served_in(
+    data: &Path,
+    current: &str,
+    releases: &Releases,
+    own: impl FnOnce() -> Result<String, &'static str>,
+) -> Result<Option<&'static str>, &'static str> {
     let updates = data.join("updates");
     if std::fs::symlink_metadata(updates.join(PENDING)).is_err()
         && std::fs::symlink_metadata(updates.join(HANDOFF)).is_err()
@@ -709,7 +896,7 @@ pub fn settle_served(
     }
     let own = own()?;
     if own == pending.to_sha256 && pending.phase == Phase::Commit {
-        commit_locked(&lock, &pending)?;
+        commit_locked(&lock, &pending, releases)?;
         return Ok(Some(APPLIED));
     }
     let mut state = status_of(&updates, current);
@@ -873,22 +1060,33 @@ pub fn in_flight(data: &Path) -> bool {
 /// # Errors
 /// The marker no longer describes this trial, or the pointer could not be saved.
 pub fn commit(data: &Path, trial: &Pending) -> Result<(), &'static str> {
+    commit_in(data, trial, &Releases::Own)
+}
+
+/// [`commit`] for a server whose releases `releases` names. On [`Releases::Root`] the boot
+/// pointer is root's: the helper `commit`s the trial (moving `current`, recording it and
+/// publishing the CLI on `PATH`), after the marker says phase [`Phase::Commit`], so a
+/// crash in between replays the commit at the next start. Blocks for up to
+/// [`ANSWER_LIMIT`] then.
+/// # Errors
+/// As [`commit`], or the helper refused the commit.
+pub fn commit_in(data: &Path, trial: &Pending, releases: &Releases) -> Result<(), &'static str> {
     let updates = data.join("updates");
     let lock = Locked::open(&updates)?;
     if read_pending(&updates).as_ref() != Some(trial) {
         return Err("the update marker changed during the health check");
     }
-    commit_locked(&lock, trial)
+    commit_locked(&lock, trial, releases)
 }
 
 /// Finish a healthy trial or replay one whose boot pointer was already saved.
-fn commit_locked(lock: &Locked, trial: &Pending) -> Result<(), &'static str> {
+fn commit_locked(lock: &Locked, trial: &Pending, releases: &Releases) -> Result<(), &'static str> {
     if trial.phase != Phase::Commit {
         let mut committed = trial.clone();
         committed.phase = Phase::Commit;
         write_pending(lock, &committed)?;
     }
-    point_current(lock, &trial.to_version)?;
+    releases.point(lock, &trial.to_version)?;
     let mut state = status_of(lock.directory(), &trial.to_version);
     state.applied = Some(record(&trial.to_version, APPLIED, None));
     if state.paused.as_deref() == Some(trial.to_version.as_str()) {
@@ -919,6 +1117,21 @@ pub fn begin_rollback(
     artifact: &str,
     reason: &'static str,
 ) -> Result<Undo, &'static str> {
+    begin_rollback_in(data, trial, artifact, reason, &Releases::Own)
+}
+
+/// [`begin_rollback`] for a server whose releases `releases` names: on [`Releases::Root`]
+/// A's image is root's `releases/<from_version>/<artifact>` (plan r5 H8). Root keeps it
+/// until B commits, so it is there for every undo of a trial.
+/// # Errors
+/// As [`begin_rollback`].
+pub fn begin_rollback_in(
+    data: &Path,
+    trial: &Pending,
+    artifact: &str,
+    reason: &'static str,
+    releases: &Releases,
+) -> Result<Undo, &'static str> {
     let updates = data.join("updates");
     let lock = Locked::open(&updates)?;
     let mut pending = read_pending(&updates)
@@ -928,7 +1141,7 @@ pub fn begin_rollback(
     pending.reason = Some(reason.to_owned());
     write_pending(&lock, &pending)?;
     Ok(Undo {
-        image: updates.join("previous").join(artifact),
+        image: releases.previous_image(&updates, &pending.from_version, artifact),
         sha256: pending.from_sha256,
         path: pending.from_path,
     })
@@ -1004,6 +1217,19 @@ pub struct RollbackPlan {
 /// roll back" ([`commit`]). This is where that promise is read.
 #[must_use]
 pub fn rollback_plan(data: &Path, current: &str, artifact: &str) -> Option<RollbackPlan> {
+    rollback_plan_in(data, current, artifact, &Releases::Own)
+}
+
+/// [`rollback_plan`] for a server whose releases `releases` names. On [`Releases::Root`]
+/// the image is root's `releases/<previous>/<artifact>`, and root's record must still
+/// name that release as `previous` with no trial open (plan r4 G4, r5 H8).
+#[must_use]
+pub fn rollback_plan_in(
+    data: &Path,
+    current: &str,
+    artifact: &str,
+    releases: &Releases,
+) -> Option<RollbackPlan> {
     let updates = data.join("updates");
     if in_flight(data) {
         return None;
@@ -1012,7 +1238,20 @@ pub fn rollback_plan(data: &Path, current: &str, artifact: &str) -> Option<Rollb
     if previous.version == current {
         return None;
     }
-    open_private(&updates.join("previous").join(artifact)).ok()?;
+    match releases {
+        Releases::Own => {
+            open_private(&updates.join("previous").join(artifact)).ok()?;
+        }
+        Releases::Root(helper) => {
+            let installed = helper.installed().ok()??;
+            if installed.previous.as_deref() != Some(previous.version.as_str())
+                || installed.trial.is_some()
+            {
+                return None;
+            }
+            root_image(&helper.image(&previous.version, artifact), helper.owner()).ok()?;
+        }
+    }
     let copy = std::fs::metadata(updates.join("previous").join(DATABASE)).ok()?;
     let taken = copy
         .modified()
@@ -1115,6 +1354,112 @@ pub fn begin_manual_rollback(
     })
 }
 
+/// The server's half of root's roll back of the unprivileged system server, prepared and
+/// waiting for root's `GO` (plan r5 H3, r6 I2, r7 J1, J2).
+///
+/// While it lives the server's update lock is held, so no check or switch starts, and
+/// `pending.json` says phase [`Phase::Rollback`] with [`MANUAL`]. Either
+/// [`RootRollback::proceed`] (root flipped `current`: exec A) or [`RootRollback::cancel`]
+/// (root aborted, or never flipped: keep serving) ends it.
+pub struct RootRollback {
+    /// The update lock, taken without waiting.
+    lock: Locked,
+    /// What the restart loop needs to exec A from root's folder.
+    undo: Undo,
+    /// A, the release root's record names as `previous`.
+    to_version: String,
+}
+
+impl RootRollback {
+    /// The release the roll back goes back to.
+    #[must_use]
+    pub fn to_version(&self) -> &str {
+        &self.to_version
+    }
+
+    /// Root flipped `current` to A: return what the restart loop execs. The marker stays,
+    /// so A restores the database copy before it opens the database (D295). The update
+    /// lock is released here; the marker keeps every other switch away until A settles it.
+    #[must_use]
+    pub fn proceed(self) -> Undo {
+        self.undo
+    }
+
+    /// Root did not flip: remove the marker and keep serving the running release.
+    /// # Errors
+    /// The marker could not be removed.
+    pub fn cancel(self) -> Result<(), &'static str> {
+        remove_pending(&self.lock)
+    }
+}
+
+/// Prepare the server's half of root's roll back (see [`RootRollback`]).
+///
+/// It takes the update lock with `try_open`: if another update operation holds it, the
+/// roll back is refused at once, so root's CLI releases `releases/.lock` and that
+/// operation (which may be waiting for root's helper) finishes (plan r7 J2). Then it
+/// checks that nothing is in flight, that root's record runs `current` (this release)
+/// with no trial and names `previous` A, that `previous/` holds the database copy taken
+/// when A was left and `from.json` names A, and that root's image of A is safe. Last it
+/// writes the marker: from A (the SHA-256 of root's image of A) to this release.
+/// `own_sha256` is the SHA-256 of the running image.
+/// # Errors
+/// A plain reason; nothing was changed.
+pub fn begin_root_rollback(
+    data: &Path,
+    artifact: &str,
+    current: &str,
+    own_sha256: &str,
+    helper: &Helper,
+) -> Result<RootRollback, &'static str> {
+    let updates = data.join("updates");
+    let lock =
+        Locked::try_open(&updates).map_err(|_| "an update operation is in progress; retry")?;
+    if in_flight(data) {
+        return Err("an update switch has not finished");
+    }
+    let installed = helper
+        .installed()
+        .map_err(|error| error.public())?
+        .ok_or("root's release record is missing")?;
+    if installed.current != current || installed.trial.is_some() {
+        return Err("root's release record does not name the running release alone");
+    }
+    let previous = read_from(&updates)
+        .filter(|previous| installed.previous.as_deref() == Some(previous.version.as_str()))
+        .ok_or("there is no earlier version to go back to")?;
+    std::fs::symlink_metadata(updates.join("previous").join(DATABASE))
+        .map_err(|_| "the earlier database copy could not be read")?;
+    let image = helper.image(&previous.version, artifact);
+    let sha256 = digest(&root_image(&image, helper.owner())?)?;
+    write_pending(
+        &lock,
+        &Pending {
+            phase: Phase::Rollback,
+            from_version: previous.version.clone(),
+            from_sha256: sha256.clone(),
+            from_path: previous.path.clone(),
+            to_version: current.to_owned(),
+            to_sha256: own_sha256.to_owned(),
+            ca_warm: false,
+            started: now(),
+            reason: Some(MANUAL.to_owned()),
+            undo_attempts: 0,
+            forward_audit: None,
+            sessions: Vec::new(),
+        },
+    )?;
+    Ok(RootRollback {
+        lock,
+        undo: Undo {
+            image,
+            sha256,
+            path: previous.path,
+        },
+        to_version: previous.version,
+    })
+}
+
 /// Take a manual roll back back after the exec was refused: remove the marker and point the boot
 /// pointer at the running version again. The running release keeps serving, as before.
 /// # Errors
@@ -1137,6 +1482,57 @@ pub(crate) fn point_current(lock: &Locked, version: &str) -> Result<(), &'static
     lock.sync()
 }
 
+/// The trial root's record names that no switch here is trying, if any (plan r4 G6).
+///
+/// A trial is an orphan when root's record names one, it is not the release `running`,
+/// and no `pending.json` says a switch is under way. That is what a crash leaves: the
+/// previous release came back, restored its database and removed the marker, or a switch
+/// was given up between `stage` and the exec. Such a trial blocks every later `stage`,
+/// so the server asks the helper to `abort` it.
+#[must_use]
+pub fn orphan_trial(data: &Path, running: &str, installed: &Installed) -> Option<String> {
+    let trial = installed.trial.as_deref()?;
+    (trial != running && !in_flight(data)).then(|| trial.to_owned())
+}
+
+/// Ask root's helper to `abort` the [`orphan_trial`], if there is one, holding the update
+/// lock so no switch can start meanwhile. Returns the trial dropped.
+///
+/// The server runs this once after it starts serving, never before (plan r5 H6: no
+/// `abort` blocks startup), and [`install_by_helper`] runs it before every `stage`.
+/// Blocks for up to [`ANSWER_LIMIT`] while the helper answers.
+/// # Errors
+/// The update folder is unsafe or busy beyond its lock wait (as
+/// [`HelperError::Unavailable`]), or the helper did not abort.
+pub fn reconcile_orphan_trial(
+    data: &Path,
+    running: &str,
+    helper: &Helper,
+) -> Result<Option<String>, HelperError> {
+    let lock = Locked::open(&data.join("updates")).map_err(HelperError::Unavailable)?;
+    reconcile_orphan_trial_locked(&lock, running, helper)
+}
+
+/// [`reconcile_orphan_trial`] with the update lock `lock` already held.
+fn reconcile_orphan_trial_locked(
+    lock: &Locked,
+    running: &str,
+    helper: &Helper,
+) -> Result<Option<String>, HelperError> {
+    let Some(installed) = helper.installed()? else {
+        return Ok(None);
+    };
+    let data = lock.directory().parent().ok_or(HelperError::Unavailable(
+        "the update folder has no data folder",
+    ))?;
+    let Some(trial) = orphan_trial(data, running, &installed) else {
+        return Ok(None);
+    };
+    helper.request(Op::Abort, &trial, ANSWER_LIMIT)?;
+    tracing::info!(trial = trial.as_str(), "update_orphan_trial_aborted");
+    Ok(Some(trial))
+}
+
 /// Publish only when the boot pointer and its image match the serving process.
 /// Wait for the updater's lock before checking both so startup can repair the CLI during a check.
 /// # Errors
@@ -1148,13 +1544,40 @@ pub async fn with_running_boot_image(
     running_image: &Path,
     publish: impl FnOnce() + Send + 'static,
 ) -> Result<(), &'static str> {
+    with_running_boot_image_in(
+        data,
+        version,
+        artifact,
+        running_image,
+        &Releases::Own,
+        publish,
+    )
+    .await
+}
+
+/// [`with_running_boot_image`] for a server whose releases `releases` names. On
+/// [`Releases::Root`] the boot pointer is root's `releases/current` and the image root's
+/// `releases/<version>/<artifact>`, not `<data>/updates/current` (plan r4 G6).
+/// # Errors
+/// As [`with_running_boot_image`].
+pub async fn with_running_boot_image_in(
+    data: &Path,
+    version: &str,
+    artifact: &str,
+    running_image: &Path,
+    releases: &Releases,
+    publish: impl FnOnce() + Send + 'static,
+) -> Result<(), &'static str> {
     use std::os::unix::fs::MetadataExt as _;
     if infraternal_plugin_api::release_version::channel(version).is_none() {
         return Ok(());
     }
     let updates = data.join("updates");
     let target = Path::new("releases").join(version);
-    let points_here = || std::fs::read_link(updates.join("current")).as_ref().ok() == Some(&target);
+    let points_here = || match releases {
+        Releases::Own => std::fs::read_link(updates.join("current")).as_ref().ok() == Some(&target),
+        Releases::Root(helper) => helper.current().as_deref() == Some(version),
+    };
     if !points_here() {
         return Ok(());
     }
@@ -1165,11 +1588,20 @@ pub async fn with_running_boot_image(
     if !points_here() {
         return Ok(());
     }
-    let boot_image = updates.join(target).join(artifact);
+    let open_boot: Box<dyn FnOnce() -> Result<File, &'static str> + Send> = match releases {
+        Releases::Own => {
+            let boot_image = updates.join(target).join(artifact);
+            Box::new(move || open_private(&boot_image))
+        }
+        Releases::Root(helper) => {
+            let (boot_image, owner) = (helper.image(version, artifact), helper.owner());
+            Box::new(move || root_image(&boot_image, owner))
+        }
+    };
     let running_image = running_image.to_owned();
     tokio::task::spawn_blocking(move || {
         let _lock = lock;
-        let (Ok(boot), Ok(running)) = (open_private(&boot_image), File::open(running_image)) else {
+        let (Ok(boot), Ok(running)) = (open_boot(), File::open(running_image)) else {
             return;
         };
         let (Ok(boot_metadata), Ok(running_metadata)) = (boot.metadata(), running.metadata())
