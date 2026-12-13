@@ -1564,11 +1564,18 @@ async fn enroll_and_start(
         None => None,
     };
     let data = install.paths.data.clone();
-    crate::up_link_helper::activate_settled(settle.as_ref(), &data, || {
-        install.activate(executable, host_id, cancelled)
-    })
+    crate::up_link_helper::activate_settled(
+        settle.as_ref(),
+        &data,
+        install,
+        |install| install.activate(executable, host_id, cancelled),
+        Install::quiesce,
+    )
     .map_err(|error| {
-        eprintln!("{error}");
+        // `activate_settled` has already said why the agent and the keys stay.
+        if !super::macos::service_still_running(&error) {
+            eprintln!("{error}");
+        }
         Failure::Partial
     })?;
     Ok((fingerprint, short_key))
@@ -1642,6 +1649,9 @@ struct Install {
     agent_loaded: bool,
     /// Set once launchd reports the agent running; rollback is then skipped.
     committed: bool,
+    /// Set when [`Install::quiesce`] could not show the agent stopped: rollback then changes
+    /// nothing, so the agent's files and this device's keys stay for the next `up`.
+    held: bool,
 }
 
 impl Install {
@@ -1654,7 +1664,28 @@ impl Install {
             helper_existed,
             agent_loaded: false,
             committed: false,
+            held: false,
         }
+    }
+
+    /// After a failed activation, before a join's undo moves its key and identity back out of
+    /// the folders the agent reads: stop the `LaunchAgent` this run loaded and prove launchd
+    /// no longer has it (Astra #901 r10 P1-2, user mode). A failure after the bootstrap can
+    /// leave it running, and the undo must not move the identity or the key under it.
+    /// Nothing to do when the agent was never loaded or the install committed.
+    ///
+    /// # Errors
+    /// The system install's `ServiceStillRunning` when the stop failed or launchd still has
+    /// the agent. The install is then held: its rollback changes nothing.
+    fn quiesce(&mut self) -> io::Result<()> {
+        if self.committed || !self.agent_loaded {
+            return Ok(());
+        }
+        let uid = self.uid;
+        super::macos::stop_job(|| stop_agent(uid), || agent_status(uid)).map_err(|error| {
+            self.held = true;
+            super::macos::still_running(error)
+        })
     }
 
     /// Track the inode published by this run so rollback preserves a replacement.
@@ -1921,6 +1952,12 @@ impl Drop for Install {
     /// paths newest first, and asks a newly installed helper to remove itself.
     fn drop(&mut self) {
         if self.committed {
+            return;
+        }
+        if self.held {
+            eprintln!(
+                "The infraternal agent could not be shown stopped, so its installation and this device's keys were kept. Run infraternal up again; it checks them first."
+            );
             return;
         }
         if self.agent_loaded && stop_agent(self.uid).is_err() {
@@ -2309,6 +2346,54 @@ fn agent_running_label(uid: u32, label: &str) -> io::Result<bool> {
         && String::from_utf8_lossy(&output.stdout)
             .lines()
             .any(|line| line.trim() == "state = running"))
+}
+
+/// launchd's answer for the user-mode agent in `uid`'s graphical session
+/// ([`agent_status_from`]).
+///
+/// # Errors
+/// launchctl can't be run, or [`agent_status_from`]'s.
+fn agent_status(uid: u32) -> io::Result<infraternal_plugin_mesh::macos_service::Status> {
+    let output = launchctl(&["print".into(), format!("gui/{uid}/{AGENT_LABEL}").into()])?;
+    agent_status_from(output.status.success(), &output.stdout, &output.stderr)
+}
+
+/// Read `launchctl print`'s answer for the agent: loaded when launchd printed it (`printed`),
+/// running when it says so, with its process when it names one. Only launchd's "could not
+/// find" reads as not loaded; any other failure is an error, never a stopped agent.
+///
+/// # Errors
+/// launchctl failed for another reason.
+fn agent_status_from(
+    printed: bool,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> io::Result<infraternal_plugin_mesh::macos_service::Status> {
+    if !printed {
+        let absent = [stderr, stdout].into_iter().any(|text| {
+            String::from_utf8_lossy(text)
+                .to_ascii_lowercase()
+                .contains("could not find")
+        });
+        if absent {
+            return Ok(infraternal_plugin_mesh::macos_service::Status::default());
+        }
+        return Err(io::Error::other(
+            "launchctl could not tell whether the infraternal agent is loaded",
+        ));
+    }
+    let text = String::from_utf8_lossy(stdout);
+    let field = |name: &str| {
+        text.lines()
+            .filter_map(|line| line.trim().strip_prefix(name))
+            .find_map(|rest| rest.trim_start().strip_prefix('='))
+            .map(str::trim)
+    };
+    Ok(infraternal_plugin_mesh::macos_service::Status {
+        loaded: true,
+        running: field("state") == Some("running"),
+        pid: field("pid").and_then(|pid| pid.parse().ok()),
+    })
 }
 
 /// Unload the user-mode agent; a job that is not loaded is already stopped.
@@ -2780,5 +2865,48 @@ mod uninstall_tests {
         write_new(&paths.legacy_launch_agent, foreign.as_bytes(), 0o644).unwrap();
         assert!(checked_uninstall_paths(&paths, uid).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// `launchctl print`'s answer as the failed start's stop check reads it (#876, Astra #901 r10
+/// P1-2): only a printed job or launchd's own "could not find" is an answer.
+#[cfg(test)]
+mod agent_status_tests {
+    use super::agent_status_from;
+
+    /// A printed agent is loaded whatever its state; its state and process are read.
+    #[test]
+    fn a_printed_agent_is_loaded() {
+        let status = agent_status_from(
+            true,
+            b"gui/501/org.example = {\n\tstate = running\n\tpid = 4242\n}\n",
+            b"",
+        )
+        .unwrap();
+        assert!(status.loaded && status.running);
+        assert_eq!(status.pid, Some(4242));
+        let status = agent_status_from(
+            true,
+            b"gui/501/org.example = {\n\tstate = waiting\n}\n",
+            b"",
+        )
+        .unwrap();
+        assert!(status.loaded && !status.running);
+        assert_eq!(status.pid, None);
+    }
+
+    /// launchd's "could not find" is the only failure that reads as no agent; any other is
+    /// an error, never a stopped agent.
+    #[test]
+    fn only_could_not_find_reads_as_not_loaded() {
+        let status = agent_status_from(
+            false,
+            b"",
+            b"Could not find service \"org.example\" in domain for user gui: 501\n",
+        )
+        .unwrap();
+        assert!(!status.loaded && !status.running && status.pid.is_none());
+        assert!(agent_status_from(false, b"", b"Operation not permitted\n").is_err());
+        assert!(agent_status_from(false, b"", b"").is_err());
     }
 }

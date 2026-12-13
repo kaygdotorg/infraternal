@@ -586,7 +586,7 @@ impl Install {
         let lock = &self.lock;
         stop_job(|| lock.stop_service(), job_status).map_err(|error| {
             self.held = true;
-            io::Error::other(ServiceStillRunning(error))
+            still_running(error)
         })
     }
 
@@ -809,6 +809,12 @@ impl std::fmt::Display for ServiceStillRunning {
 
 impl std::error::Error for ServiceStillRunning {}
 
+/// `error`, why a job could not be shown stopped, as a [`ServiceStillRunning`]: the system
+/// and the user-mode install's quiesce both return it.
+pub(super) fn still_running(error: io::Error) -> io::Error {
+    io::Error::other(ServiceStillRunning(error))
+}
+
 /// Whether `error` is [`Install::quiesce`]'s [`ServiceStillRunning`].
 pub(super) fn service_still_running(error: &io::Error) -> bool {
     error
@@ -831,7 +837,7 @@ fn job_status() -> io::Result<macos_service::Status> {
 ///
 /// # Errors
 /// The stop failed, launchd can't be read, or it still shows the job.
-fn stop_job(
+pub(super) fn stop_job(
     stop: impl FnOnce() -> io::Result<()>,
     status: impl FnOnce() -> io::Result<macos_service::Status>,
 ) -> io::Result<()> {
