@@ -159,3 +159,20 @@ fn a_user_pending_join_sits_beside_the_user_install() {
         Some(std::ffi::OsStr::new("infraternal-join"))
     );
 }
+
+/// On a Mac the install journal alone sends `up` to the settle check (#876): a crash before
+/// the marker, or after an undo that finished, leaves only the journal and the half install
+/// it lists. With neither, nothing is checked.
+#[test]
+fn a_macs_install_journal_alone_sends_up_to_the_settle_check() {
+    let root = Scratch::new();
+    assert!(!settle_marker_seen(&root.0));
+    let join = rooted(&root.0, JOIN_DATA);
+    std::fs::create_dir_all(&join).unwrap();
+    assert!(!settle_marker_seen(&root.0));
+    std::fs::write(join.join(pipe::mac_install::JOURNAL), b"").unwrap();
+    assert!(settle_marker_seen(&root.0));
+    std::fs::remove_file(join.join(pipe::mac_install::JOURNAL)).unwrap();
+    std::fs::write(join.join(SETTLING), [7; 32]).unwrap();
+    assert!(settle_marker_seen(&root.0));
+}
