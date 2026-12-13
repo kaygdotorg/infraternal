@@ -25,6 +25,14 @@
 //!
 //! No note, error or log line here carries `s`, the link, a tag or a signature.
 
+#![cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "up's link mode calls this once it is wired in the next commit (#801 L1)"
+    )
+)]
+
 use std::time::Instant;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -366,4 +374,4 @@ async fn answer_anchor<S: LinkServer, H: KeyHolder>(
 /// The whole wait against a real roster, a fixture approver and an in-process key holder.
 #[cfg(test)]
 #[path = "up_link_wait_tests.rs"]
-mod tests;
+pub(crate) mod tests;

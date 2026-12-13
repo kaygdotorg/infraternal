@@ -1,0 +1,234 @@
+//! The root helper as key holder, end to end in one test process (#801 L1): `up`'s wait loop
+//! talks to [`serve`] on a real socket pair, the helper's key lives in a scratch pending-join
+//! folder, and the fixture approver and server from `up_link_wait`'s tests answer. Then the
+//! pending join settles into a scratch agent folder, or is taken back.
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::time::Duration;
+
+use super::*;
+use crate::restart_binary::fixture::Directory;
+use crate::up_link_wait::tests::{Answer, Deployment, Fixture, ORIGIN};
+use crate::up_link_wait::{LinkEnd, Note, wait_for_join};
+use infraternal_agent::host_roster::link::LinkTags;
+use infraternal_roster::join_link::JoinSecret;
+use infraternal_sign_in::join_link::LinkSubjectReply;
+
+/// A helper thread serving one link request from the pending join `join`: it reads the start
+/// frame, answers with its offer and serves until `up` finishes.
+fn helper(
+    join: std::path::PathBuf,
+) -> (
+    PipeHolder<tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf>,
+    std::thread::JoinHandle<io::Result<Served>>,
+) {
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let thread = std::thread::spawn(move || {
+        let mut input = theirs.try_clone().unwrap();
+        let mut output = theirs;
+        let (tag, payload) = read_frame(&mut input, MAX_FRAME_BYTES)?.unwrap();
+        assert_eq!(tag, START);
+        let (rejoin, name) = parse_start(&payload)?;
+        assert!(!rejoin);
+        let holder = fresh_holder(&join, name)?;
+        write_started(&mut output, &Started::Offer(holder.offer().clone()))?;
+        serve(&mut input, &mut output, holder)
+    });
+    ours.set_nonblocking(true).unwrap();
+    let (input, output) = tokio::net::UnixStream::from_std(ours).unwrap().into_split();
+    (PipeHolder::new(input, output), thread)
+}
+
+/// Start a request through the helper and run `up`'s wait against a fixture approver that
+/// sends `script`; the outcome, the notes, the offer and the pipe.
+async fn join_through_helper(
+    join: &Path,
+    script: Vec<Answer>,
+) -> (
+    Result<(), LinkEnd>,
+    Vec<Note>,
+    HostOffer,
+    PipeHolder<tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf>,
+    std::thread::JoinHandle<io::Result<Served>>,
+) {
+    let (mut pipe, thread) = helper(join.to_owned());
+    let Started::Offer(offer) = pipe.start(false, "build-01").await.unwrap() else {
+        panic!("a fresh pending join offers");
+    };
+    let tags = LinkTags::new(JoinSecret::random().unwrap(), &offer, ORIGIN);
+    let mut fixture = Fixture::new(Deployment::new(), tags.secret(), &offer);
+    fixture.script = script;
+    let mut notes = Vec::new();
+    let outcome = wait_for_join(
+        &tags,
+        &mut fixture,
+        &mut pipe,
+        Instant::now() + Duration::from_secs(600),
+        Instant::now,
+        |note| notes.push(note),
+    )
+    .await;
+    (outcome, notes, offer, pipe, thread)
+}
+
+/// A private scratch agent folder, as the enrollment leaves it.
+fn agent_folder(root: &Path) -> std::path::PathBuf {
+    let agent = root.join("agent");
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    agent
+}
+
+/// The whole fresh join: the helper offers the key it made in the pending join (with the
+/// installation ID stored beside it), signs the approved proposal, accepts the commit, and
+/// on the install handoff the join settles into the agent's folder: pinned there, the pending
+/// folder gone. The key never crossed the pipe; only the offer, the proof and the change did.
+#[tokio::test]
+async fn a_fresh_join_settles_into_the_agent_folder() {
+    let root = Directory::new();
+    let join = root.0.join("join");
+    let (outcome, notes, offer, pipe, thread) =
+        join_through_helper(&join, vec![Answer::Propose]).await;
+    outcome.unwrap();
+    assert_eq!(notes, vec![Note::Signed(LinkSubjectReply::Committed)]);
+    let installation = infraternal_agent::browser_peers::stored_installation(&join)
+        .unwrap()
+        .unwrap();
+    assert_eq!(offer.installation_id.0, installation.into_bytes());
+
+    let (_input, output) = pipe.finish(INSTALL, b"handoff").await.unwrap();
+    drop(output);
+    let Served::Install(handoff, settle) = thread.join().unwrap().unwrap() else {
+        panic!("the handoff ends the link loop");
+    };
+    assert_eq!(handoff.as_slice(), b"handoff");
+    assert_eq!(settle.installation(), installation);
+
+    let agent = agent_folder(&root.0);
+    settle.apply(&agent).unwrap();
+    assert!(
+        std::fs::symlink_metadata(&join).is_err(),
+        "the pending join was left behind"
+    );
+    let settled = IdentityHome {
+        data: agent.clone(),
+        installation,
+    };
+    assert!(host_roster::holds_anchor(&settled).unwrap());
+    assert_eq!(
+        infraternal_agent::browser_peers::stored_installation(&agent).unwrap(),
+        Some(installation)
+    );
+}
+
+/// A failed activation after the join settled: the identity goes back to the pending join
+/// with its pin taken back, so the installer's rollback cannot remove the key, and the next
+/// run offers the same installation ID and key with no anchor in the way.
+#[tokio::test]
+async fn a_rolled_back_install_keeps_the_key_in_the_pending_join() {
+    let root = Directory::new();
+    let join = root.0.join("join");
+    let (outcome, _, offer, pipe, thread) = join_through_helper(&join, vec![Answer::Propose]).await;
+    outcome.unwrap();
+    drop(pipe.finish(INSTALL, b"handoff").await.unwrap());
+    let Served::Install(_, settle) = thread.join().unwrap().unwrap() else {
+        panic!("the handoff ends the link loop");
+    };
+    let agent = agent_folder(&root.0);
+    settle.apply(&agent).unwrap();
+    settle.undo(&agent).unwrap();
+    assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_err());
+    let again = fresh_holder(&join, "build-01".to_owned()).unwrap();
+    assert_eq!(again.offer(), &offer, "the second run offers other keys");
+}
+
+/// Before anything is accepted the helper refuses to install or pin, and a proposal for
+/// another host (correctly tagged, so `up` passes it on) is refused by the helper's own offer
+/// check and told to `up` in words; nothing is signed.
+#[tokio::test]
+async fn the_helper_checks_the_offer_and_never_installs_unaccepted() {
+    let root = Directory::new();
+    let join = root.0.join("join");
+    let (outcome, notes, _, pipe, thread) =
+        join_through_helper(&join, vec![Answer::ProposeOtherHost]).await;
+    assert!(matches!(outcome, Err(LinkEnd::Ended)), "{outcome:?}");
+    assert_eq!(
+        notes,
+        vec![Note::Refused(
+            "the proposal does not carry this host's offer".to_owned()
+        )]
+    );
+    drop(pipe.finish(INSTALL, b"handoff").await.unwrap());
+    let served = thread.join().unwrap();
+    assert_eq!(served.err().unwrap().kind(), io::ErrorKind::InvalidData);
+}
+
+/// A second run reuses the pending join's installation ID; a pending join that is a link, or
+/// that others may read, is refused and left as it is.
+#[test]
+fn the_pending_join_folder_is_reused_and_never_fixed() {
+    let root = Directory::new();
+    let join = root.0.join("join");
+    let first = fresh_holder(&join, "build-01".to_owned()).unwrap();
+    let second = fresh_holder(&join, "build-01".to_owned()).unwrap();
+    assert_eq!(first.offer(), second.offer());
+
+    let open = root.0.join("open");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o750)).unwrap();
+    assert_eq!(
+        open_join_folder(&open).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        std::fs::metadata(&open).unwrap().permissions().mode() & 0o777,
+        0o750,
+        "a refused folder was changed"
+    );
+    let link = root.0.join("link");
+    std::os::unix::fs::symlink(&join, &link).unwrap();
+    assert_eq!(
+        open_join_folder(&link).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}
+
+/// Frames are bounded before anything is allocated, cut-short frames and trailing field bytes
+/// are refused, and a clean close before a frame is not an error.
+#[test]
+fn frames_are_bounded_and_exact() {
+    let mut wire = Vec::new();
+    write_frame(&mut wire, SIGN, b"abc").unwrap();
+    let (tag, payload) = read_frame(&mut wire.as_slice(), 3).unwrap().unwrap();
+    assert_eq!((tag, payload.as_slice()), (SIGN, &b"abc"[..]));
+    assert_eq!(
+        read_frame(&mut wire.as_slice(), 2).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        read_frame(&mut &wire[..wire.len() - 1], 3)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    assert!(read_frame(&mut &[][..], 3).unwrap().is_none());
+    let mut huge = Vec::from(SIGN);
+    huge.extend_from_slice(&u32::MAX.to_be_bytes());
+    assert_eq!(
+        read_frame(&mut huge.as_slice(), MAX_FRAME_BYTES)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    let two = fields(&[b"a", b"bc"]).unwrap();
+    assert_eq!(split(&two, [1, 2]).unwrap(), [&b"a"[..], &b"bc"[..]]);
+    assert!(split(&two, [1, 1]).is_err(), "a field over its limit");
+    let mut trailing = two.to_vec();
+    trailing.push(0);
+    assert!(split(&trailing, [1, 2]).is_err(), "trailing bytes");
+    assert_eq!(
+        parse_start(&start_payload(true, "a")).unwrap(),
+        (true, "a".to_owned())
+    );
+    assert!(parse_start(&[2, b'a']).is_err(), "an unknown flag");
+}

@@ -102,6 +102,10 @@ mod up_link;
 /// the process that holds the identity key (#801 L1, D498).
 #[cfg(all(machine_up, target_os = "linux"))]
 mod up_link_wait;
+/// The root helper as the key holder of a join link, and the pipe `up` reaches it over
+/// (#801 L1).
+#[cfg(all(machine_up, target_os = "linux"))]
+mod up_link_helper;
 
 #[cfg(feature = "plugin-server")]
 mod install;

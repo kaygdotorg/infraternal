@@ -1,0 +1,663 @@
+//! The root helper as the key holder of a join link (#801 L1, D498, join-link §7).
+//!
+//! On Linux `up` runs as an ordinary account, and the host's identity key belongs to root: the
+//! system infraternal agent runs as root, and its socket refuses other users. So the root
+//! helper `up` already starts through `sudo` holds the key for the whole join:
+//!
+//! - `up` keeps the link secret `s` and checks every answer's tag (`up_link_wait`); the helper
+//!   never sees `s`.
+//! - The helper builds the offer, checks each proposal against the checkpoint at its pin and
+//!   signs the possession proof, accepts the committed change, and pins the roster
+//!   ([`serve`]); `up` never sees the key.
+//!
+//! They talk over the helper's stdin and stdout in frames: a four-byte tag, a big-endian `u32`
+//! length and the payload ([`write_frame`], [`read_frame`]). A payload of several fields
+//! prefixes each with its own `u32` length. Every read is bounded by the roster crate's own
+//! limits ([`MAX_FRAME_BYTES`]), never by a number typed here. After the link phase the
+//! helper writes today's text markers (`UP_STAGE=`, `UP_RESULT=`) as before.
+//!
+//! **Where the key lives before the install.** The installer refuses an existing agent folder
+//! and removes it on rollback (`up_install.rs`), so a fresh host's key waits in its own
+//! folder, [`JOIN_DATA`] (root, mode 0700, never a link). Its key file names the installation
+//! ID, so a second `up` reuses both and the approver can answer anchor-only. Right after the
+//! enrollment and before the service first starts, [`Settle::apply`] pins the accepted roster
+//! there and renames its `node-identity` folder into the agent's folder; the first start of
+//! the infraternal agent already sees its anchor. When activation fails, [`Settle::undo`]
+//! moves the folder back and takes back the pin, before the installer's rollback runs.
+//!
+//! **An installed host** re-joins (§7 "Re-joining", §9): the helper enters the durable
+//! re-joining state through the running agent's `roster.rejoin.enter` (written to disk first),
+//! so no roster sync writes while it pins; after the pin it asks the agent to `reload`.
+
+#![cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "up's link mode calls this once it is wired in the next commit (#801 L1)"
+    )
+)]
+
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::time::Instant;
+
+use infraternal_agent::browser_peers::IdentityHome;
+use infraternal_agent::host_roster::{
+    self,
+    link::{Accepted, LinkHost},
+};
+use infraternal_roster::join_link::{HostOffer, Proposal};
+use infraternal_roster::limits::{MAX_DELTA_BYTES, MAX_SNAPSHOT_BYTES};
+use infraternal_roster::object::RawSignature;
+use infraternal_roster::record::{COMPOSITE_KEY_BYTES, SIGNATURE_BYTES};
+use infraternal_roster::{Digest, Pin};
+use zeroize::Zeroizing;
+
+/// The pending join of a fresh host, before the installer makes the agent's folder.
+pub(super) const JOIN_DATA: &str = "/var/lib/infraternal/join";
+
+/// The first frame `up` sends: link mode, with a flags byte and the host's name.
+pub(super) const START: [u8; 4] = *b"UPL1";
+/// `up` → helper: check this proposal and sign (pin, genesis, checkpoint, proposal).
+const SIGN: [u8; 4] = *b"SIGN";
+/// `up` → helper: anchor-only recovery (pin, genesis, checkpoint).
+const ANCHOR: [u8; 4] = *b"ANCH";
+/// `up` → helper: a committed change to accept.
+const ACCEPT: [u8; 4] = *b"ACPT";
+/// `up` → helper: the approved install handoff (`UPJ2`), for a fresh host.
+pub(super) const INSTALL: [u8; 4] = *b"INST";
+/// `up` → helper: pin on an installed host; no install follows.
+pub(super) const PIN: [u8; 4] = *b"PINN";
+/// Helper → `up`: the offer bytes and the raw identity key.
+const OFFER: [u8; 4] = *b"OFFR";
+/// Helper → `up`: the possession proof.
+const SIGNED: [u8; 4] = *b"SIGD";
+/// Helper → `up`: the roster was accepted (it pins at install or on [`PIN`]).
+const DONE: [u8; 4] = *b"DONE";
+/// Helper → `up`: this answer was refused, in plain words; the wait goes on.
+const REFUSED: [u8; 4] = *b"NOPE";
+/// Helper → `up`: link mode cannot start; the payload is one `up::Failure` exit code.
+const FAILED: [u8; 4] = *b"FAIL";
+/// Helper → `up`: this host is in a roster and `--rejoin` was not given.
+const IN_ROSTER: [u8; 4] = *b"ROST";
+
+/// The start flag for `--rejoin`.
+pub(super) const FLAG_REJOIN: u8 = 1;
+
+/// The largest frame either side reads: a whole checkpoint plus one change and the small
+/// fields beside them. Both come from the roster crate's limits, so the pipe takes whatever a
+/// verifier would.
+pub(super) const MAX_FRAME_BYTES: usize = MAX_SNAPSHOT_BYTES + MAX_DELTA_BYTES + 4096;
+
+/// The largest refusal text the helper sends.
+const MAX_REASON_BYTES: usize = 512;
+
+/// Write one frame and flush it.
+///
+/// # Errors
+/// The payload is larger than [`MAX_FRAME_BYTES`], or the pipe failed.
+pub(super) fn write_frame(output: &mut impl Write, tag: [u8; 4], payload: &[u8]) -> io::Result<()> {
+    output.write_all(&frame_header(tag, payload)?)?;
+    output.write_all(payload)?;
+    output.flush()
+}
+
+/// The tag and the length prefix of a frame.
+fn frame_header(tag: [u8; 4], payload: &[u8]) -> io::Result<[u8; 8]> {
+    let length = u32::try_from(payload.len())
+        .ok()
+        .filter(|_| payload.len() <= MAX_FRAME_BYTES)
+        .ok_or_else(|| invalid("frame too large"))?;
+    let mut header = [0; 8];
+    header[..4].copy_from_slice(&tag);
+    header[4..].copy_from_slice(&length.to_be_bytes());
+    Ok(header)
+}
+
+/// Read one frame of at most `max` payload bytes, or `None` when the pipe closed cleanly
+/// before a frame began. The payload is wiped on drop: an install handoff carries the
+/// invitation and a private key.
+///
+/// # Errors
+/// A frame larger than `max`, a frame cut short, or a pipe error.
+pub(super) fn read_frame(
+    input: &mut impl Read,
+    max: usize,
+) -> io::Result<Option<([u8; 4], Zeroizing<Vec<u8>>)>> {
+    let mut header = [0; 8];
+    let mut filled = 0;
+    while filled < header.len() {
+        match input.read(&mut header[filled..])? {
+            0 if filled == 0 => return Ok(None),
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            read => filled += read,
+        }
+    }
+    let (tag, length) = parse_header(&header, max)?;
+    let mut payload = Zeroizing::new(vec![0; length]);
+    input.read_exact(&mut payload)?;
+    Ok(Some((tag, payload)))
+}
+
+/// Split a frame header and check its length against `max` before anything is allocated.
+fn parse_header(header: &[u8; 8], max: usize) -> io::Result<([u8; 4], usize)> {
+    let mut tag = [0; 4];
+    tag.copy_from_slice(&header[..4]);
+    let mut length = [0; 4];
+    length.copy_from_slice(&header[4..]);
+    let length = usize::try_from(u32::from_be_bytes(length)).map_err(|_| invalid("length"))?;
+    if length > max.min(MAX_FRAME_BYTES) {
+        return Err(invalid("frame too large"));
+    }
+    Ok((tag, length))
+}
+
+/// Join fields into one payload, each with its `u32` length first.
+fn fields(parts: &[&[u8]]) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(
+        parts.iter().map(|part| part.len() + 4).sum(),
+    ));
+    for part in parts {
+        let length = u32::try_from(part.len()).map_err(|_| invalid("field too large"))?;
+        out.extend_from_slice(&length.to_be_bytes());
+        out.extend_from_slice(part);
+    }
+    Ok(out)
+}
+
+/// Split a payload into exactly `N` fields, each within its own limit.
+fn split<const N: usize>(payload: &[u8], limits: [usize; N]) -> io::Result<[&[u8]; N]> {
+    let mut out = [&payload[..0]; N];
+    let mut rest = payload;
+    for (slot, limit) in out.iter_mut().zip(limits) {
+        let (length, tail) = rest
+            .split_first_chunk::<4>()
+            .ok_or_else(|| invalid("field cut short"))?;
+        let length = usize::try_from(u32::from_be_bytes(*length)).map_err(|_| invalid("field"))?;
+        if length > limit || length > tail.len() {
+            return Err(invalid("field too large"));
+        }
+        let (field, tail) = tail.split_at(length);
+        *slot = field;
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        return Err(invalid("trailing bytes"));
+    }
+    Ok(out)
+}
+
+/// An [`io::ErrorKind::InvalidData`] error with a fixed reason.
+fn invalid(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+/// The first frame's payload: the flags byte, then the host's name (§5 characters only).
+pub(super) fn start_payload(rejoin: bool, name: &str) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(1 + name.len());
+    payload.push(if rejoin { FLAG_REJOIN } else { 0 });
+    payload.extend_from_slice(name.as_bytes());
+    payload
+}
+
+/// Read the first frame's payload: `(rejoin, name)`.
+///
+/// # Errors
+/// An empty payload, unknown flags, or a name that is not UTF-8.
+pub(super) fn parse_start(payload: &[u8]) -> io::Result<(bool, String)> {
+    let (&flags, name) = payload.split_first().ok_or_else(|| invalid("start"))?;
+    if flags & !FLAG_REJOIN != 0 {
+        return Err(invalid("start flags"));
+    }
+    let name = std::str::from_utf8(name).map_err(|_| invalid("name"))?;
+    Ok((flags & FLAG_REJOIN != 0, name.to_owned()))
+}
+
+/// What the helper's first answer told `up`.
+#[derive(Debug)]
+pub(super) enum Started {
+    /// The offer, ready for the start request.
+    Offer(HostOffer),
+    /// This host is in a roster and `--rejoin` was not given.
+    InRoster,
+    /// Link mode cannot start here; the `up::Failure` exit code.
+    Failed(u8),
+}
+
+/// Write the helper's first answer.
+///
+/// # Errors
+/// A pipe error.
+pub(super) fn write_started(output: &mut impl Write, started: &Started) -> io::Result<()> {
+    match started {
+        Started::Offer(offer) => write_frame(
+            output,
+            OFFER,
+            &fields(&[&offer.to_bytes(), &offer.identity_key.0[..]])?,
+        ),
+        Started::InRoster => write_frame(output, IN_ROSTER, &[]),
+        Started::Failed(code) => write_frame(output, FAILED, &[*code]),
+    }
+}
+
+/// Read the helper's first answer. The offer is opened strictly (§5) with its full key, whose
+/// SHA-256 must be the one the offer names.
+fn parse_started(tag: [u8; 4], payload: &[u8]) -> io::Result<Started> {
+    match tag {
+        OFFER => {
+            let [offer, key] = split(
+                payload,
+                [
+                    infraternal_roster::join_link::MAX_OFFER_BYTES,
+                    COMPOSITE_KEY_BYTES,
+                ],
+            )?;
+            let (mut parsed, digest) = HostOffer::parse(offer).map_err(|_| invalid("offer"))?;
+            let key = infraternal_roster::CompositeKey(Box::new(
+                <[u8; COMPOSITE_KEY_BYTES]>::try_from(key).map_err(|_| invalid("identity key"))?,
+            ));
+            if key.sha256() != digest {
+                return Err(invalid("identity key"));
+            }
+            parsed.identity_key = key;
+            Ok(Started::Offer(parsed))
+        }
+        IN_ROSTER if payload.is_empty() => Ok(Started::InRoster),
+        FAILED if payload.len() == 1 => Ok(Started::Failed(payload[0])),
+        _ => Err(invalid("start answer")),
+    }
+}
+
+/// The helper's side of one join request: the identity home whose key signs, the request's
+/// checked pins, and the roster accepted so far.
+pub(super) struct Holder {
+    /// The identity home: [`JOIN_DATA`] for a fresh host, the agent's folder for an installed
+    /// one.
+    home: IdentityHome,
+    /// The checked pins and the offer.
+    host: LinkHost,
+    /// The accepted roster, once there is one; pinned at install or on [`PIN`].
+    accepted: Option<Accepted>,
+}
+
+/// How [`serve`] ended.
+pub(super) enum Served {
+    /// `up` sent the install handoff: install, then settle the link before the first start.
+    Install(Zeroizing<Vec<u8>>, Settle),
+    /// `up` asked to pin on an installed host.
+    Pin(Accepted),
+    /// `up` closed the pipe before a join; nothing is pinned.
+    Closed,
+}
+
+impl Holder {
+    /// The holder for `home`, offering `offer`.
+    pub(super) const fn new(home: IdentityHome, offer: HostOffer) -> Self {
+        Self {
+            home,
+            host: LinkHost::new(offer),
+            accepted: None,
+        }
+    }
+
+    /// The offer this request carries, for the helper's first answer.
+    pub(super) const fn offer(&self) -> &HostOffer {
+        self.host.offer()
+    }
+
+    /// Answer one `SIGN` frame: decode, then [`LinkHost::sign`] with this home's key.
+    fn sign(&mut self, payload: &[u8]) -> Result<RawSignature, String> {
+        let [pin, genesis, checkpoint, proposal] = split(
+            payload,
+            [Pin::BYTES, 64, MAX_SNAPSHOT_BYTES, MAX_DELTA_BYTES],
+        )
+        .map_err(|_| "the request does not decode".to_owned())?;
+        let (pin, genesis) = pin_and_genesis(pin, genesis)?;
+        let proposal = Proposal::from_bytes(proposal)
+            .map_err(|_| "the proposal does not decode".to_owned())?;
+        let signer = host_roster::link_signer(&self.home)
+            .map_err(|_| "the identity key cannot be read".to_owned())?;
+        self.host
+            .sign(&proposal, pin, genesis, checkpoint, &signer, Instant::now())
+            .map_err(|refusal| refusal.to_string())
+    }
+
+    /// Answer one `ANCH` frame: [`LinkHost::anchor`].
+    fn anchor(&mut self, payload: &[u8]) -> Result<(), String> {
+        let [pin, genesis, checkpoint] = split(payload, [Pin::BYTES, 64, MAX_SNAPSHOT_BYTES])
+            .map_err(|_| "the request does not decode".to_owned())?;
+        let (pin, genesis) = pin_and_genesis(pin, genesis)?;
+        let accepted = self
+            .host
+            .anchor(pin, genesis, checkpoint)
+            .map_err(|refusal| refusal.to_string())?;
+        self.accepted = Some(accepted);
+        Ok(())
+    }
+
+    /// Answer one `ACPT` frame: [`LinkHost::accept`].
+    fn accept(&mut self, change: &[u8]) -> Result<(), String> {
+        let accepted = self
+            .host
+            .accept(&[change])
+            .map_err(|refusal| refusal.to_string())?;
+        self.accepted = Some(accepted);
+        Ok(())
+    }
+}
+
+/// Decode a pin and a genesis digest.
+fn pin_and_genesis(pin: &[u8], genesis: &[u8]) -> Result<(Pin, Digest), String> {
+    let pin = Pin::from_bytes(pin).map_err(|_| "the pin does not decode".to_owned())?;
+    let genesis = <[u8; 64]>::try_from(genesis)
+        .map(Digest)
+        .map_err(|_| "the genesis digest does not decode".to_owned())?;
+    Ok((pin, genesis))
+}
+
+/// The helper's link loop after its first answer: answer `SIGN`, `ANCH` and `ACPT` frames until
+/// `up` sends the install handoff or asks to pin, or closes the pipe. A refused answer is told
+/// to `up` in words and the loop goes on; a frame out of order ends it.
+///
+/// # Errors
+/// A malformed or out-of-order frame, or a pipe error.
+pub(super) fn serve(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    mut holder: Holder,
+) -> io::Result<Served> {
+    loop {
+        let Some((tag, payload)) = read_frame(input, MAX_FRAME_BYTES)? else {
+            return Ok(Served::Closed);
+        };
+        let reply = match tag {
+            SIGN => holder
+                .sign(&payload)
+                .map(|signature| (SIGNED, signature.0.to_vec())),
+            ANCHOR => holder.anchor(&payload).map(|()| (DONE, Vec::new())),
+            ACCEPT if payload.len() <= MAX_DELTA_BYTES => {
+                holder.accept(&payload).map(|()| (DONE, Vec::new()))
+            }
+            INSTALL | PIN => {
+                let accepted = holder
+                    .accepted
+                    .take()
+                    .ok_or_else(|| invalid("nothing accepted"))?;
+                return Ok(if tag == PIN {
+                    Served::Pin(accepted)
+                } else {
+                    Served::Install(
+                        payload,
+                        Settle {
+                            join: holder.home,
+                            accepted,
+                        },
+                    )
+                });
+            }
+            _ => return Err(invalid("unexpected frame")),
+        };
+        match reply {
+            Ok((tag, payload)) => write_frame(output, tag, &payload)?,
+            Err(reason) => {
+                let mut reason = reason.into_bytes();
+                reason.truncate(MAX_REASON_BYTES);
+                write_frame(output, REFUSED, &reason)?;
+            }
+        }
+    }
+}
+
+/// A fresh host's accepted join, waiting for its install: the pending join's home and the
+/// roster to pin.
+pub(super) struct Settle {
+    /// The pending join's identity home ([`JOIN_DATA`] in production).
+    join: IdentityHome,
+    /// The accepted roster.
+    accepted: Accepted,
+}
+
+impl Settle {
+    /// The installation ID the pending join's key belongs to.
+    pub(super) const fn installation(&self) -> uuid::Uuid {
+        self.join.installation
+    }
+
+    /// Pin the accepted roster into the pending join, then move its `node-identity` folder into
+    /// the agent's folder `agent` with one `rename(2)`, and remove the now empty pending folder.
+    /// Runs after the enrollment and before the service first starts, so the infraternal
+    /// agent's first start already sees its anchor. A host whose agent folder already has a
+    /// `node-identity` is refused: that folder is never replaced.
+    ///
+    /// # Errors
+    /// The pin is refused, the agent folder already has an identity, or a filesystem error.
+    pub(super) fn apply(&self, agent: &Path) -> io::Result<()> {
+        host_roster::pin_link_join(&self.join, &self.accepted)?;
+        let from = self.join.data.join(IDENTITY_FOLDER);
+        let to = agent.join(IDENTITY_FOLDER);
+        if std::fs::symlink_metadata(&to).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the agent folder already has an identity",
+            ));
+        }
+        std::fs::rename(&from, &to)?;
+        std::fs::File::open(agent)?.sync_all()?;
+        std::fs::remove_dir(&self.join.data)?;
+        if let Some(parent) = self.join.data.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// After a failed activation, before the installer's rollback removes the agent's folder:
+    /// move `node-identity` back into the pending join and take back the pin, so the key and
+    /// its installation ID survive and the next `up` recovers anchor-only.
+    ///
+    /// # Errors
+    /// A filesystem error; the key may then go with the rollback.
+    pub(super) fn undo(&self, agent: &Path) -> io::Result<()> {
+        let from = agent.join(IDENTITY_FOLDER);
+        let to = self.join.data.join(IDENTITY_FOLDER);
+        if std::fs::symlink_metadata(&from).is_ok() {
+            open_join_folder(&self.join.data)?;
+            std::fs::rename(&from, &to)?;
+            std::fs::File::open(&self.join.data)?.sync_all()?;
+        }
+        host_roster::unpin_link_join(&self.join)
+    }
+}
+
+/// The identity folder inside a data folder; the infraternal agent keeps its key, anchor,
+/// roster and mesh state there.
+const IDENTITY_FOLDER: &str = "node-identity";
+
+/// Open (or make) the pending join folder `join`: a directory owned by this user with no
+/// group or other permission bits, never a link. One that breaks a rule is refused, never
+/// fixed.
+///
+/// # Errors
+/// The folder breaks a rule, or a filesystem error.
+pub(super) fn open_join_folder(join: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+    match std::fs::symlink_metadata(join) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_dir()
+                || metadata.uid() != nix::unistd::geteuid().as_raw()
+                || metadata.mode() & 0o077 != 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "the pending join folder is not a private folder",
+                ));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new().mode(0o700).create(join)?;
+            if let Some(parent) = join.parent() {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The pending join's identity home in `join`: its stored installation ID, or a fresh one.
+///
+/// # Errors
+/// The folder or its key file breaks a rule.
+pub(super) fn join_home(join: &Path) -> io::Result<IdentityHome> {
+    open_join_folder(join)?;
+    let installation = infraternal_agent::browser_peers::stored_installation(join)?
+        .unwrap_or_else(uuid::Uuid::new_v4);
+    Ok(IdentityHome {
+        data: join.to_owned(),
+        installation,
+    })
+}
+
+/// A fresh host's key holder: the pending join in `join` (made when missing, its stored
+/// installation ID reused), whose key and offer this run uses. A pending join that holds an
+/// anchor is refused: every pin this helper writes there is moved into the agent's folder or
+/// taken back in the same run, so one left behind means something else wrote it.
+///
+/// # Errors
+/// The folder or key breaks a rule, an anchor is there, or the offer cannot be built.
+pub(super) fn fresh_holder(join: &Path, name: String) -> io::Result<Holder> {
+    let home = join_home(join)?;
+    if host_roster::holds_anchor(&home)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the pending join already holds a roster anchor",
+        ));
+    }
+    let offer = host_roster::own_offer(&home, name)?;
+    Ok(Holder::new(home, offer))
+}
+
+/// The key holder as `up` reaches it: the helper's stdin and stdout.
+pub(super) struct PipeHolder<R, W> {
+    /// The helper's stdout.
+    input: R,
+    /// The helper's stdin.
+    output: W,
+}
+
+impl<R, W> PipeHolder<R, W>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    /// Talk to the helper over `input` (its stdout) and `output` (its stdin).
+    pub(super) const fn new(input: R, output: W) -> Self {
+        Self { input, output }
+    }
+
+    /// Send the first frame and read the helper's first answer.
+    ///
+    /// # Errors
+    /// A pipe error, or an answer that does not decode.
+    pub(super) async fn start(&mut self, rejoin: bool, name: &str) -> io::Result<Started> {
+        self.send(START, &start_payload(rejoin, name)).await?;
+        let (tag, payload) = self.receive().await?;
+        parse_started(tag, &payload)
+    }
+
+    /// Send the last frame (the install handoff, or [`PIN`]) and give back the pipes, so the
+    /// caller reads the helper's markers as before.
+    ///
+    /// # Errors
+    /// A pipe error.
+    pub(super) async fn finish(mut self, tag: [u8; 4], payload: &[u8]) -> io::Result<(R, W)> {
+        self.send(tag, payload).await?;
+        Ok((self.input, self.output))
+    }
+
+    /// Write one frame.
+    async fn send(&mut self, tag: [u8; 4], payload: &[u8]) -> io::Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+        self.output.write_all(&frame_header(tag, payload)?).await?;
+        self.output.write_all(payload).await?;
+        self.output.flush().await
+    }
+
+    /// Read one answer frame; answers are small.
+    async fn receive(&mut self) -> io::Result<([u8; 4], Zeroizing<Vec<u8>>)> {
+        use tokio::io::AsyncReadExt as _;
+        let mut header = [0; 8];
+        self.input.read_exact(&mut header).await?;
+        let (tag, length) = parse_header(&header, COMPOSITE_KEY_BYTES + 4096)?;
+        let mut payload = Zeroizing::new(vec![0; length]);
+        self.input.read_exact(&mut payload).await?;
+        Ok((tag, payload))
+    }
+
+    /// Send a request and read its answer: `Ok` with the answer's payload for `success`, the
+    /// helper's words for a refusal.
+    async fn ask(
+        &mut self,
+        tag: [u8; 4],
+        payload: &[u8],
+        success: [u8; 4],
+    ) -> Result<Zeroizing<Vec<u8>>, crate::up_link_wait::HolderError> {
+        use crate::up_link_wait::HolderError;
+        self.send(tag, payload).await.map_err(HolderError::Broken)?;
+        let (answer, payload) = self.receive().await.map_err(HolderError::Broken)?;
+        if answer == success {
+            Ok(payload)
+        } else if answer == REFUSED {
+            Err(HolderError::Refused(
+                String::from_utf8_lossy(&payload).into_owned(),
+            ))
+        } else {
+            Err(HolderError::Broken(invalid("unexpected answer")))
+        }
+    }
+}
+
+impl<R, W> crate::up_link_wait::KeyHolder for PipeHolder<R, W>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    type Joined = ();
+
+    async fn sign(
+        &mut self,
+        proposal: &[u8],
+        pin: Pin,
+        genesis: Digest,
+        checkpoint: &[u8],
+    ) -> Result<RawSignature, crate::up_link_wait::HolderError> {
+        use crate::up_link_wait::HolderError;
+        let payload = fields(&[&pin.to_bytes(), &genesis.0, checkpoint, proposal])
+            .map_err(HolderError::Broken)?;
+        let signature = self.ask(SIGN, &payload, SIGNED).await?;
+        <[u8; SIGNATURE_BYTES]>::try_from(signature.as_slice())
+            .map(|signature| RawSignature(Box::new(signature)))
+            .map_err(|_| HolderError::Broken(invalid("signature")))
+    }
+
+    async fn anchor(
+        &mut self,
+        pin: Pin,
+        genesis: Digest,
+        checkpoint: &[u8],
+    ) -> Result<(), crate::up_link_wait::HolderError> {
+        use crate::up_link_wait::HolderError;
+        let payload =
+            fields(&[&pin.to_bytes(), &genesis.0, checkpoint]).map_err(HolderError::Broken)?;
+        self.ask(ANCHOR, &payload, DONE).await.map(drop)
+    }
+
+    async fn accept(&mut self, change: &[u8]) -> Result<(), crate::up_link_wait::HolderError> {
+        self.ask(ACCEPT, change, DONE).await.map(drop)
+    }
+}
+
+/// The pipe protocol and the pending join folder against a real roster and scratch folders.
+#[cfg(test)]
+#[path = "up_link_helper_tests.rs"]
+mod tests;

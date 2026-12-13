@@ -3,15 +3,10 @@
 //! keeper, and an in-process key holder stands in for the helper or the agent (#801 L1). The
 //! real approver is slice b; these fixtures use only the roster crate's public builders.
 //!
+//! The helper pipe's tests (`up_link_helper`) reuse the same fixtures.
+//!
 //! Each test breaks one step of the wait and checks the join does not happen, or happens only
 //! through the step that is left; see the mutant rows in the #801 finish comment.
-
-#![expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "fixtures with fixed keys; a failure is the test's answer"
-)]
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -27,22 +22,22 @@ use infraternal_roster::{
 };
 
 /// The origin the fixture server serves; `up` and the approver both use it.
-const ORIGIN: &str = "https://mesh.example.org:8443";
+pub(crate) const ORIGIN: &str = "https://mesh.example.org:8443";
 
 /// Most `wait` calls one test allows, so a broken loop fails instead of spinning.
 const WAIT_BUDGET: u32 = 40;
 
 /// The approver's deployment: one admin, a keeper delegation and the verified roster.
-struct Deployment {
-    admin: LocalAdminKey,
-    keeper: RoleKey,
-    genesis: GenesisPin,
-    verifier: Verifier,
+pub(crate) struct Deployment {
+    pub(crate) admin: LocalAdminKey,
+    pub(crate) keeper: RoleKey,
+    pub(crate) genesis: GenesisPin,
+    pub(crate) verifier: Verifier,
 }
 
 impl Deployment {
     /// A fresh one-admin deployment.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let admin = LocalAdminKey::generate(AccountId([7; 16])).unwrap();
         let keeper = RoleKey::generate().unwrap();
         let builder = GenesisBuilder::new(DeploymentId::random().unwrap())
@@ -87,14 +82,14 @@ impl Deployment {
 }
 
 /// A host about to join: its identity secret and its offer.
-struct Joiner {
-    secret: infraternal_sig::SecretKey,
-    offer: HostOffer,
+pub(crate) struct Joiner {
+    pub(crate) secret: infraternal_sig::SecretKey,
+    pub(crate) offer: HostOffer,
 }
 
 impl Joiner {
     /// A system-install host with fresh keys.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let secret = infraternal_sig::SecretKey::generate().unwrap();
         let mut wireguard = [0; 32];
         wireguard[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
@@ -113,7 +108,7 @@ impl Joiner {
 }
 
 /// What the fixture approver sends: tagged with the secret it read from the link.
-enum Answer {
+pub(crate) enum Answer {
     /// An `AddMachine` proposal on the head the approver holds now.
     Propose,
     /// A proposal tagged under another request's secret (a forged answer).
@@ -122,11 +117,14 @@ enum Answer {
     ProposeWithAnchorTag,
     /// The anchor alone, for a record that is already live.
     Anchor,
+    /// A correctly tagged proposal whose record is some other host's offer: only the key
+    /// holder's own offer check catches it.
+    ProposeOtherHost,
 }
 
 /// The server and the approver in one fixture. It holds at most one answer, numbered as the
 /// real relay numbers them, and the committed change once the keeper took it.
-struct Fixture {
+pub(crate) struct Fixture {
     deployment: Deployment,
     /// The approver's copy of `s`, read from the link.
     secret: JoinSecret,
@@ -134,7 +132,7 @@ struct Fixture {
     offer: HostOffer,
     /// Answers the approver sends, oldest first; one is sent each time the host has seen the
     /// last.
-    script: Vec<Answer>,
+    pub(crate) script: Vec<Answer>,
     /// The current answer, by number.
     current: Option<(u32, LinkWait)>,
     /// The proposal bytes of the current answer, for the subject step.
@@ -150,12 +148,12 @@ struct Fixture {
     /// Calls to `wait`, bounded by [`WAIT_BUDGET`].
     waits: u32,
     /// Calls to `subject`.
-    subjects: u32,
+    pub(crate) subjects: u32,
 }
 
 impl Fixture {
     /// A fixture for `offer` and the link secret `secret`.
-    fn new(deployment: Deployment, secret: &JoinSecret, offer: &HostOffer) -> Self {
+    pub(crate) fn new(deployment: Deployment, secret: &JoinSecret, offer: &HostOffer) -> Self {
         Self {
             deployment,
             secret: JoinSecret::from_bytes(secret.expose()).unwrap(),
@@ -182,7 +180,12 @@ impl Fixture {
         let pin = self.deployment.verifier.checkpoint().1;
         let genesis = self.deployment.genesis.digest;
         let origin = join_link::origin_digest(ORIGIN);
-        let record = self.offer.record(
+        let shown = if matches!(answer, Answer::ProposeOtherHost) {
+            Joiner::new().offer
+        } else {
+            self.offer.clone()
+        };
+        let record = shown.record(
             self.deployment.admin.record().account_id,
             Some([100, 80, 0, 7]),
             None,
@@ -197,7 +200,10 @@ impl Fixture {
             .unwrap()
         };
         let wait = match answer {
-            Answer::Propose | Answer::ProposeWrongSecret | Answer::ProposeWithAnchorTag => {
+            Answer::Propose
+            | Answer::ProposeWrongSecret
+            | Answer::ProposeWithAnchorTag
+            | Answer::ProposeOtherHost => {
                 let proposal = proposal();
                 let other = JoinSecret::random().unwrap();
                 let tag = match answer {
