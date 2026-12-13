@@ -99,8 +99,10 @@ impl Channel {
                 (member_head, None)
             };
         let wire = actor.downgrade();
-        let (_, reply) =
-            sync_roster_position(&self.feed, head, window, |input| roster_call(&wire, input)).await;
+        let reply =
+            sync_roster_position(&self.feed, head, window, |input| roster_call(&wire, input))
+                .await
+                .reply;
         let Some(proposal) = reply
             .as_ref()
             .and_then(|value| value.get("proposal"))
@@ -142,8 +144,9 @@ impl Channel {
             return Ok(());
         }
         let wire = actor.downgrade();
-        let (_, reply) =
-            sync_roster_position(&self.feed, head, None, |input| roster_call(&wire, input)).await;
+        let reply = sync_roster_position(&self.feed, head, None, |input| roster_call(&wire, input))
+            .await
+            .reply;
         if !reply.as_ref().is_some_and(|reply| caught_up(reply, head)) {
             return Err("Node roster is still catching up.");
         }

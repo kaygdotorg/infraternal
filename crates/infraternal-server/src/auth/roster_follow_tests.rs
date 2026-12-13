@@ -673,7 +673,8 @@ async fn a_host_removed_earlier_is_offered_only_up_to_its_removal() {
         InstallationId([9; 16]),
         greedy_host(0, offers),
     )
-    .await;
+    .await
+    .calls;
     assert_eq!(calls, 4);
     assert_eq!(
         drained(&mut seen).await,
@@ -688,7 +689,8 @@ async fn a_host_removed_earlier_is_offered_only_up_to_its_removal() {
         InstallationId([5; 16]),
         greedy_host(0, offers),
     )
-    .await;
+    .await
+    .calls;
     assert_eq!(calls, 0);
     assert!(
         seen.try_recv().is_err(),
@@ -718,7 +720,8 @@ async fn an_offline_host_removed_while_away_gets_every_commit_up_to_its_removal(
         InstallationId([9; 16]),
         greedy_host(1, offers),
     )
-    .await;
+    .await
+    .calls;
     assert_eq!(calls, 5);
     assert_eq!(
         drained(&mut seen).await,
@@ -777,4 +780,49 @@ pub(crate) fn roster_that_removed(host: uuid::Uuid) -> RemovedRoster {
         feed: RosterFeed::over(slot),
         _deployment: deployment,
     }
+}
+
+/// A host that keeps taking changes, one just before each call's timeout, is cut at the
+/// minute bound and then goes on at once: it reaches the head with no further commit or relink,
+/// so a revocation committed last is not left waiting for some later commit (Astra r2).
+#[tokio::test(start_paused = true)]
+async fn a_slow_host_still_moving_is_caught_up_without_another_commit() {
+    let (deployment, keeper) = Deployment::new(55);
+    let slot = KeeperSlot::holding(JoinKeys::new(keeper));
+    let feed = RosterFeed::over(Arc::clone(&slot));
+    deployment.join_host(slot.get().unwrap(), 9, [0x99; 32]);
+    for id in 0..20 {
+        deployment.join_host(slot.get().unwrap(), 10 + id, [20 + id; 32]);
+    }
+    let calls = Arc::new(Mutex::new(0));
+    let (offers, _seen) = tokio::sync::mpsc::unbounded_channel();
+    let (_entry, relinked) = tokio::sync::watch::channel(uuid::Uuid::nil());
+    let follower = tokio::spawn({
+        let feed = feed.clone();
+        let calls = Arc::clone(&calls);
+        async move {
+            crate::remote_runtime::follow_roster(
+                &feed,
+                InstallationId([9; 16]),
+                relinked,
+                timed_host(
+                    Duration::from_millis(9_900),
+                    |call| Some(call - 1),
+                    calls,
+                    offers,
+                ),
+            )
+            .await;
+        }
+    });
+    // sleep: on the paused clock, long past the 22 calls the host needs (no real wait).
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    // The head is generation 21; the host asks for the change after 0, 1, ... and the
+    // exchange ends when it claims 21. Cut at a minute, it would stop near 7 calls.
+    assert_eq!(
+        *calls.lock().unwrap(),
+        22,
+        "a host still moving was left behind until the next commit"
+    );
+    follower.abort();
 }
