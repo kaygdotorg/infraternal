@@ -644,10 +644,15 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
    * it (§7.4), found by its installation ID alone. Its infraternal agent opens terminals like any other device, so it
    * takes the place of the built-in row that can't. A name never finds it: any device can call itself like the server,
    * and a rename changes nothing (Astra G3 P1). Nothing chosen, or the chosen device not listed: there is none.
+   *
+   * Only a device the Console would list counts: a pending one (still being set up) can't open terminals yet, and the
+   * Console leaves it out (`consoleHosts`), so hiding the built-in row for it would leave the server with no row at all
+   * (Astra G3 P2). The choice is kept meanwhile; the device takes over once it is active.
    */
   const linkedOwnDevice = (): (HostEntry & { address?: string }) | undefined => {
     const chosen = options.ownDeviceChoice?.get();
-    return chosen ? remotes.get(chosen) : undefined;
+    const entry = chosen ? remotes.get(chosen) : undefined;
+    return entry && !entry.state && !entry.device ? entry : undefined;
   };
   /** Drop the choice when its device left (removed, or retired and unreachable): the built-in row comes back. */
   const dropOwnDeviceUnless = (kept: (id: string) => boolean): void => {

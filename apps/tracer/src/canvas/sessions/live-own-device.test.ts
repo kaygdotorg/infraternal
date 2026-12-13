@@ -102,6 +102,21 @@ test("removing or retiring the chosen device drops the choice and brings the bui
   }
 });
 
+test("a chosen device still being set up leaves the built-in row; once active it takes over, and retired it is dropped (Astra G3 P2)", () => {
+  const sessions = service(LINKED);
+  sessions.replaceHosts([{ id: LINKED, name: SERVER, state: "pending" }, { id: OTHER, name: "studio" }]);
+  // Pending: the Console doesn't list it, so the built-in row stays and the server's name doesn't reach it.
+  expect(sessions.ownDevice()).toBe(LINKED);
+  expect(sessions.hosts()[0]!.id).toBe("embedded");
+  expect(sessions.open(SERVER).hostId).toBeUndefined();
+  sessions.replaceHosts([{ id: LINKED, name: SERVER }, { id: OTHER, name: "studio" }]);
+  expect(sessions.hosts().map((entry) => entry.id)).toEqual([LINKED, OTHER]);
+  expect(sessions.open(SERVER)).toMatchObject({ hostId: LINKED });
+  sessions.replaceHosts([{ id: LINKED, name: SERVER, state: "retired-unreachable" }, { id: OTHER, name: "studio" }]);
+  expect(sessions.ownDevice()).toBeUndefined();
+  expect(sessions.hosts()[0]!.id).toBe("embedded");
+});
+
 test("only a listed device that isn't retired can be chosen; the choice can be taken back", () => {
   const sessions = service();
   sessions.replaceHosts([{ id: LINKED, name: SERVER }, { id: TWIN, name: "old", state: "retired-unreachable" }]);
