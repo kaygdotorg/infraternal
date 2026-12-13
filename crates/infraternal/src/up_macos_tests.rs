@@ -80,6 +80,9 @@ fn install_up_to(step: &str) -> Vec<String> {
         return lines;
     }
     lines.push(format!("intent plist - {PLIST}"));
+    if step == "plist-intent" {
+        return lines;
+    }
     lines.push(format!("created plist 1 4 {PLIST}"));
     if step == "committed" {
         lines.push("committed".to_owned());
@@ -321,4 +324,39 @@ fn a_job_not_shown_stopped_holds_the_install() {
     let held = io::Error::other(ServiceStillRunning(io::Error::other("still loaded")));
     assert!(service_still_running(&held));
     assert!(!service_still_running(&io::Error::other("still loaded")));
+}
+
+/// Power lost after the plist was published and before its record (Astra #901 r12 P1-1 on the
+/// Mac): the journal registered the plist as an intent before publishing it, so after a
+/// reboot that loaded the job, recovery still finds the plist named, stops the job, and goes
+/// on only once launchd shows it gone.
+#[test]
+fn a_plist_published_before_its_record_is_still_stopped() {
+    let join = Join::new();
+    let journal = join.journal(&install_up_to("plist-intent"));
+    assert!(journal.records(Path::new(PLIST)));
+    let launchd = Launchd::new(true, true);
+    let state = settle_hold(
+        Some(&journal),
+        || Ok(true),
+        || launchd.stop(),
+        || launchd.status(),
+    )
+    .unwrap();
+    assert_eq!(state, InstallState::Unfinished);
+    assert!(
+        launchd.stopped.get(),
+        "the reboot-loaded job was not stopped"
+    );
+    let launchd = Launchd::new(true, false);
+    assert!(
+        settle_hold(
+            Some(&journal),
+            || Ok(true),
+            || launchd.stop(),
+            || launchd.status(),
+        )
+        .is_err(),
+        "a job that stayed loaded was taken for stopped"
+    );
 }
