@@ -1113,6 +1113,19 @@ impl MeshNodePlugin {
         self
     }
 
+    /// The roster peer gate this node checks peers against, if the host set one (#876). The
+    /// infraternal agent's wiring checks read it; the node itself never needs it from outside.
+    #[must_use]
+    pub const fn peer_gate(&self) -> Option<&crate::peer_gate::PeerGate> {
+        self.peer_gate.as_ref()
+    }
+
+    /// Whether a roster follower is running for this node (see [`Self::watch_peer_admission`]).
+    #[must_use]
+    pub const fn follows_peer_admission(&self) -> bool {
+        self.peer_watch.is_some()
+    }
+
     /// Reconcile installed peers whenever the host publishes a roster or begins re-join, and
     /// once at start. The watcher does not start an inactive node just to check its roster.
     #[must_use]

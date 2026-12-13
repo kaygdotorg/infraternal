@@ -97,6 +97,23 @@ pub fn load_or_create(state: &Path) -> io::Result<(StaticSecret, PublicKey)> {
     load_or_create_with(state, legacy::retire)
 }
 
+/// The node's `WireGuard` public key from the key file in `state`, or `None` before the node
+/// first made one. Read-only: it never creates a key, retires the slice-1 item or writes a log.
+///
+/// The host roster names this key in this Mac's own genesis record (#876, D531, U5). The
+/// private bytes are read only long enough to derive the public key and are wiped after.
+///
+/// # Errors
+/// Refuses an exposed state directory or key file and a key of the wrong length, as
+/// [`load_or_create`] does.
+pub fn public_key(state: &Path) -> io::Result<Option<PublicKey>> {
+    if !state.try_exists()? {
+        return Ok(None);
+    }
+    check_directory(state)?;
+    Ok(read_key(&state.join(KEY_FILE))?.map(|bytes| identity(&bytes).1))
+}
+
 /// Delete the key so the next start generates a new one, and log why.
 ///
 /// The rotation log gets a line only when a key existed: removing nothing
