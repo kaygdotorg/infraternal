@@ -281,7 +281,7 @@ async fn the_first_start_sees_the_anchor_and_a_failed_one_keeps_the_key() {
             Some(&settle),
             &agent,
             &mut (),
-            |_| {
+            |&mut ()| {
                 started = true;
                 assert!(
                     host_roster::holds_anchor(&settled).unwrap(),
@@ -298,7 +298,7 @@ async fn the_first_start_sees_the_anchor_and_a_failed_one_keeps_the_key() {
                     Ok(())
                 }
             },
-            |_| Ok(()),
+            |&mut ()| Ok(()),
         );
         assert!(started);
         assert_eq!(result.is_err(), start_fails);
@@ -326,11 +326,11 @@ async fn the_first_start_sees_the_anchor_and_a_failed_one_keeps_the_key() {
         None,
         &root.0,
         &mut (),
-        |_| {
+        |&mut ()| {
             ran = true;
             Ok(())
         },
-        |_| Ok(()),
+        |&mut ()| Ok(()),
     )
     .unwrap();
     assert!(ran);
@@ -374,7 +374,7 @@ async fn a_file_only_failed_start_recovers_with_the_same_key() {
         Some(&settle),
         &agent,
         &mut (),
-        |_| {
+        |&mut ()| {
             agent_mesh(&agent)
                 .save(&infraternal_plugin_mesh::node_state::State {
                     enabled: true,
@@ -383,7 +383,7 @@ async fn a_file_only_failed_start_recovers_with_the_same_key() {
                 .unwrap();
             Err(io::Error::other("the service did not start"))
         },
-        |_| Ok(()),
+        |&mut ()| Ok(()),
     );
     assert_eq!(result.unwrap_err().to_string(), "the service did not start");
     let again = fresh_holder(&join, "build-01".to_owned(), false).unwrap();
@@ -415,13 +415,13 @@ async fn a_failed_start_that_made_a_link_is_refused_until_start_over() {
         Some(&settle),
         &agent,
         &mut (),
-        |_| {
+        |&mut ()| {
             agent_mesh(&agent)
                 .record_interface(&infraternal_plugin_mesh::policy::model::PublicKey(named))
                 .unwrap();
             Err(io::Error::other("the service did not start"))
         },
-        |_| Ok(()),
+        |&mut ()| Ok(()),
     );
     let error = result.unwrap_err();
     assert!(must_start_over(&error), "{error}");
@@ -458,8 +458,8 @@ async fn starting_over_gives_a_new_installation_and_keys() {
         Some(&settle),
         &agent,
         &mut (),
-        |_| Err(io::Error::other("the service did not start")),
-        |_| Ok(()),
+        |&mut ()| Err(io::Error::other("the service did not start")),
+        |&mut ()| Ok(()),
     );
     assert_eq!(result.unwrap_err().to_string(), "the service did not start");
     let mesh = join.join(IDENTITY_FOLDER).join(MESH_FOLDER);
@@ -620,8 +620,8 @@ async fn a_failed_undo_makes_the_next_run_start_over() {
         Some(&settle),
         &agent,
         &mut (),
-        |_| Err(io::Error::other("the service did not start")),
-        |_| Ok(()),
+        |&mut ()| Err(io::Error::other("the service did not start")),
+        |&mut ()| Ok(()),
     );
     assert_eq!(result.unwrap_err().to_string(), "the service did not start");
     assert!(marked(&join), "a failed undo left no record");
@@ -697,8 +697,8 @@ async fn the_service_is_stopped_before_the_undo_moves_anything() {
         Some(&settle),
         &agent,
         &mut (),
-        |_| Err(io::Error::other("the service did not start")),
-        |_| {
+        |&mut ()| Err(io::Error::other("the service did not start")),
+        |&mut ()| {
             assert!(
                 agent.join(IDENTITY_FOLDER).exists(),
                 "the undo ran before the service was stopped"
@@ -725,8 +725,8 @@ async fn an_undo_cut_off_after_the_move_back_is_finished_next_time() {
         Some(&settle),
         &agent,
         &mut (),
-        |_| Err(io::Error::other("the service did not start")),
-        |_| Ok(()),
+        |&mut ()| Err(io::Error::other("the service did not start")),
+        |&mut ()| Ok(()),
     )
     .unwrap_err();
     assert!(marked(&join));

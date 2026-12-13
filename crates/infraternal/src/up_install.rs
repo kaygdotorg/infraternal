@@ -215,7 +215,7 @@ impl std::error::Error for ServiceStillRunning {}
 pub(super) fn service_still_running(error: &io::Error) -> bool {
     error
         .get_ref()
-        .is_some_and(|inner| inner.is::<ServiceStillRunning>())
+        .is_some_and(|inner| inner.downcast_ref::<ServiceStillRunning>().is_some())
 }
 
 /// Whether the service manager reports the infraternal agent service as stopped: its state
@@ -643,6 +643,13 @@ fn require_owner(owner: u32) -> io::Result<()> {
 }
 
 /// Owns only new install paths until the service is confirmed active.
+#[cfg_attr(
+    any(feature = "plugin-mesh", feature = "plugin-server"),
+    expect(
+        clippy::struct_excessive_bools,
+        reason = "four independent facts of one install transaction: registered, committed, held after a failed stop, and the firewall unit published"
+    )
+)]
 pub(super) struct Install {
     /// The namespace root, injectable for root tests without touching the host install.
     root: PathBuf,

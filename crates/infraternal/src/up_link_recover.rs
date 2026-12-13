@@ -92,7 +92,7 @@ impl std::error::Error for ForeignAgentFolder {}
 pub(crate) fn foreign_agent_folder(error: &io::Error) -> bool {
     error
         .get_ref()
-        .is_some_and(|inner| inner.is::<ForeignAgentFolder>())
+        .is_some_and(|inner| inner.downcast_ref::<ForeignAgentFolder>().is_some())
 }
 
 /// Reconcile a settle left in the pending join `join` with the agent's folder `agent`, for an
