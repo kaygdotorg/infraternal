@@ -943,12 +943,17 @@ pub(super) fn settle_check(
 
 /// The installed agent's identity home on `machine`, or `None` on a device with no install
 /// yet. The host ID comes from the agent's own enrollment, read as the agent reads it. Paths
-/// are under `machine.root` (`/` in production), so tests reach an installed device too.
+/// are under `machine.root` (`/` in production), so tests reach an installed device too. A
+/// Mac has no namespace root (its system volume is read-only): its agent folder is the
+/// system install's own, `SERVICE_DATA`, as it always was (#876).
 ///
 /// # Errors
 /// An enrollment that exists but cannot be read safely.
 fn installed_home(machine: &Machine) -> io::Result<Option<IdentityHome>> {
+    #[cfg(target_os = "linux")]
     let data = rooted(&machine.root, SERVICE_DATA);
+    #[cfg(target_os = "macos")]
+    let data = Path::new(SERVICE_DATA).to_owned();
     match crate::remote::local_enrolled_host(&data, machine.owner) {
         Ok(installation) => Ok(Some(IdentityHome { data, installation })),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
