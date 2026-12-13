@@ -20,7 +20,14 @@ impl Substitute {
     /// A machine with `sudo` and `systemctl`, but no `nft` and no earlier install.
     /// Its `sudo` records its arguments and answers as a helper that refuses the machine.
     fn new(is_root: bool) -> Self {
-        let root = std::env::temp_dir().join(format!("up-{}", uuid::Uuid::new_v4().simple()));
+        Self::new_in(&std::env::temp_dir(), is_root)
+    }
+
+    /// [`Substitute::new`] with its folder in `parent`. A test that hard-links this test
+    /// binary into the machine puts it beside the binary, so the link never crosses devices
+    /// whatever filesystem the runner gives the temporary folder (orch on r13k's EXDEV reds).
+    fn new_in(parent: &Path, is_root: bool) -> Self {
+        let root = parent.join(format!("up-{}", uuid::Uuid::new_v4().simple()));
         fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
         let tools = root.join("tools");
         fs::DirBuilder::new().mode(0o700).create(&tools).unwrap();
@@ -1272,11 +1279,12 @@ fn a_program_another_account_can_change_is_not_run_as_root() {
 /// under a root-only path, passes; a byte-for-byte copy of it at that path is refused.
 #[test]
 fn the_program_checked_is_the_one_this_process_runs() {
-    let machine = Substitute::new(false);
+    // Beside this test binary, so the hard link below stays on one device.
+    let running = fs::read_link("/proc/self/exe").unwrap();
+    let machine = Substitute::new_in(running.parent().unwrap(), false);
     super::TEST_EXECUTABLE.set(None);
     let local_bin = machine.0.join("usr/local/bin");
     folders(&local_bin);
-    let running = fs::read_link("/proc/self/exe").unwrap();
     let program = local_bin.join("infraternal");
     fs::hard_link(&running, &program).unwrap();
     // The build may leave it group-writable; the check (rightly) refuses that.
@@ -1301,12 +1309,13 @@ fn the_program_checked_is_the_one_this_process_runs() {
 /// on the way owned by a third account, or one its group may write, is refused.
 #[test]
 fn a_program_in_the_persons_own_folder_is_run() {
-    let machine = Substitute::new(false);
+    // Beside this test binary, so the hard link below stays on one device.
+    let running = fs::read_link("/proc/self/exe").unwrap();
+    let machine = Substitute::new_in(running.parent().unwrap(), false);
     super::TEST_EXECUTABLE.set(None);
     let home = machine.0.join("home/person");
     folders(&home);
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
-    let running = fs::read_link("/proc/self/exe").unwrap();
     let program = home.join("infraternal");
     fs::hard_link(&running, &program).unwrap();
     let mode = fs::metadata(&program).unwrap().permissions().mode() & 0o7777;
