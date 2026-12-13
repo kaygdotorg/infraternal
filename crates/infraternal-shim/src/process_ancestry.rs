@@ -139,6 +139,7 @@ fn kernel_pid(pid: u32) -> io::Result<nix::libc::pid_t> {
         .ok_or_else(|| io::ErrorKind::InvalidInput.into())
 }
 
+/// The ancestry reads against this process and its own parent.
 #[cfg(test)]
 mod tests {
     use super::*;

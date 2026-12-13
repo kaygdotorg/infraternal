@@ -1054,6 +1054,7 @@ where
 mod recover_settle;
 pub(super) use recover_settle::{InstallState, Recovered, recover};
 
+/// The settle, the key holder and recovery, each on a private scratch root.
 #[cfg(test)]
 #[path = "up_link_helper_tests.rs"]
 mod tests;

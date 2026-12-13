@@ -114,6 +114,8 @@ fn record_marks(record: &[u8]) -> bool {
     })
 }
 
+/// The Linux ancestor walk: parents from `/proc/<pid>/stat`, start-up environments from
+/// `/proc/<pid>/environ`.
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{MARKER, MAX_ANCESTORS};
@@ -162,6 +164,8 @@ mod linux {
     }
 }
 
+/// The macOS ancestor walk: parents and start-up records through the shim's
+/// `process_ancestry` (`KERN_PROC_PID`, `KERN_PROCARGS2`).
 #[cfg(target_os = "macos")]
 mod macos {
     use super::{MAX_ANCESTORS, record_marks};
@@ -189,6 +193,7 @@ mod macos {
     }
 }
 
+/// Relayed-session detection through real process chains.
 #[cfg(test)]
 #[path = "relayed_session_tests.rs"]
 mod tests;
