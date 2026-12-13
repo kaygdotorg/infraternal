@@ -19,6 +19,11 @@
  * {@link loosenPreset}, after the passkey check in `secrets-preset-loosen.ts`, and only when the stored preset still equals
  * the one the person moved away from. Both compare and write in one readwrite transaction.
  *
+ * Every write that changed the stored preset is announced ({@link onPresetChange}): to this page at once, and to the
+ * origin's other tabs over a `BroadcastChannel`. The message carries no preset, only which page changed it, so a listener reads
+ * the store again and never trusts what another tab says. The Secrets idle lock (`secrets-idle-wire.ts`) listens, so a
+ * tightened preset locks an unlocked tab at once instead of leaving it to the old, longer timer.
+ *
  * In a web tab this is a convenience, not a guard: the server serves the page's code and could change it (D491). The
  * settings page claims no more than that.
  */
@@ -76,6 +81,69 @@ export function presetStore(): KvStore {
   pageStore ??= createKvStore("infraternal-secrets-preset", "Secrets preset storage");
   return pageStore;
 }
+
+/** The channel's name, shared by every tab of this origin. */
+const CHANGE_CHANNEL = "infraternal.secrets-preset";
+
+/**
+ * This page's mark on its announcements. A `BroadcastChannel` message reaches every other channel object of the name,
+ * this page's own listening one included, and this page has already told its listeners directly, so it skips its own.
+ * Random bytes rather than `crypto.randomUUID`, which a page served over plain http to another address cannot call.
+ */
+const PAGE_MARK = [...crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+
+/** This page's own listeners of {@link onPresetChange}. */
+const changeListeners = new Set<() => void>();
+
+/** The page's channel to the origin's other tabs, opened with the first listener and closed with the last. */
+let changeChannel: BroadcastChannel | undefined;
+
+/** Tells every listener on this page; one that throws does not keep the rest from hearing. */
+function tellListeners(): void {
+  for (const listener of [...changeListeners]) {
+    try { listener(); } catch { /* the next listener still has to hear it */ }
+  }
+}
+
+/**
+ * Says that the stored preset changed: to this page's listeners and to the other tabs. Best effort across tabs: a browser
+ * without `BroadcastChannel` leaves the others to the reading the Secrets idle lock takes each time their Secrets lock or
+ * start to unlock (`secrets-idle-wire.ts`).
+ */
+function announceChange(): void {
+  tellListeners();
+  try {
+    const channel = new BroadcastChannel(CHANGE_CHANNEL);
+    channel.postMessage(PAGE_MARK);
+    channel.close();
+  } catch { /* no channel in this browser: the other tabs read the store again when their Secrets lock or unlock */ }
+}
+
+/**
+ * Calls `listener` whenever this device's stored preset changed, in this tab or another tab of the origin. It is not told
+ * the new preset: it reads the store again ({@link readPreset}). Returns the way to stop listening.
+ */
+export function onPresetChange(listener: () => void): () => void {
+  changeListeners.add(listener);
+  if (!changeChannel) {
+    try {
+      changeChannel = new BroadcastChannel(CHANGE_CHANNEL);
+      changeChannel.onmessage = (event: MessageEvent<unknown>) => { if (event.data !== PAGE_MARK) tellListeners(); };
+    } catch { /* same-tab changes are still told */ }
+  }
+  return () => {
+    changeListeners.delete(listener);
+    if (changeListeners.size === 0 && changeChannel) {
+      changeChannel.onmessage = null;
+      changeChannel.close();
+      changeChannel = undefined;
+    }
+  };
+}
+
+/** Announces a write that changed the stored preset, and hands its outcome on unchanged. */
+const announced = (write: Promise<PresetWrite>): Promise<PresetWrite> =>
+  write.then((outcome) => { if (outcome === "changed") announceChange(); return outcome; });
 
 /** How strict a preset is: 0 for Relaxed, up to 2 for Careful. */
 export const strictness = (preset: UnlockPreset): number => UNLOCK_PRESETS.indexOf(preset);
@@ -139,7 +207,7 @@ export async function readPreset(store: KvStore = presetStore()): Promise<Preset
  * when the stored preset is already stricter than `to` (another tab tightened meanwhile). Rejects when storage fails.
  */
 export function tightenPreset(to: UnlockPreset, store: KvStore = presetStore()): Promise<PresetWrite> {
-  return store.readModifyWrite<PresetWrite>((kv, done) => {
+  return announced(store.readModifyWrite<PresetWrite>((kv, done) => {
     const record = kv.get(RECORD_KEY);
     record.onsuccess = () => {
       const old = parseRecord(record.result);
@@ -149,7 +217,7 @@ export function tightenPreset(to: UnlockPreset, store: KvStore = presetStore()):
       kv.put({ v: 1 }, MARK_KEY);
       done("changed");
     };
-  });
+  }));
 }
 
 /**
@@ -158,7 +226,7 @@ export function tightenPreset(to: UnlockPreset, store: KvStore = presetStore()):
  * Callers reach this only through the passkey check; it does not ask for one itself. Rejects when storage fails.
  */
 export function loosenPreset(from: UnlockPreset, to: UnlockPreset, store: KvStore = presetStore()): Promise<PresetWrite> {
-  return store.readModifyWrite<PresetWrite>((kv, done) => {
+  return announced(store.readModifyWrite<PresetWrite>((kv, done) => {
     const record = kv.get(RECORD_KEY);
     record.onsuccess = () => {
       const old = parseRecord(record.result);
@@ -167,5 +235,5 @@ export function loosenPreset(from: UnlockPreset, to: UnlockPreset, store: KvStor
       kv.put({ v: 1 }, MARK_KEY);
       done("changed");
     };
-  });
+  }));
 }

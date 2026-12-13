@@ -89,12 +89,12 @@ for (const size of [
         isMobile: size.touch,
       });
 
-      test("Remove host and Open shell rows are distinguishable, aligned and readable", async ({ page }) => {
+      test("Remove device and Open shell rows are distinguishable, aligned and readable", async ({ page }) => {
         const { startedIds } = await openWithDuplicates(page, theme);
         await page.keyboard.press("Control+Shift+K");
         const input = page.locator("#palette-input");
         await expect(input).toBeVisible();
-        await input.fill(`Remove host: ${HOST_NAME}`);
+        await input.fill(`Remove device: ${HOST_NAME}`);
 
         const rows = page.locator('#palette-results .result[data-action^="canvas:removehost:"]');
         await expect(rows).toHaveCount(5);
@@ -149,7 +149,7 @@ for (const size of [
         expect(shellHints[1]).toContain("offline");
 
         // Selecting a specific Remove host row targets its exact UUID.
-        await input.fill(`Remove host: ${HOST_NAME}`);
+        await input.fill(`Remove device: ${HOST_NAME}`);
         await page.locator(`#palette-results .result[data-action="canvas:removehost:${TARGET_ID}"]`).click();
         await page.getByRole("button", { name: "Remove", exact: true }).click();
         await expect.poll(() => startedIds).toEqual([TARGET_ID]);

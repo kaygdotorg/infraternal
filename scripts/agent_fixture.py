@@ -38,6 +38,9 @@ FD_BROWSER_PEER_ENV = 'INFRATERNAL_FD_BROWSER_PEER'
 # a frame beyond those is refused with Close 1011, which retires that stream alone. 128 frames
 # are well past both, so the overloaded stream still closes deterministically.
 LINK_OVERLOAD_FRAMES = 128
+# Control-lane reports a device sends the server (#893, D251, contracts/wire.md): the
+# content-free typing flag and the session-ended event. Not censuses, not terminal replies.
+DEVICE_NOTICES = ('terminal.activity', 'terminal.session.ended')
 
 
 def browser_peer_pair(client_id):
@@ -273,6 +276,8 @@ class Binary:
         # `terminal.echo` states (#569): the host's echo mode, not recovery notices.
         self.echo_states = []
         self.inventory = None
+        # Device reports for the server seen on the control lane (#893).
+        self.device_notices = []
         self.snapshots = []
         self.link = None
         # The same id for every agent this client starts (see browser_peer_pair).
@@ -472,12 +477,26 @@ class Binary:
             self.sock.settimeout(timeout)
 
     def process(self, credit=True, frame=None):
+        """Handle one frame and return its kind: `frame` if given, else the next one read.
+
+        Censuses update `inventory`; device notices (#893) go to `device_notices` and, on a frame
+        this call read itself, are passed over for the next frame. Terminal output is checked
+        against the cursor and, with `credit`, refunded in batches. Anything else fails.
+        """
         stream, kind, body = self.read() if frame is None else frame
         if stream == 0 and kind == 0x33:
             # Full host censuses are unsolicited control frames, independent of
             # the one terminal writer. Retain only the latest bounded snapshot.
             assert body[:4] == bytes(4)
-            self.inventory = json.loads(body[4:])
+            event = json.loads(body[4:])
+            if event.get('type') in DEVICE_NOTICES:
+                # A device report for the server (#893, D251), sent on the
+                # control lane at attach, keystrokes and session ends. It is
+                # neither a census nor a terminal reply, so a read this call
+                # made itself moves past it; a caller's own frame is returned.
+                self.device_notices.append(event)
+                return kind if frame is not None else self.process(credit)
+            self.inventory = event
             return kind
         if stream in self.retired:
             # A frame of a terminal this client already left: the writer
@@ -524,6 +543,27 @@ class Binary:
         else:
             raise AssertionError((kind, body))
         return kind
+
+    def wait_device_notice(self, notice_type, timeout=5):
+        """Return the first device notice of `notice_type` (#893), reading frames until one arrives.
+
+        A notice that arrived during earlier reads is already in `device_notices`. Each further
+        frame is handled as `process` would, without refunding output. `timeout` seconds bound
+        the wait, so a device that never sends the notice fails instead of hanging.
+        """
+        previous = self.sock.gettimeout()
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                for notice in self.device_notices:
+                    if notice.get('type') == notice_type:
+                        return notice
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, f'no {notice_type} notice within {timeout} s'
+                self.sock.settimeout(remaining)
+                self.process(credit=False, frame=self.read())
+        finally:
+            self.sock.settimeout(previous)
 
     def wait_event(self, event_type):
         """Wait for the named event; replay completion can precede lifecycle events."""

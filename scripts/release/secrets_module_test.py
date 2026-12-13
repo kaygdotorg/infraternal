@@ -322,8 +322,6 @@ class Stubs(Scratch):
         shutil.copytree(ROOT / "scripts/release", self.repo / "scripts/release")
         shutil.copytree(ROOT / "nix", self.repo / "nix")
         (self.repo / "apps/tracer").mkdir(parents=True)
-        # web-archive also packs the browser extension (#784); the bun stand-in writes its two zips.
-        (self.repo / "apps/browser-extension").mkdir(parents=True)
         self.bin = self.root / "bin"
         self.bin.mkdir()
         # The module build stand-in writes the two files into its out-dir, unless told to drop one.
@@ -332,16 +330,12 @@ class Stubs(Scratch):
             'mkdir -p "$1"\n'
             'printf "export default 1\\n" > "$1/%s"\n'
             '[[ -n "${STUB_DROP_WASM:-}" ]] || printf "wasm" > "$1/%s"\n') % (LOADER, WASM))
-        # The bun stand-in: `install` does nothing; `run build.ts --server <dir>` (the extension)
-        # writes the two zips web-archive copies; `run build` writes a page and places the module
+        # The bun stand-in: `install` does nothing; `run build.ts --server <dir>` (the extension, which
+        # web-archive must no longer build, #952) fails; `run build` writes a page and places the module
         # from TRACER_SECRETS_WASM_DIR as secrets-assets.ts does, unless told to skip it.
         self.script(self.bin / "bun", (
             '[[ "$1" == run ]] || exit 0\n'
-            'if [[ "$2" == build.ts && "$3" == --server ]]; then\n'
-            '  mkdir -p "$4"\n'
-            '  for b in chromium firefox; do printf zip > "$4/infraternal-browser-extension-$b.zip"; done\n'
-            '  exit 0\n'
-            'fi\n'
+            '[[ "$2" != build.ts ]] || exit 6\n'
             # Asked to, it records the search module folder it was handed, which must hold the module.
             'if [[ -n "${STUB_SEARCH_LOG:-}" ]]; then\n'
             '  [[ -f "${TRACER_SEARCH_ASSETS:-}/infraternal_search.js" ]] || exit 7\n'
@@ -391,9 +385,8 @@ class WebArchive(Stubs):
         names = subprocess.run(["tar", "tf", output], check=True, capture_output=True, text=True).stdout
         self.assertRegex(names, r"\./secrets/infraternal_secrets_wasm\.[0-9a-f]{10}\.js")
         self.assertRegex(names, r"\./secrets/infraternal_secrets_wasm_bg\.[0-9a-f]{10}\.wasm")
-        # The Secrets module rides alongside the extension downloads every release carries (#784).
-        self.assertIn("./downloads/infraternal-browser-extension-chromium.zip", names)
-        self.assertIn("./downloads/infraternal-browser-extension-firefox.zip", names)
+        # The extension is never in the web payload (#952, #931 Q10).
+        self.assertNotIn("downloads", names)
 
     def test_a_release_without_secrets_ignores_a_module_folder_from_the_environment(self):
         # feature-sets is the only switch: with it empty, a TRACER_SECRETS_WASM_DIR left in the

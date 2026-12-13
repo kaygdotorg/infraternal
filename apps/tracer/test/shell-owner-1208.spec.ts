@@ -294,10 +294,11 @@ for (const [label, width, height] of [["phone", 393, 852], ["desktop", 1440, 900
   }
 }
 
-// A hidden block between two groups does not cancel the group gap between them (JSECRETS polish, #691). A Secrets item keeps its
-// Save and Cancel bar, hidden out of an edit, between the item's fields and its Record group. The gap rule read the two groups as
-// neighbours only when nothing stood between them, and a key/value heading owns no margin of its own, so Record stood 0 px under the
-// card above it, against one group gap (24) everywhere else.
+// A hidden block between two groups does not cancel the group gap between them (JSECRETS polish, #691). The gap rule reads two
+// groups as neighbours through up to two blocks hidden with the attribute; a key/value heading owns no margin of its own, so without
+// that Record stood 0 px under the card above it, against one group gap (24) everywhere else. Secrets' Save and Cancel bar used to be
+// that block; since #928 it ends the fields group instead, so the case puts a hidden block between the groups itself, and also
+// checks the page as drawn.
 for (const [label, width, height] of [["phone", 393, 852], ["desktop", 1440, 900]] as const) {
   test(`a hidden block between two groups leaves them one group gap apart, on the ${label}`, async ({ browser }) => {
     const page = await pageFor(browser, label);
@@ -311,14 +312,21 @@ for (const [label, width, height] of [["phone", 393, 852], ["desktop", 1440, 900
       body.append(probe);
       const want = probe.getBoundingClientRect().height;
       probe.remove();
-      // The hidden block this case is about, and the drawn card just above the heading.
-      const group = heading.closest(".ui-kv")!;
-      const between = group.previousElementSibling as HTMLElement | null;
-      const cards = [...body.querySelectorAll(".ui-row-card")].filter((card) => card.getClientRects().length && !group.contains(card));
-      const above = cards.at(-1)!.getBoundingClientRect().bottom;
-      return { want, hiddenBetween: !!between?.hidden, gap: Math.round((heading.getBoundingClientRect().top - above) * 2) / 2 };
+      const group = heading.closest<HTMLElement>(".ui-kv")!;
+      /** Record's distance under the drawn card just above it, to the half pixel. */
+      const gap = (): number => {
+        const cards = [...body.querySelectorAll(".ui-row-card")].filter((card) => card.getClientRects().length && !group.contains(card));
+        return Math.round((heading.getBoundingClientRect().top - cards.at(-1)!.getBoundingClientRect().bottom) * 2) / 2;
+      };
+      const drawn = gap();
+      const hidden = document.createElement("div");
+      hidden.hidden = true;
+      group.before(hidden);
+      const between = gap();
+      hidden.remove();
+      return { want, drawn, between };
     });
-    expect(found.hiddenBetween, "a hidden block stands between the item's fields and its Record group").toBe(true);
-    expect(Math.abs(found.gap - found.want), `Record stands ${found.gap} px under the card above it, wanted ${found.want}`).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(found.drawn - found.want), `Record stands ${found.drawn} px under the card above it, wanted ${found.want}`).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(found.between - found.want), `with a hidden block between, Record stands ${found.between} px under the card, wanted ${found.want}`).toBeLessThanOrEqual(0.5);
   });
 }

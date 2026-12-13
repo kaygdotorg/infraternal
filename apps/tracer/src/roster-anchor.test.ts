@@ -70,7 +70,12 @@ describe("roster anchor (#580 JPIN)", () => {
   test("a sealed anchor opens only with the same account key and account", async () => {
     const key = await roster.deriveSealKey(await base(), "alice");
     const sealed = await roster.sealAnchor(key, "alice", anchor(1, 5));
-    expect(atob(sealed).length).toBe(136);
+    // Base64url without padding, the alphabet the server's auth API decodes: 136 bytes would
+    // need "==" in standard base64, which the server refuses.
+    expect(sealed).toMatch(/^[A-Za-z0-9_-]+$/);
+    expect(Buffer.from(sealed, "base64url")).toHaveLength(136);
+    // A copy an earlier build stored in standard base64 still opens.
+    expect(await roster.unsealAnchor(key, "alice", Buffer.from(sealed, "base64url").toString("base64"))).toEqual(anchor(1, 5));
     expect(await roster.unsealAnchor(key, "alice", sealed)).toEqual(anchor(1, 5));
     await expect(roster.unsealAnchor(key, "bob", sealed)).rejects.toThrow();
     const otherKey = await roster.deriveSealKey(await base(8), "alice");

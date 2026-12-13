@@ -1339,132 +1339,6 @@ checks.test("Console blocks unknown status, relinks after mid-sheet enrollment, 
     checks.equal(midSheet.didSaveSession(hostId: "host-a"), false)
 }
 
-/// Resolves one fake program and returns the answer with the fake that gave it.
-func resolve(_ program: FakeProgram, as target: CodeTarget = .pid(42)) -> (CodeIdentity, FakeCodeSigning) {
-    let service = FakeCodeSigning([target: program])
-    return (CodeIdentityResolver(service: service).identity(of: target), service)
-}
-
-checks.test("Apple's own apps are known by their signing identifier") {
-    let (identity, service) = resolve(FakeProgram(
-        claimedBundleID: "com.apple.calculator", signature: .apple, facts: appFacts("com.apple.calculator")))
-    checks.equal(identity, .apple(signingID: "com.apple.calculator"))
-    checks.equal(identity.key, "apple:com.apple.calculator")
-    checks.equal(service.earlyReads, [])
-    // Apple's own apps cost one signature check.
-    checks.equal(service.checkCalls, 1)
-}
-
-checks.test("a Developer ID or App Store app is known by its team and signing identifier") {
-    let (identity, service) = resolve(FakeProgram(
-        claimedBundleID: "org.example.notes", signature: .developerIDOrAppStore,
-        facts: appFacts("org.example.notes", team: "ABCDE12345")))
-    checks.equal(identity, .team(teamID: "ABCDE12345", signingID: "org.example.notes"))
-    checks.equal(identity.key, "team:ABCDE12345:org.example.notes")
-    checks.equal(service.earlyReads, [])
-    checks.equal(service.checkCalls, 2)
-    // A team-anchored signature that names no team has no usable identity.
-    checks.equal(resolve(FakeProgram(claimedBundleID: nil, signature: .developerIDOrAppStore,
-                                     facts: appFacts("org.example.notes"))).0, .none(.missingSigningInfo))
-}
-
-checks.test("a claimed bundle id never changes the identity") {
-    // A Developer ID app whose Info.plist claims to be Terminal stays its own team's app.
-    let (signed, _) = resolve(FakeProgram(
-        claimedBundleID: "com.apple.Terminal", signature: .developerIDOrAppStore,
-        facts: appFacts("org.example.mimic", team: "ZZZZZ99999")))
-    checks.equal(signed.key, "team:ZZZZZ99999:org.example.mimic")
-    // The same claim on an ad hoc copy gives no identity at all.
-    let (adHoc, service) = resolve(FakeProgram(
-        claimedBundleID: "com.apple.Terminal", signature: .adHoc,
-        facts: appFacts("com.apple.Terminal", adHoc: true)))
-    checks.equal(adHoc, .none(.untrustedSigner))
-    checks.equal(adHoc.isUsable, false)
-    checks.equal(service.factReads, 0)
-}
-
-checks.test("ad hoc, unsigned and untrusted signatures have no identity, and nothing is read") {
-    for (signature, reason) in [(FakeSignature.adHoc, NoIdentityReason.untrustedSigner),
-                                (.unsigned, .unsigned),
-                                (.otherCertificate, .untrustedSigner)] {
-        let (identity, service) = resolve(FakeProgram(
-            claimedBundleID: "org.example.app", signature: signature, facts: appFacts("org.example.app", team: "T")))
-        checks.equal(identity, .none(reason))
-        checks.equal(service.factReads, 0)
-    }
-}
-
-checks.test("a signature that fails validity has no identity, and its facts are never read") {
-    let (identity, service) = resolve(FakeProgram(
-        claimedBundleID: "com.apple.calculator", signature: .broken, facts: appFacts("com.apple.calculator")))
-    checks.equal(identity, .none(.failedValidity))
-    checks.equal(service.factReads, 0)
-    checks.equal(service.earlyReads, [])
-}
-
-checks.test("a program with no bundle has no identity") {
-    let (identity, _) = resolve(FakeProgram(
-        claimedBundleID: nil, signature: .apple, facts: appFacts("com.apple.ls", executable: "ls", bundle: false)))
-    checks.equal(identity, .none(.noBundle))
-    let (team, _) = resolve(FakeProgram(
-        claimedBundleID: nil, signature: .developerIDOrAppStore,
-        facts: appFacts("org.example.tool", team: "ABCDE12345", bundle: false)))
-    checks.equal(team, .none(.noBundle))
-}
-
-checks.test("a shared interpreter runtime has no identity") {
-    let runtimes: [SigningFacts] = [
-        appFacts("org.python.python", team: "DJ3H93M7VJ", executable: "Python"),
-        appFacts("com.apple.python3", executable: "Python"),
-        appFacts("org.example.renamed", team: "ABCDE12345", executable: "python3.12"),
-        appFacts("com.github.Electron", team: "ABCDE12345", executable: "Electron"),
-        appFacts("node", team: "ABCDE12345", executable: "node"),
-        appFacts("net.java.openjdk.java", team: "ABCDE12345", executable: "java"),
-        appFacts("com.tcltk.wish", executable: "Wish"),
-        appFacts("com.github.electron", team: "ABCDE12345", executable: "Shell"),
-        appFacts("com.apple.osascript", executable: "osascript"),
-        appFacts("com.apple.zsh", executable: "zsh"),
-    ]
-    for facts in runtimes {
-        let signature: FakeSignature = facts.teamID == nil ? .apple : .developerIDOrAppStore
-        let (identity, _) = resolve(FakeProgram(claimedBundleID: nil, signature: signature, facts: facts))
-        checks.equal(identity, .none(.interpreter))
-    }
-    // An app built on a runtime keeps its own identity; only the bare runtime is refused.
-    checks.equal(InterpreterRule.matches(appFacts("org.example.chat", team: "T", executable: "Chat")), false)
-}
-
-checks.test("both signing requirements compile") {
-    checks.expect(MacCodeSigning.compile(MacCodeSigning.appleRequirement) != nil, "apple requirement")
-    checks.expect(MacCodeSigning.compile(MacCodeSigning.developerIDOrAppStoreRequirement) != nil,
-                  "Developer ID or App Store requirement")
-    checks.equal(MacCodeSigning.compiledAnchors, [.apple, .developerIDOrAppStore])
-}
-
-checks.test("a process that is gone has no identity, and the audit token is preferred") {
-    let service = FakeCodeSigning([:])
-    checks.equal(CodeIdentityResolver(service: service).identity(of: .pid(7)), .none(.notFound))
-    let token = Data(repeating: 1, count: CodeTarget.auditTokenSize)
-    checks.equal(CodeTarget.auditTokenSize, 32)
-    checks.equal(CodeTarget.preferred(auditToken: token, pid: 7), .auditToken(token))
-    checks.equal(CodeTarget.preferred(auditToken: nil, pid: 7), .pid(7))
-    checks.equal(CodeTarget.preferred(auditToken: Data(), pid: 7), .pid(7))
-    checks.equal(CodeTarget.preferred(auditToken: Data(repeating: 1, count: 31), pid: 7), .pid(7))
-    checks.equal(CodeTarget.preferred(auditToken: Data(repeating: 1, count: 33), pid: 7), .pid(7))
-}
-
-checks.test("a PID of 0 or below or a token of the wrong size is never looked up") {
-    let calculator = FakeProgram(claimedBundleID: nil, signature: .apple, facts: appFacts("com.apple.calculator"))
-    let bad: [CodeTarget] = [.pid(0), .pid(-1), .auditToken(Data()), .auditToken(Data(repeating: 0, count: 31)),
-                             .auditToken(Data(repeating: 0, count: 33))]
-    for target in bad {
-        checks.expect(!target.isWellFormed, "\(target)")
-        checks.equal(resolve(calculator, as: target).0, .none(.notFound))
-        checks.expect(MacCodeSigning().guest(for: target) == nil, "\(target)")
-    }
-    checks.expect(CodeTarget.pid(1).isWellFormed)
-}
-
 // MARK: - The auto-type card (#888, D491)
 
 /// A stand-in entry for the card's plan: its sequence, user name and password.
@@ -1886,6 +1760,12 @@ checks.test("a title pattern is a plain glob that ignores case") {
     checks.expect(AutoTypeTitlePattern.matches("sign?in*", "Sign in \u{2013} Example"))
     checks.expect(!AutoTypeTitlePattern.matches("* \u{2013} Other", "Sign in \u{2013} Example"))
     checks.expect(!AutoTypeTitlePattern.matches("Sign", "Sign in"))
+    // A pattern with no fixed text matches nothing, wherever it came from (#888, S4).
+    for empty in ["", "*", "**", "?", "*?*", " * ", "\t?\n"] {
+        checks.expect(!AutoTypeTitlePattern.hasFixedText(empty), "no fixed text in \(empty.debugDescription)")
+        checks.expect(!AutoTypeTitlePattern.matches(empty, "Sign in"), "\(empty.debugDescription) matches nothing")
+    }
+    checks.expect(AutoTypeTitlePattern.hasFixedText("*a*"))
     // A long run of stars against a long title finishes at once.
     checks.expect(!AutoTypeTitlePattern.matches(String(repeating: "*a", count: 200) + "b", String(repeating: "a", count: 2000)))
 }
@@ -1914,7 +1794,7 @@ final class FakeCardSource: AutoTypeCardSource {
     /// Types nothing.
     func type(entry: AutoTypeEntryID, field: AutoTypeFieldID?) {}
     /// Saves nothing.
-    func associate(entry: AutoTypeEntryID, field: AutoTypeFieldID?, pattern: String?, trusted: Bool) {}
+    func associate(entry: AutoTypeEntryID, field: AutoTypeFieldID?, pattern: String?, trusted: Bool) -> Bool { false }
     /// Opens nothing.
     func openInSecrets(entry: AutoTypeEntryID?) {}
     /// Opens nothing.
@@ -1925,13 +1805,14 @@ final class FakeCardSource: AutoTypeCardSource {
 
 await checks.asyncTest("a card closes when its panel loses the keys, except while Touch ID is asked") {
     _ = NSApplication.shared
-    for gate in [AutoTypeCardGate.open, .touchID] {
+    for gate in [AutoTypeCardGate.open, .touchID, .passkey, .secondPassword, .unavailable] {
         let source = FakeCardSource(gate: gate)
         let presenter = AutoTypeCardPresenter()
         presenter.present(source, icon: nil)
         checks.equal(presenter.sharingType, NSWindow.SharingType.none)
         presenter.panel?.resignKey()
-        checks.equal(source.closed, gate == .open ? 1 : 0)
+        // Only an unlock prompt may take the keys without closing the card.
+        checks.equal(source.closed, gate == .touchID || gate == .passkey ? 0 : 1)
         presenter.dismiss()
         checks.equal(presenter.isPresenting, false)
     }
@@ -2012,6 +1893,148 @@ await checks.asyncTest("the live card's panel stays out of captures and never ac
         checks.expect(asked, "the close button reaches the owner")
     }
 }
+
+/// Resolves one fake program and returns the answer with the fake that gave it.
+func resolve(_ program: FakeProgram, as target: CodeTarget = .pid(42)) -> (CodeIdentity, FakeCodeSigning) {
+    let service = FakeCodeSigning([target: program])
+    return (CodeIdentityResolver(service: service).identity(of: target), service)
+}
+
+checks.test("Apple's own apps are known by their signing identifier") {
+    let (identity, service) = resolve(FakeProgram(
+        claimedBundleID: "com.apple.calculator", signature: .apple, facts: appFacts("com.apple.calculator")))
+    checks.equal(identity, .apple(signingID: "com.apple.calculator"))
+    checks.equal(identity.key, "apple:com.apple.calculator")
+    checks.equal(service.earlyReads, [])
+    // Apple's own apps cost one signature check.
+    checks.equal(service.checkCalls, 1)
+}
+
+checks.test("a Developer ID or App Store app is known by its team and signing identifier") {
+    let (identity, service) = resolve(FakeProgram(
+        claimedBundleID: "org.example.notes", signature: .developerIDOrAppStore,
+        facts: appFacts("org.example.notes", team: "ABCDE12345")))
+    checks.equal(identity, .team(teamID: "ABCDE12345", signingID: "org.example.notes"))
+    checks.equal(identity.key, "team:ABCDE12345:org.example.notes")
+    checks.equal(service.earlyReads, [])
+    checks.equal(service.checkCalls, 2)
+    // A team-anchored signature that names no team has no usable identity.
+    checks.equal(resolve(FakeProgram(claimedBundleID: nil, signature: .developerIDOrAppStore,
+                                     facts: appFacts("org.example.notes"))).0, .none(.missingSigningInfo))
+}
+
+checks.test("a claimed bundle id never changes the identity") {
+    // A Developer ID app whose Info.plist claims to be Terminal stays its own team's app.
+    let (signed, _) = resolve(FakeProgram(
+        claimedBundleID: "com.apple.Terminal", signature: .developerIDOrAppStore,
+        facts: appFacts("org.example.mimic", team: "ZZZZZ99999")))
+    checks.equal(signed.key, "team:ZZZZZ99999:org.example.mimic")
+    // The same claim on an ad hoc copy gives no identity at all.
+    let (adHoc, service) = resolve(FakeProgram(
+        claimedBundleID: "com.apple.Terminal", signature: .adHoc,
+        facts: appFacts("com.apple.Terminal", adHoc: true)))
+    checks.equal(adHoc, .none(.untrustedSigner))
+    checks.equal(adHoc.isUsable, false)
+    checks.equal(service.factReads, 0)
+}
+
+checks.test("ad hoc, unsigned and untrusted signatures have no identity, and nothing is read") {
+    for (signature, reason) in [(FakeSignature.adHoc, NoIdentityReason.untrustedSigner),
+                                (.unsigned, .unsigned),
+                                (.otherCertificate, .untrustedSigner)] {
+        let (identity, service) = resolve(FakeProgram(
+            claimedBundleID: "org.example.app", signature: signature, facts: appFacts("org.example.app", team: "T")))
+        checks.equal(identity, .none(reason))
+        checks.equal(service.factReads, 0)
+    }
+}
+
+checks.test("a signature that fails validity has no identity, and its facts are never read") {
+    let (identity, service) = resolve(FakeProgram(
+        claimedBundleID: "com.apple.calculator", signature: .broken, facts: appFacts("com.apple.calculator")))
+    checks.equal(identity, .none(.failedValidity))
+    checks.equal(service.factReads, 0)
+    checks.equal(service.earlyReads, [])
+}
+
+checks.test("a program with no bundle has no identity") {
+    let (identity, _) = resolve(FakeProgram(
+        claimedBundleID: nil, signature: .apple, facts: appFacts("com.apple.ls", executable: "ls", bundle: false)))
+    checks.equal(identity, .none(.noBundle))
+    let (team, _) = resolve(FakeProgram(
+        claimedBundleID: nil, signature: .developerIDOrAppStore,
+        facts: appFacts("org.example.tool", team: "ABCDE12345", bundle: false)))
+    checks.equal(team, .none(.noBundle))
+}
+
+checks.test("a shared interpreter runtime has no identity") {
+    let runtimes: [SigningFacts] = [
+        appFacts("org.python.python", team: "DJ3H93M7VJ", executable: "Python"),
+        appFacts("com.apple.python3", executable: "Python"),
+        appFacts("org.example.renamed", team: "ABCDE12345", executable: "python3.12"),
+        appFacts("com.github.Electron", team: "ABCDE12345", executable: "Electron"),
+        appFacts("node", team: "ABCDE12345", executable: "node"),
+        appFacts("net.java.openjdk.java", team: "ABCDE12345", executable: "java"),
+        appFacts("com.tcltk.wish", executable: "Wish"),
+        appFacts("com.github.electron", team: "ABCDE12345", executable: "Shell"),
+        appFacts("com.apple.osascript", executable: "osascript"),
+        appFacts("com.apple.zsh", executable: "zsh"),
+    ]
+    for facts in runtimes {
+        let signature: FakeSignature = facts.teamID == nil ? .apple : .developerIDOrAppStore
+        let (identity, _) = resolve(FakeProgram(claimedBundleID: nil, signature: signature, facts: facts))
+        checks.equal(identity, .none(.interpreter))
+    }
+    // An app built on a runtime keeps its own identity; only the bare runtime is refused.
+    checks.equal(InterpreterRule.matches(appFacts("org.example.chat", team: "T", executable: "Chat")), false)
+}
+
+checks.test("both signing requirements compile") {
+    checks.expect(MacCodeSigning.compile(MacCodeSigning.appleRequirement) != nil, "apple requirement")
+    checks.expect(MacCodeSigning.compile(MacCodeSigning.developerIDOrAppStoreRequirement) != nil,
+                  "Developer ID or App Store requirement")
+    checks.equal(MacCodeSigning.compiledAnchors, [.apple, .developerIDOrAppStore])
+}
+
+checks.test("a process that is gone has no identity, and the audit token is preferred") {
+    let service = FakeCodeSigning([:])
+    checks.equal(CodeIdentityResolver(service: service).identity(of: .pid(7)), .none(.notFound))
+    let token = Data(repeating: 1, count: CodeTarget.auditTokenSize)
+    checks.equal(CodeTarget.auditTokenSize, 32)
+    checks.equal(CodeTarget.preferred(auditToken: token, pid: 7), .auditToken(token))
+    checks.equal(CodeTarget.preferred(auditToken: nil, pid: 7), .pid(7))
+    checks.equal(CodeTarget.preferred(auditToken: Data(), pid: 7), .pid(7))
+    checks.equal(CodeTarget.preferred(auditToken: Data(repeating: 1, count: 31), pid: 7), .pid(7))
+    checks.equal(CodeTarget.preferred(auditToken: Data(repeating: 1, count: 33), pid: 7), .pid(7))
+}
+
+checks.test("a PID of 0 or below or a token of the wrong size is never looked up") {
+    let calculator = FakeProgram(claimedBundleID: nil, signature: .apple, facts: appFacts("com.apple.calculator"))
+    let bad: [CodeTarget] = [.pid(0), .pid(-1), .auditToken(Data()), .auditToken(Data(repeating: 0, count: 31)),
+                             .auditToken(Data(repeating: 0, count: 33))]
+    for target in bad {
+        checks.expect(!target.isWellFormed, "\(target)")
+        checks.equal(resolve(calculator, as: target).0, .none(.notFound))
+        checks.expect(MacCodeSigning().guest(for: target) == nil, "\(target)")
+    }
+    checks.expect(CodeTarget.pid(1).isWellFormed)
+}
+
+sequenceTests()
+await runTests()
+await secretTests()
+identityBridgeTests()
+gateTests()
+markTests()
+await sourceTests()
+await sessionTests()
+keyCodeTests()
+shortcutTests()
+await shortcutModelTests()
+await failureTests()
+await starterTests()
+controllerTests()
+lookFontTests()
 
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")
 exit(checks.failed == 0 ? 0 : 1)

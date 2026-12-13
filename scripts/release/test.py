@@ -125,6 +125,11 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
             # The web build stand-in: a tiny archive, so the test needs no bun (#211 S6).
             (repo / 'scripts/release/web-archive').write_text('#!/usr/bin/env bash\nset -eu\nprintf "web-fixture\\n" > "$1"\n')
             (repo / 'scripts/release/web-archive').chmod(0o755)
+            # The extension store stand-in (#952): two zips, kept out of the bundle.
+            (repo / 'scripts/release/extension-store').write_text(
+                '#!/usr/bin/env bash\nset -eu\nmkdir "$1"\n'
+                'for b in chromium firefox; do printf "zip\\n" > "$1/infraternal-browser-extension-$b.zip"; done\n')
+            (repo / 'scripts/release/extension-store').chmod(0o755)
             # This isolated packaging stand-in observes build inputs; real binaries are checked separately.
             for name, body in (
                 ('auth-toolchain', '#!/usr/bin/env bash\nexit 0\n'),
@@ -161,6 +166,11 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
                 for name in ('VERSION','infraternal','infraternal-x86_64-musl','infraternal-aarch64-musl','infraternal-x86_64-session-musl','infraternal-aarch64-session-musl'):
                     self.assertEqual((bundle / name).read_text(), bundle.name+'\n')
                 self.assertEqual((bundle / 'infraternal-web.tar').read_text(), 'web-fixture\n')
+                # The extension's store packages sit beside the bundle, never in it (#952, #931 Q10).
+                store = repo / 'target/extension-store' / bundle.name
+                self.assertEqual(sorted(p.name for p in store.iterdir()), [
+                    'infraternal-browser-extension-chromium.zip', 'infraternal-browser-extension-firefox.zip'])
+                self.assertEqual([p for p in bundle.rglob('*') if p.suffix == '.zip' and 'extension' in p.name], [])
                 targets = [('linux', 'amd64'), ('linux', 'arm64'), ('darwin', 'amd64'), ('darwin', 'arm64')]
                 for os_name, arch in targets:
                     name = f'traefik_v3.8.0_{os_name}_{arch}.tar.gz'
@@ -995,58 +1005,84 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
 
 
 class WebArchiveTests(unittest.TestCase):
-    """Check what the signed web payload holds besides the web app (#784)."""
+    """Check that the signed web payload never carries the browser extension (#952, #931 Q10)."""
 
-    def test_holds_the_browser_extension_downloads(self):
-        """The release's web payload carries one extension zip per browser under /downloads/, so every
-        server offers the extension that matches its own build. A stand-in `web-build` writes the web
-        app (its own Secrets-module checks are covered by secrets_module_test.py) and a stand-in `bun`
-        writes the extension packages, so the test needs neither bun nor a WASM build."""
+    def stage(self, folder, web_build_body):
+        """Copies the release scripts into a scratch repo with a stand-in `web-build` and a stand-in
+        `bun` that writes the extension packages, so no test needs bun or a WASM build. Returns the
+        repo and the environment (the stand-ins first on PATH, a signer WASM folder left set)."""
+        repo = Path(folder) / 'repo'
+        (repo / 'scripts/release').mkdir(parents=True)
+        for name in ('web-archive', 'extension-store'):
+            shutil.copy2(ROOT / 'scripts/release' / name, repo / 'scripts/release' / name)
+        web_build = repo / 'scripts/release/web-build'
+        web_build.write_text('#!/usr/bin/env bash\nset -eu\nmkdir -p "$1"\n' + web_build_body)
+        web_build.chmod(0o755)
+        (repo / 'apps/browser-extension').mkdir(parents=True)
+        tools = Path(folder) / 'tools'
+        tools.mkdir()
+        bun = tools / 'bun'
+        bun.write_text(
+            '#!/usr/bin/env bash\nset -eu\n'
+            'case "$*" in\n'
+            '  "run build.ts --server "*) out="$4"; mkdir -p "$out/chromium" "$out/firefox"\n'
+            '     if [ -n "${INFRATERNAL_EXTENSION_SIGNATURE_ASSETS+set}" ]; then\n'
+            '       printf "signer assets came from outside the build\\n" >&2; exit 8; fi\n'
+            '     printf "unpacked\\n" > "$out/chromium/manifest.json"\n'
+            '     for b in chromium firefox; do printf "zip-%s\\n" "$b" > "$out/infraternal-browser-extension-$b.zip"; done ;;\n'
+            '  *) printf "unexpected bun %s\\n" "$*" >&2; exit 9 ;;\n'
+            'esac\n')
+        bun.chmod(0o755)
+        # A signer WASM folder left in the environment must never reach a package: the extension
+        # is always built from this checkout, so the scripts clear the variable.
+        env = dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}',
+                   INFRATERNAL_EXTENSION_SIGNATURE_ASSETS=str(Path(folder) / 'outside-wasm'))
+        return repo, env
+
+    def test_holds_no_extension_downloads(self):
+        """The web payload is the web app alone: no downloads/ folder, no extension zip, and the
+        extension is not even built for it."""
         with tempfile.TemporaryDirectory() as folder:
-            repo = Path(folder) / 'repo'
-            (repo / 'scripts/release').mkdir(parents=True)
-            shutil.copy2(ROOT / 'scripts/release/web-archive', repo / 'scripts/release/web-archive')
-            web_build = repo / 'scripts/release/web-build'
-            web_build.write_text('#!/usr/bin/env bash\nset -eu\nmkdir -p "$1"\nprintf "app\\n" > "$1/index.html"\n')
-            web_build.chmod(0o755)
-            (repo / 'apps/tracer').mkdir(parents=True)
-            (repo / 'apps/browser-extension').mkdir(parents=True)
-            tools = Path(folder) / 'tools'
-            tools.mkdir()
-            bun = tools / 'bun'
-            bun.write_text(
-                '#!/usr/bin/env bash\nset -eu\n'
-                'case "$*" in\n'
-                '  "install --frozen-lockfile") ;;\n'
-                '  "run build") mkdir -p "$TRACER_DIST"; printf "app\\n" > "$TRACER_DIST/index.html" ;;\n'
-                '  "run build.ts --server "*) out="$4"; mkdir -p "$out/chromium" "$out/firefox"\n'
-                '     if [ -n "${INFRATERNAL_EXTENSION_SIGNATURE_ASSETS+set}" ]; then\n'
-                '       printf "signer assets came from outside the build\\n" >&2; exit 8; fi\n'
-                '     printf "unpacked\\n" > "$out/chromium/manifest.json"\n'
-                '     for b in chromium firefox; do printf "zip-%s\\n" "$b" > "$out/infraternal-browser-extension-$b.zip"; done ;;\n'
-                '  *) printf "unexpected bun %s\\n" "$*" >&2; exit 9 ;;\n'
-                'esac\n')
-            bun.chmod(0o755)
+            repo, env = self.stage(folder, 'printf "app\\n" > "$1/index.html"\n')
             output = Path(folder) / 'infraternal-web.tar'
-            # A signer WASM folder left in the environment must not reach the signed release tar: the
-            # extension in it is always built from this checkout, so the archive clears the variable.
-            env = dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}',
-                       INFRATERNAL_EXTENSION_SIGNATURE_ASSETS=str(Path(folder) / 'outside-wasm'))
             result = subprocess.run([str(repo / 'scripts/release/web-archive'), str(output)], text=True,
                                     capture_output=True, env=env)
             self.assertEqual(result.returncode, 0, result.stderr)
             with tarfile.open(output) as archive:
                 names = sorted(name.removeprefix('./') for name in archive.getnames())
-                read = lambda name: archive.extractfile('./' + name).read()
-                self.assertEqual(read('downloads/infraternal-browser-extension-chromium.zip'), b'zip-chromium\n')
-                self.assertEqual(read('downloads/infraternal-browser-extension-firefox.zip'), b'zip-firefox\n')
-            # Only the zips: the unpacked folders stay out of what the server serves.
-            self.assertEqual([name for name in names if name.startswith('downloads')], [
-                'downloads',
-                'downloads/infraternal-browser-extension-chromium.zip',
-                'downloads/infraternal-browser-extension-firefox.zip',
-            ])
             self.assertIn('index.html', names)
+            self.assertEqual([name for name in names if 'download' in name or name.endswith('.zip')], [])
+
+    def test_refuses_a_web_build_with_a_downloads_folder(self):
+        """A downloads/ folder that reaches the web build (a stale step, a stray copy) fails the
+        archive instead of riding into the signed payload."""
+        with tempfile.TemporaryDirectory() as folder:
+            repo, env = self.stage(folder, 'printf "app\\n" > "$1/index.html"\n'
+                                           'mkdir "$1/downloads"\nprintf zip > "$1/downloads/x.zip"\n')
+            output = Path(folder) / 'infraternal-web.tar'
+            result = subprocess.run([str(repo / 'scripts/release/web-archive'), str(output)], text=True,
+                                    capture_output=True, env=env)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('downloads folder', result.stderr)
+            self.assertFalse(output.exists())
+
+    def test_extension_store_writes_the_two_store_packages(self):
+        """The store packages are still built, one zip per browser and nothing else, for the
+        owner to upload to the stores."""
+        with tempfile.TemporaryDirectory() as folder:
+            repo, env = self.stage(folder, '')
+            output = Path(folder) / 'store'
+            result = subprocess.run([str(repo / 'scripts/release/extension-store'), str(output)], text=True,
+                                    capture_output=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(sorted(p.name for p in output.iterdir()), [
+                'infraternal-browser-extension-chromium.zip',
+                'infraternal-browser-extension-firefox.zip',
+            ])
+            self.assertEqual((output / 'infraternal-browser-extension-firefox.zip').read_bytes(), b'zip-firefox\n')
+            again = subprocess.run([str(repo / 'scripts/release/extension-store'), str(output)], text=True,
+                                   capture_output=True, env=env)
+            self.assertEqual(again.returncode, 1)
 
 
 class InstallerStreamTests(unittest.TestCase):

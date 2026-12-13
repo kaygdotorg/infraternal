@@ -1,7 +1,7 @@
 /** Mounts the authenticated terminal shell, theme controls, host tree, and mobile key tray. */
 import { rankByTitle } from "./palette-rank";
 import { paletteSearchDocument, paletteSearchMatches, paletteSearchWords, type PaletteSearchDocument } from "./palette-search";
-import type { IndexedPalette, IndexedPaletteHost } from "./palette-index";
+import { PALETTE_NO_MATCH, type IndexedPalette, type IndexedPaletteHost } from "./palette-index";
 import type { WindowPlacement } from "./shell/registry";
 import { bindInputToolbar } from "../../../packages/ui/src/input-toolbar";
 import { createButton } from "../../../packages/ui/src/button-label";
@@ -214,8 +214,8 @@ const SCREEN = `
         <button class="ui-pill ui-pill-icon tab tab-add" type="button" disabled aria-label="New session">${SVG.plus}</button>
       </nav>
     </header>
-    <aside class="ui-panel ui-overlay-surface sidebar" id="sidebar" data-overlay-size="large" aria-label="Hosts" hidden>
-      <div class="sidebar-head"><span class="sidebar-title">Hosts</span></div>
+    <aside class="ui-panel ui-overlay-surface sidebar" id="sidebar" data-overlay-size="large" aria-label="Devices" hidden>
+      <div class="sidebar-head"><span class="sidebar-title">Devices</span></div>
       <div id="tree"></div>
     </aside>
     <div class="palette-scrim" id="scrim" hidden></div>
@@ -590,7 +590,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
 
   const baseEntries = (): PaletteEntry[] => [
     { group: "Sessions", glyph: "›_", label: "SSH shell", hint: hostName, action: "session:current" },
-    { group: "Hosts", glyph: "●", label: hostName, hint: "current", action: "host:current" },
+    { group: "Devices", glyph: "●", label: hostName, hint: "current", action: "host:current" },
     ...Object.entries(THEMES).map(([id, theme]) => ({
       group: "Colour", glyph: "◉", label: theme.name, hint: theme.dark ? "dark" : "light", action: `theme:${id}`, swatch: theme,
     })),
@@ -606,7 +606,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       ...LEVEL_NAMES.map((name, i) => ({ group: "Transparency", glyph: "◫", label: `Window transparency: ${name}`, hint: "terminals and window cards", action: `windows:${i + 1}` })),
     ]),
     ...(options.addHostEntry ? [
-      { group: "Actions", glyph: "+", label: "Add hosts", hint: "", action: "proto:addhost" },
+      { group: "Actions", glyph: "+", label: "Add devices", hint: "", action: "proto:addhost" },
     ] : []),
     ...(options.canvas ? [
       { group: "Help", glyph: "?", label: "Show keyboard shortcuts", hint: keyboardLikely() ? bindingLabel("shortcuts") || "?" : "", action: "shortcuts:open" },
@@ -848,7 +848,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       const empty = document.createElement("p");
       empty.className = "palette-empty";
       empty.setAttribute("role", "status");
-      empty.textContent = status ?? "No matching hosts, sessions or actions.";
+      empty.textContent = status ?? PALETTE_NO_MATCH;
       paletteResults.append(empty);
     }
     syncFontPreview();

@@ -1039,6 +1039,7 @@ async fn forget_message_matches_inventory_name() {
     let inventory = crate::remote_inventory::Source {
         pool: f.auth.pool.clone(),
         hosts: crate::remote_runtime::RemoteHosts::default(),
+        push: None,
         #[cfg(feature = "mesh")]
         mesh: None,
     };
@@ -1085,6 +1086,7 @@ async fn forget_pending_host_keeps_audit_and_denial() {
     let inventory = crate::remote_inventory::Source {
         pool: f.auth.pool.clone(),
         hosts: crate::remote_runtime::RemoteHosts::default(),
+        push: None,
         #[cfg(feature = "mesh")]
         mesh: None,
     };

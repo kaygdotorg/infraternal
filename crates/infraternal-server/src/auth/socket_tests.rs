@@ -975,9 +975,6 @@ mod claude_review_visible_liveness;
 
 #[path = "socket_tests/authority_stall_soak.rs"]
 mod authority_stall_soak;
-#[cfg(feature = "desktop")]
-#[path = "socket_tests/native_plugin.rs"]
-mod native_plugin;
 
 /// Unanswered login preparation keeps control socket responsive.
 #[cfg(feature = "ssh")]

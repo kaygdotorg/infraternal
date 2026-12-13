@@ -349,6 +349,9 @@ pub async fn connect_sequenced(path: PathBuf, id: [u8; 16]) -> io::Result<Sessio
 /// Read from the current head so a retained shim can report exit without replaying scrollback.
 pub(crate) async fn end_terminal(path: PathBuf, id: [u8; 16]) -> io::Result<i32> {
     const CLOSE: u64 = infraternal_shim::frame::CLOSE_SESSION;
+    // A requested end is not a finished command (#893, #770).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::lifecycle::closing(id);
     let mut session = match connect_with(path.clone(), id, CLOSE).await {
         Ok(session) => session,
         Err(error) if gone(&error) => {
@@ -1848,6 +1851,8 @@ async fn close_detached(state: &Path, path: &Path, id: uuid::Uuid, budget: Durat
     let Ok(watch) = SocketReadiness::new(state) else {
         return false;
     };
+    // A requested end is not a finished command (#893, #770).
+    crate::lifecycle::closing(id.into_bytes());
     let deadline = tokio::time::Instant::now() + budget;
     while tokio::time::Instant::now() < deadline {
         match connect_sequenced(path.to_path_buf(), id.into_bytes()).await {

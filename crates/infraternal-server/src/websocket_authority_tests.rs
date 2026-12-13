@@ -167,6 +167,9 @@ enum Interruption {
     Expiry,
 }
 
+/// Runs a guarded database operation, then revokes the session or lets it expire while
+/// the operation holds its transaction. The operation's side effect never runs after the
+/// interruption, and the guarded call fails closed with `Err(())`.
 async fn interrupted_authority_operation(interruption: Interruption) {
     let _clock = FrozenSocketTime::new().await;
     for _ in 0..3 {
@@ -215,8 +218,7 @@ async fn interrupted_authority_operation(interruption: Interruption) {
             transaction.rollback().await.map_err(|_| ())?;
             Ok(())
         };
-        let guarded =
-            while_authorized_operation(&state, &user, token, false, operation.boxed(), None);
+        let guarded = while_authorized_operation(&state, &user, token, false, operation.boxed());
         tokio::pin!(guarded);
         let entered = tokio::select! {
             result = &mut acquired => { result.unwrap(); true },

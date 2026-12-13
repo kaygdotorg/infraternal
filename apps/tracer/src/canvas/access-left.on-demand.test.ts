@@ -295,7 +295,7 @@ test("a burst arriving during a read triggers just one follow-up", async () => {
 test("a changed report is one line: host first, the sentence as the body, the files and lines as the details", () => {
   const item = accessReportItem(entry(), () => {});
   expect(item.title).toBe("build-01: access left behind");
-  expect(item.body).toBe("Dana was revoked here and the host stayed. These access files changed on the host since the person's logins were granted.");
+  expect(item.body).toBe("Dana was revoked here and the device stayed. These access files changed on the host since the person's logins were granted.");
   expect(item.details).toEqual(entry().lines);
   expect(item.actions.map((action) => action.label)).toEqual(["Dismiss"]);
   expect(item.id).toBe("access-left:6f1d0a52-7c3e-4b8a-9d21-0a5e4c7b1f30:0b2f6f4e-8d0a-4f43-9a8a-3f2f5f0c1a01");

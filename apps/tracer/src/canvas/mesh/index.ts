@@ -24,6 +24,7 @@ import { el } from "../dom";
 import type { Grant } from "../model/types";
 import type { GraphViewModule } from "./graph-view";
 import type { MeshSource } from "./source";
+import { meshCountText, meshSummaryRows } from "./summary-words";
 
 /** The Mesh as the canvas holds it: building the graph view, redrawing arrows with the camera, and the counts and rows for the view's summary. */
 export interface MeshModule {
@@ -116,8 +117,8 @@ export function createMesh(cx: Ctx, source: MeshSource): MeshModule {
   return {
     graph: () => gv,
     buildGraph, redraw, updateOverlay, refreshLayout: (c) => gv?.refresh(c),
-    summaryRows: () => [["Hosts", String(hostCount())], ["Allowed access", String(source.grants().length)], ["Through another host", String(source.grants().filter((g) => g.via).length)]],
-    countText: () => `${hostCount()} host${hostCount() === 1 ? "" : "s"}, ${source.grants().length} allowed`,
+    summaryRows: () => meshSummaryRows(hostCount(), source.grants().length, source.grants().filter((g) => g.via).length),
+    countText: () => meshCountText(hostCount(), source.grants().length),
     grants: () => source.grants().map((g) => ({ ...g })),
     graphStats: () => gv?.stats(),
     dispose() { disposed = true; offChange(); offFailure(); for (const box of quiet.values()) box.remove(); },

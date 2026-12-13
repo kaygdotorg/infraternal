@@ -98,6 +98,8 @@ async fn mesh_names_fixture() -> (
     (pool, host, record_host, duplicate_a, duplicate_b, mesh)
 }
 
+/// A device added by IP address shows the D339 fallback name until its facts report a
+/// hostname, and later facts without one keep that name.
 #[tokio::test]
 async fn an_ip_added_host_uses_its_cached_hostname_and_old_facts_do_not_clear_it() {
     let (_, pool, host) = crate::enrollment::authority::tests::enrolled().await;
@@ -109,6 +111,7 @@ async fn an_ip_added_host_uses_its_cached_hostname_and_old_facts_do_not_clear_it
     let source = Source {
         pool,
         hosts: RemoteHosts::default(),
+        push: None,
         #[cfg(feature = "mesh")]
         mesh: None,
     };
@@ -135,6 +138,8 @@ async fn an_ip_added_host_uses_its_cached_hostname_and_old_facts_do_not_clear_it
     );
 }
 
+/// A hostname reported after the device joined the mesh renames its mesh node to the name
+/// the inventory shows, and bumps the mesh revision so viewers refresh.
 #[cfg(feature = "mesh")]
 #[tokio::test]
 async fn late_hostname_inventory_renames_the_attached_mesh_node_and_notifies_viewers() {
@@ -172,6 +177,7 @@ async fn late_hostname_inventory_renames_the_attached_mesh_node_and_notifies_vie
     let source = Source {
         pool: pool.clone(),
         hosts: RemoteHosts::default(),
+        push: None,
         mesh: Some(mesh.clone()),
     };
     let mut updates = mesh.subscribe();
@@ -220,6 +226,8 @@ async fn reported_names_yield_to_records_and_collision_suffixes_and_server_ident
     assert_eq!(mesh_name(&pool, "server").await, "serverbox");
 }
 
+/// A hostname change publishes one mesh update. A report that shortens to the same name
+/// publishes none, and a name the person set by hand is never replaced.
 #[cfg(feature = "mesh")]
 #[tokio::test]
 async fn inventory_hostname_changes_publish_once_and_preserve_hand_names() {
@@ -238,6 +246,7 @@ async fn inventory_hostname_changes_publish_once_and_preserve_hand_names() {
     let source = Source {
         pool: pool.clone(),
         hosts: RemoteHosts::default(),
+        push: None,
         mesh: Some(mesh.clone()),
     };
     let mut updates = mesh.subscribe();

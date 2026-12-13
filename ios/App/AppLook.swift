@@ -288,6 +288,17 @@ struct AccountAppearance: Codable, Equatable {
     }
 }
 
+extension AppFonts {
+    /// The fonts for an account's look: a review argument first (`-AppearanceInterface`,
+    /// `-AppearanceHeadings`, `-AppearanceNumbers`, each a font id), then the account's
+    /// choice, then the defaults. It lives here, beside `AccountAppearance`, because the
+    /// shared `AppFonts` (ios/Shared/AppFonts.swift) also builds into the Mac app, which
+    /// has no account look yet.
+    init(account: AccountAppearance?) {
+        self.init(look: account?.interfaceFont, headings: account?.headingsFont, numbers: account?.numbersFont)
+    }
+}
+
 extension AppLook {
     /// A web token's red, green and blue in 0...1; alpha is dropped.
     static func components(_ web: String) -> SIMD3<Double> {

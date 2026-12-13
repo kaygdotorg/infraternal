@@ -40,6 +40,32 @@ access (#341 B19).
    agent. The server has an embedded agent: a subprocess of the same binary
    (`infraternal agent --fd 3`) that speaks the same protocol as a remote agent.
    - *Amended by D436.*
+   - *Amended (owner, 2026-12-12, #930): no built-in agent.* Asked whether to
+     remove the server's built-in agent and keep the relay apart, kayg said
+     "yes, server, relay, agent should be separate proccesse".
+     - The server starts no infraternal agent. `infraternal agent --fd` is
+       removed from shipped builds. Host work on the server's own computer
+       goes through the infraternal agent installed there, as on any other
+       device (D436, #901).
+     - The relay, which forwards only ciphertext between browsers, devices
+       and nodes, is its own process under its own account. It is neither
+       the server nor an infraternal agent.
+     - **Rejected:** keeping a built-in agent for relay plumbing; running the
+       relay inside the server process.
+     - Plan: `docs/design/relay-process-split.md` (branch
+       `jdoc-relay-split` until it lands).
+   - *Amended (owner, 2026-12-12 20:41 IST, #930): how traffic reaches the
+     relay.* kayg asked (20:31 IST) "Why are we doing web transport over
+     UDP 443 when the socket handoff is simpler, and does the socket
+     handoff lead to any security issues?", then chose "Hand-off now, WT
+     later (Recommended)".
+     - Now: the server keeps answering on 443 and hands each relay
+       connection's socket to the relay process over a local socket. The
+       relay never shares the server's process.
+     - Later: WebTransport straight to the relay comes only as a measured
+       latency upgrade. Its library is a foundational choice for kayg.
+     - **Not chosen now:** WebTransport over UDP 443 as the first relay
+       entry.
 10. **Always relay.** Traffic goes browser → server → agent. The browser is only
     a viewer.
     - *Amended (owner, 2026-12-01, #580):* terminal and window traffic goes
@@ -165,6 +191,19 @@ access (#341 B19).
     first owner's passkey registration consumes the token in the same
     transaction that creates the owner. The setup state API returns the
     command and whether setup is required.
+    - *Amended (owner, 2026-12-12 21:11 IST, #926, #801): the token is spent
+      only when setup finishes.* kayg: "Yeah, I think we should make this
+      simpler in the sense that it should not be able to use up a token and
+      then also not finish the onboarding. And I think the tokens should
+      have like a 15 minute or like a. Yeah, fifteen minutes or thirty
+      minutes expiry time."
+      - The setup token is spent only when the owner's registration and
+        the first roster (genesis, D501) finish together. A setup that
+        stops part way leaves the token unspent.
+      - A token lives 30 minutes. kayg gave 15 or 30; the orchestrator
+        picked 30.
+      - Replaces "the first owner's passkey registration consumes the
+        token" above. Work lane: JSETUP.
 27. **CLI and MCP.** API keys for each device. A signed-in browser approves the
     device with a QR code or a device code.
 28. **Sessions.** 30 days, sliding, on trusted devices. A destructive UI action
@@ -423,6 +462,12 @@ access (#341 B19).
     - *Later (owner, 2026-12-01, #580):* SSH for setting up a new host runs
       on the person's own device (app or CLI) by default; a jump node they
       pick when the device cannot reach the host (see D416).
+    - *Amended (owner, 2026-12-12, #930):* "yes, server, relay, agent
+      should be separate proccesse". There is no embedded agent. A session
+      starts and runs on the device's own infraternal agent. A host without
+      one gets no server-side SSH shim and needs the infraternal agent
+      installed (setup over SSH runs on the person's device, D416). Closing
+      every client still changes nothing.
 76. **Restore after a reboot.** When a host reboots, its sessions are gone.
     infraternal offers to reopen the same tabs in the same directories, and
     the old scrollback stays visible above them, read-only.
@@ -2470,6 +2515,13 @@ access (#341 B19).
      - **Removal (Q17d).** People remove their own machines; administrators
        remove any. Disabling a person removes their personal machines at
        once; shared machines stay.
+       - *Amended (owner, 2026-12-12 18:56 IST, #801 D-M3):* asked what
+         happens to the devices of a removed person, kayg said "should be
+         offered as a checkbox while removal, default off". Removing a
+         person offers a checkbox, "Also remove their devices", unticked by
+         default. Left unticked, the devices stay, under admin-only
+         control. Replaces "removes their personal machines at once" above;
+         the pre-ticked box first proposed is not chosen.
      - **No routine key expiry (Q17e).** Seven-day node certificates renew
        silently while online (D215); a machine offline for more than 90
        days needs a passkey re-approval when it returns.
@@ -2729,6 +2781,26 @@ access (#341 B19).
        current version and channel, the quiet-window setting, Update now,
        Roll back to the previous version, and the update history. Hosts'
        infraternal agents follow their server's version.
+     - *Amended (owner, 2026-12-12 19:43 IST, #892, #931): rollback and
+       channel switch from root's CLI only, for now.* Asked whether the web
+       path could be made secure ("can't the web path be made secure?",
+       19:40 IST), kayg chose "CLI now, signed web later (Recommended)".
+       - Now: Roll back and switching channel run only from the root CLI on
+         the server's machine (D400). The web shows the command instead of
+         a button.
+       - Later, after genesis (D501, D-M4): a web button where the person
+         authenticates and their own key signs "roll back to version X" or
+         "switch channel to C" with an expiry. The root update helper checks
+         that signature against the roster, never the server's word. It
+         allows only the previous release and refuses a release marked
+         revoked.
+     - *Amended (owner, 2026-12-12 20:41 IST, #935): typing defers an
+       update for at most 30 minutes.* Asked how long typing may hold back
+       an automatic update, kayg chose "Cap + notice (Recommended)".
+       - Typing still defers an automatic update, but for at most 30
+         minutes. After that the update applies, with a notice to the
+         person.
+       - Replaces "An update never interrupts typing" above.
 252. **Names for access (owner, 2026-10-12; renames terms in D154, D164,
      D216, D228, D235):** three kinds of access, each a list of **rules**,
      all in Settings → Access under these headings. The words "grant" and
@@ -5538,6 +5610,7 @@ access (#341 B19).
      - **Decision:** `infraternal server update status | check [VERSION] | apply [VERSION] | rollback | cancel | history | settings --quiet-minutes N` runs the same `release.update.*` actions inside the running server, over its private control socket (`<data>/restart/control.sock`). The kernel's peer credentials decide who may: root, or the account the server runs as. Such a caller needs **no fresh passkey** for apply, rollback, cancel or check VERSION. The owner's reasoning, as recorded on #211: root on the server machine can already replace the binary, so a passkey adds nothing there.
      - **Unchanged:** from any other device (the web app, a remote CLI) the rule stays the owner with a fresh passkey tap. Updates stay signed (D184) and warm (D217): the CLI asks the same switch, trial and D295 undo that the quiet-window update uses.
      - **Direction (owner, 2026-11-22; not built yet):** once the server becomes untrusted, with the canvas detached into the client and a shared client core, the server must not get root on every node or peer by default. The server may still update itself through root on its own machine, but it needs a passkey to unlock connections. The GUI and automatic updates do not need that passkey.
+     - *Amended (owner, 2026-12-12 19:43 IST, #892, #931):* "CLI now, signed web later (Recommended)". Rollback and channel switch come only from root's CLI on the server's machine for now; "from any other device" above no longer covers them. A signed web button, verified by the root helper against the roster, comes after genesis (see D251's amendment).
 
 401. **Release files share the website origin (owner, 2026-11-26, #211;
      amends D223 and the release origins in D184, D186, D220 and D225):**
@@ -6973,6 +7046,17 @@ access (#341 B19).
        "infraternal agent" stays the name of the daemon on a device.
        Existing copy changes in its own lane after this amendment lands.
        Rejected: keeping "hosts" in user copy.
+     - *Amended (owner, 2026-12-12 20:41 IST, #934): scope ids say devices
+       too.* Shown the plain scope labels, kayg said "I thought we were
+       replacing hosts with devices generally because devices sounds way
+       more approachable than hosts, and I still see a few permissions with
+       hosts instead of devices."
+       - The scope ids `hosts:read`, `hosts:write` and `hosts:join` become
+         `devices:read`, `devices:write` and `devices:join`. Every scope
+         shows a plain label.
+       - This replaces "scopes (`hosts:*`) stay as they are" above. Other
+         code identifiers and API and protocol field names still stay.
+       - No compatibility alias: keys with the old ids sign in again.
 470. **Feedback voice notes are sent as text only (owner, 2026-12-07,
      #773):** "ofc, agreed". The recording becomes editable text on the
      device and the sound is discarded. The review step says "Voice is sent
@@ -7337,6 +7421,15 @@ access (#341 B19).
        iPhone and Mac apps, macOS devices, the server's own device and
        screen sharing stay without terminals or screens until their private
        paths land.
+     - *Amended (owner, 2026-12-12 21:11 IST, #926, #801): Q4 in a browser
+       needs an authenticate.* Asked how an admin's rule and role edits
+       made in a browser tab take effect, kayg chose "Authenticate in
+       browser (Recommended)".
+       - An admin change made in a browser applies after the person
+         authenticates again in that browser (D504). It is not left
+         pending for an installed app to sign.
+       - Changes from the apps and the CLI keep Q4's "Admin device signs,
+         silently".
 492. **Sidebar: a host's sessions are its children, and a tap on the host
      folds them (owner, 2026-12-08, #691):** on production, "shouldn't shell
      be indented under hd01? if it belongs to it?" and "please make the
@@ -7536,6 +7629,12 @@ access (#341 B19).
          so they can't use the link scheme yet. Whether device joins keep
          their words until then is open with the owner (Q-U5DEV). The device
          join path admits no roster record either way.
+       - *Amended (owner, 2026-12-12, #801):* devices join by link too.
+         Every device, the iPhone and Mac apps included, joins by a
+         `#device=` link (or its QR code) that carries an IJD1 offer under
+         the same one-time secret, and no device join compares words. The
+         offer's name rule is in D504. kayg approved recording the day's
+         decisions with "Write them (Recommended)" (19:58 IST).
      - **Setup keys.** They carry the anchor in the key itself (`ifk_` v1,
        made on the admin's device).
      - **Hosts that predate the roster.** They take the anchor once, silently,
@@ -7733,6 +7832,30 @@ access (#341 B19).
        never by a passkey in a web page. "No wait" stands: an add has no
        waiting period. Only the reset after losing every admin device waits
        (3 days, D498).
+     - *Amended (owner, 2026-12-12 18:41 IST, #801, #926): the browser tab
+       stands alone.* Asked which key a web tab signs terminal opens with
+       (#895 MQ1), kayg said "please look for a solution where the wasm tab
+       is independent and can generate its own device key? because having a
+       wasm tab that depends on another app kinda makes it a bit pointless".
+       - A browser tab makes its own device key. It needs no app, CLI or
+         extension to exist first.
+       - At the first admin sign-in, the tab signs the deployment's first
+         roster (genesis). This is a narrow exception to "the web never
+         vouches" above: no roster exists yet, so there is nothing for a
+         tab to vouch against.
+       - **Still open (D-M4, #926).** How the genesis signer ships in the
+         tab (its own download that loads only for genesis, or a larger
+         transfer budget for the browser peer) is not decided here.
+         *Settled by D508.*
+     - *Amended (owner, 2026-12-12 21:11 IST, #926, #801): a browser may
+       approve another browser or device.* Asked whether a browser that
+       holds `device:approve` (D507) may approve a different browser or
+       device, kayg chose "Yes, with authenticate (Recommended)".
+       - A browser with `device:approve` may approve a different browser
+         or device, only after the person authenticates afresh in that
+         browser (D504).
+       - This widens the narrow tab exceptions above (genesis, and D505's
+         own add) to approving others. The tab never approves by itself.
 
 502. **How the browser extension signs in and proves an action (owner,
      2026-12-11 17:55 IST, #801, #830; follows D337, D434, D449 and D501):**
@@ -7798,3 +7921,473 @@ access (#341 B19).
        no tap on the other devices (a hostile server or a stolen device
        could loosen every device); keeping Firefox 150 with the
        `webNavigation` permission and its install warning.
+
+504. **No device adds a device by itself (owner, 2026-12-12, #801 D-M2;
+     follows D449, D498 and D501):** asked what a device key may sign
+     (18:56 IST), kayg first said "can you simplify it and explain it for
+     me?". Given the simpler version, kayg answered (19:06 IST): "yes
+     passkey tab, can we call it authenticate instead of passkey tap
+     instaed becuase OIDC will come later".
+     - A device key (a laptop, a phone, a browser tab) never approves
+       adding a device on its own. Adding a device always needs the person
+       to authenticate.
+     - **Wording.** User-facing text says "authenticate", never "passkey
+       tap", because OIDC sign-in comes later (D486) and the step must not
+       assume a passkey.
+     - **The new device's name.** A device's join offer (IJD1) carries a
+       short name of the device's own choosing for the approver's confirm
+       screen. It is 1 to 64 bytes of strict UTF-8, covered by the offer's
+       tag, and display only: it is in no roster record and is never used
+       for identity, matching or any decision. An empty name, control
+       characters and the bidi embeddings, overrides and isolates are
+       refused, and an offer with a refused name is refused whole, never
+       cleaned. The exact rule is in `contracts/u5-devices.md` (branch
+       `jd4-ijd1`, not yet landed).
+
+505. **A second browser joins with a passkey, else a trusted device
+     approves (owner, 2026-12-12 19:43 IST, #897, #801; follows D501 and
+     D504):** asked how a person's second browser gets in once the first
+     one holds the keys, kayg asked "no way we can get a secret from OIDC
+     login?" (19:40 IST) and then chose "Passkey, else device
+     (Recommended)".
+     - **A passkey is enough** when its PRF output can unwrap the person's
+       signing key. The new browser authenticates with that passkey,
+       unwraps the key and adds its own device key. Like the genesis
+       exception in D501, this lets a tab sign, here only its own add,
+       and only after the person authenticates (D504).
+     - **Otherwise a trusted device approves.** A passkey without PRF, and
+       OIDC sign-in, which gives the browser no secret the server cannot
+       also see, fall back to an existing trusted device approving the new
+       browser by link (D498).
+     - **The server can never add a device.**
+     - **The passkey-sealed copy stays.** The first-anchor plan (#897 M1)
+       proposed that tabs stop writing and reading the passkey-sealed copy;
+       that is dropped. Device approval is added as the fallback beside it.
+
+506. **The iPhone and Mac apps reach devices like every other client, with
+     full functionality (owner, 2026-12-12 19:58 IST, #899; follows D491,
+     D498 and D504):** kayg answered the apps-mesh terminals questions
+     (`docs/design/apps-mesh-terminals.md` §9, branch `jdoc-apps-mesh`).
+     - **A1, how the apps reach a device for terminals:** "Relay when not
+       logged in to the mesh but logged in to infraternal's server and
+       direct/relay depending on the network when logged into the mesh."
+       - Signed in to the server but not in the mesh: the app reaches its
+         devices over the ciphertext-only relay, as a web tab does.
+       - In the mesh: the app goes direct, or through a relay when the
+         network needs one.
+     - **A3, a Mac without a Secure Enclave:** "huh wtf? we want full
+       functinoality in every client?"
+       - Every client gets full functionality. No client is left without
+         terminals because of its hardware.
+       - A Mac without a Secure Enclave keeps its device key in the
+         Keychain without a hardware wrap, and its device details say so.
+       - **Accepted cost.** A copy of that Mac's Keychain carries a usable
+         device key.
+     - **Rejected.** No app terminals on a Mac without a Secure Enclave
+       (the fail-closed default); waiting for the direct lane before the
+       apps get terminals.
+
+507. **`infraternal device approve` and the `device:approve` scope (owner,
+     2026-12-12 19:51 IST, #897 M5 to M7; follows D201 and D504):** the
+     first-anchor plan proposed a new `roster:anchor` scope and a top-level
+     `infraternal approve` command.
+     - **Command.** kayg: "why not infraternal device approve ? wasn't the
+       hierarchy infraternal <sub-component> <sub-commands> ?". The CLI
+       keeps D201's shape, `infraternal <component> <action>`, so the
+       approver is `infraternal device approve`. There is no top-level
+       `infraternal approve`.
+     - **Scope.** kayg: "roster:anchor - both are really niche/jargony words
+       and i do agree". The scope is `device:approve`, labelled "Approve
+       new browsers and devices", and it is a default scope at CLI sign-in.
+       Existing CLI keys sign in again before they can approve a browser.
+     - **Rejected.** The names `roster:anchor` and `infraternal approve`.
+     - *Amended (owner, 2026-12-12 21:11 IST, #926):* the scope works in a
+       browser too. kayg chose "Yes, with authenticate (Recommended)": a
+       browser holding `device:approve` approves a different browser or
+       device after a fresh authenticate (see D501's amendment of the same
+       time).
+
+508. **The browser tab is a full peer with a lazy signer, and signed web
+     pages come sooner (owner, 2026-12-12 21:14 IST, #926, #801, #931;
+     settles D-M4; follows D500, D501, D504 and D505):** after the
+     strict-reviewed paper (`docs/design/browser-full-peer.md` at
+     166c57fce8, branch `jgpt-peer-paper`), kayg first asked "What changed
+     such that the tab is now a full-fledged client? Like, how did we
+     solve the security issue?" (21:11 IST), then chose "Approve + signed
+     web sooner".
+     - **D-M4 is approved as the paper plans it.** The tab makes its own
+       device key and keeps the passkey-sealed account signer and anchor.
+       The roster signer loads lazily, only for genesis, adds and approvals.
+       Only owner setup signs genesis.
+     - **Budgets.** The final wasm caps come back to kayg with measured
+       matched builds; D511 sets the interim caps.
+     - **Signed web pages move up (#931).** Serving the web app's files
+       from signed release storage (D500's direction) is scheduled sooner.
+
+509. **The account signer opens only while approving (owner, 2026-12-12
+     20:52 IST, #926; follows D504 and D508):** asked when a tab may unwrap
+     the account's signing key, kayg chose "Only when approving
+     (Recommended)".
+     - The signer is wrapped under its own passkey PRF salt, separate from
+       the vault's.
+     - A tab asks for that salt and opens the signer only inside a
+       genesis, add or approve ceremony. It never opens the signer at
+       sign-in.
+     - Sign-in is unchanged: it still unlocks the vault.
+     - **Not chosen:** opening the signer at every sign-in with the same
+       PRF output that opens the vault.
+
+510. **Setup offers a second passkey (owner, 2026-12-12 20:52 IST, #926;
+     follows D499 and D505):** asked how a person avoids losing everything
+     with their only passkey, kayg chose "Offer at setup (Recommended)".
+     - Setup offers to add a second passkey. The person can skip it.
+     - The offer stays in Settings for later.
+
+511. **Browser wasm budgets are pre-approved with caps (owner, 2026-12-12
+     20:52 IST, #926; follows D508):** kayg chose "Pre-approve with caps
+     (Recommended)".
+     - **Peer row.** Lifting the browser peer for FA2 may grow its budget
+       by at most 4 KB gzip and 3 KB Brotli, used only if trimming fails.
+     - **Signer row.** The lazy signer's row is provisional at its measured
+       size plus 5%, revisited after D-M4 (D508).
+     - The final caps still come back to kayg with measurements.
+
+512. **Server init sets up the server's computer as a device too (owner,
+     2026-12-12 20:24 IST, #901; follows D9's #930 amendment and D436):**
+     asked whether `infraternal server init` should also install the
+     infraternal agent on the server's own computer, kayg said "No, if it
+     really can't read traffic for other devices sending traffic to not the
+     service computer, then that's just fine and we should just do the
+     whole setup at once and not have it be very specific, that then it
+     becomes a convenience or slash user experience problem because the
+     server, the user has to run it anyways."
+     - Server init does the whole setup at once, including the ordinary
+       infraternal agent on the server's computer, which joins as a device.
+     - That agent runs under its own account, as on any device (D436). It
+       sees only traffic meant for the server's computer itself.
+
+513. **Removing a device's Secrets role deletes its vault files (owner,
+     2026-12-12 22:35 IST, #830; follows D416 and D497):** asked what
+     happens to the encrypted vault files on a device whose Secrets role
+     is taken away (Q-S3; the built default kept them so that giving the
+     role back restored them), kayg said "no point in keeping those files
+     right? delete on removal".
+     - When a device loses its Secrets role, it deletes the encrypted
+       vault files it stored for that role. It does not keep them for a
+       later re-grant.
+     - Nothing is lost by this alone: every device that opens a vault
+       keeps a full encrypted copy (D497 K2), and the other storing
+       devices keep theirs.
+     - **Supersedes** the built default of keeping the files after the
+       role is removed.
+     - **Rejected.** Keeping the files so that giving the role back
+       restores them.
+
+514. **A device managed over SSH needs the infraternal agent (owner,
+     2026-12-12 23:10 IST, #801 D-M6; follows D449 and D469):** asked
+     whether a machine reached only over SSH should keep working without
+     the infraternal agent, kayg first said "the whole point is that i
+     can access terminals from any device and there's no way to do that
+     without the agent, right?" (22:35 IST), then "yeah this was the plan
+     anyways, agent installation / rolling into the mesh is needed, yes.
+     this is what the add-host flow is also supposed to achieve. adding a
+     device would be the following: → add-host flow → running infraternal
+     up from the device → installing the app from the app store".
+     - A machine opens terminals only once the infraternal agent runs on
+       it and it has joined the mesh. There is no agentless SSH path.
+     - Adding a device is three steps: the Add devices flow (D469 calls
+       hosts devices in user-facing text), then `infraternal up` on the
+       device, then the app from the App Store where the device has one.
+     - **Rejected.** Keeping SSH-only machines as a separate kind of
+       device without the agent.
+
+515. **`infraternal device reset` replaces roster regenesis: owner only,
+     at the console, for 30 minutes (owner, 2026-12-12 23:10 IST and
+     2026-12-13 00:10 IST, #801; follows D201, D498 and D507):** asked
+     about the root command that starts a deployment's roster again
+     (`infraternal server roster regenesis`), kayg said "first of all,
+     roster regenisis is a terrible command name. please use simpler/
+     human-readable words like the rest. I agree with what you said but
+     what about if a normal user (not an admin) loses all of their
+     devices?".
+     - **Name.** The command is `infraternal device reset`, in D201's
+       `infraternal <component> <action>` shape. Shown that name and its
+       plain description, kayg said "yes please think of simplicity like
+       this" (23:20 IST). Its documentation uses plain words; "regenesis"
+       does not appear in user-facing text.
+     - **Who and where.** Only the owner may run it. It opens a
+       30-minute window, and only from the server's console. On console
+       only, kayg said "console yes but since apps are remote, how would
+       they work?" (00:10 IST); no app or browser route opens or extends
+       the window.
+     - **A person who is not an admin and loses their devices**
+       (answered 23:20 IST). With a passkey still in hand, they sign in on
+       a new device and it gets approved: kayg, "good!". With every
+       passkey lost, an admin invites them again, the Secrets that only
+       the lost passkeys could open are gone, and setup offers a second
+       passkey (D510): kayg, "agreed!".
+     - **Rejected.** The name `roster regenesis`.
+
+516. **Making the Secrets lock stricter locks at once (owner, 2026-12-13
+     00:10 IST, #830; follows D503):** asked whether a tab or app that is
+     unlocked should lock right away when the person tightens its unlock
+     preset, kayg chose "Lock right away (Recommended)".
+     - Moving to a stricter preset while unlocked locks Secrets at once.
+       The person unlocks again under the new preset.
+     - This confirms what is built (the presets paper's first clock rule).
+     - **Rejected.** Keeping the session open until the new, shorter idle
+       time runs out.
+
+517. **The owner's own server moves to `kayg.my.infraternal.cloud` and
+     listens on port 443 only (owner, 2026-12-13 00:10 IST, #801; follows
+     D391 and D477):** asked about the install's names and ports, kayg
+     said "why is 7011 and 7443 even important? I thought we only need
+     7443? remember we are going to move to kayg.my.infraternal.cloud on a
+     proxmox vm?".
+     - The owner's install is a hosted-style address,
+       `kayg.my.infraternal.cloud` (D477's naming), on a virtual machine
+       of its own.
+     - It is reachable on port 443 only, TCP and UDP. No other port is
+       opened for it.
+
+518. **Signed web: no waiting, cancel or activation steps (owner,
+     2026-12-12 23:40 IST, #931; amends D508):** the signed-web paper (r8)
+     held every new grant for a waiting period with a cancel window and a
+     separate activation step. After eight strict review rounds, asked
+     whether to drop that machinery (`docs/design/trust-compare.md`, branch
+     `trust-compare`), kayg chose "Drop it (Recommended)".
+     - New grants have no waiting period, no cancel window and no
+       activation step. Adding still needs authenticate (D504).
+     - **Amends D508.** "Signed web pages come sooner" stands, without
+       these steps.
+     - **Rejected.** The waiting-and-cancel design of signed web r1 to r8.
+     - **Still open.** The comparison paper pairs the drop with serving
+       proxied apps under a sibling name by default, instead of under the
+       account's name. That part is not decided here.
+
+519. **The extension comes only from the browser stores and
+     infraternal.com (owner, 2026-12-12 23:40 IST, #931; amends D427 and
+     #784):** asked where the browser extension may be downloaded from,
+     kayg chose "Stores + infraternal.com only (Recommended)".
+     - The extension is installed only from the browsers' stores and from
+       `infraternal.com`.
+     - The server's own copy at `/downloads/` is removed. A server never
+       offers an extension file, so a replaced page cannot point a person
+       at a trojan build.
+     - **Amends D427.** Its 2026-12-11 amendment ("store links only")
+       gains `infraternal.com` as a second source, and its interim line
+       "the ZIP the server offers is the only install path" ends.
+     - **Rejected.** Each server offering its own build (#784).
+     - **Still open.** Whether the Chrome listing is private or unlisted.
+
+520. **A person is all of their keys, and an admin cannot act on another
+     person's devices (owner, 2026-12-12 23:31 IST, #931, #801; follows
+     D491, D504 and D509):** the trust-design questions.
+     - **A person is their set of keys.** Shown a design that tied a
+       person to their first key, kayg asked "why not tie it to all of
+       their passkeys and why only the first key?". A person's identity is
+       every key they hold, not the first one. Losing any one key, the
+       first included, is not losing the person.
+     - **No admin adds or grants on someone else's devices.** Asked
+       whether an admin may add a device to someone else's account, or
+       grant access to it, without that person approving, kayg said
+       "agreed but for all of these questions, please think about it from
+       an enterprise perspective as well that a company needs its
+       employees to have access to al ldevices, would this design work
+       there?". The answer is no: the person approves every change that
+       touches their own devices.
+     - **Every trust question gets an enterprise check.** The same quote
+       is a standing rule: each trust design question is answered for a
+       company as well as for a person.
+     - **Devices decide.** Asked whether devices should check access
+       themselves, kayg said "agreed but wasn't this already in the
+       untrusted server plan?". It was: this is D491 Q3, unchanged.
+     - **Amends D509.** "The account's signing key" there becomes one of
+       the person's keys. The rule that it opens only while approving
+       stands.
+     - **Still open.** Whether a plain browser tab served by the server
+       can be private from the server's admin, and when a person becomes
+       private: kayg said "Decide after revision" (23:31 IST) to both.
+       D508's tab signer stands until they are answered.
+     - **Also open.** Whether admins may grant on company-owned devices
+       (the paper's enterprise answer) is not decided by the "agreed"
+       above, which answered a question about a person's own devices.
+
+521. **Every client holds an approval key with full powers: the Secure
+     Enclave where there is one, a file otherwise, always post-quantum
+     (owner, 2026-12-12 23:40 IST, #931; amends D506):** asked where the
+     approval key lives, with a design that tied it to the Secure
+     Enclave, kayg said "then how does the CLI now have full
+     functionality? i think tying a secure enclave to this is the wrong
+     idea. It should be possible to store keys normally as a file too."
+     Asked about devices with no Secure Enclave, "for example a linux vps
+     that runs the CLI agent", and shown a ladder of key kinds, kayg said
+     "nah this won't work!", then settled it: "secure enclave where
+     available and automatic OR use a file." On file keys, kayg added
+     (23:43 IST): "just make sure that the key is PQC".
+     - **Full powers everywhere.** Every client, the apps, the extension
+       and the CLI on a laptop or a VPS, holds an approval key and can
+       approve anything a person may approve (D506's full functionality,
+       now including approvals).
+     - **Where the key lives.** In the Secure Enclave, chosen
+       automatically, where the device has one. Otherwise in a file.
+     - **Post-quantum.** The key is post-quantum, wherever it lives.
+     - **Amends D506.** "Full functionality in every client" now covers
+       approval keys, including on the CLI.
+     - **Rejected.** Approval keys only in a Secure Enclave; a ladder of
+       key kinds that left servers without approvals.
+     - **Still open.** Whether a Mac without a Secure Enclave keeps the
+       key in the Keychain (D506's A3) or in a file, and whether a file
+       key gets an optional passphrase.
+
+522. **Removing a device that is online uninstalls its infraternal agent;
+     an offline device is just removed (owner, 2026-12-13 09:53 IST,
+     #965):** asked whether removing a device should also uninstall the
+     infraternal agent on it, kayg said "i mean if the device is online,
+     the agent should uninstall itself / if it isn't then the device just
+     gets removed, the agent stays".
+     - **Online.** The infraternal agent uninstalls itself once it sees
+       its own removal in the signed roster. Nothing else triggers it: an
+       unsigned server message never does.
+     - **Offline.** The device is removed and revoked; its infraternal
+       agent stays installed and can reach nothing.
+     - **Back online later (owner, 2026-12-13 ~11:00 IST).** Asked whether
+       a device removed while offline uninstalls itself when it comes
+       back, kayg said "if this is possible without too much effort then
+       yes". It was: on reconnect the server sends the signed roster
+       first, the device sees its own removal and uninstalls itself as in
+       the online case. If an admin forgets the device before that (D369),
+       its infraternal agent stays installed and inert.
+     - **Signing a removal in the browser (owner, same time).** Asked
+       whether the browser's roster signer may open for a removal, which
+       D508 limited to setup, adding a device and approvals, kayg said
+       "agreed": a removal counts as an approval.
+
+523. **libcrux verifies ML-DSA everywhere, and our Rust crate signs on
+     the Mac and iPhone (owner, 2026-12-13 10:33 IST, #931; under
+     D434):** shown measured verify times on aarch64 (libcrux 41 µs and
+     +157 KiB, aws-lc-rs 19 µs and +4.5 KiB but not in the browser,
+     RustCrypto 23–54 µs, fips204 64–77 µs), kayg said "agreed" to
+     libcrux on the server and devices. Shown Mac sign times (the Rust
+     libcrux crate 191 µs, aws-lc 56 µs), kayg said "agreed" to keeping
+     the Rust crate as the Apple signer.
+     - **One verifier.** The server, every device and the browser verify
+       ML-DSA signatures with libcrux, so all of them accept exactly the
+       same signatures.
+     - **Apple signer.** The Mac and iPhone apps sign with the same Rust
+       crate. Whether the Secure Enclave holds the post-quantum half is a
+       separate open question.
+     - **Rejected.** aws-lc-rs on the server (faster, but a second
+       verifier that the browser cannot run); RustCrypto and fips204.
+
+524. **App-wide control belongs to the admin, a person's own information
+     belongs to that person; the admin assigns roles on every device
+     (owner, 2026-12-13 ~11:10 IST, #951; amends D520):** shown that a role
+     only gives a device a job for the mesh (storing encrypted vaults,
+     relaying, proxying) and never opens it, kayg asked "so if I mark a few
+     nodes as secrets, all users can store secrets/their vaults in there? of
+     course they're encrypted by their keys?" and then said "agreed, always
+     think about it from a enterprise's perspective, the admin should be
+     able to do most things but the user's own info stays private to them /
+     app-wide control belongs to the admin / user-wide control belongs to
+     the user".
+     - **The admin controls the product.** Members, devices, who may reach
+       which device, and the roles of every device, a person's own devices
+       included. The person does not co-sign a role change.
+     - **A person's own information stays theirs.** Nobody, the admin
+       included, can read what a person does or what is in their Secrets,
+       or act inside a person's own device.
+     - **No role may open a device.** A role only adds work for the mesh. A
+       role that would let anyone into a device or its data is never added.
+     - **Roles are visible.** A device shows the roles it has, so the owner
+       of a personal device sees what it stores or relays for others.
+     - **Amends D520.** "An admin cannot act on another person's devices"
+       keeps its meaning for access and data; setting roles is the one
+       exception.
+     - **Every trust question is also asked from a company's view.**
+     - **Rejected.** The person co-signing role changes on their own device.
+
+525. **The browser tab is a convenience client, on by default, and not
+     private from the server's operator (owner, 2026-12-13 ~11:10 IST, #931,
+     #970):** a pinned web app at a fixed infraternal address was studied as
+     a way to make the tab private from the operator, and parked after two
+     strict security reviews (the first visit cannot prove current
+     membership, and browser recovery cannot be limited). kayg said "then
+     there's no point, we have to accept the wasm tab as a convenience
+     thing by default on".
+     - **The tab stays available by default.** It is a convenience client,
+       not a private one: the operator serves its code on every load.
+     - **Private use goes through installed code.** The apps, the CLI and
+       the extension are the private clients.
+     - **Rejected for now.** The pinned app (#970, revisit if browsers can
+       check page code against a public log, or when kayg asks).
+
+526. **One product with no private switch: installed code approves
+     devices, the browser tab never does (owner, 2026-12-13 ~13:00 IST,
+     #931, #951; builds on D525):** asked how approving a new device would
+     work from an Android phone with only a browser, and shown that a tab
+     runs code the server sends on every load (so a changed server could
+     show one device and approve another, and authenticating signs a
+     request the person cannot read), kayg said of "one product, no switch
+     ... a tab keeps working for everyday use but can't approve devices":
+     "this is the correct way to go! the wasm tab then cannot approve/remove
+     any devices but the UI served by devices can, right?". Earlier the same
+     day kayg said the key reset when going private "should be completely
+     automatic and not user intervened".
+     - **No modes.** There is no private switch. Every account starts with
+       the tab as its convenience client (D525).
+     - **Automatic upgrade.** When a person installs their first trusted
+       client (an app, the CLI or the extension), it rotates their keys by
+       itself. The person takes no steps.
+     - **Only trusted clients approve or remove devices.** A trusted client
+       is code installed on the device the person is using, whose code the
+       server does not send: an app, the CLI, the extension, or a page an
+       infraternal agent serves to a browser on its own machine. A page
+       reached through the server's web address is a tab, whatever device
+       answers behind it.
+     - **The tab keeps everyday use.** It cannot approve or remove devices.
+     - **Approving from a phone with only a browser.** The new device shows
+       a code; the person approves on another device that has a trusted
+       client, or the new device (if it runs our code) approves itself and
+       uses the phone only to authenticate. Firefox on Android with the
+       extension is a trusted client.
+     - **Open.** The full approve/upgrade screens (lane drafts them for
+       kayg); what else the tab may not do once a trusted client exists
+       (earlier batch-2 Q3); whether the CLI can use a phone to
+       authenticate; whether the extension is listed for Firefox on Android.
+     - **Rejected.** A user-facing private switch; a manual reset when going
+       private.
+
+527. **The browser tab is a full client; in a tab you trust whoever runs
+     your server (owner, 2026-12-13 ~14:30 IST, #931, #951; replaces D526's
+     "the tab never approves or removes devices", narrows D524):** shown
+     that two strict reviews of the D526 screens found a zero-step upgrade
+     needs a witness the server cannot fake, and that a tab without Secrets
+     or approvals would be much less useful, kayg said "I really want the
+     wasm tab to be a full fledged client", asked whether password
+     managers' web vaults "trust the server to serve the correct page",
+     said of an extension that checks the tab's code "agreed i think we
+     need to build for convenience as well", and "it would really suck if I
+     can't access all my data remotely from anywhere".
+     - **The tab does everything.** Approve and remove devices, open
+       Secrets, terminals, settings.
+     - **The promise is said plainly.** In a browser tab you trust whoever
+       runs your server: on your own server that is you, at work it is your
+       admin. The product says this where it matters, in plain words.
+     - **Installed code is the private option.** The apps, the CLI and the
+       extension keep D524's promise that a person's own information stays
+       theirs, even from the admin, for people who use them and not the
+       tab.
+     - **Extension checks the tab.** To be designed and strictly reviewed:
+       the extension checks the tab's code against our signed release, so a
+       desktop browser with the extension gets the private promise too.
+     - **Still required either way.** #976 (an admin can never add or
+       re-key a person's devices through the roster without that person's
+       signature), setup keys that are bound to the exact machine and never
+       bearer secrets, and join payloads that never open in a browser.
+     - **D526 keeps:** one product, no user-facing private switch.
+     - **Open.** Whether installing a trusted client changes anything for
+       the tab (for example, a person may switch tab access to their
+       Secrets off); how the product words the tab promise.
+     - **Rejected.** A tab limited to everyday use; re-keying Secrets out
+       of the tab by default.

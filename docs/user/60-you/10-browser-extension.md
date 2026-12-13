@@ -1,8 +1,8 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<!-- Role: how to install and connect the browser extension, behind the "How to install it" link in Settings → You → Browser Extension (#580, J1879, JEXT2). Published at /docs/you/browser-extension/. -->
+<!-- Role: how to install and connect the browser extension, behind the "How to install it" link in Settings → You → Browser Extension (#580, J1879, JEXT2). Published at /docs/you/browser-extension/; that link opens the infraternal.com copy, never the server's (#952). -->
 # Install the browser extension
 
-The browser extension links one browser profile to your account, and until it is in a store you load it by hand.
+The browser extension links one browser profile to your account, and it comes only from your browser's store or from infraternal.com.
 
 One package works with any infraternal server: you choose yours the first time you use it.
 
@@ -13,20 +13,15 @@ One package works with any infraternal server: you choose yours the first time y
 
 To see your browser's Chromium version, open `chrome://version` and read the first line (for example `Chromium 148.0…` or `Google Chrome 148.0…`).
 
-## Get the package
+## Where to get it
 
-Your server offers the package that matches its own version. Download the zip for your browser:
+Install the extension only from your browser's store or from infraternal.com. Your infraternal server does not offer it: whoever runs a server could swap a package it hands out for a fake one, and the extension is what links your browser to your account.
 
-- [Chromium-based browsers](/downloads/infraternal-browser-extension-chromium.zip)
-- [Firefox](/downloads/infraternal-browser-extension-firefox.zip)
-
-If you are reading this page somewhere else, add `/downloads/infraternal-browser-extension-chromium.zip` (or `-firefox.zip`) to your server's address. An update to your server brings a new package; load it again the same way.
-
-A server built from source has no package. Build it yourself (`nix develop`, then `cd apps/browser-extension && bun run build.ts`). The build writes `dist/chromium` and `dist/firefox`.
+The store listings are not published yet. Until they are, build the package yourself from the source (`nix develop`, then `cd apps/browser-extension && bun run build.ts`). The build writes `dist/chromium` and `dist/firefox`, and the steps below load those folders.
 
 ## Chromium-based browsers
 
-1. Unzip the package into a folder you keep. The browser loads from that folder.
+1. Keep the `dist/chromium` folder where it is. The browser loads from that folder.
 2. Open `chrome://extensions` and turn on **Developer mode**.
 3. Choose **Load unpacked** and pick the folder.
 4. Pin the infraternal button to the toolbar.
@@ -34,7 +29,7 @@ A server built from source has no package. Build it yourself (`nix develop`, the
 ## Firefox
 
 1. Open `about:debugging#/runtime/this-firefox`.
-2. Choose **Load Temporary Add-on** and pick `manifest.json` in the unzipped folder.
+2. Choose **Load Temporary Add-on** and pick `manifest.json` in the `dist/firefox` folder.
 3. Pin the infraternal button to the toolbar.
 
 Firefox forgets a temporary add-on when it closes. Load it again after a restart. The link to your account is kept only in the add-on's own storage, so it goes with it.

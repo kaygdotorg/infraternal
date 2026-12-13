@@ -26,6 +26,7 @@
  */
 import { onExtensionPresent, requestBrowserProfile, type ProfileRequest } from "../../browser-extension/src/tab";
 import { readLinkRecord, RECORD_KEY, type LinkRecord } from "./browser-extension-link";
+import { browserFamily, extensionInstallUrl, INSTALL_STEPS_URL } from "./browser-extension-install";
 import type { ExtensionActions, ExtensionController, ExtensionProblem, ExtensionState } from "./browser-extension-row";
 
 // The record now lives in `browser-extension-link.ts`, which terminals read too; the controller's tests name it here.
@@ -33,8 +34,6 @@ export { RECORD_KEY };
 
 /** The path prefix of the server's profile routes (`extension_profiles.rs`). */
 const ROUTE = "/v1/mesh/browser-extension";
-/** Where the unpacked build is explained: the docs page of this server (the zip is pinned to one server, so none is served). */
-export const STEPS_URL = "/docs/you/browser-extension/";
 
 /** Everything the controller touches outside itself, so a unit test can stand in for the page. */
 export interface ConnectDeps {
@@ -48,6 +47,11 @@ export interface ConnectDeps {
   now(): number;
   /** "Chrome", "Firefox", "Edge"…, from the browser itself. */
   browser(): string;
+  /**
+   * Where "How to install it" goes: the store listing for this browser or the install steps on infraternal.com, never
+   * this server (`browser-extension-install.ts`, #952). Optional: a double without it gets the infraternal.com steps.
+   */
+  installUrl?: string;
   /**
    * Calls `listener` when the extension's bridge arrives in this already-open page (access was just granted, or the
    * extension was reloaded). Returns the remover. Optional: a double without it simply never hears one.
@@ -232,7 +236,7 @@ export function createExtensionConnect(deps: ConnectDeps): ExtensionController &
   };
 
   const actions: ExtensionActions = {
-    downloadUrl: STEPS_URL,
+    installUrl: deps.installUrl ?? INSTALL_STEPS_URL,
     resume: () => { void resume(); },
     connect: () => { void connect(); },
     disconnect: () => { void disconnect(); },
@@ -261,6 +265,7 @@ export function createPageExtensionConnect(confirm: () => Promise<void>): Return
       return () => document.removeEventListener("visibilitychange", shown);
     },
     now: () => Date.now(),
+    installUrl: extensionInstallUrl(browserFamily(navigator.userAgent)),
     browser: () => browserName(navigator.userAgent, (navigator as Navigator & { userAgentData?: { brands?: { brand: string }[] } }).userAgentData?.brands),
   });
 }

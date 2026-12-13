@@ -5,7 +5,7 @@ import { extensionRows, type ExtensionActions } from "./browser-extension-row";
 import { browserName, createExtensionConnect, RECORD_KEY, type ConnectDeps } from "./browser-extension-connect.on-demand";
 
 /** Actions that do nothing: the rows under test only read their labels. */
-const actions: ExtensionActions = { connect() {}, disconnect() {}, recheck() {}, downloadUrl: "/docs/you/browser-extension/" };
+const actions: ExtensionActions = { connect() {}, disconnect() {}, recheck() {}, installUrl: "https://infraternal.com/docs/you/browser-extension/" };
 /** A stand-in public key the double extension returns. */
 const PUBLIC_KEY = "k".repeat(10);
 
@@ -25,6 +25,20 @@ describe("extensionRows", () => {
     const rows = extensionRows({ kind: "connected", browser: "Firefox", since: "5 Dec 2026" }, actions);
     expect(rows.map((row) => row.value)).toEqual(["Connected", "Firefox, connected 5 Dec 2026.", "Disconnect this browser"]);
   });
+  test("missing: How to install it opens the actions' install address in a new tab, never a server path (#952)", () => {
+    const opened: unknown[][] = [];
+    const real = globalThis.window;
+    (globalThis as { window?: unknown }).window = { open: (...args: unknown[]) => { opened.push(args); return null; } };
+    try {
+      const install = extensionRows({ kind: "missing" }, actions).find((row) => row.value === "How to install it")!;
+      install.press!.run({} as HTMLElement);
+    } finally { (globalThis as { window?: unknown }).window = real; }
+    expect(opened).toEqual([["https://infraternal.com/docs/you/browser-extension/", "_blank", "noopener"]]);
+  });
+  test("the controller hands its install address to the rows; without one it is the infraternal.com steps", () => {
+    expect(page({}).controller.actions.installUrl).toBe("https://infraternal.com/docs/you/browser-extension/");
+    expect(page({}, "https://addons.mozilla.org/x").controller.actions.installUrl).toBe("https://addons.mozilla.org/x");
+  });
   test("each problem has its own plain sentence", () => {
     const sentence = (problem: "unreachable" | "refused" | "passkey" | "limit") => extensionRows({ kind: "error", problem }, actions)[1]!.value;
     expect(new Set([sentence("unreachable"), sentence("refused"), sentence("passkey"), sentence("limit")]).size).toBe(4);
@@ -35,7 +49,7 @@ describe("extensionRows", () => {
  * A page double: records the calls and answers from a script. `held` holds back status answers: each status request
  * takes the next entry and answers only when the test settles it, the way a slow or waking extension does.
  */
-function page(script: { local?: { id?: string; paused?: boolean } | "unavailable"; status?: number; approve?: number[]; revoke?: number; redeem?: unknown; confirmFails?: boolean; held?: Promise<unknown>[]; refuses?: string }) {
+function page(script: { local?: { id?: string; paused?: boolean } | "unavailable"; status?: number; approve?: number[]; revoke?: number; redeem?: unknown; confirmFails?: boolean; held?: Promise<unknown>[]; refuses?: string }, installUrl?: string) {
   const calls: string[] = [];
   const store = new Map<string, string>();
   const approve = [...(script.approve ?? [200])];
@@ -62,6 +76,7 @@ function page(script: { local?: { id?: string; paused?: boolean } | "unavailable
     storage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => { store.set(k, v); }, removeItem: (k) => { store.delete(k); } },
     now: () => Date.UTC(2026, 11, 5),
     browser: () => "Chrome",
+    ...(installUrl === undefined ? {} : { installUrl }),
     onPresent(listener) { present.add(listener); return () => { present.delete(listener); }; },
     onVisible(listener) { visible.add(listener); return () => { visible.delete(listener); }; },
   };

@@ -1,9 +1,5 @@
 //! Adapts authenticated remote transports to the existing server terminal actor, retaining durable writer ids and raw native frames [64][130], #78.
 
-#[cfg(any(test, feature = "native-streams"))]
-use crate::embedded::AgentError;
-#[cfg(any(test, feature = "native-streams"))]
-use crate::remote_guard::AuthorityGuard;
 use bytes::{Bytes, BytesMut};
 use futures_util::FutureExt;
 use infraternal_agent::{
@@ -13,16 +9,7 @@ use infraternal_agent::{
     remote_tls::TcpTls,
     transport::{Receive, Transmit},
 };
-#[cfg(any(test, feature = "native-streams"))]
-use infraternal_plugin_api::{
-    Operation,
-    streams::{DatagramLane, WireLane, WireStreamDef},
-};
-#[cfg(any(test, feature = "native-streams"))]
-use infraternal_plugin_remote::wire_datagrams::NativeDatagrams;
 use infraternal_protocol::{Frame, encode_muxed_frame_into};
-#[cfg(any(test, feature = "native-streams"))]
-use std::sync::{Weak, atomic::AtomicBool};
 use std::{
     collections::HashMap,
     io,
@@ -140,19 +127,14 @@ impl Drop for PrimingAdmission {
     }
 }
 
+/// One device's QUIC link: its connection, the writer binding, and the open terminal lanes.
 pub(crate) struct QuicLink {
     connection: quinn::Connection,
     binding: StdMutex<Option<Arc<BindingConnection>>>,
-    #[cfg(any(test, feature = "native-streams"))]
-    streams: Arc<StdMutex<Streams>>,
-    #[cfg(not(any(test, feature = "native-streams")))]
     streams: StdMutex<Streams>,
-    // Terminal-only opens retain the serialized binding admission; only native
-    // builds need caller-owned concurrent reservations and shared metadata.
-    #[cfg(not(any(test, feature = "native-streams")))]
+    // Terminal opens are serialized: each holds the binding admission while it
+    // opens its QUIC stream.
     terminal_open: Mutex<()>,
-    #[cfg(any(test, feature = "native-streams"))]
-    datagrams: Arc<NativeDatagrams>,
     incoming: Mutex<Incoming>,
     _control: mpsc::Sender<Packet>,
     output: mpsc::Sender<Packet>,
@@ -180,106 +162,26 @@ struct Packet {
     source: Arc<NativeChannel>,
 }
 
-// Reliable terminal and plugin lanes share one metadata reserve. Weak plugin
-// entries cannot retain a caller-owned lane or its datagram admission.
+/// The link's open reliable terminal lanes, under one bound. Stream 0 is the control lane.
 #[derive(Default)]
 struct Streams {
     terminal: HashMap<u32, Arc<NativeChannel>>,
-    #[cfg(any(test, feature = "native-streams"))]
-    native: HashMap<u32, NativeLease>,
-    #[cfg(any(test, feature = "native-streams"))]
-    pending: HashMap<u32, u64>,
     closed: bool,
 }
-#[cfg(any(test, feature = "native-streams"))]
-struct NativeLease {
-    lane: Weak<dyn WireLane>,
-    retired: Arc<AtomicBool>,
-    capability: u64,
-}
 impl Streams {
-    #[cfg_attr(not(any(test, feature = "native-streams")), allow(clippy::unused_self))]
-    fn owns_native(&self, stream: u32) -> bool {
-        #[cfg(any(test, feature = "native-streams"))]
-        {
-            self.native.contains_key(&stream)
-        }
-        #[cfg(not(any(test, feature = "native-streams")))]
-        {
-            let _ = stream;
-            false
-        }
-    }
-    #[cfg(any(test, feature = "native-streams"))]
-    fn provider_full(&self, capability: u64, maximum: usize) -> bool {
-        capability != 0
-            && self
-                .native
-                .values()
-                .filter(|lease| lease.capability == capability)
-                .count()
-                + self
-                    .pending
-                    .values()
-                    .filter(|pending| **pending == capability)
-                    .count()
-                >= maximum
-    }
-    #[cfg(any(test, feature = "native-streams"))]
-    fn prune(&mut self) {
-        #[cfg(any(test, feature = "native-streams"))]
-        self.native.retain(|_, lease| {
-            lease.lane.strong_count() != 0 && !lease.retired.load(Ordering::Acquire)
-        });
-    }
+    /// Whether another terminal lane would pass the per-link bound (control lane not counted).
     fn full(&self) -> bool {
-        #[cfg(not(any(test, feature = "native-streams")))]
-        let native = 0;
-        #[cfg(any(test, feature = "native-streams"))]
-        let native = self.native.len();
-        #[cfg(any(test, feature = "native-streams"))]
-        let pending = self.pending.len();
-        #[cfg(not(any(test, feature = "native-streams")))]
-        let pending = 0;
-        self.terminal.len().saturating_sub(1) + native + pending
+        self.terminal.len().saturating_sub(1)
             >= infraternal_plugin_api::channel::MAX_TERMINAL_STREAMS
     }
+    /// Retire every lane, so no further frame is delivered on any of them.
     fn retire(&self) {
         for channel in self.terminal.values() {
             channel.retire();
         }
-        #[cfg(any(test, feature = "native-streams"))]
-        for lease in self.native.values() {
-            if let Some(lane) = lease.lane.upgrade() {
-                lane.retire();
-            }
-        }
     }
 }
 
-/// A slot is owned before the asynchronous opener begins. Cancellation releases
-/// the slot synchronously, without retaining the enclosing QUIC connection.
-#[cfg(any(test, feature = "native-streams"))]
-pub(crate) struct WireOpening {
-    definition: &'static WireStreamDef,
-    datagram_identity: Option<[u8; 16]>,
-    reservation: Reservation,
-}
-#[cfg(any(test, feature = "native-streams"))]
-struct Reservation {
-    streams: Arc<StdMutex<Streams>>,
-    stream_id: u32,
-}
-#[cfg(any(test, feature = "native-streams"))]
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        self.streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pending
-            .remove(&self.stream_id);
-    }
-}
 impl QuicLink {
     fn streams(&self) -> std::sync::MutexGuard<'_, Streams> {
         // This mutex protects ordinary Rust maps; unwind cannot corrupt their
@@ -301,31 +203,6 @@ impl QuicLink {
             .clone()
             .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
     }
-    #[cfg(any(test, feature = "native-streams"))]
-    fn reserve(
-        &self,
-        stream_id: u32,
-        capability: u64,
-        maximum: usize,
-    ) -> Result<Reservation, AgentError> {
-        let mut streams = self.streams();
-        #[cfg(any(test, feature = "native-streams"))]
-        streams.prune();
-        if streams.closed
-            || streams.full()
-            || streams.terminal.contains_key(&stream_id)
-            || streams.owns_native(stream_id)
-            || streams.pending.contains_key(&stream_id)
-            || streams.provider_full(capability, maximum)
-        {
-            return Err(AgentError::Rejected);
-        }
-        streams.pending.insert(stream_id, capability);
-        Ok(Reservation {
-            streams: self.streams.clone(),
-            stream_id,
-        })
-    }
     /// The QUIC stream that carries terminal writer `stream`, opening it for an
     /// `AttachTerm` frame when the link has none yet.
     ///
@@ -346,7 +223,6 @@ impl QuicLink {
         primed: bool,
         open: StreamOpen,
     ) -> io::Result<Arc<NativeChannel>> {
-        #[cfg(not(any(test, feature = "native-streams")))]
         let _opening = match open {
             StreamOpen::Wait => self.terminal_open.lock().await,
             // The holder may be waiting for a stream, which this caller must not.
@@ -362,17 +238,12 @@ impl QuicLink {
         if !matches!(frame, Frame::AttachTerm { .. }) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        #[cfg(not(any(test, feature = "native-streams")))]
         {
             let streams = self.streams();
             if streams.closed || streams.full() {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
         }
-        #[cfg(any(test, feature = "native-streams"))]
-        let _reservation = self
-            .reserve(stream, 0, 0)
-            .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
         let binding = self.binding()?;
         let bound = match open {
             StreamOpen::Wait => remote_quic::open_bound(&binding, stream).await?,
@@ -413,8 +284,6 @@ impl QuicLink {
                 channel.retire();
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
-            #[cfg(any(test, feature = "native-streams"))]
-            streams.pending.remove(&stream);
             streams.terminal.insert(stream, channel.clone());
         }
         pumps.spawn(pump(
@@ -470,148 +339,16 @@ impl RemoteLink {
             LinkTransport::Ssh { .. } => None,
         }
     }
-    /// Capacity refusals precede terminal route mutation. Pending plugin opens
-    /// have already reserved their shared metadata slot in the actor turn.
+    /// Whether this link may carry terminal stream `stream_id`: a stream it
+    /// already carries, or a new one while the link is open and under
+    /// [`infraternal_plugin_api::channel::MAX_TERMINAL_STREAMS`]. Callers check this before they change any
+    /// terminal route, so a refusal leaves the routes untouched.
     pub(crate) fn admits_terminal(&self, stream_id: u32) -> bool {
         let LinkTransport::Quic(link) = &self.transport else {
             return true;
         };
         let streams = link.streams();
-        #[cfg(any(test, feature = "native-streams"))]
-        let mut streams = streams;
-        #[cfg(any(test, feature = "native-streams"))]
-        streams.prune();
-        #[cfg(any(test, feature = "native-streams"))]
-        let pending = streams.pending.contains_key(&stream_id);
-        #[cfg(not(any(test, feature = "native-streams")))]
-        let pending = false;
-        !streams.closed
-            && !streams.owns_native(stream_id)
-            && !pending
-            && (streams.terminal.contains_key(&stream_id) || !streams.full())
-    }
-    /// Validate and reserve before starting an opening task. No transport I/O
-    /// or ledger await can monopolize the actor or evade the shared lane bound.
-    #[cfg(any(test, feature = "native-streams"))]
-    pub(crate) fn prepare_wire(
-        &self,
-        definition: &'static WireStreamDef,
-        stream_id: u32,
-        opening: &[u8],
-    ) -> Result<WireOpening, AgentError> {
-        definition.validate().map_err(|_| AgentError::Rejected)?;
-        let canonical = compiled_wire_definitions()
-            .find(|compiled| same_definition(compiled, definition))
-            .ok_or(AgentError::Unsupported)?;
-        let LinkTransport::Quic(link) = &self.transport else {
-            return Err(AgentError::Unsupported);
-        };
-        if self.peer_caps.load(Ordering::Acquire) & canonical.capability == 0 {
-            return Err(AgentError::Unsupported);
-        }
-        let decoded =
-            infraternal_protocol::decode_frame(opening).map_err(|_| AgentError::Rejected)?;
-        let tag = opening
-            .iter()
-            .position(|byte| byte & 0x80 == 0)
-            .and_then(|last| opening.get(last + 1));
-        if decoded.wire_len != opening.len()
-            || tag != Some(&canonical.opening_tag)
-            || stream_id == 0
-            || stream_id & 1 != 0
-        {
-            return Err(AgentError::Rejected);
-        }
-        if !self.authority.as_ref().is_some_and(AuthorityGuard::permits) {
-            return Err(AgentError::Unavailable);
-        }
-        let datagram_identity =
-            if canonical.datagram_tag.is_some() && link.connection.max_datagram_size().is_some() {
-                Some(
-                    canonical
-                        .opening_identity
-                        .and_then(|decode| decode(opening))
-                        .ok_or(AgentError::Rejected)?,
-                )
-            } else {
-                None
-            };
-        let reservation = link.reserve(stream_id, canonical.capability, canonical.max_streams)?;
-        Ok(WireOpening {
-            definition: canonical,
-            datagram_identity,
-            reservation,
-        })
-    }
-    /// Finish one reserved opening off the actor's control loop. The returned
-    /// owned lane has already sent its complete opening under host authority.
-    #[cfg(any(test, feature = "native-streams"))]
-    pub(crate) async fn open_wire(
-        &self,
-        admission: WireOpening,
-        opening: &[u8],
-    ) -> Result<Arc<dyn WireLane>, AgentError> {
-        let LinkTransport::Quic(link) = &self.transport else {
-            return Err(AgentError::Unsupported);
-        };
-        let authority = self.authority.as_ref().ok_or(AgentError::Unavailable)?;
-        authority
-            .admit_operation()
-            .await
-            .map_err(|_| AgentError::Unavailable)?;
-        let canonical = admission.definition;
-        let stream_id = admission.reservation.stream_id;
-        let binding = link.binding().map_err(|_| AgentError::Unsupported)?;
-        let bound = tokio::select! { biased;
-            () = authority.cancelled() => return Err(AgentError::Unavailable),
-            bound = remote_quic::open_bound(&binding, stream_id) => bound.map_err(|_| AgentError::Unavailable)?,
-        };
-        let channel = NativeChannel::terminal(bound).map_err(|_| AgentError::Unavailable)?;
-        let datagrams = admission
-            .datagram_identity
-            .map(|identity| {
-                let inner = link
-                    .datagrams
-                    .admit(canonical, identity)
-                    .map_err(|_| AgentError::Rejected)?;
-                Ok::<Arc<dyn DatagramLane>, AgentError>(Arc::new(GuardedDatagrams {
-                    inner,
-                    authority: authority.clone(),
-                }))
-            })
-            .transpose()?;
-        let retired = Arc::new(AtomicBool::new(false));
-        let lane: Arc<dyn WireLane> = Arc::new(
-            infraternal_agent::wire::Lane::new(
-                GuardedChannel {
-                    channel,
-                    authority: authority.clone(),
-                    retired: retired.clone(),
-                },
-                canonical,
-                infraternal_agent::wire::Side::Requester,
-                datagrams,
-            )
-            .map_err(|_| AgentError::Rejected)?,
-        );
-        lane.send(opening)
-            .await
-            .map_err(|()| AgentError::Unavailable)?;
-        let mut streams = link.streams();
-        if streams.closed {
-            lane.retire();
-            return Err(AgentError::Unavailable);
-        }
-        streams.pending.remove(&stream_id);
-        streams.native.insert(
-            stream_id,
-            NativeLease {
-                lane: Arc::downgrade(&lane),
-                retired,
-                capability: canonical.capability,
-            },
-        );
-        Ok(lane)
+        !streams.closed && (streams.terminal.contains_key(&stream_id) || !streams.full())
     }
 
     #[cfg(feature = "ssh")]
@@ -873,6 +610,8 @@ impl RemoteLink {
     pub(crate) async fn quic(connection: quinn::Connection) -> io::Result<Self> {
         Self::quic_admitted(connection, None).await
     }
+    /// Accept a device's QUIC link and its control stream, within five seconds, spending
+    /// `admission`'s standby priming when one is given.
     pub(crate) async fn quic_admitted(
         connection: quinn::Connection,
         mut admission: Option<&mut crate::remote_standby::Admission>,
@@ -914,25 +653,13 @@ impl RemoteLink {
             #[cfg(all(test, feature = "mesh-transport-proof"))]
             diagnostic_peer: None,
             transport: LinkTransport::Quic(QuicLink {
-                #[cfg(any(test, feature = "native-streams"))]
-                datagrams: NativeDatagrams::new(connection.clone()),
                 connection,
                 binding: StdMutex::new(None),
-                #[cfg(not(any(test, feature = "native-streams")))]
                 terminal_open: Mutex::new(()),
-                #[cfg(not(any(test, feature = "native-streams")))]
                 streams: StdMutex::new(Streams {
                     terminal: HashMap::from([(0, control)]),
                     ..Streams::default()
                 }),
-                #[cfg(any(test, feature = "native-streams"))]
-                streams: Arc::new(StdMutex::new(Streams {
-                    terminal: HashMap::from([(0, control)]),
-                    #[cfg(any(test, feature = "native-streams"))]
-                    native: HashMap::new(),
-                    pending: HashMap::new(),
-                    closed: false,
-                })),
                 incoming: Mutex::new(incoming),
                 _control: control_output,
                 output,
@@ -1528,128 +1255,6 @@ async fn greeting<C: Channel>(
     }
     let admission = admission.ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
     Ok((admission.hello(channel, receive, prime).await?, true))
-}
-
-/// Advertise only validated compiled routes; packet-supplied capability bits
-/// cannot install a provider on either side of the host connection.
-#[cfg(not(any(test, feature = "native-streams")))]
-pub(crate) fn compiled_wire_capabilities() -> u64 {
-    0
-}
-#[cfg(any(test, feature = "native-streams"))]
-pub(crate) fn compiled_wire_capabilities() -> u64 {
-    compiled_wire_definitions()
-        .filter(|wire| wire.validate().is_ok())
-        .fold(0, |caps, wire| caps | wire.capability)
-}
-#[cfg(any(test, feature = "native-streams"))]
-fn compiled_wire_definitions() -> impl Iterator<Item = &'static WireStreamDef> {
-    crate::compiled_plugins()
-        .iter()
-        .flat_map(|descriptor| descriptor.streams)
-        .filter_map(|stream| stream.wire.as_ref())
-}
-#[cfg(any(test, feature = "native-streams"))]
-fn same_definition(left: &WireStreamDef, right: &WireStreamDef) -> bool {
-    left.capability == right.capability
-        && left.browser_capability == right.browser_capability
-        && left.opening_tag == right.opening_tag
-        && left.requests == right.requests
-        && left.replies == right.replies
-        && left.max_streams == right.max_streams
-        && left.datagram_tag == right.datagram_tag
-        && same_decoder(left.opening_identity, right.opening_identity)
-        && same_decoder(left.datagram_identity, right.datagram_identity)
-}
-#[cfg(any(test, feature = "native-streams"))]
-fn same_decoder(
-    left: Option<infraternal_plugin_api::streams::DatagramIdentity>,
-    right: Option<infraternal_plugin_api::streams::DatagramIdentity>,
-) -> bool {
-    match (left, right) {
-        (None, None) => true,
-        (Some(left), Some(right)) => std::ptr::fn_addr_eq(left, right),
-        _ => false,
-    }
-}
-
-// Authority remains attached to actual reads/writes after the actor transfers
-// lane ownership. A writer permit participates in durable revocation draining.
-#[cfg(any(test, feature = "native-streams"))]
-struct GuardedChannel {
-    channel: NativeChannel,
-    authority: AuthorityGuard,
-    retired: Arc<AtomicBool>,
-}
-#[cfg(any(test, feature = "native-streams"))]
-impl Channel for GuardedChannel {
-    fn native_stream_id(&self) -> Option<u32> {
-        self.channel.native_stream_id()
-    }
-    fn frame_timeout(&self) -> Option<Duration> {
-        self.channel.frame_timeout()
-    }
-    fn retire(&self) {
-        self.retired.store(true, Ordering::Release);
-        self.channel.retire();
-    }
-    async fn read(&self, bytes: &mut [u8]) -> io::Result<usize> {
-        if !self.authority.permits() {
-            self.retire();
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        tokio::select! { biased;
-            () = self.authority.cancelled() => { self.retire(); Err(io::ErrorKind::PermissionDenied.into()) },
-            result = self.channel.read(bytes) => {
-                if self.authority.permits() { result } else { self.retire(); Err(io::ErrorKind::PermissionDenied.into()) }
-            },
-        }
-    }
-    async fn write(&self, bytes: &[u8]) -> io::Result<()> {
-        let _permit = self.authority.write_permit().await?;
-        tokio::select! { biased;
-            () = self.authority.cancelled() => { self.retire(); Err(io::ErrorKind::PermissionDenied.into()) },
-            result = self.channel.write(bytes) => result,
-        }
-    }
-}
-#[cfg(any(test, feature = "native-streams"))]
-struct GuardedDatagrams {
-    inner: Arc<dyn DatagramLane>,
-    authority: AuthorityGuard,
-}
-#[cfg(any(test, feature = "native-streams"))]
-impl DatagramLane for GuardedDatagrams {
-    fn retire(&self) {
-        self.inner.retire();
-    }
-    fn receive(&self) -> Operation<'_, Result<Bytes, ()>> {
-        Box::pin(async {
-            if !self.authority.permits() {
-                return Err(());
-            }
-            tokio::select! { biased;
-                () = self.authority.cancelled() => Err(()),
-                result = self.inner.receive() => if self.authority.permits() { result } else { Err(()) },
-            }
-        })
-    }
-    fn send<'a>(&'a self, packet: &'a [u8]) -> Operation<'a, Result<(), ()>> {
-        Box::pin(async move {
-            let _permit = self.authority.write_permit().await.map_err(|_| ())?;
-            tokio::select! { biased;
-                () = self.authority.cancelled() => Err(()),
-                result = self.inner.send(packet) => result,
-            }
-        })
-    }
-    fn max_payload(&self) -> Option<usize> {
-        if self.authority.permits() {
-            self.inner.max_payload()
-        } else {
-            None
-        }
-    }
 }
 
 /// Forward frames from a native stream and report its closure on the host queue.

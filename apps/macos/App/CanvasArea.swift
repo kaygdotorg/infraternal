@@ -26,12 +26,12 @@ struct CanvasArea: View {
                     .foregroundStyle(Ink.secondary)
                     .accessibilityHidden(true)
                 Text("Console")
-                    .font(TypeRole.title)
+                    .typeRole(.title)
                     .foregroundStyle(Ink.text)
                 Text(server.isEmpty
                     ? "Open your server's address in your browser to use terminals and app windows."
                     : "Your terminals and app windows on \(server.hostName) open in your browser.")
-                    .font(TypeRole.body)
+                    .typeRole(.body)
                     .foregroundStyle(Ink.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 380)

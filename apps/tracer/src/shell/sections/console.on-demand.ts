@@ -98,7 +98,7 @@ function mountInventory(context: ViewContext, { sessions, inventory, authority, 
   /** Opens an activated row. The list owns its independent keyboard selection. */
   const openRow = (id: string): void => rows.get(id)?.run();
   const list = createGroupedList({
-    label: "Hosts and sessions",
+    label: "Devices and sessions",
     stage: context.stage,
     onSelect() {},
     onOpen: openRow,

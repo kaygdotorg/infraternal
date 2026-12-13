@@ -35,6 +35,7 @@ import type { NavigationTarget } from "../index";
 import type { MountedView, ViewContext, WindowRegistry, WindowTarget } from "../registry";
 import { suffixRoute } from "../route";
 import { sectionHeading } from "./section-heading";
+import { USE_EVENTS } from "./secrets-idle-lock";
 import { DRAFT_ITEM, loginFromDraft, newLoginFields } from "./secrets-new";
 import { SecretsMessage, itemByRef, vaultById, type Vault, type VaultItem, type VaultSource } from "./secrets-source";
 
@@ -108,17 +109,50 @@ export function leaveHiddenSecrets(shell: SecretsExitShell, source: VaultSource)
   };
 }
 
-/** Registers the section's three pages and their deep links: `#/secrets`, `#/secrets/vault/<id>`, `#/secrets/vault/<id>/<item>`. */
-export function registerSecrets(registry: WindowRegistry, source: VaultSource, toast: ToastController): void {
+/** True for an event the browser made from real input; the only test of that a page has. */
+export const browserMade = (event: Event): boolean => event.isTrusted;
+
+/**
+ * Tells `activity` about every use inside this Secrets window, its header included, until the window closes: a press, a
+ * key, or text arriving without one, as iOS dictation and a long-press paste do (`USE_EVENTS` in `secrets-idle-lock.ts`).
+ * The idle lock listens there (`secrets-idle-wire.ts`, #830, D503): a person working in Secrets keeps them unlocked, and
+ * a press anywhere else in the shell does not.
+ *
+ * Only events the browser marks as real input (`isTrusted`) are passed on, for every type. A script on the page, an
+ * extension's content script included, can dispatch key, pointer, input and paste events at will, and those are never
+ * marked. The mark is not proof for text, though: in Chromium a script can make a trusted `input` with `execCommand`
+ * (`insertText` then `delete` on a focused field). That is why the idle lock counts a text event only shortly after a
+ * real press or key (`TEXT_USE_BOUND_MS` in `secrets-idle-lock.ts`), so such a script cannot keep Secrets open for ever.
+ *
+ * `isReal` is a test seam and nothing else: a test cannot build an event whose `isTrusted` is true, so it passes its own
+ * predicate to show the real-input path. The product never passes it, and it defaults to {@link browserMade}.
+ */
+export function reportUses(
+  context: Pick<ViewContext, "body" | "signal">, activity: EventTarget | undefined, isReal: (event: Event) => boolean = browserMade,
+): void {
+  if (!activity) return;
+  const root = context.body.closest(".ui-window") ?? context.body;
+  for (const type of USE_EVENTS) {
+    root.addEventListener(type, (event) => {
+      if (isReal(event)) activity.dispatchEvent(new Event(type));
+    }, { capture: true, passive: true, signal: context.signal });
+  }
+}
+
+/**
+ * Registers the section's three pages and their deep links: `#/secrets`, `#/secrets/vault/<id>`, `#/secrets/vault/<id>/<item>`.
+ * `activity`, when given, hears each press, key or entered text inside a Secrets window (see {@link reportUses}).
+ */
+export function registerSecrets(registry: WindowRegistry, source: VaultSource, toast: ToastController, activity?: EventTarget): void {
   const visible = secretsVisibility(source);
   registry.register({
     section: "secrets", kind: "vaults", title: "Secrets", icon: lineIcon(ICONS.secrets), route: suffixRoute([]),
     navigation: () => visible() ? "" : undefined,
-    mount: (context) => mountList(context, source, toast, "vaults", ""),
+    mount: (context) => { reportUses(context, activity); return mountList(context, source, toast, "vaults", ""); },
   });
   registry.register({
     section: "secrets", kind: "items", list: "vaults", title: "Vault", icon: lineIcon(ICONS.vault), route: suffixRoute(["vault"], "required"),
-    mount: (context) => mountList(context, source, toast, "items", context.target.ref),
+    mount: (context) => { reportUses(context, activity); return mountList(context, source, toast, "items", context.target.ref); },
   });
   registry.register({
     section: "secrets", kind: "item", list: "items", title: "Secret", icon: lineIcon(ICONS.key),
@@ -128,7 +162,7 @@ export function registerSecrets(registry: WindowRegistry, source: VaultSource, t
       format: (ref) => ["vault", ...ref.split("/")],
       parse: (parts) => parts.length === 3 && parts[0] === "vault" && parts[1] && parts[2] ? `${parts[1]}/${parts[2]}` : undefined,
     },
-    mount: (context) => mountItem(context, source, toast),
+    mount: (context) => { reportUses(context, activity); return mountItem(context, source, toast); },
   });
 }
 
@@ -434,6 +468,16 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
       return false;
     } finally { saving = false; }
   };
+  /**
+   * Cancel and Save on the page while editing: a phone's window keeps few actions in view, so they would be a menu away (J1911).
+   * The field list places the bar under its card, so Record keeps its group gap below it while an edit is open (#928).
+   */
+  const editBar = el("div", "sh-edit-bar");
+  editBar.hidden = true;
+  const cancel = el("button", "ui-btn ui-btn-secondary", "Cancel");
+  const save = el("button", "ui-btn ui-btn-primary", "Save");
+  for (const button of [cancel, save]) button.type = "button";
+  editBar.append(cancel, save);
   const fields = createItemFields({
     stage: context.stage,
     // A field deleted from its menu is a save of its own: the row goes, and the toast says so, only once it is stored.
@@ -453,16 +497,10 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
       },
     } : {}),
     onRevealFailed: () => toast.show({ message: "Couldn’t read this secret. Try again.", tone: "error" }),
+    actions: editBar,
   });
-  /** Cancel and Save on the page while editing: a phone's window keeps few actions in view, so they would be a menu away (J1911). */
-  const editBar = el("div", "sh-edit-bar");
-  editBar.hidden = true;
-  const cancel = el("button", "ui-btn ui-btn-secondary", "Cancel");
-  const save = el("button", "ui-btn ui-btn-primary", "Save");
-  for (const button of [cancel, save]) button.type = "button";
-  editBar.append(cancel, save);
   const facts = createKeyValueList("Record");
-  body.append(status, fields.root, editBar, facts.root);
+  body.append(status, fields.root, facts.root);
 
   /** Leaves the edit without keeping anything, and gives the focus back to the page. */
   const cancelEdit = (): void => {

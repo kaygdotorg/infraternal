@@ -96,6 +96,7 @@ async fn retired_doubt_never_confirms_a_replacement_link_mid_replay() {
     let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
     #[cfg(feature = "remote")]
     let browser_links = crate::embedded::BrowserLinks::default();
+    let session_ends = tokio::sync::broadcast::channel(8).0;
     tokio::spawn(run_actor(
         Source::Fixture {
             connections: std::collections::VecDeque::from([link_a, link_b]),
@@ -110,6 +111,7 @@ async fn retired_doubt_never_confirms_a_replacement_link_mid_replay() {
         #[cfg(feature = "mesh")]
         relay_wakes.clone(),
         tokio::sync::broadcast::channel(8).0,
+        session_ends.clone(),
         #[cfg(feature = "remote")]
         browser_links.clone(),
     ));
@@ -124,6 +126,7 @@ async fn retired_doubt_never_confirms_a_replacement_link_mid_replay() {
         window_requests: tokio::sync::broadcast::channel(8).0,
         reported_os: tokio::sync::watch::channel(None).0,
         peer_caps: Arc::default(),
+        session_ends,
         #[cfg(feature = "mesh")]
         relay_wakes,
         #[cfg(feature = "remote")]

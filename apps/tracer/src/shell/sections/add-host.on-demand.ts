@@ -62,7 +62,7 @@ export function enrolledEntry(host: EnrolledHost, hostId: string): HostEntry & {
 export function registerAddHosts(registry: WindowRegistry, services: AddHostServices): void {
   registry.register({
     ...addHostTarget,
-    title: "Add hosts",
+    title: "Add devices",
     icon: ICONS.plus, order: 90,
     route: suffixRoute(["add-host"]),
     navigation: () => "",
@@ -88,7 +88,7 @@ async function mountAddHosts(context: ViewContext, services: AddHostServices): P
   const admit = (host: EnrolledHost): void => {
     const { hostId } = host;
     if (!isCanonicalUuid(hostId)) {
-      services.core.toast.show({ message: "The host did not return its connection identity. Add it again.", tone: "error" });
+      services.core.toast.show({ message: "The device did not return its connection identity. Add it again.", tone: "error" });
       return;
     }
     if (isCanonicalUuid(host.sessionId)) services.setupPendingHostIds.add(hostId);
@@ -98,7 +98,7 @@ async function mountAddHosts(context: ViewContext, services: AddHostServices): P
       return;
     }
     if (!isCanonicalUuid(host.sessionId)) {
-      services.core.toast.show({ message: "The host was added. Open a new terminal from Console.", tone: "error" });
+      services.core.toast.show({ message: "The device was added. Open a new terminal from Console.", tone: "error" });
       return;
     }
     const target = terminalTarget(hostId, host.sessionId);

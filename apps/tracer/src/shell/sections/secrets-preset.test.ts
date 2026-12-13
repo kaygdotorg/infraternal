@@ -7,7 +7,7 @@
 import { afterAll, beforeEach, expect, test } from "bun:test";
 import { installFakeIndexedDb } from "../../../test/fake-indexeddb";
 import { createKvStore, type KvStore } from "../../kv-store";
-import { loosenPreset, readPreset, tightenPreset } from "./secrets-preset";
+import { loosenPreset, onPresetChange, readPreset, tightenPreset } from "./secrets-preset";
 
 /**
  * The global IndexedDB as this file found it, put back when the file ends. In the gate every test file shares one process,
@@ -117,4 +117,21 @@ test("switches that are not a plain object make the whole record unreadable", as
     expect(await readPreset(store)).toEqual({ preset: "careful", fallback: "unreadable" });
     expect(writes).toEqual([]);
   }
+});
+
+test("a write that changed the preset is announced to this page once; a stale one is not", async () => {
+  const heard: string[] = [];
+  const stop = onPresetChange(() => { heard.push("changed"); });
+  expect(await readPreset(store)).toEqual({ preset: "balanced" });
+  expect(await tightenPreset("careful", store)).toBe("changed");
+  expect(heard).toEqual(["changed"]);
+  expect(await tightenPreset("balanced", store)).toBe("stale");
+  expect(await loosenPreset("balanced", "relaxed", store)).toBe("stale");
+  expect(await loosenPreset("careful", "balanced", store)).toBe("changed");
+  // Give the page's own channel message the chance to arrive: it must not be heard a second time.
+  for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+  expect(heard).toEqual(["changed", "changed"]);
+  stop();
+  expect(await tightenPreset("careful", store)).toBe("changed");
+  expect(heard).toEqual(["changed", "changed"]);
 });

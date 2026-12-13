@@ -65,13 +65,14 @@ export const WASM_BUDGETS: readonly WasmBudget[] = [
   {
     // The Secrets vault module (#830, secrets-assets.ts): fetched, checked against its SHA-256 and run only when Secrets
     // opens. Only a build handed the prebuilt module (TRACER_SECRETS_WASM_DIR) has it, so the row is optional.
-    // Measured on build-std at e6e958117e (job-jsec-stack row 9, 2026-12-11): 380,831 B gzip / 293,373 B Brotli
-    // (992,488 B as written), from the vault build `scripts/build-secrets-wasm` makes.
+    // Raised by kayg on 2026-12-12: composite ML-DSA-65 + Ed25519 signing in the vault module (D434, #830 PQFIX);
+    // measured 2026-12-12 at 186f43a7a4 424,691/318,894 (B gzip / B Brotli, 1,211,059 B as written), from the vault
+    // build `scripts/build-secrets-wasm` makes. Before PQFIX it measured 380,692 / 293,351 at eb2a8a661a.
     label: "secrets vault",
     path: /^secrets\/infraternal_secrets_wasm_bg\.[0-9a-f]{10}\.wasm$/,
     loads: "on demand",
-    gzip: 376 * KIB,
-    brotli: 291 * KIB,
+    gzip: 424 * KIB,
+    brotli: 318 * KIB,
     optional: true,
   },
   {

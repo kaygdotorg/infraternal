@@ -23,22 +23,22 @@ struct FlowCard<Content: View, Actions: View>: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 8) {
                     BrandMark().fill(Ink.text).frame(width: 20, height: 20)
-                    Text("infraternal").font(TypeRole.button).foregroundStyle(Ink.text)
+                    Text("infraternal").typeRole(.button).foregroundStyle(Ink.text)
                 }
                 Text(title)
-                    .font(TypeRole.title)
+                    .typeRole(.title)
                     .foregroundStyle(Ink.text)
                     .padding(.top, 24)
                     .accessibilityAddTraits(.isHeader)
                 Text(detail)
-                    .font(TypeRole.body)
+                    .typeRole(.body)
                     .foregroundStyle(Ink.secondary)
                     .padding(.top, 8)
                     .fixedSize(horizontal: false, vertical: true)
                 content.padding(.top, 20)
                 if let message {
                     Label(message, systemImage: "exclamationmark.triangle")
-                        .font(TypeRole.label)
+                        .typeRole(.label)
                         .foregroundStyle(Ink.danger)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 16)
@@ -47,7 +47,7 @@ struct FlowCard<Content: View, Actions: View>: View {
                 if let progress {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text(progress).font(TypeRole.label).foregroundStyle(Ink.secondary)
+                        Text(progress).typeRole(.label).foregroundStyle(Ink.secondary)
                     }
                     .padding(.top, 16)
                     .accessibilityIdentifier("progress")
@@ -89,12 +89,12 @@ struct FlowField: View {
     /// The label above a bordered field.
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(label).font(TypeRole.label).foregroundStyle(Ink.secondary)
+            Text(label).typeRole(.label).foregroundStyle(Ink.secondary)
             TextField(label, text: $text, prompt: Text(prompt))
                 .textFieldStyle(.plain)
                 .labelsHidden()
                 .autocorrectionDisabled()
-                .font(TypeRole.body)
+                .typeRole(.body)
                 .foregroundStyle(Ink.text)
                 .padding(.horizontal, 12)
                 .frame(height: 36)
@@ -143,13 +143,13 @@ struct FactRow: View {
         if stacked {
             HStack(spacing: 16) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(label).font(TypeRole.label).foregroundStyle(Ink.secondary).lineLimit(1)
-                    Text(value).font(TypeRole.body).foregroundStyle(quiet ? Ink.secondary : Ink.text)
+                    Text(label).typeRole(.label).foregroundStyle(Ink.secondary).lineLimit(1)
+                    Text(value).typeRole(.body).foregroundStyle(quiet ? Ink.secondary : Ink.text)
                         .lineLimit(1).truncationMode(.middle)
                 }
                 Spacer(minLength: 0)
                 if let accessory {
-                    Image(systemName: accessory).font(TypeRole.label).foregroundStyle(Ink.secondary)
+                    Image(systemName: accessory).typeRole(.label).foregroundStyle(Ink.secondary)
                 }
             }
             .padding(.leading, 16 + indent)
@@ -167,9 +167,9 @@ struct FactRow: View {
     /// The label and value on one line.
     private var line: some View {
         HStack(spacing: 16) {
-            Text(label).font(TypeRole.label).foregroundStyle(Ink.secondary)
+            Text(label).typeRole(.label).foregroundStyle(Ink.secondary)
             Spacer()
-            Text(value).font(TypeRole.body).foregroundStyle(quiet ? Ink.secondary : Ink.text).lineLimit(1).truncationMode(.middle)
+            Text(value).typeRole(.body).foregroundStyle(quiet ? Ink.secondary : Ink.text).lineLimit(1).truncationMode(.middle)
                 .overlay(alignment: .leading) {
                     // 6 points wide, ending 6 points before the text, so it never
                     // touches a key glyph such as the ^ of ^⌘V.
@@ -179,7 +179,7 @@ struct FactRow: View {
                 }
                 .help(changedFrom.map { "Changed from \($0)" } ?? "")
             if let accessory {
-                Image(systemName: accessory).font(TypeRole.label).foregroundStyle(Ink.secondary)
+                Image(systemName: accessory).typeRole(.label).foregroundStyle(Ink.secondary)
             }
         }
         .padding(.leading, 16 + indent)
@@ -226,13 +226,13 @@ struct ValueRow: View {
             }
         } label: {
             HStack(spacing: 16) {
-                Text(label).font(TypeRole.label).foregroundStyle(Ink.secondary)
+                Text(label).typeRole(.label).foregroundStyle(Ink.secondary)
                 Spacer()
                 ZStack(alignment: .trailing) {
                     Text(value).lineLimit(1).truncationMode(.middle).opacity(copied ? 0 : 1)
                     Label("Copied", systemImage: "doc.on.clipboard").opacity(copied ? 1 : 0)
                 }
-                .font(TypeRole.body)
+                .typeRole(.body)
                 .foregroundStyle(Ink.text)
                 .animation(.easeOut(duration: 0.15), value: copied)
             }
@@ -279,11 +279,11 @@ struct ActionRow: View {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 Image(systemName: symbol).frame(width: 18).foregroundStyle(colour)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(TypeRole.button).foregroundStyle(colour)
+                    Text(title).typeRole(.button).foregroundStyle(colour)
                         .lineLimit(singleLine ? 1 : nil)
                     if let detail {
                         Text(detail)
-                            .font(TypeRole.label)
+                            .typeRole(.label)
                             .foregroundStyle(Ink.secondary)
                             .multilineTextAlignment(.leading)
                             .lineLimit(singleLine ? 1 : nil)
@@ -292,7 +292,7 @@ struct ActionRow: View {
                 }
                 Spacer(minLength: 0)
                 if let accessory {
-                    Image(systemName: accessory).font(TypeRole.label).foregroundStyle(Ink.secondary)
+                    Image(systemName: accessory).typeRole(.label).foregroundStyle(Ink.secondary)
                 }
             }
             .padding(.horizontal, 16)
@@ -352,9 +352,9 @@ struct Confirmation: View {
     /// The question above its two icons.
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(question).font(TypeRole.button)
+            Text(question).typeRole(.button)
             Text(detail)
-                .font(TypeRole.label)
+                .typeRole(.label)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {

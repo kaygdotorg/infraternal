@@ -273,6 +273,8 @@ impl WebSocketState {
             auth.database(),
             #[cfg(feature = "remote")]
             hosts.clone(),
+            #[cfg(feature = "remote")]
+            Some(auth.push.clone()),
         )
         .await?;
         let (session_changes, _) = watch::channel(0_u64);
@@ -323,6 +325,32 @@ impl WebSocketState {
         }
         let inventory_auth = auth.clone();
         let inventory_changes = session_changes.clone();
+        // Sessions the server's own infraternal agent reports ended: their rows
+        // and the "command finished" notification (#893, #770).
+        let mut ends = agent.session_ends();
+        let (ends_pool, ends_push, ends_changes) =
+            (pool.clone(), auth.push.clone(), session_changes.clone());
+        tokio::spawn(async move {
+            loop {
+                let end = match ends.recv().await {
+                    Ok(end) => end,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                let Ok(now) = now_seconds() else { continue };
+                if crate::terminal_device_end::record_and_notify(
+                    &ends_pool,
+                    Some(&ends_push),
+                    None,
+                    end,
+                    now,
+                )
+                .await
+                {
+                    ends_changes.send_modify(|version| *version = version.wrapping_add(1));
+                }
+            }
+        });
         tokio::spawn(async move {
             loop {
                 let snapshot = inventory.borrow_and_update().clone();
@@ -400,19 +428,6 @@ impl WebSocketState {
     ) -> SocketPlugins {
         #[cfg(not(all(feature = "mesh", feature = "remote")))]
         let _ = source;
-        #[cfg(any(test, feature = "native-streams"))]
-        let host: Arc<dyn SocketHost> =
-            Arc::new_cyclic(|weak: &std::sync::Weak<PluginHost>| PluginHost {
-                authority: crate::socket_authority::SocketAuthority::admitted(weak.clone()),
-                state: Arc::clone(self),
-                user: user.to_owned(),
-                hash: crate::auth::hash(token),
-                #[cfg(all(feature = "mesh", feature = "remote"))]
-                source,
-                incarnation: crate::auth::session_incarnation(token),
-                token: token.to_owned(),
-            });
-        #[cfg(not(any(test, feature = "native-streams")))]
         let host: Arc<dyn SocketHost> = Arc::new(PluginHost {
             state: Arc::clone(self),
             user: user.to_owned(),
@@ -739,9 +754,7 @@ async fn run_socket(
                     CONTROL_STREAM,
                     &Frame::Hello {
                         version: 1,
-                        caps: state.plugins.wire_capabilities()
-                            | VIEWER_VISIBILITY
-                            | TERMINAL_QUERY_REPLIES,
+                        caps: VIEWER_VISIBILITY | TERMINAL_QUERY_REPLIES,
                         client_info: "infraternal-server/0.1",
                     },
                     &mut encode,
@@ -779,8 +792,7 @@ async fn run_socket(
         ),
     )
     .await;
-    let Ok(Ok((connection_id, proof_authority, peer_capabilities, viewer_visibility))) = handshake
-    else {
+    let Ok(Ok((connection_id, proof_authority, viewer_visibility))) = handshake else {
         let reason = if over_limit {
             CONNECTION_LIMIT
         } else if resume_attempt.is_some() {
@@ -842,7 +854,6 @@ async fn run_socket(
     // Shutdown below aborts and joins every call before releasing socket state.
     let mut pending_plugin_calls = PluginCalls::new();
     let mut plugins = state.plugin_socket(&user_id, &session_token, client_source);
-    plugins.set_peer_capabilities(peer_capabilities);
     // Welcome certifies that the non-renewing proof lease and initial expiry
     // are ready. No initial authority query may race the peer's first idle period.
     let mut expiry = proof_authority.deadline();
@@ -863,8 +874,6 @@ async fn run_socket(
     // AUTHORITY_UNAVAILABLE is provisional after frame errors; only a typed
     // unavailable result, closed revocation source, or transport end is final.
     let mut authority_unavailable_known = false;
-    #[cfg(any(test, feature = "native-streams"))]
-    let socket_authority = plugins.authority();
     let application = async {
         loop {
             tokio::select! {
@@ -878,20 +887,6 @@ async fn run_socket(
                 Some(_) = login_preparation.join_next(), if !login_preparation.is_empty() => {}
                 Some(reply) = plugins.recv() => {
                     let Some(wire) = plugins.accept(reply, &mut encode) else {continue;};
-                    #[cfg(any(test, feature = "native-streams"))]
-                    {
-                        let authority = plugins.take_delivery_authority();
-                        let sending = async {
-                            let write = send_message(&mut sink, Message::Binary(wire));
-                            let send = while_authorized(&state, &user_id, &session_token, true, write);
-                            match authority {
-                                Some(authority) => authority.authorized(Box::pin(send)).await,
-                                None => send.await,
-                            }
-                        };
-                        if sending.await.is_err() { break; }
-                    }
-                    #[cfg(not(any(test, feature = "native-streams")))]
                     if while_authorized(&state, &user_id, &session_token, true,
                         send_message(&mut sink, Message::Binary(wire))
                     ).await.is_err() { break; }
@@ -1061,15 +1056,6 @@ async fn run_socket(
                             }).await;
                             break;
                         }
-                        if let Ok(decoded) = decode_muxed_frame(&wire)
-                            && !plugins.owns_stream(decoded.stream_id)
-                            && plugins.opens_native_stream(&decoded.frame)
-                            && plugins.active_streams() >= MAX_ATTACHMENTS {
-                            if while_authorized(&state, &user_id, &session_token, true,
-                                send_frame(&mut sink, decoded.stream_id, &Frame::Close { code: 1013, reason: "stream limit" }, &mut encode)
-                            ).await.is_err() { break; }
-                            continue;
-                        }
                         match plugins.dispatch(&wire, &mut encode) {
                             Dispatch::Queued => continue,
                             Dispatch::Refused(wire) => {
@@ -1135,15 +1121,6 @@ async fn run_socket(
             }
         }
     };
-    #[cfg(any(test, feature = "native-streams"))]
-    {
-        tokio::pin!(application);
-        tokio::select! { biased;
-            () = socket_authority.cancelled() => {},
-            () = &mut application => {},
-        }
-    }
-    #[cfg(not(any(test, feature = "native-streams")))]
     application.await;
     // A closed account cursor stays closed even if its registry entry is replaced.
     // Share the known-unavailable teardown for recovery, revocation and guarded
@@ -1234,16 +1211,7 @@ pub(super) async fn while_authorized(
     // Sharing the watchdog across operation future types bounds transport code
     // size as compiled plugins grow. One short-lived allocation replaces each
     // separate watchdog state machine; operation cancellation stays unchanged.
-    while_authorized_operation(
-        state,
-        user,
-        token,
-        renew,
-        operation.boxed(),
-        #[cfg(any(test, feature = "native-streams"))]
-        None,
-    )
-    .await
+    while_authorized_operation(state, user, token, renew, operation.boxed()).await
 }
 
 /// Own-machine checks shared with bearer actions.
@@ -1312,7 +1280,6 @@ async fn while_authorized_operation(
     token: &str,
     renew: bool,
     operation: infraternal_plugin_api::Operation<'_, Result<(), ()>>,
-    #[cfg(any(test, feature = "native-streams"))] completed: Option<&mut bool>,
 ) -> Result<(), ()> {
     let mut revocations = state.auth.revocation_events(user);
     let mut expiry = authority_deadline(state, user, token, renew)
@@ -1378,10 +1345,6 @@ async fn while_authorized_operation(
     // Backend/persistence boundaries still read actual authority and predicate SQL.
     if revocations.has_changed().map_err(|_| ())? || tokio::time::Instant::now() >= expiry {
         socket_deadline(state, user, token).await?;
-    }
-    #[cfg(any(test, feature = "native-streams"))]
-    if let Some(completed) = completed {
-        *completed = true;
     }
     result
 }
@@ -1563,6 +1526,13 @@ async fn log_refused_resume_writers(
     }
 }
 
+/// Run the opening exchange of a browser socket: require a version-1 `Hello`
+/// on the control stream, read its resume, viewer-visibility and layout bits,
+/// and, when it asks to resume, read and check the `Resume` that follows.
+/// Returns the connection id, the probe lease and whether the client reports
+/// its viewer visibility.
+/// Any other opening is `Err(())` and the caller closes the socket. Since #921
+/// no Hello bit gates a native stream: the server opens none.
 async fn handshake<S, K>(
     source: &mut S,
     sink: &mut K,
@@ -1574,7 +1544,7 @@ async fn handshake<S, K>(
     pending_welcome: &mut Option<Welcome>,
     resume_attempt: &mut Option<[u8; 16]>,
     over_limit: &mut bool,
-) -> Result<([u8; 16], probe_authority::Lease, u64, bool), ()>
+) -> Result<([u8; 16], probe_authority::Lease, bool), ()>
 where
     S: Stream<Item = Result<Message, axum::Error>> + Unpin,
     K: futures_util::Sink<Message, Error = axum::Error> + Unpin,
@@ -1582,11 +1552,6 @@ where
     let hello = next_wire(source, sink, receive).await?.ok_or(())?;
     socket_deadline(state, user_id, session_token).await?;
     let decoded = decode_muxed_frame(&hello).map_err(|_| ())?;
-    let capabilities = if let Frame::Hello { caps, .. } = &decoded.frame {
-        *caps
-    } else {
-        return Err(());
-    };
     let (resume, viewer_visibility, layout_session) = match (decoded.stream_id, decoded.frame) {
         (
             CONTROL_STREAM,
@@ -1684,12 +1649,7 @@ where
     {
         return Err(());
     }
-    Ok((
-        welcome.connection_id,
-        proof_authority,
-        capabilities,
-        viewer_visibility,
-    ))
+    Ok((welcome.connection_id, proof_authority, viewer_visibility))
 }
 
 #[derive(Clone)]
@@ -2878,8 +2838,6 @@ mod recovery_notification_bench;
 
 /// The host retains session secrets and authority interruption independently of feature work.
 struct PluginHost {
-    #[cfg(any(test, feature = "native-streams"))]
-    authority: Arc<crate::socket_authority::SocketAuthority>,
     state: Arc<WebSocketState>,
     user: String,
     token: String,
@@ -2895,38 +2853,6 @@ impl SocketHost for PluginHost {
     fn node_action_declared(&self, id: &str) -> bool {
         self.state.action(id).is_some()
     }
-    #[cfg(all(feature = "remote", any(test, feature = "native-streams")))]
-    fn node<'a>(
-        &'a self,
-        id: &'a str,
-    ) -> Operation<'a, Option<Arc<dyn infraternal_plugin_api::streams::NodeHost>>> {
-        Box::pin(async move {
-            use infraternal_plugin_api::streams::Authority;
-            let id = uuid::Uuid::parse_str(id).ok()?;
-            if !self.authority.permits() {
-                return None;
-            }
-            // Resolve both the current login and host owner at selection. The
-            // returned host lease deliberately contains no browser credential.
-            let allowed: bool = sqlx::query_scalar(concat!("SELECT EXISTS(SELECT 1 FROM remote_hosts h JOIN sessions s ON s.user_id=h.owner_id WHERE h.id=? AND h.owner_id=? AND h.revoked_at IS NULL AND h.mode IN ('rootless','rootful') AND s.token_hash=? AND ", crate::auth::primary_address!("s"), " AND s.unlocked=1 AND s.expires>unixepoch())"))
-                .bind(id.as_bytes().as_slice()).bind(&self.user).bind(&self.hash).fetch_one(&self.state.pool).await.ok()?;
-            if !allowed || !self.authority.permits() {
-                return None;
-            }
-            self.state
-                .remote_hosts
-                .node(id, self.user.clone(), self.state.pool.clone())
-                .await
-        })
-    }
-    #[cfg(any(test, feature = "native-streams"))]
-    fn authority(&self) -> Arc<dyn infraternal_plugin_api::streams::Authority> {
-        self.authority.clone()
-    }
-    #[cfg(any(test, feature = "native-streams"))]
-    fn retire(&self) {
-        self.authority.withdraw();
-    }
     fn user_id(&self) -> &str {
         &self.user
     }
@@ -2937,38 +2863,13 @@ impl SocketHost for PluginHost {
         &'a self,
         operation: Operation<'a, Result<(), ()>>,
     ) -> Operation<'a, Result<(), ()>> {
-        #[cfg(any(test, feature = "native-streams"))]
-        {
-            Box::pin(async move {
-                use infraternal_plugin_api::streams::Authority;
-                if !self.authority.permits() {
-                    return Err(());
-                }
-                // Distinguish a failed backend operation from an authorization
-                // scope that could not complete its required read. The latter
-                // invalidates this whole connection before a worker can disappear;
-                // ordinary per-operation failures stay isolated to their caller.
-                let mut completed = false;
-                let result = tokio::select! { biased;
-                    () = self.authority.cancelled() => Err(()),
-                    result = while_authorized_operation(&self.state, &self.user, &self.token, true, operation, Some(&mut completed)) => result,
-                };
-                if result.is_err() && !completed {
-                    self.authority.withdraw();
-                }
-                result
-            })
-        }
-        #[cfg(not(any(test, feature = "native-streams")))]
-        {
-            Box::pin(while_authorized_operation(
-                &self.state,
-                &self.user,
-                &self.token,
-                true,
-                operation,
-            ))
-        }
+        Box::pin(while_authorized_operation(
+            &self.state,
+            &self.user,
+            &self.token,
+            true,
+            operation,
+        ))
     }
     /// Give hosted writes the same policy as the browser admission check.
     fn admin_window(&self) -> infraternal_plugin_api::AdminWindow {

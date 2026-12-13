@@ -1,9 +1,10 @@
 /// The product's Ink and Paper look for the native chrome (#580).
 ///
 /// The colours are the web app's Ink (dark) and Paper (light) themes, chosen by
-/// the device's appearance. Text is monospaced like the sign-in card. Controls are
+/// the device's appearance. Text is in the look's fonts (`TypeRole`). Controls are
 /// 32 points high, spacing sits on a 4 point grid, and nothing overshoots.
 
+import CoreText
 import SwiftUI
 
 /// The theme's colours.
@@ -36,16 +37,62 @@ enum Ink {
     }
 }
 
-/// The sign-in card's type roles.
-enum TypeRole {
-    /// A step's title.
-    static let title = Font.system(size: 22, weight: .semibold, design: .monospaced)
+/// The Mac's type roles. Each is a size and a role in the look's fonts (`AppFonts`,
+/// ios/Shared/AppFonts.swift, shared with the iPhone app), so every Mac screen draws
+/// the fonts set in the app's settings, as the iPhone and the web do (#888). Draw
+/// one with `.typeRole(_:)`; the fonts come from the environment, which the app's
+/// root and the auto-type card set from `LookFonts.current()`.
+enum TypeRole: CaseIterable {
+    /// A step's title: a page title in the headings font.
+    case title
     /// Sentences and values.
-    static let body = Font.system(size: 14, weight: .regular, design: .monospaced)
-    /// Field labels and row details.
-    static let label = Font.system(size: 13, weight: .medium, design: .monospaced)
-    /// Buttons and row names.
-    static let button = Font.system(size: 13, weight: .semibold, design: .monospaced)
+    case body
+    /// Field labels and row details, at the secondary weight.
+    case label
+    /// Buttons and row names, at the label weight (what was semibold).
+    case button
+    /// A list's group labels, in the headings font as the web's `.group-label`
+    /// and the iPhone's `SectionHeading` draw them.
+    case group
+
+    /// The size in points, before the family's size adjustment.
+    var size: CGFloat {
+        switch self {
+        case .title: 22
+        case .body: 14
+        case .label, .button, .group: 13
+        }
+    }
+
+    /// The role in the look's fonts.
+    var role: TextRole {
+        switch self {
+        case .title: .heading(.title)
+        case .body: .interface(.body)
+        case .label: .interface(.secondary)
+        case .button: .interface(.label)
+        case .group: .heading(.title)
+        }
+    }
+
+    /// The face this role draws in `fonts`.
+    func face(in fonts: AppFonts) -> AppFontFace { fonts.face(for: role) }
+
+    /// The height of one line of this role in `fonts`: its face's ascent,
+    /// descent and leading, which is what a single line of text takes. It is
+    /// not rounded: SwiftUI stacks lines at their exact height (Maple Mono NF's
+    /// 17.16-point lines make a 52-point entry row on mac01, not 54), so a layout
+    /// that counts rows adds these up and rounds only its total.
+    func lineHeight(in fonts: AppFonts) -> CGFloat {
+        let font = face(in: fonts).coreTextFont(size: size)
+        return CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font)
+    }
+}
+
+/// Text in one of the Mac's type roles.
+extension View {
+    /// Draws this view's text in `type`'s size and role, in the look's fonts.
+    func typeRole(_ type: TypeRole) -> some View { appFont(size: type.size, type.role) }
 }
 
 /// The main action of a step: a filled capsule.
@@ -56,7 +103,7 @@ struct PrimaryButtonStyle: ButtonStyle {
     /// The capsule with a small press scale.
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(TypeRole.button)
+            .typeRole(.button)
             .foregroundStyle(Ink.background)
             .padding(.horizontal, 20)
             .frame(height: 32)
@@ -75,7 +122,7 @@ struct QuietButtonStyle: ButtonStyle {
     /// The text with a small press scale.
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(TypeRole.button)
+            .typeRole(.button)
             .foregroundStyle(Ink.secondary.opacity(enabled ? 1 : 0.4))
             .frame(height: 32)
             .scaleEffect(configuration.isPressed ? 0.97 : 1)

@@ -8,7 +8,7 @@ import { itemByRef, vaultById } from "./secrets-source";
 
 // The section's modules read `matchMedia` when they load (the shared pointer check); this test has no page, so it answers "no match".
 (globalThis as { matchMedia?: unknown }).matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
-const { chooseRow, itemListCopyActions, listRowOf, registerSecrets, secretsNavigation } = await import("./secrets.on-demand");
+const { browserMade, chooseRow, itemListCopyActions, listRowOf, registerSecrets, reportUses, secretsNavigation } = await import("./secrets.on-demand");
 
 /** A registry with the section registered over the preview vaults. The toast is never reached by these tests. */
 function setup() {
@@ -144,4 +144,84 @@ test("an empty preview makes a vault, then a login in it", async () => {
     expect(found?.vault.name).toBe("Home");
     expect(found?.item).toMatchObject({ name: "example.com", changed: "Today" });
   } finally { delete (globalThis as { location?: unknown }).location; }
+});
+
+test("a press or key a script dispatches inside a Secrets window is not a use, so it cannot keep Secrets open (#830, D503)", () => {
+  const window = new EventTarget();
+  const body = Object.assign(new EventTarget(), { closest: () => window }) as unknown as HTMLElement;
+  const life = new AbortController();
+  const activity = new EventTarget();
+  let uses = 0;
+  activity.addEventListener("keydown", () => { uses += 1; });
+  activity.addEventListener("pointerdown", () => { uses += 1; });
+  reportUses({ body, signal: life.signal }, activity);
+  // Events made with the constructor are untrusted, as everything a page or content script dispatches is.
+  window.dispatchEvent(new Event("keydown"));
+  window.dispatchEvent(new Event("pointerdown"));
+  expect(uses).toBe(0);
+  life.abort();
+});
+
+/**
+ * The text-entry events iOS dictation and a long-press paste fire with no key or press, and how to make each. bun has no
+ * InputEvent or ClipboardEvent constructor, so they are plain events of the same type; `reportUses` reads only the type
+ * and the trusted mark, and a constructed event is untrusted whatever its class.
+ */
+const TEXT_ENTRY: readonly (readonly [string, () => Event])[] = [
+  ["beforeinput", () => new Event("beforeinput", { bubbles: true })],
+  ["input", () => new Event("input", { bubbles: true })],
+  ["paste", () => new Event("paste", { bubbles: true })],
+];
+
+/** A Secrets window as `reportUses` sees it, with an activity target that records every use it is told of, by type. */
+function secretsWindowUses(isReal?: (event: Event) => boolean) {
+  const window = new EventTarget();
+  const body = Object.assign(new EventTarget(), { closest: () => window }) as unknown as HTMLElement;
+  const life = new AbortController();
+  const activity = new EventTarget();
+  const uses: string[] = [];
+  for (const type of ["pointerdown", "keydown", ...TEXT_ENTRY.map(([type]) => type)]) {
+    activity.addEventListener(type, () => { uses.push(type); });
+  }
+  reportUses({ body, signal: life.signal }, activity, isReal);
+  return { window, uses, life };
+}
+
+test("dictation or a paste a script dispatches inside a Secrets window is not a use either (#830, D503)", () => {
+  const { window, uses, life } = secretsWindowUses();
+  for (const [, make] of TEXT_ENTRY) {
+    const event = make();
+    expect(event.isTrusted).toBe(false);
+    window.dispatchEvent(event);
+  }
+  expect(uses).toEqual([]);
+  life.abort();
+});
+
+test("real dictation and a real long-press paste inside a Secrets window count as uses, through the test seam (#830, D503)", () => {
+  // bun cannot build an event whose isTrusted is true, so this stands in for the browser: every event marked real here
+  // is one the browser made. The product never passes a predicate, and the default is the browser's own mark.
+  const real = new WeakSet<Event>();
+  const { window, uses, life } = secretsWindowUses((event) => real.has(event));
+  for (const [, make] of TEXT_ENTRY) {
+    const event = make();
+    real.add(event);
+    window.dispatchEvent(event);
+  }
+  // A forged one beside them still does not count.
+  window.dispatchEvent(new Event("input", { bubbles: true }));
+  expect(uses).toEqual(["beforeinput", "input", "paste"]);
+  life.abort();
+  // Once the window closes, nothing more is reported.
+  const late = new Event("paste");
+  real.add(late);
+  window.dispatchEvent(late);
+  expect(uses).toEqual(["beforeinput", "input", "paste"]);
+});
+
+test("the product's default test of a real event is the browser's own mark, and a script's events fail it (#830, D503)", () => {
+  // The positive side cannot run here: isTrusted is unforgeable, so no test can make an event that passes.
+  for (const [, make] of TEXT_ENTRY) expect(browserMade(make())).toBe(false);
+  expect(browserMade(new Event("keydown"))).toBe(false);
+  expect(browserMade(new Event("pointerdown"))).toBe(false);
 });

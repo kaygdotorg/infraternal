@@ -1,0 +1,298 @@
+#!/usr/bin/env bash
+# Role: prove on a real Mac that auto-type's keys arrive, exactly, in another
+# app (#888, plan slice S5), with a Debug build of the auto-type mock.
+#
+#   scripts/macos-autotype-type-probe build
+#   scripts/macos-autotype-type-probe run [unicode|keycode]
+#   scripts/macos-autotype-type-probe front [unicode|keycode]
+#   scripts/macos-autotype-type-probe hotkey [send|press]
+#   scripts/macos-autotype-type-probe secure [unicode|keycode|axwrite]
+#   scripts/macos-autotype-type-probe status [typed|stop] [light|dark]
+#   scripts/macos-autotype-type-probe e2e [positive|steal|held|visible] [light|dark]
+#   scripts/macos-autotype-type-probe revoke
+#
+# The probe posts real key events into another process, so the typing copy
+# needs macOS's Accessibility permission. That permission is granted by a
+# person, once per build, and only to this Debug build:
+#
+# 1. `build` compiles the Debug mock into
+#    ~/Library/Caches/infraternal-autotype-type-probe/InfraternalMock.app, signs
+#    it ad hoc (no developer identity: the signature is only the build's own
+#    code hash) and prints its path, bundle id (kayg.infraternal.mac.mock) and
+#    code hash. Rebuilding makes a new hash, and the old grant no longer applies.
+# 2. The person grants it at the Mac's screen (it cannot be done over ssh):
+#    System Settings > Privacy & Security > Accessibility (on macOS 27, Device
+#    Control and Data Access), the + button, Command-Shift-G, paste the printed
+#    path, Open, and turn the new "Infraternal Mock" row on.
+# 3. `run` launches two copies: the stage (a window with a plain and a secure
+#    field) and, in the background, the typist, which types user name, Tab,
+#    password, Enter into the stage with the real run, sink and focus reader.
+#    `keycode` uses the key-code route instead of Unicode text.
+#    `front` types only the user name into the field that has the keyboard in
+#    the app in front (open a plain text editor with a new document first)
+#    and reads it back through Accessibility: it passes only when the field
+#    holds what it held before plus the name. Click into the document once first: a
+#    document opened from a remote shell is drawn in front but is not the
+#    app's key window until a real event arrives, so the keys (and the
+#    Accessibility focus) go to the document behind it.
+#    `hotkey` (plan slice S6) starts the shortcut probe in the background: it
+#    registers the default Control-Option-Command-V and prints the press
+#    snapshot of the app in front. A second copy first tries to register the
+#    same keys and prints what the system said (whether another app's
+#    exclusive registration refuses ours). `send` (the default) then presses
+#    the keys from that copy, which needs the same grant; `press` waits 30 s
+#    for a person to press them.
+#    `secure` (plan slice S7) starts the stage with its secure field focused,
+#    which turns Secure Event Input on, and sends a fixed vector and Return
+#    into it on purpose past the run's fail-closed rule: row (a) by keys on
+#    the route given, row (d) (`axwrite`, owner question 4) as an
+#    Accessibility value write. It prints the macOS version, whether secure
+#    input was on, and secure-arrived=true|false. Rows (b) and (c) are by
+#    hand: (b) turn on Terminal > Secure Keyboard Entry with a Terminal window
+#    in the background, then `secure`; (c) with the stage's secure field
+#    focused, `hotkey press` and press the keys.
+#    `status` shows the status panel's success note or a stop line for a
+#    3-second capture, in the light or dark look (the system's when not
+#    given); the shot's panel allows captures. It needs no grant.
+#    `e2e` (plan slice S8) runs the whole path: the stage's login form, a
+#    background copy with the real controller over a stand-in vault, and a
+#    sender that presses Control-Option-Command-V. The probe picks the first
+#    entry on the card. `positive` expects the user name and Tab, then a stop
+#    before the password under secure typing (until S7's relax lands);
+#    `steal` (the stage moves focus while the card is open) and `held`
+#    (Shift stays down) expect nothing typed; `visible` expects a stop before
+#    a visible password field. `light` or `dark` after the case draws the
+#    login form and the card in that look (the Mac's own when not given), so
+#    shots come in both looks without changing a shared Mac's setting. The
+#    stage also says whether the clipboard changed, and the script prints
+#    `leaks` for the probe after the run.
+#    Secure input held by another process is by hand: turn on a terminal's
+#    secure keyboard entry, then `e2e positive`. The search of the probe's
+#    memory for a leftover copy of the password is by hand too, with a
+#    debugger at the Mac's screen, while the status line is up. Record one
+#    run with the screen recorder for the issue. `positive` and `visible`
+#    need the build signed with a Developer ID (see `build`).
+# 4. `revoke` removes the grant (`tccutil reset Accessibility
+#    kayg.infraternal.mac.mock`) and deletes the build. Do it when done; the
+#    probe never needs the permission for anything else.
+#
+# A pass of `run` prints, with times and the received characters as hex.
+# While the run may not type under Secure Event Input (S7,
+# AutoTypeSecureInputPolicy), the stage's secure password field stops it before
+# the password, and that stop is the pass:
+#
+#   AUTOTYPE_TYPE_STAGE ready pid=<stage pid>
+#   AUTOTYPE_TYPE_PROBE accessibility=true post-events=true
+#   AUTOTYPE_TYPE_PROBE pressed pid=<stage pid> role=AXTextField subrole=none class=visibleText
+#   AUTOTYPE_TYPE_PROBE run=stopped(...secureInput(...password), keysPosted: 13) ms=<n>
+#   AUTOTYPE_TYPE_PROBE per-key-checks-us=<n>   (the sink's start-time and layout checks per key)
+#   AUTOTYPE_TYPE_PROBE result=pass
+#   AUTOTYPE_TYPE_STAGE field=plain chars=12 changes=<n> first-to-last-ms=<n> per-key-ms=<n> received=70,72,...
+#   AUTOTYPE_TYPE_STAGE field=secure chars=0 changes=0 first-to-last-ms=0 per-key-ms=0 received=
+#   AUTOTYPE_TYPE_STAGE clipboard-changed=false
+#   AUTOTYPE_TYPE_STAGE result=pass route=unicode
+#
+# Once the policy allows typing under secure input, the run must type all of
+# it (run=typed, field=secure chars=40) and Return ends the stage. The script
+# exits 0 on a pass. Anything else exits 1: result=fail with what arrived (a
+# target that ignores the event's text shows the carrier key's effect in
+# received=), result=timeout when Return never reached the secure field (only
+# when the run should type it all), reason=unexpected-end when the run ended
+# otherwise, or reason=permission when the grant is missing. Whether posted
+# keys arrive under secure input at all is the `secure` mode's measurement.
+# The values are fixed test vectors, not secrets, which is why they are printed.
+#
+# A pass of `hotkey` prints (the window title's text is never printed):
+#
+#   AUTOTYPE_HOTKEY_PROBE cross-process-registration=heldElsewhere|ok   (the measurement; either is recorded)
+#   AUTOTYPE_HOTKEY_PROBE sent keys=⌃⌥⌘V post-events=true             (send only)
+#   AUTOTYPE_HOTKEY_PROBE registered=ok keys=⌃⌥⌘V
+#   AUTOTYPE_HOTKEY_PROBE waiting
+#   AUTOTYPE_HOTKEY_PROBE pressed action=type-all pid=<front pid> role=<role> subrole=<subrole> class=<class> title-chars=<n> identity=team|apple|none mark=true snapshot-us=<n>
+#   AUTOTYPE_HOTKEY_PROBE result=pass
+set -euo pipefail
+
+repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+[[ "$(uname -s)" = Darwin ]] || { printf 'macos-autotype-type-probe needs a Mac\n' >&2; exit 2; }
+dir="$HOME/Library/Caches/infraternal-autotype-type-probe"
+app="$dir/InfraternalMock.app"
+bundle=kayg.infraternal.mac.mock
+mode="${1:-}"
+route="${2:-unicode}"
+# `status` takes typed or stop in place of a route.
+[[ "$mode" = status ]] && route=unicode
+write=()
+if [[ "$mode" = secure && "$route" = axwrite ]]; then
+    route=unicode
+    write=(-AutoTypeAXWrite)
+fi
+e2e_case=positive
+if [[ "$mode" = e2e ]]; then
+    e2e_case="${2:-positive}"
+    case "$e2e_case" in positive | steal | held | visible) ;; *) printf 'e2e takes positive, steal, held or visible\n' >&2; exit 2 ;; esac
+    e2e_look="${3:-system}"
+    case "$e2e_look" in light | dark | system) ;; *) printf 'the look is light or dark\n' >&2; exit 2 ;; esac
+    route=unicode
+fi
+if [[ "$mode" = hotkey ]]; then
+    press="${2:-send}"
+    case "$press" in send | press) ;; *) printf 'hotkey takes send or press\n' >&2; exit 2 ;; esac
+    route=unicode
+fi
+case "$route" in unicode | keycode) ;; *) printf 'route must be unicode or keycode\n' >&2; exit 2 ;; esac
+
+launch_typist() {
+    # -g keeps the stage or the front app where it is; -W waits for the typist.
+    /usr/bin/open -g -W -n --stdout "$dir/typist.txt" --stderr "$dir/typist-err.txt" "$app" \
+        --args -ApplePersistenceIgnoreState YES -AutoTypeTypeProbe -AutoTypeTypeTarget "$1" -AutoTypeTypeRoute "$route"
+    grep -E '^AUTOTYPE_TYPE_PROBE ' "$dir/typist.txt" || true
+}
+
+case "$mode" in
+build)
+    "$repo/scripts/macos-autotype-mock" --build-to "$dir" >/dev/null
+    # Ad hoc by default. The run refuses passwords into an app with no
+    # checkable signature (owner question 12), so `e2e positive|visible` and
+    # `run` need INFRATERNAL_PROBE_SIGN_IDENTITY set to a Developer ID
+    # identity in this Mac's keychain (owner question 13).
+    /usr/bin/codesign --force --sign "${INFRATERNAL_PROBE_SIGN_IDENTITY:--}" "$app"
+    hash="$(/usr/bin/codesign -dvvv "$app" 2>&1 | sed -n 's/^CDHash=//p')"
+    printf 'app=%s\nbundle=%s\ncdhash=%s\n' "$app" "$bundle" "$hash"
+    printf 'Grant Accessibility to this path at the Mac (see the header), then run: %s run\n' "$0"
+    ;;
+run)
+    [[ -d "$app" ]] || { printf 'build first: %s build\n' "$0" >&2; exit 2; }
+    rm -f -- "$dir/stage.txt" "$dir/typist.txt"
+    /usr/bin/open -W -n -F --stdout "$dir/stage.txt" --stderr "$dir/stage-err.txt" "$app" \
+        --args -ApplePersistenceIgnoreState YES -AutoTypeTypeStage -AutoTypeTypeRoute "$route" &
+    stage_open=$!
+    pid=""
+    for _ in $(seq 1 100); do
+        pid="$(sed -n 's/^AUTOTYPE_TYPE_STAGE ready pid=\([0-9]*\)$/\1/p' "$dir/stage.txt" 2>/dev/null || true)"
+        [[ -n "$pid" ]] && break
+        sleep 0.1
+    done
+    [[ -n "$pid" ]] || { printf 'the stage never became ready\n' >&2; kill "$stage_open" 2>/dev/null || true; exit 1; }
+    launch_typist "$pid"
+    wait "$stage_open" || true
+    grep -E '^AUTOTYPE_TYPE_STAGE ' "$dir/stage.txt" || true
+    grep -q '^AUTOTYPE_TYPE_PROBE result=pass$' "$dir/typist.txt" \
+        && grep -q '^AUTOTYPE_TYPE_STAGE result=pass ' "$dir/stage.txt"
+    ;;
+front)
+    [[ -d "$app" ]] || { printf 'build first: %s build\n' "$0" >&2; exit 2; }
+    rm -f -- "$dir/typist.txt"
+    launch_typist front
+    grep -q '^AUTOTYPE_TYPE_PROBE result=pass$' "$dir/typist.txt"
+    ;;
+secure)
+    [[ -d "$app" ]] || { printf 'build first: %s build\n' "$0" >&2; exit 2; }
+    rm -f -- "$dir/stage.txt" "$dir/typist.txt"
+    # Empty-array expansions below are written for bash 3.2 under set -u.
+    /usr/bin/open -W -n -F --stdout "$dir/stage.txt" --stderr "$dir/stage-err.txt" "$app" \
+        --args -ApplePersistenceIgnoreState YES -AutoTypeTypeStage -AutoTypeTypeFocus secure ${write[@]+"${write[@]}"} &
+    stage_open=$!
+    pid=""
+    for _ in $(seq 1 100); do
+        pid="$(sed -n 's/^AUTOTYPE_TYPE_STAGE ready pid=\([0-9]*\)$/\1/p' "$dir/stage.txt" 2>/dev/null || true)"
+        [[ -n "$pid" ]] && break
+        sleep 0.1
+    done
+    [[ -n "$pid" ]] || { printf 'the stage never became ready\n' >&2; kill "$stage_open" 2>/dev/null || true; exit 1; }
+    /usr/bin/open -g -W -n --stdout "$dir/typist.txt" --stderr "$dir/typist-err.txt" "$app" \
+        --args -ApplePersistenceIgnoreState YES -AutoTypeTypeProbe -AutoTypeSecureInputProbe \
+        -AutoTypeTypeTarget "$pid" -AutoTypeTypeRoute "$route" ${write[@]+"${write[@]}"}
+    wait "$stage_open" || true
+    grep -E '^AUTOTYPE_SECURE_PROBE ' "$dir/typist.txt" || true
+    grep -E '^AUTOTYPE_TYPE_STAGE (field=secure|secure-arrived)' "$dir/stage.txt" || true
+    grep -q '^AUTOTYPE_SECURE_PROBE result=sent$' "$dir/typist.txt"
+    ;;
+status)
+    [[ -d "$app" ]] || { printf 'build first: %s build\n' "$0" >&2; exit 2; }
+    shot="${2:-typed}"
+    case "$shot" in typed | stop) ;; *) printf 'status takes typed or stop\n' >&2; exit 2 ;; esac
+    look="${3:-system}"
+    case "$look" in light | dark | system) ;; *) printf 'the look is light or dark\n' >&2; exit 2 ;; esac
+    /usr/bin/open -W -n "$app" --args -ApplePersistenceIgnoreState YES -AutoTypeStatusShot "$shot" \
+        -AutoTypeStatusLook "$look"
+    ;;
+hotkey)
+    [[ -d "$app" ]] || { printf 'build first: %s build\n' "$0" >&2; exit 2; }
+    rm -f -- "$dir/hotkey.txt" "$dir/sender.txt"
+    /usr/bin/open -g -W -n --stdout "$dir/hotkey.txt" --stderr "$dir/hotkey-err.txt" "$app" \
+        --args -ApplePersistenceIgnoreState YES -AutoTypeHotKeyProbe &
+    listener=$!
+    for _ in $(seq 1 100); do
+        grep -q '^AUTOTYPE_HOTKEY_PROBE waiting$' "$dir/hotkey.txt" 2>/dev/null && break
+        grep -q '^AUTOTYPE_HOTKEY_PROBE result=' "$dir/hotkey.txt" 2>/dev/null && break
+        sleep 0.1
+    done
+    # Empty-array expansion below is written for bash 3.2 under set -u.
+    only=()
+    [[ "$press" = send ]] || only=(-AutoTypeHotKeyRegisterOnly)
+    /usr/bin/open -g -W -n --stdout "$dir/sender.txt" --stderr "$dir/sender-err.txt" "$app" \
+        --args -ApplePersistenceIgnoreState YES -AutoTypeHotKeySend ${only[@]+"${only[@]}"}
+    grep -E '^AUTOTYPE_HOTKEY_PROBE ' "$dir/sender.txt" || true
+    [[ "$press" = send ]] || printf 'press Control-Option-Command-V within 30 s, with another app in front\n'
+
+    wait "$listener" || true
+    grep -E '^AUTOTYPE_HOTKEY_PROBE ' "$dir/hotkey.txt" || true
+    grep -q '^AUTOTYPE_HOTKEY_PROBE result=pass$' "$dir/hotkey.txt"
+    ;;
+e2e)
+    [[ -d "$app" ]] || { printf 'build first: %s build\n' "$0" >&2; exit 2; }
+    rm -f -- "$dir/stage.txt" "$dir/e2e.txt" "$dir/sender.txt"
+    /usr/bin/open -W -n -F --stdout "$dir/stage.txt" --stderr "$dir/stage-err.txt" "$app" \
+        --args -ApplePersistenceIgnoreState YES -AutoTypeTypeStage -AutoTypeEndToEndProbe \
+        -AutoTypeEndToEndCase "$e2e_case" -AutoTypeAppearance "$e2e_look" &
+    stage_open=$!
+    for _ in $(seq 1 100); do
+        grep -q '^AUTOTYPE_TYPE_STAGE ready ' "$dir/stage.txt" 2>/dev/null && break
+        sleep 0.1
+    done
+    grep -q '^AUTOTYPE_TYPE_STAGE ready ' "$dir/stage.txt" 2>/dev/null \
+        || { printf 'the stage never became ready\n' >&2; kill "$stage_open" 2>/dev/null || true; exit 1; }
+    /usr/bin/open -g -W -n --stdout "$dir/e2e.txt" --stderr "$dir/e2e-err.txt" "$app" \
+        --args -ApplePersistenceIgnoreState YES -AutoTypeEndToEndProbe -AutoTypeEndToEndCase "$e2e_case" \
+        -AutoTypeAppearance "$e2e_look" &
+    probe=$!
+    for _ in $(seq 1 100); do
+        grep -q '^AUTOTYPE_E2E_PROBE waiting$' "$dir/e2e.txt" 2>/dev/null && break
+        grep -q '^AUTOTYPE_E2E_PROBE result=' "$dir/e2e.txt" 2>/dev/null && break
+        sleep 0.1
+    done
+    # Empty-array expansion below is written for bash 3.2 under set -u.
+    hold=()
+    [[ "$e2e_case" = held ]] && hold=(-AutoTypeHotKeyHold)
+    /usr/bin/open -g -W -n --stdout "$dir/sender.txt" --stderr "$dir/sender-err.txt" "$app" \
+        --args -ApplePersistenceIgnoreState YES -AutoTypeHotKeySend ${hold[@]+"${hold[@]}"}
+    grep -E '^AUTOTYPE_HOTKEY_PROBE (sent|holding|result)' "$dir/sender.txt" || true
+    # While the probe keeps its status line up after the run: its leaks.
+    for _ in $(seq 1 150); do
+        grep -q '^AUTOTYPE_E2E_PROBE result=' "$dir/e2e.txt" 2>/dev/null && break
+        sleep 0.1
+    done
+    e2e_pid="$(sed -n 's/^AUTOTYPE_E2E_PROBE pid=\([0-9]*\) .*/\1/p' "$dir/e2e.txt" 2>/dev/null || true)"
+    leaked=""
+    if [[ -n "$e2e_pid" ]]; then
+        leaked="$(/usr/bin/leaks "$e2e_pid" 2>/dev/null | grep -E 'leaks for|total leaked' || true)"
+    fi
+    # Leak counts only; the search for a leftover password copy is by hand.
+    if [[ -n "$leaked" ]]; then printf '%s\n' "$leaked"; else printf 'leaks=unavailable\n'; fi
+    wait "$probe" || true
+    wait "$stage_open" || true
+    grep -E '^AUTOTYPE_E2E_PROBE ' "$dir/e2e.txt" || true
+    grep -E '^AUTOTYPE_TYPE_STAGE ' "$dir/stage.txt" || true
+    grep -q '^AUTOTYPE_E2E_PROBE result=pass$' "$dir/e2e.txt" \
+        && grep -q '^AUTOTYPE_TYPE_STAGE result=pass ' "$dir/stage.txt"
+    ;;
+revoke)
+    /usr/bin/tccutil reset Accessibility "$bundle" || true
+    rm -rf -- "$dir"
+    printf 'revoked Accessibility for %s and removed %s\n' "$bundle" "$dir"
+    ;;
+*)
+    sed -n '2,20p' "$0" >&2
+    exit 2
+    ;;
+esac

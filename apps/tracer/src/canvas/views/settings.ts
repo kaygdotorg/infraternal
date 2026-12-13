@@ -8,7 +8,7 @@ import type { ViewModel } from "../model/types";
 export const SETTINGS_SECTIONS: Array<{ id: string; title: string; admin?: boolean }> = [
   { id: "appearance", title: "Appearance" },
   { id: "windows", title: "Window Sizes" },
-  { id: "hosts", title: "Hosts" },
+  { id: "hosts", title: "Devices" },
   { id: "toolbar", title: "Toolbar" },
   { id: "shortcuts", title: "Shortcuts" },
   { id: "devices", title: "Devices" },

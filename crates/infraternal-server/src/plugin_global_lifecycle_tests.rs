@@ -133,22 +133,3 @@ async fn compiled_plugins_never_list_desktop() {
     drop(runtime);
     pool.close().await;
 }
-
-#[cfg(feature = "desktop")]
-#[test]
-fn browser_desktop_capability_does_not_advertise_the_native_transport_bit() {
-    let runtime = PluginRuntime::new(
-        vec![Arc::new(
-            infraternal_plugin_desktop::server::DesktopServer::new(1),
-        )],
-        "server",
-    );
-    assert_eq!(
-        runtime.wire_capabilities(),
-        infraternal_protocol::desktop::CAPABILITY
-    );
-    assert_eq!(
-        infraternal_plugin_desktop::wire::WIRE.capability,
-        infraternal_protocol::desktop::NATIVE_CAPABILITY
-    );
-}

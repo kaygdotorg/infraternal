@@ -49,6 +49,8 @@ export interface ProductShellServices {
   readonly workspace?: EncryptedWorkspaceBinding;
   /** The account's vaults. Absent where no source exists, and then the shell has no Secrets section. */
   readonly secrets?: VaultSource;
+  /** Where the Secrets windows report each press or key inside them, as uses for the idle lock. */
+  readonly secretsActivity?: EventTarget;
   /** Published services. Absent where no source exists, and then the shell has no Publish section. */
   readonly publish?: PublishSource;
   /** The containers on the account's machines. Absent where no source exists, and then the shell has no Containers section. */
@@ -168,7 +170,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   // "Move to a new address" (D478): administrators see it; the server allows every move action to the owner only.
   const move = services.peopleAdmin ? await import("./sections/move-address.on-demand") : undefined;
   move?.registerMoveAddress(registry);
-  if (services.secrets) registerSecrets(registry, services.secrets, core.toast);
+  if (services.secrets) registerSecrets(registry, services.secrets, core.toast, services.secretsActivity);
   const publishNavigation = services.publish ? registerPublish(registry, services.publish, core.toast) : undefined;
   const containersNavigation = services.containers ? registerContainers(registry, services.containers, core.toast) : undefined;
   // Navigation leads the empty catalogue, before the Settings provider.
@@ -338,7 +340,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
       ...(icon ? { icon } : {}),
       open: (where: import("./registry").WindowPlacement) => mounted.open(target, where),
     })),
-    { group: "Hosts", title: "Add hosts", label: "Add hosts", hint: "", glyph: "+", open: (where) => mounted.open(addHostTarget, where) },
+    { group: "Devices", title: "Add devices", label: "Add devices", hint: "", glyph: "+", open: (where) => mounted.open(addHostTarget, where) },
     ...(mounted.phone() ? [] : mounted.commands().map(({ label, icon, run }) => ({ group: "Window", title: label, label, hint: "this window", glyph: "", icon, open: run }))),
     ...(quick?.available() ? [
       { group: "Window", title: "Toggle quick terminal", label: "Toggle quick terminal", hint: bindingLabel("toggle-follow-terminal"), glyph: "", icon: ICON.terminal, before: takeAnchor, open: () => quick?.toggle(picked, giveAnchor()) },

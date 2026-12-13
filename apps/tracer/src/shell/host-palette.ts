@@ -51,7 +51,7 @@ export function hostPaletteEntries({ sessions, removal, openShell, openAccess }:
       const base = host.state === "pending" ? "removal pending, access revoked" : canForget ? "unreachable" : "removed, unreachable, cleanup stopped";
       if (canForget) {
         out.push({
-          group: "Hosts", glyph: "×", label: `Forget ${host.name}`, action: `canvas:forgethost:${host.id}`,
+          group: "Devices", glyph: "×", label: `Forget ${host.name}`, action: `canvas:forgethost:${host.id}`,
           hint: info?.duplicated && info.detail ? `${base}, ${info.detail}` : base, ...(info?.duplicated ? { detail: true } : {}),
           open: () => removal!.forget!(host.id, host.name, null),
         });
@@ -59,14 +59,14 @@ export function hostPaletteEntries({ sessions, removal, openShell, openAccess }:
     } else if (host.id !== "embedded" && label) {
       const hint = info?.detail || "revoke access, uninstall";
       out.push({
-        group: "Hosts", glyph: "×", label: `${label}: ${host.name}`, hint, search: `revoke access uninstall ${hint}`,
+        group: "Devices", glyph: "×", label: `${label}: ${host.name}`, hint, search: `revoke access uninstall ${hint}`,
         action: `canvas:removehost:${host.id}`, detail: true, open: () => { removal!.remove(host.id, host.name, null); },
       });
     }
     // Found by typing, like every action (D376: "in search").
     if (openAccess && canRaise(host, openAccess.canManage())) {
       out.push({
-        group: "Hosts", glyph: "✓", icon: ICON_KEY, label: `Allow full access on ${host.name}`, hint: info?.detail || "host, privileged access",
+        group: "Devices", glyph: "✓", icon: ICON_KEY, label: `Allow full access on ${host.name}`, hint: info?.detail || "device, privileged access",
         search: "root sudo privileged access upgrade", action: `canvas:access:${host.id}`, queryOnly: true, open: () => openAccess.open(host.id),
       });
     }
@@ -75,7 +75,7 @@ export function hostPaletteEntries({ sessions, removal, openShell, openAccess }:
     for (const device of devices) {
       const hint = details.get(device.id)?.detail || "device, revoke access";
       out.push({
-        group: "Hosts", glyph: "×", label: `${label}: ${device.name}`, hint, search: `device revoke access ${hint}`,
+        group: "Devices", glyph: "×", label: `${label}: ${device.name}`, hint, search: `device revoke access ${hint}`,
         action: `canvas:removehost:${device.id}`, detail: true, open: () => { removal!.remove(device.id, device.name, null); },
       });
     }

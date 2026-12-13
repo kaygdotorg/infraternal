@@ -51,8 +51,11 @@ export interface ExtensionActions {
   recheck(): void;
   /** Let a paused link work again. Optional so older doubles still type-check; the row is left out without it. */
   resume?(): void;
-  /** The page that explains how to load the unpacked build; opened in a new tab. */
-  readonly downloadUrl: string;
+  /**
+   * Where to get the extension, opened in a new tab: the store listing for this browser or the install steps on
+   * infraternal.com, never this server (#952, #931 Q10). Build it with `browser-extension-install.ts`.
+   */
+  readonly installUrl: string;
 }
 
 /** The title shown above the card. */
@@ -83,7 +86,7 @@ export function extensionRows(state: ExtensionState, actions: ExtensionActions):
         { key, value: "Not found", mark: "off", press: { run: () => actions.recheck(), tip: "Look for the extension again" } },
         note("Installed already? Press its toolbar button on this page and allow this server. This row updates by itself."),
         { key: "", value: "How to install it", wide: true,
-          press: { run: () => { window.open(actions.downloadUrl, "_blank", "noopener"); }, tip: "Open the steps to install the extension" } },
+          press: { run: () => { window.open(actions.installUrl, "_blank", "noopener"); }, tip: "Get the extension from your browser's store or infraternal.com" } },
       ];
     case "ready":
       return [

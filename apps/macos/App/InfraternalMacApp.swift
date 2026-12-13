@@ -14,7 +14,11 @@ struct InfraternalMacApp: App {
             Group {
                 #if DEBUG
                 // Debug builds can open the auto-type card mock instead (AutoTypeCardMock.swift).
-                if AutoTypeMockOptions.requested && AutoTypeMockOptions.panelOnly {
+                if AutoTypeTypeProbe.role == .stage {
+                    AutoTypeTypeStageView()
+                } else if AutoTypeWindowless.requested {
+                    AutoTypePanelOnlyPlaceholder()
+                } else if AutoTypeMockOptions.requested && AutoTypeMockOptions.panelOnly {
                     AutoTypePanelOnlyPlaceholder()
                 } else if AutoTypeMockOptions.requested {
                     AutoTypeCardMockStage()
@@ -27,6 +31,8 @@ struct InfraternalMacApp: App {
             }
             .frame(minWidth: 720, minHeight: 520)
             .tint(Ink.accent)
+            // Every screen's text draws in the fonts set in the app's settings (#888).
+            .environment(\.appFonts, LookFonts.current())
         }
         .defaultSize(width: 960, height: 640)
         .commands { BrowserCommands(model: delegate.model) }
@@ -109,7 +115,7 @@ private struct MainView: View {
                     .tag(AppModel.Section.thisMac)
                     .accessibilityIdentifier("section-this-mac")
             }
-            .font(TypeRole.body)
+            .typeRole(.body)
             .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 280)
         } detail: {
             switch model.section {

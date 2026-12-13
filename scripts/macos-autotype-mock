@@ -67,7 +67,8 @@
 #
 # It compiles apps/macos the way scripts/macos-app-test type-checks it, plus DEBUG
 # and without the native Console, so it needs only the Swift compiler: no Rust
-# build and no signing beyond the linker's ad hoc one. The copy has its own bundle
+# build and no signing beyond the linker's ad hoc one. It carries the same fonts as
+# the app (scripts/macos-app-fonts). The copy has its own bundle
 # id, so it never shares preferences with an installed app. It prints the app's
 # path; reopen it with `open -n -F <path> --args -ApplePersistenceIgnoreState YES
 # -AutoTypeCardMock ...`.
@@ -85,13 +86,26 @@ repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 # Inside `nix develop`, Nix points at an SDK without Swift; use Apple's toolchain.
 unset DEVELOPER_DIR TOOLCHAINS SDKROOT
 
-out="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-autotype-mock.XXXXXX")"
+# --build-to <dir> builds the app into <dir>, prints its path and stops, for
+# scripts/macos-autotype-type-probe, whose permission is tied to one build.
+build_only=""
+if [[ "${1:-}" = --build-to ]]; then
+    build_only="${2:?--build-to needs a directory}"
+    shift 2
+    out="$build_only"
+    rm -rf -- "$out/InfraternalMock.app"
+    mkdir -p -- "$out"
+else
+    out="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-autotype-mock.XXXXXX")"
+fi
 app="$out/InfraternalMock.app"
 mkdir -p -- "$app/Contents/MacOS"
 /usr/bin/xcrun --sdk macosx swiftc -Onone -D DEBUG -swift-version 5 -parse-as-library \
     -target arm64-apple-macos26.0 -module-name Infraternal -o "$app/Contents/MacOS/Infraternal" \
     "$repo"/apps/macos/Core/*.swift "$repo/ios/Shared/DeviceName.swift" "$repo/ios/Shared/ConsoleEnrollment.swift" \
+    "$repo/ios/Shared/AppFonts.swift" "$repo/ios/Shared/WebFont.swift" "$repo/ios/Shared/WebFonts.swift" \
     "$repo"/apps/macos/Shared/*.swift "$repo"/apps/macos/App/*.swift
+"$repo/scripts/macos-app-fonts" "$app"
 cat >"$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -103,10 +117,15 @@ cat >"$app/Contents/Info.plist" <<'PLIST'
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>LSMinimumSystemVersion</key><string>26.0</string>
 	<key>NSHighResolutionCapable</key><true/>
+	<key>ATSApplicationFontsPath</key><string>Fonts</string>
 </dict>
 </plist>
 PLIST
 /usr/bin/plutil -lint -s "$app/Contents/Info.plist"
+if [[ -n "$build_only" ]]; then
+    printf '%s\n' "$app"
+    exit 0
+fi
 case " $* " in
 *" -AutoTypeCaptureProbe "* | *" -AutoTypeFocusProbe "*)
     # open keeps the app in the logged-in session; -W waits for the probe to

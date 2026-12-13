@@ -26,6 +26,7 @@ import type { EarlyPress, ViewPointer } from "./view-pointer.on-demand";
 import { restPx } from "../springs";
 import { viewIcon } from "./icons";
 import { groupsLoaded, loadGroups, type Groups } from "../layout/groups-handle";
+import { deviceCount } from "../mesh/summary-words";
 
 
 export interface ViewsModule {
@@ -241,7 +242,7 @@ export function createViews(cx: Ctx): ViewsModule {
     put(c.content, { left: `${MARGIN.l}px`, top: `${MARGIN.t}px`, width: `${size.w}px`, height: `${size.h}px` });
     put(c.region, { left: `${MARGIN.l - 16}px`, top: `${MARGIN.t - 16}px`, width: `${size.w + 32}px`, height: `${size.h + 32}px` });
     put(c.label, { left: `${MARGIN.l - 16}px`, top: `${MARGIN.t - 16}px` });
-    const count = c.view.layout === "graph" ? (cx.mesh?.countText(c) ?? `${c.view.nodes.filter((v) => v.kind === "host").length} hosts`) : `${c.wins.size} window${c.wins.size === 1 ? "" : "s"}`;
+    const count = c.view.layout === "graph" ? (cx.mesh?.countText(c) ?? deviceCount(c.view.nodes.filter((v) => v.kind === "host").length)) : `${c.wins.size} window${c.wins.size === 1 ? "" : "s"}`;
     const meta = c.wins.size || c.view.layout === "graph" ? count : "empty";
     if (c.labelMeta.textContent !== meta) c.labelMeta.textContent = meta;
     const aria = `${c.view.name}, ${count}. Fly to this view`;

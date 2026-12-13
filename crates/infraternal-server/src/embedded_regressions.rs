@@ -8,8 +8,6 @@ fn connection() -> (AgentConnection, UnixStream) {
     let (reader, writer) = socket.into_split();
     (
         AgentConnection {
-            #[cfg(feature = "remote")]
-            wire_jobs: tokio::task::JoinSet::new(),
             peer: Peer::Local { reader, writer },
             execution_uid: nix::unistd::Uid::effective().as_raw(),
             pid: None,
@@ -1974,6 +1972,7 @@ async fn greeted_links_that_die_young_escalate_the_actor_retry_delay() {
         #[cfg(feature = "mesh")]
         tokio::sync::broadcast::channel(8).0,
         tokio::sync::broadcast::channel(8).0,
+        tokio::sync::broadcast::channel(8).0,
         #[cfg(feature = "remote")]
         crate::embedded::BrowserLinks::default(),
     ));
@@ -2009,6 +2008,7 @@ async fn embedded_actor_notifies_when_the_infraternal_agent_reconnects() {
         restarts,
         inventory,
         #[cfg(feature = "mesh")]
+        tokio::sync::broadcast::channel(8).0,
         tokio::sync::broadcast::channel(8).0,
         tokio::sync::broadcast::channel(8).0,
         #[cfg(feature = "remote")]

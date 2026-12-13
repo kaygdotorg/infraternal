@@ -80,19 +80,23 @@ function anchorChanged(): void {
   }
 }
 
-/** Standard base64 of `bytes`. */
+/**
+ * Base64url without padding of `bytes`: the alphabet the server's auth API reads and writes. A save in standard base64
+ * never reached the server: the sealed anchor is 136 bytes, so its padding alone made every save invalid.
+ */
 function toBase64(bytes: Uint8Array): string {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary);
+  return btoa(binary).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
 }
 
-/** Bytes of standard base64 `text`. */
+/** Bytes of base64 `text`, url-safe or standard, padded or not: a copy kept by an earlier build is standard base64. */
 function fromBase64(text: string): Uint8Array<ArrayBuffer> {
-  return Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+  const standard = text.replace(/-/g, "+").replace(/_/g, "/");
+  return Uint8Array.from(atob(standard.padEnd(Math.ceil(standard.length / 4) * 4, "=")), (c) => c.charCodeAt(0));
 }
 
-/** Seal `anchor` for `userId`: nonce followed by AES-GCM ciphertext and tag, in base64. */
+/** Seal `anchor` for `userId`: nonce followed by AES-GCM ciphertext and tag, in base64url. */
 export async function sealAnchor(key: CryptoKey, userId: string, anchor: Uint8Array): Promise<string> {
   const nonce = crypto.getRandomValues(new Uint8Array(NONCE_BYTES));
   const sealed = new Uint8Array(

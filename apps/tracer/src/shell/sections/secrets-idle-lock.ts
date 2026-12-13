@@ -40,7 +40,7 @@ export const idleWindowMs = (preset: UnlockPreset): number => WEB_IDLE_MINUTES[p
  * The preset this module reads when nobody passes one: Careful, the shortest window, so a page that was never wired to
  * the device's preset store fails toward locking sooner.
  *
- * TODO(#830 slice P1): the per-device preset store passes its reader here once it lands; until then every tab uses this.
+ * The product passes the device's stored preset (`secrets-idle-wire.ts`); this default is for a caller that passes none.
  */
 export const unwiredPreset = (): UnlockPreset => "careful";
 
@@ -74,8 +74,11 @@ export interface TabClocks {
 /** The page's own clocks. */
 export const pageClocks: TabClocks = { wall: () => Date.now(), mono: () => performance.now() };
 
-/** Why a hold was refused; a test asserts on it, and the page does not show it (every reason reads "Secrets are locked"). */
-export type IdleLockReason = "idle" | "wall-back" | "mono-back" | "clocks-disagree";
+/**
+ * Why a hold was refused; a test asserts on it, and the page does not show it (every reason reads "Secrets are locked").
+ * `tightened` is a lock made because the preset became stricter ({@link IdleLock.lockNow}).
+ */
+export type IdleLockReason = "idle" | "wall-back" | "mono-back" | "clocks-disagree" | "tightened";
 
 /** One open hold of clock A, on both clocks (rule 1's `created_window`, `last_used` and `stored`, rule 4's pairs). */
 interface Hold {
@@ -135,6 +138,13 @@ export interface IdleLock {
    * of this module's that failed is still retried, because the source's status cannot prove its keys are gone.
    */
   closed(): void;
+  /**
+   * Locks now, whatever the clocks say: the preset became stricter, and the paper clears every hold on a tightening,
+   * unconditionally (clock rule 1). It goes through the same lock as an expiry, so a `target.lock()` that throws stays
+   * pending and is retried on its own timer and on every later read, until it returns.
+   * @throws whatever `target.lock()` throws; the retry is armed before the error leaves
+   */
+  lockNow(): void;
   /** True while a hold is open. Reads nothing; call {@link IdleLock.check} to enforce. */
   isOpen(): boolean;
   /** Drops the hold and the timer without locking. Used when the owner disposes the source, which locks on its own. */
@@ -142,7 +152,7 @@ export interface IdleLock {
 }
 
 /** Sets a real timer; browsers clamp it and may delay it, which is why it is cleanup only. */
-const pageSchedule = (ms: number, run: () => void): (() => void) => {
+export const pageSchedule = (ms: number, run: () => void): (() => void) => {
   const id = setTimeout(run, ms);
   return () => clearTimeout(id);
 };
@@ -301,6 +311,7 @@ export function createIdleLock(options: IdleLockOptions): IdleLock {
     check,
     // A failed lock stays pending through `closed`: see {@link pendingLock}.
     closed() { hold = undefined; stopTimer(); },
+    lockNow() { lock("tightened"); },
     isOpen: () => hold !== undefined,
     dispose() { hold = undefined; pendingLock = undefined; stopRetry(); stopTimer(); },
   };
@@ -333,7 +344,7 @@ export interface LockableSource {
 
 /** Where the page tells clock A about uses and returns: the Secrets app's root for uses, the document for returns. */
 export interface IdleLockPage {
-  /** Where a press or a key counts as a use of Secrets. */
+  /** Where a press, a key or entered text counts as a use of Secrets (see {@link USE_EVENTS}). */
   readonly activity: Pick<EventTarget, "addEventListener" | "removeEventListener">;
   /** The document: its `visibilitychange` back to visible checks the clocks at once. */
   readonly document: Pick<Document, "addEventListener" | "removeEventListener" | "visibilityState">;
@@ -344,24 +355,58 @@ export interface IdleLockPage {
   readonly window: Pick<EventTarget, "addEventListener" | "removeEventListener">;
 }
 
-/** The events that count as a use: a press or a key inside Secrets. Moving the pointer is not a use. */
-const USE_EVENTS = ["pointerdown", "keydown"] as const;
+/** A press or a key: the uses only a person's real input can make (`reportUses` passes on only trusted ones). */
+export const PRESS_EVENTS = ["pointerdown", "keydown"] as const;
+
+/**
+ * Text arriving without a key: what iOS dictation and a paste from the long-press menu fire (`beforeinput`, `input`,
+ * `paste`, and no `keydown` or `pointerdown`), so without them Secrets could lock while someone dictates a long note.
+ *
+ * These are weaker than a press or a key. A page script can make a trusted `input` in Chromium: `execCommand` with
+ * `insertText` and then `delete` on a focused field fires two `input` events marked trusted and leaves the field as it
+ * was. So a text event counts only within {@link TEXT_USE_BOUND_MS} of the last press or key; see {@link watchIdleLock}.
+ */
+export const TEXT_EVENTS = ["beforeinput", "input", "paste"] as const;
+
+/**
+ * Every event that can count as a use of Secrets. Moving the pointer is not one. `reportUses` in `secrets.on-demand.ts`
+ * listens for this list inside each Secrets window and passes on only the ones the browser marked as real input; this
+ * module hears them on the page's activity target.
+ */
+export const USE_EVENTS = [...PRESS_EVENTS, ...TEXT_EVENTS] as const;
+
+/**
+ * How long after the last press or key a text event still counts as a use: Careful's own window, the same bound the
+ * preset wire puts on a hung reading. Starting dictation or a long-press paste takes a tap in the field, so a person's
+ * text is covered; a script that makes trusted `input` with no real tap or key gains at most this much past the last one.
+ * Someone who dictates with no tap or key for longer than this can still be locked out mid-sentence; that is accepted,
+ * because it fails closed.
+ */
+export const TEXT_USE_BOUND_MS = idleWindowMs("careful");
 
 /**
  * The window events that mean the person may be back: a focus, and a page restored from the back-forward cache. The
  * live source locks on `pagehide` already; this check is the second guard for a page that comes back with a hold.
+ * `secrets-idle-wire.ts` reads the preset again on the same events, together with `visibilitychange` to visible.
  */
-const RETURN_EVENTS = ["focus", "pageshow"] as const;
+export const RETURN_EVENTS = ["focus", "pageshow"] as const;
 
 /**
  * Runs clock A over `source` for as long as the page lives: a source that turns `ready` opens a hold, one that turns
  * `locked` (or anything else) drops it, a press or key in `page.activity` is a use, and a return to the tab checks it.
+ * A text event in `page.activity` is a use only within {@link TEXT_USE_BOUND_MS} of the last press or key there.
  *
- * TODO(#830 slice P1): pass the preset store's reader as `preset`; without it the tab uses Careful's two minutes.
+ * The product passes the device's preset through `secrets-idle-wire.ts`; without a `preset` the tab uses Careful's two
+ * minutes. `presetChanged`, when given, subscribes to the preset changing. A change told as a tightening while Secrets are
+ * open locks them at once through {@link IdleLock.lockNow}, so a lock that throws is retried by the clock; any other change
+ * checks the clocks at once, so the cleanup timer follows the preset now rather than after an old, longer timer fires.
  * @returns the way to stop listening; it does not lock, because the source's owner locks it when disposing
  * @throws when a source that is already ready fails closed at once and its lock throws; nothing is left subscribed
  */
-export function watchIdleLock(source: LockableSource, page: IdleLockPage, options: Omit<IdleLockOptions, "target"> = {}): () => void {
+export function watchIdleLock(
+  source: LockableSource, page: IdleLockPage,
+  options: Omit<IdleLockOptions, "target"> & { readonly presetChanged?: (listener: (tightened: boolean) => void) => () => void } = {},
+): () => void {
   const clock = createIdleLock({ ...options, target: source });
   let ready = false;
   /**
@@ -376,7 +421,27 @@ export function watchIdleLock(source: LockableSource, page: IdleLockPage, option
     if (now) clock.opened();
     else clock.closed();
   };
-  const onUse = (): void => { if (ready) clock.use(); };
+  const clocks = options.clocks ?? pageClocks;
+  /**
+   * Both clocks at the last press or key, whether or not Secrets were open. Only a press or key sets it, never a text
+   * event, so a stream of script-made `input` cannot keep its own allowance alive.
+   */
+  let lastPress: { wall: number; mono: number } | undefined;
+  /**
+   * True when a text event now is within {@link TEXT_USE_BOUND_MS} of the last press or key on both clocks. A clock that
+   * went back since then fails it, so a wall clock set back cannot stretch the allowance.
+   */
+  const pressRecent = (): boolean => {
+    if (!lastPress) return false;
+    const wall = clocks.wall() - lastPress.wall;
+    const mono = clocks.mono() - lastPress.mono;
+    return wall >= 0 && mono >= 0 && wall < TEXT_USE_BOUND_MS && mono < TEXT_USE_BOUND_MS;
+  };
+  const onPress = (): void => {
+    lastPress = { wall: clocks.wall(), mono: clocks.mono() };
+    if (ready) clock.use();
+  };
+  const onText = (): void => { if (ready && pressRecent()) clock.use(); };
   const onReturn = (): void => { if (ready && page.document.visibilityState !== "hidden") clock.check(); };
   const stopSource = source.onChange(follow);
   // The first follow can open a hold that fails closed at once, and that lock can throw. The watch is then never handed
@@ -389,12 +454,24 @@ export function watchIdleLock(source: LockableSource, page: IdleLockPage, option
     clock.dispose();
     throw error;
   }
-  for (const type of USE_EVENTS) page.activity.addEventListener(type, onUse, { capture: true, passive: true });
+  // A failed lock here has armed its own retry, and the preset's announcer has no use for the error, so it stops here.
+  const onPreset = (tightened: boolean): void => {
+    if (!ready) return;
+    try {
+      if (tightened) clock.lockNow();
+      else clock.check();
+    } catch { /* the failed lock armed its retry */ }
+  };
+  const stopPreset = options.presetChanged?.(onPreset);
+  for (const type of PRESS_EVENTS) page.activity.addEventListener(type, onPress, { capture: true, passive: true });
+  for (const type of TEXT_EVENTS) page.activity.addEventListener(type, onText, { capture: true, passive: true });
   page.document.addEventListener("visibilitychange", onReturn);
   for (const type of RETURN_EVENTS) page.window.addEventListener(type, onReturn);
   return () => {
     stopSource();
-    for (const type of USE_EVENTS) page.activity.removeEventListener(type, onUse, { capture: true });
+    stopPreset?.();
+    for (const type of PRESS_EVENTS) page.activity.removeEventListener(type, onPress, { capture: true });
+    for (const type of TEXT_EVENTS) page.activity.removeEventListener(type, onText, { capture: true });
     page.document.removeEventListener("visibilitychange", onReturn);
     for (const type of RETURN_EVENTS) page.window.removeEventListener(type, onReturn);
     clock.dispose();
