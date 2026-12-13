@@ -1067,11 +1067,18 @@ fn the_link_offer_is_this_hosts_own() {
     assert_eq!(offer.name, "host-1");
 }
 
+/// The file the pending join's `WireGuard` key is saved in: the Linux mesh store's key file,
+/// or the Mac node's own key file, which moves into its state folder at install (#876).
+#[cfg(all(feature = "mesh", target_os = "linux"))]
+const JOIN_KEY_FILE: &str = "mesh-private-key";
+/// See the Linux [`JOIN_KEY_FILE`].
+#[cfg(all(feature = "mesh", target_os = "macos"))]
+const JOIN_KEY_FILE: &str = infraternal_plugin_mesh::macos_key::KEY_FILE;
+
 /// A fresh device's pending join makes its `WireGuard` key before the offer, so the record it
 /// offers names the key its mesh node will use; a re-run (after a rolled-back install) offers
-/// the same key and makes no second one (#801 L1). Linux-only here: the pending join's key
-/// writer is Linux-only on this branch; the Mac one is #876's.
-#[cfg(all(feature = "mesh", target_os = "linux"))]
+/// the same key and makes no second one (#801 L1, on a Mac too, #876).
+#[cfg(feature = "mesh")]
 #[test]
 fn a_fresh_join_offers_the_key_it_made_and_keeps_it() {
     let data = Scratch::new();
@@ -1080,10 +1087,10 @@ fn a_fresh_join_offers_the_key_it_made_and_keeps_it() {
     let offer = super::own_offer(&home, "host-1".to_owned()).unwrap();
     assert_eq!(offer.wireguard_key, Some(made));
     let mesh = home.data.join(IDENTITY_DIRECTORY).join(MESH_DIRECTORY);
-    let saved = std::fs::read(mesh.join("mesh-private-key")).unwrap();
+    let saved = std::fs::read(mesh.join(JOIN_KEY_FILE)).unwrap();
     assert_eq!(super::ensure_join_wireguard_key(&home).unwrap(), made);
     assert_eq!(
-        std::fs::read(mesh.join("mesh-private-key")).unwrap(),
+        std::fs::read(mesh.join(JOIN_KEY_FILE)).unwrap(),
         saved,
         "a re-run makes no second key"
     );
