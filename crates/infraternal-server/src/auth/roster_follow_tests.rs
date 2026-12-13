@@ -945,6 +945,10 @@ struct BusyHost {
     taken: Vec<u64>,
     /// Every `roster.sync` call it was sent.
     calls: u64,
+    /// When each call arrived, on the paused clock.
+    call_times: Vec<tokio::time::Instant>,
+    /// When the follower started ([`follow_a_busy_host`]).
+    began: Option<tokio::time::Instant>,
     /// A change whose first call is turned away at once, as the server's full queue to the
     /// host or a busy refusal does, before the host sees it.
     turn_away: Option<u64>,
@@ -1015,6 +1019,7 @@ fn busy_host(
         let now = tokio::time::Instant::now();
         let mut state = host.lock().unwrap();
         state.calls += 1;
+        state.call_times.push(now);
         state.finish_due(now);
         if state.working.is_some() {
             state.refused += 1;
@@ -1104,6 +1109,7 @@ async fn follow_a_busy_host(id_byte: u8, verify_time: Duration, trouble: Trouble
         );
     }
     let (_entry, relinked) = tokio::sync::watch::channel(uuid::Uuid::nil());
+    host.lock().unwrap().began = Some(tokio::time::Instant::now());
     let follower = tokio::spawn({
         let host = Arc::clone(&host);
         async move {
@@ -1343,4 +1349,32 @@ async fn a_change_whose_call_was_lost_is_sent_again() {
     assert_eq!(host.dropped, 1, "the revocation's call was never lost");
     assert_eq!(host.taken, [2, 3, 4, 5, 6, 7, 8], "each change taken once");
     assert_eq!(host.at, 8, "a lost revocation was never sent again");
+}
+
+/// When a cut exchange is followed, on the paused clock: at once after a cut that delivered a
+/// change, one call bound (10 s) later after a cut that delivered nothing. The first exchange
+/// delivers changes 2 to 7 (a call at 0 s with nothing to verify, then one every 9.9 s) and is
+/// cut at the minute on the slow read of change 8; the next exchange must call at 60 s, not
+/// later. Each later exchange is cut on the read at its own minute with nothing delivered and
+/// waits 10 s: calls at 130, 200 and 270 s, then no more. A count of calls or a total time
+/// cannot tell one wrong 10 s wait from none.
+#[tokio::test(start_paused = true)]
+async fn a_cut_goes_on_at_once_only_after_a_delivery() {
+    let trouble = Trouble {
+        slow_reads_from: Some(Duration::from_secs(55)),
+        ..Trouble::default()
+    };
+    let host = follow_a_busy_host(67, Duration::from_millis(9_900), trouble).await;
+    let began = host.began.unwrap();
+    let times: Vec<Duration> = host.call_times.iter().map(|time| *time - began).collect();
+    let expected: Vec<Duration> = [
+        0, 0, 9_900, 19_800, 29_700, 39_600, 49_500, 60_000, 130_000, 200_000, 270_000,
+    ]
+    .into_iter()
+    .map(Duration::from_millis)
+    .collect();
+    assert_eq!(
+        times, expected,
+        "a continuation after a delivery waited, or one after none did not"
+    );
 }
