@@ -51,3 +51,12 @@ test("with no device yet, the list says how to get one", () => {
   expect(groups[0]!.items).toEqual([]);
   expect(groups[0]!.empty).toBe("No devices yet. Set one up on atlas first.");
 });
+
+test("two devices with the same name and login say the start of their ID; a label of its own says none", () => {
+  const groups = ownDeviceGroups(services([
+    { id: A, name: "atlas", user: "ops" }, { id: B, name: "atlas", user: "ops" }, { id: P, name: "studio", user: "ops" },
+  ]), own());
+  expect(groups[0]!.items.map((item) => [item.title, item.detail])).toEqual([
+    ["ops@atlas", "Device ID 0b9f8c2e"], ["ops@atlas", "Device ID 7c1d2e3f"], ["studio", undefined],
+  ]);
+});

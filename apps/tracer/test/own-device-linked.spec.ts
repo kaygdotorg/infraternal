@@ -141,3 +141,18 @@ test("removing the chosen device brings the built-in row back, and choosing \"No
   await expect(root.locator(`[data-id="new:${device}"]`)).toBeVisible({ timeout: 30_000 });
   await expect(devices(page).locator('[data-group="embedded"]')).toHaveCount(1);
 });
+
+test("two devices with the same name and login are told apart in the chooser by the start of their ID (#901 G3)", async ({ page }) => {
+  const device = await openConsole(page, true);
+  const twin = "7c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f";
+  const both = [device, twin].map((id) => ({ id, name: DOUBLE_HOSTNAME, online: true, user: "ops", os: "Linux" }));
+  expect((await page.context().request.post("/__mock/remote-hosts", { data: { hosts: both } })).ok()).toBe(true);
+  await page.reload();
+  const root = list(page);
+  await expect(root.locator(`[data-id="new:${twin}"]`)).toBeVisible({ timeout: 30_000 });
+  await root.locator('[data-id="own-device:choose"]').click();
+  const chooser = root.getByRole("listbox", { name: "Devices", exact: true });
+  await expect(chooser.locator(`[data-id="${device}"]`)).toContainText(`Device ID ${device.slice(0, 8)}`);
+  await expect(chooser.locator(`[data-id="${twin}"]`)).toContainText("Device ID 7c1d2e3f");
+  await page.screenshot({ path: tracerEvidencePath("JSD1-WEB", "own-device-chooser-same-labels.png"), animations: "disabled" });
+});

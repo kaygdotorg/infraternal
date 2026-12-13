@@ -29,17 +29,23 @@ export const ownDeviceTarget: WindowTarget = { section: "console", kind: "own-de
 /** Row ID of "None of these". Device rows use the installation ID, which never takes this shape. */
 const NONE = "own-device:none";
 
-/** The devices the person can pick, with the Console's labels (a shared name shows the login too). */
+/**
+ * The devices the person can pick, with the Console's labels (a shared name shows the login too). Two devices can still
+ * share a label (same name, same login): each of those then says the start of its installation ID in its detail line,
+ * where IDs belong (TASTE "Machines are called by their names"), so the rows can be told apart (#901 G3).
+ */
 export function ownDeviceGroups(services: TerminalServices, own: OwnDeviceServices): ListGroup[] {
   const chosen = own.get();
-  const items: ListItem[] = consoleHosts(services)
-    .filter(({ host }) => host.id !== "embedded")
-    .map(({ host, label }) => ({
-      id: host.id,
-      title: label,
-      mark: hostIconMarkup(host.os ?? "unknown", "ui-host-mark"),
-      ...(host.id === chosen ? { trailing: "Chosen" } : {}),
-    }));
+  const listed = consoleHosts(services).filter(({ host }) => host.id !== "embedded");
+  const uses = new Map<string, number>();
+  for (const { label } of listed) uses.set(label, (uses.get(label) ?? 0) + 1);
+  const items: ListItem[] = listed.map(({ host, label }) => ({
+    id: host.id,
+    title: label,
+    mark: hostIconMarkup(host.os ?? "unknown", "ui-host-mark"),
+    ...(uses.get(label)! > 1 ? { detail: `Device ID ${host.id.slice(0, 8)}` } : {}),
+    ...(host.id === chosen ? { trailing: "Chosen" } : {}),
+  }));
   const groups: ListGroup[] = [{ id: "devices", heading: `The device on ${own.name}`, items, empty: `No devices yet. Set one up on ${own.name} first.` }];
   if (chosen) groups.push({ id: "none", items: [{ id: NONE, title: "None of these", icon: ICONS.close }] });
   return groups;
