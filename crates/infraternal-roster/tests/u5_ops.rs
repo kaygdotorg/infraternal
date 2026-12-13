@@ -8,8 +8,9 @@
 //!   saw.
 //! - **`RotateHostKey`.** Only the host approves it ([`Approver::Host`], role
 //!   byte 3), signing with the identity key its record holds in the parent
-//!   state; the new key proves itself. The old keys retire for good and the
-//!   rest of the record stays. The keeper adds a clock window and a
+//!   state; the new key proves itself. A device record named as the host
+//!   is refused: a device's key approves nothing (JD4 review P2-3). The old
+//!   keys retire for good and the rest of the record stays. The keeper adds a clock window and a
 //!   one-a-day limit that survives a restart.
 //!
 //! Each refusal here is a rule a peer enforces on its own: the forged
@@ -27,9 +28,9 @@ use infraternal_roster::object::{
 use infraternal_roster::roles::{HOST_APPROVER, ROTATE_HOST_KEY_OP, SET_HOST_TAGS_OP};
 use infraternal_roster::{
     AccountId, AdminSigner, HostKeyRotation, HostRole, LocalPersonKey, MachineKeyReplacement,
-    MachineRecord, Offer, Operation, PersonSigner, RosterError, RosterState, SetHostTags, TagId,
-    Verifier, propose, propose_as_person, propose_host_tags, propose_host_tags_as_person,
-    propose_rotation, prove_possession,
+    MachineKind, MachineRecord, Offer, Operation, PersonSigner, RosterError, RosterState,
+    SetHostTags, TagId, Verifier, propose, propose_as_person, propose_host_tags,
+    propose_host_tags_as_person, propose_rotation, prove_possession,
 };
 
 /// A plain tag: grants nothing.
@@ -683,6 +684,65 @@ fn a_removed_host_cannot_rotate() {
         w.offer(&change),
         Err(RosterError::Signature("change signed by an unknown host"))
     ));
+}
+
+/// The refusal a device record gets when it is named as a host approver.
+const DEVICE_REFUSAL: &str =
+    "only a host's own key approves its key rotation; a device's key approves nothing";
+
+/// A live device record cannot rotate its own keys as [`Approver::Host`]
+/// (JD4 review P2-3): a device's key approves no roster change. The builder
+/// refuses to make the change, a verifier refuses it when a misbehaving
+/// signer and keeper publish it anyway, and the roster stays exactly where
+/// it was. A real host's own rotation on the same roster still applies.
+#[test]
+fn a_device_key_cannot_rotate_itself_as_a_host() {
+    let mut w = World::new();
+    let (mut device, device_secret) = machine(vec![]);
+    device.kind = MachineKind::Device;
+    device.owner = w.person.account_id();
+    let change = add_machine_change(&w.fx, &w.state(), &device, &device_secret);
+    assert_eq!(w.offer(&change).unwrap(), Offer::Applied);
+    let (rotation, new) = rotation_for(&device, 1_000);
+
+    let built = propose_rotation(&w.state(), rotation.clone(), &device_secret, &new).err();
+    assert!(
+        matches!(built, Some(RosterError::Refused(text)) if text == DEVICE_REFUSAL),
+        "a device's key approved a roster change (builder): {built:?}"
+    );
+
+    let op = Operation::RotateHostKey(rotation.clone());
+    let proof = prove_possession(&w.fx.deployment, &op, &new).unwrap();
+    let change = forged(
+        &w.fx,
+        &w.state(),
+        op,
+        Approver::Host(device.installation_id),
+        Some(proof),
+        by_secret(&device_secret),
+    );
+    let before = w.state();
+    let offered = w.offer(&change);
+    assert!(
+        matches!(offered, Err(RosterError::Refused(text)) if text == DEVICE_REFUSAL),
+        "a device's key approved a roster change (verifier): {offered:?}"
+    );
+    let after = w.state();
+    assert_eq!(after.generation(), before.generation());
+    assert_eq!(after.head(), before.head());
+    let id = device.installation_id;
+    assert_eq!(after.machine(&id), Some(&device));
+    assert!(after.authorizes(&id, &device.identity_key));
+    assert!(!after.authorizes(&id, &rotation.identity_key));
+
+    // The host beside it still rotates its own keys.
+    let (host_rotation, host_new) = w.rotation(1_000);
+    let change = rotate(&w, &host_rotation, &w.secret, &host_new);
+    assert_eq!(w.offer(&change).unwrap(), Offer::Applied);
+    assert!(
+        w.state()
+            .authorizes(&w.host.installation_id, &host_rotation.identity_key)
+    );
 }
 
 /// A rotation cannot be replayed: the same change again is a no-op, and

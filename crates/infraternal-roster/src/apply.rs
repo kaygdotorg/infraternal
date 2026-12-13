@@ -5,7 +5,9 @@
 //! removing or replacing the key of a host its own account owns, or setting
 //! that host's plain tags ([`check_person_scope`], R1-N (b), owner Q2). A
 //! host's identity key approves exactly one thing: rotating its own keys
-//! ([`Operation::RotateHostKey`], U5 #801).
+//! ([`Operation::RotateHostKey`], U5 #801). Only a record of kind
+//! [`MachineKind::Host`] counts: a device's key approves no roster change at
+//! all, not even its own rotation ([`check_host_scope`], JD4 review P2-3).
 //!
 //! Role tags (U5, contract `contracts/u5-roles.md` §3): a tag change that
 //! adds, drops or swaps a role tag ([`HostRole`]) needs an admin, and one
@@ -29,7 +31,7 @@ use crate::object::{
     Approver, Delta, MachineKeyReplacement, OfflineSetupRemoval, Operation, SetupClaimOp, contexts,
     possession_context, possession_statement, verify_with,
 };
-use crate::record::{CompositeKey, MachineRecord, Retirement, Role};
+use crate::record::{CompositeKey, MachineKind, MachineRecord, Retirement, Role};
 use crate::roles::{HostRole, SetHostTags};
 use crate::state::{OfflineAdmission, PolicyState, RosterState};
 
@@ -98,6 +100,8 @@ fn check_approver_sig(
                 Approver::Person(account) => (state.person(account).map(|p| &p.key), "person"),
                 // The key the host holds in the parent state: for a
                 // rotation that is the old key, never the new one.
+                // check_host_scope already refused a record that is not a
+                // host, so a device's key never gets this far.
                 Approver::Host(id) => (state.machine(id).map(|m| &m.identity_key), "host"),
             };
             let key = key.ok_or(RosterError::Signature("change signed by an unknown key"))?;
@@ -191,8 +195,18 @@ fn check_header_and_approver<'d>(
     }
 }
 
-/// Check that a host approves only the rotation of its own keys, and that
-/// it is still live (a removed host has no key to sign with).
+/// Check that a host approves only the rotation of its own keys, that it
+/// is still live (a removed host has no key to sign with), and that the
+/// record really is a host.
+///
+/// The kind check matters because [`Approver::Host`] names a record by its
+/// installation ID, and a person's device has a record in the same table.
+/// Without it a live device could sign `RotateHostKey` of itself with its
+/// device key, changing the roster with no admin and no person involved,
+/// while the contracts promise that a device's key is never an approver
+/// (JD4 review P2-3, #801). Every path that accepts a host approval (the
+/// builder, the keeper, a verifier, the join-link checks) runs through
+/// [`check_header_and_approver`], so this one refusal covers them all.
 fn check_host_scope(
     state: &RosterState,
     op: &Operation,
@@ -208,8 +222,13 @@ fn check_host_scope(
             "a host's key approves only its own key rotation",
         ));
     }
-    if state.machine(host).is_none() {
+    let Some(record) = state.machine(host) else {
         return Err(RosterError::Signature("change signed by an unknown host"));
+    };
+    if record.kind != MachineKind::Host {
+        return Err(RosterError::Refused(
+            "only a host's own key approves its key rotation; a device's key approves nothing",
+        ));
     }
     Ok(())
 }
