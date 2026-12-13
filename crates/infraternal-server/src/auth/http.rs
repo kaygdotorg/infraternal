@@ -810,6 +810,7 @@ async fn dispatch(
             Json(json!({"error":"enrollment unavailable"})),
         )
             .into_response(),
+        Err(Error::ServerHostSilent) => server_host_silent(),
         // 409: the request exists but carries no join link; the page shows how to approve it.
         Err(Error::LinkRequired) => (
             StatusCode::CONFLICT,
@@ -829,6 +830,20 @@ async fn dispatch(
             .into_response(),
     };
     refresh_session_cookie(&state.auth, &action, &headers, response).await
+}
+
+/// The answer when the roster genesis start waits for the server's own infraternal agent (the
+/// K1 gate, #801). It stays a 503 so the owner page keeps retrying as for any outage, and its
+/// `server_host_silent` code lets the page say "The server's own device isn't answering yet"
+/// instead of an endless "Finishing server setup…".
+fn server_host_silent() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(
+            json!({"error":"the server's own device isn't answering","code":"server_host_silent"}),
+        ),
+    )
+        .into_response()
 }
 
 /// A `Prefer: wait=10` header asks a join-link read to wait up to 10 seconds for a change,
@@ -2230,5 +2245,18 @@ mod tests {
         ingress(&auth, "login-start", &headers, source, now + 60, false)
             .await
             .unwrap();
+    }
+
+    /// The K1 gate's refusal stays a 503 (the owner page keeps retrying) and carries the
+    /// `server_host_silent` code the page reads to say why setup waits (#801).
+    #[tokio::test]
+    async fn a_silent_server_host_is_a_503_with_its_own_code() {
+        let response = server_host_silent();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "server_host_silent");
     }
 }

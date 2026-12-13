@@ -335,12 +335,13 @@ impl Auth {
             return Err(Error::RemoteUnavailable);
         }
         // K1: the server host's own infraternal agent is the default Secrets host, so a genesis
-        // without it is refused here, loudly, and the setup's next attempt tries again.
+        // without it is refused here, loudly, and the setup's next attempt tries again. The
+        // refusal has its own error (still a 503) so the owner page can say what it waits for.
         if collected.roles.server_host.is_none() {
             tracing::warn!(
                 "Roster genesis waits: the server's host did not answer with its record"
             );
-            return Err(Error::RemoteUnavailable);
+            return Err(Error::ServerHostSilent);
         }
         let offer = GenesisOffer {
             deployment,

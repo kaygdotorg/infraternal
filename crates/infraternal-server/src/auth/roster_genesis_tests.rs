@@ -594,7 +594,8 @@ impl GenesisInventory for NoServerHost {
 }
 
 /// Without the server's host the start fails loudly instead of offering a genesis that leaves
-/// Secrets with no default storing host; nothing is pending afterwards.
+/// Secrets with no default storing host; nothing is pending afterwards. The refusal is the
+/// K1 gate's own error, so the owner page can say the server's own device isn't answering.
 #[tokio::test]
 async fn no_server_host_means_no_offer() {
     let mut auth = fixture().await;
@@ -604,7 +605,7 @@ async fn no_server_host_means_no_offer() {
     auth.set_genesis_inventory(Arc::new(NoServerHost));
     assert!(matches!(
         auth.roster_genesis_start(&token(ADMIN), NOW).await,
-        Err(Error::RemoteUnavailable)
+        Err(Error::ServerHostSilent)
     ));
     assert!(matches!(*auth.genesis.pending.lock().await, Slot::Empty));
 }
