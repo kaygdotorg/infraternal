@@ -8,12 +8,15 @@
 //!
 //! On the peer side, send the latest verified position as part of delivery of
 //! the next mesh configuration. The mesh coordinator retries failed deliveries.
+//! The fence is the keeper's head, not only its rotations: a configuration that
+//! names a host which just joined must reach a peer whose roster lists that host,
+//! or the peer's gate drops it and nothing adds it back (#801 L1 d, Astra P1).
 //! A peer that is behind keeps using its verified predecessor through the
 //! staged overlap, and receives the accepted position before the new key
 //! configuration. This avoids a second data-plane trust path or any grace
 //! period for a key that is known to be retired.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use infraternal_roster::{HeadTuple, InstallationId};
@@ -25,14 +28,16 @@ use crate::{
     remote_runtime::{roster_call, sync_roster_position},
 };
 
-/// Per host, remember the latest ordered rotation offered before mesh configure.
+/// Per host, remember the keeper head the host was caught up to before its last mesh
+/// configuration.
 pub(crate) struct Channel {
     /// The keeper behind the existing roster sync.
     feed: RosterFeed,
     /// The installation authorized by this channel or the local socketpair.
     host: InstallationId,
-    /// The last rotation synchronized before a mesh configuration.
-    configured_at: AtomicU64,
+    /// The keeper head this host acknowledged before its last mesh configuration, or `None`
+    /// before the first.
+    configured_at: Mutex<Option<HeadTuple>>,
 }
 
 impl Channel {
@@ -41,7 +46,7 @@ impl Channel {
         Self {
             feed,
             host: InstallationId(id.into_bytes()),
-            configured_at: AtomicU64::new(u64::MAX),
+            configured_at: Mutex::new(None),
         }
     }
 
@@ -103,26 +108,37 @@ impl Channel {
         }
     }
 
-    /// Catch up an anchored peer before delivering its first or post-rotation
-    /// mesh view. A missing keeper or an unanchored legacy peer leaves the
-    /// existing mesh behavior available.
+    /// Catch up a listed peer to the keeper's head before delivering a mesh view, whenever
+    /// the head moved since its last one: a rotation, and just as much a join or a removal.
+    ///
+    /// The view may name a host whose `AddMachine` this peer has not verified yet. Its gate
+    /// would drop that peer from the view, and roster reconciliation only ever removes, so the
+    /// new host would stay unreachable from this peer until some later view (Astra P1). Every
+    /// host in a view joined before the view was made, so the head read here lists it. With
+    /// equal heads this costs one 108-byte call. A peer that does not catch up gets no view;
+    /// the coordinator retries. A missing keeper leaves the existing mesh behavior available.
     async fn sync_before_configure(&self, actor: &EmbeddedAgent) -> Result<(), &'static str> {
-        let generation = self.feed.rotation_generation();
-        if self.configured_at.load(Ordering::Acquire) == generation {
-            return Ok(());
-        }
         let Some(head) = self.feed.head().await else {
             return Ok(());
         };
+        if *self
+            .configured_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            == Some(head)
+        {
+            return Ok(());
+        }
         let wire = actor.downgrade();
         let (_, reply) =
             sync_roster_position(&self.feed, head, None, |input| roster_call(&wire, input)).await;
-        if !reply.as_ref().is_some_and(|reply| caught_up(reply, head))
-            && self.feed.contains_host(self.host).await
-        {
+        if !reply.as_ref().is_some_and(|reply| caught_up(reply, head)) {
             return Err("Node roster is still catching up.");
         }
-        self.configured_at.store(generation, Ordering::Release);
+        *self
+            .configured_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(head);
         Ok(())
     }
 }

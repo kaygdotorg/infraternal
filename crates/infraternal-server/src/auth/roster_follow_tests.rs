@@ -104,6 +104,11 @@ struct StandIn {
 impl StandIn {
     /// A host that answers `reply(action)`.
     fn new(reply: fn(&str) -> &'static [u8]) -> Self {
+        Self::answering(move |action, _| reply(action))
+    }
+
+    /// A host that answers `answer(action, input)`.
+    fn answering(mut answer: impl FnMut(&str, &[u8]) -> &'static [u8] + Send + 'static) -> Self {
         let (socket, peer) = tokio::net::UnixStream::pair().unwrap();
         let (calls, _) = tokio::sync::mpsc::unbounded_channel();
         let (offers, seen) = tokio::sync::mpsc::unbounded_channel();
@@ -119,7 +124,7 @@ impl StandIn {
                     action.to_owned()
                 };
                 let _ = offers.send(offer);
-                reply(action)
+                answer(action, input)
             },
         ));
         Self {
@@ -429,5 +434,60 @@ async fn the_mesh_catch_up_offers_nothing_to_a_host_missing_from_the_roster() {
     assert_eq!(
         member.next("the head before its configuration").await,
         "sync:1"
+    );
+}
+
+/// A host whose roster is current with whatever head it is offered: it acknowledges that head.
+/// Each answer is leaked, a few bytes per call, because the test socket answers with static
+/// bytes.
+#[cfg(feature = "mesh")]
+fn acknowledging(action: &str, input: &[u8]) -> &'static [u8] {
+    if action != "roster.sync" {
+        return b"{}";
+    }
+    let input: Value = serde_json::from_slice(input).unwrap();
+    let reply = serde_json::json!({ "head": input["head"] }).to_string();
+    Box::leak(reply.into_bytes().into_boxed_slice())
+}
+
+/// A join moves the mesh fence, not only a rotation: after a host joins, the next
+/// configuration to an already configured peer first catches that peer up to the new head.
+/// Before, the fence was the newest rotation, so the peer received a view naming the new host
+/// before its roster listed it; its gate dropped the host and nothing added it back (Astra P1
+/// on slice d r1).
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn a_join_moves_the_mesh_fence() {
+    let (deployment, keeper) = Deployment::new(48);
+    let slot = KeeperSlot::holding(JoinKeys::new(keeper));
+    let feed = RosterFeed::over(Arc::clone(&slot));
+    deployment.join_host(slot.get().unwrap(), 7, [0x22; 32]);
+    let mut peer = StandIn::answering(acknowledging);
+    let channel = crate::roster_rotation::Channel::new(feed, uuid::Uuid::from_bytes([7; 16]));
+
+    assert_eq!(
+        channel.before_call(&peer.agent, "mesh.configure").await,
+        Ok(())
+    );
+    assert_eq!(peer.next("the head before its first view").await, "sync:1");
+    assert_eq!(
+        channel.before_call(&peer.agent, "mesh.configure").await,
+        Ok(())
+    );
+    tokio::task::yield_now().await;
+    assert!(
+        peer.seen.try_recv().is_err(),
+        "an unchanged head was offered again"
+    );
+
+    deployment.join_host(slot.get().unwrap(), 8, [0x33; 32]);
+    assert_eq!(
+        channel.before_call(&peer.agent, "mesh.configure").await,
+        Ok(())
+    );
+    assert_eq!(
+        peer.next("the head after a join, before the next view")
+            .await,
+        "sync:2"
     );
 }

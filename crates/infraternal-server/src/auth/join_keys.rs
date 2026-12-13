@@ -813,9 +813,6 @@ pub(crate) struct KeeperSlot {
     /// same host at once (see [`RosterFeed::host_turn`]). Entries whose turn nobody holds or
     /// waits for are dropped on the next lookup.
     turns: Mutex<HashMap<InstallationId, std::sync::Weak<tokio::sync::Mutex<()>>>>,
-    /// Newest rotation ordered by this process, used to fence peer configuration.
-    #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
-    rotation_generation: std::sync::atomic::AtomicU64,
 }
 
 impl KeeperSlot {
@@ -928,8 +925,7 @@ impl RosterFeed {
     ///
     /// The server offers a host the signed chain only when this holds (#801 L1 d, Astra P1).
     /// The chain names every machine, admin and key, and a host with a legacy transport
-    /// authority but no roster row must not read it. Fails closed, unlike
-    /// [`RosterFeed::contains_host`], which only tells a legacy peer apart.
+    /// authority but no roster row must not read it. Fails closed.
     pub(crate) async fn lists_live_host(&self, host: InstallationId) -> bool {
         let Some(keys) = self.slot.get() else {
             return false;
@@ -999,28 +995,6 @@ impl JoinKeys {
 
 #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
 impl RosterFeed {
-    /// The latest rotation this process ordered, or zero until the first one.
-    pub(crate) fn rotation_generation(&self) -> u64 {
-        self.slot
-            .rotation_generation
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Whether this installation is listed by the keeper, used to recognize a legacy peer.
-    pub(crate) async fn contains_host(&self, host: infraternal_roster::InstallationId) -> bool {
-        let Some(keys) = self.slot.get() else {
-            return false;
-        };
-        let keeper = keys.keeper.clone();
-        tokio::task::spawn_blocking(move || {
-            keeper
-                .lock()
-                .map_or(true, |keeper| keeper.view().machine(&host).is_some())
-        })
-        .await
-        .unwrap_or(true)
-    }
-
     /// Read the current head and eligibility together under the keeper lock.
     pub(crate) async fn rotation_window(
         &self,
@@ -1053,7 +1027,6 @@ impl RosterFeed {
         let keys = self.slot.get()?;
         let permit = keys.work.clone().try_acquire_owned().ok()?;
         let keeper = keys.keeper.clone();
-        let slot = self.slot.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let delta = Delta::from_bytes(&proposal).ok()?;
@@ -1064,9 +1037,7 @@ impl RosterFeed {
                 return None;
             }
             let mut keeper = keeper.lock().ok()?;
-            let receipt = keeper.order(&proposal, &Clock::system()).ok()?;
-            slot.rotation_generation
-                .fetch_max(receipt.generation, std::sync::atomic::Ordering::Release);
+            keeper.order(&proposal, &Clock::system()).ok()?;
             Some(keeper.head())
         })
         .await
