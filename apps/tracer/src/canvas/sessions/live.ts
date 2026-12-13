@@ -643,11 +643,11 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
    * The server's own computer once it is linked as an ordinary device (D512, #901 G3): the device the person chose for
    * it (§7.4), found by its installation ID alone. Its infraternal agent opens terminals like any other device, so it
    * takes the place of the built-in row that can't. A name never finds it: any device can call itself like the server,
-   * and a rename changes nothing (Astra G3 P1). Nothing chosen, or the chosen device not listed: there is none.
+   * and a rename changes nothing (#901 G3). Nothing chosen, or the chosen device not listed: there is none.
    *
    * Only a device the Console would list counts: a pending one (still being set up) can't open terminals yet, and the
    * Console leaves it out (`consoleHosts`), so hiding the built-in row for it would leave the server with no row at all
-   * (Astra G3 P2). The choice is kept meanwhile; the device takes over once it is active.
+   * (#901 G3). The choice is kept meanwhile; the device takes over once it is active.
    */
   const linkedOwnDevice = (): (HostEntry & { address?: string }) | undefined => {
     const chosen = options.ownDeviceChoice?.get();
@@ -670,7 +670,7 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
       // Explicit UUIDs and splits preserve affinity even when host labels are duplicated.
       const explicit = opts?.from?.hostId ?? (isCanonicalUuid(hostName) ? hostName : undefined);
       // A window that has no device (no access) opens its splits and new windows with none either, before any name is
-      // looked up: a name alone never gives it one, the server's name included (Astra G3 P2).
+      // looked up: a name alone never gives it one, the server's name included (#901 G3).
       const refused = Boolean(opts?.from && !opts.from.hostId && opts.from.noAccess);
       const embeddedTarget = hostName === "embedded" || Boolean(opts?.from && !opts.from.hostId && !opts.from.noAccess && opts.from.host === host.name);
       const matches = [...remotes.values()].filter((entry) => entry.name === hostName);

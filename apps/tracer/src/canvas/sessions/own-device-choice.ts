@@ -5,7 +5,7 @@
  * The server learns nothing: the person picks the device once, in the Console list, and this browser keeps the pick for
  * the signed-in account. It grants nothing either. The server's name, the built-in row and their splits then open
  * terminals on that device's installation ID, through the same pinned key as any other open. A device's name is never
- * used to find it: another device may carry the same name (Astra G3 P1).
+ * used to find it: another device may carry the same name (#901 G3).
  *
  * Kept in localStorage under the account's key (`ownDeviceKey`), not IndexedDB: the read is synchronous, so the first
  * paint already shows the chosen device instead of the built-in row flashing first, and the account sweep removes it

@@ -5,7 +5,7 @@
  * server's name opens a terminal on that device, by its installation ID. "None of these" takes the choice back.
  *
  * The pick grants nothing: it only chooses which device the server's name reaches, and every open still goes through
- * that device's pinned key. A name is shown to tell devices apart but never used to find one (Astra G3 P1).
+ * that device's pinned key. A name is shown to tell devices apart but never used to find one (#901 G3).
  */
 import { createGroupedList, type ListGroup, type ListItem } from "../../../../../packages/ui/src/grouped-list";
 import { hostIconMarkup } from "../../../../../packages/ui/src/host-icons";

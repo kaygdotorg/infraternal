@@ -3,7 +3,7 @@
  * The server's own computer in the sessions service, before and after the person chooses its device (D512, #901 G3,
  * server-own-device.md §7.4): before, a built-in row named like the server stands for it and can't open private
  * terminals yet; after, the chosen device is its only row, and every way of opening a terminal by the server's name
- * reaches that device by its installation ID. A device's name never makes it the server's (Astra G3 P1).
+ * reaches that device by its installation ID. A device's name never makes it the server's (#901 G3).
  */
 import { expect, test } from "bun:test";
 import type { LiveSessionsOptions } from "./live";
@@ -62,7 +62,7 @@ test("once its device is chosen, that device is the server's only row, and its n
   expect(sessions.open(OTHER)).toMatchObject({ hostId: OTHER });
 });
 
-test("a device named like the server is never taken for it: unchosen, the built-in row stays and the name reaches no device (Astra G3 P1)", () => {
+test("a device named like the server is never taken for it: unchosen, the built-in row stays and the name reaches no device", () => {
   const sessions = service();
   sessions.replaceHosts([{ id: TWIN, name: SERVER }]);
   expect(sessions.hosts().map((entry) => entry.id)).toEqual(["embedded", TWIN]);
@@ -76,7 +76,7 @@ test("a device named like the server is never taken for it: unchosen, the built-
   expect(sessions.open(TWIN)).toMatchObject({ hostId: TWIN });
 });
 
-test("renaming the chosen device changes nothing: the server's name still reaches it by ID (Astra G3 P1)", () => {
+test("renaming the chosen device changes nothing: the server's name still reaches it by ID", () => {
   const sessions = service(LINKED);
   sessions.replaceHosts([{ id: LINKED, name: SERVER }]);
   sessions.replaceHosts([{ id: LINKED, name: "renamed" }, { id: TWIN, name: SERVER }]);
@@ -85,7 +85,7 @@ test("renaming the chosen device changes nothing: the server's name still reache
   expect(sessions.open(SERVER)).toMatchObject({ host: "renamed", hostId: LINKED });
 });
 
-test("removing or retiring the chosen device drops the choice and brings the built-in row back (Astra G3 P1)", () => {
+test("removing or retiring the chosen device drops the choice and brings the built-in row back", () => {
   for (const leave of ["removed", "retired", "forgotten"] as const) {
     const sessions = service(LINKED);
     sessions.replaceHosts([{ id: LINKED, name: SERVER }, { id: OTHER, name: "studio" }]);
@@ -102,7 +102,7 @@ test("removing or retiring the chosen device drops the choice and brings the bui
   }
 });
 
-test("a chosen device still being set up leaves the built-in row; once active it takes over, and retired it is dropped (Astra G3 P2)", () => {
+test("a chosen device still being set up leaves the built-in row; once active it takes over, and retired it is dropped", () => {
   const sessions = service(LINKED);
   sessions.replaceHosts([{ id: LINKED, name: SERVER, state: "pending" }, { id: OTHER, name: "studio" }]);
   // Pending: the Console doesn't list it, so the built-in row stays and the server's name doesn't reach it.
@@ -129,7 +129,7 @@ test("only a listed device that isn't retired can be chosen; the choice can be t
   expect(sessions.hosts()[0]!.id).toBe("embedded");
 });
 
-test("a window with no device gives its splits none, by its own name or the server's (Astra G3 P2)", () => {
+test("a window with no device gives its splits none, by its own name or the server's", () => {
   const sessions = service();
   sessions.replaceHosts([{ id: LINKED, name: SERVER }, { id: OTHER, name: "studio" }]);
   for (const name of ["studio", SERVER]) {
@@ -140,7 +140,7 @@ test("a window with no device gives its splits none, by its own name or the serv
   }
 });
 
-test("a new window beside a terminal, with or without a session, stays on that terminal's device when names are shared (Astra G3 P2)", () => {
+test("a new window beside a terminal, with or without a session, stays on that terminal's device when names are shared", () => {
   const sessions = service();
   sessions.replaceHosts([{ id: LINKED, name: SERVER }, { id: TWIN, name: SERVER }]);
   const onTwin = sessions.open(TWIN);

@@ -5,7 +5,7 @@
  *
  * Before the person says which device it is, the Console lists a built-in row named like the server whose New terminal
  * is dimmed: that computer can't serve private terminals yet. A device carrying the server's name changes nothing on
- * its own: any device can call itself that (Astra G3 P1). Once the person picks it under "Choose its device", that
+ * its own: any device can call itself that (#901 G3). Once the person picks it under "Choose its device", that
  * device is the server's one row, and an open by the server's built-in row reaches it by its installation ID.
  *
  * The double plays the linked device: it lists it in `remote.host.list` under the server's name (`test-host`) with the
@@ -33,7 +33,7 @@ const list = (page: Page) => page.locator(".sh-root");
 /** The Console's device list; each device is a group tagged with its ID (`data-group`). */
 const devices = (page: Page) => page.getByRole("listbox", { name: "Devices and sessions", exact: true });
 
-test("a device named like the server is not taken for it until the person chooses it (Astra G3 P1)", async ({ page }) => {
+test("a device named like the server is not taken for it until the person chooses it", async ({ page }) => {
   const device = await openConsole(page, true);
   const root = list(page);
   await expect(root.locator(`[data-id="new:${device}"]`)).toBeVisible({ timeout: 30_000 });

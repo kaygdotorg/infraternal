@@ -39,7 +39,7 @@ const SPLIT_GLIDE = { visualDuration: 0.24 };
 /**
  * The window that opens beside `model`: a new terminal, or `session` of the same device. Either way it is opened from
  * `model`, so it keeps the device `model` was opened on (its `hostId`) and never looks the device up again by name,
- * which another device may share (Astra G3 P2). Exported for its test only.
+ * which another device may share (#901 G3). Exported for its test only.
  */
 export function besideOpen(sessions: Pick<Ctx["adapters"]["sessions"], "open">, model: WindowModel, session?: string): WindowModel {
   return sessions.open(model.host, session ? { session, from: model } : { from: model });
