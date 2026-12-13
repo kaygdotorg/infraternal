@@ -129,6 +129,33 @@ final class MacSystem: MacPlatform {
     /// Closes the sign-in window.
     func closeApprovalPage() { approvalWindow.close() }
 
+    /// Writes `script` to a new folder only this account can read, in the account's
+    /// own temporary folder, and asks Terminal to open it as a document. Terminal
+    /// runs an executable `.command` document in a new window, so no Apple Events
+    /// are sent. The script removes itself when it starts; when Terminal can't open
+    /// it, the app removes it at once.
+    func runInTerminal(_ script: String) -> Bool {
+        let files = FileManager.default
+        guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else {
+            return false
+        }
+        let folder = files.temporaryDirectory.appendingPathComponent("infraternal-join-" + UUID().uuidString)
+        let file = folder.appendingPathComponent("join.command")
+        do {
+            try files.createDirectory(at: folder, withIntermediateDirectories: false,
+                                      attributes: [.posixPermissions: 0o700])
+            try Data(script.utf8).write(to: file, options: .withoutOverwriting)
+            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+        } catch {
+            try? files.removeItem(at: folder)
+            return false
+        }
+        NSWorkspace.shared.open([file], withApplicationAt: terminal, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+            if error != nil { try? FileManager.default.removeItem(at: folder) }
+        }
+        return true
+    }
+
     /// Copies text for the person.
     func copy(_ text: String, secret: Bool) { Platform.copy(text, secret: secret) }
 

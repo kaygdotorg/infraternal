@@ -18,6 +18,9 @@ protocol MacPlatform: AnyObject {
     func openApprovalPage(_ url: URL) -> Bool
     /// Closes the approval page.
     func closeApprovalPage()
+    /// Opens a new Terminal window that runs `script`, a shell script such as
+    /// [`TerminalJoin.script`] writes. Returns whether Terminal was asked to open it.
+    func runInTerminal(_ script: String) -> Bool
     /// Copies text; `secret` asks clipboard histories not to keep it.
     func copy(_ text: String, secret: Bool)
     /// The person's login shell, as the account says.

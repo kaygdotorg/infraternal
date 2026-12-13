@@ -12,6 +12,9 @@ struct FlowCard<Content: View, Actions: View>: View {
     var message: String?
     /// The work in progress, shown directly above the actions.
     var progress: String?
+    /// A calm word about where the step went on, such as a join handed to
+    /// Terminal; shown above the actions without the warning colour.
+    var note: String?
     /// The fields or facts of the step.
     @ViewBuilder let content: Content
     /// The step's buttons, in one row.
@@ -43,6 +46,14 @@ struct FlowCard<Content: View, Actions: View>: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 16)
                         .accessibilityIdentifier("message")
+                }
+                if let note {
+                    Label(note, systemImage: "terminal")
+                        .typeRole(.label)
+                        .foregroundStyle(Ink.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 16)
+                        .accessibilityIdentifier("note")
                 }
                 if let progress {
                     HStack(spacing: 8) {

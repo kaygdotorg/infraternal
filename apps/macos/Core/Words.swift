@@ -4,6 +4,11 @@ import Foundation
 
 /// Turns the bundled command's stable codes into words for a person.
 enum Words {
+    /// The message once Terminal opened to finish a join with `server` (#876, D532).
+    static func joinInTerminal(server: String) -> String {
+        "Terminal opened with infraternal up \(server). Finish joining there; it shows the join link."
+    }
+
     /// The message above the primary button after `code` stopped a step.
     /// `detail` names a local fact; `server` is the address being used.
     static func failure(code: String, detail: String?, server: String) -> String {
@@ -22,8 +27,8 @@ enum Words {
         case "expired":
             return "The approval expired. Try again to get a new one."
         case "terminal_join":
-            return "For now, join this Mac from Terminal: run infraternal up \(server). "
-                + "The app can't show the join link yet."
+            // Shown only when Terminal could not be opened; `joinInTerminal` is the usual words.
+            return "Join this Mac from Terminal: run infraternal up \(server). It shows the join link there."
         case "unsupported":
             return "This server can't join Macs yet. Update the server, then try again."
         case "throttled":

@@ -60,7 +60,8 @@ struct SetupStep: View {
             title: "Set up this Mac",
             detail: "This Mac joins your mesh and runs terminals for \(model.server.hostName).",
             message: model.message,
-            progress: model.progress
+            progress: model.progress,
+            note: model.notice
         ) {
             VStack(alignment: .leading, spacing: 16) {
                 FlowField(

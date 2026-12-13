@@ -247,6 +247,28 @@ checks.test("a typed host name means HTTPS, and failures name the fix") {
     checks.expect(!Words.failure(code: "new-code", detail: nil, server: "").isEmpty)
     let terminal = Words.failure(code: "terminal_join", detail: nil, server: "https://b")
     checks.expect(terminal.contains("infraternal up https://b"))
+    checks.expect(Words.joinInTerminal(server: "https://b").contains("infraternal up https://b"))
+}
+
+checks.test("the Terminal join script runs the exact words and leaves nothing behind") {
+    let folder = try temporaryFolder()
+    let echo = folder.appendingPathComponent("echo words")
+    try Data("#!/bin/sh\nprintf '%s\\n' \"$@\"\n".utf8).write(to: echo)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: echo.path)
+    let marker = folder.appendingPathComponent("ran").path
+    let tricky = "https://a 'b' \"c\" $(touch \(marker)) `touch \(marker)` \\ z;|&"
+    let arguments = TerminalJoin.arguments(command: echo, server: tricky)
+    checks.equal(arguments, [echo.path, "up", tricky])
+    let own = folder.appendingPathComponent("private", isDirectory: true)
+    try FileManager.default.createDirectory(at: own, withIntermediateDirectories: false)
+    let script = own.appendingPathComponent("join.command")
+    try Data(TerminalJoin.script(arguments).utf8).write(to: script)
+    let (status, output) = try run("/bin/sh", [script.path])
+    checks.equal(status, 0)
+    checks.equal(output, "up\n\(tricky)\n")
+    checks.expect(!FileManager.default.fileExists(atPath: script.path), "the script stayed")
+    checks.expect(!FileManager.default.fileExists(atPath: own.path), "its folder stayed")
+    checks.expect(!FileManager.default.fileExists(atPath: marker), "a word ran as shell syntax")
 }
 
 checks.test("the Mac name keeps the server's characters and falls back to Mac") {
@@ -840,6 +862,48 @@ await checks.asyncTest("Local Network is confirmed by the agent's own answer") {
         "open x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork"
     ])
     checks.equal(app.granted, .localNetwork)
+}
+
+/// A command whose `join` sends the join to Terminal, as the bundled one does while
+/// the app shows no join link (#876, D532).
+let terminalJoin = """
+case "$2" in
+status) echo '\(statusLine())' ;;
+check) echo '{"event":"done","result":"reachable","server":"https://w.example"}' ;;
+join) echo '{"event":"failed","code":"terminal_join","detail":null}' ;;
+esac
+"""
+
+await checks.asyncTest("a join the command sends to Terminal opens Terminal with up and the server") {
+    let command = try FakeCommand(terminalJoin)
+    let mac = FakeMac(home: command.folder)
+    let app = model(command, mac)
+    await app.start()
+    app.serverField = "w.example"
+    await app.continueFromServer()
+    await app.setUp()
+    checks.equal(mac.terminalScripts, [
+        TerminalJoin.script([command.url.path, "up", "https://w.example"])
+    ])
+    checks.equal(app.notice, Words.joinInTerminal(server: "https://w.example"))
+    checks.equal(app.message, nil)
+    checks.equal(app.screen, .setup)
+    checks.expect(!mac.calls.contains("install-helper"), "\(mac.calls)")
+}
+
+await checks.asyncTest("when Terminal can't open, the message names the command to run") {
+    let command = try FakeCommand(terminalJoin)
+    let mac = FakeMac(home: command.folder)
+    mac.terminalOpens = false
+    let app = model(command, mac)
+    await app.start()
+    app.serverField = "w.example"
+    await app.continueFromServer()
+    await app.setUp()
+    checks.equal(mac.terminalScripts.count, 1)
+    checks.equal(app.message, Words.failure(code: "terminal_join", detail: nil, server: "https://w.example"))
+    checks.equal(app.notice, nil)
+    checks.equal(app.screen, .setup)
 }
 
 await checks.asyncTest("after a setup that finished, a quit has nothing to undo") {
