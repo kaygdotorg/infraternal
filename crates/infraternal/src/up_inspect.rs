@@ -1167,6 +1167,17 @@ pub(super) fn installed_services_except(
     recovery: &super::journal::Snapshot,
     retiring: &[PathBuf],
 ) -> io::Result<()> {
+    // A drop-in for the agent's unit alone changes how it would run, whether or not a unit
+    // file is there yet (Astra #901 r16 P1-3); one left by another install is named.
+    if let Some(path) = super::set_aside::drop_in(root)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} changes how the infraternal agent service runs, and infraternal up didn't write it, so up won't install the service. Keep that file. If it's no longer needed, move it to a folder you keep, then run infraternal up again.",
+                path.display()
+            ),
+        ));
+    }
     let mut units = BTreeSet::new();
     for relative in [
         "etc/systemd/system",

@@ -16,8 +16,9 @@
 //! 2. **The files are ours.** The agent and program folders are real folders owned by root
 //!    that no one else may change, on the pending join's filesystem. The unit's bytes are
 //!    exactly one of the units `up` has ever written ([`KNOWN_UNITS`]), no drop-in folder
-//!    for it exists, and on a real root the service manager runs exactly that file with
-//!    `up`'s one command; the enablement link points at that unit. A unit, drop-in or link
+//!    for it exists, and on a real root what the service manager would run is exactly that
+//!    unit (`effective_unit::verify`: every command, user, environment and mount setting);
+//!    the enablement link points at that unit. A unit, drop-in or link
 //!    that isn't is never moved ([`Refused::UnknownUnit`] names its path). The command link
 //!    moves only while it points at the agent's program.
 //! 3. **Nothing runs.** The process and service conflict checks the preflight runs (any
@@ -251,7 +252,10 @@ impl Folders {
 }
 
 /// The first drop-in folder under `root` that applies to the agent's unit, if any.
-fn drop_in(root: &Path) -> io::Result<Option<PathBuf>> {
+///
+/// # Errors
+/// A folder on the way can't be read.
+pub(in crate::up) fn drop_in(root: &Path) -> io::Result<Option<PathBuf>> {
     for folder in DROP_IN_FOLDERS {
         for name in DROP_INS {
             let path = root.join(folder).join(name);
@@ -265,58 +269,11 @@ fn drop_in(root: &Path) -> io::Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// On a real root, what the service manager would run for the agent's unit must be exactly
-/// the file in /etc, with no drop-in but the ones for every service (`service.d`), and one
-/// command, `up`'s. Returns the path that is not, or `None`.
-fn manager_disagrees(systemctl: &Path, published: &Path) -> io::Result<Option<PathBuf>> {
-    let output = std::process::Command::new(systemctl)
-        .args([
-            "show",
-            "--property=FragmentPath",
-            "--property=DropInPaths",
-            "--property=ExecStart",
-            SERVICE_NAME,
-        ])
-        .env_clear()
-        .env("PATH", super::super::HELPER_PATH)
-        .env("LC_ALL", "C")
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "couldn't ask the service manager about {SERVICE_NAME}"
-        )));
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let value = |property: &str| {
-        text.lines()
-            .find_map(|line| line.strip_prefix(property)?.strip_prefix('='))
-            .unwrap_or_default()
-    };
-    if Path::new(value("FragmentPath")) != published {
-        return Ok(Some(published.to_owned()));
-    }
-    for drop_in in value("DropInPaths").split_whitespace() {
-        let folder = Path::new(drop_in).parent().and_then(Path::file_name);
-        if folder != Some(std::ffi::OsStr::new("service.d")) {
-            return Ok(Some(PathBuf::from(drop_in)));
-        }
-    }
-    let command = format!(
-        "argv[]={SERVICE_BINARY} agent run --data {} ;",
-        super::super::SERVICE_DATA
-    );
-    let started = value("ExecStart");
-    if started.matches("{ path=").count() != 1 || !started.contains(&command) {
-        return Ok(Some(published.to_owned()));
-    }
-    Ok(None)
-}
-
 /// Why the agent unit `stat` in `units` (under `root`) is not one `up` wrote, as the path to
 /// name, or `None` when it is: a regular file of root's that only root may change, with one
 /// name, read through a handle with the same identity, whose bytes are exactly one of
-/// [`KNOWN_UNITS`]; no drop-in folder applies to it; and on a real root the service manager
-/// agrees ([`manager_disagrees`]).
+/// [`KNOWN_UNITS`]; no drop-in folder applies to it; and on a real root what the service
+/// manager would run is exactly that unit (`effective_unit::verify`).
 fn unit_not_ours(
     root: &Path,
     units: &Folder,
@@ -347,17 +304,23 @@ fn unit_not_ours(
     std::fs::File::from(fd)
         .take(64 * 1024 + 1)
         .read_to_end(&mut bytes)?;
-    if !KNOWN_UNITS
+    let Some((_, known)) = KNOWN_UNITS
         .iter()
-        .any(|(_, known)| bytes == known.as_bytes())
-    {
+        .find(|(_, known)| bytes == known.as_bytes())
+    else {
         return Ok(Some(published));
-    }
+    };
     if let Some(path) = drop_in(root)? {
         return Ok(Some(path));
     }
     if root == Path::new("/") {
-        return manager_disagrees(systemctl, &published);
+        // What the manager would run must be exactly that unit (Astra #901 r16 P1-3, P2-5).
+        let busctl = super::effective_unit::busctl_beside(systemctl)?;
+        let with_pre = known.contains("ExecStartPre=");
+        if let Err(disagreement) = super::effective_unit::verify(systemctl, &busctl, with_pre) {
+            eprintln!("infraternal up: {}", disagreement.text());
+            return Ok(Some(published));
+        }
     }
     Ok(None)
 }

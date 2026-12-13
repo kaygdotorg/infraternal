@@ -45,6 +45,11 @@ mod inspect;
 #[path = "up_set_aside.rs"]
 pub(super) mod set_aside;
 
+/// What the service manager would really run for the agent's unit, checked before it
+/// starts (Astra #901 r16 P1-3, P2-5).
+#[path = "up_effective_unit.rs"]
+pub(super) mod effective_unit;
+
 /// Durable ownership records permit a later privileged run to recover an interrupted install.
 #[path = "up_journal.rs"]
 mod journal;
@@ -1267,6 +1272,13 @@ impl Install {
         // Skip only the unit files that still match this transaction's journal.
         let recovery = self.journal.current_snapshot()?;
         inspect::installed_services(&self.root, self.owner, &self.systemctl, &recovery)?;
+        self.check_interruption()?;
+        // What the manager would run must be exactly the unit just published: no drop-in
+        // may change its commands, user, environment or mounts (Astra #901 r16 P1-3).
+        if self.root == Path::new("/") {
+            let busctl = effective_unit::busctl_beside(&self.systemctl)?;
+            effective_unit::verify_io(&self.systemctl, &busctl, true)?;
+        }
         self.check_interruption()?;
         if let Some(proc) = proc {
             // The retained journal lock coordinates up, but a server or SSH

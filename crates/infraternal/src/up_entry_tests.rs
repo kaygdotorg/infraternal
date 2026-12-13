@@ -1088,6 +1088,46 @@ fn a_drop_in_for_the_agent_unit_is_named_and_refused() {
     );
 }
 
+/// Astra #901 r16 P1-3: a drop-in for the agent's unit, left with no unit file beside it,
+/// would apply to the unit `up` is about to write. The preflight refuses it by its path; once
+/// it is moved to a folder the person keeps, as the refusal says, that refusal is gone.
+#[test]
+fn an_orphaned_drop_in_is_refused_before_anything_is_installed() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    for folder in [
+        "etc/systemd/system",
+        "run/systemd/system",
+        "usr/lib/systemd/system",
+    ] {
+        let drop_in = machine.0.join(folder).join("infraternal-agent.service.d");
+        folders(&drop_in);
+        fs::write(drop_in.join("override.conf"), "[Service]\nUser=nobody\n").unwrap();
+        let (listener, server) = quiet_server();
+        assert_eq!(
+            up_without_contact_at(&listener, &server),
+            Err(Failure::InstallConflict),
+            "{folder}"
+        );
+        let kept = machine.0.join("kept");
+        fs::create_dir_all(&kept).unwrap();
+        fs::rename(&drop_in, kept.join(folder.replace('/', "-"))).unwrap();
+        TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
+        assert_eq!(
+            up_without_contact_at(&listener, &server),
+            Err(Failure::Unreachable),
+            "{folder}: past the preflight to the server check"
+        );
+        TEST_SERVER_CHECK.set(None);
+        assert!(
+            kept.join(folder.replace('/', "-"))
+                .join("override.conf")
+                .exists()
+        );
+    }
+}
+
 /// Astra #901 r15 P2-6: an enablement link at the agent's name that points somewhere else is
 /// what the refusal names, by its own path, never the unit file beside it.
 #[test]
@@ -1477,6 +1517,8 @@ fn real_service_manager_rows() {
             );
             let _ = fs::remove_file("/etc/systemd/system/infraternal-agent.service");
             let _ = fs::remove_dir_all("/etc/systemd/system/infraternal-agent.service.d");
+            let _ = fs::remove_file("/etc/systemd/system/service.d/10-infraternal-row.conf");
+            let _ = fs::remove_dir("/etc/systemd/system/service.d");
             let _ = fs::remove_dir_all("/var/lib/infraternal");
             let _ = std::process::Command::new(systemctl)
                 .arg("daemon-reload")
@@ -1491,7 +1533,9 @@ fn real_service_manager_rows() {
     let wants = Path::new("/etc/systemd/system/multi-user.target.wants/infraternal-agent.service");
     let drop_in = Path::new("/etc/systemd/system/infraternal-agent.service.d");
     let base = Path::new("/var/lib/infraternal");
+    let shared = Path::new("/etc/systemd/system/service.d/10-infraternal-row.conf");
     for path in [
+        shared,
         unit,
         wants,
         drop_in,
@@ -1562,6 +1606,29 @@ fn real_service_manager_rows() {
         UnitProof::Ours,
         "systemd's own answers for up's unit pass the proof"
     );
+
+    // Row 2b (Astra #901 r16): a drop-in for every service that only sets how a stop
+    // failure ends passes; one that preloads a library into every service is refused.
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(shared.parent().unwrap())
+        .unwrap();
+    fs::write(shared, "[Service]\nTimeoutStopFailureMode=abort\n").unwrap();
+    run(&["daemon-reload"]);
+    assert_eq!(
+        agent_unit_proof(Path::new("/"), 0, systemctl).unwrap(),
+        UnitProof::Ours,
+        "a shared drop-in that changes nothing read passes"
+    );
+    fs::write(shared, "[Service]\nEnvironment=LD_PRELOAD=/opt/x.so\n").unwrap();
+    run(&["daemon-reload"]);
+    assert_eq!(
+        agent_unit_proof(Path::new("/"), 0, systemctl).unwrap(),
+        UnitProof::NotOurs(unit.to_owned())
+    );
+    fs::remove_file(shared).unwrap();
+    run(&["daemon-reload"]);
 
     // Row 3: up's own install with its service running is refused; stopped, it is set aside.
     let bin = base.join("bin");
