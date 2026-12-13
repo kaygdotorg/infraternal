@@ -22,6 +22,14 @@
 //!   random live machines, against comparing the same key with a record
 //!   already in hand. Zero signature verifications per lookup.
 //!
+//! With `--replay N` it instead replays a chain of `N` ordered adds, each
+//! with its own mesh address, on a fresh verifier from a genesis without
+//! machines, and prints one `replay` CSV row: the total replay time and the
+//! mean time per add over the first and the last 1,000 adds. A per-add check
+//! that grows with the roster shows up as a last mean well above the first
+//! (#951, Astra review P2). `--replay 16384` fills the roster to
+//! `MAX_MACHINES`.
+//!
 //! Memory is the growth of `Private_Clean + Private_Dirty` in
 //! `/proc/self/smaps_rollup` while one verified state is held, measured in a
 //! child process that only reads the genesis file and verifies it, so no
@@ -50,6 +58,11 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--memory") {
         memory_child(&args[2]);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--replay") {
+        replay(args.get(2).and_then(|n| n.parse().ok()).unwrap_or(16_384));
+        println!("BENCH_EXIT=0");
         return;
     }
     let sizes: Vec<usize> = std::env::args()
@@ -97,6 +110,55 @@ fn machine() -> (MachineRecord, infraternal_sig::SecretKey) {
         tags: Vec::new(),
     };
     (record, secret)
+}
+
+/// Replay `adds` ordered, addressed adds on a fresh verifier and print one
+/// `replay` CSV row (see the module docs). The chain is built and signed
+/// first, so only verify and apply are timed.
+fn replay(adds: usize) {
+    let deployment = DeploymentId::random().unwrap();
+    let admin = LocalAdminKey::generate(AccountId::random().unwrap()).unwrap();
+    let keeper = RoleKey::generate().unwrap();
+    let builder = GenesisBuilder::new(deployment)
+        .admin(admin.record())
+        .delegation(keeper.delegation(Role::Keeper, 1));
+    let pin = builder.pin().unwrap();
+    let genesis = builder.sign(&[&admin], &keeper).unwrap().to_bytes();
+
+    let built = Instant::now();
+    let mut builder_side = Verifier::from_genesis(&genesis, &pin).unwrap();
+    let mut chain = Vec::with_capacity(adds);
+    for _ in 0..adds {
+        let (record, secret) = machine();
+        let op = Operation::AddMachine(record);
+        let proof = prove_possession(&deployment, &op, &secret).unwrap();
+        let bytes = ordered(
+            propose(&builder_side.view(), op, &admin, Some(proof)).unwrap(),
+            &keeper,
+        );
+        builder_side.offer(&bytes).unwrap();
+        chain.push(bytes);
+    }
+    let build_s = built.elapsed().as_secs_f64();
+
+    // Readers hold no view, so apply never copies the state.
+    let mut applying = Verifier::from_genesis(&genesis, &pin).unwrap();
+    let mut samples = Vec::with_capacity(adds);
+    let started = Instant::now();
+    for change in &chain {
+        let start = Instant::now();
+        applying.offer(change).unwrap();
+        samples.push(start.elapsed().as_secs_f64() * 1e6);
+    }
+    let total_ms = started.elapsed().as_secs_f64() * 1e3;
+    let window = samples.len().min(1_000);
+    let mean = |part: &[f64]| part.iter().sum::<f64>() / part.len().max(1) as f64;
+    println!("replay,adds,build_s,replay_ms,first_1000_add_us_mean,last_1000_add_us_mean");
+    println!(
+        "replay,{adds},{build_s:.1},{total_ms:.1},{:.1},{:.1}",
+        mean(&samples[..window]),
+        mean(&samples[samples.len().saturating_sub(window)..]),
+    );
 }
 
 /// Measure one roster size and print a CSV row.
