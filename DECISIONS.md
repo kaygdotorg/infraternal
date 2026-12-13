@@ -8391,3 +8391,25 @@ access (#341 B19).
        Secrets off); how the product words the tab promise.
      - **Rejected.** A tab limited to everyday use; re-keying Secrets out
        of the tab by default.
+
+528. **The tab stays fully working with no off switch; it gets some
+     signing protection; the extension warns (owner, 2026-12-13 ~13:00
+     IST, #931; follows D527):** shown that an honest "turn tabs off"
+     needs a re-key of the whole account and a separately reviewed
+     recovery design, kayg said "yeah let's keep the wasm tab path fully
+     working and accept that a hijacked server could potentially serve a
+     page to get the passkey of the user" and "but we should build some
+     signing stuff into it so that it's at least somewhat protected". On
+     the extension finding that a tab's code differs from the signed
+     release, kayg said "agreed" to a toolbar warning with no sharing.
+     - **No off switch for now.** A person cannot turn browser tabs off
+       for their account. The risk that a hijacked server serves a page
+       that uses the person's passkey is accepted and stated plainly.
+     - **Some signing protection.** The tab's code gets protection from
+       our release signature where the browser allows it, designed and
+       strictly reviewed before it is built. It raises the bar; it does
+       not make the tab private from the server's operator (D527).
+     - **Extension mismatch.** A warning in the browser toolbar, and the
+       extension shares nothing with that tab. The tab keeps working.
+     - **Open.** How naming the hosting service looks to a person (asked
+       back by kayg).
