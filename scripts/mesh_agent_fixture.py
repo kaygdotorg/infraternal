@@ -99,9 +99,39 @@ class BinaryNode:
         self.sock.sendall(varint(0) + varint(1 + len(body)) + bytes([kind]) + body)
 
     def read(self):
-        stream = integer(self.sock)
-        body = exact(self.sock, integer(self.sock))
+        """Read one frame. On a timeout, first write what each daemon thread was waiting on into
+        its stderr log (#1002), so a node that never answers leaves more than an empty file."""
+        try:
+            stream = integer(self.sock)
+            body = exact(self.sock, integer(self.sock))
+        except TimeoutError:
+            self.write_stuck_report()
+            raise
         return stream, body[0], body[1:]
+
+    def write_stuck_report(self):
+        """Append each daemon thread's name, run state, kernel wait channel and current system
+        call to the node's stderr log (#1002). The harness is the daemon's ancestor, so it may
+        read these under Yama ptrace scope 1; nothing here stops or signals the daemon. A
+        thread that exits while it is read is skipped."""
+        lines = [f"--- stuck report (#1002): pid {self.pid}, exit status {self.child.poll()}"]
+        try:
+            tasks = sorted(Path(f"/proc/{self.pid}/task").iterdir(), key=lambda task: int(task.name))
+        except OSError as error:
+            tasks = []
+            lines.append(f"no task list: {error}")
+        for task in tasks:
+            try:
+                comm = (task / "comm").read_text().strip()
+                # The state letter follows the parenthesised name, which may hold spaces.
+                state = (task / "stat").read_text().rsplit(")", 1)[1].split()[0]
+                wchan = (task / "wchan").read_text().strip() or "-"
+                syscall = (task / "syscall").read_text().split()[0]
+            except (OSError, IndexError):
+                continue
+            lines.append(f"{task.name} {comm} state={state} wchan={wchan} syscall={syscall}")
+        self.log.write(("\n".join(lines) + "\n").encode())
+        self.log.flush()
 
     def call(self, action, value):
         """Send one authenticated action and preserve a short refusal reason for the proof log."""
