@@ -1474,6 +1474,7 @@ async fn the_keeper_refuses_a_second_genesis() {
         user: ADMIN.to_owned(),
         deployment: offer.deployment,
         keeper: Box::new(infraternal_roster::RoleKey::generate().unwrap()),
+        host_owner: account(ADMIN),
         expires: NOW + super::PENDING_LIFETIME,
     }));
     assert!(matches!(
