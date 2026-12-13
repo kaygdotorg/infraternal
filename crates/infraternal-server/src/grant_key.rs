@@ -32,8 +32,9 @@ pub(crate) struct GrantKeys(
 );
 
 /// A signed permission and what the client needs beside it.
-// A build without the mesh has no node to permit.
-#[cfg_attr(not(any(feature = "mesh", test)), allow(dead_code))]
+// A build without the mesh has no node to permit. Its tests read every field but the
+// generation, which only the mesh's permit audit reads.
+#[cfg_attr(not(feature = "mesh"), allow(dead_code))]
 pub(crate) struct Signed {
     /// The permission bytes (contracts/node-service.md §2).
     pub(crate) bytes: Vec<u8>,
