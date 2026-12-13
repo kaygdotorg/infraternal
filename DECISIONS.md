@@ -8464,3 +8464,37 @@ access (#341 B19).
        page, written plainly.
      - **Rejected.** A service worker that pins the code, and isolated web
        apps (C and F in the plan).
+
+531. **Owner answers on kept devices, Secrets removal, renames, vault
+     creates, the idle lock and the untrusted-server gaps (owner,
+     2026-12-13 ~15:40 IST; #946, #953, #965, #830, #876, #949, #976):**
+     asked the open questions with full context, kayg answered each.
+     - **Kept devices go to the removing admin** ("agreed"). When a person
+       is removed and "Also remove their devices" stays unticked, the
+       admin's approval of the removal moves those devices to that admin's
+       account. They keep working with one clear owner. Rejected: frozen
+       devices, and devices every admin can open.
+     - **Secrets on a removed device (#953)** ("yes", "yes"). Q1: a device
+       deletes its stored Secrets files when it receives the signed
+       removal, never because its record is merely missing. Q2: when a
+       device loses its Secrets role, the key it held is replaced, so its
+       old copy cannot open Secrets written afterwards. kayg asked what
+       happens when the role is given back; that answer is recorded
+       separately once checked.
+     - **Only a device's owner renames it (#965)** ("agreed"), because
+       names often carry personal details.
+     - **No server line in the apps** when an app-only account approves a
+       browser ("no need to show this text"). The product keeps no text
+       about the server outside the help page (D530).
+     - **Signed vault creates (#830) keep defaults C1 to C4** ("agreed"):
+       a create is signed by a key derived from the account with no extra
+       passkey tap; no per-person quota yet, only per-device limits; each
+       create is bound to one device. C5 is still open.
+     - **Secrets idle lock keeps (b)** ("agreed"): typed input keeps
+       Secrets unlocked only within one short window after the last real
+       tap or key, so a page faking input cannot hold it open.
+     - **Close the untrusted-server gaps now, in parallel** ("please fix
+       the gaps, parallelise please"): the macOS roster peer gate (#876)
+       at high priority ("yes please"), the server granting itself access
+       through its own leases and certificates (#949), admin re-keying
+       (#976) and tab signing (D530) each run as their own lane.
