@@ -159,6 +159,13 @@ const FOREIGN_AGENT_TEXT: &str = "This device's agent folder, /Library/Applicati
 /// by `install::manual_steps`, that move it into a root-only folder the person keeps. Each
 /// one is tested as printed, by a person who isn't root, on a real device.
 const MANUAL_STEPS_NEXT: &str = "To keep its keys and any Secrets and go on, run the commands printed above, then run this again.";
+/// What a printed system-mode `up` command adds so it reaches system mode: nothing on Linux,
+/// `--system` on a Mac, whose `up` runs in user mode by default (#876, Astra #901 r14).
+#[cfg(target_os = "linux")]
+const SYSTEM_MODE_FLAG: &str = "";
+/// [`SYSTEM_MODE_FLAG`] on a Mac.
+#[cfg(target_os = "macos")]
+const SYSTEM_MODE_FLAG: &str = " --system";
 #[cfg(any(target_os = "macos", test))]
 /// User-mode Mac refresh message shared with a Linux regression test.
 const MACOS_USER_REFRESH_MESSAGE: &str = "this Mac already runs infraternal in user mode with another build; updating its CLI, mesh helper, infraternal-desktop-helper, InfraternalCaptureHelper.app, and infraternal agent to this one.";
@@ -491,9 +498,17 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
             "This device is already in a roster.",
             "Run infraternal up --rejoin to join again.",
         ),
+        #[cfg(target_os = "linux")]
         LinkRefusal::StartOver => (
             "This device couldn't finish joining.",
             "Remove it in Devices, then run sudo infraternal up <address> --start-over.",
+        ),
+        // A system install's refusal on a Mac names `--system`: without it `up` runs in user
+        // mode, where this state does not exist (#876, Astra #901 r14).
+        #[cfg(target_os = "macos")]
+        LinkRefusal::StartOver => (
+            "This device couldn't finish joining.",
+            "Remove it in Devices, then run sudo infraternal up <address> --system --start-over.",
         ),
         LinkRefusal::ForeignAgentFolder => (FOREIGN_AGENT_TEXT, MANUAL_STEPS_NEXT),
         LinkRefusal::AgentRunning => (
@@ -504,6 +519,7 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
             "This device has an infraternal-agent.service file that infraternal up didn't write, so up won't move it.",
             MANUAL_STEPS_NEXT,
         ),
+        #[cfg(target_os = "linux")]
         LinkRefusal::AgentInstalled => (
             "This device has infraternal agent service files that up didn't install, so up won't move them.",
             MANUAL_STEPS_NEXT,
@@ -511,6 +527,11 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
         LinkRefusal::InstalledStartOver => (
             "This device already has an infraternal install.",
             "To join it again as a new device, run this again with the server's address as its join link shows it.",
+        ),
+        #[cfg(target_os = "macos")]
+        LinkRefusal::AgentInstalled => (
+            "This device has infraternal agent service files that up didn't install, so its folder wasn't set aside.",
+            "Run sudo infraternal up <address> --system --set-aside-foreign to set them aside with the folder.",
         ),
     }
 }
@@ -3038,7 +3059,7 @@ fn named_failure(failure: Failure, server: &str) -> Option<String> {
 fn named_next(failure: Failure, server: &str) -> Option<String> {
     match failure {
         Failure::Link(crate::up_link::LinkRefusal::StartOver) => Some(format!(
-            "Remove it in Devices, then run sudo infraternal up {} --start-over.",
+            "Remove it in Devices, then run sudo infraternal up {}{SYSTEM_MODE_FLAG} --start-over.",
             command_address(server)?
         )),
         #[cfg(target_os = "linux")]

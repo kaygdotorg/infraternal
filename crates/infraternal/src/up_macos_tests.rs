@@ -441,3 +441,29 @@ fn unrecorded_install_files_are_listed_only_when_there() {
         "another command was listed"
     );
 }
+
+/// Every system-mode refusal whose next step is an `up` command names `--system` on a Mac, in
+/// the generic text and with the server's address: a Mac's `up` runs in user mode unless told
+/// otherwise, and these states belong to the system install (Astra #901 r14).
+#[test]
+fn system_refusals_on_a_mac_print_a_system_mode_command() {
+    use crate::up_link::LinkRefusal;
+    for refusal in [
+        LinkRefusal::StartOver,
+        LinkRefusal::ForeignAgentFolder,
+        LinkRefusal::AgentInstalled,
+    ] {
+        let (_, next) = super::super::link_refusal_text(refusal);
+        assert!(
+            next.contains("sudo infraternal up <address> --system --"),
+            "{next}"
+        );
+        let named =
+            super::super::named_next(super::super::Failure::Link(refusal), "https://a.example/")
+                .unwrap();
+        assert!(
+            named.contains("sudo infraternal up https://a.example --system --"),
+            "{named}"
+        );
+    }
+}
