@@ -56,11 +56,22 @@ impl Deployment {
 
     /// Countersign `delta` as the keeper and apply it; the committed bytes, or `None` when the
     /// keeper's head is no longer the change's parent.
+    ///
+    /// The change is tried on a clone first. A keeper-ordered change whose parent is no longer
+    /// the head is a second child of that parent: the verifier keeps it as fork evidence and
+    /// refuses every later change, so the honest change after a stale one could never commit.
+    /// A real keeper never orders a stale change; it only refuses it, which is what keeping
+    /// the clone only on success models. Cloning is cheap, since the state is shared.
     fn commit(&mut self, mut delta: Delta) -> Option<Vec<u8>> {
         let digest = delta.digest();
         delta.keeper_sig = Some(self.keeper.sign(contexts::ORDER, &digest.0).unwrap());
         let bytes = delta.to_bytes();
-        (self.verifier.offer(&bytes).ok()? == Offer::Applied).then_some(bytes)
+        let mut next = self.verifier.clone();
+        if next.offer(&bytes).ok()? != Offer::Applied {
+            return None;
+        }
+        self.verifier = next;
+        Some(bytes)
     }
 
     /// Add another host the normal way, moving the head by one.
@@ -512,7 +523,11 @@ async fn a_stale_proposal_is_signed_again_on_the_new_head() {
     let mut run = Run::new(Deployment::new(), vec![Answer::Propose, Answer::Propose]);
     run.fixture.move_head_once = true;
     let (outcome, notes) = run.wait().await;
-    let accepted = outcome.unwrap();
+    let accepted = outcome.unwrap_or_else(|end| panic!("{end:?}, notes {notes:?}"));
+    assert!(
+        run.fixture.deployment.verifier.halted().is_none(),
+        "the stale change forked the fixture roster"
+    );
     assert_eq!(run.signatures.get(), 2);
     assert_eq!(
         accepted.roster.head(),
