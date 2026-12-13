@@ -8647,3 +8647,24 @@ access (#341 B19).
        signed in-memory bundle removes that folder.
      - **Rejected.** Keeping a separate web-file service; serving files from
        disk in the server.
+
+539. **Secrets: losing the only copy is hard, and removing the role removes
+     the files (owner, 2026-12-13, #953; extends D531, drops the "sealed
+     until restore" proposal):** asked whether Secrets files left from
+     before a device reset should be sealed until an owner restores them,
+     kayg said "i think it needs to way simpler. 1. we should make it really
+     hard for users to lose secrets. they can't ever easily remove the only
+     existing copy. 2. make removing the secrets role remove the secrets
+     from that machine. that's way simpler and needs no additional
+     planning!"
+     - **Hard to lose the only copy.** A vault lives on one device (D531's
+       C4). The product never lets a person casually remove the only copy:
+       removing the Secrets role, removing the device, or resetting the
+       device list while that device holds vaults first offers to move
+       them to another device, and refuses a plain one-click removal.
+     - **Removing the role removes the files.** When a device loses the
+       Secrets role through a signed change, it deletes its stored Secrets
+       files, as D531 already says for a removed device.
+     - **No sealing.** There is no sealed state and no restore step.
+     - **Rejected.** Sealing old files after a reset with a separate
+       restore or delete step.
