@@ -17,7 +17,9 @@
 //! - the machine-join start body ([`machine_start_body`], and
 //!   [`machine_link_start_body`] with the join link's offer) and its approval
 //!   link ([`join_approval_link`]),
-//! - the join link's relay messages ([`join_link`]).
+//! - the join link's relay messages ([`join_link`]),
+//! - the first-anchor relay's messages ([`anchor_request`]) and the scope that
+//!   answers them ([`DEVICE_APPROVE_SCOPE`]).
 //!
 //! **It never touches the network or the disk.** The caller moves the bytes:
 //! the CLI with its own HTTPS client, the app with `URLSession`. Credential
@@ -31,13 +33,28 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+/// The first-anchor relay's messages between a tab, the server and an approver (#897 FA3).
+pub mod anchor_request;
 /// The join link's HTTP messages between the host, the server and the approver (D498).
 pub mod join_link;
 /// Private-input setup keys and the unattended join request (D370, D449).
 pub mod setup_key;
 
 /// The scopes every sign-in asks for.
-pub const SCOPES: [&str; 3] = ["hosts:read", "sessions:read", "status:read"];
+///
+/// Three read scopes, plus [`DEVICE_APPROVE_SCOPE`] so a signed-in command line can approve a
+/// new browser or device without a second sign-in (owner, 2026-12-12, M5). The scope only lets
+/// the key carry an answer. What protects a first anchor today is the tab's own session, the
+/// link secret behind the tag (the server never sees it), the same-person check and the roster
+/// head check. A fresh authenticate step at approval time comes with the approvers themselves
+/// (`infraternal device approve`, the browser and the apps): adding a device always needs the
+/// person to authenticate (owner, D-M2).
+pub const SCOPES: [&str; 4] = [
+    "hosts:read",
+    "sessions:read",
+    "status:read",
+    DEVICE_APPROVE_SCOPE,
+];
 /// A key may read the browser admin window and submit a passkey approval request for a change.
 pub const ADMIN_WINDOW_SCOPE: &str = "security:admin-window";
 /// Scopes a caller may add on top of [`SCOPES`] when it asks explicitly.
@@ -45,8 +62,8 @@ pub const ADMIN_WINDOW_SCOPE: &str = "security:admin-window";
 /// `access:read` covers rule details and review.
 /// `settings:*` covers the server's update actions and `mesh:*` the publish node actions (D371,
 /// #686); `people:*` covers the People commands (#643); `keys:*` lists and revokes the caller's own
-/// API keys (#741). A passkey tap approves the exact list, and a key's person still needs the
-/// grant: a scope never gives anyone more than they hold.
+/// API keys (#741). The person authenticates to approve the exact list, and a key's person still
+/// needs the grant: a scope never gives anyone more than they hold.
 pub const ADDITIONAL_SCOPES: [&str; 15] = [
     "hosts:write",
     "access:read",
@@ -66,6 +83,15 @@ pub const ADDITIONAL_SCOPES: [&str; 15] = [
 ];
 /// Scope for requesting proxy management changes through a signed-in CLI.
 pub const CREDENTIAL_PROXY_SCOPE: &str = "secrets:proxy";
+/// Scope a key needs to approve a new browser or device: today, to answer a browser's
+/// first-anchor request (`POST /auth/anchor-answer`, #897 FA3); later also the device routes
+/// (`docs/design/u5-devices.md` D9a).
+///
+/// It is one of the default [`SCOPES`] (owner, 2026-12-12, M5), so keys signed in before it
+/// existed must sign in again to approve. Its name for people is [`DEVICE_APPROVE_LABEL`].
+pub const DEVICE_APPROVE_SCOPE: &str = "device:approve";
+/// What [`DEVICE_APPROVE_SCOPE`] is called wherever a person reads it (owner, 2026-12-12).
+pub const DEVICE_APPROVE_LABEL: &str = "Approve new browsers and devices";
 /// How long the server keeps one approval, in seconds (the server's `APPROVAL_LIFETIME`).
 pub const APPROVAL_LIFETIME_SECONDS: u64 = 10 * 60;
 /// Length of a server-made poll token or API key (43 base64url characters, 256 bits).

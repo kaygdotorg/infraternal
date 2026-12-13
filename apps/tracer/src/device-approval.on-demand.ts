@@ -1,6 +1,6 @@
 /**
- * Reviews one pending request and approves it only after a fresh passkey tap. Two kinds share this screen, the same
- * card and the same approval steps (D311, #263):
+ * Reviews one pending request and approves it only after the person authenticates afresh (D504). Two kinds share this
+ * screen, the same card and the same approval steps (D311, #263):
  * - `sign_in`: a computer asks for a CLI credential (`infraternal sign-in`);
  * - `join_machine`: a machine asks to be added to this server (`infraternal up`), shown as "Add <name> to <server>"
  *   with how it will run and the fingerprint of its key.
@@ -10,7 +10,7 @@
  * now. It is reached by its link or from the Inbox's waiting entry, which adds a way back.
  *
  * Nothing approves by itself. The person matches the code with their terminal (or ticks that they are setting the
- * device up), and taps their passkey; each machine needs its own tap. On the join screen Escape returns to the
+ * device up), and authenticates; each machine needs its own authenticate step. On the join screen Escape returns to the
  * app, and the browser's Back leaves the page; neither decides anything, so the request simply expires.
  *
  * A host is approved only through its join link (contracts/join-link.md §7, D498, #801). The link's secret proves the
@@ -37,12 +37,13 @@ import {
 } from "./auth";
 import type { ApprovalKind } from "./approval-link";
 import { JOIN_LINK_INCOMPLETE } from "./join-link";
+import { scopeLabel } from "./scope-labels";
 import { JoinEngineError, joinEngine, type JoinOperationName, type JoinRequestHandle, type JoinRoster } from "./join-engine";
 import { safeAuthMessage } from "./onboarding";
 import { loading, type Loading } from "../../../packages/ui/src/countup";
 import { createKeyValueList } from "../../../packages/ui/src/kv-list";
 import { springCheckbox } from "../../../packages/ui/src/tick";
-import { BRAND_MARK, KEY_MARK } from "./auth-marks";
+import { BRAND_MARK } from "./auth-marks";
 
 /** What was approved, kept so the success screen can be drawn again when the page resumes. */
 export type Approved =
@@ -167,12 +168,19 @@ function renderChecking(host: HTMLElement, join: boolean, only?: string): HTMLEl
   return host.querySelector<HTMLElement>(".auth-loading")!;
 }
 
-/** The parts both kinds share, from the code down to the passkey button. `facts` is what differs. */
+/** The code to match with the terminal, the top of the part both kinds share. `facts` is what differs between them. */
 const CODE_BLOCK = `<label class="auth-label" for="device-approval-code">Code</label>
       <output class="auth-input auth-mono device-approval-code" id="device-approval-code"></output>
       <p class="auth-hint">Match this code with the code in your terminal before you approve.</p>`;
+/**
+ * The bottom of the shared part: the error line, the Approve button and the status line under it.
+ *
+ * The button says "Approve" and names no method: adding a device always needs the person to authenticate (D504), and
+ * passkeys are one way to do that, not the only one. It carries no key mark either, because a key glyph is for keys
+ * only (TASTE look, "A permission never wears a key glyph"). The status line says what the press waits for.
+ */
 const ACTION_BLOCK = `<div class="auth-note"><div><p class="auth-message" id="device-approval-error" role="alert"></p></div></div>
-      <button class="auth-primary auth-login" id="device-approval-approve" type="button">${KEY_MARK}<span>Approve with passkey</span><span class="busy-count" hidden></span></button>
+      <button class="auth-primary auth-login" id="device-approval-approve" type="button"><span>Approve</span><span class="busy-count" hidden></span></button>
       <div class="auth-note"><div><p class="auth-loading" id="device-approval-status" role="status" aria-live="polite"></p></div></div>`;
 
 /** "Approve device sign-in": the computer, how long its key lasts and exactly what it may do. */
@@ -208,7 +216,7 @@ function renderReview(
   const scopes = host.querySelector<HTMLUListElement>(".device-approval-scopes")!;
   for (const scope of review.scopes) {
     const item = document.createElement("li");
-    item.textContent = scope;
+    item.textContent = scopeLabel(scope);
     scopes.append(item);
   }
   wireApproval(host, code, { kind: "sign_in" }, hooks);
@@ -243,9 +251,10 @@ function renderDeviceReview(host: HTMLElement, code: string, review: JoinApprova
 }
 
 /**
- * The approval steps, identical for both kinds: the match tick enables the button, the button asks for a fresh passkey
- * and only then approves. A passkey given for one request is never reused for the next. `leave` frees what the screen
- * holds; Escape is ignored while the passkey prompt is open because the system prompt owns that key.
+ * The approval steps, identical for both kinds: the match tick enables the button, the button asks the person to
+ * authenticate afresh (today with their passkey) and only then approves. An authenticate step given for one request is
+ * never reused for the next. `leave` frees what the screen holds; Escape is ignored while the system's authenticate
+ * prompt is open because that prompt owns the key.
  */
 function wireApproval(host: HTMLElement, code: string, approved: Approved, hooks: ApprovalHooks, dispose?: () => void, listed = false): void {
   const { kind } = approved;
@@ -282,11 +291,11 @@ function wireApproval(host: HTMLElement, code: string, approved: Approved, hooks
     button.disabled = true;
     codeMatch.disabled = true;
     error.textContent = "";
-    status.textContent = "Waiting for your passkey…";
+    status.textContent = "Waiting for you to authenticate…";
     const waiting: Loading = loading(button.querySelector<HTMLElement>(".busy-count")!, 400);
     void (async () => {
       try {
-        // The approval is its own passkey tap, bound to this code.
+        // The approval is its own authenticate step, bound to this code (D504).
         await approveDeviceApproval(code, kind, listed);
         leave();
         hooks.onApproved(approved);

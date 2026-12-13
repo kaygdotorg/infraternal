@@ -406,6 +406,39 @@ impl JoinKeys {
             .find(|(cached, _)| cached == pin)
             .map(|(_, bytes)| bytes.clone())
     }
+
+    /// What the first-anchor relay compares a browser anchor record with (#897 FA3): this
+    /// keeper's deployment and genesis digest, and the head it had at `generation`.
+    ///
+    /// Two primary-key reads under the keeper's lock ([`Keeper::head_at`]). No replay and no
+    /// write, so it answers while writes are refused too. Any failure means the relay cannot
+    /// check a record now: [`infraternal_sign_in::anchor_request::AnchorRefusal::Unavailable`].
+    pub(super) async fn anchor_heads(&self, generation: u64) -> Result<AnchorHeads> {
+        let unavailable =
+            || Error::Anchor(infraternal_sign_in::anchor_request::AnchorRefusal::Unavailable);
+        let keeper = self.keeper.clone();
+        tokio::task::spawn_blocking(move || {
+            let keeper = keeper.lock().map_err(|_| unavailable())?;
+            let genesis_digest = keeper.head_at(0).ok().flatten().ok_or_else(unavailable)?;
+            Ok(AnchorHeads {
+                deployment: keeper.head().deployment,
+                genesis_digest,
+                head_at: keeper.head_at(generation).map_err(|_| unavailable())?,
+            })
+        })
+        .await
+        .map_err(|_| unavailable())?
+    }
+}
+
+/// The keeper's side of a first-anchor record check; see [`JoinKeys::anchor_heads`].
+pub(super) struct AnchorHeads {
+    /// The keeper's deployment.
+    pub(super) deployment: infraternal_roster::DeploymentId,
+    /// The keeper's genesis digest, which is also its head at generation 0.
+    pub(super) genesis_digest: infraternal_roster::Digest,
+    /// The head at the asked generation, or `None` past the keeper's head.
+    pub(super) head_at: Option<infraternal_roster::Digest>,
 }
 
 /// Check the exact reviewed settings against the signed policy's scope.

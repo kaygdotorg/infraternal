@@ -34,7 +34,8 @@ body capped at 1 KiB before parsing. Shared types live once in
   hostile server gains nothing it can't already do (withhold or delay; the tag fails otherwise).
 - **Web never answers (D501), enforced here too.** `anchor-answer` takes no cookie session: a
   cookie-only call is `401`. A tab can start and wait, never answer.
-- **Scope.** The bearer needs scope `roster:anchor`, added to the default sign-in `SCOPES` (M5).
+- **Scope.** The bearer needs scope `device:approve` ("Approve new browsers and devices"), one
+  of the default sign-in `SCOPES` (M5, decided 2026-12-12).
 
 ### Code and lifetime
 
@@ -135,7 +136,7 @@ FA3 measures answer→wake latency at p50/p99 in a test and reports it; FA4 meas
 | start, wait | no session, or a wrong `Origin` | `401` (existing) | — |
 | start | open-entry cap | `429` | `anchor_too_many` |
 | answer | no bearer, a cookie alone, a revoked or expired key | `401` | — |
-| answer | key lacks `roster:anchor` | `403` | `anchor_scope` |
+| answer | key lacks `device:approve` | `403` | `anchor_scope` |
 | answer | code unknown, expired, or another user's (one answer for all three: no oracle) | `404` | `anchor_request_gone` |
 | answer | already answered | `409` | `anchor_answered` |
 | answer | non-zero `state_digest` (FA1 reason `state_digest_nonzero`) | `400` | `anchor_record_shape` |
@@ -170,7 +171,7 @@ capture), `wrong_origin_refused` (start and wait), `body_over_1kib_refused`,
   `crates/infraternal-sign-in/src/anchor_request.rs`, `docs/design/first-anchor-wire.md`.
 - Changed: `auth/mod.rs` (field, `mod`), `auth/http.rs` (three actions, `ingress` lists),
   `runtime.rs` (lane, `Cookie` stripped), `infraternal-roster/src/keeper.rs` (`head_at`),
-  `infraternal-sign-in/src/lib.rs` (`roster:anchor` in `SCOPES`, golden
+  `infraternal-sign-in/src/lib.rs` (`device:approve` in `SCOPES`, golden
   test).
 - **Gated on build-std** through the coordinator's runner, never on hd01:
   `cargo test -p infraternal-server --features remote anchor_request` must report **N > 0**
@@ -181,7 +182,7 @@ capture), `wrong_origin_refused` (start and wait), `body_over_1kib_refused`,
 
 ### Command
 
-`infraternal approve` (M6), with no positional argument.
+`infraternal device approve` (M6), with no positional argument.
 
 - **Prompt:** on a terminal it asks "Paste the link from the browser you're setting up:" through
   the existing `prompt_tty` (hidden echo, bounded, `Zeroizing`).
@@ -189,7 +190,7 @@ capture), `wrong_origin_refused` (start and wait), `body_over_1kib_refused`,
   `Zeroizing` buffer. `--json` reads stdin only.
 - **argv refused, before clap.** Clap repeats an unexpected argument in its error, which would
   print `s`. So `main` scans argv first and exits `2` without echoing anything when any argument
-  holds `#anchor=`, `#join=` or `k=`, or when `approve` is followed by any argument that is not
+  holds `#anchor=`, `#join=` or `k=`, or when `device approve` is followed by any argument that is not
   a known flag.
 - No environment variable. While `s` lives: `RLIMIT_CORE` 0, `PR_SET_DUMPABLE` 0 (move
   `up_link::forbid_core_dumps` to a shared module). `s`, the prompt or stdin line buffer and the
@@ -213,13 +214,17 @@ capture), `wrong_origin_refused` (start and wait), `body_over_1kib_refused`,
      reading the identity document it already writes in `publish_origin` (D478), so it is current
      after a server move. The agent passes the same `Arc<dyn CertificatePublisher>` it gives the
      renewal handler to the `roster.anchor_record` handler. Cost: one small file read per
-     `approve`, nothing at rest. Rejected: caching `RemoteIdentity.public_origin`
+     `device approve`, nothing at rest. Rejected: caching `RemoteIdentity.public_origin`
      (`remote_client.rs`) in the agent, since the plugin's `transport.server.origin` handler
      can't update an agent-held copy without a new callback.
    - "none" when there is no verified roster, the device is re-joining, or `public_origin` is
      absent (a legacy enrollment).
    - The CLI requires `origin == <origin>`, then decodes the record with the FA2 codec.
 5. `s` decodes to exactly 32 bytes (canonical, 43 characters).
+6. **Authenticate.** The person authenticates afresh, at approval time, before the answer is
+   sent. Adding a device always needs authenticate (owner, D-M2, 2026-12-12). The relay doesn't
+   check this step (FA3 has no authenticate field), so FA5 must not send an answer without it.
+   How the command line authenticates is FA5's to design and the owner's to approve.
 
 **macOS.** `host_roster` and `browser_peers` are `cfg(target_os = "linux")` today: a Mac has no
 identity key and no host roster until #876 lands. So `roster.anchor_record` is gated on
@@ -241,7 +246,7 @@ One table; each refusal has one exit code and one sentence.
 | Exit | When | Copy |
 |---|---|---|
 | `0` | server took the answer | "Sent. Check the browser: it finishes on its own." |
-| `2` | link or any stray argument in argv | "Don't put the link on the command line: your shell keeps it. Start again in the browser, then run `infraternal approve` and paste it." |
+| `2` | link or any stray argument in argv | "Don't put the link on the command line: your shell keeps it. Start again in the browser, then run `infraternal device approve` and paste it." |
 | `2` | malformed link (check 1, 5) | "That link is incomplete. Copy it again from the browser." |
 | `3` | `#join=` link | "Approving a new device from the CLI isn't built yet. Use the infraternal app." |
 | `3` | not signed in to `<origin>` (check 2) | "This link is for {origin}, which you aren't signed in to here. Run `infraternal sign-in {origin}` first." |
@@ -293,26 +298,28 @@ action, and the publisher `remote_client` already holds, handed to it), and a us
   `JoinSecret`, `host_roster` and `up_link`. FA5 cannot start before it lands; FA3 can.
 - **FA5 depends on FA3** (first-anchor §7): commits 1–4 can be written in parallel, the
   integration test needs FA3's routes.
-- **FA3 commits:** (1) `Keeper::head_at` and its tests; (2) shared types and the `roster:anchor`
+- **FA3 commits:** (1) `Keeper::head_at` and its tests; (2) shared types and the `device:approve`
   scope; (3) relay and routes, with their tests; (4) runtime lane, limits, `Cookie` strip;
   (5) the wire doc.
 - **FA5 commits:** (1) shared core-dump guard; (2) `CertificatePublisher::current_origin` and
   agent `roster.anchor_record`; (3) argv scan and link parser; (4) the command and its answer;
   (5) integration test and user page.
-- FA4 (the tab) consumes FA3; FA6 (apps) reuses `anchor-answer` with its own bearer.
+- FA4 (the tab) consumes FA3; FA6 (apps) reuses `anchor-answer` with its own bearer. Every
+  approver, whether the browser approver in FA4, the apps in FA6 or FA5's command, requires a
+  fresh authenticate step at approval time before it sends an answer (D-M2).
 
 ## Morning list
 
-- **M5 Scope.** (i) new `roster:anchor` in the default scopes, so existing keys must sign in
-  again; (ii) any live key of the same user. **Recommended: (i)**, fail-closed; it costs one
-  sign-in per CLI.
-- **M6 Command name.** `infraternal approve` (later also `#join=` links) or
-  `infraternal set-up-browser`. **Recommended: `approve`.**
+- **M5 Scope.** Decided by the owner on 2026-12-12: (i). The scope is `device:approve`, read as
+  "Approve new browsers and devices", and it is one of the default scopes, so existing keys must
+  sign in again. (The other option was (ii), any live key of the same user.)
+- **M6 Command name.** Decided by the owner on 2026-12-12: `infraternal device approve` (later
+  also `#join=` links). Commands follow `infraternal <sub-component> <sub-command>`.
 - **M7 System installs.** On a system install the agent runs as root, its `plugins.sock` sits in
   a `0700` directory and refuses any other uid at `accept()`, and a person's API key lives in
-  their own config directory. `sudo infraternal approve` is not an option: root can't read the
+  their own config directory. `sudo infraternal device approve` is not an option: root can't read the
   person's key, and storing one under root breaks D436.
-  - (i) Same-uid only: a non-root person can't use `approve` on a system-install device; they
+  - (i) Same-uid only: a non-root person can't use `device approve` on a system-install device; they
     approve from the app or from a device with a user install. Costs nothing.
   - (ii) The agent also writes the public `anchor_record` and `public_origin` to a root-owned
     `0644` file outside its private data directory (for example under `/run/infraternal/`),

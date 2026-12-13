@@ -10,6 +10,9 @@ pub(crate) use account_events::AccountSubscription;
 mod action_tap;
 /// The server's public addresses and passkey verifiers, swapped by a move (D478).
 pub(crate) mod addresses;
+/// The first-anchor relay: a tab's request, an approver's answer, and the wait between (#897 FA3).
+#[cfg(feature = "remote")]
+mod anchor_request;
 mod binding;
 #[path = "../bootstrap_authorization.rs"]
 mod bootstrap_authorization;
@@ -306,6 +309,11 @@ pub enum Error {
     /// on; the host keeps waiting for a newer answer (contracts/join-link.md §7 step 5.3).
     #[error("the roster moved on; wait for a newer answer")]
     LinkStale,
+    /// The first-anchor relay refused the call (#897 FA3). The HTTP adapter answers with the
+    /// refusal's own status and `code`. It exists in every build: without host connections the
+    /// routes answer `503 anchor_unavailable`.
+    #[error("first-anchor request refused")]
+    Anchor(infraternal_sign_in::anchor_request::AnchorRefusal),
     /// The QR unlock relay refused the call (#609).
     #[cfg(feature = "secrets")]
     #[error("unlock request refused")]
@@ -448,6 +456,9 @@ pub struct Auth {
     /// Join-link requests a person has tapped to approve, in memory only (D498).
     #[cfg(feature = "remote")]
     link_relays: Arc<Mutex<join_link::LinkRelays>>,
+    /// First-anchor requests from tabs, in memory only; a restart forgets them (#897 FA3).
+    #[cfg(feature = "remote")]
+    anchor_relays: Arc<anchor_request::AnchorRelays>,
     /// Requests from action adapters share the device approval ceremonies.
     #[cfg(feature = "remote")]
     action_approvals: people_command::PeopleCommands,
@@ -750,6 +761,8 @@ impl Auth {
             approval_ceremonies: Arc::default(),
             #[cfg(feature = "remote")]
             link_relays: Arc::default(),
+            #[cfg(feature = "remote")]
+            anchor_relays: Arc::default(),
             #[cfg(feature = "remote")]
             action_approvals: people_command::PeopleCommands::default(),
             join_approval_changes: Arc::default(),

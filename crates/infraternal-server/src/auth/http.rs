@@ -125,9 +125,19 @@ fn router_with_state(state: HttpState) -> Router {
             axum::routing::get(move_probe),
         )
         .with_state(state.auth.clone());
+    // The first-anchor routes read at most 1 KiB, refused before any parsing (#897 FA3). Their
+    // static paths take priority over `{action}`, so no larger body reaches them.
+    let anchor = Router::new()
+        .route("/auth/anchor-start", post(anchor_dispatch))
+        .route("/auth/anchor-answer", post(anchor_dispatch))
+        .route("/auth/anchor-wait", post(anchor_dispatch))
+        .layer(DefaultBodyLimit::max(
+            infraternal_sign_in::anchor_request::MAX_BODY_BYTES,
+        ));
     Router::new()
         .route("/auth/{action}", post(dispatch))
         .layer(DefaultBodyLimit::max(32 * 1024))
+        .merge(anchor)
         .layer(axum::middleware::map_response(no_store))
         .with_state(state)
         .merge(profiles)
@@ -685,16 +695,75 @@ async fn dispatch(
     session: Option<Extension<AdmittedBrowserSession>>,
     Json(value): Json<Value>,
 ) -> Response {
+    // The first-anchor actions are served only through their exact paths
+    // ([`anchor_dispatch`]). Those carry the 1 KiB cap, and the runtime matches them byte for
+    // byte to pick their lanes: `anchor-answer` gets the anchor lane and loses its `Cookie`,
+    // while `anchor-start` and `anchor-wait` get the signed-in session lane. A percent-encoded
+    // spelling such as `/auth/anchor%2Danswer` misses all of that, yet `Path` decodes it back
+    // to the same action here. So this route refuses them like any unknown action (#897 FA3
+    // review).
+    if action.starts_with("anchor-") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid request"})),
+        )
+            .into_response();
+    }
+    respond(&state, &action, &headers, source, session.is_some(), value).await
+}
+
+/// Run one first-anchor request (`anchor-start`, `anchor-answer`, `anchor-wait`, #897 FA3).
+///
+/// The router caps these bodies at 1 KiB. A larger body, a body that is not JSON, or a
+/// content type other than JSON is `400` here, before any field is read (plan §Refusals).
+/// Everything after that is the same path as [`dispatch`].
+async fn anchor_dispatch(
+    State(state): State<HttpState>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    source: Option<Extension<crate::runtime::ClientAddress>>,
+    session: Option<Extension<AdmittedBrowserSession>>,
+    body: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
+) -> Response {
+    let json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
+    let value = body
+        .ok()
+        .filter(|_| json)
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let (Some(value), Some(action)) = (value, uri.path().strip_prefix("/auth/")) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid request"})),
+        )
+            .into_response();
+    };
+    respond(&state, action, &headers, source, session.is_some(), value).await
+}
+
+/// The shared body of [`dispatch`] and [`anchor_dispatch`]: run the action, map its error to a
+/// response, and refresh the session cookie.
+async fn respond(
+    state: &HttpState,
+    action: &str,
+    headers: &HeaderMap,
+    source: Option<Extension<crate::runtime::ClientAddress>>,
+    session_admitted: bool,
+    value: Value,
+) -> Response {
     // The runtime's source admission always attaches the trusted address in
     // production (it refuses /auth/ requests without one). A router mounted
     // without it accounts every caller to one shared source.
     let source = source.map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |Extension(address)| {
         address.0
     });
-    let result = execute(&state, &action, &headers, source, session.is_some(), value).await;
+    let result = execute(state, action, headers, source, session_admitted, value).await;
     if result.is_err()
         && matches!(
-            action.as_str(),
+            action,
             "people-invite"
                 | "people-invite-rotate"
                 | "people-invite-cancel"
@@ -710,7 +779,7 @@ async fn dispatch(
     {
         // Only these fixed action names are logged. Request data stays private.
         tracing::info!(
-            auth_action = action.as_str(),
+            auth_action = action,
             outcome = "refused",
             "Account action refused"
         );
@@ -719,6 +788,7 @@ async fn dispatch(
         Ok(response) => response,
         #[cfg(feature = "secrets")]
         Err(Error::SecretsUnlock(error)) => secrets_unlock::refusal(&error),
+        Err(Error::Anchor(refusal)) => anchor_refusal(refusal),
         Err(Error::Throttled) => (
             StatusCode::TOO_MANY_REQUESTS,
             [(header::RETRY_AFTER, "60")],
@@ -780,7 +850,7 @@ async fn dispatch(
             .into_response(),
         Err(Error::Conflict) => {
             let mut body = json!({"error":"username already exists"});
-            if matches!(action.as_str(), "people-invite" | "people-command-approve") {
+            if matches!(action, "people-invite" | "people-command-approve") {
                 body["code"] = json!("people_username_taken");
             }
             (StatusCode::CONFLICT, Json(body)).into_response()
@@ -829,7 +899,7 @@ async fn dispatch(
         )
             .into_response(),
     };
-    refresh_session_cookie(&state.auth, &action, &headers, response).await
+    refresh_session_cookie(&state.auth, action, headers, response).await
 }
 
 /// The answer when the roster genesis start waits for the server's own infraternal agent (the
@@ -846,8 +916,20 @@ fn server_host_silent() -> Response {
         .into_response()
 }
 
-/// A `Prefer: wait=10` header asks a join-link read to wait up to 10 seconds for a change,
-/// as `device-redeem` does. Nothing else is honoured.
+/// The HTTP answer for a first-anchor refusal: its own status and `{"code": "anchor_..."}`.
+/// Too many open requests also says when to try again, like every other `429` here.
+fn anchor_refusal(refusal: infraternal_sign_in::anchor_request::AnchorRefusal) -> Response {
+    use infraternal_sign_in::anchor_request::{AnchorRefusal, AnchorRefusalBody};
+    let status = StatusCode::from_u16(refusal.status()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+    let body = Json(AnchorRefusalBody { code: refusal });
+    if refusal == AnchorRefusal::TooMany {
+        return (status, [(header::RETRY_AFTER, "60")], body).into_response();
+    }
+    (status, body).into_response()
+}
+
+/// A `Prefer: wait=10` header asks a join-link read or a first-anchor wait to hold up to
+/// 10 seconds for a change, as `device-redeem` does. Nothing else is honoured.
 #[cfg(feature = "remote")]
 fn wait_preference(headers: &HeaderMap) -> Option<std::time::Duration> {
     headers
@@ -1226,6 +1308,37 @@ async fn execute(
                 .unlock
                 .wait(auth, cookie(headers)?, &b.request_id)
                 .await?
+        }
+        // The first-anchor relay (#897 FA3). The tab starts and waits with its session; an
+        // approver answers with its bearer key alone, never a cookie (D501).
+        #[cfg(feature = "remote")]
+        "anchor-start" => {
+            let _: infraternal_sign_in::anchor_request::AnchorStartRequest = body(value)?;
+            serde_json::to_value(auth.anchor_start(cookie(headers)?, now).await?)?
+        }
+        #[cfg(feature = "remote")]
+        "anchor-answer" => {
+            let bearer = command_bearer(headers)?;
+            let b: infraternal_sign_in::anchor_request::AnchorAnswerRequest = body(value)?;
+            auth.anchor_answer(bearer, &b).await?;
+            serde_json::to_value(infraternal_sign_in::anchor_request::AnchorAnswerResponse {
+                ok: true,
+            })?
+        }
+        #[cfg(feature = "remote")]
+        "anchor-wait" => {
+            let b: infraternal_sign_in::anchor_request::AnchorWaitRequest = body(value)?;
+            serde_json::to_value(
+                auth.anchor_wait(cookie(headers)?, &b.code, wait_preference(headers))
+                    .await?,
+            )?
+        }
+        // Without host connections there is no roster keeper to check a record against.
+        #[cfg(not(feature = "remote"))]
+        "anchor-start" | "anchor-answer" | "anchor-wait" => {
+            return Err(Error::Anchor(
+                infraternal_sign_in::anchor_request::AnchorRefusal::Unavailable,
+            ));
         }
         "people-invite" => {
             let b: PeopleInvite = body(value)?;
@@ -2073,6 +2186,8 @@ async fn ingress(
                 | "link-wait"
                 | "link-checkpoint"
                 | "link-subject"
+                // An approver's bearer call: the command line sends no browser `Origin`.
+                | "anchor-answer"
                 | "people-command-start"
                 | "people-command-result"
                 | "proxy-grant-start"
@@ -2111,6 +2226,8 @@ async fn ingress(
             | "link-wait"
             | "link-checkpoint"
             | "link-subject"
+            // Charged to its own runtime source lane before the body is read (#897 FA3).
+            | "anchor-answer"
     ) {
         return Ok(());
     }

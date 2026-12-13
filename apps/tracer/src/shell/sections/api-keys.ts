@@ -9,6 +9,7 @@ import { lineIcon } from "../../canvas/views/icons";
 import { el } from "../../canvas/dom";
 import type { MountedView, ViewContext, WindowRegistry, WindowTarget } from "../registry";
 import { suffixRoute } from "../route";
+import { scopeLabel } from "../../scope-labels";
 import { sectionHeading } from "./section-heading";
 
 /** Key metadata returned to the person who approved it. The ID is a one-way handle. */
@@ -181,7 +182,7 @@ const REVOKE_EFFECT = "Apps using this key lose access.";
 function keyFacts(key: ApiKey): KeyValueRow[] {
   return [
     { key: "Key ID", value: key.id, copy: key.id },
-    { key: "Scopes", value: key.scopes.join(", ") },
+    { key: "Scopes", value: key.scopes.map(scopeLabel).join(", ") },
     { key: "Expires", value: expiry(key) },
   ];
 }
@@ -359,7 +360,7 @@ export function mountKeyGroup(context: ViewContext, root: HTMLElement): { dispos
     name.append(el("span", "sh-key-name", key.device));
     if (shared) name.append(el("span", "sh-key-id-tag", key.id));
     const scopes = el("span", "sh-key-scopes");
-    for (const scope of key.scopes) scopes.append(el("span", "sh-scope-pill", scope));
+    for (const scope of key.scopes) scopes.append(el("span", "sh-scope-pill", scopeLabel(scope)));
     const meta = el("span", "sh-key-meta");
     const mark = el("span", "sh-rule-chevron");
     mark.setAttribute("aria-hidden", "true");
