@@ -72,6 +72,40 @@ impl MachineLock {
     /// # Errors
     /// Refuses unsafe filesystem ownership or an unavailable lock.
     pub fn acquire() -> io::Result<Self> {
+        let file = Self::lock_file()?;
+        // Keep this inode across runs. Unlinking a live lock would let another
+        // helper open a second inode and enter while the first still owns it.
+        file.lock()?;
+        Ok(Self { _file: file })
+    }
+
+    /// Like [`Self::acquire`], but refuses at once when another helper holds the lock, instead
+    /// of waiting for it. A join settle's recovery uses it (#876, #801 L1): a lock someone
+    /// holds means an install or uninstall is running right now, and recovery must change
+    /// nothing under it.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::WouldBlock`] while another helper holds the lock, or what
+    /// [`Self::acquire`] refuses.
+    pub fn try_acquire() -> io::Result<Self> {
+        let file = Self::lock_file()?;
+        file.try_lock()?;
+        Ok(Self { _file: file })
+    }
+
+    /// Stop the fixed launchd job, under either name, without naming its binary. A join
+    /// settle's recovery (#876, #801 L1) stops the job an interrupted install left loaded, and
+    /// that install's binary may be the half-published thing it is recovering from, so the
+    /// stop must not depend on it the way [`Self::set_service`] does.
+    ///
+    /// # Errors
+    /// A failed launchd operation.
+    pub fn stop_service(&self) -> io::Result<()> {
+        stop()
+    }
+
+    /// Open the lifecycle lock file, checking every folder on the way, without locking it.
+    fn lock_file() -> io::Result<File> {
         require_root()?;
         let directory = Path::new(LIFECYCLE_DIRECTORY);
         let parent = directory.parent().ok_or(io::ErrorKind::InvalidInput)?;
@@ -93,10 +127,7 @@ impl MachineLock {
             .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
             .open(directory.join("lock"))?;
         require_owned_plist(&file.metadata()?)?;
-        // Keep this inode across runs. Unlinking a live lock would let another
-        // helper open a second inode and enter while the first still owns it.
-        file.lock()?;
-        Ok(Self { _file: file })
+        Ok(file)
     }
 
     /// Publish or stop the fixed launchd service while holding the lifecycle lock.
@@ -840,6 +871,16 @@ fn service_paths(executable: &Path) -> (&'static str, &'static str) {
 /// on a real M1, which stretched pacing, deadlines and keepalives. `Interactive` measured 10.5 ms.
 fn render_plist(executable: &Path) -> io::Result<String> {
     render_plist_for(LABEL, executable)
+}
+
+/// Whether `contents` is exactly the property list an install of this build writes for the
+/// machine binary. A join settle's recovery proves with it that a plist an interrupted
+/// install left is its own before it removes it (#876, #801 L1); anything else is kept.
+///
+/// # Errors
+/// The property list cannot be rendered.
+pub fn is_machine_plist(contents: &[u8]) -> io::Result<bool> {
+    Ok(render_plist(Path::new(MACHINE_BINARY))?.as_bytes() == contents)
 }
 
 /// [`render_plist`] under `label`, so a root-mode install of an older build can be recognised.
