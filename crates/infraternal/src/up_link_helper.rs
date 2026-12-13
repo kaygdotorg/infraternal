@@ -1640,6 +1640,12 @@ pub(crate) use join_dir::FileId;
 pub(super) use recover_settle::{InstallState, Recovered, foreign_agent_folder, recover};
 #[cfg(target_os = "linux")]
 pub(crate) use recover_settle::{MarkerProof, proven_settle_marker};
+/// The journal a Mac's link-mode install keeps beside the settle marker, so a crash part-way
+/// through leaves a record of exactly what to remove (#876, #801 L1). Plain POSIX: its tests
+/// also run on Linux.
+#[cfg(test)]
+#[path = "up_macos_journal.rs"]
+pub(crate) mod mac_install;
 
 /// The settle, the key holder and recovery, each on a private scratch root.
 #[cfg(test)]
