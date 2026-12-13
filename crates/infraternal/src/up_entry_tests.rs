@@ -627,6 +627,142 @@ fn an_orphaned_agent_folder_is_retired_by_start_over() {
     assert!(!join.join("settling").exists());
 }
 
+/// Give the machine at `root` a committed install whose enrollment names `host`, and return
+/// the offer of the identity that joined: a settle moved it from the pending join into the
+/// agent's folder, and the marker stays, as when the commit went through and the settle's
+/// finish did not (#801 L1). A `retired-1` folder an earlier `--start-over` set aside is
+/// in the pending join too.
+fn committed_with_leftover_join(
+    root: &Path,
+    host: uuid::Uuid,
+) -> infraternal_roster::join_link::HostOffer {
+    let owner = nix::unistd::geteuid().as_raw();
+    super::install::uninstall::tests::installed(root, owner, host);
+    let join = root.join("var/lib/infraternal/join");
+    let holder = crate::up_link_helper::fresh_holder(&join, "build-01".to_owned(), false).unwrap();
+    let offer = holder.offer().clone();
+    drop(holder);
+    crate::up_link_helper::write_marker(&join, &crate::up_link_helper::settle_digest(&offer));
+    fs::rename(
+        join.join("node-identity"),
+        root.join("var/lib/infraternal/agent/node-identity"),
+    )
+    .unwrap();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(join.join("retired-1/agent"))
+        .unwrap();
+    offer
+}
+
+/// `--start-over` on a device with a finished install is its own refusal, whose next step
+/// is the uninstall and a fresh `up` with the server's address, word for word (#801 L1; the
+/// owner's text, orch 2026-12-14). Nothing is changed, and the person typed it at the real
+/// command line.
+#[test]
+fn start_over_on_an_installed_device_names_the_uninstall() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    let host = uuid::Uuid::new_v4();
+    super::install::uninstall::tests::installed(&machine.0, nix::unistd::geteuid().as_raw(), host);
+    let (listener, server) = quiet_server();
+    assert_eq!(
+        up_with_flags(&listener, &server, starting_over()),
+        Err(Failure::Link(
+            crate::up_link::LinkRefusal::InstalledStartOver
+        ))
+    );
+    let printed = up_cli(&machine, &listener, &["up", &server, "--start-over"]);
+    // The reason, then the next step with the address filled in. Long lines may wrap.
+    let words = printed.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains("This device already has an infraternal install."),
+        "{printed}"
+    );
+    assert!(
+        words.contains(&format!(
+            "To join it again as a new device, run sudo infraternal uninstall --system, then sudo infraternal up {server}."
+        )),
+        "{printed}"
+    );
+    assert!(!printed.contains("--rejoin"), "{printed}");
+    let agent = machine.0.join("var/lib/infraternal/agent");
+    assert_eq!(
+        crate::remote::local_enrolled_host(&agent, nix::unistd::geteuid().as_raw()).unwrap(),
+        host
+    );
+    assert!(!machine.0.join("var/lib/infraternal/join").exists());
+}
+
+/// The way out that refusal names, end to end (#801 L1): `uninstall --system` on a committed
+/// install with a leftover pending join (a settle marker beside the install, and a folder an
+/// earlier `up` set aside), then a fresh `up`. The uninstall takes the pending join with the
+/// install and keeps only the set-aside folder, so `up` finds nothing to recover and goes past
+/// its preflight to the server; the new offer has a new installation ID, a new identity key
+/// and a new `WireGuard` key.
+#[test]
+fn uninstall_then_up_joins_again_as_a_new_device() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    let owner = nix::unistd::geteuid().as_raw();
+    let host = uuid::Uuid::new_v4();
+    let old = committed_with_leftover_join(&machine.0, host);
+    let join = machine.0.join("var/lib/infraternal/join");
+    let left = super::install::uninstall::tests::uninstall_system(&machine.0, owner, host).unwrap();
+    assert!(!machine.0.join("var/lib/infraternal/agent").exists());
+    assert!(!join.join("settling").exists());
+    assert!(
+        join.join("retired-1/agent").is_dir(),
+        "a set-aside folder is kept"
+    );
+    assert_eq!(
+        fs::read_dir(&join).unwrap().count(),
+        1,
+        "only the set-aside folder stays"
+    );
+    assert!(
+        left.iter().any(|line| line
+            == &format!(
+                "Left {} because it keeps folders an earlier up set aside.",
+                join.display()
+            )),
+        "{left:?}"
+    );
+    // The fresh `up`: no recovery, no start-over, past the preflight to the server.
+    let (listener, server) = quiet_server();
+    TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
+    assert_eq!(
+        up_without_contact_at(&listener, &server),
+        Err(Failure::Unreachable)
+    );
+    let lock = crate::up_link_helper::lock_join(&machine.0).unwrap();
+    let (recovered, install) =
+        super::link_flow::recover_settle(&Machine::this(), false, &lock).unwrap();
+    assert_eq!(recovered, crate::up_link_helper::Recovered::Nothing);
+    assert_eq!(install, crate::up_link_helper::InstallState::Absent);
+    let fresh = crate::up_link_helper::fresh_holder_locked(
+        &join,
+        "build-01".to_owned(),
+        false,
+        &lock,
+        recovered,
+    )
+    .unwrap();
+    let new = fresh.offer();
+    assert_ne!(new.installation_id.0, old.installation_id.0);
+    assert_ne!(new.installation_id.0, *host.as_bytes());
+    assert!(new.identity_key != old.identity_key);
+    #[cfg(feature = "plugin-mesh")]
+    {
+        assert!(new.wireguard_key.is_some());
+        assert_ne!(new.wireguard_key, old.wireguard_key);
+    }
+    assert!(join.join("retired-1/agent").is_dir());
+}
+
 /// Run the commands `up` prints for an install it didn't make under `root` (D545), exactly as
 /// printed but without `sudo` (this test's account owns the scratch root) and with the
 /// substitute service manager in place of `systemctl`. Each must succeed.

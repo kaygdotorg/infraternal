@@ -858,6 +858,42 @@ pub(super) fn start_over(join: &Path) -> io::Result<()> {
     remove_join_folder(join)
 }
 
+/// `uninstall --system` of a committed install: remove the pending join `join` the way
+/// recovery does beside a committed install ([`recover`]), so the fresh `up` that follows
+/// starts a new join with no settle to recover (#801 L1). A marker can be left there when an
+/// install committed and its [`Settle::finish`] did not run; without this, the next `up`
+/// would read it as a join whose keys are gone. Retired agent folders ([`RETIRED_PREFIX`])
+/// are kept, as everywhere else. Nothing is done when there is no pending join.
+///
+/// The caller holds the pending join's lock ([`lock_join`]).
+///
+/// # Errors
+/// The folder is not a private folder of this account's, or a filesystem error.
+pub(crate) fn clear_pending_join(join: &Path) -> io::Result<Cleared> {
+    if std::fs::symlink_metadata(join).is_err() {
+        return Ok(Cleared::Nothing);
+    }
+    open_join_folder(join)?;
+    remove_join_folder(join)?;
+    Ok(if std::fs::symlink_metadata(join).is_ok() {
+        Cleared::KeptRetired
+    } else {
+        Cleared::Removed
+    })
+}
+
+/// What [`clear_pending_join`] left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cleared {
+    /// There was no pending join.
+    Nothing,
+    /// The pending join is gone.
+    Removed,
+    /// The pending join stays, holding only folders set aside earlier, which are never
+    /// deleted.
+    KeptRetired,
+}
+
 /// The name a retired agent folder gets in the pending join, followed by its number
 /// (`up::install::set_aside`, Astra #901 r12 P2-5, r14).
 pub(super) const RETIRED_PREFIX: &str = "retired-";

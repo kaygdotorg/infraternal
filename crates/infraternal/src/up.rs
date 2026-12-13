@@ -513,6 +513,10 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
             "This device has infraternal agent service files that up didn't install, so up won't move them.",
             MANUAL_STEPS_NEXT,
         ),
+        LinkRefusal::InstalledStartOver => (
+            "This device already has an infraternal install.",
+            "To join it again as a new device, run sudo infraternal uninstall --system, then sudo infraternal up <address>.",
+        ),
     }
 }
 
@@ -2766,13 +2770,17 @@ fn named_failure(failure: Failure, server: &str) -> Option<String> {
 }
 
 /// The next step for `failure` with the server's real address in the command, when the step
-/// is a command that needs it: starting over takes the address (Astra #901 r7). `None` keeps
-/// the generic step, which names `<address>`.
+/// is a command that needs it: starting over takes the address (Astra #901 r7), and so does
+/// the fresh `up` after an uninstall that joins an installed device again as a new one
+/// (#801 L1). `None` keeps the generic step, which names `<address>`.
 fn named_next(failure: Failure, server: &str) -> Option<String> {
     let server = server.trim_end_matches('/');
     match failure {
         Failure::Link(crate::up_link::LinkRefusal::StartOver) => Some(format!(
             "Remove it in Devices, then run sudo infraternal up {server} --start-over."
+        )),
+        Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver) => Some(format!(
+            "To join it again as a new device, run sudo infraternal uninstall --system, then sudo infraternal up {server}."
         )),
         _ => None,
     }
@@ -2857,6 +2865,23 @@ mod tests {
         assert!(
             generic.contains("sudo infraternal up <address> --start-over"),
             "{generic}"
+        );
+    }
+
+    /// `--start-over` on an installed device reads as one sentence, the owner's, with the
+    /// server's address where the generic step names `<address>` (#801 L1).
+    #[test]
+    fn start_over_on_an_installed_device_names_the_uninstall_and_the_address() {
+        let installed = Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver);
+        let (message, generic) = installed.text();
+        let next = super::named_next(installed, "https://infra.example.org/").unwrap();
+        assert_eq!(
+            format!("{message} {next}"),
+            "This device already has an infraternal install. To join it again as a new device, run sudo infraternal uninstall --system, then sudo infraternal up https://infra.example.org."
+        );
+        assert_eq!(
+            generic,
+            "To join it again as a new device, run sudo infraternal uninstall --system, then sudo infraternal up <address>."
         );
     }
 

@@ -84,6 +84,11 @@ pub(crate) enum LinkRefusal {
     /// The agent's unit in /etc, or a drop-in or enablement link for it, is not one `up`
     /// writes: `up` never moves it, and prints the exact commands that do (D545).
     UnknownAgentUnit,
+    /// `--start-over` on a device with a finished install: starting over is for a pending
+    /// join, and joining again as a new device takes the install away first. The way out is
+    /// `uninstall --system`, then a fresh `up` (#801 L1). Re-identifying an installed device in
+    /// place is #1009. A plain `up` on such a device is [`LinkRefusal::AlreadyInRoster`].
+    InstalledStartOver,
 }
 
 /// Every refusal, in the order of [`LinkRefusal::code`]: the root helper sends a refusal to
@@ -95,7 +100,7 @@ pub(crate) enum LinkRefusal {
         reason = "only the Linux root helper sends refusals as bytes"
     )
 )]
-const LINK_REFUSALS: [LinkRefusal; 8] = [
+const LINK_REFUSALS: [LinkRefusal; 9] = [
     LinkRefusal::NoTerminal,
     LinkRefusal::RelayedSession,
     LinkRefusal::AlreadyInRoster,
@@ -104,6 +109,7 @@ const LINK_REFUSALS: [LinkRefusal; 8] = [
     LinkRefusal::AgentRunning,
     LinkRefusal::AgentInstalled,
     LinkRefusal::UnknownAgentUnit,
+    LinkRefusal::InstalledStartOver,
 ];
 
 #[cfg_attr(

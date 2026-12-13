@@ -229,7 +229,8 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
     if abort {
         // §7 "Re-joining" step 5: back to the set in force (no anchor for a device that never
         // had one). A device with no install has nothing to leave.
-        let installed = installed_home().map_err(|_| tell(&mut output, Failure::LocalState))?;
+        let installed =
+            installed_home(machine).map_err(|_| tell(&mut output, Failure::LocalState))?;
         if let Some(home) = &installed {
             abort_rejoin(home).map_err(|error| {
                 eprintln!("infraternal up: {error}");
@@ -264,7 +265,7 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
         }
         None
     } else {
-        installed_home().map_err(|_| tell(&mut output, Failure::LocalState))?
+        installed_home(machine).map_err(|_| tell(&mut output, Failure::LocalState))?
     };
     match installed {
         None => {
@@ -302,11 +303,18 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
                 Ok(Served::Pin(_) | Served::Closed) | Err(_) => Err(Failure::Failed),
             }
         }
+        Some(_) if start_over => {
+            // Starting over is for a pending join. An installed device joins again as a new
+            // one only after an uninstall, which this refusal names with its own next step
+            // (#801 L1; re-identifying in place is #1009).
+            Err(tell(
+                &mut output,
+                Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver),
+            ))
+        }
         Some(home) => {
-            // Starting over is for a pending join; an installed device re-joins instead.
-            if start_over
-                || (!rejoin && host_roster::holds_anchor(&home).map_err(|_| Failure::LocalState)?)
-            {
+            // An installed device that keeps a roster re-joins with `--rejoin`.
+            if !rejoin && host_roster::holds_anchor(&home).map_err(|_| Failure::LocalState)? {
                 let _ = write_started(&mut output, &Started::InRoster);
                 return Err(Failure::Link(crate::up_link::LinkRefusal::AlreadyInRoster));
             }
@@ -609,18 +617,16 @@ pub(super) fn settle_check(
     Ok(enrolled.as_deref() == Some(origin.as_str()))
 }
 
-/// The installed agent's identity home, or `None` on a device with no install yet. The host ID
-/// comes from the agent's own enrollment, read as the agent reads it.
+/// The installed agent's identity home on `machine`, or `None` on a device with no install
+/// yet. The host ID comes from the agent's own enrollment, read as the agent reads it. Paths
+/// are under `machine.root` (`/` in production), so tests reach an installed device too.
 ///
 /// # Errors
 /// An enrollment that exists but cannot be read safely.
-fn installed_home() -> io::Result<Option<IdentityHome>> {
-    let data = Path::new(SERVICE_DATA);
-    match crate::remote::local_enrolled_host(data, 0) {
-        Ok(installation) => Ok(Some(IdentityHome {
-            data: data.to_owned(),
-            installation,
-        })),
+fn installed_home(machine: &Machine) -> io::Result<Option<IdentityHome>> {
+    let data = rooted(&machine.root, SERVICE_DATA);
+    match crate::remote::local_enrolled_host(&data, machine.owner) {
+        Ok(installation) => Ok(Some(IdentityHome { data, installation })),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }

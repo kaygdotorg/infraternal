@@ -24,6 +24,9 @@ const UNIT: &str = "etc/systemd/system/infraternal-agent.service";
 const FIREWALL_POLICY: &str = "var/lib/infraternal/host-firewall-agent.json";
 /// Shared loader, checked against the join journal before either stop or unlink.
 const FIREWALL_UNIT: &str = "etc/systemd/system/infraternal-firewall.service";
+/// The pending join of a link join (`up_link_helper::JOIN_DATA`): `up`'s own folder, so the
+/// uninstall removes it, keeping only folders an earlier `up` set aside (#801 L1).
+const JOIN: &str = "var/lib/infraternal/join";
 /// Loader enablement may predate this installation and must then survive.
 const FIREWALL_WANTS: &str =
     "etc/systemd/system/network-pre.target.wants/infraternal-firewall.service";
@@ -74,6 +77,7 @@ pub(super) fn review_at(root: &Path, owner: u32, caller: u32) -> io::Result<Revi
             "etc/systemd/system/multi-user.target.wants/infraternal-agent.service",
             "usr/local/bin/infraternal",
             "usr/local/bin/infra",
+            JOIN,
         ] {
             let path = root.join(name);
             match existing(&path) {
@@ -104,6 +108,10 @@ pub(super) fn review_at(root: &Path, owner: u32, caller: u32) -> io::Result<Revi
     }
     if journaled_policy(root, &state, owner)?.is_some() {
         paths.push(root.join(FIREWALL_POLICY));
+    }
+    // The pending join is up's own folder, removed with the install (#801 L1, D545).
+    if existing(&root.join(JOIN))?.is_some() {
+        paths.push(root.join(JOIN));
     }
     paths.sort_unstable();
     paths.dedup();
@@ -221,6 +229,14 @@ pub(super) fn remove_at(
     manager: impl Fn(&[&str]) -> io::Result<()>,
     retire: impl FnOnce(&Path, &Snapshot) -> io::Result<(Vec<String>, bool)>,
 ) -> io::Result<Vec<String>> {
+    // A pending join left beside the install goes too (#801 L1), under its own lock, which is
+    // taken before the install journal's, in the order `up` takes them (Astra #901 r12 P1-2).
+    // Without a pending join nothing is locked, so no lock file is made here.
+    let join = root.join(JOIN);
+    let join_lock = match existing(&join)? {
+        Some(_) => Some(crate::up_link_helper::lock_join(root)?),
+        None => None,
+    };
     let (mut journal, state) = Journal::open_removal(root, owner)?;
     let current = fs::symlink_metadata(root.join(journal::NAME))?;
     if format!("{}:{}", current.dev(), current.ino()) != anchor
@@ -271,6 +287,19 @@ pub(super) fn remove_at(
         remove_entry(root, owner, entry, &mut left)?;
     }
     manager(&["daemon-reload"])?;
+    // Before the base folder, which then has nothing else of ours in it. A retry finds it gone.
+    if join_lock.is_some() {
+        check_ancestors(root, &join, owner)?;
+        if crate::up_link_helper::clear_pending_join(&join)?
+            == crate::up_link_helper::Cleared::KeptRetired
+        {
+            left.push(format!(
+                "Left {} because it keeps folders an earlier up set aside.",
+                join.display()
+            ));
+        }
+    }
+    drop(join_lock);
     // Do not take the PATH link away until all other substantive cleanup is done.
     let command = root.join("usr/local/bin/infraternal");
     let image = root.join(SERVICE_BINARY.trim_start_matches('/'));
@@ -375,7 +404,7 @@ fn journaled_policy(root: &Path, state: &Snapshot, owner: u32) -> io::Result<Opt
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(in crate::up) mod tests {
     //! Exercise actual journal and filesystem transitions with an isolated service manager.
     #![allow(clippy::unwrap_used)]
     use super::*;
@@ -385,7 +414,7 @@ pub(super) mod tests {
     };
 
     /// Seed the same committed journal and public layout that a Linux join leaves.
-    pub(in super::super) fn installed(root: &Path, owner: u32, host: Uuid) {
+    pub(in crate::up) fn installed(root: &Path, owner: u32, host: Uuid) {
         let (mut journal, _) = Journal::open(root, owner).unwrap();
         journal.begin().unwrap();
         for (name, dir, enrollment) in [
@@ -434,6 +463,35 @@ pub(super) mod tests {
         .unwrap();
         fs::set_permissions(identity, fs::Permissions::from_mode(0o600)).unwrap();
         journal.commit().unwrap();
+    }
+
+    /// `uninstall --system` of the install [`installed`] seeded under `root`, as the
+    /// administrator runs it after the review, with stand-ins for the service manager and the
+    /// kernel cleanup. It returns the lines the uninstall prints about what it left.
+    pub(in crate::up) fn uninstall_system(
+        root: &Path,
+        owner: u32,
+        host: Uuid,
+    ) -> io::Result<Vec<String>> {
+        let anchor = fs::symlink_metadata(root.join(journal::NAME))?;
+        remove_system(
+            root,
+            owner,
+            host,
+            false,
+            &format!("{}:{}", anchor.dev(), anchor.ino()),
+            |_| Ok(()),
+            |_, _| Ok((Vec::new(), false)),
+        )
+    }
+
+    /// The uninstall's pending join is the one the link helper keeps (#801 L1).
+    #[test]
+    fn the_pending_join_is_the_link_helpers() {
+        assert_eq!(
+            Path::new("/").join(JOIN),
+            Path::new(crate::up_link_helper::JOIN_DATA)
+        );
     }
 
     /// The same Linux join resumes after stops, kernel cleanup, a backup, and unit unlink.
