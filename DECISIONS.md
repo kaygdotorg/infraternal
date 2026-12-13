@@ -8815,3 +8815,17 @@ access (#341 B19).
        - after this release, a release is cut from `main` every week, with
          unfinished features behind switches, so one late feature never
          holds the others back.
+
+546. **The infraternal agent stays root; its roles run as their own users
+     (owner, 2026-12-13 ~23:40 IST, follows D540; direction only):**
+     - Asked whether the infraternal agent should be split so less of it
+       runs as root, with the work starting after this release, kayg said
+       "yes as the direction but let's not start now".
+     - kayg added "no need to even have a small helper, the agent can run
+       as root but the *roles* can run under their own user processes".
+       So the infraternal agent itself keeps running as root, and each
+       role it hosts (relay, Secrets, and later ones) runs in its own
+       process under its own user, using D540's systemd users once the
+       D540 prototype is measured. No separate small root helper is built.
+     - Nothing changes in this release. The design paper and the work
+       start after the release.
