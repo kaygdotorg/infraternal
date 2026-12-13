@@ -1796,7 +1796,7 @@ impl CatchUp {
         }
         // Only a cut exchange that delivered a change goes on at once, so continuations at once
         // are at most one per change up to the offered head.
-        if exchange.cut_while_moving {
+        if exchange.cut_while_moving() {
             return Resume::Now;
         }
         // A cut that delivered nothing (the keeper read ran past the bound, or the host asked
@@ -1977,12 +1977,8 @@ pub(crate) struct Exchange {
     /// would not fit, or a keeper read that ran past it) before the host had nothing more to
     /// ask for.
     pub(crate) cut: bool,
-    /// The exchange was [`Self::cut`] after it delivered at least one change: the host answered
-    /// a change past the floor it started from. The follower then runs another exchange at
-    /// once instead of waiting for the next commit ([`follow_roster`]). A host that only asked
-    /// past the floor has not moved yet: counting that spun forever when every keeper read
-    /// was cut.
-    pub(crate) cut_while_moving: bool,
+    /// The floor the exchange started from ([`CatchUp::floor`]), `None` for a first exchange.
+    pub(crate) from: Option<u64>,
     /// The newest `after` whose change the host was sent and answered (the floor it started
     /// from, if none was in this exchange). A change fetched for the host's last ask but cut by
     /// a bound before it was sent does not count, nor does one whose call was refused or
@@ -1998,6 +1994,20 @@ pub(crate) struct Exchange {
     /// The host refused the last call (busy with an earlier one, or an error), or the link is
     /// gone. Which one is not known here ([`ROSTER_BUSY_WAITS`]).
     pub(crate) refused: bool,
+}
+
+impl Exchange {
+    /// The exchange was [`Self::cut`] after it delivered at least one change: the host answered
+    /// a change past the floor it started from ([`Self::from`]). The follower then runs another
+    /// exchange at once instead of waiting for the next commit ([`follow_roster`]). A host that
+    /// only asked past the floor has not moved yet: counting that spun forever when every
+    /// keeper read was cut.
+    ///
+    /// Worked out from the fields rather than kept as a fifth flag beside the four that say
+    /// how the exchange ended.
+    pub(crate) fn cut_while_moving(&self) -> bool {
+        self.cut && self.sent > self.from
+    }
 }
 
 /// Offer one target head and return how the exchange ended. A rotation preflight may
@@ -2049,11 +2059,10 @@ where
     // The newest `after` the host asked for in this exchange: how far it says it has got.
     let mut asked: Option<u64> = None;
     let mut calls = 0;
-    // A cut exchange moved the host only if it delivered a change past `floor`.
-    let ended = |calls, cut: bool, sent: Option<u64>, asked| Exchange {
+    let ended = |calls, cut, sent, asked| Exchange {
         calls,
         cut,
-        cut_while_moving: cut && sent > floor,
+        from: floor,
         sent,
         asked,
         ..Exchange::default()
@@ -2102,6 +2111,7 @@ where
             return Exchange {
                 calls,
                 reply: Some(reply),
+                from: floor,
                 sent,
                 asked,
                 ..Exchange::default()
