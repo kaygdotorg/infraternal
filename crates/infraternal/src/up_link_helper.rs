@@ -1263,6 +1263,36 @@ pub(crate) fn left_lines(join: &Path, marker: MarkerProof, cleared: Cleared) -> 
     lines
 }
 
+/// [`clear_pending_join`] for a Mac's `uninstall --system` (#876, as on Linux, #801 L1): a
+/// Mac's install also keeps its journal ([`mac_install`]) in the pending join, and a
+/// committed one records a finished install, which is what the uninstall removes, so it goes
+/// first, whoever's install it was: the next `up` would remove it too
+/// (`up::link_flow`'s recovery). An unfinished journal, or one that can't be read, is the only
+/// record of what a crashed install left, so it stays, and the folder with it. Then the
+/// marker goes when `marker` proved it and it is still that file, and the rest is as on
+/// Linux; the result is what [`clear_pending_join`] says is left.
+///
+/// The caller holds the pending join's lock ([`lock_join`]).
+///
+/// # Errors
+/// The folder is not a private folder of this account's, or a filesystem error.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+pub(crate) fn clear_mac_pending_join(
+    join: &Path,
+    marker: MarkerProof,
+) -> io::Result<(MarkerProof, Cleared)> {
+    if std::fs::symlink_metadata(join).is_err() {
+        return Ok((MarkerProof::Absent, Cleared::Nothing));
+    }
+    open_join_folder(join)?;
+    if let Ok(Some(journal)) = mac_install::read(join, nix::unistd::geteuid().as_raw())
+        && journal.committed()
+    {
+        mac_install::remove(join)?;
+    }
+    clear_pending_join(join, marker)
+}
+
 /// What a clear of the pending join left ([`clear_pending_join`], [`start_over`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cleared {
@@ -1672,10 +1702,14 @@ pub(crate) mod mac_install;
 /// What the next `up` does with a settle a crash or a failed undo left behind.
 #[path = "up_link_recover.rs"]
 mod recover_settle;
+#[cfg(any(target_os = "linux", all(feature = "plugin-mesh", target_os = "macos")))]
+pub(crate) use recover_settle::MarkerProof;
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+pub(crate) use recover_settle::proven_mac_settle_marker;
+#[cfg(target_os = "linux")]
+pub(crate) use recover_settle::proven_settle_marker;
 #[cfg(target_os = "linux")]
 pub(super) use recover_settle::recover;
-#[cfg(target_os = "linux")]
-pub(crate) use recover_settle::{MarkerProof, proven_settle_marker};
 #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
 pub(super) use recover_settle::recover_mac;
 pub(super) use recover_settle::{InstallState, Recovered, foreign_agent_folder};

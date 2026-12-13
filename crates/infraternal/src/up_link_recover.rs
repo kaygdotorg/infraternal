@@ -196,8 +196,8 @@ pub(super) fn recover_with(
 }
 
 /// What `uninstall --system` found of a [`SETTLING`] marker in the pending join
-/// ([`proven_settle_marker`]).
-#[cfg(target_os = "linux")]
+/// ([`proven_settle_marker`], on a Mac `proven_mac_settle_marker`).
+#[cfg(any(target_os = "linux", all(feature = "plugin-mesh", target_os = "macos")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MarkerProof {
     /// No marker.
@@ -227,6 +227,35 @@ pub(crate) enum MarkerProof {
 /// Never for the marker itself; only when it can't be told whether there is one.
 #[cfg(target_os = "linux")]
 pub(crate) fn proven_settle_marker(join: &Path, agent: &Path) -> io::Result<MarkerProof> {
+    settle_marker_proof(join, agent, || identity_digest(agent))
+}
+
+/// [`proven_settle_marker`] on a Mac (#876): the same proof, by the installation ID in the
+/// agent's folder `agent`, or for an older marker by the settle digest, with the `WireGuard`
+/// key read from the node's state folder `state` where the settle moved it
+/// ([`mac_identity_digest`]).
+///
+/// # Errors
+/// Never for the marker itself; only when it can't be told whether there is one.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+pub(crate) fn proven_mac_settle_marker(
+    join: &Path,
+    agent: &Path,
+    state: &Path,
+) -> io::Result<MarkerProof> {
+    settle_marker_proof(join, agent, || mac_identity_digest(agent, state))
+}
+
+/// The proof both platforms share: the marker in `join` is this install's when its
+/// installation ID is the one stored in the agent's folder `agent`, or, for a digest-only
+/// marker, when its digest is `identity_digest`'s. Anything that fails on the way makes it
+/// [`MarkerProof::Unproven`], never an error.
+#[cfg(any(target_os = "linux", all(feature = "plugin-mesh", target_os = "macos")))]
+fn settle_marker_proof(
+    join: &Path,
+    agent: &Path,
+    identity_digest: impl FnOnce() -> io::Result<Option<[u8; 32]>>,
+) -> io::Result<MarkerProof> {
     let marker = join.join(SETTLING);
     match std::fs::symlink_metadata(&marker) {
         Ok(_) => {}
@@ -239,7 +268,7 @@ pub(crate) fn proven_settle_marker(join: &Path, agent: &Path) -> io::Result<Mark
             infraternal_agent::node_identity::stored_installation(agent)? == Some(installation)
         } else {
             let recorded = marker_digest(&contents);
-            recorded.is_some() && recorded == identity_digest(agent)?
+            recorded.is_some() && recorded == identity_digest()?
         };
         Ok(proven.then_some(id))
     };
@@ -465,7 +494,7 @@ fn marker_digest(contents: &[u8]) -> Option<[u8; 32]> {
 }
 
 /// The installation ID in marker `contents`, when they are this build's form.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(feature = "plugin-mesh", target_os = "macos")))]
 fn marker_installation(contents: &[u8]) -> Option<uuid::Uuid> {
     if contents.len() == MARKER_BYTES {
         uuid::Uuid::from_slice(&contents[32..]).ok()

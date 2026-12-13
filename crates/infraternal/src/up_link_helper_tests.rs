@@ -2617,6 +2617,42 @@ async fn a_macs_unrecorded_agent_folder_is_orphaned_only_when_it_is_ours() {
     assert!(key_in_state(&root.0), "a foreign folder's key moved");
 }
 
+/// A Mac's `uninstall --system` proves the pending join's marker as Linux's does (#876, as
+/// `proven_settle_marker`, #801 L1): this settle's own marker by its installation ID, also
+/// once its keys rotated and the digest is stale, while another installation's ID is
+/// unproven; an older digest-only marker by the digest, with the key read from the node's state folder where the
+/// settle moved it; another identity's digest is unproven and stays; no marker is absent.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+#[tokio::test]
+async fn a_macs_uninstall_proves_the_marker_with_the_key_in_the_state_folder() {
+    use super::MarkerProof::{Absent, Proven, Unproven};
+    let root = Scratch::new();
+    let (join, _, settle, agent) = settled_join(&root).await;
+    settle.apply(&agent).unwrap();
+    let state = mac_mesh_state(&root.0);
+    let proof = || super::proven_mac_settle_marker(&join, &agent, &state).unwrap();
+    // Proven names the marker file the proof read, which is the one at the name now.
+    let marker = || {
+        let metadata = std::fs::symlink_metadata(join.join(SETTLING)).unwrap();
+        Proven(super::FileId::of(&metadata))
+    };
+    assert_eq!(proof(), marker());
+    // Keys rotated since the settle: a stale digest with this identity's installation ID is
+    // still this install's; the same digest with another ID is not.
+    let with_id = |installation: uuid::Uuid| [[9; 32].as_slice(), installation.as_bytes()].concat();
+    write_marker(&join, &with_id(settle.installation()));
+    assert_eq!(proof(), marker(), "a rotated device's own marker");
+    write_marker(&join, &with_id(uuid::Uuid::from_bytes([3; 16])));
+    assert_eq!(proof(), Unproven, "another installation's marker");
+    write_marker(&join, &settle.offer);
+    assert_eq!(proof(), marker(), "a digest-only marker of this settle");
+    write_marker(&join, &[7; 32]);
+    assert_eq!(proof(), Unproven);
+    assert!(marked(&join));
+    std::fs::remove_file(join.join(SETTLING)).unwrap();
+    assert_eq!(proof(), Absent);
+}
+
 /// An identity in both folders changes nothing, the key included; an identity whose keys are
 /// not the marker's is never taken back, and nothing is removed for it.
 #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]

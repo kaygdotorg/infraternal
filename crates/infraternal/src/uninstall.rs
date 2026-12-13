@@ -989,9 +989,18 @@ fn system_binary(_plan: &Plan) -> PathBuf {
 fn remove(plan: &Plan, host: &str, keep: bool) -> io::Result<Vec<String>> {
     if plan.system {
         let join = std::path::Path::new(crate::up_link_helper::JOIN_DATA);
-        remove_with_pending_join(join, &crate::up_link_helper::mac_join_lock_root(), || {
-            infraternal_plugin_mesh::macos_service::remove_installation(host, keep)
-        })
+        remove_with_pending_join(
+            join,
+            &crate::up_link_helper::mac_join_lock_root(),
+            || {
+                crate::up_link_helper::proven_mac_settle_marker(
+                    join,
+                    std::path::Path::new(infraternal_plugin_mesh::macos_service::MACHINE_DATA),
+                    std::path::Path::new(infraternal_plugin_mesh::macos_service::MACHINE_STATE),
+                )
+            },
+            || infraternal_plugin_mesh::macos_service::remove_installation(host, keep),
+        )
     } else {
         crate::up::macos_user::remove_user_install(
             nix::unistd::Uid::effective().as_raw(),
@@ -1001,42 +1010,51 @@ fn remove(plan: &Plan, host: &str, keep: bool) -> io::Result<Vec<String>> {
     }
 }
 
-/// A Mac's system uninstall: `remove` takes the install away, then the pending join `join`
-/// that `up` left beside it goes too, keeping only folders an earlier `up` set aside (#876,
-/// as `uninstall --system` does on Linux, #801 L1). No install journal records the pending
-/// join, so without this a settle marker left there (an install that committed while its
-/// finish didn't run) would send the next `up` into recovery's start-over, which is the
-/// detour "uninstall, then up" exists to avoid. The folder is `up`'s own, so D545 allows it.
+/// A Mac's system uninstall: what in the pending join `join` is proven to be this install's
+/// goes, then `remove` takes the install away (#876, as `uninstall --system` does on Linux,
+/// #801 L1). No install journal records the pending join, so without this a settle marker
+/// left there (an install that committed while its finish didn't run) would send the next `up`
+/// into recovery's start-over, which is the detour "uninstall, then up" exists to avoid. The
+/// folder is `up`'s own, so D545 allows it.
+///
+/// `prove` reads, before anything changes, whether the marker is this install's
+/// ([`proven_mac_settle_marker`](crate::up_link_helper::proven_mac_settle_marker)). A marker
+/// never stops the uninstall: one it can't prove stays and is named. What is proven is
+/// cleared ([`clear_mac_pending_join`](crate::up_link_helper::clear_mac_pending_join)) before
+/// `remove` runs, while the agent's folder the proof reads is still there, so a retry after a
+/// failed `remove` has nothing to prove again. Folders an earlier `up` set aside and anything
+/// this install can't be shown to have made stay, and the uninstall says so.
 ///
 /// The pending join's lock (under `lock_root`) is taken before `remove` takes the install's,
-/// in the order `up` takes them (Astra #901 r12 P1-2). With no pending join nothing is
-/// locked, so no lock file is made. It returns the lines the uninstall prints about what it
-/// left.
+/// in the order `up` takes them (#901). With no pending join nothing is locked or proven, so
+/// no lock file is made. It returns the lines the uninstall prints about what it left.
 ///
 /// # Errors
-/// What `remove` returns, with the pending join left as it was; another `up` holding the
-/// pending join; a pending join that is not a private folder of this account's; or a
-/// filesystem error.
+/// What `remove` returns; `prove` unable to tell whether there is a marker; another `up`
+/// holding the pending join; a pending join that is not a private folder of this account's;
+/// or a filesystem error.
 #[cfg(target_os = "macos")]
 fn remove_with_pending_join(
     join: &std::path::Path,
     lock_root: &std::path::Path,
+    prove: impl FnOnce() -> io::Result<crate::up_link_helper::MarkerProof>,
     remove: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Vec<String>> {
-    use crate::up_link_helper::{Cleared, clear_pending_join, lock_join};
+    use crate::up_link_helper::{Cleared, MarkerProof, clear_mac_pending_join, lock_join};
     let join_lock = match fs::symlink_metadata(join) {
         Ok(_) => Some(lock_join(lock_root)?),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
+    // What is at the marker's name after the clear, not what the proof said: a marker
+    // replaced since the proof stays and is named (#801 L1).
+    let (marker, cleared) = match join_lock {
+        Some(_) => clear_mac_pending_join(join, prove()?)?,
+        None => (MarkerProof::Absent, Cleared::Nothing),
+    };
     remove()?;
-    let mut left = Vec::new();
-    if join_lock.is_some() && clear_pending_join(join)? == Cleared::KeptRetired {
-        left.push(format!(
-            "Left {} because it keeps folders an earlier up set aside.",
-            safe_text(&join.to_string_lossy())
-        ));
-    }
+    // The same words `up` and a Linux uninstall use for what a clear left (#801 L1).
+    let left = crate::up_link_helper::left_lines(join, marker, cleared);
     drop(join_lock);
     Ok(left)
 }
@@ -1066,26 +1084,43 @@ mod tests {
         (scratch, join)
     }
 
-    /// A Mac's `uninstall --system` takes away the pending join a committed install left with
-    /// a settle marker in it, after the install itself, and keeps the folders an earlier `up`
-    /// set aside, saying so (#876, as on Linux, #801 L1). The next `up` then finds no settle
-    /// to recover and joins as a new device.
+    // The proofs a Mac's uninstall tests hand in.
+    #[cfg(target_os = "macos")]
+    use crate::up_link_helper::MarkerProof::{Absent, Unproven};
+
+    /// The proof of the settle marker now in the pending join `join`: the file at its name.
+    #[cfg(target_os = "macos")]
+    fn proven(join: &std::path::Path) -> crate::up_link_helper::MarkerProof {
+        let marker = fs::symlink_metadata(join.join(crate::up_link_helper::SETTLING)).unwrap();
+        crate::up_link_helper::MarkerProof::Proven(crate::up_link_helper::FileId::of(&marker))
+    }
+
+    /// A Mac's `uninstall --system` clears the proven settle marker a committed install left
+    /// in the pending join before the install itself goes, and keeps the folders an earlier
+    /// `up` set aside, saying so (#876, as on Linux, #801 L1). Without one, the whole pending
+    /// join goes and nothing is said. The next `up` then finds no settle to recover.
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_macs_system_uninstall_removes_the_pending_join_and_keeps_retired_folders() {
+    fn a_macs_system_uninstall_clears_the_proven_marker_before_the_install_goes() {
         let (scratch, join) = scratch_join();
         crate::up_link_helper::write_marker(&join, b"left by a finish that didn't run");
-        fs::write(join.join("install-journal"), b"committed").unwrap();
         let retired = join.join("retired-1");
         fs::create_dir(&retired).unwrap();
         fs::write(retired.join("agent-data"), b"kept").unwrap();
         let removed = std::cell::Cell::new(false);
-        let left = remove_with_pending_join(&join, &scratch, || {
-            // The install goes first, while the pending join is still there.
-            assert!(join.join(crate::up_link_helper::SETTLING).exists());
-            removed.set(true);
-            Ok(())
-        })
+        let left = remove_with_pending_join(
+            &join,
+            &scratch,
+            || Ok(proven(&join)),
+            || {
+                // The proven marker is gone before the install goes; a retry has nothing to
+                // prove again.
+                assert!(!join.join(crate::up_link_helper::SETTLING).exists());
+                assert!(retired.is_dir());
+                removed.set(true);
+                Ok(())
+            },
+        )
         .unwrap();
         assert!(removed.get());
         let names: Vec<_> = fs::read_dir(&join)
@@ -1101,31 +1136,139 @@ mod tests {
                 join.display()
             )]
         );
-        // Without a folder set aside, the whole pending join goes, and nothing is said.
         fs::remove_dir_all(&retired).unwrap();
         crate::up_link_helper::write_marker(&join, b"again");
-        let left = remove_with_pending_join(&join, &scratch, || Ok(())).unwrap();
+        let left =
+            remove_with_pending_join(&join, &scratch, || Ok(proven(&join)), || Ok(())).unwrap();
         assert_eq!(left, Vec::<String>::new());
         assert!(!join.exists());
         fs::remove_dir_all(&scratch).unwrap();
     }
 
-    /// With no pending join the Mac's uninstall makes no lock file; when the install's own
-    /// removal fails, the pending join stays as it was, so a retry finds it (#876).
+    /// A marker never stops a Mac's uninstall (#876, as on Linux, #801 L1): one it can't
+    /// prove is this install's stays in place, the install still goes, and the uninstall names
+    /// the marker and the folder that keeps it. A folder of someone else's stays and is named
+    /// too.
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_macs_system_uninstall_leaves_the_pending_join_when_the_install_stays() {
+    fn a_macs_system_uninstall_goes_on_past_a_marker_it_cannot_prove() {
+        let (scratch, join) = scratch_join();
+        let marker = join.join(crate::up_link_helper::SETTLING);
+        crate::up_link_helper::write_marker(&join, b"another install's");
+        let removed = std::cell::Cell::new(false);
+        let left = remove_with_pending_join(
+            &join,
+            &scratch,
+            || Ok(Unproven),
+            || {
+                removed.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(removed.get());
+        assert!(marker.exists());
+        assert_eq!(
+            left,
+            [
+                format!(
+                    "Left {} because up can't tell it is this install's join marker.",
+                    marker.display()
+                ),
+                format!(
+                    "Left {} because it holds files this install didn't make.",
+                    join.display()
+                ),
+            ]
+        );
+        fs::remove_file(&marker).unwrap();
+
+        let elses = join.join("someone-elses");
+        fs::create_dir(&elses).unwrap();
+        let left = remove_with_pending_join(&join, &scratch, || Ok(Absent), || Ok(())).unwrap();
+        assert_eq!(
+            left,
+            [format!(
+                "Left {} because it holds files this install didn't make.",
+                join.display()
+            )]
+        );
+        assert!(elses.is_dir());
+        fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    /// A Mac's install journal in the pending join (#876): a committed one records the
+    /// finished install the uninstall removes, so it goes, whoever's identity its offer names
+    /// (the next `up` would remove it too); an unfinished one is the only record of what a
+    /// crashed install left, so it stays, named with its folder.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_macs_system_uninstall_removes_only_a_committed_install_journal() {
+        use crate::up_link_helper::mac_install;
+        let (scratch, join) = scratch_join();
+        let journal = mac_install::Writer::begin(&join, [7; 32], &[]).unwrap();
+        let left = remove_with_pending_join(&join, &scratch, || Ok(Absent), || Ok(())).unwrap();
+        assert_eq!(
+            left,
+            [format!(
+                "Left {} because it holds files this install didn't make.",
+                join.display()
+            )]
+        );
+        assert!(join.join(mac_install::JOURNAL).exists());
+        drop(journal);
+        mac_install::remove(&join).unwrap();
+
+        let mut journal = mac_install::Writer::begin(&join, [8; 32], &[]).unwrap();
+        journal.committed().unwrap();
+        let left = remove_with_pending_join(&join, &scratch, || Ok(Absent), || Ok(())).unwrap();
+        assert_eq!(left, Vec::<String>::new());
+        assert!(!join.exists());
+        fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    /// When the Mac's uninstall can't tell whether there is a marker, it stops before anything
+    /// changes (#876, as on Linux, #801 L1). A failed removal after the proven clear returns its
+    /// error, and the lock is free for a retry. With no pending join nothing is proven or
+    /// locked, so no lock file is made.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_macs_system_uninstall_stops_when_it_cannot_look_and_retries_after_a_failed_removal() {
         let (scratch, join) = scratch_join();
         crate::up_link_helper::write_marker(&join, b"marker");
-        let failed = remove_with_pending_join(&join, &scratch, || {
-            Err(io::Error::other("the system service did not stop"))
-        });
-        assert!(failed.is_err());
+        let stopped = remove_with_pending_join(
+            &join,
+            &scratch,
+            || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            || panic!("the install must stay when the pending join can't be looked at"),
+        );
+        assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert!(join.join(crate::up_link_helper::SETTLING).exists());
-        fs::remove_dir_all(&join).unwrap();
+
+        let failed = remove_with_pending_join(
+            &join,
+            &scratch,
+            || Ok(proven(&join)),
+            || Err(io::Error::other("the system service did not stop")),
+        );
+        assert!(failed.is_err());
+        assert!(!join.join(crate::up_link_helper::SETTLING).exists());
+        // The lock was let go: the retry runs.
+        assert_eq!(
+            remove_with_pending_join(&join, &scratch, || Ok(Absent), || Ok(())).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(!join.exists());
+
         fs::remove_file(scratch.join(crate::up_link_helper::JOIN_LOCK)).unwrap();
         assert_eq!(
-            remove_with_pending_join(&join, &scratch, || Ok(())).unwrap(),
+            remove_with_pending_join(
+                &join,
+                &scratch,
+                || panic!("nothing to prove without a pending join"),
+                || Ok(())
+            )
+            .unwrap(),
             Vec::<String>::new()
         );
         assert!(!scratch.join(crate::up_link_helper::JOIN_LOCK).exists());
