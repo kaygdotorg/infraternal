@@ -771,14 +771,14 @@ fn start_over_on_an_installed_device_names_the_uninstall() {
         .collect::<Vec<_>>();
     assert_eq!(
         commands.len(),
-        super::FRESH_COPY_COMMANDS.len() + 2,
+        super::FRESH_COPY_COMMANDS.len() + super::TRUSTED_COPY_COMMANDS.len() + 2,
         "{printed}"
     );
     assert_eq!(
         commands[commands.len() - 2..],
         [
-            r#"  sudo "$fresh/infraternal" uninstall --system &&"#.to_owned(),
-            format!(r#"  sudo "$fresh/infraternal" up {address}"#),
+            r#"  sudo "$copy" uninstall --system &&"#.to_owned(),
+            format!(r#"  sudo "$copy" up {address}"#),
         ],
         "{printed}"
     );

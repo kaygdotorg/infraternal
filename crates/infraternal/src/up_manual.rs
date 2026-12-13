@@ -830,23 +830,42 @@ mod tests {
     /// dropped, `HOME` the scratch home and `curl` the script `fetch`: the shell's success
     /// and what it printed.
     fn paste(root: &Path, home: &Path, text: &str, fetch: &str) -> (bool, String) {
+        let output = pasted(root, home, text, fetch);
+        (
+            output.status.success(),
+            String::from_utf8(output.stdout).unwrap(),
+        )
+    }
+
+    /// [`paste`], with all of the shell's output. A `stat` stand-in answers for the folders
+    /// above `root`, which a test can't choose, as root's and not writable by others, and for
+    /// the path written in `root/foreign`, if any, as another account's; everything else
+    /// under `root` is the real `stat`'s answer.
+    fn pasted(root: &Path, home: &Path, text: &str, fetch: &str) -> std::process::Output {
         let tools = root.join("tools");
         folders(root, "tools");
         let curl = tools.join("curl");
         fs::write(&curl, fetch).unwrap();
         fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+        let real = fs::canonicalize(root).unwrap();
+        let stat = tools.join("stat");
+        fs::write(
+            &stat,
+            format!(
+                "#!/bin/sh\nforeign='{real}/foreign'\nif [ -f \"$foreign\" ] && [ \"$4\" = \"$(cat \"$foreign\")\" ]; then echo '4242 drwx------'; exit 0; fi\ncase \"$4\" in '{real}'|'{real}'/*) PATH=/usr/bin:/bin exec stat \"$@\" ;; esac\necho '0 drwxr-xr-x'\n",
+                real = real.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&stat, fs::Permissions::from_mode(0o755)).unwrap();
         let (_, commands) = text.split_once('\n').unwrap();
-        let output = std::process::Command::new("sh")
+        std::process::Command::new("sh")
             .args(["-c", &commands.replace("sudo ", "")])
             .env_clear()
             .env("HOME", home)
             .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
             .output()
-            .unwrap();
-        (
-            output.status.success(),
-            String::from_utf8(output.stdout).unwrap(),
-        )
+            .unwrap()
     }
 
     /// A `curl` stand-in that saves, where `-o` says, an installer stand-in that saves a
@@ -1063,6 +1082,57 @@ mod tests {
             "installed uninstall --system\n"
         );
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The installed way out runs the fresh copy with sudo only once no account but root's and
+    /// the person's can change it or any folder above it (#801 L1): otherwise whoever can
+    /// rename a folder on the way could swap the program between the check and sudo. A home
+    /// folder others in its group can write, and one of another account's, each stop the list
+    /// before the uninstall, with the folder named; the install's program stays.
+    #[test]
+    fn the_installed_way_out_stops_where_another_account_can_change_the_copy() {
+        for case in ["writable by others", "another account's"] {
+            let root = scratch();
+            let home = root.join("home");
+            fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+            folders(&root, "tools");
+            let runs = root.join("runs");
+            let installed = root.join("tools/infraternal");
+            let program = |name: &str| {
+                format!(
+                    "#!/bin/sh\nprintf '{name} %s\\n' \"$*\" >> '{}'\n[ \"$1\" = uninstall ] && rm -f '{}'\nexit 0\n",
+                    runs.display(),
+                    installed.display()
+                )
+            };
+            fs::write(&installed, program("installed")).unwrap();
+            fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+            let changeable = fs::canonicalize(&home).unwrap();
+            if case == "writable by others" {
+                fs::set_permissions(&home, fs::Permissions::from_mode(0o770)).unwrap();
+            } else {
+                fs::write(
+                    root.join("foreign"),
+                    changeable.as_os_str().as_encoded_bytes(),
+                )
+                .unwrap();
+            }
+            let text = super::super::super::installed_start_over_steps("https://infra.example.org");
+            let output = pasted(&root, &home, &text, &serving_copy(&program("fresh")));
+            assert!(!output.status.success(), "{case}: {text}");
+            assert_eq!(
+                String::from_utf8(output.stderr).unwrap(),
+                format!(
+                    "Another account can change {}, so these commands stop here.\n",
+                    changeable.display()
+                ),
+                "{case}"
+            );
+            assert!(!runs.exists(), "{case}: the copy ran");
+            assert!(fs::symlink_metadata(&installed).is_ok(), "{case}");
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     /// The install's preflight on a finished install (#801 L1) refuses with a way out that
