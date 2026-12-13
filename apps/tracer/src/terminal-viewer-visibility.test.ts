@@ -1,13 +1,13 @@
 /** A window tells the server when its viewer is hidden, so the host stops probing its shim (#562, D265). */
 import { expect, test } from "bun:test";
-import { TerminalClient } from "./terminal";
+import { terminalClientProbe } from "../test/helpers/terminal-client-probe";
 
 /** The private surface of a terminal client that these tests drive. */
 type Probe = { reportViewerVisibility(): void; attached: boolean; closed: boolean; suspended: boolean; streamId: number; conn: { acceptsViewerVisibility: boolean }; sendFrame(id: number, frame: { type: string; eventJson?: Uint8Array }): void };
 
 /** A client already attached on stream 7, hidden, whose sent frames are recorded in `sent`. */
 function client(over: Partial<Probe>, sent: { id: number; frame: { type: string; eventJson?: Uint8Array } }[]): Probe {
-  const terminal = Object.create(TerminalClient.prototype) as Probe;
+  const terminal = terminalClientProbe<Probe>({});
   return Object.assign(terminal, { attached: true, closed: false, suspended: true, streamId: 7, conn: { acceptsViewerVisibility: true }, sendFrame(id: number, frame: { type: string; eventJson?: Uint8Array }) { sent.push({ id, frame }); } }, over);
 }
 

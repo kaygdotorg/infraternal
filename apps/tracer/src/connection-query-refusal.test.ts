@@ -3,7 +3,7 @@ import { KeyAckRtt } from "./key-ack-rtt";
 import { expect, test } from "bun:test";
 import { MuxConnection, type StreamHandler } from "./connection";
 import { Osc52Scanner } from "./osc52";
-import { TerminalClient } from "./terminal";
+import { terminalClientProbe } from "../test/helpers/terminal-client-probe";
 import { Ghostty } from "../vendor/ghostty-web";
 import { QueryReplies } from "../test/query-replies-double";
 import { encodeMuxedFrame, WebSocketFrameDecoder, type WireFrame } from "../../../packages/protocol/src/codec";
@@ -77,7 +77,7 @@ for (const sentBeforeDrop of [false, true]) test(`pending query stays reply-mark
     globals.WebSocket = Socket;
     connection = new MuxConnection();
     const conn = connection;
-    const terminal = Object.assign(Object.create(TerminalClient.prototype), {
+    const terminal = terminalClientProbe<TerminalProbe>({
       synchronizedOutput: { reset() {}, dispose() {} },
       // The constructor builds this private field, and Object.create skips it; a real scanner keeps the OSC 52 path honest (#440).
       clipboardWrites: new Osc52Scanner(),
@@ -102,7 +102,7 @@ for (const sentBeforeDrop of [false, true]) test(`pending query stays reply-mark
       }, lastSize: { cols: 80, rows: 24, pxW: 0, pxH: 0 },
       showInputResendNotice() { notices += 1; }, cancelStreamRetry() {}, wakeTerminal() {}, setStatus() {}, sampleRoundTrip() {}, startPings() {}, keyAck: new KeyAckRtt(),
       sendFrame: (stream: number, frame: WireFrame) => conn.send(stream, frame),
-    }) as TerminalProbe;
+    });
     // Adapt only renderer event delivery; production methods own scanning, marking and suppression.
     function drainReplies(): void {
       for (let reply = renderer.readResponse(); reply !== null; reply = renderer.readResponse()) {

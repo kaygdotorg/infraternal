@@ -1,6 +1,6 @@
 /** Checks that a terminal Snapshot can atomically replace queued raw output while staying inside its credit window. */
 import { expect, test } from "bun:test";
-import { TerminalClient } from "./terminal";
+import { terminalClientProbe } from "../test/helpers/terminal-client-probe";
 
 /** The production method and state observed by these Snapshot replacement checks. */
 interface SnapshotReceiver {
@@ -21,7 +21,7 @@ function snapshotReceiver(creditAvailable: number, queuedOutput: number) {
       return dropped;
     },
   };
-  const client = Object.assign(Object.create(TerminalClient.prototype), {
+  const client = terminalClientProbe<SnapshotReceiver>({
     attached: false,
     creditAvailable,
     receivedOutSeq: 0n,
@@ -37,7 +37,7 @@ function snapshotReceiver(creditAvailable: number, queuedOutput: number) {
     requestSymbolsIfNeeded() {},
     traceRange() {},
     drainOutput() {},
-  }) as SnapshotReceiver;
+  });
   return { client, failures, outputQueue };
 }
 

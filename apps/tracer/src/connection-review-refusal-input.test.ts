@@ -3,7 +3,7 @@ import { KeyAckRtt } from "./key-ack-rtt";
 import { expect, test } from "bun:test";
 import { MuxConnection, type StreamHandler } from "./connection";
 import { Osc52Scanner } from "./osc52";
-import { TerminalClient } from "./terminal";
+import { terminalClientProbe } from "../test/helpers/terminal-client-probe";
 import { encodeMuxedFrame, WebSocketFrameDecoder, type WireFrame } from "../../../packages/protocol/src/codec";
 
 /** Expose the retained input and replay fence to the refusal test. */
@@ -63,7 +63,7 @@ for (const sentBeforeDrop of [false, true]) test(`review: refusal fallback prese
     globals.WebSocket = Socket;
     connection = new MuxConnection();
     const conn = connection;
-    const terminal = Object.assign(Object.create(TerminalClient.prototype), {
+    const terminal = terminalClientProbe<TerminalProbe>({
       synchronizedOutput: { reset() {}, dispose() {} },
       // The constructor builds this private field, and Object.create skips it; a real scanner keeps the OSC 52 path honest (#440).
       clipboardWrites: new Osc52Scanner(),
@@ -80,7 +80,7 @@ for (const sentBeforeDrop of [false, true]) test(`review: refusal fallback prese
       terminal: { reset() {} }, lastSize: { cols: 80, rows: 24, pxW: 0, pxH: 0 },
       showInputResendNotice() { notices += 1; }, cancelStreamRetry() {}, wakeTerminal() {}, setStatus() {}, sampleRoundTrip() {}, startPings() {}, keyAck: new KeyAckRtt(),
       sendFrame: (stream: number, frame: WireFrame) => conn.send(stream, frame),
-    }) as TerminalProbe;
+    });
     conn.openStream(terminal.streamHandler());
     const welcome = (): WireFrame => ({ type: "Welcome", connectionId: new Uint8Array(16).fill(1), resumeToken: new Uint8Array(32).fill(2), resumeWindowSeconds: 120 });
     sockets[0]!.onopen?.(); sockets[0]!.receive(welcome());
