@@ -38,16 +38,19 @@
 //! so it would not hold for exactly the unit being moved.
 
 use std::io;
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 use nix::errno::Errno;
-use nix::fcntl::{AtFlags, OFlag, openat, readlinkat, renameat};
+use nix::fcntl::{OFlag, openat};
 use nix::libc;
-use nix::sys::stat::{FileStat, Mode, fchmod, fstat, fstatat, mkdirat};
-use nix::unistd::{UnlinkatFlags, fchown, fsync, symlinkat, unlinkat};
+use nix::sys::stat::{FileStat, Mode, fchmod, fstat, mkdirat};
+use nix::unistd::{UnlinkatFlags, fchown, fsync, unlinkat};
 
 use super::{SERVICE_BINARY, SERVICE_NAME};
+use crate::up::pinned::{
+    Folder, Kind, folder_flags, is, link_points_at, make_retired, move_entry, open_folder,
+    open_root, stat_at, untrusted, walk,
+};
 
 /// The install's shared data folder, under the root.
 const BASE: &str = "var/lib/infraternal";
@@ -59,9 +62,6 @@ const UNITS: &str = "etc/systemd/system";
 const WANTS: &str = "multi-user.target.wants";
 /// The folder of the `infraternal` command link, under the root.
 const LOCAL_BIN: &str = "usr/local/bin";
-/// The most retired folders one pending join keeps before a set aside is refused; each one
-/// is a whole earlier install, so reaching it means something keeps going wrong.
-const MAX_RETIRED: u32 = 64;
 /// The largest unit file read for the ownership proof; `up`'s own is under 1 KiB.
 const UNIT_LIMIT: i64 = 64 * 1024;
 
@@ -103,90 +103,6 @@ impl From<Errno> for Refused {
     fn from(errno: Errno) -> Self {
         Self::Failed(errno.into())
     }
-}
-
-/// A folder held open by a handle, checked once: a real folder (never a link), owned by the
-/// install's owner (root), not writable by group or others. Every later step names entries
-/// relative to the handle.
-struct Folder {
-    /// The open folder.
-    fd: OwnedFd,
-    /// Its path, only for messages.
-    path: PathBuf,
-    /// Its filesystem, to tell a rename from a copy.
-    device: u64,
-}
-
-/// The error for a folder or entry that is not what a set aside may trust.
-fn untrusted(path: &Path) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        format!(
-            "{} isn't a folder or file owned by root that only root can change, so up won't set anything aside. Nothing was changed.",
-            path.display()
-        ),
-    )
-}
-
-/// The flags every folder is opened with: read only, a folder, never through a link.
-fn folder_flags() -> OFlag {
-    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
-}
-
-/// Whether `stat` is of the kind `kind` (`libc::S_IFDIR` and so on).
-fn is(stat: &FileStat, kind: libc::mode_t) -> bool {
-    stat.st_mode & libc::S_IFMT == kind
-}
-
-/// Check the open folder `fd` at `path` (see [`Folder`]).
-fn checked(fd: OwnedFd, path: PathBuf, owner: u32) -> io::Result<Folder> {
-    let stat = fstat(&fd)?;
-    if !is(&stat, libc::S_IFDIR) || stat.st_uid != owner || stat.st_mode & 0o022 != 0 {
-        return Err(untrusted(&path));
-    }
-    Ok(Folder {
-        fd,
-        path,
-        device: stat.st_dev,
-    })
-}
-
-/// Open the root folder `root` (`/` in production) as a trusted [`Folder`].
-fn open_root(root: &Path, owner: u32) -> io::Result<Folder> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(root)?;
-    checked(OwnedFd::from(file), root.to_owned(), owner)
-}
-
-/// Open the folder `name` in `parent` as a trusted [`Folder`], or `None` when there is none.
-fn open_folder(parent: &Folder, name: &str, owner: u32) -> io::Result<Option<Folder>> {
-    match openat(&parent.fd, name, folder_flags(), Mode::empty()) {
-        Ok(fd) => checked(fd, parent.path.join(name), owner).map(Some),
-        Err(Errno::ENOENT) => Ok(None),
-        Err(Errno::ELOOP | Errno::ENOTDIR) => Err(untrusted(&parent.path.join(name))),
-        Err(errno) => Err(errno.into()),
-    }
-}
-
-/// Walk `relative` from `from`, one trusted folder at a time; `None` when one is missing.
-fn walk(from: &Folder, relative: &str, owner: u32) -> io::Result<Option<Folder>> {
-    let mut names = relative.split('/');
-    let Some(first) = names.next() else {
-        return Ok(None);
-    };
-    let Some(mut folder) = open_folder(from, first, owner)? else {
-        return Ok(None);
-    };
-    for name in names {
-        match open_folder(&folder, name, owner)? {
-            Some(next) => folder = next,
-            None => return Ok(None),
-        }
-    }
-    Ok(Some(folder))
 }
 
 /// The pending join folder in `base`, made 0700 when missing, and checked to be private.
@@ -235,17 +151,6 @@ enum Place {
     LocalBin,
 }
 
-/// What an install file is, which decides how it may move.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    /// A folder: renamed only, on the same filesystem.
-    Folder,
-    /// A regular file: renamed, or copied with its bytes.
-    File,
-    /// A link: renamed, or made again with the same target.
-    Link,
-}
-
 /// One install file a set aside moves: where it is, its name there, its name in the retired
 /// folder, what it is, and its identity (device, inode) when it was checked.
 struct Entry {
@@ -285,15 +190,6 @@ impl Folders {
             Place::LocalBin => self.local_bin.as_ref(),
         }
         .ok_or_else(|| io::Error::other("an install folder went missing"))
-    }
-}
-
-/// The entry `name` in `folder`, not following a link, or `None` when there is none.
-fn stat_at(folder: &Folder, name: &str) -> io::Result<Option<FileStat>> {
-    match fstatat(&folder.fd, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
-        Ok(stat) => Ok(Some(stat)),
-        Err(Errno::ENOENT) => Ok(None),
-        Err(errno) => Err(errno.into()),
     }
 }
 
@@ -338,14 +234,6 @@ fn unit_is_ours(units: &Folder, stat: &FileStat, owner: u32) -> io::Result<bool>
     }
     let expected = own_exec_start();
     Ok(text.lines().any(|line| line == expected))
-}
-
-/// Whether the link `name` in `folder` points at one of `targets`.
-fn link_points_at(folder: &Folder, name: &str, targets: &[&str]) -> io::Result<bool> {
-    let target = readlinkat(&folder.fd, name)?;
-    Ok(targets
-        .iter()
-        .any(|expected| target.as_os_str() == std::ffi::OsStr::new(expected)))
 }
 
 /// Whether the device's agent unit, if any, is one `up` wrote (`None` when there is none), for
@@ -497,116 +385,6 @@ fn quiet(
         Err(Refused::Failed(error)) => Err(error),
         Err(Refused::Installed | Refused::UnknownUnit) => Ok(false),
     }
-}
-
-/// Make the next free `retired-<n>` in the pending join, 0700 and this owner's.
-fn make_retired(join: &Folder, owner: u32) -> io::Result<Folder> {
-    for number in 1..=MAX_RETIRED {
-        let name = format!("{}{number}", crate::up_link_helper::RETIRED_PREFIX);
-        match mkdirat(&join.fd, name.as_str(), Mode::from_bits_truncate(0o700)) {
-            Ok(()) => {
-                let fd = openat(&join.fd, name.as_str(), folder_flags(), Mode::empty())?;
-                fchown(
-                    &fd,
-                    Some(nix::unistd::Uid::from_raw(owner)),
-                    Some(nix::unistd::getegid()),
-                )?;
-                fchmod(&fd, Mode::from_bits_truncate(0o700))?;
-                fsync(&fd)?;
-                fsync(&join.fd)?;
-                return checked(fd, join.path.join(name), owner);
-            }
-            Err(Errno::EEXIST) => {}
-            Err(errno) => return Err(errno.into()),
-        }
-    }
-    Err(io::Error::other(format!(
-        "{} already holds {MAX_RETIRED} retired installs; report this before you run infraternal up again",
-        join.path.display()
-    )))
-}
-
-/// The error for an entry that changed after it was checked.
-fn changed(path: &Path) -> io::Error {
-    io::Error::other(format!(
-        "{} changed while up was setting it aside, so up stopped. Run the same command again.",
-        path.display()
-    ))
-}
-
-/// Move `name` in `from`, a `kind` with identity `identity`, to `to_name` in `to`; returns the
-/// identity it has there. The entry must still be the one checked, before and after a rename;
-/// across filesystems a link is made again and a file copied (0600, synced), the destination
-/// folder synced, the source checked once more, and only then removed (Astra #901 r14 P2-4).
-fn move_entry(
-    from: &Folder,
-    name: &str,
-    to: &Folder,
-    to_name: &str,
-    kind: Kind,
-    identity: (u64, u64),
-) -> io::Result<(u64, u64)> {
-    let path = from.path.join(name);
-    let still = |folder: &Folder, name: &str, expected: (u64, u64)| -> io::Result<()> {
-        match stat_at(folder, name)? {
-            Some(stat) if (stat.st_dev, stat.st_ino) == expected => Ok(()),
-            _ => Err(changed(&path)),
-        }
-    };
-    still(from, name, identity)?;
-    match renameat(&from.fd, name, &to.fd, to_name) {
-        Ok(()) => {
-            fsync(&to.fd)?;
-            fsync(&from.fd)?;
-            still(to, to_name, identity)?;
-            return Ok(identity);
-        }
-        Err(Errno::EXDEV) => {}
-        Err(errno) => return Err(errno.into()),
-    }
-    match kind {
-        Kind::Link => {
-            let target = readlinkat(&from.fd, name)?;
-            symlinkat(target.as_os_str(), &to.fd, to_name)?;
-        }
-        Kind::File => {
-            let source = openat(
-                &from.fd,
-                name,
-                OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
-                Mode::empty(),
-            )?;
-            let opened = fstat(&source)?;
-            if (opened.st_dev, opened.st_ino) != identity || !is(&opened, libc::S_IFREG) {
-                return Err(changed(&path));
-            }
-            let copy = openat(
-                &to.fd,
-                to_name,
-                OFlag::O_WRONLY
-                    | OFlag::O_CREAT
-                    | OFlag::O_EXCL
-                    | OFlag::O_NOFOLLOW
-                    | OFlag::O_CLOEXEC,
-                Mode::from_bits_truncate(0o600),
-            )?;
-            let mut copy = std::fs::File::from(copy);
-            io::copy(&mut std::fs::File::from(source), &mut copy)?;
-            copy.sync_all()?;
-        }
-        Kind::Folder => {
-            return Err(io::Error::other(format!(
-                "{} is on another filesystem than the pending join, so up won't set it aside",
-                path.display()
-            )));
-        }
-    }
-    fsync(&to.fd)?;
-    still(from, name, identity)?;
-    unlinkat(&from.fd, name, UnlinkatFlags::NoRemoveDir)?;
-    fsync(&from.fd)?;
-    let moved = stat_at(to, to_name)?.ok_or_else(|| changed(&path))?;
-    Ok((moved.st_dev, moved.st_ino))
 }
 
 /// Step 4 of the module docs: move the agent's unit and its enablement link (`first`) into

@@ -4,6 +4,18 @@
 #[cfg(target_os = "linux")]
 #[path = "up_install.rs"]
 mod install;
+/// Folders held open and moves that never follow a link, for setting an install aside on
+/// Linux and macOS (#801 L1, Astra #901 r14).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(
+    target_os = "macos",
+    expect(
+        dead_code,
+        reason = "the macOS set aside (#876) is the first macOS caller; until then only Linux calls it"
+    )
+)]
+#[path = "up_pinned.rs"]
+mod pinned;
 
 #[cfg(target_os = "linux")]
 /// Find and remove Linux installations published by `up`.
