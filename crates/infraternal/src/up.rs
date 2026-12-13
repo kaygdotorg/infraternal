@@ -3111,6 +3111,18 @@ fn map_remote_failure(error: &io::Error) -> Failure {
     }
 }
 
+/// The typed `data` of a failed `up`'s JSON result. `data.link` names how link mode ended,
+/// never the link itself: `server init` reads it to offer a new link, to say the approval may
+/// already have gone through, or to print the start-over recovery (#901 G2).
+fn failure_data(failure: Failure) -> serde_json::Value {
+    match failure {
+        Failure::Refused(reason) => json!({ "reason": reason.as_str() }),
+        Failure::Link(refusal) => json!({ "link": refusal.as_str() }),
+        Failure::LinkEnded(kind) => json!({ "link": kind.as_str() }),
+        _ => json!({}),
+    }
+}
+
 /// Report the join failure with the original script message and a human recovery step.
 fn fail(json_output: bool, failure: Failure) -> ExitCode {
     fail_for(json_output, failure, None)
@@ -3119,30 +3131,29 @@ fn fail(json_output: bool, failure: Failure) -> ExitCode {
 /// [`fail`] for a join to `server`: an unreachable server is named in both the text and the
 /// JSON message, so the person sees which address to check (#802, D311).
 fn fail_for(json_output: bool, failure: Failure, server: Option<&str>) -> ExitCode {
+    if let Some(steps) = server.and_then(|server| printed_steps(failure, server)) {
+        eprintln!("infraternal up: {steps}");
+    }
+    emit(failure_result(failure, server), json_output, failure.exit())
+}
+
+/// The result [`fail_for`] prints for `failure`, before [`emit`] stamps `ok` and `error` from
+/// the exit code. Tests render exactly this to read it as `server init` does (#901).
+fn failure_result(failure: Failure, server: Option<&str>) -> CommandResult<serde_json::Value> {
     let (message, next) = failure.text();
     let named = server.and_then(|server| named_failure(failure, server));
     let next = server
         .and_then(|server| named_next(failure, server))
         .unwrap_or_else(|| next.to_owned());
-    if let Some(steps) = server.and_then(|server| printed_steps(failure, server)) {
-        eprintln!("infraternal up: {steps}");
-    }
-    let data = match failure {
-        Failure::Refused(reason) => json!({ "reason": reason.as_str() }),
-        _ => json!({}),
-    };
-    emit(
-        CommandResult::new(
-            "up",
-            failure.state(),
-            named.as_deref().unwrap_or(failure.message()),
-            data,
-        )
-        .with_text_message(named.as_deref().unwrap_or(message))
-        .with_text_next(vec![next]),
-        json_output,
-        failure.exit(),
+    let data = failure_data(failure);
+    CommandResult::new(
+        "up",
+        failure.state(),
+        named.as_deref().unwrap_or(failure.message()),
+        data,
     )
+    .with_text_message(named.as_deref().unwrap_or(message))
+    .with_text_next(vec![next])
 }
 
 /// The sentence for `failure` with the server named, when naming it helps: the failures of
@@ -3473,6 +3484,44 @@ mod tests {
             let (_, next) = Failure::LinkEnded(kind).text();
             assert!(next.contains("new link"), "{kind:?}: {next}");
         }
+    }
+
+    /// `up --json` names how link mode ended with a stable code and nothing else, so
+    /// `server init` can offer a new link or print the start-over recovery (#901 G2).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_link_names_its_end_in_json_data_only() {
+        use crate::up_link::{LinkEndKind, LinkRefusal};
+        use serde_json::json;
+        let data = super::failure_data;
+        for (kind, code) in [
+            (LinkEndKind::Expired, "expired"),
+            (LinkEndKind::CommitUnknown, "commit_unknown"),
+            (LinkEndKind::Ended, "ended"),
+        ] {
+            assert_eq!(data(Failure::LinkEnded(kind)), json!({ "link": code }));
+        }
+        assert_eq!(
+            data(Failure::Link(LinkRefusal::StartOver)),
+            json!({ "link": "start_over" })
+        );
+        assert_eq!(
+            data(Failure::Link(LinkRefusal::NoTerminal)),
+            json!({ "link": "no_terminal" })
+        );
+        assert_eq!(
+            data(Failure::Link(LinkRefusal::RelayedSession)),
+            json!({ "link": "relayed" })
+        );
+        assert_eq!(
+            data(Failure::Link(LinkRefusal::AlreadyInRoster)),
+            json!({ "link": "in_roster" })
+        );
+        assert_eq!(
+            data(Failure::Link(LinkRefusal::InstalledStartOver)),
+            json!({ "link": "installed_start_over" })
+        );
+        assert_eq!(data(Failure::Failed), json!({}));
     }
 
     /// Only a ready infraternal server's health answer lets `up` go on (#802).

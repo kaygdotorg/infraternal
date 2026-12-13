@@ -36,10 +36,6 @@ pub(crate) enum LinkEndKind {
 
 impl LinkEndKind {
     /// The stable machine-readable name, for command output data (`data.link`).
-    #[allow(
-        dead_code,
-        reason = "the command output's `data.link` reads it from #801 G2 (JU5) on"
-    )]
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Expired => "expired",
@@ -115,6 +111,24 @@ impl LinkRefusal {
         LINK_REFUSALS
             .get(usize::from(code).checked_sub(1)?)
             .copied()
+    }
+}
+
+impl LinkRefusal {
+    /// The stable code `up --json` reports for this refusal in `data.link`, so a caller such
+    /// as `server init` can tell a start-over from a headless run without parsing words.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoTerminal => "no_terminal",
+            Self::RelayedSession => "relayed",
+            Self::AlreadyInRoster => "in_roster",
+            Self::StartOver => "start_over",
+            Self::ForeignAgentFolder => "foreign_agent",
+            Self::AgentRunning => "agent_running",
+            Self::AgentInstalled => "agent_installed",
+            Self::UnknownAgentUnit => "unknown_agent_unit",
+            Self::InstalledStartOver => "installed_start_over",
+        }
     }
 }
 
