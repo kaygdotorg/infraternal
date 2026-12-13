@@ -1786,11 +1786,15 @@ impl CatchUp {
             self.asked = exchange.asked;
             self.waits = 0;
         }
-        // Started from the floor, an exchange is only moving if the host asked past it.
+        // Only a cut exchange that delivered a change goes on at once, so continuations at once
+        // are at most one per change up to the offered head.
         if exchange.cut_while_moving {
             return Resume::Now;
         }
-        let busy = exchange.cancelled || exchange.refused;
+        // A cut that delivered nothing (the keeper read ran past the bound, or the host asked
+        // for a change and the bound left no room for its call) gets the same bounded wait as a
+        // busy host. Going on at once spun forever on a keeper that is always too slow.
+        let busy = exchange.cancelled || exchange.refused || exchange.cut;
         if busy && self.waits < ROSTER_BUSY_WAITS {
             self.waits += 1;
             return Resume::After(ROSTER_SYNC_CALL);
@@ -1961,9 +1965,15 @@ pub(crate) struct Exchange {
     pub(crate) calls: usize,
     /// The host's last reply when it had nothing more to ask for (no `after`).
     pub(crate) reply: Option<serde_json::Value>,
-    /// The exchange was cut by [`ROSTER_SYNC_STEPS`] or [`ROSTER_CATCH_UP`] while the host was
-    /// still taking changes. The follower then runs another exchange at once instead of
-    /// waiting for the next commit ([`follow_roster`]).
+    /// The exchange was cut by [`ROSTER_SYNC_STEPS`] or [`ROSTER_CATCH_UP`] (a host call that
+    /// would not fit, or a keeper read that ran past it) before the host had nothing more to
+    /// ask for.
+    pub(crate) cut: bool,
+    /// The exchange was [`Self::cut`] after it delivered at least one change: the host answered
+    /// a change past the floor it started from. The follower then runs another exchange at
+    /// once instead of waiting for the next commit ([`follow_roster`]). A host that only asked
+    /// past the floor has not moved yet: counting that spun forever when every keeper read
+    /// was cut.
     pub(crate) cut_while_moving: bool,
     /// The newest `after` whose change the host was sent and answered (the floor it started
     /// from, if none was in this exchange). A change fetched for the host's last ask but cut by
@@ -2031,18 +2041,18 @@ where
     // The newest `after` the host asked for in this exchange: how far it says it has got.
     let mut asked: Option<u64> = None;
     let mut calls = 0;
-    // Set once the host took a change in this exchange: it asked for one past an earlier ask.
-    let mut moving = false;
-    let ended = |calls, cut_while_moving, sent, asked| Exchange {
+    // A cut exchange moved the host only if it delivered a change past `floor`.
+    let ended = |calls, cut: bool, sent: Option<u64>, asked| Exchange {
         calls,
-        cut_while_moving,
+        cut,
+        cut_while_moving: cut && sent > floor,
         sent,
         asked,
         ..Exchange::default()
     };
     loop {
         if calls == ROSTER_SYNC_STEPS || tokio::time::Instant::now() + ROSTER_SYNC_CALL > deadline {
-            return ended(calls, moving, sent, asked);
+            return ended(calls, true, sent, asked);
         }
         let mut input = serde_json::json!({
             "head": head,
@@ -2101,11 +2111,10 @@ where
         if after >= target {
             break;
         }
-        moving |= last_after.is_some();
         last_after = Some(after);
         change = match tokio::time::timeout_at(deadline, feed.change_after(after)).await {
             Ok(change) => change,
-            Err(_) => return ended(calls, moving, sent, asked),
+            Err(_) => return ended(calls, true, sent, asked),
         };
         if change.is_none() {
             break;

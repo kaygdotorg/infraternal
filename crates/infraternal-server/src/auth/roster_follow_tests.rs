@@ -913,8 +913,11 @@ async fn a_slow_host_still_moving_is_caught_up_without_another_commit() {
             .await;
         }
     });
-    // sleep: on the paused clock, long past the 22 calls the host needs (no real wait).
-    tokio::time::sleep(Duration::from_secs(600)).await;
+    // The host needs 22 calls of 9.9 s, cut into exchanges of six calls at a minute: going on
+    // at once, its last answer comes at 217.8 s. A 10 s wait after each cut would push that past
+    // 240 s.
+    // sleep: on the paused clock, until just after a catch-up that goes on at once (no real wait).
+    tokio::time::sleep(Duration::from_secs(230)).await;
     // The head is generation 21; the host asks for the change after 0, 1, ... and the
     // exchange ends when it claims 21. Cut at a minute, it would stop near 7 calls.
     assert_eq!(
@@ -940,6 +943,8 @@ struct BusyHost {
     dropped: u64,
     /// The changes it started to verify, by generation, in order.
     taken: Vec<u64>,
+    /// Every `roster.sync` call it was sent.
+    calls: u64,
     /// A change whose first call is turned away at once, as the server's full queue to the
     /// host or a busy refusal does, before the host sees it.
     turn_away: Option<u64>,
@@ -1006,6 +1011,7 @@ fn busy_host(
         });
         let now = tokio::time::Instant::now();
         let mut state = host.lock().unwrap();
+        state.calls += 1;
         state.finish_due(now);
         if state.working.is_some() {
             state.refused += 1;
@@ -1047,6 +1053,9 @@ struct Trouble {
     preflight: bool,
     /// The first call carrying this change is turned away ([`BusyHost::turn_away`]).
     turn_away: Option<u64>,
+    /// From this long after the follower starts, every keeper read of a change takes two
+    /// minutes, longer than a whole catch-up exchange.
+    slow_reads_from: Option<Duration>,
 }
 
 /// A keeper whose head is generation 8, with host 9 joined at generation 1, six more hosts
@@ -1093,9 +1102,16 @@ async fn follow_a_busy_host(id_byte: u8, verify_time: Duration, trouble: Trouble
             .await;
         }
     });
+    let mut left = Duration::from_secs(600);
+    if let Some(from) = trouble.slow_reads_from {
+        // sleep: on the paused clock, until the keeper turns slow (no real wait).
+        tokio::time::sleep(from).await;
+        slot.slow_change_reads(Duration::from_secs(120));
+        left -= from;
+    }
     // Ten minutes is long past what the host needs to reach the head.
     // sleep: on the paused clock, until the catch-up is over (no real wait).
-    tokio::time::sleep(Duration::from_secs(600)).await;
+    tokio::time::sleep(left).await;
     follower.abort();
     let mut state = host.lock().unwrap();
     state.finish_due(tokio::time::Instant::now());
@@ -1274,4 +1290,25 @@ async fn a_change_whose_call_was_refused_is_sent_again() {
         "the revocation's call was never turned away"
     );
     assert_eq!(host.at, 8, "a refused revocation was never sent again");
+}
+
+/// A keeper too slow for the catch-up bound does not keep a follower calling every minute.
+/// The first exchange delivers changes 2 to 7 and is cut; then every keeper read takes two
+/// minutes. Each later exchange asks the host once, sees it ask for the change after 7 (past
+/// the floor at 6), and is cut on the read with nothing delivered. Before, that ask alone made
+/// the exchange count as moving, and the follower went on at once, forever. Now a cut that
+/// delivered nothing waits like a busy host, three times at most: four more calls, then the
+/// next commit.
+#[tokio::test(start_paused = true)]
+async fn a_keeper_too_slow_for_the_bound_stops_the_catch_up() {
+    let trouble = Trouble {
+        slow_reads_from: Some(Duration::from_secs(55)),
+        ..Trouble::default()
+    };
+    let host = follow_a_busy_host(65, Duration::from_millis(9_900), trouble).await;
+    assert_eq!(host.at, 7, "the keeper was not slow in time");
+    assert_eq!(
+        host.calls, 11,
+        "exchanges cut with nothing delivered went on"
+    );
 }

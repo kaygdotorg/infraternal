@@ -833,6 +833,10 @@ pub(crate) struct KeeperSlot {
     /// How many times the keeper's changes were walked to find a removal (tests).
     #[cfg(test)]
     removal_walks: std::sync::atomic::AtomicUsize,
+    /// How long each [`RosterFeed::change_after`] waits before it reads, if set (tests: a
+    /// keeper too slow for the catch-up bound).
+    #[cfg(test)]
+    change_read_delay: Mutex<Option<std::time::Duration>>,
 }
 
 impl KeeperSlot {
@@ -905,6 +909,15 @@ impl KeeperSlot {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .heads
             .len()
+    }
+
+    /// Make every later [`RosterFeed::change_after`] wait `delay` before it reads (tests).
+    #[cfg(test)]
+    pub(super) fn slow_change_reads(&self, delay: std::time::Duration) {
+        *self
+            .change_read_delay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(delay);
     }
 
     /// How many times a removal was looked up by walking the keeper's changes (tests).
@@ -1072,6 +1085,18 @@ impl RosterFeed {
 
     /// The one change right after `generation`, or `None` at the head or on a read failure.
     pub(crate) async fn change_after(&self, generation: u64) -> Option<Vec<u8>> {
+        #[cfg(test)]
+        {
+            let delay = *self
+                .slot
+                .change_read_delay
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(delay) = delay {
+                // sleep: a keeper slower than the catch-up bound, on the paused test clock.
+                tokio::time::sleep(delay).await;
+            }
+        }
         let keeper = self.slot.get()?.keeper.clone();
         tokio::task::spawn_blocking(move || {
             let keeper = keeper.lock().ok()?;
