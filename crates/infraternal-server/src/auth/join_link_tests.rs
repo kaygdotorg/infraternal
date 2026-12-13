@@ -699,6 +699,119 @@ async fn an_anchor_refusal_outlasts_its_relay() {
     );
 }
 
+/// A tap that read its request row before an anchor refusal landed still ends refused (#801).
+/// The tap reads the row, the refusal ends and releases the relay, a full table evicts it, and
+/// only then does the tap take the relay lock: the relay it admits starts ended, because the
+/// refusal is read again under that lock. The person reads the refusal, their next answer gets
+/// it too, the host's wait is over, no checkpoint is cached or served and nothing is approved.
+#[tokio::test]
+async fn a_tap_racing_an_anchor_refusal_never_revives_the_request() {
+    let (mut f, approver) = keeper_fixture().await;
+    let host = Host::new("build-01");
+    let (poll, code) = start(&f, &host, true).await;
+    tap(&mut f, &code).await.unwrap();
+
+    // The second tap reads the row now and stops before the relay lock.
+    f.auth.device_inspect(&f.session, &code, NOW).await.unwrap();
+    let ceremony = f
+        .auth
+        .device_approve_start(&f.session, &code, NOW)
+        .await
+        .unwrap();
+    let proof = f.software.login(&ceremony, ORIGIN, true);
+    let pause = std::sync::Arc::new(crate::auth::RecoveryPause::default());
+    *f.auth.link_bind_pause.lock().await = Some(pause.clone());
+    let racing = {
+        let (auth, session, code) = (f.auth.clone(), f.session.clone(), code.clone());
+        let ceremony = str_field(&ceremony, "ceremony").to_owned();
+        tokio::spawn(async move {
+            auth.device_approve_finish(&session, code.as_str(), &ceremony, proof, NOW)
+                .await
+        })
+    };
+    pause.verified.notified().await;
+
+    let refused = f
+        .auth
+        .link_propose(&f.session, anchor_answer(&approver, &host, &code), NOW)
+        .await
+        .unwrap();
+    assert_eq!(refused["reason"], "anchor_refused");
+    f.auth.link_evict_for_test(&code).await;
+    pause.resume.notify_one();
+    racing.await.unwrap().unwrap();
+
+    assert_eq!(
+        f.auth
+            .link_status(&f.session, &code, NOW, None)
+            .await
+            .unwrap(),
+        refused
+    );
+    let proposal = add_answer(&approver, &host, &code);
+    let pin = proposal.pin.clone();
+    assert_eq!(
+        f.auth
+            .link_propose(&f.session, proposal, NOW)
+            .await
+            .unwrap(),
+        refused
+    );
+    assert_eq!(
+        f.auth.link_wait(&poll, 0, NOW, None).await.unwrap(),
+        LinkWait::Ended
+    );
+    let keeper = f.auth.join_keeper.get().unwrap();
+    let pin_bytes = B64.decode(&pin).unwrap();
+    assert!(
+        keeper
+            .cached_checkpoint(&Pin::from_bytes(&pin_bytes).unwrap())
+            .is_none()
+    );
+    assert!(f.auth.link_checkpoint(&poll, &pin, NOW).await.is_err());
+    assert!(!f.auth.device_join_approved(&poll, NOW).await.unwrap());
+}
+
+/// The refusal kept on the row wins over any relay (#801): should a relay for a refused request
+/// ever be approvable again, its next answer is refused before any keeper work, the host's wait
+/// is over, no checkpoint is cached or served, and an approval asked for it is refused.
+#[tokio::test]
+async fn a_kept_refusal_wins_over_a_live_relay() {
+    let (mut f, approver) = keeper_fixture().await;
+    let host = Host::new("build-01");
+    let (poll, code) = start(&f, &host, true).await;
+    tap(&mut f, &code).await.unwrap();
+    f.auth
+        .link_propose(&f.session, anchor_answer(&approver, &host, &code), NOW)
+        .await
+        .unwrap();
+    f.auth.link_revive_for_test(&code).await;
+
+    let proposal = add_answer(&approver, &host, &code);
+    let pin = proposal.pin.clone();
+    assert!(matches!(
+        f.auth.link_propose(&f.session, proposal, NOW).await,
+        Err(Error::Denied)
+    ));
+    let keeper = f.auth.join_keeper.get().unwrap();
+    let pin_bytes = B64.decode(&pin).unwrap();
+    assert!(
+        keeper
+            .cached_checkpoint(&Pin::from_bytes(&pin_bytes).unwrap())
+            .is_none()
+    );
+    assert!(f.auth.link_checkpoint(&poll, &pin, NOW).await.is_err());
+    assert_eq!(
+        f.auth.link_wait(&poll, 0, NOW, None).await.unwrap(),
+        LinkWait::Ended
+    );
+    assert!(matches!(
+        f.auth.link_approve_for_test(&code, NOW).await,
+        Err(Error::Denied)
+    ));
+    assert!(!f.auth.device_join_approved(&poll, NOW).await.unwrap());
+}
+
 /// Commit `op` on the server's keeper as the approver's admin, with `subject`'s possession
 /// proof when the operation needs one, and add the change to the approver's view.
 async fn commit(

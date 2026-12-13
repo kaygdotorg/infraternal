@@ -34,7 +34,10 @@
 //! request as refused ([`ANCHOR_REFUSED`]): nothing is approved, relayed or served, and the
 //! approver's place is freed. The device joins again as a new one through `up --start-over`
 //! ([`anchor_refused_text`]). The refusal is final: it is kept on the request row too
-//! (`link_refused`), so a tap after the relay is gone reads it again ([`Auth::link_bind`]).
+//! (`link_refused`), written under the relay lock a tap admits a new relay under, so a tap after
+//! the relay is gone reads it again ([`Auth::link_bind`]). Every later step reads the row as
+//! well: no answer is relayed, no wait is served and no approval is made for a refused row,
+//! whatever a relay says.
 //!
 //! Relay state lives in memory only ([`LinkRelays`]): one entry per request a person has tapped
 //! to approve, at most [`MAX_LINK_RELAYS`] of them and at most [`MAX_RELAYS_PER_APPROVER`] for
@@ -633,7 +636,7 @@ impl Auth {
         let mut tx = self.pool.begin().await?;
         super::require_live_session_tx(&mut tx, &hash(session_token), user, now).await?;
         let row = sqlx::query(
-            "SELECT token_hash,request_json,expires,link_offer,link_identity_key,link_refused \
+            "SELECT token_hash,request_json,expires,link_offer,link_identity_key \
              FROM approvals WHERE code_hash=? AND expires>? AND user_id IS NULL \
              AND kind='join_machine' AND inspect_attempts>0",
         )
@@ -665,11 +668,12 @@ impl Auth {
         {
             return Err(Error::Denied);
         }
-        // A request the server refused for good ([`Self::link_refuse`]) stays refused when its
-        // relay is gone: the new relay starts ended, so the tapping person reads the same
-        // refusal and nothing is relayed or served (#801).
-        let refused = row.get::<Option<&str>, _>("link_refused") == Some(ANCHOR_REFUSED);
         tx.commit().await?;
+        #[cfg(test)]
+        if let Some(pause) = self.link_bind_pause.lock().await.take() {
+            pause.verified.notify_one();
+            pause.resume.notified().await;
+        }
         let mut relays = self.link_relays.lock().await;
         relays.prune(now);
         // Another person cannot take over a request someone is already approving. The same
@@ -691,6 +695,13 @@ impl Auth {
                 Err(Error::Denied)
             };
         }
+        // A request the server refused for good ([`Self::link_refuse`]) stays refused when its
+        // relay is gone: the new relay starts ended, so the tapping person reads the same
+        // refusal and nothing is relayed or served (#801). Read here, under the relay lock the
+        // refusal is written under, never from the row read above: a refusal that lands
+        // between that read and this lock, and whose relay a full table then evicts, would
+        // otherwise be revived as an approvable relay.
+        let refused = self.link_row_refused(code_hash).await?;
         relays.admit(
             code_hash,
             Relay {
@@ -720,6 +731,9 @@ impl Auth {
     /// request's relay: the relay lives in memory, and a full table can evict it while the row
     /// is still pending ([`Self::link_bind`] reads it back). Only a pending join row is marked;
     /// the row's expiry removes the mark with it.
+    ///
+    /// The caller holds the relay lock: a tap admits a new relay under that lock after it
+    /// reads the mark, so it sees either the refusal or the relay this refusal ends.
     async fn link_refuse(&self, code_hash: &str) -> Result<()> {
         sqlx::query(
             "UPDATE approvals SET link_refused=? WHERE code_hash=? AND user_id IS NULL \
@@ -730,6 +744,38 @@ impl Auth {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Whether the row of the request `code_hash` keeps an anchor refusal
+    /// ([`Self::link_refuse`]). Read under the relay lock wherever a relay is admitted.
+    async fn link_row_refused(&self, code_hash: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM approvals WHERE code_hash=? AND link_refused=?)",
+        )
+        .bind(code_hash)
+        .bind(ANCHOR_REFUSED)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Put the relay of the request `code` back to [`Stage::Approved`], as a tap that missed
+    /// the refusal kept on the row would have admitted it, so a test can show that every later
+    /// step still reads the row's refusal.
+    #[cfg(test)]
+    pub(super) async fn link_revive_for_test(&self, code: &str) {
+        let mut relays = self.link_relays.lock().await;
+        let relay = relays.0.get_mut(&hash(code)).unwrap();
+        relay.stage = Stage::Approved;
+        relay.released = false;
+    }
+
+    /// Approve the request `code` as its relay's approver would once the roster committed the
+    /// change ([`Self::link_approve`]), so a test can show a refused row is never approved.
+    #[cfg(test)]
+    pub(super) async fn link_approve_for_test(&self, code: &str, now: i64) -> Result<()> {
+        let code_hash = hash(code);
+        let grant = LinkGrant::of(self.link_relays.lock().await.0.get(&code_hash).unwrap());
+        self.link_approve(&code_hash, &grant, now).await
     }
 
     /// Drop the relay of the request `code`, as a full table's eviction does, so a test can
@@ -747,13 +793,14 @@ impl Auth {
         self.link_relays.lock().await.redeem(&hash(token), now);
     }
 
-    /// Whether the request `code_hash` is still pending: live and not yet approved. A relay can
-    /// outlive its request row (the row is pruned or removed while the relay waits), and no
-    /// answer is relayed for a request the host could no longer redeem.
+    /// Whether the request `code_hash` is still pending: live, not yet approved and not refused
+    /// for good ([`Self::link_refuse`]). A relay can outlive its request row (the row is pruned
+    /// or removed while the relay waits), and no answer is relayed for a request the host could
+    /// no longer redeem, or that was refused whatever its relay says.
     async fn link_request_pending(&self, code_hash: &str, now: i64) -> Result<bool> {
         Ok(sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM approvals WHERE code_hash=? AND expires>? \
-             AND user_id IS NULL AND kind='join_machine')",
+             AND user_id IS NULL AND kind='join_machine' AND link_refused IS NULL)",
         )
         .bind(code_hash)
         .bind(now)
@@ -819,8 +866,10 @@ impl Auth {
                 relay.stage = Stage::Ended(ANCHOR_REFUSED);
                 let value = with_way_out(status(relay), &self.origin());
                 let poll_hash = relay.poll_hash.clone();
-                drop(relays);
+                // Kept on the row before the lock goes: the relay is released now, so a full
+                // table may evict it as soon as the lock is free ([`Self::link_bind`]).
                 let kept = self.link_refuse(&code_hash).await;
+                drop(relays);
                 self.join_approval_changes.publish(&poll_hash, None);
                 self.join_approval_changes
                     .publish(&approver_key(&code_hash), None);
@@ -951,17 +1000,17 @@ impl Auth {
     /// One read of what a waiting host should see now.
     async fn link_wait_read(&self, poll_hash: &str, after: u32, now: i64) -> Result<LinkWait> {
         let (code_hash, refused) = self.link_request_and_refusal(poll_hash, now).await?;
+        // The refusal kept on the row ends the wait whatever the relay says: the relay that
+        // refused an anchor may have been evicted, and no relay that outlived it is served.
+        // The host stops as soon as the refusal is recorded instead of waiting out the request.
+        if refused {
+            return Ok(LinkWait::Ended);
+        }
         let mut relays = self.link_relays.lock().await;
         relays.prune(now);
-        // No relay: nobody has tapped Approve yet, or the relay that refused an anchor was
-        // evicted. The refusal kept on the row ends the wait all the same, so the host stops as
-        // soon as the refusal is recorded instead of waiting out the request.
+        // No relay: nobody has tapped Approve yet.
         let Some(relay) = relays.0.get(&code_hash) else {
-            return Ok(if refused {
-                LinkWait::Ended
-            } else {
-                LinkWait::Pending
-            });
+            return Ok(LinkWait::Pending);
         };
         Ok(match (&relay.stage, &relay.answer) {
             (Stage::Committed(change), _) => LinkWait::Committed {
@@ -1301,14 +1350,15 @@ impl Auth {
     /// approved even if it expired a moment ago, so a change that committed at the deadline
     /// is not lost (the redeem still needs a live row).
     ///
-    /// A row that is gone (pruned, removed with its person, or already approved) is an error,
-    /// [`Error::Denied`]: the host can never redeem it, and the caller must not report success.
+    /// A row that is gone (pruned, removed with its person, or already approved) or refused for
+    /// good ([`Self::link_refuse`]) is an error, [`Error::Denied`]: the host can never redeem it,
+    /// and the caller must not report success.
     async fn link_approve(&self, code_hash: &str, grant: &LinkGrant, now: i64) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let Some(row) = sqlx::query(
             "UPDATE approvals SET user_id=?,approved_session_hash=? \
              WHERE code_hash=? AND user_id IS NULL AND kind='join_machine' \
-             RETURNING token_hash,device,scopes,lifetime,request_json",
+             AND link_refused IS NULL RETURNING token_hash,device,scopes,lifetime,request_json",
         )
         .bind(&grant.approver)
         .bind(&grant.session_hash)
