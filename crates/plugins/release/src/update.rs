@@ -196,6 +196,27 @@ pub struct UpdateState {
     pub automatic: bool,
     /// Owner quiet window in minutes. Older state files use the saved database value.
     pub quiet_minutes: Option<u32>,
+    /// Typing that holds a ready release back, and whether it ran out of time (D251 as
+    /// amended 2026-12-12, #935). The quiet-window worker writes it; the Updates window
+    /// reads it.
+    pub typing_hold: Option<TypingHold>,
+}
+
+/// How typing held a staged release back (D251 as amended 2026-12-12, #935).
+///
+/// Typing may hold an automatic update for at most 30 minutes from the first time it
+/// did. While it holds, the Updates window says the update waits until nobody types.
+/// When the time runs out, the update applies anyway and `forced` stays set, so after
+/// the restart the window can tell the person why it installed while they typed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TypingHold {
+    /// The staged release typing held back.
+    pub version: String,
+    /// When typing first held it back, in Unix seconds.
+    pub since: i64,
+    /// The hold ran out and the release was applied while someone was typing.
+    pub forced: bool,
 }
 
 impl Default for UpdateState {
@@ -218,6 +239,7 @@ impl Default for UpdateState {
             paused: None,
             automatic: true,
             quiet_minutes: None,
+            typing_hold: None,
         }
     }
 }
@@ -1036,6 +1058,21 @@ impl Updater {
         let mut publication = StageChange::Keep;
         publication.retire(&mut state, Some(held), REMOVED_CANCELLED);
         publication.commit(&lock)?;
+        lock.write_state(&state)
+    }
+
+    /// Record how typing holds the staged release back, or that nothing does (`None`).
+    /// Writes only when the record changes, so the quiet-window worker may call it on
+    /// every decision (#935).
+    /// # Errors
+    /// The update folder is unsafe or the state could not be saved.
+    pub async fn set_typing_hold(&self, hold: Option<TypingHold>) -> Result<(), &'static str> {
+        let lock = Locked::wait(&self.directory).await?;
+        let mut state = status_of(&self.directory, &self.current);
+        if state.typing_hold == hold {
+            return Ok(());
+        }
+        state.typing_hold = hold;
         lock.write_state(&state)
     }
 

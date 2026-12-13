@@ -221,7 +221,7 @@ pub const UPDATE_SETTINGS: ActionDef = ActionDef {
     id: "release.update.settings",
     summary: "Set how long the server must be idle before it applies an update by itself, and whether it applies updates by itself at all.",
     instructions: &[
-        "quiet_minutes is how long nobody may have typed or attached before an automatic update applies (default 5, 1 to 1440).",
+        "quiet_minutes is how long nobody may have typed or attached before an automatic update applies (default 5, 1 to 1440). Typing holds an update for at most 30 minutes from the first hold; then it applies anyway (typing_hold in the state says so).",
         "automatic false turns automatic apply off: the server still checks and stages on schedule, so the state shows what is available, but it only switches when release.update.apply is called. The default is true. Send quiet_minutes, automatic or both.",
         "The channel is set with release.channel.set.",
         UPDATE_WHO,

@@ -24,7 +24,7 @@ import { heading } from "../../../../../packages/ui/src/settings-panels";
 import type { SettingValue, ValueSpec } from "../../../../../packages/ui/src/setting-value";
 import { mountConfirmTip } from "../../../../../packages/ui/src/tooltip";
 import { el } from "../dom";
-import type { Channel, UpdatesSource } from "./source";
+import { TYPING_CAP_MINUTES, type Channel, type UpdatesSource } from "./source";
 import { ago, buttons, edgeConfirm, historyLine, rollbackConfirm, rollbackOffered, statusLine } from "./words";
 
 /** The channel: stable by default, edge opt-in and "may break" (D185, D186). */
@@ -83,7 +83,7 @@ export function renderUpdates(pane: HTMLElement, source: UpdatesSource): () => v
   });
   const quiet = createSettingRow({
     id: "update-quiet", title: "Quiet window", spec: QUIET, value: source.facts().quietMinutes,
-    explain: "An update installs only after nobody has typed or opened a session for this long.",
+    explain: `An update installs only after nobody has typed or opened a session for this long. Updates wait at most ${TYPING_CAP_MINUTES} minutes while you type.`,
     layout: "inline",
     onSave: (v: SettingValue) => source.setQuietMinutes(Number(v)).then(() => undefined, refuse),
   });
@@ -118,7 +118,7 @@ export function renderUpdates(pane: HTMLElement, source: UpdatesSource): () => v
   const paint = (): void => {
     const facts = source.facts();
     const now = Date.now();
-    const line = statusLine(facts.state, facts.quietMinutes, facts.automatic);
+    const line = statusLine(facts.state, facts.quietMinutes, facts.automatic, now);
     const can = buttons(facts, now);
     const rows: KeyValueRow[] = [
       { key: "Status", value: line.value, ...(line.mark ? { mark: line.mark } : {}), ...(line.meter !== undefined ? { meter: line.meter } : {}),

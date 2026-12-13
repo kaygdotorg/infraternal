@@ -759,6 +759,7 @@ async fn saved_quiet_window_delays_apply_until_n_minutes_without_activity() {
                     async move { quiet }
                 },
                 move || last_activity.lock().unwrap().elapsed(),
+                |_| async {},
                 |window| {
                     let tx = tx.clone();
                     async move {
@@ -810,6 +811,7 @@ async fn changing_quiet_window_takes_effect_on_next_decision() {
                     async move { quiet }
                 },
                 move || last_activity.lock().unwrap().elapsed(),
+                |_| async {},
                 |window| {
                     let tx = tx.clone();
                     async move {
@@ -852,6 +854,7 @@ async fn changing_quiet_window_takes_effect_on_next_decision() {
                     async move { quiet }
                 },
                 move || last_activity.lock().unwrap().elapsed(),
+                |_| async {},
                 |window| {
                     let tx = tx.clone();
                     async move {
@@ -891,6 +894,7 @@ async fn default_quiet_window_applies_at_five_minutes() {
                 &data,
                 || async { QUIET },
                 move || last_activity.lock().unwrap().elapsed(),
+                |_| async {},
                 |window| {
                     let tx = tx.clone();
                     async move {
@@ -1137,4 +1141,223 @@ fn helper_scope_trial_reads_sessions_under_the_data_folder() {
         releases_for(Path::new("/tmp/not-the-system")),
         Releases::Own
     );
+}
+
+/// A staged-release state file whose release is `staged`, with an optional saved hold.
+fn write_staged(data: &Path, staged: &str, typing_hold: Option<update::TypingHold>) {
+    let state = update::UpdateState {
+        staged: Some(staged.into()),
+        typing_hold,
+        ..update::UpdateState::default()
+    };
+    std::fs::write(
+        data.join("updates").join("state.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Runs the quiet-window loop with someone typing all the time and a 5-minute window.
+/// Returns the task, the windows each attempt got and the holds it recorded.
+fn typing_all_the_time(
+    data: &Path,
+) -> (
+    tokio::task::JoinHandle<()>,
+    mpsc::Receiver<Duration>,
+    mpsc::UnboundedReceiver<Option<update::TypingHold>>,
+) {
+    let (tx, rx) = mpsc::channel(4);
+    let (holds_tx, holds) = mpsc::unbounded_channel();
+    let data = data.to_path_buf();
+    let task = tokio::spawn(async move {
+        quiet_window_with(
+            &data,
+            || async { QUIET },
+            || Duration::ZERO,
+            |hold| {
+                let _ = holds_tx.send(hold);
+                async {}
+            },
+            |window| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(window).await;
+                    Ok(())
+                }
+            },
+        )
+        .await;
+    });
+    (task, rx, holds)
+}
+
+/// #935 (D251 as amended): steady typing holds a ready update for 30 minutes from the
+/// first hold, then it applies with no quiet window, and the saved hold says it ran out.
+#[tokio::test(start_paused = true)]
+async fn steady_typing_holds_an_update_for_thirty_minutes_then_it_applies() {
+    let data = staged_data_dir();
+    let (task, mut rx, mut holds) = typing_all_the_time(&data);
+    advance_and_settle(Duration::ZERO).await;
+    let first = holds.try_recv().unwrap().expect("the hold starts at once");
+    assert_eq!(first.version, "edge-20261124T000000Z");
+    assert!(!first.forced);
+
+    advance_and_settle(TYPING_CAP.saturating_sub(Duration::from_secs(1))).await;
+    assert!(rx.try_recv().is_err(), "still within the cap");
+    assert!(holds.try_recv().is_err(), "one record per hold");
+
+    // Paused-clock timers may fire a millisecond late; two seconds covers that.
+    advance_and_settle(Duration::from_secs(2)).await;
+    assert_eq!(
+        rx.try_recv().ok(),
+        Some(Duration::ZERO),
+        "applies without a quiet window"
+    );
+    let last = holds.try_recv().unwrap().expect("the hold ran out");
+    assert!(last.forced);
+    assert_eq!(last.since, first.since, "the hold keeps its start");
+    task.abort();
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// #935: a quiet moment inside the cap applies with the normal quiet window, and the
+/// hold is never marked as run out.
+#[tokio::test(start_paused = true)]
+async fn a_quiet_moment_within_the_cap_applies_normally() {
+    let data = staged_data_dir();
+    let last_activity = Arc::new(Mutex::new(tokio::time::Instant::now()));
+    let (tx, mut rx) = mpsc::channel(4);
+    let (holds_tx, mut holds) = mpsc::unbounded_channel();
+    let task = {
+        let (data, last_activity) = (data.clone(), Arc::clone(&last_activity));
+        tokio::spawn(async move {
+            quiet_window_with(
+                &data,
+                || async { QUIET },
+                move || last_activity.lock().unwrap().elapsed(),
+                |hold| {
+                    let _ = holds_tx.send(hold);
+                    async {}
+                },
+                |window| {
+                    let tx = tx.clone();
+                    async move {
+                        let _ = tx.send(window).await;
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+        })
+    };
+    // Typing for 20 minutes, then quiet.
+    for _ in 0..20 {
+        *last_activity.lock().unwrap() = tokio::time::Instant::now();
+        advance_and_settle(Duration::from_mins(1)).await;
+    }
+    assert!(rx.try_recv().is_err());
+    advance_and_settle(QUIET).await;
+    assert_eq!(rx.try_recv().ok(), Some(QUIET));
+    let recorded: Vec<_> = std::iter::from_fn(|| holds.try_recv().ok()).collect();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert!(recorded[0].as_ref().is_some_and(|hold| !hold.forced));
+    task.abort();
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// #935: a newer staged release starts a new hold, so the cap counts from its own
+/// first hold.
+#[tokio::test(start_paused = true)]
+async fn a_newer_staged_release_starts_its_own_hold() {
+    let data = staged_data_dir();
+    let (task, mut rx, mut holds) = typing_all_the_time(&data);
+    advance_and_settle(Duration::from_mins(20)).await;
+    write_staged(&data, "edge-20261125T000000Z", None);
+    update::notify_changed();
+    advance_and_settle(Duration::ZERO).await;
+    advance_and_settle(Duration::from_mins(20)).await;
+    assert!(
+        rx.try_recv().is_err(),
+        "40 minutes in, but 20 into the new hold"
+    );
+    advance_and_settle(Duration::from_mins(11)).await;
+    assert_eq!(rx.try_recv().ok(), Some(Duration::ZERO));
+    let recorded: Vec<_> = std::iter::from_fn(|| holds.try_recv().ok()).collect();
+    let versions: Vec<_> = recorded
+        .iter()
+        .map(|hold| {
+            hold.as_ref()
+                .map(|hold| (hold.version.as_str(), hold.forced))
+        })
+        .collect();
+    assert_eq!(
+        versions,
+        [
+            Some(("edge-20261124T000000Z", false)),
+            None,
+            Some(("edge-20261125T000000Z", false)),
+            Some(("edge-20261125T000000Z", true)),
+        ]
+    );
+    task.abort();
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// #935: a hold saved by an earlier run of the server keeps its start, so a restart
+/// does not give typing another 30 minutes.
+#[tokio::test(start_paused = true)]
+async fn a_saved_hold_continues_from_its_start() {
+    let data = staged_data_dir();
+    let since = now() - 25 * 60;
+    write_staged(
+        &data,
+        "edge-20261124T000000Z",
+        Some(update::TypingHold {
+            version: "edge-20261124T000000Z".into(),
+            since,
+            forced: false,
+        }),
+    );
+    let (task, mut rx, mut holds) = typing_all_the_time(&data);
+    // Let the loop take the saved hold over before the clock moves: a first advance
+    // that ran ahead of the task's first poll would start its own clock four minutes late.
+    advance_and_settle(Duration::ZERO).await;
+    advance_and_settle(Duration::from_mins(4)).await;
+    assert!(rx.try_recv().is_err());
+    // Five minutes are left of the saved hold, give or take the wall clock's second.
+    advance_and_settle(Duration::from_mins(2)).await;
+    assert_eq!(rx.try_recv().ok(), Some(Duration::ZERO));
+    let last = holds.try_recv().unwrap().unwrap();
+    assert!(last.forced);
+    assert_eq!(last.since, since);
+    task.abort();
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// A hold saved longer ago than the cap (say the server was down, or the device
+/// rebooted) has run out already: the update applies at once, and the record keeps its
+/// original start. The monotonic clock cannot reach back past a reboot, so the hold's
+/// age must not be taken from it (#935).
+#[tokio::test(start_paused = true)]
+async fn a_saved_hold_older_than_the_cap_applies_at_once() {
+    let data = staged_data_dir();
+    let since = now() - 2 * 60 * 60;
+    write_staged(
+        &data,
+        "edge-20261124T000000Z",
+        Some(update::TypingHold {
+            version: "edge-20261124T000000Z".into(),
+            since,
+            forced: false,
+        }),
+    );
+    let (task, mut rx, mut holds) = typing_all_the_time(&data);
+    advance_and_settle(Duration::ZERO).await;
+    advance_and_settle(Duration::from_secs(1)).await;
+    assert_eq!(rx.try_recv().ok(), Some(Duration::ZERO));
+    let last = holds.try_recv().unwrap().unwrap();
+    assert!(last.forced);
+    assert_eq!(last.since, since);
+    task.abort();
+    let _ = std::fs::remove_dir_all(&data);
 }

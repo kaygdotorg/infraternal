@@ -11,8 +11,9 @@
 //!   against the channel (S3), installs it, keeps the previous image and a
 //!   `VACUUM INTO` database copy, writes the marker, and hands the verified image to
 //!   the CLI's restart loop as a [`SwitchRequest`]. The loop does the warm exec (the
-//!   CA stays unlocked, D217). An update never interrupts typing (D251), so there is
-//!   no deadline that would force it.
+//!   CA stays unlocked, D217). Typing holds an update back for at most [`TYPING_CAP`],
+//!   counted from the first time it did (D251 as amended 2026-12-12, #935). Then the
+//!   update applies anyway, and the saved [`update::TypingHold`] tells the person why.
 //! - **Trial.** The new release checks itself within [`TRIAL_LIMIT`]: `/healthz`
 //!   answers 200 on its own listener, a write transaction commits, the CA is
 //!   unlocked if it was before, its embedded infraternal agent can publish a login
@@ -49,7 +50,7 @@ use infraternal_plugin_release::{
     cli_link,
     helper::{ANSWER_LIMIT, Helper},
     installed::Op,
-    update::{self, Confirmed, Installer, Updater},
+    update::{self, Confirmed, Installer, TypingHold, Updater},
 };
 use std::{
     net::SocketAddr,
@@ -62,6 +63,10 @@ use tokio::sync::{mpsc, oneshot};
 /// How long nothing may be typed or attached before a staged update applies (D251:
 /// "idle for a few minutes"; 5 minutes, J645 plan).
 pub const QUIET: Duration = Duration::from_mins(5);
+/// The longest typing may hold a ready automatic update back, from the first time it
+/// did (D251 as amended 2026-12-12: "Cap + notice", #935). A new staged release starts
+/// a new hold.
+pub const TYPING_CAP: Duration = Duration::from_mins(30);
 /// How long the new release has to pass its health check (D295: "within about 2 minutes").
 pub const TRIAL_LIMIT: Duration = Duration::from_mins(2);
 /// The wait after an apply attempt failed (for example the channel could not be read),
@@ -924,45 +929,123 @@ async fn quiet_window(
             )
         },
         crate::update_activity::idle_for,
+        |hold| async move {
+            if updater.set_typing_hold(hold).await.is_err() {
+                tracing::warn!("update_typing_hold_not_saved");
+            }
+        },
         |window| switch_once(updater, pool, data, artifact, window),
     )
     .await;
 }
 
 /// The quiet-window apply loop, parameterized on the quiet-window reader, the idle clock,
-/// and the switch step so unit tests can drive it under Tokio's paused clock without
-/// touching process-wide activity statics or background SQLite worker threads.
-async fn quiet_window_with<Q, QFut, F, Fut>(
+/// the typing-hold recorder and the switch step, so unit tests can drive it under Tokio's
+/// paused clock without touching process-wide activity statics, the update folder or
+/// background SQLite worker threads.
+///
+/// Typing holds a ready release back until nobody has typed for the quiet window, but
+/// for at most [`TYPING_CAP`] from the first hold (#935). `note_hold` records each change:
+/// a hold that starts, one that ends because nothing is staged any more or a newer
+/// release replaced it, and one that ran out. A hold that ran out stays recorded, `forced`, so the
+/// next release can say why it installed while someone typed. A hold saved by an earlier
+/// run of this server continues from its saved start.
+///
+/// `attempt` gets the quiet window the switch must still see before it commits, or zero
+/// once the hold ran out.
+async fn quiet_window_with<Q, QFut, N, NFut, F, Fut>(
     data: &Path,
     mut read_quiet: Q,
     idle_for: impl Fn() -> Duration,
+    mut note_hold: N,
     mut attempt: F,
 ) where
     Q: FnMut() -> QFut,
     QFut: std::future::Future<Output = Duration>,
+    N: FnMut(Option<TypingHold>) -> NFut,
+    NFut: std::future::Future<Output = ()>,
     F: FnMut(Duration) -> Fut,
     Fut: std::future::Future<Output = Result<(), Retry>>,
 {
     let mut changes = update::changes();
+    // The release typing holds back, when this process took the hold over (its own
+    // clock), and how long the hold had already run before that. A saved hold carries its
+    // age as a plain duration rather than a back-dated instant, because the monotonic
+    // clock cannot go back past this boot: after a reboot the cap would restart.
+    let mut held: Option<(TypingHold, tokio::time::Instant, Duration)> =
+        update::status(data, infraternal_plugin_api::VERSION)
+            .typing_hold
+            .filter(|hold| !hold.forced)
+            .map(|hold| {
+                let age = u64::try_from(now().saturating_sub(hold.since)).unwrap_or(0);
+                let before = Duration::from_secs(age).min(TYPING_CAP);
+                (hold, tokio::time::Instant::now(), before)
+            });
     loop {
         let state = update::status(data, infraternal_plugin_api::VERSION);
         if !may_apply(&state) {
+            // Nothing to hold back any more (applied, removed, or automatic apply off).
+            if held.take().is_some() {
+                note_hold(None).await;
+            }
             if changes.changed().await.is_err() {
                 return;
             }
             continue;
         }
+        let staged = state.staged.unwrap_or_default();
+        if held
+            .as_ref()
+            .is_some_and(|(hold, _, _)| hold.version != staged)
+        {
+            // A new release was staged: its hold starts afresh.
+            held = None;
+            note_hold(None).await;
+        }
         let window = read_quiet().await;
         let idle = idle_for();
-        if idle < window {
-            // Typing moves the window. A state change can shorten it while we wait.
+        let held_for = held
+            .as_ref()
+            .map(|(_, started, before)| *before + started.elapsed());
+        let ran_out = held_for.is_some_and(|held_for| held_for >= TYPING_CAP);
+        if idle < window && !ran_out {
+            let held_for = if let Some(held_for) = held_for {
+                held_for
+            } else {
+                let fresh = TypingHold {
+                    version: staged.clone(),
+                    since: now(),
+                    forced: false,
+                };
+                note_hold(Some(fresh.clone())).await;
+                held = Some((fresh, tokio::time::Instant::now(), Duration::ZERO));
+                Duration::ZERO
+            };
+            // Typing moves the window, the cap ends the hold, and a state change can
+            // shorten either while we wait.
+            let wait = window
+                .saturating_sub(idle)
+                .min(TYPING_CAP.saturating_sub(held_for));
             tokio::select! {
-                () = tokio::time::sleep(window.saturating_sub(idle)) => {}
+                () = tokio::time::sleep(wait) => {}
                 result = changes.changed() => if result.is_err() { return },
             }
             continue;
         }
-        let outcome = attempt(window).await;
+        let quiet = if ran_out {
+            if let Some((hold, _, _)) = held.as_mut() {
+                hold.forced = true;
+                note_hold(Some(hold.clone())).await;
+            }
+            tracing::info!("update_typing_hold_ran_out");
+            Duration::ZERO
+        } else {
+            // A quiet moment: the hold, if any, stays recorded until the switch. The new
+            // release clears it (nothing is staged there), and typing during the
+            // confirmation (`Retry::Soon`) keeps the hold's original start.
+            window
+        };
+        let outcome = attempt(quiet).await;
         match outcome {
             // The restart loop is about to exec the new release.
             Ok(()) => return std::future::pending().await,
@@ -993,6 +1076,8 @@ enum Retry {
 }
 
 /// One apply attempt: confirm, install, keep A and the database copy, mark, hand off.
+/// `quiet` is how long nobody may have typed when the confirmation ends; zero once
+/// typing held the update for [`TYPING_CAP`] (#935).
 async fn switch_once(
     updater: &Updater,
     pool: &sqlx::SqlitePool,

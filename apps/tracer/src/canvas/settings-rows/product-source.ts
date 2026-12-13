@@ -15,6 +15,21 @@ import { onDemand } from "../../on-demand";
 import { createRowsSource } from "./source";
 import { lookBridge } from "../themes/controller";
 import type { VaultSource } from "../../shell/sections/secrets-source";
+import { setUpdatesSource, updatesSource } from "../updates/source";
+import { previewUpdatesSource } from "../updates/double.preview";
+
+/** True only in builds made with INFRATERNAL_CLUSTERS_PREVIEW=1 (see build.ts); undefined under `bun test`. */
+declare const __CLUSTERS_PREVIEW__: boolean;
+
+/**
+ * In a preview build opened with `?updates=<scene>`, register the updates double (`double.preview.ts`) so the Updates window
+ * shows that scene (#935). Nothing in a production build: the define is false there and `build.ts` empties the module.
+ */
+function previewUpdates(): void {
+  if (typeof __CLUSTERS_PREVIEW__ === "undefined" || !__CLUSTERS_PREVIEW__ || !previewUpdatesSource || updatesSource()) return;
+  const source = previewUpdatesSource(new URLSearchParams(location.search).get("updates"));
+  if (source) setUpdatesSource(source);
+}
 
 /** Durations are held in minutes (packages/ui/src/setting-value.ts); the server stores whole days. */
 const DAY = 1440;
@@ -61,6 +76,7 @@ const data: NonNullable<SettingsSource["data"]> = (component, group) => componen
  * (`product.ts` loads the vault module on demand, D188), and the window must appear once it exists.
  */
 export const createProductRows = (admin: () => boolean, people = false, secrets?: () => VaultSource | undefined) => {
+  previewUpdates();
   const backing: NonNullable<SettingsSource["backing"]> = (id) => id === "app-key" ? keyLifetime : id === "admin-window" ? adminWindow : undefined;
   return createRowsSource({
     admin, backing, data, value: liveValue,
