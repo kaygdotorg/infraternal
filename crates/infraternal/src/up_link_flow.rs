@@ -1369,11 +1369,12 @@ impl Link {
     /// Send the last frame, close the pipe and judge the root helper's markers.
     async fn finish(self, tag: [u8; 4], payload: &[u8]) -> Result<(), Failure> {
         use tokio::io::AsyncReadExt as _;
-        let mut child = match self.keeper {
-            Keeper::Root(child) => child,
-            // A thread key holder ends through `served`, never here.
-            #[cfg(target_os = "macos")]
-            Keeper::Thread(_) => return Err(Failure::Runtime),
+        #[cfg(not(target_os = "macos"))]
+        let Keeper::Root(mut child) = self.keeper;
+        // A thread key holder ends through `served`, never here.
+        #[cfg(target_os = "macos")]
+        let Keeper::Root(mut child) = self.keeper else {
+            return Err(Failure::Runtime);
         };
         let (mut input, output) = self
             .pipe

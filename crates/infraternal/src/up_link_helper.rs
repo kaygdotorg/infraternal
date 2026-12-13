@@ -1449,7 +1449,7 @@ pub(super) fn join_home(join: &Path) -> io::Result<IdentityHome> {
 /// # Errors
 /// The folder or key breaks a rule, an anchor is there, the join must start over
 /// (`StartOverNeeded`), or the offer cannot be built.
-#[cfg(test)]
+#[cfg(any(test, target_os = "macos"))]
 pub(super) fn fresh_holder(
     join: &Path,
     name: String,
