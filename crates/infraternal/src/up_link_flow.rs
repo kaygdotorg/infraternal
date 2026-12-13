@@ -226,32 +226,14 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
     // A settle a crash or a failed undo left behind is reconciled before anything else, so a
     // half-finished install is never taken for a joined device and `--start-over` never
     // discards keys this could recover (Astra #901 r7; `up_link_helper::recover`).
-    // With a marker, the install journal stays locked while the settle is recovered, and a
-    // service the unfinished install left running is stopped first (Astra #901 r8).
-    let marked = std::fs::symlink_metadata(Path::new(JOIN_DATA).join(SETTLING)).is_ok();
-    let (hold, install) = if marked {
-        let systemctl = machine
-            .tool(&machine.systemctl, Failure::NoSystemd)
-            .map_err(|failure| tell(&mut output, failure))?;
-        super::install::hold_for_recovery(&machine.root, machine.owner, &systemctl)
-            .map(|(hold, install)| (Some(hold), install))
-    } else {
-        super::install::install_state(&machine.root, machine.owner).map(|install| (None, install))
-    }
-    .map_err(|error| {
-        eprintln!("infraternal up: {error}");
-        tell(&mut output, Failure::LocalState)
-    })?;
-    let recovered =
-        recover(Path::new(JOIN_DATA), Path::new(SERVICE_DATA), install).map_err(|error| {
-            eprintln!("infraternal up: {error}");
-            tell(&mut output, Failure::LocalState)
-        })?;
-    drop(hold);
-    if recovered == Recovered::StartOver && !start_over {
-        let _ = write_started(&mut output, &Started::StartOver);
-        return Err(Failure::Link(crate::up_link::LinkRefusal::StartOver));
-    }
+    let install = match recover_settle(machine, start_over) {
+        Ok((_, install)) => install,
+        Err(Failure::Link(crate::up_link::LinkRefusal::StartOver)) => {
+            let _ = write_started(&mut output, &Started::StartOver);
+            return Err(Failure::Link(crate::up_link::LinkRefusal::StartOver));
+        }
+        Err(failure) => return Err(tell(&mut output, failure)),
+    };
     // An unfinished install is no installed device, whatever its folder holds: the fresh path
     // runs, and the installer's rollback removes the half install before it begins again.
     let installed = if install == InstallState::Unfinished {
@@ -337,6 +319,74 @@ impl Read for ReadAdapter<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.0.read(buffer)
     }
+}
+
+/// `path`, an absolute production path, under the namespace root `root` (`/` in production;
+/// a scratch folder in tests).
+fn rooted(root: &Path, path: &str) -> std::path::PathBuf {
+    root.join(path.trim_start_matches('/'))
+}
+
+/// Whether a join settle's marker may be there, as far as this process can tell: anything
+/// but a clean "not found" counts, so an unreadable pending join (an ordinary account
+/// cannot look inside root's 0700 folder) or an error goes to the privileged recovery
+/// rather than past it (Astra #901 r10 P2-3).
+pub(super) fn settle_marker_seen(root: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(rooted(root, JOIN_DATA).join(SETTLING)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+    )
+}
+
+/// Reconcile a join settle that a crash or a failed undo left behind, as root, before any
+/// other step of `up` looks at the install (Astra #901 r7, r10 P1-1 and P2-3). Every `up`
+/// that can install or re-join comes here first: the link helper, and an ordinary `up` before
+/// its preflight (`up::run`, through the root helper's `SETTLE_CHECK_REQUEST` when it
+/// is not root), so a marked root never fails the preflight before it is recovered.
+///
+/// With no marker, nothing is recovered and the install's state comes from a read-only look
+/// at its journal: the decision to recover is never made from that unlocked look. With a
+/// marker (or a probe that failed), the install journal is locked exclusively first, a
+/// service an unfinished install left running is stopped and shown stopped, and only then is
+/// the marker read again and reconciled ([`recover`]); the lock is held throughout. A
+/// concurrent install holds that lock, so its fresh marker is never taken for a crash.
+///
+/// Paths are under `machine.root`, so tests run this on a scratch root.
+///
+/// # Errors
+/// [`Failure::Link`] with `StartOver` when the join must start over and `start_over` is not
+/// set; [`Failure::NoSystemd`] without a trusted service manager; [`Failure::LocalState`]
+/// for any other error, the marker kept.
+pub(super) fn recover_settle(
+    machine: &Machine,
+    start_over: bool,
+) -> Result<(Recovered, InstallState), Failure> {
+    let local = |error: io::Error| {
+        eprintln!("infraternal up: {error}");
+        Failure::LocalState
+    };
+    let join = rooted(&machine.root, JOIN_DATA);
+    let marker = join.join(SETTLING);
+    let (recovered, install) = match std::fs::symlink_metadata(&marker) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (
+            Recovered::Nothing,
+            super::install::install_state(&machine.root, machine.owner).map_err(local)?,
+        ),
+        _ => {
+            let systemctl = machine.tool(&machine.systemctl, Failure::NoSystemd)?;
+            let (hold, install) =
+                super::install::hold_for_recovery(&machine.root, machine.owner, &systemctl)
+                    .map_err(local)?;
+            let recovered =
+                recover(&join, &rooted(&machine.root, SERVICE_DATA), install).map_err(local)?;
+            drop(hold);
+            (recovered, install)
+        }
+    };
+    if recovered == Recovered::StartOver && !start_over {
+        return Err(Failure::Link(crate::up_link::LinkRefusal::StartOver));
+    }
+    Ok((recovered, install))
 }
 
 /// The installed agent's identity home, or `None` on a device with no install yet. The host ID

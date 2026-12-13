@@ -179,3 +179,112 @@ fn the_root_helper_refuses_the_check_request_on_an_installed_machine() {
     installed(&machine.0);
     assert_eq!(helper(INSTALL_CHECK_REQUEST), Err(Failure::InstallConflict));
 }
+
+/// Give the machine at `root` a join settle's marker in a private pending join folder, and
+/// an identity in an agent folder that no journal owns: a marked root as a crash after the
+/// move leaves it once the install records are gone (Astra #901 r10 P1-1, case a).
+fn marked(root: &Path) -> PathBuf {
+    installed(root);
+    let agent = root.join("var/lib/infraternal/agent");
+    fs::create_dir(agent.join("node-identity")).unwrap();
+    let join = root.join("var/lib/infraternal/join");
+    fs::DirBuilder::new().mode(0o700).create(&join).unwrap();
+    fs::write(join.join("settling"), [7; 32]).unwrap();
+    join
+}
+
+/// Astra #901 r10 P1-1: an ordinary `up` (as `server init` runs it) on a marked root is
+/// recovered before its preflight, so it is told to start over with the address instead of
+/// being refused because the agent folder exists. As root this runs in process.
+#[test]
+fn a_marked_root_is_recovered_before_the_preflight() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    let join = marked(&machine.0);
+    assert_eq!(
+        up_without_contact(),
+        Err(Failure::Link(crate::up_link::LinkRefusal::StartOver))
+    );
+    assert!(
+        join.join("settling").exists(),
+        "the marker went before --start-over"
+    );
+    assert!(
+        machine
+            .0
+            .join("var/lib/infraternal/agent/node-identity")
+            .exists()
+    );
+    assert_eq!(machine.sudo_runs(), "");
+}
+
+/// Astra #901 r10 P1-1: as an ordinary account, `up` cannot look inside root's pending join,
+/// so a pending join folder sends it to the root helper's settle check before anything else,
+/// and the helper's answer is final.
+#[test]
+fn an_ordinary_account_asks_root_to_recover_before_the_preflight() {
+    let machine = Substitute::new(false);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    marked(&machine.0);
+    // The substitute `sudo` refuses, as a helper that finds an install would.
+    assert_eq!(up_without_contact(), Err(Failure::InstallConflict));
+    let runs = machine.sudo_runs();
+    assert!(runs.contains("__up-system"), "{runs}");
+    assert_eq!(runs.lines().count(), 1, "{runs}");
+}
+
+/// The root helper's settle check: without `--start-over` a join that must start over is a
+/// typed refusal, with it the check passes and leaves the retiring to the join itself.
+#[test]
+fn the_root_helper_answers_the_settle_check() {
+    let machine = Substitute::new(true);
+    let join = marked(&machine.0);
+    assert_eq!(
+        helper(b"UPSETTL\0"),
+        Err(Failure::Link(crate::up_link::LinkRefusal::StartOver))
+    );
+    assert_eq!(helper(b"UPSETTL\x01"), Ok(()));
+    assert!(join.join("settling").exists());
+    // Anything else after the request name is no settle check.
+    assert_ne!(
+        helper(b"UPSETTL\x02"),
+        Err(Failure::Link(crate::up_link::LinkRefusal::StartOver))
+    );
+}
+
+/// Astra #901 r10 P2-3: a marker is reconciled only under the install journal's exclusive
+/// lock. While another run holds it (an install that is writing its own marker), recovery
+/// fails and changes nothing; and a probe that fails for another reason than "not found"
+/// takes the same locked way, never the unlocked one.
+#[test]
+fn a_marker_is_reconciled_only_under_the_journal_lock() {
+    let machine = Substitute::new(true);
+    let join = marked(&machine.0);
+    let substitute = Machine::this();
+    let owner = nix::unistd::geteuid().as_raw();
+    let held =
+        super::install::hold_for_recovery(&machine.0, owner, &machine.0.join("tools/systemctl"))
+            .unwrap();
+    assert_eq!(
+        super::link_flow::recover_settle(&substitute, true),
+        Err(Failure::LocalState)
+    );
+    assert!(join.join("settling").exists());
+    assert!(
+        machine
+            .0
+            .join("var/lib/infraternal/agent/node-identity")
+            .exists()
+    );
+    // A pending join that cannot be looked into is not "no marker".
+    fs::remove_dir_all(&join).unwrap();
+    fs::write(&join, b"not a folder").unwrap();
+    assert!(super::link_flow::settle_marker_seen(&machine.0));
+    assert_eq!(
+        super::link_flow::recover_settle(&substitute, true),
+        Err(Failure::LocalState)
+    );
+    drop(held);
+}

@@ -87,6 +87,10 @@ const MAX_HANDOFF_BYTES: usize = 16 * 1024;
 /// The whole private input of a root helper that only checks the machine: it runs the
 /// privileged preflight and changes nothing (#714). No enrollment input starts like this.
 const INSTALL_CHECK_REQUEST: &[u8] = b"UPCHECK1";
+/// The root helper's request to reconcile a join settle before `up`'s preflight (#801 L1,
+/// Astra #901 r10 P1-1). The last byte says whether `--start-over` was given.
+#[cfg(target_os = "linux")]
+const SETTLE_CHECK_REQUEST: &[u8] = b"UPSETTL";
 /// The root helper's result line for a machine without `nft` (#713).
 const MISSING_NFT_MARKER: &str = "UP_MISSING_NFT";
 /// The root helper's result line for a join that must start over (#801 L1, Astra #901 r8):
@@ -880,6 +884,20 @@ pub(crate) async fn run(
     require_system_tools(&machine)?;
     // An installed device joins the roster again by link, with no new install (join-link §7
     // "Re-joining", §9).
+    // A join settle a crash or a failed undo left behind is reconciled first, as root, so a
+    // marked root is never refused by the preflight below or taken for an installed device
+    // before it is recovered (Astra #901 r10 P1-1). Only `--rejoin --abort` skips it, as in
+    // the link helper.
+    #[cfg(target_os = "linux")]
+    if !flags.abort && link_flow::settle_marker_seen(&machine.root) {
+        if machine.is_root {
+            link_flow::recover_settle(&machine, flags.start_over)?;
+        } else {
+            let check = sudo_command(&machine, &executable, &origin, json_output)?;
+            let request = [SETTLE_CHECK_REQUEST, &[u8::from(flags.start_over)]].concat();
+            run_sudo_helper(check, &request, cancelled).await?;
+        }
+    }
     #[cfg(target_os = "linux")]
     if link_flow::installed() && (flags.link || flags.rejoin) {
         check_server(&server).await?;
@@ -1211,6 +1229,17 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
     if input.as_slice() == INSTALL_CHECK_REQUEST {
         install_preflight(&machine)?;
         return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(start_over) = input
+        .strip_prefix(SETTLE_CHECK_REQUEST)
+        .and_then(|rest| match rest {
+            [0] => Some(false),
+            [1] => Some(true),
+            _ => None,
+        })
+    {
+        return link_flow::recover_settle(&machine, start_over).map(|_| ());
     }
     let handoff = read_handoff(&mut input.as_slice())?;
     install_handoff(
