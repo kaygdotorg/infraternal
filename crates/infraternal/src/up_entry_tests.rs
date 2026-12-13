@@ -1440,6 +1440,8 @@ fn the_settle_check_says_joined_only_for_the_enrolled_server() {
 ///    its commands stop the service and move it all; preflight passes.
 /// 4. This join's own agent folder with the service running (a transient unit): refused as
 ///    running; the printed stop, as printed; then the set aside moves the folder.
+/// 5. An agent unit a package would own, in /usr/lib/systemd/system: the preflight names the
+///    file and whose call it is, with no command (orch on r13c).
 ///
 /// Run only on a throwaway VM with no infraternal install, as root through sudo from a
 /// person's account, with `UP_REAL_SYSTEMD=1` and `--ignored`. It refuses to start if any
@@ -1465,6 +1467,7 @@ fn real_service_manager_rows() {
             let _ = fs::remove_file("/etc/systemd/system/service.d/10-infraternal-row.conf");
             let _ = fs::remove_dir("/etc/systemd/system/service.d");
             let _ = fs::remove_dir_all("/var/lib/infraternal");
+            let _ = fs::remove_file("/usr/lib/systemd/system/infraternal-agent.service");
             for kept in kept_folders() {
                 let _ = fs::remove_dir_all(kept);
             }
@@ -1498,6 +1501,7 @@ fn real_service_manager_rows() {
     let drop_in = Path::new("/etc/systemd/system/infraternal-agent.service.d");
     let base = Path::new("/var/lib/infraternal");
     let shared = Path::new("/etc/systemd/system/service.d/10-infraternal-row.conf");
+    let packaged = Path::new("/usr/lib/systemd/system/infraternal-agent.service");
     for path in [
         shared,
         unit,
@@ -1505,6 +1509,7 @@ fn real_service_manager_rows() {
         drop_in,
         base,
         Path::new("/usr/local/bin/infraternal"),
+        packaged,
     ] {
         assert!(
             fs::symlink_metadata(path).is_err(),
@@ -1626,6 +1631,12 @@ fn real_service_manager_rows() {
                 && text.contains("every other service")),
         "{proof:?}"
     );
+    // The exact setting and value, whose call it is, and no command (orch on r13c).
+    let UnitProof::Shared(text) = &proof else {
+        unreachable!()
+    };
+    assert!(text.contains("LD_PRELOAD=/opt/x.so"), "{text}");
+    super::install::assert_no_command(text);
     let refused = set_aside(Path::new("/"), 0, systemctl);
     assert!(matches!(&refused, Err(Refused::Conflict(_))), "{refused:?}");
     untouched(unit);
@@ -1693,6 +1704,24 @@ fn real_service_manager_rows() {
     let done = set_aside(Path::new("/"), 0, systemctl).unwrap().unwrap();
     assert!(done.retired.join("agent").exists());
     assert!(fs::symlink_metadata(base.join("agent")).is_err());
+    fs::remove_dir_all(base).unwrap();
+
+    // Row 5: an agent unit where a package would put it is named with whose call it is, and
+    // no command.
+    fs::write(packaged, "[Service]\nExecStart=/bin/sleep 600\n").unwrap();
+    run(&["daemon-reload"]);
+    let text = super::install::preflight(Path::new("/"), 0)
+        .err()
+        .unwrap_or_else(|| panic!("row 5: a packaged unit passed the preflight"))
+        .to_string();
+    println!("row 5: {text}");
+    assert!(
+        text.contains(&packaged.display().to_string()) && text.contains("your call"),
+        "{text}"
+    );
+    super::install::assert_no_command(&text);
+    fs::remove_file(packaged).unwrap();
+    run(&["daemon-reload"]);
 }
 
 /// VM rows for the program `up` asks sudo to run (orch on r13, Astra #901 r16 P1-2), run by

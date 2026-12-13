@@ -131,9 +131,10 @@ pub(super) fn running_install_in(
                 })
             })
     {
-        return Err(refused(
-            "The host mesh interface is already present. Only one node can own the host mesh. Inspect the existing mesh before retrying infraternal up.",
-        ));
+        return Err(refused(format!(
+            "The host mesh interface is already present: {} exists, and infraternal up didn't make it. Only one mesh can use it on this device, so up can't install beside it. {OTHER_SOFTWARE}",
+            infraternal_plugin_mesh::wireguard::INTERFACE
+        )));
     }
     Ok(())
 }
@@ -246,6 +247,112 @@ fn process_data(process: &Path, value: &[u8]) -> io::Result<PathBuf> {
     }
 }
 
+/// What every refusal about something `up` didn't make and doesn't own ends with: it is named,
+/// whether to remove it is the person's call, and `up` prints no command for it (orch on
+/// r13c). Things that are `up`'s own or infraternal-shaped get exact commands instead
+/// (`up::install::manual`, D545).
+pub(in crate::up) const OTHER_SOFTWARE: &str = "infraternal up didn't make it, so whether to stop or remove it is your call; up won't touch it.";
+
+/// A running process as the person can find it: its process ID and program,
+/// `process 4242 (/opt/x/infraternal)`. The program is left out when the kernel no longer
+/// shows it.
+fn process_named(process: &Path) -> String {
+    let id = process
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match fs::read_link(process.join("exe")) {
+        Ok(program) => format!("process {id} ({})", program.display()),
+        Err(_) => format!("process {id}"),
+    }
+}
+
+/// The package that installed `path`, when the device's package manager says so cheaply
+/// (`rpm -qf`, then `dpkg -S`; orch on r13c), so a refusal can name whose file it is. Only
+/// asked while refusing; it reads the package database and changes nothing. `None` when no
+/// package manager is there, none owns the file, or the answer isn't a plain name.
+pub(in crate::up) fn package_of(path: &Path) -> Option<String> {
+    let ask = |program: &str, arguments: &[&OsStr]| -> Option<String> {
+        if !Path::new(program).exists() {
+            return None;
+        }
+        let output = Command::new(program)
+            .args(arguments)
+            .env_clear()
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8(output.stdout).ok())
+            .flatten()
+    };
+    let plain = |name: &str| {
+        let name = name.trim();
+        (!name.is_empty()
+            && name.len() <= 128
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b".+_-:, ".contains(&byte)))
+        .then(|| name.to_owned())
+    };
+    if let Some(answer) = ask(
+        "/usr/bin/rpm",
+        &[
+            OsStr::new("-qf"),
+            OsStr::new("--queryformat"),
+            OsStr::new("%{NAME}\n"),
+            path.as_os_str(),
+        ],
+    ) && let Some(name) = answer.lines().next().and_then(plain)
+    {
+        return Some(name);
+    }
+    // `dpkg -S` answers `package[, package]: path`.
+    let answer = ask("/usr/bin/dpkg", &[OsStr::new("-S"), path.as_os_str()])?;
+    answer
+        .lines()
+        .next()
+        .and_then(|line| line.split_once(": "))
+        .and_then(|(name, _)| plain(name))
+}
+
+/// Test check for [`OTHER_SOFTWARE`] refusals: the text holds no command a person could run
+/// against the other software (no shell command words, no indented command lines).
+#[cfg(test)]
+pub(in crate::up) fn assert_no_command(text: &str) {
+    assert!(
+        !text.contains("\n  "),
+        "an indented command line in: {text}"
+    );
+    for word in text.split(|c: char| c.is_whitespace() || c == '`') {
+        assert!(
+            ![
+                "sudo",
+                "systemctl",
+                "mv",
+                "rm",
+                "cp",
+                "kill",
+                "pkill",
+                "ip",
+                "chmod",
+                "mkdir",
+                "rpm",
+                "dpkg",
+                "apt",
+                "dnf",
+                "yum",
+            ]
+            .contains(&word),
+            "the command word {word:?} in: {text}"
+        );
+    }
+}
+
 /// Protect shared data and allow the rootless infraternal agents of other accounts.
 fn running_conflict(process: &Path, arguments: &[u8]) -> io::Result<()> {
     let role = command(arguments);
@@ -255,17 +362,19 @@ fn running_conflict(process: &Path, arguments: &[u8]) -> io::Result<()> {
             if let Some(data) = option(&words[1..], b"--data")
                 && data_conflicts(&process_data(process, data)?)?
             {
-                return Err(refused(
-                    "A running infraternal process uses the system installation's data directory. Move its data before retrying infraternal up.",
-                ));
+                return Err(refused(format!(
+                    "A running infraternal process, {}, uses the system install's data directory, so up can't install beside it. {OTHER_SOFTWARE}",
+                    process_named(process)
+                )));
             }
             if role == Some(b"agent")
                 && let Some(state) = option(&words[1..], b"--state")
                 && runtime_conflicts(&process_data(process, state)?)?
             {
-                return Err(refused(
-                    "A running infraternal agent uses the system runtime directory. Give it a separate runtime directory before retrying infraternal up.",
-                ));
+                return Err(refused(format!(
+                    "A running infraternal agent, {}, uses the system runtime directory, so up can't install beside it. {OTHER_SOFTWARE}",
+                    process_named(process)
+                )));
             }
             if role == Some(b"agent")
                 && effective_uid(process)? == 0
@@ -273,15 +382,17 @@ fn running_conflict(process: &Path, arguments: &[u8]) -> io::Result<()> {
                     || (option(&words[1..], b"--state").is_none()
                         && shares_machine_runtime(process)?))
             {
-                return Err(refused(
-                    "A root infraternal agent is already running. Only one service can own the host runtime state and host mesh. Manage the existing service before retrying infraternal up.",
-                ));
+                return Err(refused(format!(
+                    "A root infraternal agent is already running as {}. Only one can own this device's runtime state and mesh, so up can't install beside it. {OTHER_SOFTWARE}",
+                    process_named(process)
+                )));
             }
             Ok(())
         }
-        None => Err(refused(
-            "Could not resolve a running infraternal command. Inspect the existing process before retrying infraternal up.",
-        )),
+        None => Err(refused(format!(
+            "Couldn't tell what the running infraternal program {} does, so up stops here. {OTHER_SOFTWARE}",
+            process_named(process)
+        ))),
         _ => Ok(()),
     }
 }
@@ -1156,6 +1267,19 @@ pub(super) fn installed_services(
     installed_services_except(root, owner, systemctl, recovery, &[])
 }
 
+/// The refusal for an agent unit outside /etc (a package's): the file, the package when the
+/// package manager names it, why `up` can't install beside it, and whose call it is; no
+/// command (orch on r13c).
+fn packaged_unit_text(path: &Path) -> String {
+    let from = package_of(path).map_or_else(String::new, |package| {
+        format!(" (from the package {package})")
+    });
+    format!(
+        "An infraternal agent service is already installed: {}{from}. Only one infraternal agent service can run on a device, so up can't install beside it. {OTHER_SOFTWARE}",
+        path.display()
+    )
+}
+
 /// [`installed_services`], with the agent unit files in `retiring` not counted: a set aside
 /// has proven them `up`'s own and is about to move them (Astra #901 r15 P2-7). They are kept
 /// apart from `recovery`, an unfinished install's own records, so a set aside never turns
@@ -1200,9 +1324,7 @@ pub(super) fn installed_services_except(
                 // P1-1, r15 P1-1); the preflight's printed commands name it first (D545). One a
                 // package put elsewhere is the package's.
                 if relative != "etc/systemd/system" {
-                    return Err(refused(
-                        "An infraternal agent service is already installed. Manage that service instead of running infraternal up.",
-                    ));
+                    return Err(refused(packaged_unit_text(&entry.path())));
                 }
                 // Each cause keeps its own text: a proof that couldn't be read is that error,
                 // and shared configuration is named as shared, never as a file to move
@@ -1602,6 +1724,81 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
                 .contains("A root infraternal agent is already running")
         );
         println!("{error}");
+    }
+
+    /// Something `up` didn't make and doesn't own is named (process ID and program, unit
+    /// file, interface) with why `up` can't install beside it and whose call it is, and no
+    /// command (orch on r13c).
+    #[test]
+    fn other_software_is_named_and_given_no_command() {
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        let process = fixture.0.join("4242");
+        fs::create_dir(&process).unwrap();
+        std::os::unix::fs::symlink("/opt/other/infraternal", process.join("exe")).unwrap();
+        let text = running_conflict(&process, b"infra\0")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            text.contains("process 4242 (/opt/other/infraternal)") && text.contains("your call"),
+            "{text}"
+        );
+        assert_no_command(&text);
+
+        std::os::unix::fs::symlink(&process, process.join("cwd")).unwrap();
+        std::os::unix::fs::symlink("/var/lib", process.join("alias")).unwrap();
+        let text = running_conflict(&process, b"infra\0server\0--data=alias/infraternal/agent\0")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            text.contains("process 4242 (/opt/other/infraternal)")
+                && text.contains("data directory"),
+            "{text}"
+        );
+        assert_no_command(&text);
+
+        let units = fixture.0.join("root/usr/lib/systemd/system");
+        fs::create_dir_all(&units).unwrap();
+        fs::write(units.join(SERVICE_NAME), "[Service]\n").unwrap();
+        let text = installed_services(
+            &fixture.0.join("root"),
+            nix::unistd::geteuid().as_raw(),
+            Path::new("/bin/false"),
+            &super::super::journal::Snapshot::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            text.contains(&units.join(SERVICE_NAME).display().to_string())
+                && text.contains("Only one infraternal agent service"),
+            "{text}"
+        );
+        assert_no_command(&text);
+    }
+
+    /// A mesh interface `up` didn't make is named, with no command (orch on r13c).
+    #[cfg(feature = "plugin-mesh")]
+    #[test]
+    fn a_mesh_interface_up_didnt_make_is_named() {
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        fs::create_dir_all(fixture.0.join("self/net")).unwrap();
+        fs::write(
+            fixture.0.join("self/net/dev"),
+            format!(
+                "Inter-|   Receive\n face |bytes\n  {}: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+                infraternal_plugin_mesh::wireguard::INTERFACE
+            ),
+        )
+        .unwrap();
+        let text = running_install_in(&fixture.0, &super::super::journal::Snapshot::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            text.starts_with("The host mesh interface is already present")
+                && text.contains(infraternal_plugin_mesh::wireguard::INTERFACE)
+                && text.contains("your call"),
+            "{text}"
+        );
+        assert_no_command(&text);
     }
 
     /// A live relative path can alias the system state through a symlink.

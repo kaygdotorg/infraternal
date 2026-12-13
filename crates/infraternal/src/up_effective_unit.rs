@@ -87,34 +87,52 @@ const EMPTY: [(&str, u32); 19] = [
 pub(in crate::up) enum Disagreement {
     /// The manager couldn't be asked or its answer couldn't be read; the cause.
     Unreadable(String),
-    /// A setting differs from `up`'s: its name, and the drop-ins that apply to every
-    /// service on the device (one of which sets it, when there are any).
+    /// A setting differs from `up`'s: its name, the value the manager reports, and the
+    /// drop-ins that apply to every service on the device (one of which sets it, when there
+    /// are any).
     Setting {
         /// The setting that differs.
         name: &'static str,
+        /// The manager's answer for it, as `busctl` printed it, so the person can find the
+        /// line that sets it (orch on r13c).
+        value: String,
         /// Drop-ins for every service that apply to this unit.
         shared: Vec<PathBuf>,
     },
 }
 
 impl Disagreement {
-    /// What `up` prints: the cause, and for a shared drop-in that it affects every service
-    /// on the device. It never advises removing shared configuration.
+    /// What `up` prints: the cause with the exact setting and value, and for a shared drop-in
+    /// that it affects every service on the device. Shared configuration belongs to whoever
+    /// manages the device's services: it is named, never given a command (orch on r13c).
     pub(in crate::up) fn text(&self) -> String {
         match self {
             Self::Unreadable(cause) => format!(
                 "Couldn't confirm what the service manager would run for {SERVICE_NAME} ({cause}), so up stops here."
             ),
-            Self::Setting { name, shared } if shared.is_empty() => format!(
-                "The service manager would run {SERVICE_NAME} with a {name} setting that infraternal up didn't write, so up stops here."
+            Self::Setting {
+                name,
+                value,
+                shared,
+            } if shared.is_empty() => format!(
+                "The service manager would run {SERVICE_NAME} with {name} set to {value}, which infraternal up didn't write, so up stops here."
             ),
-            Self::Setting { name, shared } => {
+            Self::Setting {
+                name,
+                value,
+                shared,
+            } => {
                 let files: Vec<String> = shared
                     .iter()
-                    .map(|path| path.display().to_string())
+                    .map(|path| {
+                        super::inspect::package_of(path).map_or_else(
+                            || path.display().to_string(),
+                            |package| format!("{} (from the package {package})", path.display()),
+                        )
+                    })
                     .collect();
                 format!(
-                    "The service manager would run {SERVICE_NAME} with a {name} setting that infraternal up didn't write, so up stops here. These drop-in files apply to it and to every other service on this device: {}. Whoever manages them can say whether one sets {name}.",
+                    "The service manager would run {SERVICE_NAME} with {name} set to {value}, which infraternal up didn't write, so up stops here. These drop-in files apply to it and to every other service on this device: {}. One of them sets {name}. They belong to whoever manages this device's services, so whether to change them is that person's call; infraternal up won't touch them.",
                     files.join(", ")
                 )
             }
@@ -301,15 +319,16 @@ pub(in crate::up) fn disagreement(
         }
         _ => return unreadable("DropInPaths"),
     };
-    let setting = |name: &'static str| {
+    let setting = |name: &'static str, value: &str| {
         Some(Disagreement::Setting {
             name,
+            value: value.to_owned(),
             shared: shared.clone(),
         })
     };
     match words(fragment).as_deref() {
         Some([kind, path]) if kind == "s" && plain(path) == Some(PUBLISHED) => {}
-        Some(_) => return setting("FragmentPath"),
+        Some(_) => return setting("FragmentPath", fragment),
         None => return unreadable("FragmentPath"),
     }
     let mut exec_answers = exec.iter();
@@ -317,8 +336,8 @@ pub(in crate::up) fn disagreement(
         if version < since {
             continue;
         }
-        let Some(listed) = exec_answers
-            .next()
+        let answer = exec_answers.next();
+        let Some(listed) = answer
             .and_then(|answer| words(answer))
             .as_deref()
             .and_then(command_list)
@@ -326,7 +345,7 @@ pub(in crate::up) fn disagreement(
             return unreadable(name);
         };
         if listed != expected_exec(name, with_pre) {
-            return setting(name);
+            return setting(name, answer.map_or("", String::as_str));
         }
     }
     let mut answers = settings.iter();
@@ -334,11 +353,12 @@ pub(in crate::up) fn disagreement(
         if version < since {
             continue;
         }
-        let Some(value) = answers.next().and_then(|answer| words(answer)) else {
+        let answer = answers.next();
+        let Some(value) = answer.and_then(|answer| words(answer)) else {
             return unreadable(name);
         };
         if !empty(&value) {
-            return setting(name);
+            return setting(name, answer.map_or("", String::as_str));
         }
     }
     if exec_answers.next().is_some() || answers.next().is_some() {
@@ -511,11 +531,20 @@ mod tests {
             refused,
             Disagreement::Setting {
                 name: "Environment",
+                value: "as 1 \"LD_PRELOAD=/opt/x.so\"".to_owned(),
                 shared: vec![shared.into()]
             }
         );
+        // The file, the exact setting and value, and whose call it is; no command (orch
+        // on r13c).
         let text = refused.text();
         assert!(text.contains(shared), "{text}");
+        assert!(
+            text.contains("Environment set to as 1 \"LD_PRELOAD=/opt/x.so\""),
+            "{text}"
+        );
+        assert!(text.contains("that person's call"), "{text}");
+        super::super::inspect::assert_no_command(&text);
         assert!(
             text.contains("every other service on this device"),
             "{text}"
@@ -552,11 +581,12 @@ mod tests {
             ),
         ] {
             let mut exec = exec.clone();
-            exec[start] = changed;
+            exec[start] = changed.clone();
             assert_eq!(
                 disagreement(257, &exec, &settings, &unit, true),
                 Some(Disagreement::Setting {
                     name: "ExecStart",
+                    value: changed,
                     shared: Vec::new()
                 })
             );
@@ -571,6 +601,7 @@ mod tests {
             disagreement(257, &exec, &settings, &unit, true),
             Some(Disagreement::Setting {
                 name: "ExecStopPost",
+                value: exec[stop].clone(),
                 shared: Vec::new()
             })
         );
@@ -595,6 +626,7 @@ mod tests {
                 disagreement(257, &exec, &changed, &unit, true),
                 Some(Disagreement::Setting {
                     name,
+                    value: value.to_owned(),
                     shared: Vec::new()
                 }),
                 "{name}"
@@ -606,6 +638,7 @@ mod tests {
             disagreement(257, &exec, &settings, &moved, true),
             Some(Disagreement::Setting {
                 name: "FragmentPath",
+                value: moved[0].clone(),
                 shared: Vec::new()
             })
         );

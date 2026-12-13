@@ -22,9 +22,10 @@ use std::{
     },
 };
 
-/// Explain a local refusal without exposing enrollment input or command arguments.
-fn refused(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, message)
+/// Explain a local refusal without exposing enrollment input or command arguments. A text
+/// built at run time names only paths, process IDs, programs and packages.
+fn refused(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message.into())
 }
 
 /// Inspect an entry itself, including dangling symlinks, without creating anything.
@@ -39,6 +40,9 @@ fn existing(path: &Path) -> io::Result<Option<fs::Metadata>> {
 /// Kernel and manager inspection stays separate from filesystem installation writes.
 #[path = "up_inspect.rs"]
 mod inspect;
+/// The check that a refusal about other software prints no command, for `up`'s tests.
+#[cfg(test)]
+pub(super) use inspect::assert_no_command;
 
 /// Setting aside an install no journal records, with every proof first (#801 L1, Astra #901
 /// r14).
