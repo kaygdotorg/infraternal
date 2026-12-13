@@ -925,6 +925,44 @@ fn render_plist(executable: &Path) -> io::Result<String> {
     render_plist_for(LABEL, executable)
 }
 
+/// Every machine property list an install of any build has written under [`LABEL`], with the
+/// commit that made that form, oldest first. Earlier forms used the old label at its own path
+/// and are the old-name migration's (#580), never this label's.
+///
+/// A set aside of an install no journal records moves a property list only when it is
+/// byte-equal to one of these (#876, Astra #901 r15 on the Mac): then `up` wrote it, whichever
+/// build did. A change to the rendering adds a row here; the test
+/// `the_current_plist_is_the_last_written_form` fails until it does.
+const WRITTEN_PLISTS: &[(&str, &str)] = &[(
+    "15cf29a3eb",
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+     <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+     <plist version=\"1.0\"><dict>\n\
+     <key>Label</key><string>kayg.infraternal.mesh</string>\n\
+     <key>ProgramArguments</key><array>\n\
+     <string>/Library/Application Support/infraternal/bin/infraternal</string><string>agent</string><string>run</string>\n\
+     <string>--data</string><string>/Library/Application Support/infraternal/agent</string>\n\
+     <string>--state</string><string>/Library/Application Support/infraternal/state</string>\n\
+     </array>\n\
+     <key>RunAtLoad</key><true/>\n\
+     <key>KeepAlive</key><true/>\n\
+     <key>ThrottleInterval</key><integer>5</integer>\n\
+     <key>ProcessType</key><string>Interactive</string>\n\
+     <key>StandardOutPath</key><string>/dev/null</string>\n\
+     <key>StandardErrorPath</key><string>/dev/null</string>\n\
+     </dict></plist>\n",
+)];
+
+/// Whether `contents` is byte-equal to a machine property list some build's install wrote
+/// under [`LABEL`] ([`WRITTEN_PLISTS`]). This is the proof a set aside needs before it moves a
+/// property list no journal records; anything else is never moved.
+#[must_use]
+pub fn is_written_machine_plist(contents: &[u8]) -> bool {
+    WRITTEN_PLISTS
+        .iter()
+        .any(|(_, written)| written.as_bytes() == contents)
+}
+
 /// Whether `contents` is exactly the property list an install of this build writes for the
 /// machine binary. A join settle's recovery proves with it that a plist an interrupted
 /// install left is its own before it removes it (#876, #801 L1); anything else is kept.
@@ -1125,6 +1163,22 @@ mod tests {
             assert!(plist.contains(value), "missing {value:?} in {plist}");
         }
         assert!(!plist.contains("--fd"));
+    }
+
+    /// The property list this build writes is the last row of the written forms, so a change
+    /// to the rendering can't land without its row, and a set aside keeps recognising every
+    /// install `up` made under this label.
+    #[test]
+    fn the_current_plist_is_the_last_written_form() {
+        let current = render_plist(Path::new(MACHINE_BINARY)).expect("render the plist");
+        let (_, last) = super::WRITTEN_PLISTS.last().expect("a written form");
+        assert_eq!(current, *last);
+        assert!(super::is_written_machine_plist(current.as_bytes()));
+        assert!(!super::is_written_machine_plist(
+            current.replace("Interactive", "Background").as_bytes()
+        ));
+        let old = render_plist_for(LEGACY.label, Path::new(MACHINE_BINARY)).expect("old plist");
+        assert!(!super::is_written_machine_plist(old.as_bytes()));
     }
 
     /// A root-mode install of a build before #580 differs from a new one only in its label, so
