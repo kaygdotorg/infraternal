@@ -21,6 +21,8 @@ pub(crate) use infraternal_shim::startup::Options;
 /// This final private route can only start the shim using its shared runner.
 #[cfg(all(feature = "session-payload", target_os = "linux"))]
 pub(crate) fn payload_entry() -> std::process::ExitCode {
+    use crate::cli::output::Exit;
+
     let mut arguments = std::env::args_os().skip(1);
     if arguments.next().is_none_or(|command| command != "__shim") {
         return crate::output::refuse(
@@ -28,7 +30,7 @@ pub(crate) fn payload_entry() -> std::process::ExitCode {
             "internal.session",
             "Invalid session startup command",
             "Use the full host build for operator commands.",
-            2,
+            Exit::Usage,
         );
     }
     let arguments: Vec<_> = arguments.collect();
@@ -38,7 +40,7 @@ pub(crate) fn payload_entry() -> std::process::ExitCode {
             "internal.shim",
             "Invalid session startup arguments",
             "Check the session configuration.",
-            2,
+            Exit::Usage,
         );
     };
     if options.run().is_ok() {
@@ -49,7 +51,7 @@ pub(crate) fn payload_entry() -> std::process::ExitCode {
             "internal.shim",
             "Session startup failed",
             "Check the session configuration.",
-            1,
+            Exit::Failed,
         )
     }
 }

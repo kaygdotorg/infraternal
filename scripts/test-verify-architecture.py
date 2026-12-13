@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # renamed or dropped must change this list in the same commit, so a lost check is visible.
 GATE_ROWS = [
     "artifact size gate", "release deployment checks", "Nix Cargo vendoring", "Nix release inputs", "fmt", "migration names", "migration tooling tests",
-    "migration fixture", "VT native fmt", "CLI plugin compile-out", "clippy", "release feature sets",
+    "migration fixture", "VT native fmt", "CLI plugin compile-out", "session payload", "clippy", "release feature sets",
     "macOS compile", "iOS compile", "iOS dependency guard", "native and fuzz crypto providers",
     "test-only features absent", "stand-in browser oracles", "terminal relay guard",
     "terminal relay guard tests",
@@ -33,7 +33,7 @@ GATE_ROWS = [
     "Traefik component manifest", "release component publication", "release signer",
     "staged Mac signing", "test", "VNC Apple account probe", "tracer unit suite",
     "browser extension tests", "SSH inode reuse fixture", "shim process-per-user",
-    "shim process-per-user clippy",
+    "shim process-per-user clippy", "server default clippy",
     "shim feature sets", "cargo-deny", "server feature-gated tests compile", "gate architecture", "doc coverage ratchet",
     "shape lints off (D351)", "doc comments on diff", "fixed test waits", "no middle dots", "TypeScript gate",
     "first-anchor vectors", "write-proof signature vector",

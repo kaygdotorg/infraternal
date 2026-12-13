@@ -262,7 +262,7 @@ fn release_service_with_storage(
 /// Release services that tests put in place of the production one, by data folder, so the whole
 /// server (browser socket, bearer API and control socket) runs against a throwaway signed channel
 /// and a recording applier.
-#[cfg(test)]
+#[cfg(all(test, feature = "remote", feature = "mesh", feature = "ssh"))]
 pub(crate) mod test_services {
     use infraternal_plugin_release::{latest::ReleaseEngine, service::ReleaseService};
     use std::{
@@ -327,7 +327,7 @@ pub(crate) async fn plugin(
         );
     let storage = crate::release_store::storage(pool.clone(), database);
     let service = release_service_with_storage(pool.clone(), storage, &state);
-    #[cfg(test)]
+    #[cfg(all(test, feature = "remote", feature = "mesh", feature = "ssh"))]
     let service = test_services::installed(&state).unwrap_or(service);
     // The private control socket runs `infraternal server update` through this same service (D400).
     if !filename.is_empty() {

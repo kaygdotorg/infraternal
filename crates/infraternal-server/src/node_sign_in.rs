@@ -53,6 +53,7 @@ use infraternal_plugin_api::login_access::LoginGrant;
 use infraternal_plugin_remote::node_permission::{
     self, Grant, MAX_STREAM, Permission, Scope, Subject,
 };
+#[cfg(any(feature = "mesh", test))]
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
 use std::{
@@ -68,8 +69,10 @@ use tokio::sync::{Notify, Semaphore};
 use uuid::Uuid;
 
 /// The most authorization generations kept.
+#[cfg(any(feature = "mesh", test))]
 pub(crate) const MAX_AUTHORIZATIONS: i64 = 16_384;
 /// The most undelivered ends kept.
+#[cfg(any(feature = "mesh", test))]
 pub(crate) const MAX_ENDS: i64 = 16_384;
 /// The most ends in flight at once.
 const IN_FLIGHT: usize = 16;
@@ -81,11 +84,13 @@ const RETRY_AFTER: [u64; 4] = [5, 30, 300, 1_800];
 const RETIRE_SKEW: i64 = node_permission::CLOCK_SKEW.cast_signed();
 /// What a signed permission says about the connection bound it carries, so [`NodeEnds::issue`]
 /// can store the deadline the node holds and not the one that was asked for.
+#[cfg(any(feature = "mesh", test))]
 pub(crate) trait SignedDeadline {
     /// The signed `stream_until`, given the one that was requested.
     fn stream_until(&self, requested: u64) -> u64;
 }
 
+#[cfg(any(feature = "mesh", test))]
 impl SignedDeadline for crate::grant_key::Signed {
     fn stream_until(&self, _requested: u64) -> u64 {
         self.stream_until
@@ -93,6 +98,7 @@ impl SignedDeadline for crate::grant_key::Signed {
 }
 
 /// A signer that returns nothing about the bound (tests) keeps the requested one.
+#[cfg(test)]
 impl SignedDeadline for () {
     fn stream_until(&self, requested: u64) -> u64 {
         requested
@@ -100,6 +106,7 @@ impl SignedDeadline for () {
 }
 
 /// A stand-in signature that only counts generations (tests).
+#[cfg(test)]
 impl SignedDeadline for u64 {
     fn stream_until(&self, requested: u64) -> u64 {
         requested
@@ -181,6 +188,7 @@ pub(crate) type GrantReader = Arc<dyn Fn(String, Uuid) -> Boxed<Option<LoginGran
 /// The id nodes know a sign-in by: the first 16 bytes of a domain-separated
 /// SHA-256 of its stored hash, so a node learns nothing it could present as the
 /// sign-in itself.
+#[cfg(any(feature = "mesh", test))]
 pub(crate) fn sign_in_id(session_hash: &str) -> Uuid {
     let mut digest = Sha256::new();
     digest.update(b"infraternal.sign-in.v1\0");
@@ -220,12 +228,14 @@ pub(crate) fn unix_now() -> u64 {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Refused {
     /// The bounds are reached; the client uses the server path.
+    #[cfg(any(feature = "mesh", test))]
     Full,
     /// The database could not be written.
     Unavailable,
 }
 
 /// One permission about to be signed.
+#[cfg(any(feature = "mesh", test))]
 pub(crate) struct Authorization<'a> {
     /// The sign-in's node-facing id.
     pub(crate) sign_in: Uuid,
@@ -315,6 +325,7 @@ impl NodeEnds {
     /// `session` on `host` runs as; `None` when that could not be read. A shell
     /// with no record, or on the node's default account, is allowed only by the
     /// any-account rule (fail closed until the node confirms an account).
+    #[cfg(any(feature = "mesh", test))]
     pub(crate) async fn account_verdict(
         &self,
         person: &str,
@@ -335,6 +346,7 @@ impl NodeEnds {
 
     /// A receiver that changes each time a new rule revision has been applied
     /// completely (every grant read, every narrowed row cut).
+    #[cfg(any(feature = "mesh", test))]
     pub(crate) fn subscribe_applied(&self) -> tokio::sync::watch::Receiver<i64> {
         self.applied.subscribe()
     }
@@ -438,6 +450,7 @@ impl NodeEnds {
     /// # Errors
     /// [`Refused::Full`] at the bounds, [`Refused::Unavailable`] when the revision
     /// moved, `sign` refused or the database failed.
+    #[cfg(any(feature = "mesh", test))]
     pub(crate) async fn issue<T: SignedDeadline>(
         &self,
         authorization: &Authorization<'_>,
@@ -554,6 +567,7 @@ impl NodeEnds {
     ///
     /// # Errors
     /// Refuses when the matching authorization is gone or storage fails.
+    #[cfg(any(feature = "mesh", test))]
     pub(crate) async fn audit_admission(
         &self,
         sign_in: Uuid,
@@ -595,6 +609,7 @@ impl NodeEnds {
     ///
     /// # Errors
     /// Reports a database error; the caller refuses.
+    #[cfg(any(feature = "mesh", test))]
     pub(crate) async fn shell_account(&self, session: Uuid) -> Result<Option<Option<String>>, ()> {
         let pool = self.pool().map_err(|_| ())?;
         let row = sqlx::query("SELECT account FROM node_shells WHERE session=?")
@@ -606,6 +621,7 @@ impl NodeEnds {
     }
 
     /// Record the account a shell opened on the server path runs as.
+    #[cfg(any(feature = "mesh", test))]
     pub(crate) async fn note_shell(
         &self,
         session: Uuid,

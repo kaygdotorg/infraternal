@@ -8,6 +8,7 @@ with ring and its existing algorithm policy.
 
 | Local patch | Status after the upstream update |
 | --- | --- |
+| PKCS#5 without RSA (#912) | Keep decryption and padding errors before reporting the unsupported key type. |
 | Manual receive credit and strict window accounting (#221) | Retained. Upstream channel state checks do not provide acknowledged credit updates independent of blocked output. |
 | Owned server connection future | Retained. Host-key verification does not replace cancellation by the connection owner. |
 | Deferred request reply ownership and ordering | Retained. The upstream channel checks and the local reply queue have separate roles. |

@@ -6,7 +6,7 @@ use std::time::Duration;
 use std::{
     collections::HashMap,
     io::{Read, Write},
-    net::{SocketAddr, TcpListener},
+    net::TcpListener,
     sync::{
         Mutex as StdMutex,
         atomic::{AtomicUsize, Ordering},
@@ -106,7 +106,8 @@ impl Bucket {
     }
     /// Starts a bucket serving `files` on the fixed loopback `address`, for a proof whose
     /// server must find the same origin again after a reboot (#211 S4).
-    pub(crate) fn at(address: SocketAddr, files: HashMap<String, Vec<u8>>) -> Self {
+    #[cfg(feature = "remote")]
+    pub(crate) fn at(address: std::net::SocketAddr, files: HashMap<String, Vec<u8>>) -> Self {
         Self::on(
             TcpListener::bind(address).unwrap(),
             files,

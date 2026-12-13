@@ -1046,6 +1046,8 @@ rust_lane_host_shim_sets() {
 # Host lane, group 3.
 rust_lane_host_rest() {
     local mode="$1"
+    # Workspace feature unification enables remote and hides unused local-server code (#912).
+    rust_run_gate "server default clippy" cargo clippy --locked --package infraternal-server --lib --tests -- -D warnings
     # This probe is opt-in and stays outside the release feature sets.
     rust_run_gate "VNC Apple account probe" cargo test --locked --package infraternal-plugin-vnc --features apple-login
     rust_run_gate "SSH inode reuse fixture" scripts/test-ssh-inode-reuse
@@ -1062,6 +1064,8 @@ rust_lane_host_rest() {
 rust_lane_cross() {
     local mode="$1"
     rust_run_gate "CLI plugin compile-out" rust_check_cli_plugin_compile_out
+    # The Linux shim entry point is absent from the workspace build (#914).
+    rust_run_gate "session payload" cargo check --locked --package infraternal --features session-payload --all-targets
     rust_run_gate "release feature sets" rust_check_release_feature_sets
     rust_run_gate "test-only features absent" rust_check_test_only_features_absent
     # cfg(target_os = "macos") code, type-checked from Linux; SKIP on a Mac (#260).

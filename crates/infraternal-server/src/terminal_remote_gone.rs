@@ -23,6 +23,7 @@ const EXPIRE_BATCH: i64 = 500;
 static RESERVED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Note that a reservation row was just recorded (see [`RESERVED`]).
+#[cfg(any(feature = "mesh", test))]
 pub(crate) fn reserved() {
     RESERVED.notify_waiters();
 }

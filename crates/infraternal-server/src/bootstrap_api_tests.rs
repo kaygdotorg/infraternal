@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
-use futures_util::{SinkExt, Stream, StreamExt};
+use futures_util::{SinkExt, StreamExt};
 use infraternal_plugin_ssh::{
     bootstrap::{Authority, Backend, Resolved},
     install::{BinaryPaths, JoinMaterial},
@@ -914,9 +914,12 @@ async fn captured_setup_stderr_is_exposed_only_on_key_driven_bootstrap_events() 
     drop(auth);
 }
 
+/// Read the failure record from a remote bootstrap attempt.
+#[cfg(feature = "remote")]
 async fn failed_event<S>(socket: &mut S) -> serde_json::Value
 where
-    S: Stream<Item = Result<ClientMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    S: futures_util::Stream<Item = Result<ClientMessage, tokio_tungstenite::tungstenite::Error>>
+        + Unpin,
 {
     loop {
         let response = tokio::time::timeout(Duration::from_secs(2), socket.next())

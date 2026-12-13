@@ -1,5 +1,8 @@
 //! Ciphertext-only browser mesh relay entrance and fail-closed lease gate (D163, D427, D432, #580).
 //!
+//! Mesh builds without remote transport expose just the paths. Tests also build the
+//! handlers so local refusals are covered without connecting to a device.
+//!
 //! ## Zero-visibility server boundary (D427, D432)
 //!
 //! This module owns **no** `WireGuard` private key and never decrypts browser traffic. The
@@ -52,6 +55,12 @@
 //! post-quantum handshake fragments and `WireGuard` ciphertext. WSS and leg B are both ordered
 //! and reliable, so nothing is lost between the browser and the node on this route.
 
+/// Route names shared with mesh builds that have no remote transport.
+mod paths;
+pub use paths::{
+    BROWSER_EXTENSION_PIN_PATH, BROWSER_LEASE_PATH, BROWSER_PIN_PATH, BROWSER_RELAY_PATH,
+};
+
 use crate::{auth::Auth, runtime::ClientAddress, websocket::session_cookie};
 use axum::{
     Json, Router,
@@ -68,13 +77,12 @@ use bytes::{Bytes, BytesMut};
 use futures_util::{Sink, Stream};
 use infraternal_plugin_relay::{
     browser_lease::{BrowserLeaseIssuer, BrowserLeaseVerifier},
-    relay::{BrowserAdmissionScope, Limits, LocalRelayPeer, StreamAcceptor},
-    wire::{HostId, Token},
+    relay::{BrowserAdmissionScope, Limits, StreamAcceptor},
 };
 #[cfg(feature = "remote")]
 use infraternal_plugin_relay::{
-    relay::LocalRelayEvent,
-    wire::{LinkId, Notice},
+    relay::{LocalRelayEvent, LocalRelayPeer},
+    wire::{HostId, LinkId, Notice, Token},
 };
 use rand::random;
 use serde::Deserialize;
@@ -96,12 +104,6 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::watch,
 };
-
-/// Public path for requesting a short-lived signed browser relay lease.
-pub const BROWSER_LEASE_PATH: &str = "/v1/mesh/browser-lease";
-
-/// Public path for the ciphertext-only browser mesh peer WebSocket relay entrance.
-pub const BROWSER_RELAY_PATH: &str = "/v1/mesh/browser-relay";
 
 /// Maximum pre-authentication bytes accepted on `/v1/mesh/browser-relay` before admission.
 const PRE_AUTH_READ_BUDGET: usize = 16 * 1024;
@@ -125,9 +127,6 @@ const SESSION_SCOPE_DOMAIN: &[u8] = b"infraternal.browser.session.v1";
 
 /// The header prefix that marks a request authenticated by an extension terminal ticket.
 const EXTENSION_AUTHORIZATION: &str = "Infraternal-Extension ";
-
-/// Public path for the extension's proof-authenticated read of a node's key to pin.
-pub const BROWSER_EXTENSION_PIN_PATH: &str = "/v1/mesh/browser-extension/pin";
 
 /// Bounded per-account active stream counter for `/v1/mesh/browser-relay`.
 #[derive(Default)]
@@ -193,14 +192,17 @@ pub(crate) struct BrowserMeshState {
     #[cfg(all(feature = "remote", feature = "mesh"))]
     terminals: Option<crate::websocket::WebSocketState>,
     /// One relay bridge per target node, created on its first lease and gone once idle.
+    #[cfg(feature = "remote")]
     bridges: Bridges,
 }
 
 /// Each node's relay bridge by host id. The bridge tasks hold it too, so one that carries no
 /// pair any more removes itself (and its place in the relay table) instead of lingering.
+#[cfg(feature = "remote")]
 type Bridges = Arc<Mutex<HashMap<[u8; 16], NodeBridge>>>;
 
 /// Numbers bridges, so an idle one removes only its own registry entry.
+#[cfg(feature = "remote")]
 static NEXT_BRIDGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl BrowserMeshState {
@@ -223,6 +225,7 @@ impl BrowserMeshState {
             local_embedded_host_id,
             #[cfg(all(feature = "remote", feature = "mesh"))]
             terminals: None,
+            #[cfg(feature = "remote")]
             bridges: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -307,29 +310,35 @@ pub(crate) fn router_with_state(state: Arc<BrowserMeshState>) -> Router {
         .with_state(state)
 }
 
-/// Public path for reading a target node's browser identity key to pin.
-pub const BROWSER_PIN_PATH: &str = "/v1/mesh/browser-pin";
-
 /// The browser's address inside its private per-link tunnel (never a mesh address).
+#[cfg(feature = "remote")]
 const LINK_BROWSER_IPV4: Ipv4Addr = Ipv4Addr::new(169, 254, 81, 2);
 /// The node's address inside the private per-link tunnel.
+#[cfg(feature = "remote")]
 const LINK_NODE_IPV4: Ipv4Addr = Ipv4Addr::new(169, 254, 81, 1);
 /// Lease lifetime: long enough for the browser to connect, short enough to bound replay.
+#[cfg(feature = "remote")]
 const LEASE_TTL_SECS: i64 = 60;
 /// Time a node's agent has to answer `browser_peer.open` or `browser_peer.identity`.
+#[cfg(feature = "remote")]
 const NODE_CALL_TIME: std::time::Duration = std::time::Duration::from_secs(10);
 /// Time a lease's pair has to link on the relay before the bridge gives the node link up.
+#[cfg(feature = "remote")]
 const LINK_TIME: std::time::Duration = std::time::Duration::from_secs(30);
 /// Node datagrams queued for one browser while its relay stream has no room. A browser that lets
 /// this fill has stopped reading; its pair is unlinked so it cannot hold up the bridge's other
 /// pairs (each at most 1,500 bytes, so at most ~384 KiB per pair).
+#[cfg(feature = "remote")]
 const TO_BROWSER_QUEUE: usize = 256;
 
 /// Leases issued and datagrams carried, for the proof counters and the operator log.
+#[cfg(feature = "remote")]
 pub(crate) static LEASES_ISSUED: AtomicUsize = AtomicUsize::new(0);
 /// Datagrams the bridges carried from browsers to nodes.
+#[cfg(feature = "remote")]
 pub(crate) static DATAGRAMS_TO_NODES: AtomicUsize = AtomicUsize::new(0);
 /// Datagrams the bridges carried from nodes to browsers.
+#[cfg(feature = "remote")]
 pub(crate) static DATAGRAMS_TO_BROWSERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Request body for `POST /v1/mesh/browser-lease`.
@@ -1068,29 +1077,36 @@ async fn extension_pin(
 /// the request used), the host must be `user`'s, its device must end browser peers
 /// (`BROWSER_PEER_CAPABILITY`, else `no_private_route` before it is asked anything), and it
 /// must report its key.
+#[cfg(feature = "remote")]
 async fn pin_reply(state: &BrowserMeshState, user: &str, host: uuid::Uuid) -> Response {
     if state.local_embedded_host_id == Some(host) {
         return embedded_refused();
     }
-    #[cfg(all(feature = "remote", feature = "mesh"))]
-    {
-        let Some(terminals) = state.terminals.as_ref() else {
-            return refused(StatusCode::SERVICE_UNAVAILABLE, MeshRefusal::Unavailable);
-        };
-        // Another person's device is refused like a missing one, saying nothing about it.
-        if !terminals.owns_host(user, host).await {
-            return refused(StatusCode::FORBIDDEN, MeshRefusal::Unavailable);
-        }
-        let Some(agent) = terminals.remote_hosts().actor(host).await else {
-            return refused(StatusCode::SERVICE_UNAVAILABLE, MeshRefusal::Unavailable);
-        };
-        return pin_from_device(&agent, host).await;
+    let Some(terminals) = state.terminals.as_ref() else {
+        return refused(StatusCode::SERVICE_UNAVAILABLE, MeshRefusal::Unavailable);
+    };
+    // Another person's device is refused like a missing one, saying nothing about it.
+    if !terminals.owns_host(user, host).await {
+        return refused(StatusCode::FORBIDDEN, MeshRefusal::Unavailable);
     }
-    #[allow(unreachable_code)]
-    {
-        let _ = (user, host);
+    let Some(agent) = terminals.remote_hosts().actor(host).await else {
+        return refused(StatusCode::SERVICE_UNAVAILABLE, MeshRefusal::Unavailable);
+    };
+    pin_from_device(&agent, host).await
+}
+
+/// Without remote transport, keep the embedded-device refusal and fail closed for other pins.
+#[cfg(not(feature = "remote"))]
+fn pin_reply(
+    state: &BrowserMeshState,
+    _user: &str,
+    host: uuid::Uuid,
+) -> std::future::Ready<Response> {
+    std::future::ready(if state.local_embedded_host_id == Some(host) {
+        embedded_refused()
+    } else {
         refused(StatusCode::SERVICE_UNAVAILABLE, MeshRefusal::Unavailable)
-    }
+    })
 }
 
 /// The part of [`pin_reply`] that asks the device `agent` of `host` for its key. A device
@@ -1125,10 +1141,10 @@ async fn pin_from_device(agent: &crate::embedded::EmbeddedAgent, host: uuid::Uui
 }
 
 /// What the bridge task of one node is asked to do.
+#[cfg(feature = "remote")]
 enum BridgeCommand {
     /// Carry a new pair: request `token` on the relay and copy its datagrams to and from the
     /// node's `link` on `agent`.
-    #[cfg(feature = "remote")]
     Add {
         token: Token,
         link: u32,
@@ -1167,17 +1183,18 @@ pub(crate) struct RuleWatch {
 
 /// The relay bridge of one target node: its handle.
 #[derive(Clone)]
+#[cfg(feature = "remote")]
 pub(crate) struct NodeBridge {
     commands: tokio::sync::mpsc::Sender<BridgeCommand>,
     /// This bridge's number, so it removes only its own entry from `Bridges`.
     id: u64,
 }
 
+#[cfg(feature = "remote")]
 impl NodeBridge {
     /// Start the bridge task that owns `peer`, the node's place in the relay table, as the
     /// bridge of `host` in `registry` (which the task leaves once it carries no pair). With
     /// `rules`, every applied login-rule revision ends the pairs the rules no longer allow.
-    #[cfg(feature = "remote")]
     fn start(
         peer: LocalRelayPeer,
         registry: Bridges,

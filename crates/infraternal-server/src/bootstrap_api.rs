@@ -306,12 +306,14 @@ enum SocketMode {
 }
 
 /// Per-upgrade mode and optional API-key caller travel together into the socket task.
+#[cfg_attr(not(feature = "remote"), derive(Clone, Copy))]
 struct UpgradeContext {
     mode: SocketMode,
     #[cfg(feature = "remote")]
     api_key: Option<ApiKeyCaller>,
 }
 
+/// Move the admitted caller and its limits into the socket task.
 #[inline(never)]
 fn upgrade_admitted(
     ws: WebSocketUpgrade,

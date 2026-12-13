@@ -2,28 +2,24 @@
 use super::*;
 
 /// The browser socket cannot delete a member until its exact passkey proof arrives.
-#[cfg(feature = "remote")]
 #[tokio::test]
 async fn review_mesh_delete_requires_fresh_passkey_tap() {
     mesh_delete_with_plugin_change(&[]).await;
 }
 
 /// A pending Mesh member deletion is refused if the Mesh plugin is disabled before finish.
-#[cfg(feature = "remote")]
 #[tokio::test]
 async fn a_pending_mesh_delete_is_refused_after_disable() {
     mesh_delete_with_plugin_change(&[false]).await;
 }
 
 /// A pending Mesh member deletion is refused after Mesh is disabled and re-enabled.
-#[cfg(feature = "remote")]
 #[tokio::test]
 async fn a_pending_mesh_delete_is_refused_after_disable_and_enable() {
     mesh_delete_with_plugin_change(&[false, true]).await;
 }
 
 /// The same approved operation must fail when the issuing Mesh generation ends.
-#[cfg(feature = "remote")]
 async fn mesh_delete_with_plugin_change(changes: &[bool]) {
     let (mut f, address, server) = socket_fixture().await;
     sqlx::query("UPDATE sessions SET fresh=0")
@@ -245,7 +241,6 @@ async fn mesh_delete_with_plugin_change(changes: &[bool]) {
 }
 
 /// Once the SQLite worker owns COMMIT, disable cannot mask the result or its notification.
-#[cfg(feature = "remote")]
 #[tokio::test]
 async fn mesh_disable_preserves_an_accepted_deletion_commit() {
     let mut f = fixture().await;
@@ -354,7 +349,6 @@ async fn mesh_disable_preserves_an_accepted_deletion_commit() {
 }
 
 /// Disabling Mesh drops its commit fence before persisting settings, avoiding SQLite writer deadlocks.
-#[cfg(feature = "remote")]
 #[tokio::test]
 async fn mesh_disable_releases_commit_guard_before_persisting() {
     let f = fixture().await;

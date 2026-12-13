@@ -72,13 +72,16 @@ mod passkey_domain;
 /// Account retirement and durable host login cleanup.
 #[cfg(feature = "remote")]
 mod people_removal;
-#[cfg(test)]
+#[cfg(all(test, feature = "mesh"))]
 pub(crate) use extension_profiles::test_extension_proof;
+pub(crate) use extension_profiles::{ExtensionProfileRoute, extension_profile_route};
+#[cfg(all(feature = "mesh", any(test, feature = "remote")))]
 pub(crate) use extension_profiles::{
-    ExtensionProfileRoute, ExtensionRelay, TerminalUse, extension_profile_route,
-    extension_profile_scope, extension_proof_headers_well_formed,
+    ExtensionRelay, TerminalUse, extension_profile_scope, extension_proof_headers_well_formed,
 };
-pub(crate) use http::{AdmittedBrowserSession, no_store, refresh_api_cookie};
+#[cfg(all(feature = "mesh", any(test, feature = "remote")))]
+pub(crate) use http::no_store;
+pub(crate) use http::{AdmittedBrowserSession, refresh_api_cookie};
 pub use passkey_domain::PasskeyDomainRefusal;
 /// The signed-in browser's push notification routes (#770).
 mod push_settings;
@@ -107,6 +110,7 @@ mod wraps;
 
 pub(crate) use action_tap::{TapAction, require_tap_tx};
 /// 32 random bytes, base64url: an unguessable single-use capability id.
+#[cfg(feature = "remote")]
 pub(crate) use crypto::random as random_capability;
 use crypto::{constant_prf_input, prf_salt, random};
 pub(crate) use crypto::{hash, session_incarnation};
@@ -469,6 +473,7 @@ pub struct Auth {
     /// Each account's own committed changes to waiting-device approval authority.
     inbox_role_changes: Arc<account_events::AccountEvents>,
     /// Cap long requests even when clients reuse a valid capability.
+    #[cfg(feature = "remote")]
     join_approval_waiters: Arc<tokio::sync::Semaphore>,
     /// How many Argon2 recovery hashes and checks may run at once; every clone shares it.
     kdf: crypto::KdfBudget,
@@ -768,6 +773,7 @@ impl Auth {
             join_approval_changes: Arc::default(),
             inbox_changes: Arc::default(),
             inbox_role_changes: Arc::default(),
+            #[cfg(feature = "remote")]
             join_approval_waiters: Arc::new(tokio::sync::Semaphore::new(128)),
             kdf: crypto::KdfBudget::new(),
             push,

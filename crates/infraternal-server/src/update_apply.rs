@@ -1597,7 +1597,7 @@ async fn healthz(address: SocketAddr) -> bool {
 }
 
 /// The trial's `/healthz` probe, for the root staging proof's own readiness waits.
-#[cfg(test)]
+#[cfg(all(test, feature = "remote"))]
 pub(crate) async fn healthz_for_tests(address: SocketAddr) -> bool {
     healthz(address).await
 }
