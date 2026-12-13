@@ -18,7 +18,7 @@ struct ServerStep: View {
             VStack(alignment: .leading, spacing: 16) {
                 ForEach(model.afterUninstall, id: \.self) { fact in
                     Text(fact)
-                        .font(TypeRole.label)
+                        .typeRole(.label)
                         .foregroundStyle(Ink.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                         // The commands in these notes can be selected and copied.
@@ -73,7 +73,7 @@ struct SetupStep: View {
                 .disabled(model.progress != nil)
                 Text("Next, macOS asks an administrator to approve the mesh helper once. "
                     + "Then you approve this Mac with your passkey on your server.")
-                    .font(TypeRole.label)
+                    .typeRole(.label)
                     .foregroundStyle(Ink.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -127,10 +127,10 @@ struct ApprovalStep: View {
             if model.screen == .approving, let approval = model.approval {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("The page must show this host key")
-                        .font(TypeRole.label)
+                        .typeRole(.label)
                         .foregroundStyle(Ink.secondary)
                     Text(approval.machineKey)
-                        .font(TypeRole.body)
+                        .typeRole(.body)
                         .foregroundStyle(Ink.text)
                         .textSelection(.enabled)
                         .accessibilityIdentifier("machine-key")

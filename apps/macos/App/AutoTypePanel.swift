@@ -8,6 +8,27 @@ import AppKit
 import Combine
 import SwiftUI
 
+/// The floating chrome every auto-type panel shares, the card and the status
+/// line alike: above normal windows on every space and over full-screen apps,
+/// kept out of window-list captures (`sharingType` `.none`), see-through so the
+/// glass draws its own shape, still shown when this app is not active, and
+/// kept after closing so its owner decides when it goes. Each panel adds its
+/// own focus rules on top: the card may take key focus, the status line never.
+extension NSPanel {
+    /// Applies the shared chrome. Call it once, right after the panel is made.
+    @MainActor
+    func useAutoTypeFloatingChrome() {
+        sharingType = .none
+        isFloatingPanel = true
+        level = .floating
+        hidesOnDeactivate = false
+        isReleasedWhenClosed = false
+        isOpaque = false
+        backgroundColor = .clear
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+    }
+}
+
 /// The floating panel the auto-type card lives in (#888, D491).
 ///
 /// It is non-activating: the app the person was typing into stays the active app
@@ -57,16 +78,9 @@ final class AutoTypePanel: NSPanel {
         let style: NSWindow.StyleMask = [.titled, .closable, .nonactivatingPanel, .fullSizeContentView]
         #endif
         self.init(contentRect: NSRect(x: 0, y: 0, width: 720, height: 420), styleMask: style, backing: .buffered, defer: true)
-        sharingType = .none
-        isFloatingPanel = true
-        level = .floating
-        hidesOnDeactivate = false
+        useAutoTypeFloatingChrome()
         becomesKeyOnlyIfNeeded = false
-        isReleasedWhenClosed = false
-        isOpaque = false
-        backgroundColor = .clear
         animationBehavior = .utilityWindow
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         switch chrome {
         case .window:
             // The glass runs under a see-through title bar; the frame gives the
@@ -512,6 +526,9 @@ final class AutoTypeCardPresenter {
         let root = card
             .environment(\.autoTypeCardMetrics, placed.metrics)
             .environment(\.autoTypeCardTitleBar, panel.windowButtonsPlace ?? .standard)
+            // The card sets the same fonts itself; every panel root sets them
+            // too, so no hosted view falls back to the defaults (#888).
+            .environment(\.appFonts, LookFonts.current())
             // The card fills the whole window, under the see-through title bar
             // too, so the frame and the card are one surface.
             .ignoresSafeArea()
@@ -527,12 +544,13 @@ final class AutoTypeCardPresenter {
         panel.contentViewController = host
         panel.place(placed.frame)
         panel.resigned = { [weak source] in
-            guard let source, source.gate == .open else { return }
+            // Only an unlock prompt may take the keys without closing the card.
+            guard let source, source.gate != .touchID, source.gate != .passkey else { return }
             source.close()
         }
         panel.closeRequested = { [weak source] in source?.close() }
         self.panel = panel
-        // Touch ID's prompt takes key focus while it is up. When it passes and the
+        // Touch ID's or the passkey's prompt takes key focus while it is up. When it passes and the
         // list opens, the panel takes the keys back, still without activating
         // this app, so the person's next key reaches the card and not the target.
         lastGate = source.gate
@@ -540,7 +558,7 @@ final class AutoTypeCardPresenter {
             // The publisher fires before the change lands; read the gate after it.
             Task { @MainActor in
                 guard let self, let source, let panel = self.panel else { return }
-                if self.lastGate == .touchID, source.gate == .open {
+                if self.lastGate == .touchID || self.lastGate == .passkey, source.gate == .open {
                     panel.orderFrontRegardless()
                     panel.makeKey()
                 }

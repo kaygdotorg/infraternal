@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Role: put the fonts the app's settings offer into a Mac app bundle (#888).
+#
+#   scripts/macos-app-fonts /absolute/Some.app
+#
+# The Mac app draws its text in the look's fonts (ios/Shared/AppFonts.swift),
+# the same faces the iPhone app bundles: ios/App/Fonts (Maple Mono NF, Victor
+# Mono Bold) and ios/App/Fonts/Web (scripts/ios/gen-fonts). This copies every
+# face, with each family's licence text as the OFL requires, into one flat
+# folder, Contents/Resources/Fonts. The bundle's Info.plist names that folder
+# in ATSApplicationFontsPath, so macOS registers the faces for the app when it
+# launches and no code has to. One flat folder, because the key names a
+# folder of fonts; whether macOS also looks in its subfolders is not
+# documented, and the file names never clash.
+#
+# scripts/macos-app-bundle and scripts/macos-autotype-mock both call it, so the
+# release app and the Debug mock draw the same fonts.
+set -euo pipefail
+
+[[ $# -eq 1 && "$1" = /*.app && -d "$1/Contents" ]] || {
+    printf 'usage: scripts/macos-app-fonts /absolute/Some.app\n' >&2
+    exit 2
+}
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+fonts="$1/Contents/Resources/Fonts"
+mkdir -p -- "$fonts"
+shopt -s nullglob
+faces=("$root"/ios/App/Fonts/*.ttf "$root"/ios/App/Fonts/Web/*.ttf)
+licences=("$root"/ios/App/Fonts/*-OFL.txt "$root"/ios/App/Fonts/Web/*-LICENSE.txt)
+[[ "${#faces[@]}" -gt 0 && "${#licences[@]}" -gt 0 ]] || { printf 'no fonts under ios/App/Fonts\n' >&2; exit 1; }
+cp -- "${faces[@]}" "${licences[@]}" "$fonts/"
+# A clash would leave fewer files than were copied.
+copied=$(( ${#faces[@]} + ${#licences[@]} ))
+have="$(find "$fonts" -type f | wc -l | tr -d ' ')"
+[[ "$have" -eq "$copied" ]] || { printf 'font file names clash: %s copied, %s kept\n' "$copied" "$have" >&2; exit 1; }

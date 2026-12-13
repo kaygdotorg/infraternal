@@ -1,7 +1,7 @@
 /// The web's interface fonts as data (#726): one family's x-height, UI weights and
 /// bundled faces, and the two rules the phone shares with the web to draw them, the
 /// x-height size match and the browser's weight matching. The table itself, `webFonts`,
-/// is written by `scripts/ios/gen-fonts`; `ios/App/AppFonts.swift` turns it into fonts.
+/// is written by `scripts/ios/gen-fonts`; `ios/Shared/AppFonts.swift` turns it into fonts.
 ///
 /// Foundation only, so `scripts/ios/test-tunnel` can check it against the web's numbers.
 

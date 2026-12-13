@@ -32,8 +32,18 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
     /// Readies the Debug auto-type mock's panel-only mode and focus probe
     /// before launching finishes: the app becomes an accessory before it could
     /// start as an ordinary one, and the probe watches activation from the
-    /// first moment. Release builds do nothing here.
+    /// first moment. The key-arrival probe's typist and the shortcut probe
+    /// become accessories too, so they never take the front from the app they
+    /// type into or read. Release builds do nothing here.
     func applicationWillFinishLaunching(_ notification: Notification) {
+        // The key-arrival probe's typist runs in the background with no
+        // window, so the stage it types into keeps the front.
+        if AutoTypeTypeProbe.role == .typist || AutoTypeHotKeyProbe.role != nil || AutoTypeStatusShot.requested != nil
+            || (AutoTypeEndToEndProbe.requested && AutoTypeTypeProbe.role == nil) {
+            setvbuf(stdout, nil, _IOLBF, 0)
+            AutoTypeFocusProbe.becomeAccessory()
+            return
+        }
         guard AutoTypeMockOptions.requested else { return }
         // The probe watches first, so changing the activation policy is
         // watched too.
@@ -45,13 +55,44 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
     }
     #endif
 
-    /// Writing to a command that already ended must not end the app.
+    /// Writing to a command that already ended must not end the app, and a crash
+    /// must never write auto-type's or the vault's memory to disk (D432, #888).
     func applicationDidFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE, SIG_IGN)
+        // If this fails, auto-type's lender sees core dumps still on and types
+        // nothing (AutoTypeSecretValues), so the answer is not needed here.
+        AutoTypeSecret.disableCoreDumps()
+        // Load the look's fonts now, off the main thread, so the first auto-type
+        // card does not wait for them (#888).
+        LookFonts.warm()
         #if DEBUG
+        // Every Debug role draws in the look asked for (the stage, the e2e
+        // card, the mock), so their shots come in both looks on a shared Mac.
+        if let dark = AutoTypeEndToEndProbe.look {
+            NSApp.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        }
+        if AutoTypeTypeProbe.role == .typist {
+            Task { await AutoTypeTypist.run() }
+            return
+        }
+        if AutoTypeHotKeyProbe.role != nil {
+            AutoTypeHotKeyProbe.run()
+            return
+        }
+        if AutoTypeStatusShot.requested != nil {
+            AutoTypeStatusShot.run()
+            return
+        }
+        if AutoTypeEndToEndProbe.requested, AutoTypeTypeProbe.role == nil {
+            AutoTypeEndToEndProbe.run()
+            return
+        }
         if AutoTypeMockOptions.requested, AutoTypeMockOptions.panelOnly {
             AutoTypePanelOnlyRun.start()
-        } else if AutoTypeMockOptions.requested {
+        } else if AutoTypeMockOptions.requested || AutoTypeTypeProbe.role == .stage {
+            // The probes' stage (-AutoTypeTypeStage, also the e2e login form)
+            // is the scene's window too, and a fresh launch leaves it unshown
+            // just like the card mock's: without the reopen it never says ready.
             Self.askToReopen()
         }
         if AutoTypeMockOptions.requested, AutoTypeFocusProbe.requested { AutoTypeFocusProbe.armDeadline() }
@@ -61,7 +102,7 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
 
     #if DEBUG
     /// Sends this app the reopen event that a second `open -b` sends, for the
-    /// Debug auto-type mock.
+    /// Debug auto-type mock and the probes' stage window.
     ///
     /// Launched fresh by scripts/macos-autotype-mock, the mock often started with
     /// no window at all, and only a second `open -b` brought one up, which
@@ -83,6 +124,16 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
     }
     #endif
 
+    #if DEBUG
+    /// Keeps a windowless Debug run alive when its placeholder closes the app's
+    /// only window (AutoTypeWindowless). Every other launch answers true, which
+    /// is what a lone `Window` scene does anyway. Release builds do not
+    /// implement this at all, so their behaviour is unchanged.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        !AutoTypeWindowless.requested
+    }
+    #endif
+
     /// Reads again what the person may have changed while the app was behind,
     /// such as a permission in System Settings.
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -100,6 +151,10 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
             AutoTypeFocusProbe.refusedQuit()
             return .terminateCancel
         }
+        // A windowless Debug run ends itself with `exit`; a quit asked for
+        // because its placeholder closed the last window would end it before
+        // its panel or timer has done its job (AutoTypeWindowless).
+        if AutoTypeWindowless.requested { return .terminateCancel }
         #endif
         guard model.hasQuitWork else { return .terminateNow }
         Task {

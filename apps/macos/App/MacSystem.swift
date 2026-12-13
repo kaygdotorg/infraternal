@@ -161,3 +161,69 @@ enum OtherApps {
     }
 }
 #endif
+
+/// Tells an auto-type session when the Mac locks its screen, sleeps or switches
+/// to another user, so an open card closes and a run's value is wiped at once
+/// (#888, plan slice S4). Each event ends the session's card and run; nothing
+/// about the event is logged. Keep one for the app's whole life.
+@MainActor
+final class MacAutoTypeLifecycle {
+    /// The session told about each event.
+    private let session: AutoTypeSession
+    /// The observers; removed when this lifecycle goes away.
+    private let observers = MacObserverTokens()
+
+    /// Starts listening for `session`.
+    init(session: AutoTypeSession) {
+        self.session = session
+        let workspace = NSWorkspace.shared.notificationCenter
+        listen(workspace, NSWorkspace.willSleepNotification, .sleep)
+        listen(workspace, NSWorkspace.screensDidSleepNotification, .screenLocked)
+        listen(workspace, NSWorkspace.sessionDidResignActiveNotification, .sessionSwitched)
+        // The screen lock has no public notification of its own; this
+        // distributed one is the one the system posts when the screen locks.
+        listen(DistributedNotificationCenter.default(), Notification.Name("com.apple.screenIsLocked"), .screenLocked)
+    }
+
+    /// Ends `session`'s card and run on `name` in `center`.
+    private func listen(_ center: NotificationCenter, _ name: Notification.Name, _ reason: AutoTypeEndReason) {
+        // No queue: the system posts these on the main thread, and ending at
+        // once, not on a later turn, wipes the value before anything else runs.
+        let token = center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+            guard Thread.isMainThread else {
+                DispatchQueue.main.async { MainActor.assumeIsolated { self?.session.end(reason) } }
+                return
+            }
+            MainActor.assumeIsolated { self?.session.end(reason) }
+        }
+        observers.add(token, in: center)
+    }
+}
+
+/// Notification observers that remove themselves when this box goes away. A
+/// separate class with no actor, so its deinit can reach the tokens.
+final class MacObserverTokens {
+    /// Each token with the center it was added to.
+    private var tokens: [(center: NotificationCenter, token: NSObjectProtocol)] = []
+
+    /// Keeps `token`, added to `center`, until this box goes away.
+    func add(_ token: NSObjectProtocol, in center: NotificationCenter) {
+        tokens.append((center, token))
+    }
+
+    /// Removes every observer.
+    deinit {
+        for entry in tokens { entry.center.removeObserver(entry.token) }
+    }
+}
+
+#if DEBUG
+/// The clipboard watcher the Debug auto-type probes run (#888, plan security
+/// point 6): auto-type never uses the clipboard, so its change count must be
+/// the same before and after every run. Only the count is read, never the
+/// contents.
+enum MacClipboardWatch {
+    /// The general clipboard's change count now.
+    static func changeCount() -> Int { NSPasteboard.general.changeCount }
+}
+#endif

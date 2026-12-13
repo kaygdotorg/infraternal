@@ -18,7 +18,7 @@
 ///   after Tab; `long` has names far wider than the card, to check they truncate.
 ///   The arguments below, given after it, change one part of the state.
 /// - `-AutoTypeScreen card|shortcuts`: the card, or the Shortcuts settings page
-///   (AutoTypeShortcutsMock.swift);
+///   (AutoTypeShortcutsPage.swift);
 /// - `-AutoTypeTitle short|long|unreadable`: how much of the window title is read;
 /// - `-AutoTypeMatch associated|tie|title|unreviewed|none`: how the entries matched;
 /// - `-AutoTypeIdentity team|apple|unsigned|adhoc|interpreter`: what the app's code
@@ -187,6 +187,15 @@ struct AutoTypeMockOptions: Hashable {
     /// Whether this launch asked for the card's panel alone, with no stage.
     static var panelOnly: Bool { ProcessInfo.processInfo.arguments.contains("-AutoTypePanelOnly") }
 
+    /// Whether this launch asked for the live source over the demo vault
+    /// (`-AutoTypeSource live`) instead of the mock source, so std can shoot the
+    /// card the real source builds (plan slice S4).
+    static var liveSource: Bool {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let index = arguments.firstIndex(of: "-AutoTypeSource"), index + 1 < arguments.count else { return false }
+        return arguments[index + 1] == "live"
+    }
+
     /// The variant named by the launch arguments: a state first, then any single
     /// argument on top of it.
     static func fromLaunch() -> AutoTypeMockOptions {
@@ -291,10 +300,12 @@ final class AutoTypeMockSource: AutoTypeCardSource {
 
     /// Adds the rule as a match: trusted when the switch was on, otherwise a
     /// reviewed rule that is still unverified.
-    func associate(entry: AutoTypeEntryID, field: AutoTypeFieldID?, pattern: String?, trusted: Bool) {
+    @discardableResult
+    func associate(entry: AutoTypeEntryID, field: AutoTypeFieldID?, pattern: String?, trusted: Bool) -> Bool {
         matches = matches.filter { $0.entry != entry }
             + [AutoTypeMatch(entry: entry, kind: trusted ? .trustedRule : .rule, field: field)]
         said = nil
+        return true
     }
 
     /// Closes the card, as the real source does, and says on the stage which
@@ -393,6 +404,118 @@ final class AutoTypeMockSource: AutoTypeCardSource {
     }
 }
 
+/// The demo vault behind `-AutoTypeSource live`: the mock's stand-in entries in
+/// an open vault, with title rules for the mock's app as the match variant
+/// asks. It has no values, and the live source's picks are never typed here: no
+/// run is started. Rules made on the card are kept in memory.
+///
+/// The variants follow the mock's: `associated` is one trusted rule, `tie` two,
+/// `unreviewed` one rule in a shared vault with no mark, `none` no rule. The
+/// live source has no title-only hint yet (plan slice S9), so `title` shows no
+/// match here, unlike the mock.
+@MainActor
+final class AutoTypeDemoVault: AutoTypeVault {
+    /// The demo vault's id.
+    static let id = AutoTypeVaultID(raw: "demo")
+    /// The mock app's identity key, as a rule names it.
+    static let appKey = "team:EXAMPLE123:org.example.browser"
+
+    /// Whether the vault is open.
+    var isOpen: Bool
+    /// The one demo vault, shared only for the `unreviewed` variant, with no
+    /// second password.
+    let vaults: [AutoTypeVaultInfo]
+    /// The stand-in entries.
+    private var stored: [AutoTypeVaultEntry]
+
+    /// The demo's title rule.
+    static let rule = AutoTypeRule(app: appKey, patternKind: .windowTitle, pattern: "* \u{2013} Example",
+                                   fieldKey: "", assocHash: "", source: .rulesV1)
+
+    /// A demo vault with `names` and the rules `match` asks for, open or not.
+    init(names: AutoTypeMockOptions.Names, match: AutoTypeMockOptions.Match, open: Bool) {
+        isOpen = open
+        vaults = [AutoTypeVaultInfo(id: Self.id, gated: match == .unreviewed, hasSecondPassword: false)]
+        let ruled = match == .tie ? 2 : (match == .associated || match == .unreviewed ? 1 : 0)
+        stored = AutoTypeMockSource.standIn(names).enumerated().map { index, summary in
+            AutoTypeVaultEntry(vault: Self.id, summary: summary, rules: index < ruled ? [Self.rule] : [],
+                               sequence: nil, protectedFields: [])
+        }
+    }
+
+    /// See ``AutoTypeVault/entries``.
+    var entries: [AutoTypeVaultEntry] { isOpen ? stored : [] }
+
+    /// See ``AutoTypeVault/open()``.
+    func open() -> Bool {
+        isOpen = true
+        return true
+    }
+
+    /// The demo has no values to read; a pick types nothing in the mock.
+    func read(_ field: AutoTypeSequenceField, of entry: AutoTypeEntryID,
+              into units: UnsafeMutableBufferPointer<UInt16>) -> Int? { nil }
+
+    /// Keeps a rule made on the card in memory, for this run of the mock.
+    func save(_ rule: AutoTypeRule, for entry: AutoTypeEntryID) -> Bool {
+        guard let index = stored.firstIndex(where: { $0.summary.id == entry }) else { return false }
+        let old = stored[index]
+        stored[index] = AutoTypeVaultEntry(vault: old.vault, summary: old.summary, rules: old.rules + [rule],
+                                           sequence: old.sequence, protectedFields: old.protectedFields)
+        return true
+    }
+
+    /// The demo has no values, so none is protected; it would type nothing anyway.
+    func isProtected(_ field: AutoTypeSequenceField, of entry: AutoTypeEntryID) -> Bool { false }
+
+    /// The live source for the mock's variant: its window, preset and identity,
+    /// with the variant's rules reviewed and trusted, except `unreviewed`, which
+    /// has no mark at all.
+    static func source(for options: AutoTypeMockOptions) -> LiveAutoTypeSource {
+        let marks = AutoTypeMarks(store: AutoTypeDemoMarks())
+        let vault = AutoTypeDemoVault(names: options.names, match: options.match, open: true)
+        if options.match != .unreviewed {
+            for entry in vault.stored where !entry.rules.isEmpty {
+                marks.associated(rule, vault: id, entry: entry.summary.id, trusted: true)
+            }
+        }
+        let press = AutoTypePressTarget(
+            app: AutoTypeMockSource.appName, pid: 0, identity: AutoTypeMockSource.identity(options.identity),
+            title: AutoTypeMockSource.title(options.title)
+        )
+        let preset: AutoTypePreset = options.preset == .careful ? .careful : .balanced
+        return LiveAutoTypeSource(
+            press: press, action: .typeAll, vault: vault,
+            presets: AutoTypeDemoPresets(AutoTypeDeviceSettings(preset: preset, askEveryTime: [])),
+            marks: marks, route: .touchID, holds: AutoTypeHolds(lastUse: Date())
+        )
+    }
+}
+
+/// The demo's marks, kept in memory as canonical messages.
+@MainActor
+final class AutoTypeDemoMarks: AutoTypeMarkStore {
+    /// The marks.
+    private var marks: Set<AutoTypeMarkMessage> = []
+    /// See ``AutoTypeMarkStore/contains(_:)``.
+    func contains(_ mark: AutoTypeMarkMessage) -> Bool { marks.contains(mark) }
+    /// See ``AutoTypeMarkStore/insert(_:)``.
+    func insert(_ mark: AutoTypeMarkMessage) { marks.insert(mark) }
+    /// See ``AutoTypeMarkStore/remove(_:)``.
+    func remove(_ mark: AutoTypeMarkMessage) { marks.remove(mark) }
+}
+
+/// The demo's preset record: fixed.
+@MainActor
+final class AutoTypeDemoPresets: AutoTypePresetStore {
+    /// The record.
+    private let settings: AutoTypeDeviceSettings
+    /// A store holding `settings`.
+    init(_ settings: AutoTypeDeviceSettings) { self.settings = settings }
+    /// See ``AutoTypePresetStore/read()``.
+    func read() -> AutoTypePresetRead { .found(settings) }
+}
+
 /// The mock's window: a stand-in sign-in page with the card in its real panel
 /// over it, or the Shortcuts page, with the variant menus under it.
 ///
@@ -409,6 +532,8 @@ struct AutoTypeCardMockStage: View {
     @State private var presenter = AutoTypeCardPresenter()
     /// The open card's source, so the stage can say what Return would type.
     @State private var source: AutoTypeMockSource?
+    /// The open live source, under `-AutoTypeSource live`.
+    @State private var live: LiveAutoTypeSource?
     /// The menus bar's height once laid out, or 0 before.
     @State private var menusHeight: CGFloat = 0
 
@@ -452,6 +577,17 @@ struct AutoTypeCardMockStage: View {
         presenter.dismiss()
         guard options.screen == .card else {
             source = nil
+            return
+        }
+        if AutoTypeMockOptions.liveSource {
+            let next = AutoTypeDemoVault.source(for: options)
+            next.onClose = { [presenter] in presenter.dismiss() }
+            live = next
+            presenter.show(
+                AutoTypeCard(source: next, icon: AutoTypeMockSource.appIcon, chrome: options.chrome), source: next,
+                chrome: options.chrome, capturable: !AutoTypeMockOptions.inPanel && !AutoTypeCaptureProbe.requested,
+                overMainWindow: true, dark: dark, keepClearBelow: menusHeight > 0 ? menusHeight : 120
+            )
             return
         }
         let next = AutoTypeMockSource(options)
@@ -498,7 +634,7 @@ struct AutoTypeCardMockStage: View {
             menu("Look", $options.look, AutoTypeMockOptions.Look.allCases)
             menu("Frame", $options.chrome, AutoTypeCardChrome.allCases)
         }
-        .font(TypeRole.label)
+        .typeRole(.label)
         .foregroundStyle(Ink.text)
         .focusable(false)
         .padding(.horizontal, 16)
@@ -543,7 +679,7 @@ private struct SaidLine: View {
 
     /// The last thing Return or a header action would have done, if any.
     var body: some View {
-        Text(source.said ?? " ").font(TypeRole.label).foregroundStyle(Ink.secondary)
+        Text(source.said ?? " ").typeRole(.label).foregroundStyle(Ink.secondary)
     }
 }
 
@@ -682,6 +818,30 @@ final class AutoTypePanelOnlyRun {
     }
 }
 
+/// The Debug launches that run with no window of their own: the key-arrival
+/// probe's typist, the shortcut probe, the status shot and the end-to-end
+/// probe's controller. Each one shows the
+/// placeholder below, which closes the app's only window, and ends itself with
+/// `exit` when it is done.
+///
+/// The app's one scene is a SwiftUI `Window`, and an app whose only scene is a
+/// `Window` quits when that window closes. So without a hold, these launches
+/// quit the moment the placeholder closes its window, before their panel shows
+/// or their timer runs out (mac01, 2026-12-12: the status shot exited at 0 s
+/// with no panel in any frame). MacAppDelegate keeps them alive while this is
+/// true. The card mock's panel-only mode is left out on purpose: it already
+/// survives launch, and its focus probe relies on the app asking to quit when
+/// the card closes. Release builds have none of this.
+@MainActor
+enum AutoTypeWindowless {
+    /// True when this launch is one of the windowless runs above.
+    static var requested: Bool {
+        guard AutoTypeTypeProbe.role != .stage else { return false }
+        return AutoTypeTypeProbe.role == .typist || AutoTypeHotKeyProbe.role != nil
+            || AutoTypeStatusShot.requested != nil || AutoTypeEndToEndProbe.requested
+    }
+}
+
 /// Stands in for the stage window in panel-only mode: it closes its own window
 /// as soon as SwiftUI shows it, so the only window is the card's panel.
 struct AutoTypePanelOnlyPlaceholder: View {
@@ -739,7 +899,7 @@ private struct StandInPage: View {
             LinearGradient(colors: [Ink.accent, Ink.good], startPoint: .leading, endPoint: .trailing)
                 .frame(height: 96)
             VStack(alignment: .leading, spacing: 12) {
-                Text("Sign in").font(TypeRole.title).foregroundStyle(Ink.text)
+                Text("Sign in").typeRole(.title).foregroundStyle(Ink.text)
                 field("Email")
                 field("Password")
             }
@@ -756,7 +916,7 @@ private struct StandInPage: View {
     /// An empty field under its label, drawn the way `FlowField` draws one.
     private func field(_ label: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(label).font(TypeRole.label).foregroundStyle(Ink.secondary)
+            Text(label).typeRole(.label).foregroundStyle(Ink.secondary)
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(Ink.line)
                 .frame(height: 36)
