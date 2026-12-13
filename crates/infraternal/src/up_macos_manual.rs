@@ -76,8 +76,12 @@ pub(in crate::up) struct Launchd<'a> {
 
 /// The installer line that adds this Mac again from a fresh, checked download: the installer
 /// verifies the publisher's signature and notarization before it runs `up` (`--root` is the
-/// system mode these steps are for). The person fills in their server's address.
-pub(in crate::up) const REINSTALL: &str = "curl -fsSL https://infraternal.com/install.sh | sh -s -- --join <your server's address> --root";
+/// system mode these steps are for, and the installer runs `up --system` for it). The person
+/// fills in their server's address, an HTTPS origin as `--join` takes it. Every word of it is
+/// one `scripts/release/install.sh` accepts and documents; a test reads the script to keep
+/// them the same (D545: a printed step must be one that runs).
+pub(in crate::up) const REINSTALL: &str =
+    "curl -fsSL https://infraternal.com/install.sh | sh -s -- --join https://<your server> --root";
 
 /// What to print for the install under `root` (see the module docs), or `None` when there is
 /// nothing of one. `running` is where the program running `up` is now

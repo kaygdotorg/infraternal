@@ -452,3 +452,29 @@ fn a_folder_up_cannot_prove_is_named_with_no_command() {
         }
     }
 }
+
+/// The installer line is a printed step, so it must be one the installer in this repository
+/// takes as printed (D545): the same address it documents, the piped `sh -s --` form, and
+/// `--join` with `--root`, which it documents and turns into `up --system` for the server.
+#[test]
+fn the_installer_line_is_one_the_installer_takes() {
+    let script = include_str!("../../../scripts/release/install.sh");
+    let line = super::REINSTALL;
+    assert!(
+        script.contains("#   curl -fsSL https://infraternal.com/install.sh | sh -s -- "),
+        "the installer no longer documents the piped form"
+    );
+    assert!(line.starts_with("curl -fsSL https://infraternal.com/install.sh | sh -s -- "));
+    assert!(
+        script.contains(
+            "#   sh install.sh --join https://server.example [--channel stable|edge] [--root]"
+        ),
+        "the installer no longer documents --join with --root"
+    );
+    assert!(
+        line.ends_with(" --join https://<your server> --root"),
+        "{line}"
+    );
+    assert!(script.contains(r#""$cli" up --system -- "$server""#));
+    assert!(script.contains("default_origin=\"https://infraternal.com\""));
+}
