@@ -1059,10 +1059,52 @@ fn the_link_offer_is_this_hosts_own() {
         offer.identity_key,
         CompositeKey::from_public(secret.public_key())
     );
-    // No mesh folder in a scratch home: no WireGuard key.
+    // No mesh folder in a scratch home: no WireGuard key, and reading the offer makes none.
     assert_eq!(offer.wireguard_key, None);
+    let mesh = home.data.join(IDENTITY_DIRECTORY).join(MESH_DIRECTORY);
+    assert!(std::fs::symlink_metadata(&mesh).is_err());
     assert_eq!((offer.mode, offer.execution_uid), install_mode());
     assert_eq!(offer.name, "host-1");
+}
+
+/// A fresh device's pending join makes its `WireGuard` key before the offer, so the record it
+/// offers names the key its mesh node will use; a re-run (after a rolled-back install) offers
+/// the same key and makes no second one (#801 L1).
+#[cfg(feature = "mesh")]
+#[test]
+fn a_fresh_join_offers_the_key_it_made_and_keeps_it() {
+    let data = Scratch::new();
+    let home = home(&data);
+    let made = super::ensure_join_wireguard_key(&home).unwrap();
+    let offer = super::own_offer(&home, "host-1".to_owned()).unwrap();
+    assert_eq!(offer.wireguard_key, Some(made));
+    let mesh = home.data.join(IDENTITY_DIRECTORY).join(MESH_DIRECTORY);
+    let saved = std::fs::read(mesh.join("mesh-private-key")).unwrap();
+    assert_eq!(super::ensure_join_wireguard_key(&home).unwrap(), made);
+    assert_eq!(
+        std::fs::read(mesh.join("mesh-private-key")).unwrap(),
+        saved,
+        "a re-run makes no second key"
+    );
+}
+
+/// An installed device's offer names the key its mesh node already holds, and reading it
+/// writes nothing.
+#[cfg(feature = "mesh")]
+#[test]
+fn an_installed_device_offers_its_mesh_key_unchanged() {
+    let data = Scratch::new();
+    let home = home(&data);
+    let mesh = home.data.join(IDENTITY_DIRECTORY).join(MESH_DIRECTORY);
+    private_directory(&home.data.join(IDENTITY_DIRECTORY)).unwrap();
+    private_directory(&mesh).unwrap();
+    let (store, _) = infraternal_plugin_mesh::node_state::Store::open(&mesh).unwrap();
+    let (_, running) = infraternal_plugin_mesh::node::ensure_local_key(&store).unwrap();
+    drop(store);
+    let saved = std::fs::read(mesh.join("mesh-private-key")).unwrap();
+    let offer = super::own_offer(&home, "host-1".to_owned()).unwrap();
+    assert_eq!(offer.wireguard_key, Some(running.0));
+    assert_eq!(std::fs::read(mesh.join("mesh-private-key")).unwrap(), saved);
 }
 
 /// `up`'s signer is this host's identity key: a roster accepts its possession proof for this

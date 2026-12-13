@@ -407,6 +407,65 @@ pub(crate) fn read_enrolment_with(
     Ok(record)
 }
 
+/// The files a fresh join's mesh folder may hold: the private key, and the empty write lock
+/// the store takes to write it. Anything else was written by a running node.
+#[cfg(target_os = "linux")]
+const FRESH_KEY_FILES: [&str; 2] = ["mesh-private-key", STORE_WRITE_LOCK];
+
+/// Refuse unless `parent` is exactly what a join link's [`crate::node::ensure_local_key`] left:
+/// a real folder owned by this user with mode 0700, holding the 32-byte private key (0600) and
+/// at most the empty write lock (0600), each a regular file with one link, owned by this user.
+/// Nothing is followed and nothing is repaired (see `Node::bind_fresh_key`).
+///
+/// # Errors
+/// `PermissionDenied` naming the first rule broken, or a filesystem error.
+#[cfg(target_os = "linux")]
+pub(crate) fn holds_only_a_fresh_key(parent: &Path) -> io::Result<()> {
+    let refused = |what: &'static str| io::Error::new(io::ErrorKind::PermissionDenied, what);
+    let euid = nix::unistd::Uid::effective().as_raw();
+    let folder = fs::symlink_metadata(parent)?;
+    if !folder.is_dir() || folder.uid() != euid || folder.mode() & 0o7777 != 0o700 {
+        return Err(refused("the mesh folder is not this join's private folder"));
+    }
+    let mut key = false;
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| FRESH_KEY_FILES.contains(name)) else {
+            return Err(refused("the mesh folder holds more than a fresh key"));
+        };
+        let metadata = fs::symlink_metadata(entry.path())?;
+        let expected_len = if name == FRESH_KEY_FILES[0] { 32 } else { 0 };
+        if !metadata.is_file()
+            || metadata.uid() != euid
+            || metadata.nlink() != 1
+            || metadata.mode() & 0o7777 != 0o600
+            || metadata.len() != expected_len
+        {
+            return Err(refused("a mesh file is not as the join link wrote it"));
+        }
+        key |= name == FRESH_KEY_FILES[0];
+    }
+    if key {
+        Ok(())
+    } else {
+        Err(refused("the mesh folder holds no key"))
+    }
+}
+
+/// Remove `parent`'s enrolment binding, if any, and sync the folder (`Node::unbind_fresh_key`).
+///
+/// # Errors
+/// The file cannot be removed or the folder synced.
+#[cfg(target_os = "linux")]
+pub(crate) fn forget_enrolment(parent: &Path) -> io::Result<()> {
+    match fs::remove_file(parent.join(ENROLMENT_FILE)) {
+        Ok(()) => fs::File::open(parent)?.sync_all(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 impl Store {
     /// Read an owned private directory's public snapshot without following symlinks.
     /// # Errors
@@ -2950,3 +3009,7 @@ mod order_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "node_state_restore_tests.rs"]
 mod restore_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "node_state_fresh_key_tests.rs"]
+mod fresh_key_tests;

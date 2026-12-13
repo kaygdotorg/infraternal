@@ -843,6 +843,29 @@ fn own_wireguard_key(home: &IdentityHome) -> io::Result<Option<[u8; 32]>> {
     wireguard_key_in(&folder)
 }
 
+/// Make sure a fresh device's pending join holds its `WireGuard` key before [`own_offer`] names
+/// it (#801 L1), and return it: the key in `<data>/node-identity/mesh` when there is one (a
+/// re-run after a rolled-back install offers the same key), else a new one made by the mesh
+/// node's own writer (`infraternal_plugin_mesh::node::ensure_local_key`). The install binds
+/// it to its enrolment (`Node::bind_fresh_key`), so the infraternal agent's first start keeps
+/// it and the roster record names the key the device really uses.
+///
+/// Only for the pending join: an installed device's key is its mesh node's business, and its
+/// offer just reads it.
+///
+/// # Errors
+/// A folder is not private, or the key cannot be read, made or saved.
+#[cfg(all(feature = "mesh", target_os = "linux"))]
+pub fn ensure_join_wireguard_key(home: &IdentityHome) -> io::Result<[u8; 32]> {
+    let identity = home.data.join(IDENTITY_DIRECTORY);
+    private_directory(&identity)?;
+    let folder = identity.join(MESH_DIRECTORY);
+    private_directory(&folder)?;
+    let (store, _) = infraternal_plugin_mesh::node_state::Store::open(&folder)?;
+    let (_, public) = infraternal_plugin_mesh::node::ensure_local_key(&store)?;
+    Ok(public.0)
+}
+
 /// The `WireGuard` public key of the mesh store in `folder`, or `None` when there is no folder
 /// or no key yet.
 #[cfg(feature = "mesh")]

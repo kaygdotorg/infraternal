@@ -934,6 +934,74 @@ impl Node {
         store.record_enrolment(path, machine, enrolment)
     }
 
+    /// Bind the key a join link made before the install (#801 L1) to the enrolment that install
+    /// just made, so the infraternal agent's first start keeps it.
+    ///
+    /// This is the one exception to the rule [`Self::prepare_enrolled_restore`] enforces
+    /// (#265, #325): mesh state with no saved enrolment, or another one, is retired before
+    /// anything is restored. A fresh device's join link must name its `WireGuard` key in the
+    /// roster record it offers, before any enrolment exists, so `up` makes the key first
+    /// ([`ensure_local_key`]) in the pending join's mesh folder. Without this binding the first
+    /// start would retire that key and make another, and the signed record would name a key
+    /// the device never uses.
+    ///
+    /// The refusals keep the exception to exactly that case:
+    /// - the folder holds only the key file and the store's write lock: no enrolment, no
+    ///   public state, rotation, engine or interface record, nothing that was ever live
+    ///   (`node_state::holds_only_a_fresh_key`), owned by this user, mode 0700, no symlinks;
+    /// - the key's public half equals `expected_public`, the key in the roster record this
+    ///   device accepted, so only the key the roster names is ever bound;
+    /// - this machine has a persistent machine ID, as every enrolment needs.
+    ///
+    /// Nothing is repaired: any refusal leaves the folder unchanged, and the install stops.
+    ///
+    /// # Errors
+    /// One of the refusals above, or the binding cannot be written.
+    pub fn bind_fresh_key(
+        path: &std::path::Path,
+        enrolment: Enrolment,
+        expected_public: [u8; 32],
+    ) -> io::Result<()> {
+        Self::bind_fresh_key_with_machine(
+            path,
+            enrolment,
+            expected_public,
+            crate::node_state::machine_fingerprint(),
+        )
+    }
+
+    /// [`Self::bind_fresh_key`] with a snapshot of the machine fingerprint.
+    pub(crate) fn bind_fresh_key_with_machine(
+        path: &std::path::Path,
+        enrolment: Enrolment,
+        expected_public: [u8; 32],
+        machine: Option<[u8; 32]>,
+    ) -> io::Result<()> {
+        use crate::node_state::{Store, holds_only_a_fresh_key};
+
+        let machine = require_enrolment_machine(machine)?;
+        holds_only_a_fresh_key(path)?;
+        let (store, _) = Store::open(path)?;
+        let public = store.public_key()?.ok_or(io::ErrorKind::NotFound)?;
+        if public.0 != expected_public {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the mesh key is not the key the roster names",
+            ));
+        }
+        store.record_enrolment(path, machine, enrolment)
+    }
+
+    /// Take back [`Self::bind_fresh_key`]'s binding after the first start failed, so the
+    /// pending join again holds only its key and the next install binds it to that install's
+    /// enrolment. Removes only the enrolment file; a folder without one is left as it is.
+    ///
+    /// # Errors
+    /// The enrolment file cannot be removed or the folder synced.
+    pub fn unbind_fresh_key(path: &std::path::Path) -> io::Result<()> {
+        crate::node_state::forget_enrolment(path)
+    }
+
     /// Remove an adopted mesh filter that no live link depends on.
     ///
     /// Every installation uses the same interface name and filter table, so
@@ -1340,20 +1408,13 @@ impl Node {
         Key::from_private(&private[..]).map(Some)
     }
     /// This node's `GotaTun` key: the saved key file when there is one, else a new key that is
-    /// saved before use so a restart keeps the same identity.
+    /// saved before use so a restart keeps the same identity ([`ensure_local_key`]). A node
+    /// without a store gets a new key that lives only as long as it does.
     fn local_key(&self) -> io::Result<(Key, crate::policy::model::PublicKey)> {
-        if let Some(store) = &self.store
-            && let Some(bytes) = store.read_private_key()?
-        {
-            let (secret, public_key) = crate::gotatun_node::secret_from_bytes(&bytes)?;
-            drop(secret);
-            return Ok((Key::from_private_bytes(&bytes)?, public_key));
+        match &self.store {
+            Some(store) => ensure_local_key(store),
+            None => Key::generate(),
         }
-        let (key, public_key) = Key::generate()?;
-        if let Some(store) = &self.store {
-            store.write_private_key(key.private_bytes())?;
-        }
-        Ok((key, public_key))
     }
     /// The index of this installation's persisted `GotaTun` TUN, if a live one passes the
     /// ownership proof (D332) and only this agent's user and group may attach it; the engine
@@ -3698,6 +3759,28 @@ impl Node {
 // No Drop cleanup: kernel state and established flows survive control process loss [166].
 
 /// Require a stable fingerprint before a remote host can start or publish its Mesh binding.
+/// This node's `WireGuard` key in `store`: the saved key when there is one, else a new key,
+/// saved before it is returned so every later start keeps the same identity.
+///
+/// The one writer of a first key: the engine's start calls it, and so does `up`'s join link
+/// (#801 L1), which makes the key in the pending join so the roster record it offers names
+/// the key the engine will use ([`Node::bind_fresh_key`]).
+///
+/// # Errors
+/// The store refuses the key file, or the key cannot be made or saved.
+pub fn ensure_local_key(
+    store: &crate::node_state::Store,
+) -> io::Result<(Key, crate::policy::model::PublicKey)> {
+    if let Some(bytes) = store.read_private_key()? {
+        let (secret, public_key) = crate::gotatun_node::secret_from_bytes(&bytes)?;
+        drop(secret);
+        return Ok((Key::from_private_bytes(&bytes)?, public_key));
+    }
+    let (key, public_key) = Key::generate()?;
+    store.write_private_key(key.private_bytes())?;
+    Ok((key, public_key))
+}
+
 fn require_enrolment_machine(machine: Option<[u8; 32]>) -> io::Result<[u8; 32]> {
     machine.ok_or_else(|| {
         io::Error::new(

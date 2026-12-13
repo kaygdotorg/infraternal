@@ -408,13 +408,7 @@ pub(super) fn serve(
                 return Ok(if tag == PIN {
                     Served::Pin(accepted)
                 } else {
-                    Served::Install(
-                        payload,
-                        Settle {
-                            join: holder.home,
-                            accepted,
-                        },
-                    )
+                    Served::Install(payload, Settle::new(holder.home, accepted))
                 });
             }
             _ => return Err(invalid("unexpected frame")),
@@ -437,9 +431,70 @@ pub(super) struct Settle {
     join: IdentityHome,
     /// The accepted roster.
     accepted: Accepted,
+    /// Where the enrolment the fresh mesh key is bound to comes from, read from the agent's
+    /// folder after the install enrolled ([`crate::remote::local_mesh_enrolment`]; tests put
+    /// in their own).
+    #[cfg(feature = "plugin-mesh")]
+    enrolment: EnrolmentSource,
 }
 
+/// Reads the mesh enrolment from the agent's folder (see [`Settle`]).
+#[cfg(feature = "plugin-mesh")]
+pub(super) type EnrolmentSource = fn(&Path) -> io::Result<infraternal_plugin_mesh::node::Enrolment>;
+
 impl Settle {
+    /// A settle for `accepted` in the pending join `join`, reading the agent's enrolment the
+    /// production way.
+    pub(super) const fn new(join: IdentityHome, accepted: Accepted) -> Self {
+        Self {
+            join,
+            accepted,
+            #[cfg(feature = "plugin-mesh")]
+            enrolment: crate::remote::local_mesh_enrolment,
+        }
+    }
+
+    /// The same settle with another enrolment source; tests have no enrolled identity.
+    #[cfg(all(test, feature = "plugin-mesh"))]
+    pub(super) fn with_enrolment(mut self, enrolment: EnrolmentSource) -> Self {
+        self.enrolment = enrolment;
+        self
+    }
+
+    /// The `WireGuard` key the accepted roster's record for this device names, if any.
+    fn named_wireguard_key(&self) -> Option<[u8; 32]> {
+        let id = infraternal_roster::InstallationId(self.join.installation.into_bytes());
+        self.accepted
+            .roster
+            .view()
+            .machine(&id)
+            .and_then(|record| record.wireguard_key)
+    }
+
+    /// Bind the pending join's fresh mesh key to the install's enrolment, so the infraternal
+    /// agent's first start keeps it, but only when the accepted record names a key; the mesh
+    /// crate refuses any other key or folder shape (`Node::bind_fresh_key`).
+    #[cfg(feature = "plugin-mesh")]
+    fn bind_mesh_key(&self, agent: &Path) -> io::Result<()> {
+        let Some(named) = self.named_wireguard_key() else {
+            return Ok(());
+        };
+        let mesh = self.join.data.join(IDENTITY_FOLDER).join(MESH_FOLDER);
+        infraternal_plugin_mesh::node::Node::bind_fresh_key(&mesh, (self.enrolment)(agent)?, named)
+    }
+
+    /// Without the mesh, a record that names a key cannot be honoured: refuse it.
+    #[cfg(not(feature = "plugin-mesh"))]
+    fn bind_mesh_key(&self, _agent: &Path) -> io::Result<()> {
+        match self.named_wireguard_key() {
+            None => Ok(()),
+            Some(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this build has no mesh to keep the key the roster names",
+            )),
+        }
+    }
+
     /// The installation ID the pending join's key belongs to.
     pub(super) const fn installation(&self) -> uuid::Uuid {
         self.join.installation
@@ -455,6 +510,11 @@ impl Settle {
     /// The pin is refused, the agent folder already has an identity, or a filesystem error.
     pub(super) fn apply(&self, agent: &Path) -> io::Result<()> {
         host_roster::pin_link_join(&self.join, &self.accepted)?;
+        if let Err(error) = self.bind_mesh_key(agent) {
+            // Nothing moved yet: take the pin back so the pending join is as it was.
+            let _ = host_roster::unpin_link_join(&self.join);
+            return Err(error);
+        }
         let from = self.join.data.join(IDENTITY_FOLDER);
         let to = agent.join(IDENTITY_FOLDER);
         if std::fs::symlink_metadata(&to).is_ok() {
@@ -485,6 +545,14 @@ impl Settle {
             open_join_folder(&self.join.data)?;
             std::fs::rename(&from, &to)?;
             std::fs::File::open(&self.join.data)?.sync_all()?;
+        }
+        // The next install enrols again; its binding is made then.
+        #[cfg(feature = "plugin-mesh")]
+        {
+            let mesh = to.join(MESH_FOLDER);
+            if std::fs::symlink_metadata(&mesh).is_ok() {
+                infraternal_plugin_mesh::node::Node::unbind_fresh_key(&mesh)?;
+            }
         }
         host_roster::unpin_link_join(&self.join)
     }
@@ -519,6 +587,9 @@ pub(super) fn activate_settled(
 /// The identity folder inside a data folder; the infraternal agent keeps its key, anchor,
 /// roster and mesh state there.
 const IDENTITY_FOLDER: &str = "node-identity";
+/// The mesh node's folder inside [`IDENTITY_FOLDER`]; it holds the `WireGuard` key.
+#[cfg(feature = "plugin-mesh")]
+const MESH_FOLDER: &str = "mesh";
 
 /// Open (or make) the pending join folder `join`: a directory owned by this user with no
 /// group or other permission bits, never a link. One that breaks a rule is refused, never
@@ -581,6 +652,10 @@ pub(super) fn fresh_holder(join: &Path, name: String) -> io::Result<Holder> {
             "the pending join already holds a roster anchor",
         ));
     }
+    // The offer names the WireGuard key the device's mesh will use, so make it first; a re-run
+    // finds the one an earlier run made.
+    #[cfg(feature = "plugin-mesh")]
+    host_roster::ensure_join_wireguard_key(&home)?;
     let offer = host_roster::own_offer(&home, name)?;
     Ok(Holder::new(home, offer))
 }

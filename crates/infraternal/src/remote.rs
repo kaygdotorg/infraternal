@@ -1384,6 +1384,32 @@ async fn direct_endpoint(
         .next()
 }
 
+/// The mesh enrolment the infraternal agent binds its mesh folder to at every start, read from
+/// the enrolled identity in `data` the same way the agent derives it (coordinator CA, host ID,
+/// public half of the enrolled key). `up`'s install binds a join link's fresh mesh key to it
+/// before the first start (#801 L1, `Node::bind_fresh_key`). Read-only: it never migrates
+/// the stored identity.
+///
+/// # Errors
+/// No identity is stored in `data`, or it does not decode.
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
+pub(crate) fn local_mesh_enrolment(
+    data: &Path,
+) -> io::Result<infraternal_plugin_mesh::node::Enrolment> {
+    let (stored, _) = load_snapshot(data)?;
+    let key_der = decode_candidate_key(&stored.key_der)?;
+    let key = PKey::private_key_from_pkcs8(&key_der).map_err(|_| refused())?;
+    // Re-encoded through OpenSSL, as the agent's `roots.first().to_der()` is.
+    let coordinator = X509::from_der(&B64.decode(&stored.ca_der).map_err(|_| refused())?)
+        .and_then(|ca| ca.to_der())
+        .map_err(|_| refused())?;
+    Ok(infraternal_plugin_mesh::node::Enrolment::new(
+        &coordinator,
+        &stored.host_id.simple().to_string(),
+        &key.public_key_to_der().map_err(|_| refused())?,
+    ))
+}
+
 /// The enrolled host leaf, its key and the deployment CA from `data`, for relay connections.
 /// Read-only: it never migrates the stored identity.
 #[cfg(all(feature = "plugin-mesh", any(target_os = "linux", target_os = "macos")))]

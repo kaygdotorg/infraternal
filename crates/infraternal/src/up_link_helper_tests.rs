@@ -3,7 +3,7 @@
 //! folder, and the fixture approver and server from `up_link_wait`'s tests answer. Then the
 //! pending join settles into a scratch agent folder, or is taken back.
 
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::time::Duration;
 
 use super::*;
@@ -71,6 +71,36 @@ async fn join_through_helper(
     (outcome, notes, offer, pipe, thread)
 }
 
+/// The enrolment a test install binds the fresh mesh key to; tests have no enrolled identity.
+#[cfg(feature = "plugin-mesh")]
+fn test_enrolment(_agent: &Path) -> io::Result<infraternal_plugin_mesh::node::Enrolment> {
+    Ok(infraternal_plugin_mesh::node::Enrolment::new(
+        b"coordinator",
+        "host",
+        b"agent key",
+    ))
+}
+
+/// `settle` reading [`test_enrolment`] instead of the agent's enrolled identity.
+#[cfg(feature = "plugin-mesh")]
+fn enrolled(settle: Settle) -> Settle {
+    settle.with_enrolment(test_enrolment)
+}
+
+/// Without the mesh a settle reads no enrolment.
+#[cfg(not(feature = "plugin-mesh"))]
+const fn enrolled(settle: Settle) -> Settle {
+    settle
+}
+
+/// The pending join's (or agent's) mesh enrolment file, which only the install writes.
+#[cfg(feature = "plugin-mesh")]
+fn mesh_binding(data: &Path) -> std::path::PathBuf {
+    data.join(IDENTITY_FOLDER)
+        .join(MESH_FOLDER)
+        .join("mesh-enrolment.json")
+}
+
 /// A private scratch agent folder, as the enrollment leaves it.
 fn agent_folder(root: &Path) -> std::path::PathBuf {
     let agent = root.join("agent");
@@ -104,12 +134,38 @@ async fn a_fresh_join_settles_into_the_agent_folder() {
     assert_eq!(handoff.as_slice(), b"handoff");
     assert_eq!(settle.installation(), installation);
 
+    let settle = enrolled(settle);
     let agent = agent_folder(&root.0);
     settle.apply(&agent).unwrap();
     assert!(
         std::fs::symlink_metadata(&join).is_err(),
         "the pending join was left behind"
     );
+    // The offer named the WireGuard key the pending join made; the install bound it, the
+    // rename kept its owner and mode, and the agent's first start keeps it: no second key.
+    #[cfg(feature = "plugin-mesh")]
+    {
+        let named = offer
+            .wireguard_key
+            .expect("a fresh offer names its mesh key");
+        let mesh = agent.join(IDENTITY_FOLDER).join(MESH_FOLDER);
+        let euid = nix::unistd::geteuid().as_raw();
+        let folder = std::fs::symlink_metadata(&mesh).unwrap();
+        assert!(folder.is_dir() && folder.uid() == euid && folder.mode() & 0o7777 == 0o700);
+        let key = std::fs::symlink_metadata(mesh.join("mesh-private-key")).unwrap();
+        assert!(key.is_file() && key.uid() == euid && key.mode() & 0o7777 == 0o600);
+        infraternal_plugin_mesh::node::Node::prepare_enrolled_restore(
+            &mesh,
+            test_enrolment(&agent).unwrap(),
+        )
+        .unwrap();
+        let (store, _) = infraternal_plugin_mesh::node_state::Store::open(&mesh).unwrap();
+        let (_, used) = infraternal_plugin_mesh::node::ensure_local_key(&store).unwrap();
+        assert_eq!(
+            used.0, named,
+            "the first start uses the key the roster names"
+        );
+    }
     let settled = IdentityHome {
         data: agent.clone(),
         installation,
@@ -134,12 +190,22 @@ async fn a_rolled_back_install_keeps_the_key_in_the_pending_join() {
     let Served::Install(_, settle) = thread.join().unwrap().unwrap() else {
         panic!("the handoff ends the link loop");
     };
+    let settle = enrolled(settle);
     let agent = agent_folder(&root.0);
     settle.apply(&agent).unwrap();
     settle.undo(&agent).unwrap();
     assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_err());
+    // The binding went with the failed install; the next one makes its own.
+    #[cfg(feature = "plugin-mesh")]
+    assert!(std::fs::symlink_metadata(mesh_binding(&join)).is_err());
     let again = fresh_holder(&join, "build-01".to_owned()).unwrap();
-    assert_eq!(again.offer(), &offer, "the second run offers other keys");
+    assert_eq!(
+        again.offer(),
+        &offer,
+        "the second run offers other keys (the WireGuard key included)"
+    );
+    #[cfg(feature = "plugin-mesh")]
+    assert!(offer.wireguard_key.is_some());
 }
 
 /// The install's order around the first start (JU5's condition on #801): the roster is pinned
@@ -157,6 +223,7 @@ async fn the_first_start_sees_the_anchor_and_a_failed_one_keeps_the_key() {
         let Served::Install(_, settle) = thread.join().unwrap().unwrap() else {
             panic!("the handoff ends the link loop");
         };
+        let settle = enrolled(settle);
         let agent = agent_folder(&root.0);
         let settled = IdentityHome {
             data: agent.clone(),
@@ -168,6 +235,11 @@ async fn the_first_start_sees_the_anchor_and_a_failed_one_keeps_the_key() {
             assert!(
                 host_roster::holds_anchor(&settled).unwrap(),
                 "the service started before its anchor was pinned"
+            );
+            #[cfg(feature = "plugin-mesh")]
+            assert!(
+                std::fs::symlink_metadata(mesh_binding(&agent)).is_ok(),
+                "the service started before its mesh key was bound"
             );
             if start_fails {
                 Err(io::Error::other("the service did not start"))
@@ -184,6 +256,8 @@ async fn the_first_start_sees_the_anchor_and_a_failed_one_keeps_the_key() {
         if start_fails {
             assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_err());
             assert!(!host_roster::holds_anchor(&pending).unwrap());
+            #[cfg(feature = "plugin-mesh")]
+            assert!(std::fs::symlink_metadata(mesh_binding(&join)).is_err());
             assert_eq!(
                 infraternal_agent::browser_peers::stored_installation(&join).unwrap(),
                 Some(settle.installation())
