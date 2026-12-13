@@ -118,6 +118,13 @@ impl From<Failure> for Stop {
     }
 }
 
+/// Whether the app may join this Mac itself. It may not yet: every join is a join link, the
+/// link may be shown only on a controlling terminal (join-link §4), and how the app shows one
+/// waits on the owner (#876 Q3). While this is `false`, `join` answers `terminal_join` and
+/// the app tells the person to run `infraternal up` in Terminal. The rest of the app's join is
+/// kept, unchanged, for the answer.
+const APP_SHOWS_JOIN_LINKS: bool = false;
+
 /// Run an app verb when the binary was started with [`ENTRY`]; `None` means a
 /// normal command. The exit status is zero unless the last event is `failed`.
 #[must_use]
@@ -558,6 +565,12 @@ async fn join(
             )),
         };
     }
+    // Every join is a join link (D532), and the link may be shown only on a
+    // controlling terminal (§4). How the app shows one is the owner's decision (#876 Q3), so
+    // until then the app refuses before it asks for anything and names `up` in Terminal.
+    if !APP_SHOWS_JOIN_LINKS {
+        return Err(Stop::new("terminal_join"));
+    }
     preflight(&paths, uid).map_err(|error| Stop::because("conflict", error))?;
     if helper_state(&executable, uid).map_err(|error| Stop::because("local_state", error))?
         == "newer"
@@ -571,8 +584,8 @@ async fn join(
     emit_event(&json!({"event": "step", "step": "requesting"}))
         .map_err(|error| Stop::because("failed", error))?;
     // Keep the enrollment's TLS state out of the app command's own future.
-    // The app still joins without a link: it has no controlling terminal to show one on
-    // (join-link §4), and how an app shows a join link is not decided yet (#876).
+    // Reached only once the app shows join links (`APP_SHOWS_JOIN_LINKS`); it then passes
+    // its link here instead of `None`.
     let enrollment = enroll_and_start(
         &mut install,
         &server,

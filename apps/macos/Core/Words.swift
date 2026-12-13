@@ -21,6 +21,9 @@ enum Words {
             return "The server refused this Mac. Ask a server administrator."
         case "expired":
             return "The approval expired. Try again to get a new one."
+        case "terminal_join":
+            return "For now, join this Mac from Terminal: run infraternal up \(server). "
+                + "The app can't show the join link yet."
         case "unsupported":
             return "This server can't join Macs yet. Update the server, then try again."
         case "throttled":

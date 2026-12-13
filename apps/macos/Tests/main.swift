@@ -245,6 +245,8 @@ checks.test("a typed host name means HTTPS, and failures name the fix") {
     )
     checks.expect(Words.failure(code: "unreachable", detail: nil, server: "https://b").contains("https://b"))
     checks.expect(!Words.failure(code: "new-code", detail: nil, server: "").isEmpty)
+    let terminal = Words.failure(code: "terminal_join", detail: nil, server: "https://b")
+    checks.expect(terminal.contains("infraternal up https://b"))
 }
 
 checks.test("the Mac name keeps the server's characters and falls back to Mac") {
