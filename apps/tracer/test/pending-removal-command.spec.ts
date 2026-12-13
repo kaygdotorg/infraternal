@@ -149,8 +149,8 @@ for (const width of [1440, 393]) {
     /** Dismissing the tap leaves the host alone and explains the cancellation (#498). */
     test("refusing the exact approval keeps the host", async ({ page }) => {
       await removeOffline(page, "pending", true);
-      await page.getByRole("button", { name: "Keep host", exact: true }).click();
-      await expect(page.locator(".ui-toast").filter({ hasText: "Host removal was refused." })).toBeVisible();
+      await page.getByRole("button", { name: "Keep device", exact: true }).click();
+      await expect(page.locator(".ui-toast").filter({ hasText: "Device removal was refused." })).toBeVisible();
     });
     /** A cancelled platform prompt sends no proof and never retries the removal (#498). */
     test("cancelled platform prompt leaves removal untouched", async ({ page }) => {

@@ -94,7 +94,7 @@ export function hostEntries(cx: Ctx): PaletteEntry[] {
   // while the Mesh draws each host as a card; a big mesh has no card to put the field on.
   const meshView = cx.views.get("mesh");
   if (cx.mesh && cx.adapters.mesh?.status() === "ready" && meshView && !isFreeView(meshView.view)) {
-    for (const name of cx.adapters.mesh.data().nodes.keys()) out.push({ group: "Mesh", glyph: "✎", icon: SESSION_ICON.rename, label: `Rename ${name}`, hint: "mesh, host, name", action: `canvas:rename:${encodeURIComponent(name)}` });
+    for (const name of cx.adapters.mesh.data().nodes.keys()) out.push({ group: "Mesh", glyph: "✎", icon: SESSION_ICON.rename, label: `Rename ${name}`, hint: "mesh, device, name", action: `canvas:rename:${encodeURIComponent(name)}` });
   }
   return out;
 }

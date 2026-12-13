@@ -90,7 +90,7 @@ export function accessReportItem(entry: AccessReportEntry, dismiss: (entry: Acce
     id: `access-left:${entry.host_id}:${entry.person_id}`,
     icon: entry.outcome === "unchanged" ? ICON_CIRCLE_CHECK : ICON_ALERT,
     title: accessReportTitle(entry),
-    body: `${who} was revoked here and the host stayed. ${entry.headline}`,
+    body: `${who} was revoked here and the device stayed. ${entry.headline}`,
     details: entry.lines,
     actions: [{ label: "Dismiss", primary: true, run: () => dismiss(entry) }],
   };
