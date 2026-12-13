@@ -543,23 +543,19 @@ fn follow_manual_steps(root: &Path) {
     follow_steps(root, &text);
 }
 
-/// Run the commands in `text` as [`follow_manual_steps`] does.
+/// Run the commands in `text` as [`follow_manual_steps`] does: pasted whole into one shell,
+/// as printed (joined by `&&`), with `sudo` dropped and `systemctl` the root's stand-in.
 fn follow_steps(root: &Path, text: &str) {
     let systemctl = format!("{} ", root.join("tools/systemctl").display());
-    let mut ran = 0;
-    for step in text.lines().skip(1) {
-        let command = step
-            .trim()
-            .replace("sudo ", "")
-            .replace("systemctl ", &systemctl);
-        let status = std::process::Command::new("sh")
-            .args(["-c", &command])
-            .status()
-            .unwrap();
-        assert!(status.success(), "{command}");
-        ran += 1;
-    }
-    assert!(ran > 0, "{text}");
+    let (_, commands) = text.split_once('\n').unwrap_or_else(|| panic!("{text}"));
+    let command = commands
+        .replace("sudo ", "")
+        .replace("systemctl ", &systemctl);
+    let status = std::process::Command::new("sh")
+        .args(["-c", &command])
+        .status()
+        .unwrap();
+    assert!(status.success(), "{command}");
 }
 
 /// The one folder the printed commands made under `root` for what they moved.
@@ -1238,26 +1234,31 @@ fn a_program_another_account_can_change_is_not_run_as_root() {
         Err(Failure::Refused(JoinRefusalReason::LocalExecutable))
     );
     assert_eq!(machine.sudo_runs(), "");
-    // The printed way out is the install command, which saves a fresh, verified copy in the
-    // person's home folder; never a copy of the refused file, whose path it doesn't print
-    // (Astra r17 P1-1).
+    // The printed way out is the install commands, joined by `&&`, which save a fresh,
+    // verified copy in a new folder only the person can open, and then print its path; never
+    // a copy of the refused file, whose path it doesn't print (Astra r17 P1-1, r18 P1-a).
     let step = super::fresh_copy_step();
+    let mut commands = super::FRESH_COPY_COMMANDS.to_vec();
+    commands.push(super::fresh_copy_run(false));
     assert_eq!(
         step,
         format!(
-            "Get a fresh copy, which the installer checks:\n  {}\nThen run ~/infraternal up with the same options.",
-            super::FRESH_COPY_COMMAND
+            "Get a fresh copy, which the installer checks, in a new folder only you can open. These commands stop at the first one that fails, and the last one says what to run:\n  {}",
+            commands.join(" &&\n  ")
         )
     );
     assert!(!step.contains(&program.display().to_string()), "{step}");
     assert!(!step.contains("cp "), "{step}");
-    // What the install command leaves (this test can't download): a program in a folder only
-    // the person can change, which `up` then runs.
+    // What the install commands leave (this test can't download): a program in a new folder
+    // only the person can open, in their home, which `up` then runs.
     let home = machine.0.join("home/person");
     folders(&home);
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
-    crate::test_executable::write(&home.join("infraternal"), "#!/bin/sh\n", 0o755);
-    super::TEST_EXECUTABLE.set(Some(home.join("infraternal")));
+    let fresh = home.join("infraternal.Ab3dE9");
+    folders(&fresh);
+    fs::set_permissions(&fresh, fs::Permissions::from_mode(0o700)).unwrap();
+    crate::test_executable::write(&fresh.join("infraternal"), "#!/bin/sh\n", 0o755);
+    super::TEST_EXECUTABLE.set(Some(fresh.join("infraternal")));
     assert_eq!(
         up_with_flags(&listener, &server, starting_over()),
         Err(Failure::Unreachable),
@@ -1268,7 +1269,7 @@ fn a_program_another_account_can_change_is_not_run_as_root() {
     assert!(
         runs.starts_with(&format!(
             "-- {} __up-system ",
-            home.join("infraternal").display()
+            fresh.join("infraternal").display()
         )),
         "{runs}"
     );
@@ -1668,9 +1669,9 @@ fn real_service_manager_rows() {
             .unwrap()
             .unwrap_or_else(|| panic!("{row}: no commands printed"));
         println!("{row}: {text}");
-        for step in text.lines().skip(1) {
-            as_person(step.trim());
-        }
+        // Pasted whole into one shell, as printed.
+        let (_, commands) = text.split_once('\n').unwrap();
+        as_person(commands);
         super::install::preflight(Path::new("/"), 0)
             .unwrap_or_else(|error| panic!("{row}: refused again after its commands: {error}"));
     };

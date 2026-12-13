@@ -2210,25 +2210,60 @@ fn own_executable() -> Result<PathBuf, Failure> {
     env::current_exe().map_err(|_| Failure::Refused(JoinRefusalReason::LocalExecutable))
 }
 
-/// The documented install command, saving a fresh, verified copy of infraternal into the
-/// person's home folder (`--output`): the way out whenever `up` won't run, or is about to
-/// move, the program running now (Astra r17 P1-1). It runs as the person, never with sudo.
-/// The installer checks the signed channel and the payload's checksum, then renames the copy
-/// into place, which replaces whatever entry has that name instead of following it.
+/// The commands that save a fresh, verified copy of infraternal for the person: the way out
+/// whenever `up` won't run, or is about to move, the program running now (Astra r17 P1-1).
+/// They run as the person, never with sudo, and are always printed joined by `&&`, so each
+/// runs only when the one before it worked (Astra r18 P1-a):
+/// 1. a new folder only the person can open, under their home, with a name nobody chose
+///    before (`mktemp -d`), so the copy never replaces anything already there (r18 P2-a);
+/// 2. the documented installer, saved to a file there; `curl -f` fails on any error, where
+///    `curl | sh` would hand `sh` nothing, which exits 0 and lets the next command run;
+/// 3. the installer, which checks the signed channel and the payload's checksum and fails
+///    unless it saved the copy.
 ///
+/// The person runs the copy from that folder only, by the path [`fresh_copy_run`] prints.
 /// Copying the refused program instead would trust a file `up` just found it couldn't trust,
 /// and print a path from disk into a shell command, so `up` never does that.
 #[cfg(target_os = "linux")]
-pub(in crate::up) const FRESH_COPY_COMMAND: &str =
-    "curl -fsSL https://infraternal.com/install.sh | sh -s -- --output ~/infraternal";
+pub(in crate::up) const FRESH_COPY_COMMANDS: [&str; 3] = [
+    r#"fresh=$(mktemp -d "$HOME/infraternal.XXXXXX")"#,
+    r#"curl -fsSL https://infraternal.com/install.sh -o "$fresh/install.sh""#,
+    r#"sh "$fresh/install.sh" --output "$fresh/infraternal""#,
+];
 
-/// The way out [`trusted_image`] prints: a fresh copy from [`FRESH_COPY_COMMAND`], then that
-/// copy run. The wording is shared with the Mac's way out (JMAC, orch on r17 P1-1). Not `/usr/local/bin`: the install's preflight refuses an `infraternal`
-/// there that isn't its own link, so that step would be refused again when followed (D545).
+/// The last command after [`FRESH_COPY_COMMANDS`] and anything chained after them: it prints
+/// the fresh copy's full path and what to run, so the person sees a path to run only when
+/// every command before it worked. `start_over` adds `--start-over` to that line.
+#[cfg(target_os = "linux")]
+pub(in crate::up) fn fresh_copy_run(start_over: bool) -> &'static str {
+    if start_over {
+        r#"printf 'Now run %s up with the same options and --start-over.\n' "$fresh/infraternal""#
+    } else {
+        r#"printf 'Now run %s up with the same options.\n' "$fresh/infraternal""#
+    }
+}
+
+/// `commands` as one shell command list a person can paste: one per line, joined by `&&`,
+/// so the list stops at the first command that fails. Each line starts with two spaces.
+#[cfg(target_os = "linux")]
+pub(in crate::up) fn chained<S: AsRef<str>>(commands: &[S]) -> String {
+    commands
+        .iter()
+        .map(|command| format!("  {}", command.as_ref()))
+        .collect::<Vec<_>>()
+        .join(" &&\n")
+}
+
+/// The way out [`trusted_image`] prints: [`FRESH_COPY_COMMANDS`], then [`fresh_copy_run`].
+/// Not `/usr/local/bin`: the install's preflight refuses an `infraternal` there that isn't its
+/// own link, so that step would be refused again when followed (D545).
 #[cfg(target_os = "linux")]
 fn fresh_copy_step() -> String {
+    let mut commands = FRESH_COPY_COMMANDS.to_vec();
+    commands.push(fresh_copy_run(false));
     format!(
-        "Get a fresh copy, which the installer checks:\n  {FRESH_COPY_COMMAND}\nThen run ~/infraternal up with the same options."
+        "Get a fresh copy, which the installer checks, in a new folder only you can open. These commands stop at the first one that fails, and the last one says what to run:\n{}",
+        chained(&commands)
     )
 }
 

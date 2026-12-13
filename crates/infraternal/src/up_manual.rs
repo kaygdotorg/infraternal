@@ -1,6 +1,7 @@
 //! The exact commands `up` prints when it finds an infraternal agent install it didn't make
 //! (D545). In this release `up` never moves such an install itself: it stops, changes
-//! nothing, and prints one command per step. The person runs them as printed (each with
+//! nothing, and prints one command per step, joined by `&&` so the list stops at the first
+//! command that fails (Astra r18 P1-a). The person runs them as printed (the moves with
 //! sudo), then runs `up` again as the text says, which goes on. Every step is tested as
 //! printed, by a person who isn't root, on a real device (the vm-row program and install
 //! rows).
@@ -25,9 +26,11 @@
 //!
 //! The steps, in order:
 //! 1. When the program running `up` is among the files to move (the PATH command, or the
-//!    data folder's `bin` it links to), the install command that saves a fresh, verified copy
-//!    into the person's home (`FRESH_COPY_COMMAND`, no sudo), and the text says to run
-//!    `~/infraternal` (Astra r17 P1-1, P2-5). Never a copy of the file found on disk.
+//!    data folder's `bin` it links to), the commands that save a fresh, verified copy into a
+//!    new folder only the person can open (`FRESH_COPY_COMMANDS`, no sudo); the last command
+//!    of all prints that copy's path and what to run (`fresh_copy_run`), so a failed
+//!    download leaves nothing moved and nothing to run (Astra r17 P1-1, P2-5; r18 P1-a).
+//!    Never a copy of the file found on disk.
 //! 2. `sudo systemctl stop infraternal-agent.service`, when its unit file is in /etc or the
 //!    service manager shows it running (a transient unit has no file; Astra r17 P2-7), so
 //!    nothing runs from the files about to move.
@@ -402,7 +405,7 @@ fn steps_text(
     let fresh = (moves(local) && is_running(local))
         || (moves(&format!("{BASE_DATA}/bin")) && is_running(program));
     if fresh {
-        steps.push(super::super::FRESH_COPY_COMMAND.to_owned());
+        steps.extend(super::super::FRESH_COPY_COMMANDS.map(str::to_owned));
     }
     if stop || moves(SERVICE_FILES[0]) {
         steps.push(format!("sudo systemctl stop {SERVICE_NAME}"));
@@ -454,12 +457,12 @@ fn steps_text(
     {
         steps.push(format!("sudo chmod 0711 {}", word(&base)));
     }
+    if fresh {
+        steps.push(super::super::fresh_copy_run(rerun == Rerun::StartOver).to_owned());
+    }
     let again = match (fresh, rerun) {
-        (true, Rerun::Same) => {
-            "then run ~/infraternal up with the same options (this program moves too, so the first command gets a fresh copy, which the installer checks)"
-        }
-        (true, Rerun::StartOver) => {
-            "then run ~/infraternal up with the same options and --start-over (this program moves too, so the first command gets a fresh copy, which the installer checks)"
+        (true, _) => {
+            "then run the fresh copy as the last one says (this program moves too, so the first commands get a fresh copy, which the installer checks)"
         }
         (false, Rerun::Same) => "then run the same infraternal up command again",
         (false, Rerun::StartOver) => {
@@ -468,17 +471,15 @@ fn steps_text(
     };
     let mut text = match &kept {
         Some(kept) => format!(
-            "{HEADER} To keep its keys and any Secrets and go on, run these commands, which move it into {}, {again}:",
+            "{HEADER} To keep its keys and any Secrets and go on, run these commands, which move it into {} and stop at the first one that fails, {again}:",
             super::inspect::shown(&kept.to_string_lossy())
         ),
         None => format!(
-            "{HEADER} The service manager still has its service. To go on, run these commands, {again}:"
+            "{HEADER} The service manager still has its service. To go on, run these commands, which stop at the first one that fails, {again}:"
         ),
     };
-    for step in steps {
-        text.push_str("\n  ");
-        text.push_str(&step);
-    }
+    text.push('\n');
+    text.push_str(&super::super::chained(&steps));
     Ok(Some(text))
 }
 
@@ -532,11 +533,24 @@ mod tests {
         nix::unistd::geteuid().as_raw()
     }
 
-    /// The text's commands, one per line after the first.
+    /// The text's commands, one per line after the first, without the `&&` that joins each
+    /// to the next. Every line but the last has one.
     fn steps(text: &str) -> Vec<String> {
-        text.lines()
-            .skip(1)
-            .map(|line| line.trim().to_owned())
+        let lines = text.lines().skip(1).collect::<Vec<_>>();
+        lines
+            .iter()
+            .enumerate()
+            .map(|(at, line)| {
+                let line = line.trim();
+                if at + 1 == lines.len() {
+                    assert!(!line.ends_with("&&"), "{text}");
+                    line.to_owned()
+                } else {
+                    line.strip_suffix(" &&")
+                        .unwrap_or_else(|| panic!("not joined by &&: {text}"))
+                        .to_owned()
+                }
+            })
             .collect()
     }
 
@@ -705,12 +719,13 @@ mod tests {
             .unwrap()
             .unwrap();
         let steps = steps(&text);
-        assert_eq!(steps[0], super::super::super::FRESH_COPY_COMMAND);
-        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[..3], super::super::super::FRESH_COPY_COMMANDS);
+        assert_eq!(steps.len(), 6);
+        assert_eq!(steps[5], super::super::super::fresh_copy_run(false));
         assert!(!text.contains("cp "), "{text}");
         assert!(
             text.contains(
-                "then run ~/infraternal up with the same options (this program moves too, so the first command gets a fresh copy, which the installer checks):"
+                "then run the fresh copy as the last one says (this program moves too, so the first commands get a fresh copy, which the installer checks):"
             ),
             "{text}"
         );
@@ -746,11 +761,103 @@ mod tests {
         let text = super::steps_text(&root, owner(), &none, Rerun::StartOver, running, QUIET)
             .unwrap()
             .unwrap();
-        assert_eq!(steps(&text)[0], super::super::super::FRESH_COPY_COMMAND);
+        let steps = steps(&text);
+        assert_eq!(steps[..3], super::super::super::FRESH_COPY_COMMANDS);
+        assert_eq!(
+            steps.last().unwrap(),
+            super::super::super::fresh_copy_run(true)
+        );
         assert!(
-            text.contains("with the same options and --start-over (this program moves too"),
+            text.ends_with(r#"with the same options and --start-over.\n' "$fresh/infraternal""#),
             "{text}"
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A scratch root whose PATH command is the running program, with a home folder only
+    /// this account can open, and the text `up` prints for it.
+    fn running_program_moves() -> (PathBuf, PathBuf, String) {
+        let root = scratch();
+        folders(&root, "usr/local/bin");
+        folders(&root, "var/lib");
+        let local = root.join("usr/local/bin/infraternal");
+        fs::write(&local, "#!/bin/sh\n").unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.join("home"))
+            .unwrap();
+        let none = super::journal::Snapshot::default();
+        let metadata = fs::metadata(&local).unwrap();
+        let running = Some((metadata.dev(), metadata.ino()));
+        let text = super::steps_text(&root, owner(), &none, Rerun::Same, running, QUIET)
+            .unwrap()
+            .unwrap();
+        let home = root.join("home");
+        (root, home, text)
+    }
+
+    /// The printed commands pasted whole into one shell, as the person would, with `sudo`
+    /// dropped, `HOME` the scratch home and `curl` the script `fetch`: the shell's success
+    /// and what it printed.
+    fn paste(root: &Path, home: &Path, text: &str, fetch: &str) -> (bool, String) {
+        let tools = root.join("tools");
+        folders(root, "tools");
+        let curl = tools.join("curl");
+        fs::write(&curl, fetch).unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+        let (_, commands) = text.split_once('\n').unwrap();
+        let output = std::process::Command::new("sh")
+            .args(["-c", &commands.replace("sudo ", "")])
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+            .output()
+            .unwrap();
+        (
+            output.status.success(),
+            String::from_utf8(output.stdout).unwrap(),
+        )
+    }
+
+    /// Astra r18 P1-a: when the download fails, nothing after it runs. The commands are joined
+    /// by `&&` and the installer is a file `curl -f` must save, so a failed download (where
+    /// `curl | sh` would hand `sh` nothing and exit 0) stops the list: nothing moves and no
+    /// path to run is printed. When every command works, the last one prints the fresh copy's
+    /// path, in a new folder only the person can open.
+    #[test]
+    fn a_failed_download_stops_every_command_after_it() {
+        let (root, home, text) = running_program_moves();
+        let local = root.join("usr/local/bin/infraternal");
+        let (ok, printed) = paste(&root, &home, &text, "#!/bin/sh\nexit 22\n");
+        assert!(!ok, "{text}");
+        assert_eq!(printed, "", "{text}");
+        assert!(fs::symlink_metadata(&local).is_ok(), "moved: {text}");
+        assert!(!root.join("var/lib/infraternal-kept-1").exists(), "{text}");
+
+        // The installer stand-in saves a program where `--output` says.
+        let installer = "#!/bin/sh\n[ \"$1\" = --output ] && printf '#!/bin/sh\\n' > \"$2\" && chmod 0755 \"$2\"\n";
+        let fetch = format!("#!/bin/sh\n[ \"$3\" = -o ] && cat > \"$4\" <<'END'\n{installer}END\n");
+        let (ok, printed) = paste(&root, &home, &text, &fetch);
+        assert!(ok, "{text}");
+        assert!(fs::symlink_metadata(&local).is_err(), "not moved: {text}");
+        let copy = printed
+            .strip_prefix("Now run ")
+            .and_then(|rest| rest.strip_suffix(" up with the same options.\n"))
+            .unwrap_or_else(|| panic!("{printed:?}"));
+        let copy = Path::new(copy);
+        let folder = copy.parent().unwrap();
+        assert_eq!(folder.parent().unwrap(), home);
+        assert!(
+            folder
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("infraternal."),
+            "{printed}"
+        );
+        assert_eq!(fs::metadata(folder).unwrap().mode() & 0o7777, 0o700);
+        assert_eq!(fs::read(copy).unwrap(), b"#!/bin/sh\n");
         fs::remove_dir_all(&root).unwrap();
     }
 
