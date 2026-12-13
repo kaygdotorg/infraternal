@@ -819,6 +819,13 @@ mod tests {
         )
     }
 
+    /// A `curl` stand-in that saves, where `-o` says, an installer stand-in that saves a
+    /// program where `--output` says.
+    fn serving_installer() -> String {
+        let installer = "#!/bin/sh\n[ \"$1\" = --output ] && printf '#!/bin/sh\\n' > \"$2\" && chmod 0755 \"$2\"\n";
+        format!("#!/bin/sh\n[ \"$3\" = -o ] && cat > \"$4\" <<'END'\n{installer}END\n")
+    }
+
     /// Astra r18 P1-a: when the download fails, nothing after it runs. The commands are joined
     /// by `&&` and the installer is a file `curl -f` must save, so a failed download (where
     /// `curl | sh` would hand `sh` nothing and exit 0) stops the list: nothing moves and no
@@ -834,10 +841,7 @@ mod tests {
         assert!(fs::symlink_metadata(&local).is_ok(), "moved: {text}");
         assert!(!root.join("var/lib/infraternal-kept-1").exists(), "{text}");
 
-        // The installer stand-in saves a program where `--output` says.
-        let installer = "#!/bin/sh\n[ \"$1\" = --output ] && printf '#!/bin/sh\\n' > \"$2\" && chmod 0755 \"$2\"\n";
-        let fetch = format!("#!/bin/sh\n[ \"$3\" = -o ] && cat > \"$4\" <<'END'\n{installer}END\n");
-        let (ok, printed) = paste(&root, &home, &text, &fetch);
+        let (ok, printed) = paste(&root, &home, &text, &serving_installer());
         assert!(ok, "{text}");
         assert!(fs::symlink_metadata(&local).is_err(), "not moved: {text}");
         let copy = printed
@@ -858,6 +862,33 @@ mod tests {
         );
         assert_eq!(fs::metadata(folder).unwrap().mode() & 0o7777, 0o700);
         assert_eq!(fs::read(copy).unwrap(), b"#!/bin/sh\n");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Astra r18 P2-a: the fresh copy never replaces anything already in the person's home.
+    /// The installer renames its download over `--output` (`mv -f`), so it gets a path in a
+    /// folder made for it just now; an `~/infraternal` that was there, a file or a link, is
+    /// left as it was.
+    #[test]
+    fn what_is_already_in_the_home_folder_is_left_alone() {
+        let (root, home, text) = running_program_moves();
+        fs::write(home.join("infraternal"), "the person's own file\n").unwrap();
+        std::os::unix::fs::symlink("infraternal", home.join("infraternal-link")).unwrap();
+        let (ok, printed) = paste(&root, &home, &text, &serving_installer());
+        assert!(ok, "{text}");
+        assert!(printed.starts_with("Now run "), "{printed}");
+        assert_eq!(
+            fs::read_to_string(home.join("infraternal")).unwrap(),
+            "the person's own file\n"
+        );
+        assert_eq!(
+            fs::read_link(home.join("infraternal-link")).unwrap(),
+            Path::new("infraternal")
+        );
+        assert!(
+            !printed.contains(&format!("{}/infraternal ", home.display())),
+            "{printed}"
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
