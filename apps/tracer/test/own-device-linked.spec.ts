@@ -128,8 +128,15 @@ for (const order of ["device list first", "route first"] as const) {
       // The list is on the page already; the route comes after it.
       await page.evaluate((hash) => { location.hash = hash; }, builtInRoute(session));
     } else {
-      // A fresh page on the route: the window mounts before the device list arrives.
+      // A fresh page on the route, with the device list held back: the window mounts first, asks for nothing while the
+      // chosen device is not listed yet, and binds once the list arrives.
+      const request = page.context().request;
+      expect((await request.post("/__mock/remote-hosts", { data: { hold: true } })).ok()).toBe(true);
       await page.goto(`/?mock=1&proto=product&theme=ink${builtInRoute(session)}`);
+      await expect.poll(async () => ((await (await request.get("/__mock/remote-hosts")).json()) as { held: number }).held, { timeout: 30_000 }).toBeGreaterThan(0);
+      await expect(page.locator(".sh-root .ui-window:visible").getByText("This device is unavailable.", { exact: false })).toBeVisible({ timeout: 30_000 });
+      expect(opens.leases.length).toBe(0);
+      expect((await request.post("/__mock/remote-hosts", { data: { hold: false } })).ok()).toBe(true);
     }
     // The lease is for the chosen device's ID (the double no longer supplies one).
     await expect.poll(() => opens.leases.length, { timeout: 30_000 }).toBe(1);
