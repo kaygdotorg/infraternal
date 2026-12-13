@@ -286,12 +286,14 @@ fn unit_proof(
     if root == Path::new("/") {
         // What the manager would run must be exactly that unit (Astra #901 r16 P1-3, P2-5).
         let busctl = super::effective_unit::busctl_beside(systemctl)?;
-        let with_pre = known.contains("ExecStartPre=");
-        if let Err(disagreement) = super::effective_unit::verify(systemctl, &busctl, with_pre) {
+        let unit = super::effective_unit::Unit::Agent {
+            with_pre: known.contains("ExecStartPre="),
+        };
+        if let Err(disagreement) = super::effective_unit::verify(&busctl, unit) {
             // The unit is up's own; what differs comes from files that apply to other services
             // too, or from an answer that can't be read. Neither is fixed by moving the unit,
             // so it gets its own text (Astra #901 r16 P2-6).
-            return Ok(UnitProof::Shared(disagreement.text()));
+            return Ok(UnitProof::Shared(disagreement.text(unit)));
         }
     }
     Ok(UnitProof::Ours)

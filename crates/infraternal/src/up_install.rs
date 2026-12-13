@@ -1392,11 +1392,18 @@ impl Install {
         let recovery = self.journal.current_snapshot()?;
         inspect::installed_services(&self.root, self.owner, &self.systemctl, &recovery)?;
         self.check_interruption()?;
-        // What the manager would run must be exactly the unit just published: no drop-in
-        // may change its commands, user, environment or mounts (Astra #901 r16 P1-3).
+        // What the manager would run must be exactly the units just published: no drop-in
+        // may change their commands, user, environment or mounts (Astra #901 r16 P1-3). The
+        // firewall unit runs as root too, before the network is up, so it gets the same
+        // proof before it is enabled or restarted (Astra r17 P1-3): the inspection above
+        // skips it when this transaction published it, which proves only its file.
         if self.root == Path::new("/") {
             let busctl = effective_unit::busctl_beside(&self.systemctl)?;
-            effective_unit::verify_io(&self.systemctl, &busctl, true)?;
+            effective_unit::verify_io(&busctl, effective_unit::Unit::Agent { with_pre: true })?;
+            #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+            if self.host_firewall_installed {
+                effective_unit::verify_io(&busctl, effective_unit::Unit::Firewall)?;
+            }
         }
         self.check_interruption()?;
         if let Some(proc) = proc {
