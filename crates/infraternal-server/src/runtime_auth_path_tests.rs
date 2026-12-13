@@ -63,6 +63,7 @@ async fn server() -> (Router, SocketTempDir, tokio::net::UnixStream) {
         }),
         behind_proxy: false,
         trusted_proxies: Vec::new(),
+        inherited: crate::InheritedListeners::default(),
     };
     let (socket, peer) = tokio::net::UnixStream::pair().expect("infraternal agent socketpair");
     // Boxed: the whole server's startup future is large, and each test awaits it once.
