@@ -764,6 +764,27 @@ async fn an_identity_in_an_unrecorded_agent_folder_starts_over() {
     assert!(fresh_holder(&join, "build-01".to_owned(), false).is_err());
 }
 
+/// The marker's digest is rebuilt from the identity on disk alone, whatever name the run gave
+/// the device: r7 on build-std found the marker holding the named offer's digest, so every
+/// recovery that should have taken the identity back started over instead.
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn a_marker_is_rebuilt_from_the_identity_alone() {
+    let root = Scratch::new();
+    let (join, offer, settle, _agent) = settled_join(&root).await;
+    assert_ne!(
+        offer.name, "device",
+        "the fixture must name the device otherwise"
+    );
+    settle.mark().unwrap();
+    let rebuilt = host_roster::own_offer(&settle.join, "another-name".to_owned()).unwrap();
+    assert_eq!(
+        std::fs::read(join.join(SETTLING)).unwrap(),
+        settle_digest(&rebuilt).to_vec()
+    );
+    assert_ne!(settle_digest(&offer), offer.digest());
+}
+
 /// An identity in both folders: nothing can tell which one joined, so nothing changes and the
 /// error names both folders. An identity whose keys are not the marker's is never taken back.
 #[cfg(feature = "plugin-mesh")]

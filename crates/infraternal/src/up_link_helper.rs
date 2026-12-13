@@ -57,9 +57,26 @@ pub(super) const JOIN_DATA: &str = "/var/lib/infraternal/join";
 
 /// The settle marker in the pending join folder: written before [`Settle::apply`] pins, and
 /// removed only once the install committed or the undo put everything back. It holds the
-/// settled offer's digest ([`HostOffer::digest`]), so recovery takes back only the identity
-/// this settle bound.
+/// settled offer's [`settle_digest`], so recovery takes back only the identity this settle
+/// bound.
 pub(super) const SETTLING: &str = "settling";
+
+/// The device name every [`settle_digest`] is taken with. Recovery rebuilds the offer from
+/// the identity on disk and cannot know the name the person's run gave it.
+const SETTLE_NAME: &str = "device";
+
+/// The digest a settle marker records for `offer`: [`HostOffer::digest`] of the same offer
+/// under [`SETTLE_NAME`]. The offer's name is part of its bytes, but no file on the device
+/// keeps it, so the marker leaves it out and recovery can rebuild the same digest from the
+/// identity alone (r7 on build-std: the marker held the named digest, and every recovery
+/// that should have taken the identity back started over).
+pub(super) fn settle_digest(offer: &HostOffer) -> [u8; 32] {
+    HostOffer {
+        name: SETTLE_NAME.to_owned(),
+        ..offer.clone()
+    }
+    .digest()
+}
 
 /// The first frame `up` sends: link mode, with a flags byte and the host's name.
 pub(super) const START: [u8; 4] = *b"UPL1";
@@ -440,7 +457,7 @@ pub(super) fn serve(
                     .accepted
                     .take()
                     .ok_or_else(|| invalid("nothing accepted"))?;
-                let offer = holder.offer().digest();
+                let offer = settle_digest(holder.offer());
                 return Ok(if tag == PIN {
                     Served::Pin(accepted)
                 } else {

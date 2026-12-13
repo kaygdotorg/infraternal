@@ -174,11 +174,11 @@ fn take_back(
         data: data.to_owned(),
         installation,
     };
-    // The offer's name is in no roster record and not in the digest.
-    let Ok(offer) = host_roster::own_offer(&home, "device".to_owned()) else {
+    // The offer's name is in no file here: the marker's digest is taken without it.
+    let Ok(offer) = host_roster::own_offer(&home, super::SETTLE_NAME.to_owned()) else {
         return Ok(Recovered::StartOver);
     };
-    if offer.digest() != settled {
+    if super::settle_digest(&offer) != settled {
         return Ok(Recovered::StartOver);
     }
     #[cfg(feature = "plugin-mesh")]
