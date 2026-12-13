@@ -515,6 +515,50 @@ async fn a_removed_host_takes_no_mesh_configuration() {
     );
 }
 
+/// A keeper that cannot be read refuses mesh work for a removed host instead of reading as "no
+/// keeper": before, a poisoned keeper lock or a failed blocking read came back as no keeper,
+/// the fence let the call through as for a legacy deployment, and a removed host took its mesh
+/// configuration. The feed offers that host nothing either.
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn an_unreadable_keeper_gives_a_removed_host_no_mesh_configuration() {
+    let (deployment, keeper) = Deployment::new(56);
+    let slot = KeeperSlot::holding(JoinKeys::new(keeper));
+    let feed = RosterFeed::over(Arc::clone(&slot));
+    deployment.join_host(slot.get().unwrap(), 7, [0x22; 32]);
+    deployment.join_host(slot.get().unwrap(), 8, [0x33; 32]);
+    deployment.remove_host(slot.get().unwrap(), 7);
+    slot.get().unwrap().poison();
+
+    let removed_id = uuid::Uuid::from_bytes([7; 16]);
+    assert_eq!(
+        feed.standing(InstallationId(removed_id.into_bytes())).await,
+        Some(super::join_keys::Standing::Unreadable)
+    );
+    let mut removed = StandIn::new(current);
+    let channel = crate::roster_rotation::Channel::new(feed.clone(), removed_id);
+    assert_eq!(
+        channel.before_call(&removed.agent, "mesh.configure").await,
+        Err("The roster could not be read.")
+    );
+    assert_eq!(
+        channel
+            .before_call(&removed.agent, "mesh.rotation.commit")
+            .await,
+        Err("The roster could not be read.")
+    );
+    assert_eq!(
+        feed.head_for_host(InstallationId(removed_id.into_bytes()))
+            .await,
+        None
+    );
+    tokio::task::yield_now().await;
+    assert!(
+        removed.seen.try_recv().is_err(),
+        "a removed host was offered the chain from an unreadable keeper"
+    );
+}
+
 /// A host whose roster is current with whatever head it is offered: it acknowledges that head.
 /// Each answer is leaked, a few bytes per call, because the test socket answers with static
 /// bytes.

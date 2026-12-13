@@ -301,6 +301,18 @@ impl JoinKeys {
         }
     }
 
+    /// Poison the keeper's lock, as a panic while holding it would (tests: a keeper that can
+    /// no longer be read).
+    #[cfg(test)]
+    pub(super) fn poison(&self) {
+        let held = Arc::clone(&self.keeper);
+        let _ = std::thread::spawn(move || {
+            let _keeper = held.keeper.lock();
+            panic!("the keeper lock is poisoned on purpose");
+        })
+        .join();
+    }
+
     /// One page of the signed chain for a browser catching up (#580): genesis when `after` is
     /// `None`, then up to [`super::roster::ROSTER_PAGE`] changes after the generation. The
     /// browser verifies every byte, so this only reads.
@@ -960,27 +972,35 @@ impl RosterFeed {
     }
 
     /// Where `host` stands in the keeper's roster, read with the head in one keeper read
-    /// (#801 L1 d), or `None` with no keeper or when it cannot be read.
+    /// (#801 L1 d), or `None` when this deployment has no keeper yet.
     ///
     /// One read matters: with membership and head read apart, a host removed between the two
     /// reads, followed by a join, would be offered a head past its removal and could fetch the
     /// new machine's keys and addresses.
+    ///
+    /// A keeper that exists but cannot be read (its lock was poisoned by a panic, or the
+    /// blocking read failed) is [`Standing::Unreadable`], never `None`: callers treat "no
+    /// keeper" as a legacy deployment and let mesh work through, which must not happen for a
+    /// host that may have been removed.
     pub(crate) async fn standing(&self, host: InstallationId) -> Option<Standing> {
+        self.slot.get()?;
         let slot = Arc::clone(&self.slot);
-        tokio::task::spawn_blocking(move || {
-            let keeper = slot.get()?.keeper.lock().ok()?;
+        let read = tokio::task::spawn_blocking(move || {
+            // The slot is set once and never cleared, so the keeper checked above is here.
+            let Some(Ok(keeper)) = slot.get().map(|keys| keys.keeper.lock()) else {
+                return Standing::Unreadable;
+            };
             let view = keeper.view();
-            Some(if view.machine(&host).is_some() {
+            if view.machine(&host).is_some() {
                 Standing::Member(keeper.head())
             } else if view.is_retired(&host) {
                 Standing::Removed(slot.removal_head(&keeper, host))
             } else {
                 Standing::Unlisted
-            })
+            }
         })
-        .await
-        .ok()
-        .flatten()
+        .await;
+        Some(read.unwrap_or(Standing::Unreadable))
     }
 
     /// The head `host` may be caught up to, or `None` when it may be offered nothing.
@@ -1003,7 +1023,7 @@ impl RosterFeed {
         match self.standing(host).await? {
             Standing::Member(head) => Some(head),
             Standing::Removed(head) => head,
-            Standing::Unlisted => None,
+            Standing::Unlisted | Standing::Unreadable => None,
         }
     }
 
@@ -1057,6 +1077,9 @@ pub(crate) enum Standing {
     /// A host the roster never listed: a legacy host the transport may still admit. It is
     /// offered nothing of the chain.
     Unlisted,
+    /// The keeper exists but could not be read, so where the host stands is unknown. It is
+    /// offered nothing and takes no mesh configuration until a read succeeds (fails closed).
+    Unreadable,
 }
 
 /// The head right after the change that removed `host`, read from the keeper's changes from

@@ -73,6 +73,9 @@ impl Channel {
             // transport authority lasts. It reads its own removal from its follower or its
             // cleanup link, not here.
             Some(Standing::Removed(_)) => return Err("Node was removed from the roster."),
+            // A keeper that cannot be read could be hiding this host's removal: refuse, and
+            // the coordinator retries once the keeper reads again.
+            Some(Standing::Unreadable) => return Err("The roster could not be read."),
             Some(Standing::Member(head)) => head,
         };
         match action {
