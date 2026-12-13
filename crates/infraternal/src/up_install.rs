@@ -832,7 +832,7 @@ fn require_owner(owner: u32) -> io::Result<()> {
     any(feature = "plugin-mesh", feature = "plugin-server"),
     expect(
         clippy::struct_excessive_bools,
-        reason = "four independent facts of one install transaction: registered, committed, held after a failed stop, and the firewall unit published"
+        reason = "four independent facts of one install transaction: registered, committed, rollback held for the next run, and the firewall unit published"
     )
 )]
 pub(super) struct Install {
@@ -852,9 +852,11 @@ pub(super) struct Install {
     registered: bool,
     /// Successful activation transfers ownership to the installed service.
     committed: bool,
-    /// After a failed activation the service could not be shown stopped
-    /// ([`Install::quiesce`]): rollback then changes nothing and keeps the journal, so no
-    /// file moves under a running service and the next `up` recovers.
+    /// The rollback is left to the next `up`: it changes nothing more and keeps the journal.
+    /// Set after a failed activation whose service could not be shown stopped
+    /// ([`Install::quiesce`]), so no file moves under a running service, and after a rollback
+    /// whose service manager reload failed, so the `Drop` that follows doesn't try again and
+    /// restart units or clear the journal after `up` said it started nothing (#801 L1).
     held: bool,
     /// A scoped signal listener requests rollback even during synchronous activation.
     interrupted: Option<Arc<AtomicBool>>,
@@ -1636,7 +1638,9 @@ impl Install {
             return Ok(());
         }
         if self.held {
-            return Err(io::Error::other("the service may still be running"));
+            return Err(io::Error::other(
+                "this rollback is left to the next infraternal up",
+            ));
         }
         let mut failure = None;
         let unit = self
@@ -1717,6 +1721,7 @@ impl Install {
             // failed reload keeps the journal and starts nothing, and the next `up` finishes
             // this rollback from the journal (#801 L1).
             if let Err(error) = run_systemctl(&self.systemctl, &["daemon-reload"], None) {
+                self.held = true;
                 eprintln!(
                     "infraternal up: up put the files it had written back as they were, but the service manager didn't reload them, so up kept its records and started nothing. Run sudo systemctl daemon-reload, then run the same infraternal up command again: it finishes putting things back, then goes on."
                 );
@@ -2567,8 +2572,10 @@ done
 
     /// A rollback whose service manager reload fails stops there (#801 L1): the journal
     /// stays, the hand-written firewall unit that was put back isn't restarted, though every
-    /// other answer of the manager is fine and the unit would be proven. Once the reload
-    /// works, the next install's recovery reloads, restarts the unit and finishes.
+    /// other answer of the manager is fine and the unit would be proven. The manager here
+    /// fails the reload exactly once, so the `Drop` that follows must not try the rollback
+    /// again: one reload, no restart, the journal kept. The next install's recovery then
+    /// reloads, restarts the unit and finishes.
     #[cfg(feature = "plugin-mesh")]
     #[test]
     fn a_failed_reload_keeps_the_journal_and_restarts_nothing() {
@@ -2581,14 +2588,15 @@ done
         fs::write(&unit_path, HAND_UNIT).unwrap();
         let tools = fixture.0.join("tools");
         let (systemctl, busctl) = manager_stand_ins(&tools);
-        // The same stand-in, except that a reload fails while `tools/reload-fails` is there.
+        // The same stand-in, except that the first reload after `tools/reload-fails` appears
+        // fails, and takes the file away so every later one works.
         let failing = tools.join("reload-fails");
         crate::test_executable::write(
             &systemctl,
             format!(
-                "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$1\" in daemon-reload) [ ! -e '{}' ] ;; stop|restart) exit 0 ;; *) exit 1 ;; esac\n",
-                tools.join("calls").display(),
-                failing.display()
+                "#!/bin/sh\necho \"$@\" >> '{calls}'\ncase \"$1\" in daemon-reload) if [ -e '{failing}' ]; then rm '{failing}'; exit 1; fi ;; stop|restart) exit 0 ;; *) exit 1 ;; esac\n",
+                calls = tools.join("calls").display(),
+                failing = failing.display()
             ),
             0o700,
         );
@@ -2614,10 +2622,10 @@ done
         assert!(fixture.0.join(journal::NAME).exists(), "the journal went");
         drop(install);
         let calls = fs::read_to_string(tools.join("calls")).unwrap();
+        assert_eq!(calls.matches("daemon-reload").count(), 1, "{calls}");
         assert!(!calls.contains("restart"), "{calls}");
         assert!(fixture.0.join(journal::NAME).exists(), "the journal went");
 
-        fs::remove_file(&failing).unwrap();
         drop(Install::begin(&fixture.0, owner, &systemctl).unwrap());
         TEST_BUSCTL.set(None);
         let calls = fs::read_to_string(tools.join("calls")).unwrap();
