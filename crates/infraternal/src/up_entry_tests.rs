@@ -509,14 +509,10 @@ fn root_only(path: &Path) -> bool {
         && metadata.mode() & 0o7777 == 0o700
 }
 
-/// An agent unit as `up` writes it: what makes a unit `up`'s own is its `ExecStart=` line
-/// (Astra #901 r14 P1-1).
+/// The agent unit exactly as `up` writes it: only those bytes (or an older `up`'s) make a
+/// unit `up`'s own (Astra #901 r15 P1-1).
 fn own_unit() -> String {
-    format!(
-        "[Unit]\nDescription=infraternal agent\n\n[Service]\nExecStart={} agent run --data {}\n",
-        super::SERVICE_BINARY,
-        super::SERVICE_DATA
-    )
+    super::systemd_unit()
 }
 
 /// The infraternal agent's install files `up` did not record: a unit, its enablement link
@@ -856,9 +852,10 @@ fn a_start_racing_the_set_aside_puts_the_unit_back_and_moves_nothing() {
     );
 }
 
-/// Astra #901 r14 P1-1: a unit at the agent's name that `up` did not write is never moved,
-/// and the step `up` prints for it works: once that service is disabled (its enablement link
-/// goes) and its unit file removed, the same command sets the rest aside and goes on.
+/// Astra #901 r14 P1-1 and r15 P2-6: a unit at the agent's name that `up` did not write is
+/// never moved, and the step `up` prints for it works as printed: once that service is
+/// disabled (its enablement link goes) and its file is moved to a folder the person keeps,
+/// the same command sets the rest aside and goes on. The file itself is kept, never deleted.
 #[test]
 fn a_unit_up_did_not_write_is_never_moved_and_its_way_out_works() {
     let machine = Substitute::new(true);
@@ -882,15 +879,18 @@ fn a_unit_up_did_not_write_is_never_moved_and_its_way_out_works() {
     );
     assert_eq!(
         unknown.text().1,
-        "Stop and disable that service and remove its unit file, then run this again."
+        "Keep that file. If its service is no longer needed, run sudo systemctl disable --now infraternal-agent.service and move the file to a folder you keep, then run this again."
     );
     assert!(files.iter().all(|file| fs::symlink_metadata(file).is_ok()));
     assert!(agent.join("node-identity").exists());
     let join = machine.0.join("var/lib/infraternal/join");
     assert!(!join.join("retired-1").exists());
-    // Exactly what the step says: disabling removes the enablement link, then the unit goes.
+    // Exactly what the step says: disabling removes the enablement link, then the file moves
+    // to a folder the person keeps.
     fs::remove_file(&files[1]).unwrap();
-    fs::remove_file(&files[0]).unwrap();
+    let kept = machine.0.join("kept");
+    fs::create_dir(&kept).unwrap();
+    fs::rename(&files[0], kept.join("infraternal-agent.service")).unwrap();
     TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
     assert_eq!(
         up_with_flags(&listener, &server, setting_aside()),
@@ -904,6 +904,135 @@ fn a_unit_up_did_not_write_is_never_moved_and_its_way_out_works() {
         Path::new(super::SERVICE_BINARY)
     );
     assert!(!join.join("retired-1/unit").exists());
+    assert_eq!(
+        fs::read_to_string(kept.join("infraternal-agent.service")).unwrap(),
+        "[Service]\nExecStart=/opt/other/agent\n"
+    );
+}
+
+/// The proof of the agent unit in /etc for this substitute machine.
+fn unit_proof(machine: &Substitute) -> super::install::set_aside::UnitProof {
+    super::install::set_aside::agent_unit_proof(
+        &machine.0,
+        nix::unistd::geteuid().as_raw(),
+        &machine.0.join("tools/systemctl"),
+    )
+    .unwrap()
+}
+
+/// Astra #901 r15 P1-1: a unit is `up`'s own only when its bytes are exactly a unit `up`
+/// wrote. `up`'s unit with an emptied `ExecStart=` and another command after it, which the
+/// service manager would run instead, is someone else's, named by its path.
+#[test]
+fn a_unit_that_overrides_its_command_is_not_ours() {
+    let machine = Substitute::new(true);
+    let files = unrecorded_service_files(&machine.0);
+    assert_eq!(
+        unit_proof(&machine),
+        super::install::set_aside::UnitProof::Ours
+    );
+    fs::write(
+        &files[0],
+        format!("{}ExecStart=\nExecStart=/opt/other/agent\n", own_unit()),
+    )
+    .unwrap();
+    assert_eq!(
+        unit_proof(&machine),
+        super::install::set_aside::UnitProof::NotOurs(files[0].clone())
+    );
+    fs::write(
+        &files[0],
+        own_unit().replace("KillMode=process", "KillMode=none"),
+    )
+    .unwrap();
+    assert_eq!(
+        unit_proof(&machine),
+        super::install::set_aside::UnitProof::NotOurs(files[0].clone())
+    );
+}
+
+/// Astra #901 r15 P1-1: a drop-in folder for the agent's unit can change what it runs, so
+/// with one the unit is not `up`'s own, and the drop-in is the path named. Moving the drop-in
+/// away (to a folder the person keeps) and running again sets the install aside.
+#[test]
+fn a_drop_in_for_the_agent_unit_is_named_and_refused() {
+    let machine = Substitute::new(true);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    installed(&machine.0);
+    let agent = machine.0.join("var/lib/infraternal/agent");
+    fs::create_dir(agent.join("node-identity")).unwrap();
+    let files = unrecorded_service_files(&machine.0);
+    machine.service_stopped();
+    for folder in [
+        "etc/systemd/system",
+        "run/systemd/system",
+        "lib/systemd/system",
+    ] {
+        for name in ["infraternal-agent.service.d", "infraternal-.service.d"] {
+            let drop_in = machine.0.join(folder).join(name);
+            folders(&drop_in);
+            assert_eq!(
+                unit_proof(&machine),
+                super::install::set_aside::UnitProof::NotOurs(drop_in.clone()),
+                "{folder}/{name}"
+            );
+            fs::remove_dir(&drop_in).unwrap();
+        }
+    }
+    let drop_in = machine
+        .0
+        .join("etc/systemd/system/infraternal-agent.service.d");
+    folders(&drop_in);
+    fs::write(
+        drop_in.join("override.conf"),
+        "[Service]\nExecStart=\nExecStart=/opt/x\n",
+    )
+    .unwrap();
+    let (listener, server) = quiet_server();
+    assert_eq!(
+        up_with_flags(&listener, &server, setting_aside()),
+        Err(Failure::Link(crate::up_link::LinkRefusal::UnknownAgentUnit))
+    );
+    assert!(files.iter().all(|file| fs::symlink_metadata(file).is_ok()));
+    assert!(agent.join("node-identity").exists());
+    let kept = machine.0.join("kept");
+    fs::create_dir(&kept).unwrap();
+    fs::rename(&drop_in, kept.join("infraternal-agent.service.d")).unwrap();
+    assert_eq!(
+        up_with_flags(&listener, &server, setting_aside()),
+        Err(Failure::Unreachable)
+    );
+    let retired = machine.0.join("var/lib/infraternal/join/retired-1");
+    assert!(retired.join("agent/node-identity").exists());
+    assert!(retired.join("unit").exists());
+    assert!(
+        kept.join("infraternal-agent.service.d/override.conf")
+            .exists()
+    );
+}
+
+/// Astra #901 r15 P2-6: an enablement link at the agent's name that points somewhere else is
+/// what the refusal names, by its own path, never the unit file beside it.
+#[test]
+fn a_stray_enablement_link_is_named_by_its_own_path() {
+    let machine = Substitute::new(true);
+    installed(&machine.0);
+    let files = unrecorded_service_files(&machine.0);
+    machine.service_stopped();
+    fs::remove_file(&files[1]).unwrap();
+    std::os::unix::fs::symlink("/opt/other/infraternal-agent.service", &files[1]).unwrap();
+    let refused = super::install::set_aside::set_aside(
+        &machine.0,
+        nix::unistd::geteuid().as_raw(),
+        &machine.0.join("tools/systemctl"),
+        true,
+    );
+    assert!(
+        matches!(&refused, Err(super::install::set_aside::Refused::UnknownUnit(path)) if *path == files[1]),
+        "{refused:?}"
+    );
+    assert!(files.iter().all(|file| fs::symlink_metadata(file).is_ok()));
 }
 
 /// Astra #901 r14 P1-2: before a recovery reads the pending join or a set aside moves

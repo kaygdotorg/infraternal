@@ -500,8 +500,8 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
             "Stop it with sudo systemctl stop infraternal-agent.service, then run this again.",
         ),
         LinkRefusal::UnknownAgentUnit => (
-            "This device has an infraternal-agent.service unit in /etc/systemd/system that infraternal up didn't write, so up won't move it.",
-            "Stop and disable that service and remove its unit file, then run this again.",
+            "This device has an infraternal-agent.service file that infraternal up didn't write, so up won't move it. The file is named above.",
+            "Keep that file. If its service is no longer needed, run sudo systemctl disable --now infraternal-agent.service and move the file to a folder you keep, then run this again.",
         ),
         LinkRefusal::AgentInstalled => (
             "This device has infraternal agent service files that up didn't install, so its folder wasn't set aside.",

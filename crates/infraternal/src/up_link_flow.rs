@@ -508,7 +508,15 @@ fn set_aside(machine: &Machine, systemctl: &Path, with_files: bool) -> Result<()
         Ok(None) => Ok(()),
         Err(Refused::Running) => Err(Failure::Link(LinkRefusal::AgentRunning)),
         Err(Refused::Installed) => Err(Failure::Link(LinkRefusal::AgentInstalled)),
-        Err(Refused::UnknownUnit) => Err(Failure::Link(LinkRefusal::UnknownAgentUnit)),
+        Err(Refused::UnknownUnit(path)) => {
+            // The exact file, so the person keeps or moves that one and nothing else (Astra
+            // #901 r15 P2-6).
+            eprintln!(
+                "infraternal up: {} wasn't written by infraternal up.",
+                path.display()
+            );
+            Err(Failure::Link(LinkRefusal::UnknownAgentUnit))
+        }
         Err(Refused::Failed(error)) => {
             eprintln!("infraternal up: {error}");
             Err(Failure::LocalState)

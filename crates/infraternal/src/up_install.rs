@@ -232,7 +232,7 @@ pub(crate) fn service_manager_stub(path: &Path, shown: &str) {
     fs::write(&answer, shown).expect("stub answer");
     crate::test_executable::write(
         path,
-        &format!(
+        format!(
             "#!/bin/sh\n[ \"$1\" != show ] || cat '{}'\nexit 0\n",
             answer.display()
         ),
@@ -361,10 +361,10 @@ pub(super) fn cut_off_before_commit(root: &Path) {
 const BASE_DATA: &str = "var/lib/infraternal";
 
 /// The preflight's refusal of an `infraternal-agent.service` unit in /etc that `up` did not
-/// write (`set_aside::agent_unit_is_ours`): `--set-aside-foreign` never moves it, so the way
-/// out is the unit owner's own (Astra #901 r14 P1-1), the same text as
-/// `LinkRefusal::UnknownAgentUnit`.
-pub(super) const UNKNOWN_AGENT_UNIT: &str = "This device has an infraternal-agent.service unit in /etc/systemd/system that infraternal up didn't write, so up won't move it. Stop and disable that service and remove its unit file, then run infraternal up again.";
+/// write (`set_aside::agent_unit_proof`): `--set-aside-foreign` never moves it, so the way
+/// out is the unit owner's own (Astra #901 r14 P1-1). It names the exact file and says to
+/// keep it, never to delete it (r15 P2-6), as `LinkRefusal::UnknownAgentUnit` does.
+pub(super) const UNKNOWN_AGENT_UNIT: &str = "This device has an infraternal-agent.service file that infraternal up didn't write, so up won't move it. The file is named above. Keep that file. If its service is no longer needed, run sudo systemctl disable --now infraternal-agent.service and move the file to a folder you keep, then run infraternal up again.";
 
 /// The preflight's refusal of an agent folder or service file that no install journal
 /// records: the way out is the command that sets them aside, never deleted (Astra #901 r13,

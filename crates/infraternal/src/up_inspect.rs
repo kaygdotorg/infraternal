@@ -1153,6 +1153,20 @@ pub(super) fn installed_services(
     systemctl: &Path,
     recovery: &super::journal::Snapshot,
 ) -> io::Result<()> {
+    installed_services_except(root, owner, systemctl, recovery, &[])
+}
+
+/// [`installed_services`], with the agent unit files in `retiring` not counted: a set aside
+/// has proven them `up`'s own and is about to move them (Astra #901 r15 P2-7). They are kept
+/// apart from `recovery`, an unfinished install's own records, so a set aside never turns
+/// off what only an unfinished install may skip (the existing-interface check).
+pub(super) fn installed_services_except(
+    root: &Path,
+    owner: u32,
+    systemctl: &Path,
+    recovery: &super::journal::Snapshot,
+    retiring: &[PathBuf],
+) -> io::Result<()> {
     let mut units = BTreeSet::new();
     for relative in [
         "etc/systemd/system",
@@ -1167,24 +1181,34 @@ pub(super) fn installed_services(
         };
         for entry in entries {
             let entry = entry?;
-            if recovery.owns(&entry.path()) {
+            if recovery.owns(&entry.path()) || retiring.contains(&entry.path()) {
                 continue;
             }
             if entry.file_name() == SERVICE_NAME {
                 // Only an /etc unit `up` wrote is one `--set-aside-foreign` moves (JU5 on r10,
-                // Astra #901 r14 P1-1); another one there is named for its owner to remove, and
-                // one a package put elsewhere is the package's.
-                return Err(refused(if relative != "etc/systemd/system" {
-                    "An infraternal agent service is already installed. Manage that service instead of running infraternal up."
-                } else if super::set_aside::agent_unit_is_ours(root, owner)
-                    .ok()
-                    .flatten()
-                    == Some(true)
-                {
-                    super::UNRECORDED_INSTALL
-                } else {
-                    super::UNKNOWN_AGENT_UNIT
-                }));
+                // Astra #901 r14 P1-1, r15 P1-1); another one there is named for its owner to
+                // keep or move, and one a package put elsewhere is the package's.
+                if relative != "etc/systemd/system" {
+                    return Err(refused(
+                        "An infraternal agent service is already installed. Manage that service instead of running infraternal up.",
+                    ));
+                }
+                return Err(refused(
+                    match super::set_aside::agent_unit_proof(root, owner, systemctl) {
+                        Ok(super::set_aside::UnitProof::Ours) => super::UNRECORDED_INSTALL,
+                        Ok(super::set_aside::UnitProof::NotOurs(path)) => {
+                            // The exact file the refusal is about (Astra #901 r15 P2-6).
+                            eprintln!(
+                                "infraternal up: {} wasn't written by infraternal up.",
+                                path.display()
+                            );
+                            super::UNKNOWN_AGENT_UNIT
+                        }
+                        Ok(super::set_aside::UnitProof::Missing) | Err(_) => {
+                            super::UNKNOWN_AGENT_UNIT
+                        }
+                    },
+                ));
             }
             if entry
                 .path()
@@ -1200,7 +1224,8 @@ pub(super) fn installed_services(
     }
     // Skip the unit files that still match this transaction's publication journal.
     units.retain(|unit| {
-        if unit == SERVICE_NAME && recovery.owns(&root.join("etc/systemd/system").join(unit)) {
+        let published = root.join("etc/systemd/system").join(unit);
+        if unit == SERVICE_NAME && (recovery.owns(&published) || retiring.contains(&published)) {
             return false;
         }
         #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]

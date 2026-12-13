@@ -14,14 +14,17 @@
 //!    group or others, and is held open: every later step names entries relative to these
 //!    handles, so no folder can be swapped for a link in between.
 //! 2. **The files are ours.** The agent and program folders are real folders owned by root
-//!    that no one else may change, on the pending join's filesystem. The unit holds the exact
-//!    `ExecStart=` line `up` writes; the enablement link points at that unit. A unit or link
-//!    that doesn't is never moved ([`Refused::UnknownUnit`]). The command link moves only
-//!    while it points at the agent's program.
+//!    that no one else may change, on the pending join's filesystem. The unit's bytes are
+//!    exactly one of the units `up` has ever written ([`KNOWN_UNITS`]), no drop-in folder
+//!    for it exists, and on a real root the service manager runs exactly that file with
+//!    `up`'s one command; the enablement link points at that unit. A unit, drop-in or link
+//!    that isn't is never moved ([`Refused::UnknownUnit`] names its path). The command link
+//!    moves only while it points at the agent's program.
 //! 3. **Nothing runs.** The process and service conflict checks the preflight runs (any
-//!    infraternal agent process, any unit that uses the install's paths) run first, with the
-//!    files to be moved counted as ours; then the service manager must show the agent service
-//!    inactive or failed with no main process.
+//!    infraternal agent process, any unit that uses the install's paths) run first. Only the
+//!    proven unit file is not counted as a conflict; nothing else is exempt, and an
+//!    unfinished install's own exemptions are never borrowed (Astra #901 r15 P2-7). Then the
+//!    service manager must show the agent service inactive or failed with no main process.
 //! 4. **Nothing starts again.** The unit and its enablement link move first and the service
 //!    manager reloads, so it no longer knows a unit to start. Then the service is shown
 //!    stopped again and the process check runs again; if anything started in between, both
@@ -64,6 +67,42 @@ const WANTS: &str = "multi-user.target.wants";
 const LOCAL_BIN: &str = "usr/local/bin";
 /// The largest unit file read for the ownership proof; `up`'s own is under 1 KiB.
 const UNIT_LIMIT: i64 = 64 * 1024;
+/// The folders a drop-in for the agent's unit may sit in, under the root: the unit search
+/// path and the service manager's own control and transient folders.
+const DROP_IN_FOLDERS: [&str; 7] = [
+    "etc/systemd/system.control",
+    "run/systemd/system.control",
+    "run/systemd/transient",
+    "etc/systemd/system",
+    "run/systemd/system",
+    "usr/lib/systemd/system",
+    "lib/systemd/system",
+];
+/// The drop-in folder names that apply to the agent's unit: its own, and the one for every
+/// unit whose name starts `infraternal-`. The service manager's folder for all services
+/// (`service.d`) applies to every service alike, so it makes no unit someone else's.
+const DROP_INS: [&str; 2] = ["infraternal-agent.service.d", "infraternal-.service.d"];
+
+/// Every agent unit `up` has ever written, each with the commit that first wrote that text
+/// (`git log -S 'agent run --data' -- crates/infraternal/src/up.rs`). The paths in them are
+/// `SERVICE_BINARY` and `SERVICE_DATA`, which have never changed, so each is one exact text
+/// and nothing varies by install. A unit is `up`'s own only when its bytes are one of these.
+/// A test keeps `up`'s current unit in this list: a new unit text is added here, never
+/// replaced.
+const KNOWN_UNITS: [(&str, &str); 3] = [
+    (
+        "844ff8ed79",
+        "[Unit]\nDescription=Infraternal machine service\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart=/var/lib/infraternal/bin/infraternal agent run --data /var/lib/infraternal/agent\nRestart=on-failure\nRestartSec=2\nKillMode=process\n\n[Install]\nWantedBy=multi-user.target\n",
+    ),
+    (
+        "f69c81325f",
+        "[Unit]\nDescription=Infraternal machine service\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStartPre=-+/bin/sh -c \"[ ! -e /sys/fs/selinux/enforce ] || chcon -t bin_t /var/lib/infraternal/bin/infraternal\"\nExecStart=/var/lib/infraternal/bin/infraternal agent run --data /var/lib/infraternal/agent\nRestart=on-failure\nRestartSec=2\nKillMode=process\n\n[Install]\nWantedBy=multi-user.target\n",
+    ),
+    (
+        "ac30feb5d5",
+        "[Unit]\nDescription=Infraternal host service\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStartPre=-+/bin/sh -c \"[ ! -e /sys/fs/selinux/enforce ] || chcon -t bin_t /var/lib/infraternal/bin/infraternal\"\nExecStart=/var/lib/infraternal/bin/infraternal agent run --data /var/lib/infraternal/agent\nRestart=on-failure\nRestartSec=2\nKillMode=process\n\n[Install]\nWantedBy=multi-user.target\n",
+    ),
+];
 
 /// What a set aside moved, for `up` to say where it went.
 #[derive(Debug)]
@@ -86,9 +125,9 @@ pub(in crate::up) enum Refused {
     /// Install files are there and only the agent folder may move (`--start-over`;
     /// `LinkRefusal::AgentInstalled`).
     Installed,
-    /// The agent unit or its enablement link is not one `up` writes, so it is never moved
-    /// (`LinkRefusal::UnknownAgentUnit`).
-    UnknownUnit,
+    /// The agent unit, a drop-in for it, or its enablement link is not one `up` writes, so it
+    /// is never moved (`LinkRefusal::UnknownAgentUnit`); the path is the one to name.
+    UnknownUnit(PathBuf),
     /// Anything else, with what went wrong; what moved before it stays in `retired-<n>`.
     Failed(io::Error),
 }
@@ -193,26 +232,89 @@ impl Folders {
     }
 }
 
-/// The `ExecStart=` line `up` writes into the agent's unit, the proof a unit is `up`'s own.
-fn own_exec_start() -> String {
-    format!(
-        "ExecStart={SERVICE_BINARY} agent run --data {}",
-        super::super::SERVICE_DATA
-    )
+/// The first drop-in folder under `root` that applies to the agent's unit, if any.
+fn drop_in(root: &Path) -> io::Result<Option<PathBuf>> {
+    for folder in DROP_IN_FOLDERS {
+        for name in DROP_INS {
+            let path = root.join(folder).join(name);
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => return Ok(Some(path)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(None)
 }
 
-/// Whether the agent unit `stat` in `units` is one `up` wrote: a regular file of root's that
-/// only root may change, with one name, read through a handle with the same identity, holding
-/// [`own_exec_start`] as a whole line.
-fn unit_is_ours(units: &Folder, stat: &FileStat, owner: u32) -> io::Result<bool> {
+/// On a real root, what the service manager would run for the agent's unit must be exactly
+/// the file in /etc, with no drop-in but the ones for every service (`service.d`), and one
+/// command, `up`'s. Returns the path that is not, or `None`.
+fn manager_disagrees(systemctl: &Path, published: &Path) -> io::Result<Option<PathBuf>> {
+    let output = std::process::Command::new(systemctl)
+        .args([
+            "show",
+            "--property=FragmentPath",
+            "--property=DropInPaths",
+            "--property=ExecStart",
+            SERVICE_NAME,
+        ])
+        .env_clear()
+        .env("PATH", super::super::HELPER_PATH)
+        .env("LC_ALL", "C")
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "couldn't ask the service manager about {SERVICE_NAME}"
+        )));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let value = |property: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(property)?.strip_prefix('='))
+            .unwrap_or_default()
+    };
+    if Path::new(value("FragmentPath")) != published {
+        return Ok(Some(published.to_owned()));
+    }
+    for drop_in in value("DropInPaths").split_whitespace() {
+        let folder = Path::new(drop_in).parent().and_then(Path::file_name);
+        if folder != Some(std::ffi::OsStr::new("service.d")) {
+            return Ok(Some(PathBuf::from(drop_in)));
+        }
+    }
+    let command = format!(
+        "argv[]={SERVICE_BINARY} agent run --data {} ;",
+        super::super::SERVICE_DATA
+    );
+    let started = value("ExecStart");
+    if started.matches("{ path=").count() != 1 || !started.contains(&command) {
+        return Ok(Some(published.to_owned()));
+    }
+    Ok(None)
+}
+
+/// Why the agent unit `stat` in `units` (under `root`) is not one `up` wrote, as the path to
+/// name, or `None` when it is: a regular file of root's that only root may change, with one
+/// name, read through a handle with the same identity, whose bytes are exactly one of
+/// [`KNOWN_UNITS`]; no drop-in folder applies to it; and on a real root the service manager
+/// agrees ([`manager_disagrees`]).
+fn unit_not_ours(
+    root: &Path,
+    units: &Folder,
+    stat: &FileStat,
+    owner: u32,
+    systemctl: &Path,
+) -> io::Result<Option<PathBuf>> {
     use std::io::Read as _;
+    let published = units.path.join(SERVICE_NAME);
     if !is(stat, libc::S_IFREG)
         || stat.st_uid != owner
         || stat.st_mode & 0o022 != 0
         || stat.st_nlink != 1
         || stat.st_size > UNIT_LIMIT
     {
-        return Ok(false);
+        return Ok(Some(published));
     }
     let fd = openat(
         &units.fd,
@@ -220,40 +322,72 @@ fn unit_is_ours(units: &Folder, stat: &FileStat, owner: u32) -> io::Result<bool>
         OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
         Mode::empty(),
     )?;
-    let opened = fstat(&fd)?;
-    if (opened.st_dev, opened.st_ino) != (stat.st_dev, stat.st_ino) {
-        return Ok(false);
+    if crate::up::pinned::identity(&fstat(&fd)?) != crate::up::pinned::identity(stat) {
+        return Ok(Some(published));
     }
-    let mut text = String::new();
-    if std::fs::File::from(fd)
-        .take(64 * 1024)
-        .read_to_string(&mut text)
-        .is_err()
+    let mut bytes = Vec::new();
+    std::fs::File::from(fd)
+        .take(64 * 1024 + 1)
+        .read_to_end(&mut bytes)?;
+    if !KNOWN_UNITS
+        .iter()
+        .any(|(_, known)| bytes == known.as_bytes())
     {
-        return Ok(false);
+        return Ok(Some(published));
     }
-    let expected = own_exec_start();
-    Ok(text.lines().any(|line| line == expected))
+    if let Some(path) = drop_in(root)? {
+        return Ok(Some(path));
+    }
+    if root == Path::new("/") {
+        return manager_disagrees(systemctl, &published);
+    }
+    Ok(None)
 }
 
-/// Whether the device's agent unit, if any, is one `up` wrote (`None` when there is none), for
-/// `server init` to tell an install `--set-aside-foreign` clears from a unit it never moves.
+/// What the device's agent unit in /etc is, for `server init` and the preflight to tell an
+/// install `--set-aside-foreign` clears from a unit it never moves.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::up) enum UnitProof {
+    /// There is no agent unit in /etc.
+    Missing,
+    /// It is one `up` wrote ([`unit_not_ours`] found nothing).
+    Ours,
+    /// It is not; the path is the one to name (the unit, or a drop-in for it).
+    NotOurs(PathBuf),
+}
+
+/// The proof for the device's agent unit in /etc under `root` ([`unit_not_ours`]'s, with the
+/// service manager `systemctl`).
 ///
 /// # Errors
 /// A folder on the way is not trusted, or the unit cannot be read.
-pub(in crate::up) fn agent_unit_is_ours(root: &Path, owner: u32) -> io::Result<Option<bool>> {
-    let root = open_root(root, owner)?;
-    let Some(units) = walk(&root, UNITS, owner)? else {
-        return Ok(None);
+pub(in crate::up) fn agent_unit_proof(
+    root: &Path,
+    owner: u32,
+    systemctl: &Path,
+) -> io::Result<UnitProof> {
+    let root_folder = open_root(root, owner)?;
+    let Some(units) = walk(&root_folder, UNITS, owner)? else {
+        return Ok(UnitProof::Missing);
     };
-    match stat_at(&units, SERVICE_NAME)? {
-        Some(stat) => unit_is_ours(&units, &stat, owner).map(Some),
-        None => Ok(None),
-    }
+    let Some(stat) = stat_at(&units, SERVICE_NAME)? else {
+        return Ok(UnitProof::Missing);
+    };
+    Ok(
+        match unit_not_ours(root, &units, &stat, owner, systemctl)? {
+            None => UnitProof::Ours,
+            Some(path) => UnitProof::NotOurs(path),
+        },
+    )
 }
 
 /// Find and check every install file a set aside would move (step 2 of the module docs).
-fn inventory(folders: &Folders, owner: u32) -> Result<Vec<Entry>, Refused> {
+fn inventory(
+    root: &Path,
+    folders: &Folders,
+    owner: u32,
+    systemctl: &Path,
+) -> Result<Vec<Entry>, Refused> {
     let mut entries = Vec::new();
     let join_device = folders.join.device;
     for (name, kind) in [
@@ -285,8 +419,8 @@ fn inventory(folders: &Folders, owner: u32) -> Result<Vec<Entry>, Refused> {
     if let Some(units) = &folders.units
         && let Some(stat) = stat_at(units, SERVICE_NAME)?
     {
-        if !unit_is_ours(units, &stat, owner)? {
-            return Err(Refused::UnknownUnit);
+        if let Some(path) = unit_not_ours(root, units, &stat, owner, systemctl)? {
+            return Err(Refused::UnknownUnit(path));
         }
         entries.push(Entry {
             place: Place::Units,
@@ -309,7 +443,7 @@ fn inventory(folders: &Folders, owner: u32) -> Result<Vec<Entry>, Refused> {
                 ],
             )?
         {
-            return Err(Refused::UnknownUnit);
+            return Err(Refused::UnknownUnit(wants.path.join(SERVICE_NAME)));
         }
         entries.push(Entry {
             place: Place::Wants,
@@ -341,8 +475,9 @@ fn path_of(folders: &Folders, entry: &Entry) -> io::Result<PathBuf> {
 }
 
 /// The preflight's conflict checks, before anything moves (step 3): on a real root, no
-/// infraternal agent process may run; and no unit but the ones in `entries` may use the
-/// install's paths. The entries count as this run's own, so their unit is not a conflict.
+/// infraternal agent process may run, and the existing-interface check runs as for a fresh
+/// install; and no unit may use the install's paths but the proven unit file in `entries`,
+/// the only exemption (Astra #901 r15 P2-7).
 fn no_conflicts(
     root: &Path,
     owner: u32,
@@ -350,21 +485,18 @@ fn no_conflicts(
     folders: &Folders,
     entries: &[Entry],
 ) -> Result<(), Refused> {
-    let mut owned = super::journal::Snapshot::default();
-    for entry in entries {
-        owned.created.push(super::Created {
-            path: path_of(folders, entry)?,
-            identity: entry.identity,
-            enrollment: false,
-        });
-    }
+    let none = super::journal::Snapshot::default();
     if root == Path::new("/") && nix::unistd::geteuid().is_root() {
-        super::inspect::running_install(&owned).map_err(|error| {
+        super::inspect::running_install(&none).map_err(|error| {
             eprintln!("infraternal up: {error}");
             Refused::Running
         })?;
     }
-    super::inspect::installed_services(root, owner, systemctl, &owned)?;
+    let mut retiring = Vec::new();
+    for entry in entries.iter().filter(|entry| entry.place == Place::Units) {
+        retiring.push(path_of(folders, entry)?);
+    }
+    super::inspect::installed_services_except(root, owner, systemctl, &none, &retiring)?;
     Ok(())
 }
 
@@ -381,9 +513,8 @@ fn quiet(
     }
     match no_conflicts(root, owner, systemctl, folders, entries) {
         Ok(()) => Ok(true),
-        Err(Refused::Running) => Ok(false),
         Err(Refused::Failed(error)) => Err(error),
-        Err(Refused::Installed | Refused::UnknownUnit) => Ok(false),
+        Err(Refused::Running | Refused::Installed | Refused::UnknownUnit(_)) => Ok(false),
     }
 }
 
@@ -453,7 +584,7 @@ pub(in crate::up) fn set_aside(
         wants,
         local_bin,
     };
-    let entries = inventory(&folders, owner)?;
+    let entries = inventory(root, &folders, owner, systemctl)?;
     if entries.is_empty() {
         return Ok(None);
     }
@@ -529,4 +660,19 @@ pub(in crate::up) fn set_aside(
         folder,
         files: entries.iter().any(|entry| entry.kept_as != "agent"),
     }))
+}
+
+/// Keeps [`KNOWN_UNITS`] in step with the unit `up` writes now.
+#[cfg(test)]
+mod tests {
+    /// `up`'s current unit is one of the known units, so its own install can be set aside.
+    #[test]
+    fn the_current_unit_is_known() {
+        let current = super::super::systemd_unit();
+        assert!(
+            super::KNOWN_UNITS
+                .iter()
+                .any(|(_, known)| *known == current)
+        );
+    }
 }
