@@ -314,8 +314,8 @@ impl JoinKeys {
     /// keeper's lock and at the head the change would build on, that the proposal carries
     /// exactly this request's offer ([`join_link::check_proposal_for_offer`], the host's own
     /// step 4.4 check). Without it an approver who also holds a poll token could commit another
-    /// host's change on this request, and this request's row would be approved for it (Astra
-    /// slice c r1 P1). A proposal for any other host is [`LinkOrder::Refused`]. The keeper then
+    /// host's change on this request, and this request's row would be approved for it
+    /// (#801). A proposal for any other host is [`LinkOrder::Refused`]. The keeper then
     /// checks the approver and the possession proof by its usual rules; a moved head is
     /// [`LinkOrder::Stale`].
     ///
