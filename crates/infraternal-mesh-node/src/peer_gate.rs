@@ -1,5 +1,10 @@
 //! Which mesh peers this node accepts, decided by the host's own verified roster (U5 S3, #801).
 //!
+//! The type lives in this portable crate so every node shares one gate: the Linux node in the
+//! mesh plugin and the generic engine node, `engine::node::Node` (the Mac node and any other
+//! platform host built on it) filter with the same code (#876, D531). The mesh plugin
+//! re-exports it as `infraternal_plugin_mesh::peer_gate`.
+//!
 //! The coordinator sends peers with their `WireGuard` keys. Under D491 the server is not
 //! trusted for that list: it could add a peer, swap a peer's key, or keep a removed host. When
 //! the infraternal agent holds a verified roster, it hands this plugin a [`PeerGate`]. Before a
@@ -183,10 +188,40 @@ mod tests {
         }
     }
 
+    /// A chunk carrying `config`'s header fields and no peer changes.
+    fn header(config: &Config, from_version: Option<u64>) -> Chunk {
+        Chunk {
+            access_updates: Vec::new(),
+            local_key: config.local_key,
+            authority_epoch: config.authority_epoch.clone(),
+            rotation_operation: config.rotation_operation.clone(),
+            server: config.server,
+            node: config.node,
+            #[cfg(feature = "mesh-dns")]
+            name: config.name.clone(),
+            #[cfg(feature = "mesh-dns")]
+            dns_suffix: config.dns_suffix.clone(),
+            from_version,
+            version: config.version,
+            index: 0,
+            last: false,
+            addresses: config.addresses,
+            default_policy: config.default_policy,
+            exposure: config.exposure.clone(),
+            upserted: BTreeMap::new(),
+            merged: BTreeMap::new(),
+            removed: Vec::new(),
+            #[cfg(feature = "mesh-dns")]
+            peer_names: BTreeMap::new(),
+            #[cfg(feature = "mesh-dns")]
+            removed_peer_names: Vec::new(),
+        }
+    }
+
     /// One last chunk after `from_version` (a snapshot when `None`): peers 1 and 3 upserted, 4
     /// merged, and 2 upserted with key 5 as its previous key; peer 3 also gets a name.
     fn chunk(from_version: Option<u64>) -> Chunk {
-        let mut chunk = crate::configuration::chunk_header(&config(), from_version);
+        let mut chunk = header(&config(), from_version);
         chunk.last = true;
         chunk.upserted.insert(NodeId(1), policy(1, None));
         chunk.upserted.insert(NodeId(3), policy(3, None));
