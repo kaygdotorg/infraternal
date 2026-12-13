@@ -132,25 +132,71 @@ pub(super) fn hold_for_recovery(
 ) -> io::Result<(RecoveryHold, crate::up_link_helper::InstallState)> {
     let (journal, recovery) = journal::Journal::open(root, owner)?;
     let state = state_of(&recovery);
+    if state == crate::up_link_helper::InstallState::Unfinished && recovery.registered {
+        stop_agent_service(root, systemctl, &recovery.created).map_err(|error| {
+            io::Error::other(format!("An earlier install of this device: {error}"))
+        })?;
+    }
+    Ok((RecoveryHold { _journal: journal }, state))
+}
+
+/// Stop the infraternal agent service a registered install may have started, and prove it
+/// stopped, before any key moves (Astra #901 r8, r9 P2-4, r10 P1-2). Shared by a join
+/// settle's recovery ([`hold_for_recovery`]) and a failed activation ([`Install::quiesce`]).
+///
+/// The service is stopped only when the unit file is the one `created` records, so a unit
+/// someone else wrote is never touched. Either way the service manager must then report it
+/// `inactive` or `failed` with no main process ([`service_stopped`]): a service can outlive
+/// its unit file, so the file alone proves nothing.
+///
+/// # Errors
+/// The stop failed, or the service cannot be shown to be stopped. The text says how to stop
+/// it by hand.
+fn stop_agent_service(root: &Path, systemctl: &Path, created: &[Created]) -> io::Result<()> {
     let unit = root.join("etc/systemd/system/infraternal-agent.service");
-    let own_unit = recovery.created.iter().any(|entry| {
+    let own_unit = created.iter().any(|entry| {
         entry.path == unit
             && existing(&unit)
                 .ok()
                 .flatten()
                 .is_some_and(|metadata| entry.identity == (metadata.dev(), metadata.ino()))
     });
-    if state == crate::up_link_helper::InstallState::Unfinished && recovery.registered {
-        if own_unit {
-            run_systemctl(systemctl, &["stop", SERVICE_NAME], None)?;
-        }
-        if !service_stopped(systemctl)? {
-            return Err(io::Error::other(format!(
-                "{SERVICE_NAME} from an earlier install is still running. Stop it with sudo systemctl stop {SERVICE_NAME}, then run infraternal up again."
-            )));
-        }
+    if own_unit {
+        run_systemctl(systemctl, &["stop", SERVICE_NAME], None)?;
     }
-    Ok((RecoveryHold { _journal: journal }, state))
+    if service_stopped(systemctl)? {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "{SERVICE_NAME} is still running. Stop it with sudo systemctl stop {SERVICE_NAME}, then run infraternal up again."
+        )))
+    }
+}
+
+/// The error [`Install::quiesce`] gives when the infraternal agent service could not be shown
+/// stopped after a failed activation. The installer then keeps everything, its journal
+/// included, and `up_link_helper::activate_settled` leaves the identity and the settle
+/// marker where they are, so the next `up` recovers once the service is stopped.
+#[derive(Debug)]
+pub(super) struct ServiceStillRunning(pub(super) io::Error);
+
+impl std::fmt::Display for ServiceStillRunning {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the failed start left this device's service in place: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ServiceStillRunning {}
+
+/// Whether `error` is [`Install::quiesce`]'s [`ServiceStillRunning`].
+pub(super) fn service_still_running(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<ServiceStillRunning>())
 }
 
 /// Whether the service manager reports the infraternal agent service as stopped: its state
@@ -542,6 +588,10 @@ pub(super) struct Install {
     registered: bool,
     /// Successful activation transfers ownership to the installed service.
     committed: bool,
+    /// After a failed activation the service could not be shown stopped
+    /// ([`Install::quiesce`]): rollback then changes nothing and keeps the journal, so no
+    /// file moves under a running service and the next `up` recovers.
+    held: bool,
     /// A scoped signal listener requests rollback even during synchronous activation.
     interrupted: Option<Arc<AtomicBool>>,
     /// The agent's host policy is held until its protected file is published with the unit.
@@ -592,6 +642,7 @@ impl Install {
             systemctl: systemctl.to_owned(),
             registered: recovery.registered,
             committed: false,
+            held: false,
             interrupted: None,
             #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
             host_firewall_policy: None,
@@ -1019,6 +1070,26 @@ impl Install {
         self.activate_copied_in(image, proc)
     }
 
+    /// After a failed activation, before anything moves keys out of the agent's folder: stop
+    /// the infraternal agent service a registered install may have started and prove it
+    /// stopped (Astra #901 r10 P1-2). A failure after `enable --now`, such as an interruption,
+    /// a failed active check or a journal error, can leave the service running, and the
+    /// join's undo must not reset the mesh or move the identity under it. Nothing to do when
+    /// the unit was never registered or the install committed.
+    ///
+    /// # Errors
+    /// [`ServiceStillRunning`] when the stop failed or the service cannot be shown stopped.
+    /// The installer is then held: its rollback changes nothing and keeps the journal.
+    pub(super) fn quiesce(&mut self) -> io::Result<()> {
+        if self.committed || !self.registered {
+            return Ok(());
+        }
+        stop_agent_service(&self.root, &self.systemctl, &self.created).map_err(|error| {
+            self.held = true;
+            io::Error::other(ServiceStillRunning(error))
+        })
+    }
+
     /// Activate in the installer's process and network namespaces when a proc tree is present.
     fn activate_copied_in(&mut self, image: VerifiedImage, proc: Option<&Path>) -> io::Result<()> {
         self.check_interruption()?;
@@ -1248,6 +1319,9 @@ impl Install {
     fn rollback(&mut self) -> io::Result<()> {
         if self.committed {
             return Ok(());
+        }
+        if self.held {
+            return Err(io::Error::other("the service may still be running"));
         }
         let mut failure = None;
         let unit = self
@@ -1761,6 +1835,73 @@ mod tests {
         }
         fs::remove_file(&units).unwrap();
         fs::rename(&kept, &units).unwrap();
+    }
+
+    /// A start that failed after `enable --now` (Astra #901 r10 P1-2): `quiesce` stops the
+    /// service and asks whether it stopped. Shown stopped, the rollback runs as before. Not
+    /// shown stopped, the installer is held: its rollback changes nothing, so the files and
+    /// the journal stay for the next run's recovery.
+    #[test]
+    fn a_failed_start_is_rolled_back_only_once_the_service_is_shown_stopped() {
+        use crate::up_link_helper::InstallState;
+        let owner = nix::unistd::geteuid().as_raw();
+        for (answer, held) in [
+            ("ActiveState=inactive\nMainPID=0\n", false),
+            ("ActiveState=active\nMainPID=4242\n", true),
+            ("", true),
+        ] {
+            let fixture = super::j218_review::Fixture::new();
+            let calls = fixture.0.join("calls");
+            let shown = fixture.0.join("show-answer");
+            fs::write(&shown, answer).unwrap();
+            let manager = fixture.0.join("systemctl");
+            crate::test_executable::write(
+                &manager,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n is-active) echo inactive ;;\n show) [ \"$2\" = --property=ActiveState ] && cat '{}' ;;\nesac\nexit 0\n",
+                    calls.display(),
+                    shown.display()
+                ),
+                0o700,
+            );
+            let source = fixture.0.join("test-binary");
+            fs::write(&source, b"fixture executable").unwrap();
+            let mut install = Install::begin(&fixture.0, owner, &manager).unwrap();
+            let image = install
+                .stage_image(&source)
+                .expect("staged fixture")
+                .copy()
+                .expect("copied fixture");
+            install
+                .activate_copied_in(image, None)
+                .expect_err("the service never answers active");
+            let quiesced = install.quiesce();
+            assert_eq!(quiesced.is_err(), held, "{answer:?}");
+            if let Err(error) = &quiesced {
+                assert!(super::service_still_running(error));
+            }
+            let called = fs::read_to_string(&calls).unwrap();
+            assert!(
+                called.contains(&format!(
+                    "stop {SERVICE_NAME}\nshow --property=ActiveState --property=MainPID {SERVICE_NAME}\n"
+                )),
+                "{called}"
+            );
+            drop(install);
+            let unit = fixture
+                .0
+                .join("etc/systemd/system/infraternal-agent.service");
+            assert_eq!(unit.exists(), held, "{answer:?}");
+            assert_eq!(
+                super::install_state(&fixture.0, owner).unwrap(),
+                if held {
+                    InstallState::Unfinished
+                } else {
+                    InstallState::Absent
+                },
+                "{answer:?}"
+            );
+        }
     }
 
     /// #713: a service that does not start is reported with the unit's result and log, not

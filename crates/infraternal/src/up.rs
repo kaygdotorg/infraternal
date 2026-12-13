@@ -1327,18 +1327,30 @@ fn install_handoff(
                 .map_err(|error| map_remote_failure(&error))?;
             // From here the server lists this machine, so a failure removes that record
             // while the installer still holds the key that may ask for it (#713).
+            // Not when a failed start left the service running with the keys in place
+            // (Astra #901 r10 P1-2): that record is what the next `up` recovers into.
+            #[cfg(target_os = "linux")]
+            let mut kept = false;
             let finished: Result<(), Failure> = async {
                 cancelled.check().map_err(|_| Failure::Failed)?;
                 #[cfg(target_os = "linux")]
                 let activation = crate::up_link_helper::activate_settled(
                     settle.as_ref(),
                     Path::new(SERVICE_DATA),
-                    || {
+                    &mut install,
+                    |install| {
                         copied
                             .map_err(io::Error::other)
                             .and_then(|image| install.activate_copied(image?))
                     },
+                    install::Install::quiesce,
                 );
+                #[cfg(target_os = "linux")]
+                {
+                    kept = activation
+                        .as_ref()
+                        .is_err_and(install::service_still_running);
+                }
                 #[cfg(target_os = "macos")]
                 let activation =
                     env::current_exe().and_then(|image| install.activate(&image, host));
@@ -1346,7 +1358,11 @@ fn install_handoff(
             }
             .await;
             #[cfg(target_os = "linux")]
-            let finished = settle_join(finished, Path::new(SERVICE_DATA), host).await;
+            let finished = if kept {
+                finished
+            } else {
+                settle_join(finished, Path::new(SERVICE_DATA), host).await
+            };
             finished
         }
         .await;
@@ -1375,6 +1391,11 @@ fn activation_failure(error: &io::Error) -> Failure {
     #[cfg(target_os = "linux")]
     if crate::up_link_helper::must_start_over(error) {
         return Failure::Link(crate::up_link::LinkRefusal::StartOver);
+    }
+    // `activate_settled` has already said why and that the keys stay.
+    #[cfg(target_os = "linux")]
+    if install::service_still_running(error) {
+        return Failure::Partial;
     }
     eprintln!("{error}");
     Failure::Partial

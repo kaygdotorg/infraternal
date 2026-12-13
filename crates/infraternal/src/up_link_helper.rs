@@ -736,18 +736,29 @@ pub(super) fn must_start_over(error: &io::Error) -> bool {
 /// `agent`. Without a link, only `activate`. So the agent's first start always sees its
 /// anchor, and a failed start never takes the key with it.
 ///
+/// `installer` is what `activate` and `quiesce` act on (the installer in production).
+/// After a failed start and before the undo, `quiesce` stops the service and proves it
+/// stopped (Astra #901 r10 P1-2): a failure after the service started must not reset the
+/// mesh or move the identity under a running infraternal agent. When `quiesce` fails,
+/// nothing is undone: the identity stays in `agent`, the pin and the settle marker stay,
+/// and the installer keeps its journal (`Install::quiesce`), so the next `up` recovers once
+/// the service is stopped.
+///
 /// # Errors
 /// Settling or activation failed; after a failed activation the identity is back in the
-/// pending join. When the join must start over, the error is [`MustStartOver`].
-pub(super) fn activate_settled(
+/// pending join, unless the service could not be shown stopped. When the join must start
+/// over, the error is [`MustStartOver`].
+pub(super) fn activate_settled<I>(
     settle: Option<&Settle>,
     agent: &Path,
-    activate: impl FnOnce() -> io::Result<()>,
+    installer: &mut I,
+    activate: impl FnOnce(&mut I) -> io::Result<()>,
+    quiesce: impl FnOnce(&mut I) -> io::Result<()>,
 ) -> io::Result<()> {
     let Some(settle) = settle else {
-        return activate();
+        return activate(installer);
     };
-    let started = settle.apply(agent).and_then(|()| activate());
+    let started = settle.apply(agent).and_then(|()| activate(installer));
     let Err(failed) = started else {
         // The install committed. A marker left by a failure here is removed by the next
         // `up` (`recover`, the committed case), so the join still counts as done.
@@ -756,6 +767,13 @@ pub(super) fn activate_settled(
         }
         return Ok(());
     };
+    if let Err(error) = quiesce(installer) {
+        eprintln!("{failed}");
+        eprintln!(
+            "infraternal up: {error}. This device's keys stay where they are; the next infraternal up checks them first."
+        );
+        return Err(error);
+    }
     match settle.undo(agent) {
         Ok(Undone::Kept) => Err(failed),
         Ok(Undone::StartOver) => {

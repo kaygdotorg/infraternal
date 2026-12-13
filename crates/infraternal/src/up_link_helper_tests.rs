@@ -277,23 +277,29 @@ async fn the_first_start_sees_the_anchor_and_a_failed_one_keeps_the_key() {
             installation: settle.installation(),
         };
         let mut started = false;
-        let result = activate_settled(Some(&settle), &agent, || {
-            started = true;
-            assert!(
-                host_roster::holds_anchor(&settled).unwrap(),
-                "the service started before its anchor was pinned"
-            );
-            #[cfg(feature = "plugin-mesh")]
-            assert!(
-                std::fs::symlink_metadata(mesh_binding(&agent)).is_ok(),
-                "the service started before its mesh key was bound"
-            );
-            if start_fails {
-                Err(io::Error::other("the service did not start"))
-            } else {
-                Ok(())
-            }
-        });
+        let result = activate_settled(
+            Some(&settle),
+            &agent,
+            &mut (),
+            |_| {
+                started = true;
+                assert!(
+                    host_roster::holds_anchor(&settled).unwrap(),
+                    "the service started before its anchor was pinned"
+                );
+                #[cfg(feature = "plugin-mesh")]
+                assert!(
+                    std::fs::symlink_metadata(mesh_binding(&agent)).is_ok(),
+                    "the service started before its mesh key was bound"
+                );
+                if start_fails {
+                    Err(io::Error::other("the service did not start"))
+                } else {
+                    Ok(())
+                }
+            },
+            |_| Ok(()),
+        );
         assert!(started);
         assert_eq!(result.is_err(), start_fails);
         let pending = IdentityHome {
@@ -316,10 +322,16 @@ async fn the_first_start_sees_the_anchor_and_a_failed_one_keeps_the_key() {
     // Without a link the start runs as before.
     let root = Scratch::new();
     let mut ran = false;
-    activate_settled(None, &root.0, || {
-        ran = true;
-        Ok(())
-    })
+    activate_settled(
+        None,
+        &root.0,
+        &mut (),
+        |_| {
+            ran = true;
+            Ok(())
+        },
+        |_| Ok(()),
+    )
     .unwrap();
     assert!(ran);
 }
@@ -358,15 +370,21 @@ fn agent_mesh(agent: &Path) -> infraternal_plugin_mesh::node_state::Store {
 async fn a_file_only_failed_start_recovers_with_the_same_key() {
     let root = Scratch::new();
     let (join, offer, settle, agent) = settled_join(&root).await;
-    let result = activate_settled(Some(&settle), &agent, || {
-        agent_mesh(&agent)
-            .save(&infraternal_plugin_mesh::node_state::State {
-                enabled: true,
-                ..Default::default()
-            })
-            .unwrap();
-        Err(io::Error::other("the service did not start"))
-    });
+    let result = activate_settled(
+        Some(&settle),
+        &agent,
+        &mut (),
+        |_| {
+            agent_mesh(&agent)
+                .save(&infraternal_plugin_mesh::node_state::State {
+                    enabled: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            Err(io::Error::other("the service did not start"))
+        },
+        |_| Ok(()),
+    );
     assert_eq!(result.unwrap_err().to_string(), "the service did not start");
     let again = fresh_holder(&join, "build-01".to_owned(), false).unwrap();
     assert_eq!(again.offer(), &offer);
@@ -393,12 +411,18 @@ async fn a_failed_start_that_made_a_link_is_refused_until_start_over() {
     let root = Scratch::new();
     let (join, offer, settle, agent) = settled_join(&root).await;
     let named = offer.wireguard_key.unwrap();
-    let result = activate_settled(Some(&settle), &agent, || {
-        agent_mesh(&agent)
-            .record_interface(&infraternal_plugin_mesh::policy::model::PublicKey(named))
-            .unwrap();
-        Err(io::Error::other("the service did not start"))
-    });
+    let result = activate_settled(
+        Some(&settle),
+        &agent,
+        &mut (),
+        |_| {
+            agent_mesh(&agent)
+                .record_interface(&infraternal_plugin_mesh::policy::model::PublicKey(named))
+                .unwrap();
+            Err(io::Error::other("the service did not start"))
+        },
+        |_| Ok(()),
+    );
     let error = result.unwrap_err();
     assert!(must_start_over(&error), "{error}");
     assert_eq!(error.to_string(), START_OVER_TEXT);
@@ -430,9 +454,13 @@ async fn a_failed_start_that_made_a_link_is_refused_until_start_over() {
 async fn starting_over_gives_a_new_installation_and_keys() {
     let root = Scratch::new();
     let (join, offer, settle, agent) = settled_join(&root).await;
-    let result = activate_settled(Some(&settle), &agent, || {
-        Err(io::Error::other("the service did not start"))
-    });
+    let result = activate_settled(
+        Some(&settle),
+        &agent,
+        &mut (),
+        |_| Err(io::Error::other("the service did not start")),
+        |_| Ok(()),
+    );
     assert_eq!(result.unwrap_err().to_string(), "the service did not start");
     let mesh = join.join(IDENTITY_FOLDER).join(MESH_FOLDER);
     let old_key = std::fs::read(mesh.join("mesh-private-key")).unwrap();
@@ -588,9 +616,13 @@ async fn a_failed_undo_makes_the_next_run_start_over() {
     let root = Scratch::new();
     let (join, offer, settle, agent) = settled_join(&root).await;
     let settle = settle.failing_undo_at(UndoStep::Reset);
-    let result = activate_settled(Some(&settle), &agent, || {
-        Err(io::Error::other("the service did not start"))
-    });
+    let result = activate_settled(
+        Some(&settle),
+        &agent,
+        &mut (),
+        |_| Err(io::Error::other("the service did not start")),
+        |_| Ok(()),
+    );
     assert_eq!(result.unwrap_err().to_string(), "the service did not start");
     assert!(marked(&join), "a failed undo left no record");
     // The installer's rollback removes the agent's folder, the identity in it too.
@@ -605,6 +637,81 @@ async fn a_failed_undo_makes_the_next_run_start_over() {
     assert_ne!(fresh.offer().installation_id, offer.installation_id);
 }
 
+/// A start that failed after the service came up (Astra #901 r10 P1-2): the service is
+/// stopped and shown stopped before the undo moves anything. When that fails, nothing is
+/// undone: the identity and its mesh key stay in the agent's folder, the pin and the marker
+/// stay, and the next run recovers once the service is stopped.
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn a_service_left_running_after_a_failed_start_keeps_every_key_in_place() {
+    let root = Scratch::new();
+    let (join, _offer, settle, agent) = settled_join(&root).await;
+    let key = std::fs::read(
+        join.join(IDENTITY_FOLDER)
+            .join(MESH_FOLDER)
+            .join("mesh-private-key"),
+    )
+    .unwrap();
+    let mut quiesced = 0;
+    let result = activate_settled(
+        Some(&settle),
+        &agent,
+        &mut quiesced,
+        |_| Err(io::Error::other("the service did not start")),
+        |count| {
+            *count += 1;
+            Err(io::Error::other(
+                "infraternal-agent.service is still running",
+            ))
+        },
+    );
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "infraternal-agent.service is still running"
+    );
+    assert_eq!(quiesced, 1);
+    assert!(marked(&join), "the marker went while the service may run");
+    assert!(host_roster::holds_anchor(&settle.join).unwrap());
+    assert!(!join.join(IDENTITY_FOLDER).exists());
+    assert_eq!(
+        std::fs::read(
+            agent
+                .join(IDENTITY_FOLDER)
+                .join(MESH_FOLDER)
+                .join("mesh-private-key")
+        )
+        .unwrap(),
+        key,
+        "the mesh key changed under a running service"
+    );
+}
+
+/// The stop comes before the undo: when it is shown stopped, the identity is still in the
+/// agent's folder at that moment, and the undo then takes it back as before.
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn the_service_is_stopped_before_the_undo_moves_anything() {
+    let root = Scratch::new();
+    let (join, _offer, settle, agent) = settled_join(&root).await;
+    let result = activate_settled(
+        Some(&settle),
+        &agent,
+        &mut (),
+        |_| Err(io::Error::other("the service did not start")),
+        |_| {
+            assert!(
+                agent.join(IDENTITY_FOLDER).exists(),
+                "the undo ran before the service was stopped"
+            );
+            Ok(())
+        },
+    );
+    assert_eq!(result.unwrap_err().to_string(), "the service did not start");
+    assert!(join.join(IDENTITY_FOLDER).exists());
+    assert!(!agent.join(IDENTITY_FOLDER).exists());
+    assert!(!marked(&join));
+}
+
 /// An undo that moved the identity back and failed before it took the pin back: the next run
 /// finishes the undo (taking back the pin again harms nothing) and offers the same keys, and a
 /// run after that finds nothing to do.
@@ -614,9 +721,13 @@ async fn an_undo_cut_off_after_the_move_back_is_finished_next_time() {
     let root = Scratch::new();
     let (join, offer, settle, agent) = settled_join(&root).await;
     let settle = settle.failing_undo_at(UndoStep::Unpin);
-    activate_settled(Some(&settle), &agent, || {
-        Err(io::Error::other("the service did not start"))
-    })
+    activate_settled(
+        Some(&settle),
+        &agent,
+        &mut (),
+        |_| Err(io::Error::other("the service did not start")),
+        |_| Ok(()),
+    )
     .unwrap_err();
     assert!(marked(&join));
     assert!(host_roster::holds_anchor(&settle.join).unwrap());
