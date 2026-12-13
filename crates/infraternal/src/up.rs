@@ -2273,12 +2273,55 @@ pub(in crate::up) fn chained<S: AsRef<str>>(commands: &[S]) -> String {
         .join(" &&\n")
 }
 
-/// The way out [`trusted_image`] prints: [`FRESH_COPY_COMMANDS`], then [`fresh_copy_run`].
+/// [`FRESH_COPY_COMMANDS`] when the installer can get a fresh copy on this device, else
+/// `None`: the one gate every printed way out asks before it prints them (the untrusted
+/// program's step, the D545 manual steps, the installed start-over and the preflight's
+/// refusal of a finished install). The installer's `--output` gives a copy only on x86-64
+/// Linux (`scripts/release/install.sh`, #1014), so on any other device the commands would stop
+/// at the installer with nothing to run, and each way out says what works there instead:
+/// [`ADD_DEVICE_INSTEAD`], after an uninstall with the device's own program when an install
+/// is there.
+#[cfg(target_os = "linux")]
+pub(in crate::up) fn fresh_copy_commands() -> Option<[&'static str; 5]> {
+    // Tests take x86-64 unless they set another, so the fresh-copy tests read the same on
+    // every runner (build-std is aarch64).
+    #[cfg(test)]
+    let arch = TEST_ARCH.get().unwrap_or("x86_64");
+    #[cfg(not(test))]
+    let arch = std::env::consts::ARCH;
+    (arch == "x86_64").then_some(FRESH_COPY_COMMANDS)
+}
+
+/// Tests only: the architecture [`fresh_copy_commands`] takes this device to have, on this
+/// thread; `None` is x86-64, whatever the runner is.
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    pub(in crate::up) static TEST_ARCH: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// What to do instead of getting a fresh copy where the installer gives none
+/// ([`fresh_copy_commands`]): the app's Add device installs the build for the device's own
+/// architecture over SSH (`infraternal_plugin_ssh::release_check::direct_download`).
+#[cfg(target_os = "linux")]
+pub(in crate::up) const ADD_DEVICE_INSTEAD: &str = "Add this device from Devices in the app instead, which installs the build for this device: up can get a fresh copy of infraternal only on x86-64 Linux.";
+
+/// The way out for an installed device where the installer gives no fresh copy
+/// ([`fresh_copy_commands`]): the uninstall with the device's own program, which is still on
+/// `PATH` when it runs, then Add device in the app.
+#[cfg(target_os = "linux")]
+const UNINSTALL_THEN_ADD_DEVICE: &str = "up can get a fresh copy of infraternal only on x86-64 Linux, so to join this device again as a new device, run this command, which uninstalls this install with its own program, then add the device from Devices in the app:\n  sudo infraternal uninstall --system";
+
+/// The way out [`trusted_image`] prints: [`FRESH_COPY_COMMANDS`], then [`fresh_copy_run`], or
+/// [`ADD_DEVICE_INSTEAD`] where the installer gives no copy ([`fresh_copy_commands`]).
 /// Not `/usr/local/bin`: the install's preflight refuses an `infraternal` there that isn't its
 /// own link, so that step would be refused again when followed (D545).
 #[cfg(target_os = "linux")]
 fn fresh_copy_step() -> String {
-    let mut commands = FRESH_COPY_COMMANDS.to_vec();
+    let Some(fresh) = fresh_copy_commands() else {
+        return ADD_DEVICE_INSTEAD.to_owned();
+    };
+    let mut commands = fresh.to_vec();
     commands.push(fresh_copy_run(false));
     format!(
         "Get a fresh copy, which the installer checks, in a new folder only you can open. These commands stop at the first one that fails, and the last one says what to run:\n{}",
@@ -2304,7 +2347,10 @@ const INSTALLED_STEPS_NEXT: &str =
 /// join.
 #[cfg(target_os = "linux")]
 fn installed_start_over_steps(address: &str) -> String {
-    let mut commands = Vec::from(FRESH_COPY_COMMANDS.map(str::to_owned));
+    let Some(fresh) = fresh_copy_commands() else {
+        return UNINSTALL_THEN_ADD_DEVICE.to_owned();
+    };
+    let mut commands = Vec::from(fresh.map(str::to_owned));
     commands.push(r#"sudo "$fresh/infraternal" uninstall --system"#.to_owned());
     commands.push(format!(r#"sudo "$fresh/infraternal" up {address}"#));
     format!(
@@ -2321,7 +2367,12 @@ fn installed_start_over_steps(address: &str) -> String {
 /// `PATH`, which the uninstall removes.
 #[cfg(target_os = "linux")]
 pub(in crate::up) fn installed_preflight_steps() -> String {
-    let mut commands = Vec::from(FRESH_COPY_COMMANDS.map(str::to_owned));
+    let Some(fresh) = fresh_copy_commands() else {
+        return format!(
+            "This device already has a finished infraternal up install, so up changed nothing. {UNINSTALL_THEN_ADD_DEVICE}"
+        );
+    };
+    let mut commands = Vec::from(fresh.map(str::to_owned));
     commands.push(r#"sudo "$fresh/infraternal" uninstall --system"#.to_owned());
     commands.push(fresh_copy_run(false).to_owned());
     format!(
@@ -3102,6 +3153,39 @@ mod tests {
                 None
             );
         }
+    }
+
+    /// Where the installer gives no fresh copy (any Linux but x86-64, #1014), no way out
+    /// prints the fresh-copy commands (#801 L1): the untrusted program's step names Add device,
+    /// and an installed device's start-over and the preflight's refusal print the uninstall with
+    /// the device's own program, then Add device. On x86-64 the commands are there.
+    #[test]
+    fn without_a_fresh_copy_every_way_out_says_what_works() {
+        super::TEST_ARCH.set(Some("aarch64"));
+        assert_eq!(super::fresh_copy_commands(), None);
+        assert_eq!(
+            super::fresh_copy_step(),
+            "Add this device from Devices in the app instead, which installs the build for this device: up can get a fresh copy of infraternal only on x86-64 Linux."
+        );
+        let uninstall = "up can get a fresh copy of infraternal only on x86-64 Linux, so to join this device again as a new device, run this command, which uninstalls this install with its own program, then add the device from Devices in the app:\n  sudo infraternal uninstall --system";
+        let installed = Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver);
+        assert_eq!(
+            super::printed_steps(installed, "https://infra.example.org").as_deref(),
+            Some(uninstall)
+        );
+        assert_eq!(
+            super::installed_preflight_steps(),
+            format!(
+                "This device already has a finished infraternal up install, so up changed nothing. {uninstall}"
+            )
+        );
+        super::TEST_ARCH.set(Some("x86_64"));
+        assert_eq!(
+            super::fresh_copy_commands(),
+            Some(super::FRESH_COPY_COMMANDS)
+        );
+        assert!(super::fresh_copy_step().contains(super::FRESH_COPY_COMMANDS[0]));
+        super::TEST_ARCH.set(None);
     }
 
     /// Every way a join link ends is a refusal with the same D303 exit, and only the end

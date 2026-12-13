@@ -412,10 +412,18 @@ fn steps_text(
     };
     let local = PATH_BINARY.trim_start_matches('/');
     let program = super::super::SERVICE_BINARY.trim_start_matches('/');
-    let fresh = (moves(local) && is_running(local))
+    let moving = (moves(local) && is_running(local))
         || (moves(&format!("{BASE_DATA}/bin")) && is_running(program));
-    if fresh {
-        steps.extend(super::super::FRESH_COPY_COMMANDS.map(str::to_owned));
+    // Where the installer gives no fresh copy (x86-64 Linux only), the steps move the install
+    // aside all the same and the person adds the device from the app afterwards.
+    let copy = if moving {
+        super::super::fresh_copy_commands()
+    } else {
+        None
+    };
+    let fresh = copy.is_some();
+    if let Some(copy) = copy {
+        steps.extend(copy.map(str::to_owned));
     }
     if stop || moves(SERVICE_FILES[0]) {
         steps.push(format!("sudo systemctl stop {SERVICE_NAME}"));
@@ -470,12 +478,15 @@ fn steps_text(
     if fresh {
         steps.push(super::super::fresh_copy_run(rerun == Rerun::StartOver).to_owned());
     }
-    let again = match (fresh, rerun) {
-        (true, _) => {
+    let again = match (moving, fresh, rerun) {
+        (true, true, _) => {
             "then run the fresh copy as the last one says (this program moves too, so the first commands get a fresh copy, which the installer checks)"
         }
-        (false, Rerun::Same) => "then run the same infraternal up command again",
-        (false, Rerun::StartOver) => {
+        (true, false, _) => {
+            "then add this device from Devices in the app, which installs the build for this device (this program moves too, and up can get a fresh copy of infraternal only on x86-64 Linux)"
+        }
+        (false, _, Rerun::Same) => "then run the same infraternal up command again",
+        (false, _, Rerun::StartOver) => {
             "then run the same infraternal up command again with --start-over"
         }
     };
@@ -1104,6 +1115,60 @@ mod tests {
             fs::read_to_string(&runs).unwrap(),
             "fresh uninstall --system\nfresh up https://infra.example.org\n"
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Where the installer gives no fresh copy (any Linux but x86-64, #1014), the D545 steps
+    /// for a moving program move the install aside all the same, with no download and no
+    /// path to run, and say to add the device from the app (#801 L1). The preflight's refusal
+    /// of a finished install prints the uninstall with the device's own program, which works
+    /// pasted: the program is still on `PATH` when it runs.
+    #[test]
+    fn without_a_fresh_copy_the_steps_say_what_works() {
+        super::super::super::TEST_ARCH.set(Some("aarch64"));
+        let (root, home, text) = running_program_moves();
+        let local = root.join("usr/local/bin/infraternal");
+        assert!(
+            text.contains("then add this device from Devices in the app, which installs the build for this device (this program moves too, and up can get a fresh copy of infraternal only on x86-64 Linux):"),
+            "{text}"
+        );
+        assert!(!text.contains("curl"), "{text}");
+        assert!(!text.contains("printf"), "{text}");
+        let (ok, printed) = paste(&root, &home, &text, "#!/bin/sh\nexit 22\n");
+        assert!(ok, "{text}");
+        assert_eq!(printed, "", "{text}");
+        assert!(fs::symlink_metadata(&local).is_err(), "not moved: {text}");
+        fs::remove_dir_all(&root).unwrap();
+
+        let root = scratch();
+        super::super::uninstall::tests::installed(&root, owner(), uuid::Uuid::new_v4());
+        let text = match super::super::preflight(&root, owner()) {
+            Ok(_) => panic!("a finished install was accepted"),
+            Err(error) => error.to_string(),
+        };
+        assert_eq!(
+            text,
+            "This device already has a finished infraternal up install, so up changed nothing. up can get a fresh copy of infraternal only on x86-64 Linux, so to join this device again as a new device, run this command, which uninstalls this install with its own program, then add the device from Devices in the app:\n  sudo infraternal uninstall --system"
+        );
+        let home = root.join("home");
+        fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+        folders(&root, "tools");
+        let runs = root.join("runs");
+        let installed = root.join("tools/infraternal");
+        fs::write(
+            &installed,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" = uninstall ] && rm -f '{}'\nexit 0\n",
+                runs.display(),
+                installed.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+        let (ok, _) = paste(&root, &home, &text, "#!/bin/sh\nexit 22\n");
+        assert!(ok, "{text}");
+        assert_eq!(fs::read_to_string(&runs).unwrap(), "uninstall --system\n");
+        super::super::super::TEST_ARCH.set(None);
         fs::remove_dir_all(&root).unwrap();
     }
 
