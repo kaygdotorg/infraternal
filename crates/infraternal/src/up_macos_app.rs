@@ -418,7 +418,7 @@ fn saved_server(data: &Path, uid: u32) -> Option<String> {
     ));
     file.take(ENROLMENT_BYTES).read_to_end(&mut bytes).ok()?;
     // In the canonical form `up` compares in, so an enrollment stored with a trailing dot is
-    // still this server (Astra #901 r14 P2-5); a value that does not parse is kept as it is
+    // still this server (#901); a value that does not parse is kept as it is
     // and never matches a canonical one.
     serde_json::from_slice::<Enrolled>(&bytes)
         .ok()?
@@ -803,7 +803,7 @@ mod tests {
         );
         assert_eq!(saved_server(&directory, uid + 1), None);
         // Dotted against undotted: the stored origin and the typed server are both canonical
-        // (Astra #901 r14 P2-5).
+        // (#901).
         fs::write(
             &identity,
             br#"{"public_origin":"https://example.test.","key_der":"secret"}"#,

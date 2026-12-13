@@ -8,7 +8,7 @@
 //! journal of every path it creates, in the pending join beside the settle
 //! marker (`up_link_helper::mac_install`), so the next `up` can stop and remove
 //! exactly what a crash or a power loss left ([`hold_for_recovery`],
-//! [`remove_half_install`]; #876, #801 L1, Astra #901 r7 on the Mac).
+//! [`remove_half_install`]; #876, #801 L1, #901).
 //!
 //! A build with app windows also publishes the per-user desktop helper and
 //! the signed capture app beside the service binary, root-owned, when the
@@ -40,7 +40,7 @@ use std::{
 mod refresh;
 
 /// Setting aside this join's own agent data no journal records, from pinned folders, with
-/// launchd shown stopped first (#876, Astra #901 r14 on the Mac).
+/// launchd shown stopped first (#876, #901 on the Mac).
 #[path = "up_macos_set_aside.rs"]
 pub(super) mod set_aside;
 
@@ -541,8 +541,7 @@ impl Install {
     /// root helper runs (`up::own_image`, checked against `up`'s start frame). The signed
     /// companions are read beside `source`, then `source` must still name that file, and the
     /// copy reads only from a handle whose device and inode are `image` ([`open_image`]). So a
-    /// file swapped in at `source` in between is refused, never installed (#876, Astra #901
-    /// r15 P1-3).
+    /// file swapped in at `source` in between is refused, never installed (#876, #901).
     pub(super) fn activate(
         &mut self,
         source: &Path,
@@ -634,7 +633,7 @@ impl Install {
 
     /// After a failed activation, before a join's undo moves its key and identity back out of
     /// the folders the job reads: stop the job this run asked launchd to start and prove it
-    /// stopped (Astra #901 r10 P1-2 on the Mac). A failure after the job was loaded, such as an
+    /// stopped (#901 on the Mac). A failure after the job was loaded, such as an
     /// interruption, a start that was never reported or a journal error, can leave it running,
     /// and the undo must not move the identity or the key under it. Nothing to do when the job
     /// was never asked to start or the install committed.
@@ -972,7 +971,7 @@ impl RecoveryHold {
 }
 
 /// Take the lifecycle lock for a recovery, read the journal in the pending join `join`, and
-/// stop the job an unfinished install left loaded (Astra #901 r8 on the Mac).
+/// stop the job an unfinished install left loaded (#901 on the Mac).
 ///
 /// The lock is only tried: one someone holds means an install or uninstall is running, and
 /// recovery changes nothing under it. A journal that can't be read counts as no journal (the
@@ -1056,7 +1055,7 @@ pub(super) fn settle_hold(
 }
 
 /// A loaded infraternal launchd job that no install journal records as this build's own
-/// (Astra #901 r13 P1 on the Mac, #876). `up` never stops a job it has no record of starting,
+/// (#901 on the Mac, #876). `up` never stops a job it has no record of starting,
 /// so recovery stops here and `up` prints the commands that stop it and move its install
 /// aside (`macos::manual`, D545), or `LinkRefusal::AgentRunning` when nothing of an install is
 /// left to move.
@@ -1080,7 +1079,7 @@ pub(super) fn unrecorded_job(error: &io::Error) -> bool {
 
 /// Whether launchd shows this build's system job stopped: not loaded, not running, no
 /// process. This is the proof `up --start-over` needs before an agent
-/// folder no journal records is set aside (Astra #901 r13 P1 on the Mac). Nothing is stopped
+/// folder no journal records is set aside (#901 on the Mac). Nothing is stopped
 /// here, since no record says `up` started the job.
 ///
 /// # Errors

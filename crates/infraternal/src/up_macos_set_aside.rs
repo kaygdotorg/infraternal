@@ -1,5 +1,5 @@
 //! Setting aside this join's own agent data on a Mac, when no install journal records it
-//! (#876; Astra #901 r12 P2-5, r13, r14 and r15 on the Mac). This is the Mac's side of
+//! (#876; #901). This is the Mac's side of
 //! `up --system --start-over`. It runs only inside the root helper that `up` started with its
 //! one sudo, after the helper checked it is the program `up` was started from. The folder work
 //! is the same as on Linux and uses the shared pinned-folder code (`up::pinned`).
@@ -284,7 +284,7 @@ pub(in crate::up) fn set_aside(
         Kind::Folder,
         base_identity,
     )?;
-    // Whatever modes it had, the kept folder is root's alone (Astra #901 r13 P1).
+    // Whatever modes it had, the kept folder is root's alone (#901).
     let agent = openat(&retired.fd, "agent", pinned::folder_flags(), Mode::empty())?;
     fchown(
         &agent,
@@ -302,8 +302,7 @@ pub(in crate::up) fn set_aside(
     }))
 }
 
-/// Where the file open as `file` is now: the root helper's install source on a Mac (#876;
-/// Astra #901 r14 P2-3, r15 P1-3).
+/// Where the file open as `file` is now: the root helper's install source on a Mac (#876; #901).
 ///
 /// The root helper holds its own program open from its first check (`up::own_image`) and
 /// installs that very file, wherever it is by then: the kernel answers from the open file

@@ -1,7 +1,7 @@
 //! The journal a Mac's link-mode install keeps in the pending join folder, so that the next
 //! `up` can tell what an install stopped part-way by a crash or a power loss left behind, and
-//! remove exactly that (#876, #801 L1; Astra #901 r7 F1 and F2 on a Mac; the design agreed
-//! with JL1-UP and the orchestrator on #876 and #801).
+//! remove exactly that (#876, #801 L1, #901; the design agreed with JL1-UP and the
+//! orchestrator on #876 and #801).
 //!
 //! The Mac installer's rollback (`up_macos::Install`) lives in memory: it undoes an install
 //! that fails, but a crash takes it along. A link join settles its identity into the agent's
@@ -181,7 +181,7 @@ fn unreadable(path: &Path) -> io::Error {
 ///
 /// The open never follows a link and never waits: a FIFO or a device put in the journal's
 /// place is opened without blocking and then refused by its type, so it can't hang the next
-/// `up` (Astra r12 P2-4 on the Mac).
+/// `up` (#901).
 ///
 /// # Errors
 /// The journal is a link, is not a private regular file of `owner` with one link, is too

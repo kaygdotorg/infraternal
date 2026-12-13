@@ -194,7 +194,7 @@ fn steps(text: &str) -> Vec<String> {
 /// install folder. Followed as printed, they free all three places a fresh install needs and
 /// keep everything in the kept folder. The program running `up` is in what moves, so nothing
 /// of it is copied: the last step is the installer line, which downloads a fresh, checked
-/// copy and runs `up` with it (Astra #901 r17 P1-1).
+/// copy and runs `up` with it (#901).
 #[test]
 fn a_whole_install_gets_one_quoted_step_each_and_following_them_frees_it() {
     let root = Root::installed();
@@ -420,7 +420,7 @@ fn a_name_with_a_control_character_is_refused_escaped() {
 
 /// A folder `up` can't prove (a link, or one group or others may change) gets its name and
 /// no command: a listing or a move in it could be of something else by the time the person
-/// runs it (Astra #901 r17 P1-2).
+/// runs it (#901).
 #[test]
 fn a_folder_up_cannot_prove_is_named_with_no_command() {
     /// A folder's path under the root, and how the test makes it one `up` can't prove.
@@ -485,8 +485,8 @@ fn a_folder_up_cannot_prove_is_named_with_no_command() {
 
 /// The installer commands are printed steps, so they must be ones the installer in this
 /// repository takes as printed (D545): the address it documents, saved to a file with
-/// `curl -f` (never piped into `sh`, which would exit 0 on a failed download, Astra #901 r18
-/// P1-a), and run as `sh install.sh --join <origin> --root`, which it documents and turns into
+/// `curl -f` (never piped into `sh`, which would exit 0 on a failed download, #901),
+/// and run as `sh install.sh --join <origin> --root`, which it documents and turns into
 /// `up --system` for the server.
 #[test]
 fn the_installer_line_is_one_the_installer_takes() {
@@ -517,7 +517,7 @@ fn the_installer_line_is_one_the_installer_takes() {
 }
 
 /// A join settle whose agent folder the commands move can only start over, so the rerun says
-/// `--start-over` (Astra #901 r17 P2-9, as on Linux).
+/// `--start-over` (#901, as on Linux).
 #[test]
 fn a_start_over_rerun_is_named() {
     let root = Root::installed();
@@ -545,8 +545,9 @@ fn a_start_over_rerun_is_named() {
 }
 
 /// The installer commands stop at a failed download: with a `curl` that fails, the installer
-/// is never run, and the list exits non-zero. With one that works, it is (Astra #901 r18 P1-a:
-/// `curl | sh` would have run `sh` on nothing and exited 0). Both stand-ins sit first on
+/// is never run, and the list exits non-zero. With one that works, it is (#901:
+/// `curl | sh` would have run `sh` on nothing and exited 0).
+/// Both stand-ins sit first on
 /// `PATH`, so nothing touches the network.
 #[test]
 fn a_failed_download_stops_the_installer_commands() {

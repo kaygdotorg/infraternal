@@ -2444,7 +2444,7 @@ async fn a_macs_install_cut_off_before_the_move_recovers_the_same_keys() {
     assert_eq!(again.offer(), &offer);
 }
 
-/// A Mac cut off after the move into the agent's folder (Astra #901 r7 F1): the key comes
+/// A Mac cut off after the move into the agent's folder (#901): the key comes
 /// back beside the identity, the identity back to the pending join, and the half install is
 /// removed once both are safe; a second run finds nothing to do.
 #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
@@ -2591,8 +2591,8 @@ async fn a_macs_undo_cut_off_after_the_move_back_is_finished_next_time() {
     assert_eq!(again.offer(), &offer);
 }
 
-/// A Mac marker beside an agent folder no unfinished install owns (Astra #901 r12 P2-5 on the
-/// Mac). This settle's own identity is orphaned and an identity that is not this settle's is
+/// A Mac marker beside an agent folder no unfinished install owns (#901 on the Mac).
+/// This settle's own identity is orphaned and an identity that is not this settle's is
 /// a foreign agent folder; either way recovery itself moves nothing and the key stays in the
 /// node's state folder. Setting this join's own folder aside on `--start-over` is the flow's
 /// step after the proofs (`up::macos::set_aside`); a foreign one gets printed commands

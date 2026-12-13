@@ -213,8 +213,8 @@ impl LinkServer for HttpLinkServer<'_> {
 /// start over also loses what the unfinished install kept of its approved keys, as its
 /// pending join does.
 ///
-/// An agent folder no install journal records is set aside as on Linux (Astra #901 r12 P2-5,
-/// r13) only when it holds this join's own identity ([`Recovered::Orphaned`]) and
+/// An agent folder no install journal records is set aside as on Linux (#901)
+/// only when it holds this join's own identity ([`Recovered::Orphaned`]) and
 /// `start_over` asks, through [`set_aside_mac`]. One holding an identity this join did not
 /// make is never moved: `up` prints the commands that move it aside (D545). Returns what was
 /// recovered and what the journal said about the install.
@@ -278,8 +278,7 @@ fn recover_mac_join(start_over: bool) -> Result<(Recovered, InstallState), Failu
             Ok(recovered) => recovered,
             Err(error) if pipe::foreign_agent_folder(&error) => {
                 // Once the commands move the foreign folder, this join's settle marker is all
-                // that is left, which only `--start-over` goes on from (Astra #901 r17 P2-9,
-                // as on Linux).
+                // that is left, which only `--start-over` goes on from (#901, as on Linux).
                 let rerun = if start_over {
                     Rerun::Same
                 } else {
@@ -315,7 +314,7 @@ fn recover_mac_join(start_over: bool) -> Result<(Recovered, InstallState), Failu
     Ok((recovered, install))
 }
 
-/// The Linux `set_aside` on a Mac (#876, Astra #901 r12 P2-5, r13, r14, r15 on the Mac): set
+/// The Linux `set_aside` on a Mac (#876, #901): set
 /// this join's own agent data, which no install journal records, aside into the pending join,
 /// under the recovery's lifecycle lock (the hold, taken only to prove it is held), with every
 /// proof `macos::set_aside` makes first: trusted folders held open, no install file beside it,
@@ -633,7 +632,7 @@ fn maybe_there(path: &Path) -> bool {
 /// the marker, or after an undo that finished, leaves only the journal). Anything but a
 /// clean "not found" counts, so an unreadable pending join (an ordinary account cannot look
 /// inside root's 0700 folder) or an error goes to the privileged recovery rather than past
-/// it (Astra #901 r10 P2-3).
+/// it (#901).
 pub(super) fn settle_marker_seen(root: &Path) -> bool {
     let join = rooted(root, JOIN_DATA);
     #[cfg(target_os = "macos")]

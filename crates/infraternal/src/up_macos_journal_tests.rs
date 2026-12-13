@@ -404,8 +404,8 @@ fn hex_is_exact() {
     assert!(from_hex("zz").is_none());
 }
 
-/// A FIFO in the journal's place or at a recorded path never hangs recovery (Astra r12 P2-4
-/// on the Mac): the journal is unreadable, and a recorded path whose content must be proven
+/// A FIFO in the journal's place or at a recorded path never hangs recovery (#901):
+/// the journal is unreadable, and a recorded path whose content must be proven
 /// is kept.
 #[test]
 fn a_fifo_never_hangs_the_journal_or_its_proofs() {

@@ -1,4 +1,4 @@
-//! The Mac start-over set aside on a scratch root (#876, Astra #901 r14 and r15 on the Mac).
+//! The Mac start-over set aside on a scratch root (#876, #901).
 //! The root, its folders and its files belong to the account running the tests, which stands
 //! in for root. launchd's answer to "is the job stopped?" is given, and each question counted.
 //! So these tests need no root and no launchd, and they cover the proofs and the move, not
@@ -299,7 +299,7 @@ fn an_untrusted_folder_on_the_way_refuses_before_anything() {
     assert!(root.has("Library/Application Support/infraternal/state/key"));
 }
 
-/// The root helper finds its own program wherever it is now (Astra #901 r14 P2-3): a handle
+/// The root helper finds its own program wherever it is now (#901): a handle
 /// opened before a rename names the new place after it, and it is the same file. A path that
 /// now names another file is never taken for the program.
 #[test]

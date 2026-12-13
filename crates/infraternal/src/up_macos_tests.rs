@@ -269,7 +269,7 @@ fn without_a_journal_a_loaded_job_still_refuses() {
     assert!(!launchd.stopped.get());
 }
 
-/// A failed first start (Astra #901 r10 P1-2 on the Mac): the job is stopped, and only a
+/// A failed first start (#901 on the Mac): the job is stopped, and only a
 /// launchd that shows it gone lets the join's undo move anything.
 #[test]
 fn a_failed_start_stops_the_job_and_shows_it_gone() {
@@ -325,8 +325,8 @@ fn a_job_not_shown_stopped_holds_the_install() {
     assert!(!service_still_running(&io::Error::other("still loaded")));
 }
 
-/// Power lost after the plist was published and before its record (Astra #901 r12 P1-1 on the
-/// Mac): the journal registered the plist as an intent before publishing it, so after a
+/// Power lost after the plist was published and before its record (#901 on the Mac):
+/// the journal registered the plist as an intent before publishing it, so after a
 /// reboot that loaded the job, recovery still finds the plist named, stops the job, and goes
 /// on only once launchd shows it gone.
 #[test]
@@ -360,7 +360,7 @@ fn a_plist_published_before_its_record_is_still_stopped() {
     );
 }
 
-/// A loaded job that no journal records as this build's (Astra #901 r13 P1 on the Mac) is
+/// A loaded job that no journal records as this build's (#901 on the Mac) is
 /// never stopped: with no journal, or a journal that never named the plist, recovery stops
 /// with [`UnrecordedJob`], which `up` turns into the `AgentRunning` refusal. A job `up` did
 /// record and stop, still loaded after the stop, is the other error, never that one.
@@ -401,7 +401,7 @@ fn a_loaded_job_no_journal_records_is_never_stopped() {
 }
 
 /// The `AgentRunning` refusal names this build's launchd job, so the command it prints is one
-/// that stops it (Astra #901 r13: a refusal names a way out that works).
+/// that stops it (#901: a refusal names a way out that works).
 #[test]
 fn the_agent_running_step_names_this_builds_job() {
     let (_, next) = super::super::link_refusal_text(crate::up_link::LinkRefusal::AgentRunning);
@@ -431,7 +431,7 @@ fn the_unknown_job_refusal_names_no_command() {
 /// The start-over refusal, the one system-mode refusal whose next step is an `up` command,
 /// names `--system` on a Mac, in the generic text and with the server's address: a Mac's `up`
 /// runs in user mode unless told otherwise, and this state belongs to the system install
-/// (Astra #901 r14).
+/// (#901).
 #[test]
 fn system_refusals_on_a_mac_print_a_system_mode_command() {
     use crate::up_link::LinkRefusal;
@@ -490,7 +490,7 @@ fn a_macs_start_over_names_no_step_in_devices() {
     assert!(!crate::up_link_helper::START_OVER_TEXT.contains("Devices"));
 }
 
-/// The root helper installs only the file it runs (Astra #901 r15 P1-3 on the Mac): a file
+/// The root helper installs only the file it runs (#901 on the Mac): a file
 /// swapped in at the source path between the lookup and the copy (here, after its identity
 /// was taken) is refused, and the program itself is read through a handle checked to be it.
 #[test]
@@ -515,8 +515,8 @@ fn a_source_swapped_between_the_lookup_and_the_copy_is_refused() {
 }
 
 /// The way out a Mac prints when it won't run the program it was started from is the
-/// installer line, in the words Linux uses, and never a copy of that program (Astra #901 r17
-/// P1-1); a control character in the path is shown escaped.
+/// installer line, in the words Linux uses, and never a copy of that program (#901);
+/// a control character in the path is shown escaped.
 #[test]
 fn an_untrusted_program_is_replaced_from_the_installer() {
     assert_eq!(

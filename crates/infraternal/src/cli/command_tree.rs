@@ -583,7 +583,7 @@ mod tests {
 
     /// The step a Mac's start-over refusal prints (`sudo infraternal up <address> --system
     /// --start-over`) parses as written: system mode, which carries out the set aside, with
-    /// the flag on (#876, Astra #901 r14).
+    /// the flag on (#876, #901).
     #[cfg(target_os = "macos")]
     #[test]
     fn a_macs_printed_start_over_step_parses_as_system_mode() {

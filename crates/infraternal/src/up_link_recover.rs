@@ -302,7 +302,7 @@ fn in_both(agent: &Path, join: &Path) -> io::Error {
 /// that fails stops there and keeps the marker, and a rerun picks up where it stopped.
 ///
 /// An identity in an agent folder that no unfinished install records is judged before
-/// anything moves (Astra #901 r12 P2-5), with the key read where it is
+/// anything moves (#901), with the key read where it is
 /// ([`mac_identity_digest`]): this settle's own is [`Recovered::Orphaned`], anything else is
 /// [`ForeignAgentFolder`], and the key stays where it was in both cases.
 ///

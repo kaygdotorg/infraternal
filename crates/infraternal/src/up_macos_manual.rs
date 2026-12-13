@@ -33,8 +33,8 @@
 //!    ([`REINSTALL_COMMANDS`]),
 //!    with no sudo: it downloads a fresh copy, checks it, and runs `up` with it. Nothing of
 //!    the program found on disk is copied or run again: it belongs to the install `up` didn't
-//!    make (Astra #901 r17 P1-1; Linux prints `FRESH_COPY_COMMANDS` first instead, since its
-//!    installer only saves the copy).
+//!    make (#901; Linux prints `FRESH_COPY_COMMANDS` first instead, since its installer only
+//!    saves the copy).
 //!
 //! Every path is one shell word, quoted when it needs it: the Mac's install paths hold a space.
 //! The steps are printed joined by `&&`, so they stop at the first one that fails.
@@ -70,7 +70,7 @@ pub(in crate::up) enum Rerun {
     /// The same command again.
     Same,
     /// The same command with `--start-over`: a join settle's recovery whose agent folder the
-    /// commands move can only start over (Astra #901 r17 P2-9).
+    /// commands move can only start over (#901).
     StartOver,
 }
 
@@ -91,7 +91,7 @@ pub(in crate::up) struct Launchd<'a> {
 
 /// The commands that add this Mac again from a fresh, checked download, as the person, never
 /// with sudo, and always printed joined by `&&` ([`chained`]), so each runs only when the one
-/// before it worked (Astra #901 r18 P1-a, as on Linux's `FRESH_COPY_COMMANDS`):
+/// before it worked (#901, as on Linux's `FRESH_COPY_COMMANDS`):
 /// 1. a new folder only the person can open, under their home, with a name nobody chose
 ///    before (`mktemp -d`);
 /// 2. the documented installer, saved to a file there; `curl -f` fails on any error, where
@@ -226,7 +226,7 @@ pub(in crate::up) fn manual(
 
     // The program running `up` is about to move with an install `up` didn't make, so it is
     // no program to trust: the last step adds this Mac again from a fresh, checked download,
-    // and nothing of the refused install is copied or run again (Astra #901 r17 P1-1).
+    // and nothing of the refused install is copied or run again (#901).
     let moves_running = running.is_some_and(|running| {
         (paths.contains(&base) && running.starts_with(root.join(&base)))
             || (paths.iter().any(|path| path == COMMAND) && running == root.join(COMMAND))
@@ -277,7 +277,7 @@ fn untrusted_folder(path: &Path) -> String {
 
 /// The first `<base>-<n>`, `n` from 1, with nothing at it, so nothing kept earlier is in the
 /// way or replaced. The same rule as Linux's kept folder; this local copy goes once the shared
-/// one in `up` lands (JL1-UP, after Astra #901 r17).
+/// one in `up` lands (JL1-UP, #901).
 ///
 /// # Errors
 /// A path can't be inspected, or every number is taken.
@@ -297,8 +297,8 @@ fn next_kept(base: &Path) -> io::Result<PathBuf> {
 /// The refusal text with its steps, in the shape both systems print: the header naming
 /// `kept` and the rerun (`again`), then `before` (the unload line), then the kept
 /// folder made root-only, then one `mkdir -p` and `mv` per `(from, into)`, then `after`. This
-/// is a local copy of the renderer `up` is to share across systems (JL1-UP, after Astra #901
-/// r17), so the header and the rerun words stay the same on both.
+/// is a local copy of the renderer `up` is to share across systems (JL1-UP, #901),
+/// so the header and the rerun words stay the same on both.
 fn steps_text(
     kept: &Path,
     before: &[String],

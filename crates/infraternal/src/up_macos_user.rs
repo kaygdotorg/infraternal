@@ -1674,7 +1674,7 @@ impl Install {
 
     /// After a failed activation, before a join's undo moves its key and identity back out of
     /// the folders the agent reads: stop the `LaunchAgent` this run loaded and prove launchd
-    /// no longer has it (Astra #901 r10 P1-2, user mode). A failure after the bootstrap can
+    /// no longer has it (#901, user mode). A failure after the bootstrap can
     /// leave it running, and the undo must not move the identity or the key under it.
     /// Nothing to do when the agent was never loaded or the install committed.
     ///
@@ -2298,8 +2298,7 @@ mod rollback_tests {
         );
         assert!(super::joined_elsewhere(&paths, "https://a.example").is_none());
         // Dotted against undotted, both ways: the typed server and the stored enrollment are
-        // each read in the canonical form, so neither is taken for another server (Astra #901
-        // r14 P2-5).
+        // each read in the canonical form, so neither is taken for another server (#901).
         let dotted =
             crate::up::server_origin(&super::server_url("https://a.example.").unwrap()).unwrap();
         assert_eq!(dotted, "https://a.example");
@@ -2890,8 +2889,8 @@ mod uninstall_tests {
     }
 }
 
-/// `launchctl print`'s answer as the failed start's stop check reads it (#876, Astra #901 r10
-/// P1-2): only a printed job or launchd's own "could not find" is an answer.
+/// `launchctl print`'s answer as the failed start's stop check reads it (#876, #901):
+/// only a printed job or launchd's own "could not find" is an answer.
 #[cfg(test)]
 mod agent_status_tests {
     use super::agent_status_from;

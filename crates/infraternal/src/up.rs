@@ -153,7 +153,7 @@ const FOREIGN_AGENT_TEXT: &str = "This device's agent folder, /Library/Applicati
 /// real device.
 const MANUAL_STEPS_NEXT: &str = "To keep its keys and any Secrets and go on, run the commands printed above, then run this again.";
 /// What a printed system-mode `up` command adds so it reaches system mode: nothing on Linux,
-/// `--system` on a Mac, whose `up` runs in user mode by default (#876, Astra #901 r14).
+/// `--system` on a Mac, whose `up` runs in user mode by default (#876, #901).
 #[cfg(target_os = "linux")]
 const SYSTEM_MODE_FLAG: &str = "";
 /// [`SYSTEM_MODE_FLAG`] on a Mac.
@@ -497,7 +497,7 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
             "To join it again as a new device, run sudo infraternal up <address> --start-over.",
         ),
         // A system install's refusal on a Mac names `--system`: without it `up` runs in user
-        // mode, where this state does not exist (#876, Astra #901 r14).
+        // mode, where this state does not exist (#876, #901).
         #[cfg(target_os = "macos")]
         LinkRefusal::StartOver => (
             "This device couldn't finish joining.",
@@ -515,7 +515,7 @@ const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static st
             MANUAL_STEPS_NEXT,
         ),
         // Each launchd job up didn't write, or folder up can't prove, is named above, with
-        // why, and no command (D545, #876, Astra #901 r17 P1-2).
+        // why, and no command (D545, #876, #901).
         #[cfg(target_os = "macos")]
         LinkRefusal::UnknownAgentUnit => (
             "This device has infraternal files that infraternal up didn't make, or a folder it can't check, so up can't go on. Each is named above, with why.",
@@ -937,7 +937,7 @@ pub(crate) async fn run(
     let sudo = sudo_command(&machine, &executable, &origin, json_output)?;
     // `--start-over` skips the settle check, the refresh and the preflight below: the root
     // helper this run starts recovers, sets aside and runs the preflight itself, before it
-    // offers a link (Astra #901 r15 P1-3, P2-5). So nothing moves before the one sudo launch,
+    // offers a link (#901). So nothing moves before the one sudo launch,
     // and the program sudo starts is never one a set aside has moved. On a Mac this join's
     // own install folder would otherwise read as an install to refresh (#876).
     let helper_sets_aside = flags.start_over;
@@ -946,7 +946,7 @@ pub(crate) async fn run(
     check_server(&server).await?;
     // A join settle a crash or a failed undo left behind is reconciled first, as root, before
     // the re-join and the refresh below: a half install's receipt would read as an installed
-    // Mac (#876, Astra #901 r10 P1-1). Only `--rejoin --abort` skips it.
+    // Mac (#876, #901). Only `--rejoin --abort` skips it.
     #[cfg(target_os = "macos")]
     if settled_as_installed(
         &machine,
@@ -1230,13 +1230,13 @@ fn already_joined(origin: &str, json_output: bool) -> ExitCode {
 }
 
 /// Reconcile a join settle a crash or a failed undo left behind, before `up` looks at the
-/// install (#801 L1, #876, Astra #901 r10 P1-1). Nothing happens when no marker (or, on a
+/// install (#801 L1, #876, #901). Nothing happens when no marker (or, on a
 /// Mac, no install journal) can be there, for `--rejoin --abort`, and for `--start-over`,
-/// whose recovery and set aside the root helper the run starts does itself (Astra #901 r15
-/// P1-3). Otherwise recovery runs as root: here when `up` already is root, else through the
+/// whose recovery and set aside the root helper the run starts does itself (#901).
+/// Otherwise recovery runs as root: here when `up` already is root, else through the
 /// root helper's [`SETTLE_CHECK_REQUEST`]. Returns whether the install
 /// had committed, only its marker was left, and its enrollment names exactly this server
-/// (`link_flow::settle_check`, Astra #901 r12 P2-3), so the device had already joined it.
+/// (`link_flow::settle_check`, #901), so the device had already joined it.
 ///
 /// # Errors
 /// The recovery's [`Failure`], or the root helper's.
@@ -1252,8 +1252,7 @@ async fn settled_as_installed(
     let root = machine.root.as_path();
     #[cfg(target_os = "macos")]
     let root = Path::new("/");
-    // `--start-over` leaves this to the root helper the run starts (Astra #901 r15 P1-3,
-    // P2-5).
+    // `--start-over` leaves this to the root helper the run starts (#901).
     if flags.abort || flags.start_over || !link_flow::settle_marker_seen(root) {
         return Ok(false);
     }
@@ -1602,7 +1601,7 @@ fn install_handoff(
                     &mut install,
                     |install| {
                         // The file this helper runs, which `check_image` matched to `up`'s
-                        // start frame, from wherever it is now (#876, Astra #901 r15 P1-3).
+                        // start frame, from wherever it is now (#876, #901).
                         let image = own_image()?;
                         let source = macos::set_aside::held_path(image)?;
                         let metadata = image.metadata()?;

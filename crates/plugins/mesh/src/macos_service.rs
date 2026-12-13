@@ -878,7 +878,7 @@ fn render_plist(executable: &Path) -> io::Result<String> {
 /// and are the old-name migration's (#580), never this label's.
 ///
 /// A set aside of an install no journal records moves a property list only when it is
-/// byte-equal to one of these (#876, Astra #901 r15 on the Mac): then `up` wrote it, whichever
+/// byte-equal to one of these (#876, #901 on the Mac): then `up` wrote it, whichever
 /// build did. A change to the rendering adds a row here; the test
 /// `the_current_plist_is_the_last_written_form` fails until it does.
 const WRITTEN_PLISTS: &[(&str, &str)] = &[(
