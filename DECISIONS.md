@@ -8548,3 +8548,34 @@ access (#341 B19).
      - **Rejected:** folding it into the browser peer, which every tab
        loads (+6 to 7 KB gzip on the everyday path); a server-supplied
        digest instead of checking the checkpoint (it trusts the server).
+
+535. **Approval keys, vault creates, extension shipping and wording
+     (owner, 2026-12-13 evening, #931, #952, #953, #955, #930):** kayg
+     answered the open-questions batch.
+     - **The tab may sign vault creates (C5).** Asked whether a browser tab
+       may create vaults, kayg said "of course, full fledged client right?"
+       The tab already holds the account key that reads every vault, so this
+       adds no trust.
+     - **A Mac without a Secure Enclave keeps its approval key in the
+       Keychain** (D506 A3), not a plain file: "agreed".
+     - **File-held approval keys get an optional passphrase, off by
+       default:** "agreed".
+     - **Post-quantum signing on every approval key, the Secure Enclave
+       included:** "agreed".
+     - **Browser extension (#952, amends D519):**
+       - kayg creates the store listings.
+       - The Safari extension ships inside the Mac app ("ship the safari
+         extension along with the app").
+       - We also keep hosting the signed extension builds ourselves on
+         infraternal.com, beside the stores ("why not keep hosting it
+         ourselves as well?"). The server still serves none (D519).
+       - Nothing is published to the stores until the product is stable,
+         so the version scheme waits until then.
+     - **Wording (#955):** "You › Devices" becomes "Your sign-ins", and the
+       server's start error keeps the OS term "machine ID": "agreed on
+       both".
+     - **Relays (#930, D131):** marking a device as a relay must be one
+       step, "yes exactly as easy as that": `infraternal relay up` or the
+       "Run a relay here" switch sets the admin-signed Relay role. The plan
+       is written now, and the build comes after join links (L1).
+     - **Later:** the feedback plugin (#773) questions.
