@@ -5,7 +5,6 @@
 //! launchd's answer are given.
 
 use std::cell::Cell;
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 
 use super::*;
 use macos_service::Status;

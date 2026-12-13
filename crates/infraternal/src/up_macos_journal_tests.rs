@@ -1,7 +1,6 @@
 //! Tests for the Mac install journal: its format, a crash at every append, and the removal's
 //! refusals (#876, #801 L1). They need no root: the journal's owner is the test account.
 
-use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 
 use super::*;

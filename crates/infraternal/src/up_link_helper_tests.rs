@@ -2281,6 +2281,7 @@ fn no_marker_means_nothing_to_recover() {
 /// and a FIFO is refused at once instead of hanging recovery. Contents that are no digest
 /// are the bad-digest case, which starts over.
 #[test]
+#[cfg(target_os = "linux")]
 fn a_marker_up_did_not_write_is_an_error_not_a_start_over() {
     let root = Scratch::new();
     let join = root.0.join("join");

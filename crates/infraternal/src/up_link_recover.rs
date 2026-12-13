@@ -309,9 +309,9 @@ pub(crate) fn recover_mac(
         clear_pending_join(join, MarkerProof::Proven(file))?;
         return Ok(Recovered::Installed);
     }
-    let marked = read_marker(&marker)?;
+    let digest = read_marker(&marker)?;
     if install == InstallState::Unfinished
-        && let Some(settled) = marked
+        && let Some(settled) = digest
         && journal_offer != Some(settled)
     {
         return Err(io::Error::new(
@@ -325,7 +325,7 @@ pub(crate) fn recover_mac(
     let in_agent = present(&agent.join(IDENTITY_FOLDER))?;
     let in_join = present(&join.join(IDENTITY_FOLDER))?;
     if in_agent && !in_join && install != InstallState::Unfinished {
-        return match marked {
+        return match digest {
             Some(settled) if mac_identity_digest(agent, state)? == Some(settled) => {
                 Ok(Recovered::Orphaned)
             }
@@ -335,7 +335,7 @@ pub(crate) fn recover_mac(
             )),
         };
     }
-    let Some(settled) = marked else {
+    let Some(settled) = digest else {
         return Ok(Recovered::StartOver);
     };
     let data = match (in_agent, in_join) {
