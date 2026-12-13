@@ -869,9 +869,7 @@ pub(super) fn still_running(error: io::Error) -> io::Error {
 
 /// Whether `error` is [`Install::quiesce`]'s [`ServiceStillRunning`].
 pub(super) fn service_still_running(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .is_some_and(|inner| inner.is::<ServiceStillRunning>())
+    matches!(error.get_ref(), Some(inner) if inner.is::<ServiceStillRunning>())
 }
 
 /// launchd's answer for this build's system job.
@@ -1065,9 +1063,7 @@ impl std::error::Error for UnrecordedJob {}
 
 /// Whether `error` is [`settle_hold`]'s [`UnrecordedJob`].
 pub(super) fn unrecorded_job(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .is_some_and(|inner| inner.is::<UnrecordedJob>())
+    matches!(error.get_ref(), Some(inner) if inner.is::<UnrecordedJob>())
 }
 
 /// Whether launchd shows this build's system job stopped: not loaded, not running, no

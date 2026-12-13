@@ -314,7 +314,7 @@ pub(crate) fn to_hex(bytes: &[u8]) -> String {
 
 /// The bytes of lowercase hex `text`, or `None`.
 fn from_hex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0
+    if !text.len().is_multiple_of(2)
         || !text
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
