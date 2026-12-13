@@ -1550,6 +1550,63 @@ async fn sync_host_roster(actor: EmbeddedAgent, feed: crate::auth::RosterFeed) {
     sync_roster_steps(&feed, |input| roster_call(&actor, input)).await;
 }
 
+/// Offer every connected host the keeper's new head after each commit (#801 L1 d).
+///
+/// A host learns of a change only when the server offers it: at link time
+/// ([`sync_host_roster`]) and here. Without this, a host joined by link would stay refused
+/// by every already linked host's peer gate until that host linked again, because their
+/// verified rosters would still predate its `AddMachine`.
+///
+/// One worker per registry. Each round offers every connected host the head at once and
+/// waits for all of them, so a host never has two offers from this worker in flight; commits
+/// during a round wake one more round, which reads the newest head. A silent host costs at
+/// most [`ROSTER_SYNC_CALL`] per round. The worker ends at the first commit after the
+/// registry is gone.
+pub(crate) fn install_roster_push(hosts: &RemoteHosts) {
+    let Some(feed) = hosts.10.clone() else {
+        return;
+    };
+    let registry = Arc::downgrade(&hosts.0);
+    let changes = feed.changes();
+    tokio::spawn(push_roster_on_commit(feed, changes, move || {
+        let registry = registry.clone();
+        async move {
+            let registry = registry.upgrade()?;
+            let hosts = registry.lock().await;
+            Some(
+                hosts
+                    .values()
+                    .filter(|host| host.authority.permits())
+                    .map(|host| host.actor.clone())
+                    .collect(),
+            )
+        }
+    }));
+}
+
+/// The loop behind [`install_roster_push`], with the host list passed in so tests can stand
+/// in for the registry. `hosts` returns the actors to offer the head to, or `None` once the
+/// registry is gone.
+pub(crate) async fn push_roster_on_commit<H, Fut>(
+    feed: crate::auth::RosterFeed,
+    mut changes: tokio::sync::watch::Receiver<()>,
+    hosts: H,
+) where
+    H: Fn() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Option<Vec<EmbeddedAgent>>> + Send,
+{
+    while changes.changed().await.is_ok() {
+        let Some(actors) = hosts().await else {
+            return;
+        };
+        let mut round = tokio::task::JoinSet::new();
+        for actor in actors {
+            round.spawn(sync_host_roster(actor, feed.clone()));
+        }
+        while round.join_next().await.is_some() {}
+    }
+}
+
 /// One `roster.sync` call through `actor`, or `None` when the host did not answer in time.
 pub(crate) async fn roster_call(
     actor: &crate::embedded::WeakEmbeddedAgent,
@@ -1562,24 +1619,25 @@ pub(crate) async fn roster_call(
 }
 
 /// Keep the server host's own infraternal agent on the keeper's roster (U5 S3, #801, D436):
-/// sync when the server starts, the keeper is installed, or the embedded
-/// infraternal agent is replaced. No timer. Ends with the embedded actor.
+/// sync when the server starts, the keeper is installed, the keeper commits a change (#801
+/// L1 d), or the embedded infraternal agent is replaced. No timer. Ends with the embedded
+/// actor.
 #[cfg(target_os = "linux")]
 pub(crate) fn sync_embedded_roster(
     agent: &EmbeddedAgent,
     feed: crate::auth::RosterFeed,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
     let mut restarts = agent.restarts();
-    let mut installs = feed.installations();
+    let mut changes = feed.changes();
     let actor = agent.downgrade();
     async move {
         loop {
             sync_embedded_once(&actor, &feed).await;
-            let changed = tokio::select! {
+            let woke = tokio::select! {
                 result = restarts.changed() => result,
-                result = installs.changed() => result,
+                result = changes.changed() => result,
             };
-            if changed.is_err() {
+            if woke.is_err() {
                 return;
             }
         }

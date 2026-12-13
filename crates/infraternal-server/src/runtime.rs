@@ -564,6 +564,8 @@ async fn remote_router(
     enrollment_store.2 = hosts.5.clone();
     enrollment_store.set_auth(auth.clone());
     crate::remote_runtime::install_move_push(&auth, &hosts);
+    // Every connected host follows the keeper's commits, not only its head at link time.
+    crate::remote_runtime::install_roster_push(&hosts);
     // No provisioning batch survives a process restart. Consume its durable
     // retirement intent before any listener can admit the abandoned identity.
     enrollment_store

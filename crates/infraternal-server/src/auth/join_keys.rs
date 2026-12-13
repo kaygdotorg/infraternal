@@ -44,11 +44,78 @@ mod removals;
 /// with every host that fetches it.
 type CachedCheckpoint = (infraternal_roster::Pin, Arc<Vec<u8>>);
 
+/// The keeper behind its one lock, announcing every commit that moves its head (#801 L1 d).
+///
+/// Every host keeps a roster it verified itself, and only the server can tell it the chain
+/// moved: hosts never ask. So each change the keeper commits (a join-link approval, a
+/// removal, a rotation, a setup claim) must wake the followers that offer `roster.sync`
+/// to the hosts, or a host would keep refusing a peer the roster already lists until it
+/// linked again. Waking from the lock itself, instead of from each place that orders a
+/// change, means a new kind of change cannot forget to.
+pub(super) struct HeldKeeper {
+    /// The keeper itself. Rusqlite and its durable writes run off the async executor.
+    keeper: Mutex<Keeper>,
+    /// Woken when a guard is dropped on a head other than the one it was taken on. Set once,
+    /// when the keeper enters its [`KeeperSlot`]; before that there is no one to wake.
+    moved: OnceLock<Arc<tokio::sync::watch::Sender<()>>>,
+}
+
+impl HeldKeeper {
+    /// Take the keeper's lock. The `Err` carries nothing: every caller treats a poisoned
+    /// keeper as unavailable.
+    pub(super) fn lock(&self) -> std::result::Result<KeeperGuard<'_>, ()> {
+        let keeper = self.keeper.lock().map_err(|_| ())?;
+        let before = keeper.head();
+        Ok(KeeperGuard {
+            keeper,
+            before,
+            moved: self.moved.get(),
+        })
+    }
+}
+
+/// The keeper while its lock is held. Dropping it wakes the slot's followers when the head
+/// moved meanwhile. Comparing heads costs one copy of a 72-byte tuple; a read never wakes
+/// anyone.
+pub(super) struct KeeperGuard<'a> {
+    /// The lock itself.
+    keeper: std::sync::MutexGuard<'a, Keeper>,
+    /// The head when the lock was taken.
+    before: infraternal_roster::HeadTuple,
+    /// Whom to wake, once the keeper is in its slot.
+    moved: Option<&'a Arc<tokio::sync::watch::Sender<()>>>,
+}
+
+impl std::ops::Deref for KeeperGuard<'_> {
+    type Target = Keeper;
+    fn deref(&self) -> &Keeper {
+        &self.keeper
+    }
+}
+
+impl std::ops::DerefMut for KeeperGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Keeper {
+        &mut self.keeper
+    }
+}
+
+impl Drop for KeeperGuard<'_> {
+    fn drop(&mut self) {
+        // Woken while the lock is still held, so a follower that wakes reads this head or a
+        // later one, never the one before.
+        if let Some(moved) = self.moved
+            && self.keeper.head() != self.before
+        {
+            moved.send_replace(());
+        }
+    }
+}
+
 /// A single writer, opened only when this deployment has a provisioned roster keeper.
 #[derive(Clone)]
 pub(super) struct JoinKeys {
-    /// Rusqlite and the keeper's durable writes run off the async executor.
-    keeper: Arc<Mutex<Keeper>>,
+    /// The keeper and its commit announcement.
+    keeper: Arc<HeldKeeper>,
     /// Never start unbounded blocking work or queue it behind the API database writer.
     work: Arc<Semaphore>,
     /// The roster runtime must attach presence before ephemeral keys are enabled.
@@ -222,7 +289,10 @@ impl JoinKeys {
     /// Own the single keeper connection and bound the number of in-flight writer jobs.
     pub(super) fn new(keeper: Keeper) -> Self {
         Self {
-            keeper: Arc::new(Mutex::new(keeper)),
+            keeper: Arc::new(HeldKeeper {
+                keeper: Mutex::new(keeper),
+                moved: OnceLock::new(),
+            }),
             work: Arc::new(Semaphore::new(PENDING_KEEPER_REQUESTS)),
             presence: Arc::default(),
             checkpoints: Arc::default(),
@@ -238,7 +308,7 @@ impl JoinKeys {
     ) -> Result<(Option<Vec<u8>>, Vec<Vec<u8>>)> {
         let keeper = self.keeper.clone();
         tokio::task::spawn_blocking(move || {
-            let keeper = keeper.lock().map_err(|_| Error::RemoteUnavailable)?;
+            let keeper = keeper.lock().map_err(|()| Error::RemoteUnavailable)?;
             let genesis = match after {
                 None => Some(keeper.genesis().map_err(|_| Error::RemoteUnavailable)?),
                 Some(_) => None,
@@ -261,7 +331,7 @@ impl JoinKeys {
     ) -> Result<Receipt> {
         let keeper = self.keeper.clone();
         tokio::task::spawn_blocking(move || {
-            let mut keeper = keeper.lock().map_err(|_| Error::RemoteUnavailable)?;
+            let mut keeper = keeper.lock().map_err(|()| Error::RemoteUnavailable)?;
             if keeper
                 .view()
                 .admin(&admin)
@@ -403,7 +473,7 @@ impl JoinKeys {
         let checkpoints = Arc::clone(&self.checkpoints);
         let wanted = *pin;
         tokio::task::spawn_blocking(move || {
-            let keeper = keeper.lock().map_err(|_| Error::RemoteUnavailable)?;
+            let keeper = keeper.lock().map_err(|()| Error::RemoteUnavailable)?;
             let head = keeper.head();
             if head.deployment != wanted.deployment
                 || head.generation != wanted.generation
@@ -735,9 +805,9 @@ pub(crate) struct KeeperSlot {
     dir: OnceLock<PathBuf>,
     /// The open keeper.
     keys: OnceLock<JoinKeys>,
-    /// Wakes the embedded host's roster sync when a keeper is installed.
-    #[cfg(target_os = "linux")]
-    installed: tokio::sync::watch::Sender<()>,
+    /// Wakes the hosts' roster followers when a keeper is installed and after every commit
+    /// that moves its head ([`HeldKeeper`]). See [`RosterFeed::changes`].
+    moved: Arc<tokio::sync::watch::Sender<()>>,
     /// Newest rotation ordered by this process, used to fence peer configuration.
     #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
     rotation_generation: std::sync::atomic::AtomicU64,
@@ -757,22 +827,26 @@ impl KeeperSlot {
     /// Install the keeper the genesis ceremony just created. Returns `false` when one is
     /// already installed; the caller then must not have created a second.
     pub(super) fn install(&self, keys: JoinKeys) -> bool {
-        // `inspect` keeps one shape on every target: off Linux there is no roster sync to
-        // wake, and an early return followed by a bare `true` would read as a needless bool.
-        self.keys
-            .set(keys)
-            .inspect(|()| {
-                #[cfg(target_os = "linux")]
-                self.installed.send_replace(());
-            })
-            .is_ok()
+        let installed = self.adopt(keys);
+        if installed {
+            self.moved.send_replace(());
+        }
+        installed
+    }
+
+    /// Put `keys` in the slot, wired to wake this slot's followers on each commit. `false`
+    /// when the slot already holds a keeper; `keys` is then dropped unwired.
+    fn adopt(&self, keys: JoinKeys) -> bool {
+        // A keeper enters exactly one slot, so its announcement is still unset here.
+        let _ = keys.keeper.moved.set(Arc::clone(&self.moved));
+        self.keys.set(keys).is_ok()
     }
 
     /// A slot that names `directory` and holds its keeper when the folder already has one.
     pub(super) async fn opened(directory: PathBuf) -> Arc<Self> {
         let slot = Self::default();
         if let Some(keys) = JoinKeys::open(directory.clone()).await {
-            let _ = slot.keys.set(keys);
+            slot.adopt(keys);
         }
         let _ = slot.dir.set(directory);
         Arc::new(slot)
@@ -791,7 +865,7 @@ impl KeeperSlot {
     #[cfg(test)]
     pub(super) fn holding(keys: JoinKeys) -> Arc<Self> {
         let slot = Self::default();
-        let _ = slot.keys.set(keys);
+        slot.adopt(keys);
         Arc::new(slot)
     }
 }
@@ -809,10 +883,12 @@ pub(crate) struct RosterFeed {
 }
 
 impl RosterFeed {
-    /// Wake when genesis installs the keeper in this process.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn installations(&self) -> tokio::sync::watch::Receiver<()> {
-        self.slot.installed.subscribe()
+    /// Wake when the chain hosts should follow has moved: genesis installed the keeper in this
+    /// process, or the keeper committed a change (#801 L1 d). Many commits in a burst wake a
+    /// follower once; it then reads the newest head. A follower subscribes before its first
+    /// sync, so a commit during that sync still wakes it afterwards.
+    pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.slot.moved.subscribe()
     }
 
     /// The generation-zero pin and signed genesis for first admission over the local socket.
@@ -849,6 +925,22 @@ impl RosterFeed {
         .await
         .ok()
         .flatten()
+    }
+}
+
+#[cfg(test)]
+impl RosterFeed {
+    /// A feed over `slot` alone, with no `Auth` around it (tests).
+    pub(crate) fn over(slot: Arc<KeeperSlot>) -> Self {
+        Self { slot }
+    }
+}
+
+#[cfg(test)]
+impl JoinKeys {
+    /// Run `work` on the keeper under its lock, exactly as a commit path does (tests).
+    pub(super) fn with_keeper<T>(&self, work: impl FnOnce(&mut Keeper) -> T) -> T {
+        work(&mut self.keeper.lock().unwrap())
     }
 }
 
@@ -1299,7 +1391,7 @@ impl Auth {
         let deployment = key.pin.deployment;
         let secret = SetupSecret::from_bytes(key.into_secret());
         let (receipt, now) = tokio::task::spawn_blocking(move || {
-            let mut keeper = keeper.lock().map_err(|_| ClaimRefusal::Unavailable)?;
+            let mut keeper = keeper.lock().map_err(|()| ClaimRefusal::Unavailable)?;
             if keeper.head().deployment.0 != deployment {
                 return Err(ClaimRefusal::Denied);
             }
