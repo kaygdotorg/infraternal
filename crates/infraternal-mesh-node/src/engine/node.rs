@@ -294,6 +294,10 @@ impl RotationKey {
 /// The serialized worker mutates the tunnel; enrollment binding scopes restored config to one host.
 pub struct Node<H: NodeHost> {
     state: NodeState<H>,
+    /// The host's roster peer gate (#876, D531, U5 S3). When set, every configuration this node
+    /// restores, accepts or keeps holds only the peers the gate admits; see
+    /// [`crate::peer_gate`]. `None` keeps the coordinator's peers as sent.
+    peer_gate: Option<crate::peer_gate::PeerGate>,
     #[cfg(all(feature = "test-support", feature = "mesh-dns"))]
     dns_refresh_count: usize,
 }
@@ -349,6 +353,7 @@ impl<H: NodeHost> Default for Node<H> {
                 binding: None,
                 network_status: H::NetworkStatus::default(),
             },
+            peer_gate: None,
             #[cfg(all(feature = "test-support", feature = "mesh-dns"))]
             dns_refresh_count: 0,
         }
@@ -499,6 +504,7 @@ impl<H: NodeHost> Node<H> {
     pub fn from_test_state(state: NodeState<H>) -> Self {
         Self {
             state,
+            peer_gate: None,
             #[cfg(feature = "mesh-dns")]
             dns_refresh_count: 0,
         }
@@ -548,6 +554,21 @@ impl<H: NodeHost> Node<H> {
         Self::restore_with_open(state_directory, enrolment, H::open_tunnel)
     }
 
+    /// [`Self::restore`] for a host that checks its peers against its verified roster (#876,
+    /// D531). The saved configuration keeps only the peers `gate` admits before the tunnel comes
+    /// back, so a peer the roster no longer lists (or never listed, as on a host with no anchor)
+    /// is never re-installed from disk. Later chunks and [`Self::reconcile_roster_peers`] use the
+    /// same gate.
+    /// # Errors
+    /// The same as [`Self::restore`].
+    pub fn restore_with_peer_gate(
+        state_directory: &Path,
+        enrolment: Option<&Enrolment>,
+        gate: crate::peer_gate::PeerGate,
+    ) -> io::Result<Self> {
+        Self::restore_inner(state_directory, enrolment, H::open_tunnel, Some(gate))
+    }
+
     /// Restore using a tunnel owned by this particular platform provider.
     ///
     /// A Network Extension already owns its packet flow. Passing its opener
@@ -560,12 +581,23 @@ impl<H: NodeHost> Node<H> {
         enrolment: Option<&Enrolment>,
         open: impl FnOnce() -> io::Result<H::OpenTunnel>,
     ) -> io::Result<Self> {
+        Self::restore_inner(state_directory, enrolment, open, None)
+    }
+
+    /// The body of the restores above; `peer_gate`, when present, filters the saved
+    /// configuration before anything is installed and stays on the node.
+    fn restore_inner(
+        state_directory: &Path,
+        enrolment: Option<&Enrolment>,
+        open: impl FnOnce() -> io::Result<H::OpenTunnel>,
+        peer_gate: Option<crate::peer_gate::PeerGate>,
+    ) -> io::Result<Self> {
         H::prepare_restore(state_directory, enrolment)?;
         #[cfg(feature = "mesh-dns")]
         H::clear_dns()?;
         let path = H::public_state_path(state_directory);
         let store = H::Store::open(state_directory)?;
-        let (state, rotate) = match H::Store::load_public(&path)? {
+        let (mut state, rotate) = match H::Store::load_public(&path)? {
             Some(saved) => reconcile(saved, enrolment),
             None => (
                 SavedState {
@@ -575,6 +607,11 @@ impl<H: NodeHost> Node<H> {
                 false,
             ),
         };
+        // Only roster-listed peers come back from disk: a peer dropped here is never handed to
+        // the tunnel. Its old routes are still in the saved `routes`, which stay stale routes.
+        if let (Some(gate), Some(config)) = (&peer_gate, state.config.as_mut()) {
+            let _ = gate.filter_config(config);
+        }
         if rotate {
             tracing::warn!(
                 "Mesh state is not bound to this enrolment; discarding its peers and starting with a new WireGuard key"
@@ -606,6 +643,7 @@ impl<H: NodeHost> Node<H> {
                 store: Some(store),
                 ..Self::default().state
             },
+            peer_gate,
             #[cfg(all(feature = "test-support", feature = "mesh-dns"))]
             dns_refresh_count: 0,
         };
@@ -670,6 +708,66 @@ impl<H: NodeHost> Node<H> {
     #[must_use]
     pub fn config(&self) -> Option<&Config> {
         self.state.config.as_ref()
+    }
+
+    /// Check every peer of this node against `gate` from now on (#876, D531). Call it before
+    /// the first chunk; peers already installed are checked by the next
+    /// [`Self::reconcile_roster_peers`]. A node restored with
+    /// [`Self::restore_with_peer_gate`] already has its gate.
+    pub fn set_peer_gate(&mut self, gate: crate::peer_gate::PeerGate) {
+        self.peer_gate = Some(gate);
+    }
+
+    /// Remove the installed peers, and overlap keys, that the gate no longer admits: the host
+    /// published a new roster, began a re-join, or lost its roster after a server reset.
+    ///
+    /// Nothing changes when every peer is still admitted (one lookup per peer). An inactive node
+    /// only narrows its configuration in memory; a restore filters again anyway. On an active
+    /// node the narrowed configuration is saved and applied at the same revision. If that fails,
+    /// the node stops with no peers (fail closed) rather than keep a peer the roster dropped.
+    /// # Errors
+    /// The save or apply failure that stopped the node.
+    pub fn reconcile_roster_peers(&mut self) -> io::Result<()> {
+        let (Some(gate), Some(mut config)) = (&self.peer_gate, self.state.config.clone()) else {
+            return Ok(());
+        };
+        if !gate.filter_config(&mut config) {
+            return Ok(());
+        }
+        if !self.active() {
+            self.state.config = Some(config);
+            return Ok(());
+        }
+        let mut cleanup_routes = self.state.routes.clone();
+        cleanup_routes.extend(H::route_addresses(&config));
+        let applied = self
+            .persist(
+                true,
+                Some(&config),
+                cleanup_routes,
+                self.state.interface.clone(),
+            )
+            .and_then(|()| {
+                self.state
+                    .worker
+                    .as_ref()
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))
+                    .and_then(|worker| worker.apply(config.clone()))
+            });
+        let info = match applied {
+            Ok(info) => info,
+            Err(error) => return self.stop_after_retirement_failure(error, &config),
+        };
+        self.state.config = Some(config);
+        self.state.routes = info.routes;
+        self.state.interface = Some(info.interface);
+        self.state.port = info.port;
+        self.persist(
+            true,
+            self.state.config.as_ref(),
+            self.state.routes.clone(),
+            self.state.interface.clone(),
+        )
     }
 
     /// Return the persistent key's current public identity and the stable UDP listen port.
@@ -1411,9 +1509,15 @@ impl<H: NodeHost> Node<H> {
                 "Mac mesh configuration chunk refused"
             );
         }
-        let Some(config) = result? else {
+        let Some(mut config) = result? else {
             return Ok(false);
         };
+        // The plugin already filtered each chunk; the complete revision is checked once more so
+        // a peer staged before a roster change (or merged from the accepted base) cannot slip
+        // in. One lookup per peer per accepted revision, never per packet.
+        if let Some(gate) = &self.peer_gate {
+            let _ = gate.filter_config(&mut config);
+        }
         let validation = (|| {
             validate_config(&config, identity.public_key)?;
             // A complete snapshot may replay its revision only with identical contents. Authority
