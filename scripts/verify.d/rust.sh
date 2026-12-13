@@ -1176,6 +1176,8 @@ rust_lane_scripts_checks() {
 # unit suite and the TypeScript gate both run `bun install` in apps/tracer.
 rust_lane_scripts_web() {
     rust_run_gate "tracer unit suite" ts_verify_units
+    # Proves the unit suite's catch-all run of unrowed tracer tests can go red and refuses cargo files (#959).
+    rust_run_gate "tracer unrowed-test self-check" ts_verify_unrowed_selfcheck
     rust_run_gate "browser extension tests" extension_verify_units
     # Shared UI, protocol and tracer checks, the production web build and its Settings specs (ts.sh).
     rust_run_gate "TypeScript gate" ts_verify_fast
