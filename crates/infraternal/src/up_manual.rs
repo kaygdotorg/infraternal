@@ -40,8 +40,9 @@
 //! 4. One `sudo mkdir -p <kept>/<parent> && sudo mv <path> <kept>/<parent>/` per path: every
 //!    file keeps its place under `<kept>`, so no two can collide (the unit and its link share
 //!    a name). `up`'s own `/usr/local/bin/infraternal` link moves too when the `bin` it points
-//!    into moves, so no command is left pointing at nothing (Astra r17 P2-5). One file
-//!    reached by two paths (`/lib` and `/usr/lib` on a merged `/usr`) moves once (P2-6).
+//!    into moves, so no command is left pointing at nothing (Astra r17 P2-5). One entry
+//!    reached by two paths (`/lib` and `/usr/lib` on a merged `/usr`) moves once (P2-6);
+//!    two hard links are two entries and each moves (Astra r18 P2-b).
 //! 5. `sudo systemctl daemon-reload` when a service file or drop-in moved, or the service
 //!    manager still has the agent's unit loaded from a file that is gone (a person stopped
 //!    after the moves; Astra r17 P2-7).
@@ -258,12 +259,22 @@ pub(super) fn foreign_paths(
             .unwrap_or(paths.len());
         paths.insert(at, local.to_owned());
     }
-    // One file reached by two paths moves once: the first path, in the order above.
+    // One entry reached by two paths moves once: the first path, in the order above. Two
+    // paths name one entry when their folders are one folder (after links) and the names
+    // match, as `/lib` and `/usr/lib` do on a merged `/usr`. Never by the entry's own inode:
+    // a hard link is a second name in its folder, which needs its own command, or it stays
+    // behind and the next run refuses again (Astra r18 P2-b).
     let mut seen = BTreeSet::new();
     let mut unique = Vec::new();
     for relative in paths {
-        let identity =
-            existing(&root.join(&relative))?.map(|metadata| (metadata.dev(), metadata.ino()));
+        let path = root.join(&relative);
+        let identity = match (existing(&path)?, path.parent(), path.file_name()) {
+            (Some(_), Some(parent), Some(name)) => {
+                let folder = fs::metadata(parent)?;
+                Some((folder.dev(), folder.ino(), name.to_owned()))
+            }
+            _ => None,
+        };
         if identity.is_none_or(|identity| seen.insert(identity)) {
             unique.push(relative);
         }
@@ -1035,6 +1046,58 @@ mod tests {
                 "usr/lib/systemd/system/infraternal-agent.service.d".to_owned()
             ])
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Astra r18 P2-b: a unit whose enablement entry is a hard link to it (two names, one
+    /// inode) gets a command for each name, beside a merged `/usr` whose `/lib` path is the
+    /// same folder as `/usr/lib` and moves once. Followed as printed, the commands leave
+    /// nothing to name, so the next run goes on.
+    #[test]
+    fn a_hard_linked_unit_and_its_enablement_both_move() {
+        let root = scratch();
+        folders(&root, "etc/systemd/system/multi-user.target.wants");
+        folders(&root, "usr/lib/systemd/system/infraternal-agent.service.d");
+        folders(&root, "var/lib");
+        std::os::unix::fs::symlink("usr/lib", root.join("lib")).unwrap();
+        let [unit, wants] = super::SERVICE_FILES;
+        fs::write(root.join(unit), "[Service]\nExecStart=/bin/true\n").unwrap();
+        fs::hard_link(root.join(unit), root.join(wants)).unwrap();
+        let none = super::journal::Snapshot::default();
+        assert_eq!(
+            super::foreign_paths(&root, owner(), &none).unwrap(),
+            Found::Move(
+                [
+                    unit,
+                    wants,
+                    "usr/lib/systemd/system/infraternal-agent.service.d"
+                ]
+                .map(str::to_owned)
+                .to_vec()
+            )
+        );
+        let text = super::steps_text(&root, owner(), &none, Rerun::Same, None, QUIET)
+            .unwrap()
+            .unwrap();
+        let (_, commands) = text.split_once('\n').unwrap();
+        let status = std::process::Command::new("sh")
+            .args([
+                "-c",
+                &commands
+                    .replace("sudo systemctl ", "true ")
+                    .replace("sudo ", ""),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "{text}");
+        assert_eq!(
+            super::foreign_paths(&root, owner(), &none).unwrap(),
+            Found::Move(Vec::new()),
+            "{text}"
+        );
+        let kept = root.join("var/lib/infraternal-kept-1");
+        assert!(kept.join(unit).is_file(), "{text}");
+        assert!(kept.join(wants).is_file(), "{text}");
         fs::remove_dir_all(&root).unwrap();
     }
 
