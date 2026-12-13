@@ -671,7 +671,14 @@ async fn a_service_left_running_after_a_failed_start_keeps_every_key_in_place() 
     );
     assert_eq!(quiesced, 1);
     assert!(marked(&join), "the marker went while the service may run");
-    assert!(host_roster::holds_anchor(&settle.join).unwrap());
+    // The pin moved with the identity into the agent's folder, where it stays.
+    assert!(
+        host_roster::holds_anchor(&IdentityHome {
+            data: agent.clone(),
+            installation: settle.installation(),
+        })
+        .unwrap()
+    );
     assert!(!join.join(IDENTITY_FOLDER).exists());
     assert_eq!(
         std::fs::read(
