@@ -473,3 +473,22 @@ fn a_source_swapped_between_the_lookup_and_the_copy_is_refused() {
     assert!(error.to_string().contains("changed"), "{error}");
     assert!(set_aside::held_path(&held).is_err());
 }
+
+/// The way out a Mac prints when it won't run the program it was started from is the
+/// installer line, in the words Linux uses, and never a copy of that program (Astra #901 r17
+/// P1-1); a control character in the path is shown escaped.
+#[test]
+fn an_untrusted_program_is_replaced_from_the_installer() {
+    assert_eq!(
+        super::super::fresh_copy_step(),
+        format!(
+            "Get a fresh copy, which the installer checks:\n  {}\nThen it runs up for you.",
+            super::manual::REINSTALL
+        )
+    );
+    assert!(!super::super::fresh_copy_step().contains("cp "));
+    assert_eq!(
+        super::super::shown_path(std::path::Path::new("/a\nb/infraternal")),
+        r"/a\nb/infraternal"
+    );
+}

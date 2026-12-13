@@ -2604,17 +2604,30 @@ fn printed_steps(failure: Failure, server: &str) -> Option<String> {
     }
 }
 
-/// [`copy_home_step`] on a Mac (#876): the whole folder `executable` came in is copied,
-/// because a signed Mac build needs its companions beside it (`macos::desktop_artifacts`).
-/// The copy is the person's, in a folder only they and root can change. The path is quoted as
-/// one shell word.
+/// [`fresh_copy_step`] on a Mac (#876, #901): the installer line
+/// (`macos::manual::REINSTALL`), which downloads a fresh copy, checks its signature and
+/// notarization and runs `up` for this Mac's system mode itself. Nothing of the refused
+/// program is copied or named in a command. The words are the ones Linux prints.
 #[cfg(target_os = "macos")]
-fn copy_home_step(executable: &Path) -> String {
-    let folder = executable.parent().unwrap_or_else(|| Path::new("/"));
+fn fresh_copy_step() -> String {
     format!(
-        "Copy its folder into your home folder and run it from there:\n  cp -R '{}' ~/infraternal\nThen run ~/infraternal/infraternal with the same options.",
-        folder.display().to_string().replace('\'', r"'\''")
+        "Get a fresh copy, which the installer checks:\n  {}\nThen it runs up for you.",
+        macos::manual::REINSTALL
     )
+}
+
+/// `path` as `up` may print it beside a refusal: any control character escaped, so a path
+/// from disk can't start a new line or move the cursor (`install::inspect::shown` on Linux;
+/// a Mac escapes with `str::escape_debug`, since that module is built on Linux only).
+fn shown_path(path: &Path) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        install::inspect::shown(&path.to_string_lossy()).into_owned()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        path.to_string_lossy().escape_debug().to_string()
+    }
 }
 
 /// Refuse to ask sudo to run `executable` as root unless only root or `person` (the account
@@ -2643,7 +2656,7 @@ fn trusted_image(machine: &Machine, executable: &Path, person: u32) -> Result<()
     let refuse = || {
         eprintln!(
             "infraternal up: {} can be changed by an account other than root or yours, so up won't ask for administrator access to run it. {}",
-            install::inspect::shown(&executable.to_string_lossy()),
+            shown_path(executable),
             fresh_copy_step()
         );
         Failure::Refused(JoinRefusalReason::LocalExecutable)
