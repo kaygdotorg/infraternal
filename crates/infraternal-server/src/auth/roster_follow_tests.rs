@@ -208,12 +208,14 @@ async fn the_server_host_is_offered_each_commit() {
 
 /// A connected host is offered the new head after every commit and when it links again, and
 /// its follower ends once the server forgets the host. Before slice d a linked host saw the
-/// chain only when it linked.
+/// chain only when it linked. The host is a roster member from the start: a host the roster
+/// does not list is offered nothing.
 #[tokio::test]
 async fn a_connected_host_is_offered_each_commit_and_each_relink() {
     let (deployment, keeper) = Deployment::new(43);
     let slot = KeeperSlot::holding(JoinKeys::new(keeper));
     let feed = RosterFeed::over(Arc::clone(&slot));
+    deployment.join_host(slot.get().unwrap(), 7, [0x22; 32]);
     let mut host = StandIn::new(current);
     let (entry, relinked) = tokio::sync::watch::channel(uuid::Uuid::nil());
     let follower = tokio::spawn(crate::remote_runtime::follow_host_roster(
@@ -222,12 +224,12 @@ async fn a_connected_host_is_offered_each_commit_and_each_relink() {
         InstallationId([7; 16]),
         relinked,
     ));
-    assert_eq!(host.next("the head when it links").await, "sync:0");
+    assert_eq!(host.next("the head when it links").await, "sync:1");
 
-    deployment.join_host(slot.get().unwrap(), 7, [0x22; 32]);
-    assert_eq!(host.next("the head after a join").await, "sync:1");
+    deployment.join_host(slot.get().unwrap(), 8, [0x33; 32]);
+    assert_eq!(host.next("the head after a join").await, "sync:2");
     entry.send_replace(uuid::Uuid::new_v4());
-    assert_eq!(host.next("the head after it linked again").await, "sync:1");
+    assert_eq!(host.next("the head after it linked again").await, "sync:2");
 
     drop(entry);
     tokio::time::timeout(WAIT, follower)
@@ -270,6 +272,15 @@ fn timed_host(
     }
 }
 
+/// The generation of the next head offered on `seen`, or a failure after [`WAIT`]. On the
+/// paused clock an offer that never comes fails the test instead of hanging it.
+async fn offered(seen: &mut tokio::sync::mpsc::UnboundedReceiver<u64>) -> u64 {
+    tokio::time::timeout(WAIT, seen.recv())
+        .await
+        .expect("the host was never offered a head")
+        .unwrap()
+}
+
 /// A host that answers every call just before the per-call timeout and never moves forward
 /// gets two calls, not 513, and delays no other host: a second host is offered each commit at
 /// once while the first one stalls (Astra P1 on slice d r1).
@@ -278,7 +289,10 @@ async fn a_stalling_host_delays_only_itself() {
     let (deployment, keeper) = Deployment::new(44);
     let slot = KeeperSlot::holding(JoinKeys::new(keeper));
     let feed = RosterFeed::over(Arc::clone(&slot));
+    // Both hosts are members before their followers start: a host the roster does not list is
+    // offered nothing, and waiting for its offer would never end.
     deployment.join_host(slot.get().unwrap(), 7, [0x22; 32]);
+    deployment.join_host(slot.get().unwrap(), 8, [0x33; 32]);
     let just_under = Duration::from_millis(9_900);
 
     let stalled_calls = Arc::new(Mutex::new(0));
@@ -317,14 +331,14 @@ async fn a_stalling_host_delays_only_itself() {
             .await;
         }
     });
-    assert_eq!(stalled_seen.recv().await, Some(1));
-    assert_eq!(good_seen.recv().await, Some(1));
+    assert_eq!(offered(&mut stalled_seen).await, 2);
+    assert_eq!(offered(&mut good_seen).await, 2);
 
     // The stalling host is still inside its first call; the other host is offered the next
     // commit right away.
     let started = tokio::time::Instant::now();
-    deployment.join_host(slot.get().unwrap(), 8, [0x33; 32]);
-    assert_eq!(good_seen.recv().await, Some(2));
+    deployment.join_host(slot.get().unwrap(), 9, [0x44; 32]);
+    assert_eq!(offered(&mut good_seen).await, 3);
     assert!(
         started.elapsed() < just_under,
         "a stalling host delayed another"
