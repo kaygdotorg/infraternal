@@ -275,7 +275,7 @@ pub(super) fn helper(machine: &Machine, origin: &str, input: &mut dyn Read) -> R
                 return Err(tell(&mut output, Failure::Unreachable));
             }
             let holder = match pipe::fresh_holder_locked(
-                Path::new(JOIN_DATA),
+                &rooted(&machine.root, JOIN_DATA),
                 name,
                 start_over,
                 &lock,
