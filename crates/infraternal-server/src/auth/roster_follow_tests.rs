@@ -722,3 +722,22 @@ async fn an_offline_host_removed_while_away_gets_every_commit_up_to_its_removal(
         "the host back from offline was not offered every commit up to its own removal"
     );
 }
+
+/// A removed host's removal is looked up once, not on every commit: a later commit, a second
+/// lookup and the host's next round all read the kept head instead of walking the keeper's
+/// changes again under its lock (Astra r2).
+#[tokio::test]
+async fn a_removal_is_looked_up_once() {
+    let (deployment, keeper) = Deployment::new(53);
+    let slot = KeeperSlot::holding(JoinKeys::new(keeper));
+    let feed = RosterFeed::over(Arc::clone(&slot));
+    deployment.join_host(slot.get().unwrap(), 9, [0x99; 32]);
+    deployment.remove_host(slot.get().unwrap(), 9);
+    let removed = InstallationId([9; 16]);
+    let first = feed.head_for_host(removed).await.unwrap();
+    assert_eq!(first.generation, 2);
+    deployment.join_host(slot.get().unwrap(), 7, [0x22; 32]);
+    assert_eq!(feed.head_for_host(removed).await, Some(first));
+    assert_eq!(feed.head_for_host(removed).await, Some(first));
+    assert_eq!(slot.removal_walks(), 1, "the removal was looked up again");
+}

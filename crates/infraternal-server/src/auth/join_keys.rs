@@ -814,6 +814,13 @@ pub(crate) struct KeeperSlot {
     /// same host at once (see [`RosterFeed::host_turn`]). Entries whose turn nobody holds or
     /// waits for are dropped on the next lookup.
     turns: Mutex<HashMap<InstallationId, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    /// The head each removed host's own removal produced, once found ([`Self::removal_head`]).
+    /// A removal never changes and the keeper is set once, so an entry never goes stale; it
+    /// holds one entry per removed host that was offered the chain since the server started.
+    removals: Mutex<HashMap<InstallationId, infraternal_roster::HeadTuple>>,
+    /// How many times the keeper's changes were walked to find a removal (tests).
+    #[cfg(test)]
+    removal_walks: std::sync::atomic::AtomicUsize,
 }
 
 impl KeeperSlot {
@@ -843,6 +850,37 @@ impl KeeperSlot {
         // A keeper enters exactly one slot, so its announcement is still unset here.
         let _ = keys.keeper.moved.set(Arc::clone(&self.moved));
         self.keys.set(keys).is_ok()
+    }
+
+    /// The head `host`'s own removal produced, from [`Self::removals`] or, the first time, by
+    /// walking `keeper`'s changes from the newest down ([`removal_head`]) under the keeper lock
+    /// the caller holds. Only a found head is kept. A walk that finds nothing is rare (the
+    /// removal is no longer stored, or a read failed), and a failed read should be retried.
+    fn removal_head(
+        &self,
+        keeper: &Keeper,
+        host: InstallationId,
+    ) -> Option<infraternal_roster::HeadTuple> {
+        let mut removals = self
+            .removals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(head) = removals.get(&host) {
+            return Some(*head);
+        }
+        #[cfg(test)]
+        self.removal_walks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let head = removal_head(keeper, host)?;
+        removals.insert(host, head);
+        Some(head)
+    }
+
+    /// How many times a removal was looked up by walking the keeper's changes (tests).
+    #[cfg(test)]
+    pub(super) fn removal_walks(&self) -> usize {
+        self.removal_walks
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// A slot that names `directory` and holds its keeper when the folder already has one.
@@ -928,14 +966,14 @@ impl RosterFeed {
     /// reads, followed by a join, would be offered a head past its removal and could fetch the
     /// new machine's keys and addresses.
     pub(crate) async fn standing(&self, host: InstallationId) -> Option<Standing> {
-        let keeper = self.slot.get()?.keeper.clone();
+        let slot = Arc::clone(&self.slot);
         tokio::task::spawn_blocking(move || {
-            let keeper = keeper.lock().ok()?;
+            let keeper = slot.get()?.keeper.lock().ok()?;
             let view = keeper.view();
             Some(if view.machine(&host).is_some() {
                 Standing::Member(keeper.head())
             } else if view.is_retired(&host) {
-                Standing::Removed(removal_head(&keeper, host))
+                Standing::Removed(slot.removal_head(&keeper, host))
             } else {
                 Standing::Unlisted
             })
