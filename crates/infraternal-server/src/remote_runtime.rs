@@ -151,12 +151,11 @@ async fn deliver_login_cleanup(
                         let installation = infraternal_roster::InstallationId(host.into_bytes());
                         let _turn = feed.host_turn(installation).await;
                         let weak = actor.downgrade();
-                        // A host far behind that is still taking changes goes on until it holds
-                        // its removal; the 300 s bound around the whole cleanup still holds.
-                        while sync_host_roster(feed, installation, |input| roster_call(&weak, input))
-                            .await
-                            .cut_while_moving
-                        {}
+                        // A host far behind that is still taking changes, or only busy, goes on
+                        // until it holds its removal; the 300 s bound around the whole cleanup
+                        // still holds.
+                        let mut call = |input| roster_call(&weak, input);
+                        catch_up_host(feed, installation, false, &mut call).await;
                     }
                     match crate::remote_removal::ask_uninstall(&actor, host).await {
                         // Its report of the kernel objects it leaves is kept
@@ -1557,9 +1556,10 @@ mod cleanup_fairness_tests {
     }
 }
 
-/// How long a host has to answer one `roster.sync` call. A host that does not answer (an
-/// older build, or a stalled link) is left alone until the next commit or until it links
-/// again.
+/// How long a host has to answer one `roster.sync` call. A host that does not answer in time
+/// may still be working on the call, so it is tried again after this long, up to
+/// [`ROSTER_BUSY_WAITS`] times without progress; after that (an older build, or a stalled
+/// link) it is left alone until the next commit or until it links again.
 const ROSTER_SYNC_CALL: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Most `roster.sync` calls for one link: the keeper's retained history (512 changes) plus
@@ -1573,7 +1573,20 @@ const ROSTER_SYNC_STEPS: usize = 513;
 /// with a full 512 changes to verify needs a few seconds, so a minute leaves room for a slow
 /// device and still ends a stalling one. Hosts never wait for each other (each has its own
 /// follower), so this bounds only how long a stalling host delays itself.
+///
+/// A call starts only while a whole [`ROSTER_SYNC_CALL`] still fits before this bound, so the
+/// bound never cuts a call the host is still working on.
 const ROSTER_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Most waits in a row, with no progress between them, for a host still working on a call the
+/// server stopped waiting for (#801 L1 d).
+///
+/// The infraternal agent verifies one roster call at a time and refuses any other call while
+/// it works, so a host slower than [`ROSTER_SYNC_CALL`] refuses the next call as busy. Each
+/// wait is one [`ROSTER_SYNC_CALL`]; three cover a host up to four times slower than the call
+/// bound, and the count starts over each time the host moves forward. A host that is still
+/// busy after that is left alone until the next commit or link, as a stalled host is.
+const ROSTER_BUSY_WAITS: u32 = 3;
 
 /// Follow one connected host: offer it the keeper's head when it links, after every commit,
 /// and after it links again, until the server forgets the host (#801 L1 d).
@@ -1621,18 +1634,11 @@ pub(crate) async fn follow_roster<F, Fut>(
 {
     let mut changes = feed.changes();
     loop {
-        {
-            let _turn = feed.host_turn(host).await;
-            // Checked each round: the round a removal wakes offers that removal, and every
-            // later round offers the same head again, never one past it.
-            let exchange = sync_host_roster(feed, host, &mut call).await;
-            // A host still taking changes when its exchange was cut goes on at once, after
-            // its turn is released: a revocation must not wait for the next commit. Each
-            // continuation needs the host to have moved, and the chain is finite.
-            if exchange.cut_while_moving {
-                continue;
-            }
-        }
+        // The host's turn is taken for each exchange and released between them, so a mesh
+        // catch-up for the same host can run in between. Standing is checked each exchange:
+        // the round a removal wakes offers that removal, and every later round offers the same
+        // head again, never one past it.
+        catch_up_host(feed, host, true, &mut call).await;
         let woke = tokio::select! {
             result = changes.changed() => result.is_ok(),
             result = relinked.changed() => result.is_ok(),
@@ -1643,15 +1649,102 @@ pub(crate) async fn follow_roster<F, Fut>(
     }
 }
 
-/// One `roster.sync` call through `actor`, or `None` when the host did not answer in time.
+/// One `roster.sync` call through `actor`, or `None` when the host refused it (busy with an
+/// earlier call, or an error) or the link is gone.
+///
+/// No time bound here: [`sync_roster_position`] bounds each call by [`ROSTER_SYNC_CALL`], and
+/// tells a call it stopped waiting for apart from a refusal. A second bound of the same length
+/// here would race it and make a slow host look like a refusing one.
 pub(crate) async fn roster_call(
     actor: &crate::embedded::WeakEmbeddedAgent,
     input: Vec<u8>,
 ) -> Option<Vec<u8>> {
-    tokio::time::timeout(ROSTER_SYNC_CALL, actor.call("roster.sync", input))
-        .await
-        .ok()?
-        .ok()
+    actor.call("roster.sync", input).await.ok()
+}
+
+/// Catch `host` up through as many exchanges as it needs, while it keeps moving forward or
+/// is only busy (#801 L1 d). [`CatchUp`] decides after each exchange.
+///
+/// `per_exchange_turn`: take the host's turn ([`crate::auth::RosterFeed::host_turn`]) for each
+/// exchange and release it between them and during a wait (the follower), or `false` when the
+/// caller already holds it (the cleanup link).
+pub(crate) async fn catch_up_host<F, Fut>(
+    feed: &crate::auth::RosterFeed,
+    host: infraternal_roster::InstallationId,
+    per_exchange_turn: bool,
+    call: &mut F,
+) where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = Option<Vec<u8>>>,
+{
+    let mut catch_up = CatchUp::default();
+    loop {
+        let exchange = {
+            let _turn = if per_exchange_turn {
+                Some(feed.host_turn(host).await)
+            } else {
+                None
+            };
+            sync_host_roster(feed, host, &mut *call).await
+        };
+        match catch_up.next(&exchange) {
+            Resume::Done => return,
+            Resume::Now => {}
+            Resume::After(wait) => {
+                // sleep: the host is still working on a call the server stopped waiting for
+                // and refuses another until it is done (one roster slot); try again after it.
+                tokio::time::sleep(wait).await;
+            }
+        }
+    }
+}
+
+/// What to do after one exchange with a host ([`CatchUp::next`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Resume {
+    /// The host is current, stalled, or gave up: wait for the next commit or link.
+    Done,
+    /// The exchange was cut while the host was still taking changes: go on at once, so a
+    /// revocation committed last does not wait for some later commit.
+    Now,
+    /// The host may still be busy with a call the server stopped waiting for: try again after
+    /// this long instead of taking its busy refusal for a stall.
+    After(std::time::Duration),
+}
+
+/// The state one catch-up keeps across its exchanges with one host (#801 L1 d).
+#[derive(Debug, Default)]
+pub(crate) struct CatchUp {
+    /// The newest change the host asked for in any exchange so far: it moved forward when an
+    /// exchange asks past it.
+    asked: Option<u64>,
+    /// Waits for a busy host since it last moved forward ([`ROSTER_BUSY_WAITS`]).
+    waits: u32,
+}
+
+impl CatchUp {
+    /// Decide what follows `exchange`.
+    ///
+    /// A call the server stopped waiting for ([`Exchange::cancelled`]) leaves the host working
+    /// on it, and the infraternal agent refuses any other call until it is done. So a cancelled
+    /// call, and a refusal right after a wait for one, mean "busy": wait one
+    /// [`ROSTER_SYNC_CALL`] and try again. Before, the busy refusal read as a stall and the host
+    /// waited for the next commit, which may never come, with a revocation unread.
+    pub(crate) fn next(&mut self, exchange: &Exchange) -> Resume {
+        if exchange.asked > self.asked {
+            self.asked = exchange.asked;
+            self.waits = 0;
+        }
+        if exchange.cut_while_moving {
+            return Resume::Now;
+        }
+        let busy = exchange.cancelled || (exchange.refused && self.waits > 0);
+        if busy && self.waits < ROSTER_BUSY_WAITS {
+            self.waits += 1;
+            return Resume::After(ROSTER_SYNC_CALL);
+        }
+        Resume::Done
+    }
 }
 
 /// Keep the server host's own infraternal agent on the keeper's roster (U5 S3, #801, D436):
@@ -1817,15 +1910,26 @@ pub(crate) struct Exchange {
     /// still taking changes. The follower then runs another exchange at once instead of
     /// waiting for the next commit ([`follow_roster`]).
     pub(crate) cut_while_moving: bool,
+    /// The newest change the host asked for (its `after`), if it asked for any.
+    pub(crate) asked: Option<u64>,
+    /// The last call ran past [`ROSTER_SYNC_CALL`] and the server stopped waiting for it. The
+    /// host may still be working on it ([`CatchUp::next`]).
+    pub(crate) cancelled: bool,
+    /// The host refused the last call (busy with an earlier one, or an error), or the link is
+    /// gone.
+    pub(crate) refused: bool,
 }
 
 /// Offer one target head and return how the exchange ended. A rotation preflight may
 /// request one proposal when the host reaches that same verified head.
 ///
 /// The exchange ends after [`ROSTER_SYNC_STEPS`] calls, after [`ROSTER_CATCH_UP`] in all
-/// (every host call and keeper read inside it), or as soon as the host stops moving forward
-/// (it asks for a change at or below one it already asked for). Callers hold the host's turn
-/// ([`crate::auth::RosterFeed::host_turn`]).
+/// (every host call and keeper read inside it), at a call that runs past [`ROSTER_SYNC_CALL`]
+/// or is refused, or as soon as the host stops moving forward (it asks for a change at or
+/// below one it already asked for). A call starts only while a whole [`ROSTER_SYNC_CALL`]
+/// still fits in [`ROSTER_CATCH_UP`], so the exchange bound never drops a call the host is
+/// still working on: that left the host busy, its next call refused, and the refusal read as a
+/// stall. Callers hold the host's turn ([`crate::auth::RosterFeed::host_turn`]).
 pub(crate) async fn sync_roster_position<F, Fut>(
     feed: &crate::auth::RosterFeed,
     head: infraternal_roster::HeadTuple,
@@ -1845,14 +1949,15 @@ where
     let mut calls = 0;
     // Set once the host took a change in this exchange: it asked for one past an earlier ask.
     let mut moving = false;
-    let ended = |calls, cut_while_moving| Exchange {
+    let ended = |calls, cut_while_moving, asked| Exchange {
         calls,
-        reply: None,
         cut_while_moving,
+        asked,
+        ..Exchange::default()
     };
     loop {
-        if calls == ROSTER_SYNC_STEPS {
-            return ended(calls, moving);
+        if calls == ROSTER_SYNC_STEPS || tokio::time::Instant::now() + ROSTER_SYNC_CALL > deadline {
+            return ended(calls, moving, last_after);
         }
         let mut input = serde_json::json!({
             "head": head,
@@ -1865,11 +1970,20 @@ where
             break;
         };
         calls += 1;
-        let reply = match tokio::time::timeout_at(deadline, call(input)).await {
+        let reply = match tokio::time::timeout(ROSTER_SYNC_CALL, call(input)).await {
             Ok(Some(reply)) => reply,
-            // The host did not answer this call in time: it is stalled, not slow.
-            Ok(None) => break,
-            Err(_) => return ended(calls, moving),
+            Ok(None) => {
+                return Exchange {
+                    refused: true,
+                    ..ended(calls, false, last_after)
+                };
+            }
+            Err(_) => {
+                return Exchange {
+                    cancelled: true,
+                    ..ended(calls, false, last_after)
+                };
+            }
         };
         let Ok(reply) = serde_json::from_slice::<serde_json::Value>(&reply) else {
             break;
@@ -1878,7 +1992,8 @@ where
             return Exchange {
                 calls,
                 reply: Some(reply),
-                cut_while_moving: false,
+                asked: last_after,
+                ..Exchange::default()
             };
         };
         // Each change the host takes moves it forward. A host that asks for the same change
@@ -1896,13 +2011,13 @@ where
         last_after = Some(after);
         change = match tokio::time::timeout_at(deadline, feed.change_after(after)).await {
             Ok(change) => change,
-            Err(_) => return ended(calls, moving),
+            Err(_) => return ended(calls, moving, last_after),
         };
         if change.is_none() {
             break;
         }
     }
-    ended(calls, false)
+    ended(calls, false, last_after)
 }
 
 /// Tell connected infraternal agents where the server lives after a move starts or ends (D478,

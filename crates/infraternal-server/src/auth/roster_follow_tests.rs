@@ -921,3 +921,170 @@ async fn a_slow_host_still_moving_is_caught_up_without_another_commit() {
     );
     follower.abort();
 }
+
+/// A stand-in host that, like the infraternal agent, works on one roster call at a time: it
+/// takes a fixed time to verify each change, goes on with it when the server stops waiting, and
+/// refuses every call that arrives meanwhile ([`busy_host`]).
+#[derive(Debug, Default)]
+struct BusyHost {
+    /// The generation the host holds, not counting the change it is working on.
+    at: u64,
+    /// The change it is verifying and when it is done with it.
+    working: Option<(u64, tokio::time::Instant)>,
+    /// Calls it refused because it was working.
+    refused: u64,
+    /// Answers the server stopped waiting for.
+    dropped: u64,
+}
+
+impl BusyHost {
+    /// A host at generation `at`, shared with the [`busy_host`] call that stands in for it.
+    fn at(at: u64) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            at,
+            ..Self::default()
+        }))
+    }
+
+    /// Take in the change it was working on, if it is done with it by `now`.
+    fn finish_due(&mut self, now: tokio::time::Instant) {
+        if let Some((generation, done)) = self.working
+            && now >= done
+        {
+            self.at = generation;
+            self.working = None;
+        }
+    }
+}
+
+/// Counts an answer the server stopped waiting for in [`BusyHost::dropped`] when dropped
+/// before it was given.
+struct Pending(Option<Arc<Mutex<BusyHost>>>);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some(host) = self.0.take() {
+            host.lock().unwrap().dropped += 1;
+        }
+    }
+}
+
+/// What a [`BusyHost`] at `at` answers when the head it was offered is generation `head`:
+/// nothing more to ask for once it holds the head, else the change after `at`.
+fn busy_reply(at: u64, head: u64) -> Vec<u8> {
+    let reply = if at >= head {
+        serde_json::json!({})
+    } else {
+        serde_json::json!({ "after": at })
+    };
+    serde_json::to_vec(&reply).unwrap()
+}
+
+/// The `roster.sync` call of `host`, offered heads at generation `head`: each change takes it
+/// `slow` to verify, on the paused clock.
+fn busy_host(
+    slow: Duration,
+    head: u64,
+    host: Arc<Mutex<BusyHost>>,
+) -> impl FnMut(Vec<u8>) -> Answer {
+    move |input| {
+        let input: Value = serde_json::from_slice(&input).unwrap();
+        let change = input["change"].as_str().map(|change| {
+            let bytes = STANDARD.decode(change).unwrap();
+            infraternal_roster::Delta::from_bytes(&bytes)
+                .unwrap()
+                .header
+                .generation
+        });
+        let now = tokio::time::Instant::now();
+        let mut state = host.lock().unwrap();
+        state.finish_due(now);
+        if state.working.is_some() {
+            state.refused += 1;
+            return Box::pin(std::future::ready(None));
+        }
+        match change {
+            Some(generation) if generation == state.at + 1 => {
+                let done = now + slow;
+                state.working = Some((generation, done));
+                let host = Arc::clone(&host);
+                Box::pin(async move {
+                    let mut pending = Pending(Some(Arc::clone(&host)));
+                    // Verifying the change takes the host `slow`.
+                    // sleep: the host's verify time, on the paused test clock (no real wait).
+                    tokio::time::sleep_until(done).await;
+                    pending.0 = None;
+                    let mut state = host.lock().unwrap();
+                    state.finish_due(tokio::time::Instant::now());
+                    Some(busy_reply(state.at, head))
+                })
+            }
+            _ => Box::pin(std::future::ready(Some(busy_reply(state.at, head)))),
+        }
+    }
+}
+
+/// A keeper whose head is generation 8, with host 9 joined at generation 1, six more hosts
+/// joined after it and the first of them removed last (the revocation), and a follower for
+/// host 9 whose `roster.sync` is a [`BusyHost`] at generation 1 that takes `verify_time` per
+/// change, in a deployment whose ID is `id_byte` repeated.
+/// Returns the host's state after ten minutes on the paused clock, with no commit or relink
+/// after the follower starts.
+async fn follow_a_busy_host(id_byte: u8, verify_time: Duration) -> BusyHost {
+    let (deployment, keeper) = Deployment::new(id_byte);
+    let slot = KeeperSlot::holding(JoinKeys::new(keeper));
+    let feed = RosterFeed::over(Arc::clone(&slot));
+    deployment.join_host(slot.get().unwrap(), 9, [0x99; 32]);
+    for id in 0..6 {
+        deployment.join_host(slot.get().unwrap(), 10 + id, [20 + id; 32]);
+    }
+    deployment.remove_host(slot.get().unwrap(), 10);
+    let host = BusyHost::at(1);
+    let (_entry, relinked) = tokio::sync::watch::channel(uuid::Uuid::nil());
+    let follower = tokio::spawn({
+        let host = Arc::clone(&host);
+        async move {
+            crate::remote_runtime::follow_roster(
+                &feed,
+                InstallationId([9; 16]),
+                relinked,
+                busy_host(verify_time, 8, host),
+            )
+            .await;
+        }
+    });
+    // Ten minutes is long past what the host needs to reach the head.
+    // sleep: on the paused clock, until the catch-up is over (no real wait).
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    follower.abort();
+    let mut state = host.lock().unwrap();
+    state.finish_due(tokio::time::Instant::now());
+    std::mem::take(&mut *state)
+}
+
+/// A call starts only while a whole per-call timeout still fits before the minute bound, so
+/// the bound never drops a call the host is still working on. A host taking 9.9 s per change
+/// and seven changes behind passes the minute mid-catch-up: before, the call started at 59.4 s
+/// was dropped at 60 s, the host was still busy with it, and the next call was refused.
+#[tokio::test(start_paused = true)]
+async fn a_call_starts_only_when_it_fits_before_the_catch_up_bound() {
+    let host = follow_a_busy_host(58, Duration::from_millis(9_900)).await;
+    assert_eq!(host.at, 8, "the host was left behind");
+    assert_eq!(
+        host.dropped, 0,
+        "the catch-up bound dropped a call the host was still working on"
+    );
+    assert_eq!(host.refused, 0, "a call reached a host still busy");
+}
+
+/// A host slower than the per-call timeout is still busy when the server stops waiting, and
+/// refuses the next call. It still reaches the head, the revocation committed last included,
+/// with no new commit: the follower waits for it and tries again instead of taking the busy
+/// refusal for a stall and waiting for a commit that may never come.
+#[tokio::test(start_paused = true)]
+async fn a_host_busy_after_its_call_is_dropped_still_gets_the_revocation() {
+    let host = follow_a_busy_host(59, Duration::from_secs(25)).await;
+    assert_eq!(host.at, 8, "a busy host was left without the head");
+    assert!(host.dropped > 0, "no call outlasted the per-call timeout");
+    assert!(host.refused > 0, "the host was never asked while busy");
+}
