@@ -582,3 +582,115 @@ fn a_failed_download_stops_the_installer_commands() {
     assert!(run().success());
     assert!(Root::has(&ran), "the installer didn't run after a download");
 }
+
+/// The way out for `--start-over` on a Mac that already has an install (#876, #801 L1), as
+/// the orch set it on #876: the installer saved to a new folder and checked to be non-empty,
+/// then the uninstall, then the installer with the join link's address and `--root`; the
+/// text says calmly that the last line can be run again. The address is one shell word, an
+/// IPv6 one quoted, and the next step points at the printed list.
+#[test]
+fn an_installed_macs_start_over_prints_save_check_uninstall_then_join() {
+    let installed = crate::up::Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver);
+    let text = crate::up::printed_steps(installed, "https://infra.example.org/").unwrap();
+    let (words, list) = text.split_once('\n').unwrap();
+    assert_eq!(
+        words,
+        "These commands save the installer in a new folder only you can open, uninstall this install, then run the installer, which checks the download and joins this Mac as a new device. They stop at the first one that fails. If only the last one fails, nothing is lost: run that line again in the same terminal."
+    );
+    assert_eq!(
+        list,
+        [
+            r#"  fresh=$(mktemp -d "$HOME/infraternal.XXXXXX") &&"#,
+            r#"  curl -fsSL https://infraternal.com/install.sh -o "$fresh/install.sh" &&"#,
+            r#"  test -s "$fresh/install.sh" &&"#,
+            "  sudo infraternal uninstall --system &&",
+            r#"  sh "$fresh/install.sh" --join https://infra.example.org --root"#,
+        ]
+        .join("\n")
+    );
+    assert!(
+        crate::up::printed_steps(installed, "https://[2001:db8::1]:8443")
+            .unwrap()
+            .ends_with(r#"sh "$fresh/install.sh" --join 'https://[2001:db8::1]:8443' --root"#)
+    );
+    assert_eq!(
+        crate::up::named_next(installed, "https://infra.example.org").as_deref(),
+        Some("To join it again as a new device, run the commands printed above.")
+    );
+    assert_eq!(
+        crate::up::printed_steps(installed, "https://under_score.example"),
+        None
+    );
+}
+
+/// The installed Mac's way out run as printed, with stand-ins first on `PATH` (#876): an
+/// empty download stops it before the uninstall, a failed uninstall stops it before the
+/// installer, and when both work the installer gets `--join <address> --root`. Running the
+/// last line again in the same shell finds the installer still there.
+#[test]
+fn an_installed_macs_start_over_stops_before_the_uninstall_on_an_empty_download() {
+    let root = Root::installed();
+    let tools = root.path("tools");
+    std::fs::create_dir(&tools).unwrap();
+    let log = root.path("home/log");
+    let fake = |name: &str, body: &str| {
+        let path = tools.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    fake("sh", &format!(r#"echo "installer $*" >> {}"#, quoted(&log)));
+    let path = format!("{}:/usr/bin:/bin", tools.display());
+    let installed = crate::up::Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver);
+    let text = crate::up::printed_steps(installed, "https://infra.example.org").unwrap();
+    let list = text.split_once('\n').unwrap().1;
+    let run = |extra: &str| {
+        let _ = std::fs::remove_file(&log);
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("{list}{extra}")])
+            .env("HOME", root.path("home"))
+            .env("PATH", &path)
+            .status()
+            .unwrap();
+        (
+            status.success(),
+            std::fs::read_to_string(&log).unwrap_or_default(),
+        )
+    };
+    let uninstall = format!(r#"echo "sudo $*" >> {}"#, quoted(&log));
+
+    // `curl ... -o <file>`: the last argument is where the download goes.
+    fake("curl", r#"for last; do :; done; : > "$last""#);
+    fake("sudo", &uninstall);
+    assert_eq!(run(""), (false, String::new()));
+
+    fake("curl", r#"for last; do :; done; echo installer > "$last""#);
+    fake("sudo", &format!("{uninstall}; exit 1"));
+    assert_eq!(
+        run(""),
+        (false, "sudo infraternal uninstall --system\n".to_owned())
+    );
+
+    fake("sudo", &uninstall);
+    let saved_run = format!("installer {}/infraternal.", root.path("home").display());
+    let (ran, said) = run("");
+    assert!(ran);
+    let lines: Vec<_> = said.lines().collect();
+    assert_eq!(lines[0], "sudo infraternal uninstall --system");
+    assert!(lines[1].starts_with(&saved_run), "{said}");
+    assert!(
+        lines[1].ends_with("/install.sh --join https://infra.example.org --root"),
+        "{said}"
+    );
+    assert_eq!(lines.len(), 2);
+
+    // The last line again, in the same shell: the installer is still where it was saved.
+    let join_line = list.lines().last().unwrap().trim();
+    let (ran, said) = run(&format!(" ; {join_line}"));
+    assert!(ran);
+    assert_eq!(
+        said.lines()
+            .filter(|line| line.starts_with("installer "))
+            .count(),
+        2
+    );
+}

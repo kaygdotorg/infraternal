@@ -2535,7 +2535,6 @@ fn fresh_copy_step() -> String {
 }
 
 /// The next step after [`installed_start_over_steps`] printed the way out above the result.
-#[cfg(target_os = "linux")]
 const INSTALLED_STEPS_NEXT: &str =
     "To join it again as a new device, run the commands printed above.";
 
@@ -2594,7 +2593,6 @@ pub(in crate::up) fn installed_preflight_steps() -> String {
 /// [`installed_start_over_steps`] when an installed device asked to start over and the
 /// server's address can stand in a command ([`command_address`]). `None` for every other
 /// failure, and the result's next step says what to do instead.
-#[cfg(target_os = "linux")]
 fn printed_steps(failure: Failure, server: &str) -> Option<String> {
     match failure {
         Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver) => {
@@ -2602,6 +2600,34 @@ fn printed_steps(failure: Failure, server: &str) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// [`installed_start_over_steps`] on a Mac (#876, #801 L1): one list a person pastes whole,
+/// which saves the installer in a new folder only they can open and checks it isn't empty,
+/// uninstalls this install, then runs the installer with the join link's address
+/// (`--join <address> --root`). The installer checks the download's signature and
+/// notarization and runs `up` for this Mac's system mode itself. `address` is the server as
+/// [`command_address`] prints it, one shell word.
+///
+/// The Mac's installer saves no copy of the program to run before the uninstall (its
+/// `--output` is Linux-only), so the download is checked only when its last command runs,
+/// after the uninstall. That order is accepted for this release (the orch on #876; D544 keeps
+/// a Mac's link joins out of it): the uninstall touches nothing the installer needs, so when
+/// the last command fails, running it again recovers, and the text says so. The `infraternal`
+/// on `PATH` is still this install's when the uninstall runs, and nothing after it names it.
+#[cfg(target_os = "macos")]
+fn installed_start_over_steps(address: &str) -> String {
+    let commands = [
+        macos::manual::REINSTALL_COMMANDS[0].to_owned(),
+        macos::manual::REINSTALL_COMMANDS[1].to_owned(),
+        r#"test -s "$fresh/install.sh""#.to_owned(),
+        "sudo infraternal uninstall --system".to_owned(),
+        format!(r#"sh "$fresh/install.sh" --join {address} --root"#),
+    ];
+    format!(
+        "These commands save the installer in a new folder only you can open, uninstall this install, then run the installer, which checks the download and joins this Mac as a new device. They stop at the first one that fails. If only the last one fails, nothing is lost: run that line again in the same terminal.\n{}",
+        macos::manual::chained(&commands)
+    )
 }
 
 /// [`fresh_copy_step`] on a Mac (#876, #901): the installer
@@ -3098,7 +3124,6 @@ fn fail_for(json_output: bool, failure: Failure, server: Option<&str>) -> ExitCo
     let next = server
         .and_then(|server| named_next(failure, server))
         .unwrap_or_else(|| next.to_owned());
-    #[cfg(target_os = "linux")]
     if let Some(steps) = server.and_then(|server| printed_steps(failure, server)) {
         eprintln!("infraternal up: {steps}");
     }
@@ -3145,7 +3170,6 @@ fn named_next(failure: Failure, server: &str) -> Option<String> {
             "To join it again as a new device, run sudo infraternal up {}{SYSTEM_MODE_FLAG} --start-over.",
             command_address(server)?
         )),
-        #[cfg(target_os = "linux")]
         Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver) => {
             printed_steps(failure, server).map(|_| INSTALLED_STEPS_NEXT.to_owned())
         }
