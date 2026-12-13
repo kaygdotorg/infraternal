@@ -652,7 +652,8 @@ async fn an_expired_request_ends_without_asking() {
 }
 
 /// After it signed, the host keeps listening past the request's lifetime for ten minutes, so
-/// a commit that shows up late still pins; one that shows up later than that does not.
+/// a commit that shows up late still pins; one that shows up later than that does not, and
+/// the end says the commit is unknown, never that the link merely expired.
 #[tokio::test]
 async fn the_host_listens_ten_minutes_after_signing() {
     // A one-minute lifetime on a clock that moves 30 seconds a read: the signature lands at
@@ -669,8 +670,27 @@ async fn the_host_listens_ten_minutes_after_signing() {
     let (outcome, _) = too_late
         .wait_until(Duration::from_secs(60), Duration::from_secs(30))
         .await;
-    assert!(matches!(outcome, Err(LinkEnd::Expired)), "{outcome:?}");
+    assert!(
+        matches!(outcome, Err(LinkEnd::CommitUnknown)),
+        "{outcome:?}"
+    );
     assert_eq!(too_late.signatures.get(), 1);
+}
+
+/// The server ends the request after this host signed (here the keeper refused the change as
+/// stale and no new answer came): the keeper may still have committed, so the end is
+/// "commit unknown", not "ended" (Astra r6 P2-6).
+#[tokio::test]
+async fn a_server_end_after_a_signature_is_commit_unknown() {
+    let mut run = Run::new(Deployment::new(), vec![Answer::Propose]);
+    run.fixture.move_head_once = true;
+    let (outcome, notes) = run.wait().await;
+    assert!(
+        matches!(outcome, Err(LinkEnd::CommitUnknown)),
+        "{outcome:?}"
+    );
+    assert_eq!(run.signatures.get(), 1);
+    assert_eq!(notes, vec![Note::Signed(LinkSubjectReply::Stale)]);
 }
 
 /// Notes are plain words and carry no tag, pin or signature.

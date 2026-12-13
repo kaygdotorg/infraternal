@@ -184,12 +184,13 @@ pub(crate) enum Failure {
         allow(dead_code, reason = "only a Linux device joins by link (#801 L1)")
     )]
     Link(crate::up_link::LinkRefusal),
-    /// The join link's request ended without a join: it expired, or nobody approved it.
+    /// The join link's request ended without a join, and how: it expired, the server ended
+    /// it, or this device signed and no commit arrived (Astra r6 P2-6).
     #[cfg_attr(
         not(target_os = "linux"),
         allow(dead_code, reason = "only a Linux device joins by link (#801 L1)")
     )]
-    LinkEnded,
+    LinkEnded(crate::up_link::LinkEndKind),
 }
 
 impl Failure {
@@ -207,7 +208,7 @@ impl Failure {
             | Self::UntrustedTool
             | Self::InstallConflict
             | Self::Link(_)
-            | Self::LinkEnded => CommandState::Refused,
+            | Self::LinkEnded(_) => CommandState::Refused,
             Self::Unreachable | Self::Certificate => CommandState::Unknown,
             Self::Partial
             | Self::Throttled
@@ -232,7 +233,7 @@ impl Failure {
             | Self::InstallConflict
             | Self::HostFirewall
             | Self::Link(_)
-            | Self::LinkEnded => Exit::NotAllowed,
+            | Self::LinkEnded(_) => Exit::NotAllowed,
             Self::Unsupported
             | Self::NotInfraternal
             | Self::SudoUnavailable
@@ -286,7 +287,7 @@ impl Failure {
                 "infraternal up installs a systemd system service, and systemctl is not installed in a system directory."
             }
             Self::Link(refusal) => link_refusal_text(refusal).0,
-            Self::LinkEnded => "The join link ended before this device joined.",
+            Self::LinkEnded(kind) => link_end_text(kind).0,
         }
     }
 
@@ -365,10 +366,7 @@ impl Failure {
                 "Run infraternal up on a host that uses systemd.",
             ),
             Self::Link(refusal) => link_refusal_text(refusal),
-            Self::LinkEnded => (
-                self.message(),
-                "Run infraternal up again for a new link, and approve it within ten minutes.",
-            ),
+            Self::LinkEnded(kind) => link_end_text(kind),
         }
     }
 
@@ -389,6 +387,23 @@ impl Failure {
             7 => Some(Self::HostFirewall),
             _ => None,
         }
+    }
+}
+
+/// How a join link ended without a join, and what to do next, in the words a person reads
+/// (D469: "device"). After a signature the approval may have gone through, so the person
+/// checks Devices before approving again (Astra r6 P2-6).
+const fn link_end_text(kind: crate::up_link::LinkEndKind) -> (&'static str, &'static str) {
+    use crate::up_link::LinkEndKind;
+    match kind {
+        LinkEndKind::Expired | LinkEndKind::Ended => (
+            "The join link ended before this device joined.",
+            "Run infraternal up again for a new link, and approve it within ten minutes.",
+        ),
+        LinkEndKind::CommitUnknown => (
+            "This device's approval may already have gone through.",
+            "Check Devices on the server before you approve it again.",
+        ),
     }
 }
 
@@ -2325,6 +2340,32 @@ mod tests {
         approval_qr, encode_handoff, install_system_service, invoke_sudo, machine_key_short,
         map_remote_failure, named_failure, read_handoff, sudo_command, trusted_program,
     };
+
+    /// Every way a join link ends is a refusal with the same D303 exit, and only the end
+    /// after a signature tells the person to check Devices instead of asking for a new link
+    /// (Astra r6 P2-6). The words say "device", never "host" (D469).
+    #[test]
+    fn a_link_that_ended_after_a_signature_is_told_apart() {
+        use crate::up_link::LinkEndKind;
+        let kinds = [
+            LinkEndKind::Expired,
+            LinkEndKind::Ended,
+            LinkEndKind::CommitUnknown,
+        ];
+        for kind in kinds {
+            let failure = Failure::LinkEnded(kind);
+            assert_eq!(failure.exit(), super::Exit::NotAllowed, "{kind:?}");
+            let (cause, next) = failure.text();
+            assert_eq!(failure.message(), cause);
+            assert!(!format!("{cause} {next}").contains("host"), "{kind:?}");
+        }
+        let (_, unknown) = Failure::LinkEnded(LinkEndKind::CommitUnknown).text();
+        assert!(unknown.contains("Devices"), "{unknown}");
+        for kind in [LinkEndKind::Expired, LinkEndKind::Ended] {
+            let (_, next) = Failure::LinkEnded(kind).text();
+            assert!(next.contains("new link"), "{kind:?}: {next}");
+        }
+    }
 
     /// Only a ready infraternal server's health answer lets `up` go on (#802).
     #[test]

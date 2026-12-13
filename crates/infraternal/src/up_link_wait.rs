@@ -21,7 +21,8 @@
 //! Every refusal is shown as a plain "still waiting" note and the wait goes on (§7 step 4:
 //! "ignores that proposal, and keeps waiting"). The wait ends when the server says so, or when
 //! the request's lifetime is over and ten minutes have passed since the last signature (step
-//! 6.2, `host_roster::link::LISTEN_AFTER_SIGNATURE`).
+//! 6.2, `host_roster::link::LISTEN_AFTER_SIGNATURE`). An end after a signature is
+//! [`LinkEnd::CommitUnknown`], because the keeper may have committed the change anyway.
 //!
 //! No note, error or log line here carries `s`, the link, a tag or a signature.
 
@@ -99,12 +100,21 @@ pub(crate) trait KeyHolder {
 }
 
 /// How the wait for a join answer ended without a join.
+///
+/// Once this host has sent a possession proof, [`wait_for_join`] reports every end as
+/// [`LinkEnd::CommitUnknown`]: neither the listen window closing nor the server ending the
+/// request proves that the keeper did not commit the change (Astra r6 P2-6).
 #[derive(Debug)]
 pub(crate) enum LinkEnd {
-    /// The server ended the request: it expired, was refused, or the roster kept changing.
+    /// The server ended the request before this host signed anything: it expired, was
+    /// refused, or the roster kept changing.
     Ended,
-    /// The request's lifetime is over and nothing signed in the last ten minutes.
+    /// The request's lifetime is over and this host never signed.
     Expired,
+    /// This host signed a possession proof, and the request ended without a commit it could
+    /// verify: the server ended it, or the ten minutes of listening after the last signature
+    /// ran out. The device may already be in the roster.
+    CommitUnknown,
     /// The key holder can no longer answer.
     Holder(std::io::Error),
 }
@@ -141,20 +151,46 @@ impl std::fmt::Display for Note {
 /// refusal and every signature.
 ///
 /// # Errors
-/// [`LinkEnd`] when the request ends without a join.
+/// [`LinkEnd`] when the request ends without a join; after a signature, any end but a broken
+/// key holder is [`LinkEnd::CommitUnknown`].
 pub(crate) async fn wait_for_join<S: LinkServer, H: KeyHolder>(
     tags: &LinkTags,
     server: &mut S,
     holder: &mut H,
     deadline: Instant,
     now: impl Fn() -> Instant,
+    note: impl FnMut(Note),
+) -> Result<H::Joined, LinkEnd> {
+    let mut last_signed: Option<Instant> = None;
+    let joined = listen(tags, server, holder, deadline, now, note, &mut last_signed).await;
+    joined.map_err(|end| after_signature(end, last_signed.is_some()))
+}
+
+/// `end` as the person must read it: once a possession proof went out, a server end or an
+/// expiry is [`LinkEnd::CommitUnknown`]. A broken key holder stays what it is.
+fn after_signature(end: LinkEnd, signed: bool) -> LinkEnd {
+    match end {
+        LinkEnd::Ended | LinkEnd::Expired if signed => LinkEnd::CommitUnknown,
+        end => end,
+    }
+}
+
+/// The wait loop of [`wait_for_join`]. It records the time of each signature in
+/// `last_signed`, which both keeps it listening (§7 step 6.2) and tells the caller that a
+/// signature went out.
+async fn listen<S: LinkServer, H: KeyHolder>(
+    tags: &LinkTags,
+    server: &mut S,
+    holder: &mut H,
+    deadline: Instant,
+    now: impl Fn() -> Instant,
     mut note: impl FnMut(Note),
+    last_signed: &mut Option<Instant>,
 ) -> Result<H::Joined, LinkEnd> {
     let mut after = 0;
-    let mut last_signed: Option<Instant> = None;
     loop {
         let at = now();
-        if !still_listening(at < deadline, last_signed, at) {
+        if !still_listening(at < deadline, *last_signed, at) {
             return Err(LinkEnd::Expired);
         }
         let answer = match server.wait(after).await {
@@ -187,7 +223,7 @@ pub(crate) async fn wait_for_join<S: LinkServer, H: KeyHolder>(
                 .await;
                 match signed {
                     Ok(signature) => {
-                        last_signed = Some(now());
+                        *last_signed = Some(now());
                         match server.subject(seq, &B64.encode(&signature.0[..])).await {
                             Ok(reply) => note(Note::Signed(reply)),
                             Err(WireFailure::Gone) => return Err(LinkEnd::Ended),

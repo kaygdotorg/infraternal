@@ -541,7 +541,7 @@ impl Link {
     /// `s`. Each refusal is a "still waiting" line on stderr.
     ///
     /// # Errors
-    /// [`Failure::LinkEnded`] when the request ends without a join, or [`Failure::Partial`]
+    /// [`Failure::LinkEnded`] with how the request ended without a join, or [`Failure::Partial`]
     /// when the helper can no longer answer.
     pub(super) async fn wait(
         &mut self,
@@ -561,13 +561,16 @@ impl Link {
         )
         .await;
         drop(tags);
-        joined.map_err(|end| match end {
-            crate::up_link_wait::LinkEnd::Ended | crate::up_link_wait::LinkEnd::Expired => {
-                Failure::LinkEnded
-            }
-            crate::up_link_wait::LinkEnd::Holder(error) => {
-                eprintln!("infraternal up: the join key holder stopped: {error}");
-                Failure::Partial
+        joined.map_err(|end| {
+            use crate::{up_link::LinkEndKind, up_link_wait::LinkEnd};
+            match end {
+                LinkEnd::Ended => Failure::LinkEnded(LinkEndKind::Ended),
+                LinkEnd::Expired => Failure::LinkEnded(LinkEndKind::Expired),
+                LinkEnd::CommitUnknown => Failure::LinkEnded(LinkEndKind::CommitUnknown),
+                LinkEnd::Holder(error) => {
+                    eprintln!("infraternal up: the join key holder stopped: {error}");
+                    Failure::Partial
+                }
             }
         })
     }

@@ -28,6 +28,34 @@ use std::io::{self, Write};
 use infraternal_roster::join_link;
 use zeroize::Zeroizing;
 
+/// The three ways a join link ends without a join, as `up` reports them (Astra r6 P2-6): the
+/// wait's `up_link_wait::LinkEnd` without the broken key holder, which is no link end. It
+/// carries no error, so it is `Copy` and fits in `up`'s failure kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkEndKind {
+    /// Nothing was signed before the request's lifetime ran out: a new link is needed.
+    Expired,
+    /// This device signed, and no commit it could verify arrived: it may already be added.
+    CommitUnknown,
+    /// The server ended the request before anything was signed.
+    Ended,
+}
+
+impl LinkEndKind {
+    /// The stable machine-readable name, for command output data (`data.link`).
+    #[allow(
+        dead_code,
+        reason = "the command output's `data.link` reads it from #801 G2 (JU5) on"
+    )]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Expired => "expired",
+            Self::CommitUnknown => "commit_unknown",
+            Self::Ended => "ended",
+        }
+    }
+}
+
 /// Why `up` refuses link mode, checked in this order before `s` is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LinkRefusal {

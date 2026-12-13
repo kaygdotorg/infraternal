@@ -42,6 +42,15 @@ fn the_link_for_the_configured_server_matches_the_contract_vector() {
     }
 }
 
+/// The machine-readable names of a link's end are stable: scripts read them from the command
+/// output's `data.link` (Astra r6 P2-6).
+#[test]
+fn link_end_names_are_stable() {
+    assert_eq!(LinkEndKind::Expired.as_str(), "expired");
+    assert_eq!(LinkEndKind::CommitUnknown.as_str(), "commit_unknown");
+    assert_eq!(LinkEndKind::Ended.as_str(), "ended");
+}
+
 /// Refusals come in the contract's order: terminal first, then the relayed session, then a
 /// held anchor without `--rejoin`.
 #[test]
