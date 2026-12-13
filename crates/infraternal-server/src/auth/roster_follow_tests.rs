@@ -505,10 +505,11 @@ async fn a_join_moves_the_mesh_fence() {
 /// and of the change the call carried, if any.
 type Offered = (u64, Option<u64>);
 
-/// A host that is always one change behind whatever it last took, so it keeps asking for the
-/// next change, past any head it is offered. It records what each call carried on `offers`.
-/// Only the server's cap ends its catch-up.
+/// A host that starts at generation `from` and then claims each change it is sent, so it keeps
+/// asking for the next change, past any head it is offered. It records what each call carried
+/// on `offers`. Only the server's cap ends its catch-up.
 fn greedy_host(
+    from: u64,
     offers: tokio::sync::mpsc::UnboundedSender<Offered>,
 ) -> impl FnMut(Vec<u8>) -> Answer {
     move |input| {
@@ -523,7 +524,7 @@ fn greedy_host(
                 .generation
         });
         let _ = offers.send((head, change));
-        let after = change.unwrap_or(0);
+        let after = change.unwrap_or(from);
         Box::pin(async move {
             Some(serde_json::to_vec(&serde_json::json!({ "after": after })).unwrap())
         })
@@ -557,7 +558,7 @@ async fn a_removed_host_is_offered_its_own_removal_and_nothing_after() {
                 &feed,
                 InstallationId([9; 16]),
                 relinked,
-                greedy_host(offers),
+                greedy_host(0, offers),
             )
             .await;
         }
@@ -601,7 +602,7 @@ async fn a_host_removed_earlier_is_offered_only_up_to_its_removal() {
     let calls = crate::remote_runtime::sync_host_roster(
         &feed,
         InstallationId([9; 16]),
-        greedy_host(offers),
+        greedy_host(0, offers),
     )
     .await;
     assert_eq!(calls, 4);
@@ -616,12 +617,49 @@ async fn a_host_removed_earlier_is_offered_only_up_to_its_removal() {
     let calls = crate::remote_runtime::sync_host_roster(
         &feed,
         InstallationId([5; 16]),
-        greedy_host(offers),
+        greedy_host(0, offers),
     )
     .await;
     assert_eq!(calls, 0);
     assert!(
         seen.try_recv().is_err(),
         "a host never listed was offered the chain"
+    );
+}
+
+/// #965 B4: a host that went offline at generation 1 misses several commits, is removed while
+/// away, and comes back after one more commit. It is caught up from where it stopped through
+/// every commit up to and including its own removal, and is offered nothing after it.
+#[tokio::test]
+async fn an_offline_host_removed_while_away_gets_every_commit_up_to_its_removal() {
+    let (deployment, keeper) = Deployment::new(51);
+    let slot = KeeperSlot::holding(JoinKeys::new(keeper));
+    let feed = RosterFeed::over(Arc::clone(&slot));
+    deployment.join_host(slot.get().unwrap(), 9, [0x99; 32]);
+    // The host is offline from here on: generations 2 to 4 are joins it never saw.
+    deployment.join_host(slot.get().unwrap(), 7, [0x22; 32]);
+    deployment.join_host(slot.get().unwrap(), 8, [0x33; 32]);
+    deployment.join_host(slot.get().unwrap(), 6, [0x44; 32]);
+    deployment.remove_host(slot.get().unwrap(), 9);
+    deployment.join_host(slot.get().unwrap(), 5, [0x55; 32]);
+
+    let (offers, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let calls = crate::remote_runtime::sync_host_roster(
+        &feed,
+        InstallationId([9; 16]),
+        greedy_host(1, offers),
+    )
+    .await;
+    assert_eq!(calls, 5);
+    assert_eq!(
+        drained(&mut seen).await,
+        vec![
+            (5, None),
+            (5, Some(2)),
+            (5, Some(3)),
+            (5, Some(4)),
+            (5, Some(5))
+        ],
+        "the host back from offline was not offered every commit up to its own removal"
     );
 }
