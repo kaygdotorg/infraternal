@@ -270,13 +270,17 @@ pub(crate) fn adopt_join_key_on(
 /// and a system install's rollback removes only an empty base folder. Nothing is replaced: a `join` that already holds a key
 /// is refused.
 ///
-/// `Ok` means the key is back in `join` and `join` is synced; the caller may then let the
-/// rollback remove `state`. A key it cannot give back is an error, never `Ok`.
+/// `Ok` means the key in `join` is the key whose public half is `expected` (the one the
+/// accepted roster record names, which [`adopt_join_key`] moved), and `join` is synced; the
+/// caller may then let the rollback remove `state`. A key it cannot give back is an error,
+/// never `Ok`: a failed look into `state` is that error, never read as "nothing there", and a
+/// file at the key's place in `join` that is not that key is refused (#876).
 ///
 /// # Errors
-/// A folder is not private, `join` already holds a key, the key is in neither folder
-/// (`NotFound`), or a filesystem error.
-pub fn return_join_key(state: &Path, join: &Path) -> io::Result<()> {
+/// A folder is not private, a file in `state` could not be looked at, `join` already holds a
+/// key, the key is in neither folder (`NotFound`), the key in `join` is not `expected`
+/// (`InvalidData`), or a filesystem error.
+pub fn return_join_key(state: &Path, join: &Path, expected: [u8; 32]) -> io::Result<()> {
     check_directory(state)?;
     match fs::DirBuilder::new().mode(0o700).create(join) {
         Ok(()) => {
@@ -288,10 +292,21 @@ pub fn return_join_key(state: &Path, join: &Path) -> io::Result<()> {
         Err(error) => return Err(error),
     }
     check_directory(join)?;
-    let mut present: Vec<&str> = JOIN_FILES
-        .into_iter()
-        .filter(|name| fs::symlink_metadata(state.join(name)).is_ok())
-        .collect();
+    // Only "nothing there" leaves a file out: any other failure to look stops the give-back,
+    // since the key could be the file that was not seen.
+    let mut present = Vec::new();
+    for name in JOIN_FILES {
+        #[cfg(test)]
+        let looked =
+            seams::state_look_fails().and_then(|()| fs::symlink_metadata(state.join(name)));
+        #[cfg(not(test))]
+        let looked = fs::symlink_metadata(state.join(name));
+        match looked {
+            Ok(_) => present.push(name),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
     // The key first: a crash then leaves it in the join, where the next run looks.
     present.sort_by_key(|name| *name != KEY_FILE);
     for name in present {
@@ -299,22 +314,19 @@ pub fn return_join_key(state: &Path, join: &Path) -> io::Result<()> {
     }
     File::open(join)?.sync_all()?;
     // Ok promises the key is back: a state folder that held none (the failed start removed
-    // it) has nothing to give back, so that is an error and the state folder stays as it is.
-    match fs::symlink_metadata(join.join(KEY_FILE)) {
-        Ok(metadata) if owned_private_file(&metadata) => {}
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "the key given back is not as the key writer left it",
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "the mesh state folder held no key to give back",
-            ));
-        }
-        Err(error) => return Err(error),
+    // it) has nothing to give back, and a key file in the join that is not the one the roster
+    // names was never this join's; either is an error, and the state folder stays as it is.
+    let Some(back) = read_key(&join.join(KEY_FILE))? else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the mesh state folder held no key to give back",
+        ));
+    };
+    if identity(&back).1.0 != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the key in the join is not the key the roster names",
+        ));
     }
     // The machine record alone is what `adopt_join_key` wrote; it goes with the folder.
     let mut left = fs::read_dir(state)?
@@ -337,6 +349,34 @@ pub fn return_join_key(state: &Path, join: &Path) -> io::Result<()> {
             File::open(state)?.sync_all()
         }
         Err(error) => Err(error),
+    }
+}
+
+/// Test seams for the steps no real folder fails on demand (#876): the look into the state
+/// folder that [`return_join_key`] makes fails as a filesystem error would.
+#[cfg(test)]
+pub(crate) mod seams {
+    use std::{cell::Cell, io};
+
+    thread_local! {
+        /// Whether this thread's looks into the state folder fail.
+        static STATE_LOOK_FAILS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Make this thread's looks into the state folder fail, or work again.
+    pub(crate) fn fail_state_looks(fail: bool) {
+        STATE_LOOK_FAILS.with(|cell| cell.set(fail));
+    }
+
+    /// An error when this thread's looks into the state folder fail.
+    pub(super) fn state_look_fails() -> io::Result<()> {
+        if STATE_LOOK_FAILS.with(Cell::get) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the test stopped the look here",
+            ));
+        }
+        Ok(())
     }
 }
 

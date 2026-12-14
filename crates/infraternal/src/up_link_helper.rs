@@ -932,14 +932,24 @@ impl Settle {
     /// The moved flag is cleared only once the key is back: when the return fails, the key
     /// may still be in the state folder, and [`Self::may_leave_keys_for_rollback`] then tells
     /// [`activate_settled`] to hold the installer, whose rollback would remove that folder.
+    /// "Back" means the key the accepted record names is in the identity's mesh folder
+    /// (`return_join_key` checks it), not just some key file at its place.
     #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
     fn return_mesh_key(&self, identity: &Path) -> io::Result<()> {
         match &self.mesh_state {
             Some(state) if self.moved_key.load(Ordering::SeqCst) => {
+                // Only a named key is ever moved ([`Self::bind_mesh_key`]).
+                let Some(named) = self.named_wireguard_key() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "a key moved that the roster does not name",
+                    ));
+                };
                 open_join_folder(&self.join.data)?;
                 infraternal_plugin_mesh::macos_key::return_join_key(
                     state,
                     &identity.join(MESH_FOLDER),
+                    named,
                 )?;
                 self.moved_key.store(false, Ordering::SeqCst);
                 Ok(())

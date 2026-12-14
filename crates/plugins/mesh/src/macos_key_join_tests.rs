@@ -8,7 +8,7 @@
 
 use super::{
     KEY_FILE, LEGACY_PENDING, Legacy, adopt_join_key_on, ensure_join_key, load_or_create_with,
-    return_join_key,
+    return_join_key, seams,
 };
 use std::{
     fs,
@@ -259,7 +259,7 @@ fn a_returned_key_is_offered_and_adopted_again() {
     adopt(&join, &state, public).expect("adopt");
     fs::write(state.join("written-by-the-start"), b"x").expect("start output");
 
-    return_join_key(&state, &join).expect("give back");
+    return_join_key(&state, &join, public).expect("give back");
 
     assert!(!state.join(KEY_FILE).exists(), "the key left the state");
     assert!(
@@ -281,7 +281,7 @@ fn giving_back_removes_only_an_emptied_state_folder() {
     let state = scratch.0.join("state");
     adopt(&join, &state, public).expect("adopt");
 
-    return_join_key(&state, &join).expect("give back");
+    return_join_key(&state, &join, public).expect("give back");
 
     assert!(!state.exists(), "the emptied state folder is gone");
     assert_eq!(ensure_join_key(&join).expect("re-run").0, public);
@@ -297,10 +297,51 @@ fn giving_back_a_key_that_is_gone_is_an_error() {
     adopt(&join, &state, public).expect("adopt");
     fs::remove_file(state.join(KEY_FILE)).expect("the failed start removed the key");
 
-    let refused = return_join_key(&state, &join).expect_err("no key came back");
+    let refused = return_join_key(&state, &join, public).expect_err("no key came back");
 
     assert_eq!(refused.kind(), ErrorKind::NotFound);
     assert!(!join.join(KEY_FILE).exists(), "no key appeared in the join");
+    assert!(state.exists(), "the state folder stays for the caller");
+}
+
+/// A failed look into the state folder stops the give-back (#876): it is never read as "no key
+/// there", which would leave the real key behind while a key file already in the join passed
+/// for it. The adopted key stays in the state folder, and the join's file is not touched.
+#[test]
+fn a_failed_look_into_the_state_folder_gives_nothing_back() {
+    let scratch = scratch();
+    let (join, public) = join_with_key(&scratch);
+    let state = scratch.0.join("state");
+    adopt(&join, &state, public).expect("adopt");
+    let (_, other) = join_with_key(&scratch);
+    assert_ne!(other, public);
+
+    seams::fail_state_looks(true);
+    let refused = return_join_key(&state, &join, public);
+    seams::fail_state_looks(false);
+
+    let refused = refused.expect_err("the look failed");
+    assert_eq!(refused.kind(), ErrorKind::PermissionDenied, "{refused}");
+    assert_eq!(started_key(&state), public, "the adopted key stayed");
+    assert_eq!(ensure_join_key(&join).expect("join key").0, other);
+}
+
+/// Giving back is `Ok` only with the roster's key in the join (#876): a private key file of
+/// ours already at the key's place, when the state folder has no key to give, is not the key
+/// that was adopted, so the give-back refuses it instead of reporting the key back.
+#[test]
+fn a_key_in_the_join_that_is_not_the_adopted_one_is_refused() {
+    let scratch = scratch();
+    let (join, public) = join_with_key(&scratch);
+    let state = scratch.0.join("state");
+    adopt(&join, &state, public).expect("adopt");
+    fs::remove_file(state.join(KEY_FILE)).expect("the failed start removed the key");
+    let (_, other) = join_with_key(&scratch);
+    assert_ne!(other, public);
+
+    let refused = return_join_key(&state, &join, public).expect_err("not the adopted key");
+
+    assert_eq!(refused.kind(), ErrorKind::InvalidData, "{refused}");
     assert!(state.exists(), "the state folder stays for the caller");
 }
 
@@ -314,7 +355,7 @@ fn giving_back_never_replaces_a_join_key() {
     let (_, other) = join_with_key(&scratch);
     assert_ne!(other, public);
 
-    let refused = return_join_key(&state, &join).expect_err("join has a key");
+    let refused = return_join_key(&state, &join, public).expect_err("join has a key");
 
     assert_eq!(refused.kind(), ErrorKind::AlreadyExists);
     assert_eq!(started_key(&state), public, "the adopted key stayed");

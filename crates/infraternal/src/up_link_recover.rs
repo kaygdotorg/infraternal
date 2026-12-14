@@ -413,10 +413,12 @@ pub(crate) fn recover_mac(
     let read = settled_offer(data)?;
     // Then the key goes back beside the identity, on every way on from here: a fresh install,
     // the start-over one too, refuses a state folder that still holds a key.
-    if state_key.is_some() {
+    // It must arrive as the key the state folder held, which this call moves.
+    if let Some(key) = &state_key {
         infraternal_plugin_mesh::macos_key::return_join_key(
             state,
             &data.join(IDENTITY_FOLDER).join(super::MESH_FOLDER),
+            key.0,
         )?;
     }
     let Some((installation, mut offer)) = read else {
