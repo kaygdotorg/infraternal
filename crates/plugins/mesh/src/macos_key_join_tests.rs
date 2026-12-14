@@ -316,12 +316,15 @@ fn giving_back_a_key_that_is_gone_is_an_error() {
     assert!(state.exists(), "the state folder stays for the caller");
 }
 
-/// An adoption that fails after the key left the join (a sync, or the removal of the emptied
-/// join folder) still reports the key moved (#876): the caller then gives it back before
-/// anything removes the state folder, and the next run offers the same key.
+/// An adoption that fails once the key is linked into the state folder (before the unlink of
+/// its join name, a sync, or the removal of the emptied join folder) still reports the key
+/// moved (#876): the caller then gives it back before anything removes the state folder, and
+/// the next run offers the same key. The first step proves the flag is set before the key's
+/// move finishes, not after it.
 #[test]
 fn an_adoption_that_fails_after_the_key_moved_reports_it_moved() {
     for step in [
+        seams::AdoptStep::KeyUnlink,
         seams::AdoptStep::StateSync,
         seams::AdoptStep::JoinSync,
         seams::AdoptStep::RemoveJoin,
