@@ -1,4 +1,4 @@
-//! Tests for the server's own computer as a device (#901 G2, own-device paper r6 §10.2).
+//! Tests for the server's own computer as a device (#901 G2, own-device paper §10.2).
 
 #![allow(clippy::unwrap_used, reason = "a test fails loudly on any setup error")]
 
@@ -10,7 +10,7 @@ use crate::up_link::LinkEndKind;
 use std::io;
 
 /// Only an explicit, usable HTTPS origin reaches `up`, in the roster's canonical form; an
-/// unspecified address or a missing origin skips the device (paper r6 §4.4, P3-9).
+/// unspecified address or a missing origin skips the device (#901 own-device paper §4.4).
 #[test]
 fn only_an_explicit_canonical_origin_reaches_up() {
     // Missing: the listener's origin is never a fallback.
@@ -43,7 +43,7 @@ fn only_an_explicit_canonical_origin_reaches_up() {
     assert_eq!(device_origin(Some("")), Err(Skip::NoOrigin));
 }
 
-/// Each install state maps to what a re-run does (paper r6 §4.6 "Install states").
+/// Each install state maps to what a re-run does (#901 own-device paper §4.6 "Install states").
 #[test]
 fn install_states_follow_the_journal_and_the_service() {
     let healthy = Facts {
@@ -81,7 +81,7 @@ fn install_states_follow_the_journal_and_the_service() {
         None
     );
     assert_eq!(classify(Facts::default()), None);
-    // Enrolled with another server: never joined, whatever the service says (r12 P2-3).
+    // Enrolled with another server: never joined, whatever the service says (#901).
     assert_eq!(
         classify(Facts {
             enrolled: false,
@@ -124,7 +124,7 @@ fn install_states_follow_the_journal_and_the_service() {
 }
 
 /// A settle marker sends every state to `up`'s root recovery, even one that would otherwise
-/// read as joined, unhealthy or foreign (paper r8 §4.6, #901).
+/// read as joined, unhealthy or foreign (#901 own-device paper §4.6).
 #[test]
 fn a_settle_marker_always_goes_to_up() {
     let marked = Facts {
@@ -314,7 +314,7 @@ fn a_name_only_refusal_is_its_own_state_with_no_commands_above() {
 }
 
 /// A name in the agent's base that holds a control character can't be printed as a command
-/// (orch on r13f): `up` names it, escaped, with no command (#901). `server init` prints
+/// (#901): `up` names it, escaped, with no command. `server init` prints
 /// nothing read from disk for it and hands over no commands: the facts are unreadable, and its
 /// line names only the server's address, so `up` is the one that shows the name, escaped.
 #[test]
@@ -390,7 +390,7 @@ impl Drop for PrivateRoot {
 /// The facts `server init` reads under `root`, checked against this test's own account the
 /// way production checks them against root. A fixture then fails only the check its test
 /// means to trip, never the owner check on every folder (that would hide the journal and
-/// name checks behind it, #901 G -r22).
+/// name checks behind it, #901).
 fn facts_of(root: &std::path::Path, active: impl FnOnce() -> bool) -> io::Result<Facts> {
     read_facts_owned(root, nix::unistd::geteuid().as_raw(), ORIGIN, active)
 }
@@ -610,7 +610,7 @@ fn an_expired_link_asks_for_enter_and_runs_up_again() {
 }
 
 /// After a signature the person hears the approval may already have gone through, before
-/// any new request (paper r7 §4.6, slice a's `CommitUnknown`).
+/// any new request (#901 own-device paper §4.6, slice a's `CommitUnknown`).
 #[test]
 fn a_signed_link_says_the_approval_may_have_gone_through() {
     let mut person = Script {
@@ -684,7 +684,7 @@ fn an_installed_start_over_is_its_own_state_and_never_run_again() {
 
 /// An install `up` refused to change ends as foreign, whose line says to run the commands `up`
 /// printed above, then `up --start-over`, as those commands say (#901);
-/// nothing runs `up` again (r12 P2-5, D545). With the marker kept, the facts alone would only
+/// nothing runs `up` again (#901, D545). With the marker kept, the facts alone would only
 /// say "run up". The `--json` state is the same `foreign`.
 #[test]
 fn a_refused_agent_folder_is_foreign_and_never_moved_or_retried() {
@@ -721,7 +721,7 @@ fn a_refused_agent_folder_is_foreign_and_never_moved_or_retried() {
     }
 }
 
-/// A join `up` reports while the service isn't active is not "joined" (paper r6 P2-8).
+/// A join `up` reports while the service isn't active is not "joined" (#901).
 #[test]
 fn a_join_without_an_active_service_is_unhealthy() {
     let mut person = Script {
@@ -787,7 +787,7 @@ fn json_carries_state_codes_only() {
 }
 
 /// Every line a person reads says "device" or "computer", never host or machine, has no
-/// middle dot, and each skip names its own `up <address>` path (TASTE, D469, P3-10).
+/// middle dot, and each skip names its own `up <address>` path (TASTE, D469).
 #[test]
 fn copy_says_device_and_names_the_next_command() {
     let address = Some("https://example.org");
@@ -818,7 +818,7 @@ fn copy_says_device_and_names_the_next_command() {
         assert!(!text.contains("Devices"), "{text}");
     }
     // The trusted-terminal lines are part of the prompt before Enter (#901).
-    // `up` and `server init` print one shared text, slice a's (paper r10 §6.1).
+    // `up` and `server init` print one shared text, slice a's (#901 own-device paper §6.1).
     assert!(crate::up_link::TRUSTED_TERMINAL.contains("a terminal you trust"));
     let states = [
         State::Joined,
@@ -833,7 +833,7 @@ fn copy_says_device_and_names_the_next_command() {
         State::PackagedAgent,
         State::Unreadable,
     ];
-    // Another tool's unit is the person's call: no command (orch on r13c).
+    // Another tool's unit is the person's call: no command.
     super::super::install::assert_no_command(&State::PackagedAgent.text(address, "box"));
     let lines = states
         .iter()

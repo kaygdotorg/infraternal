@@ -1,5 +1,5 @@
 //! The server's own computer as a device: the last part of `sudo infraternal server init
-//! --system` (#901 G2, D512, own-device paper r6 §4.4, §4.6, §6.1).
+//! --system` (#901 G2, D512, own-device paper §4.4, §4.6, §6.1).
 //!
 //! After the server's own install has finished and been reported, `server init` sets up the
 //! computer it runs on as an ordinary device, D, with exactly the code
@@ -38,7 +38,7 @@ use crate::up_link::{LinkEndKind, LinkRefusal, LinkSituation, TRUSTED_TERMINAL, 
 use crate::up_link_helper::{InstallState, JOIN_DATA, SETTLING};
 
 /// Why `server init` did not set up the server's computer as a device. Each one has its own
-/// complete `up <address>` path for later (paper r6 §6.1).
+/// complete `up <address>` path for later (#901 own-device paper §6.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Skip {
     /// A per-user `server init` installs no machine-wide device.
@@ -95,7 +95,7 @@ impl Skip {
     }
 }
 
-/// Where the server's computer stands as a device after `server init` (paper r6 §4.6).
+/// Where the server's computer stands as a device after `server init` (#901 own-device paper §4.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum State {
     /// Committed, enrolled with this very server, and its service is active.
@@ -139,13 +139,13 @@ pub(crate) enum State {
     ForeignNamed,
     /// An agent unit outside /etc/systemd/system (/run, /usr/lib or /lib): a package or
     /// another tool owns it. Like `up`'s refusal for it, the text names it with no command:
-    /// whether to remove it is the person's call (orch on r13c). Once it's gone, `server init`
+    /// whether to remove it is the person's call. Once it's gone, `server init`
     /// or `up` goes on. `up`'s preflight prints the commands for a foreign install first, so
     /// this state comes after [`Self::Foreign`], in the same order.
     PackagedAgent,
     /// D's install records couldn't be read (a locked or invalid journal, an unreadable
     /// folder). Never read as foreign: `up`'s root helper reads them itself and says why
-    /// (paper r10 §4.6, #901).
+    /// (#901 own-device paper §4.6).
     Unreadable,
     /// Not attempted; see [`Skip`].
     Skipped(Skip),
@@ -219,7 +219,7 @@ impl State {
             Self::ForeignNamed => format!(
                 "This computer has an infraternal agent install that this setup didn't make, so it wasn't added as a device and nothing was changed. infraternal up named it above and gave no command for it, since it may belong to other software. Once you've dealt with it, run sudo infraternal up {address} --start-over."
             ),
-            // Another tool's install, so no command, as `up` says for it (orch on r13c).
+            // Another tool's install, so no command, as `up` says for it.
             Self::PackagedAgent => "This computer already has an infraternal agent service that a package or another tool installed, so it wasn't added as a device. Setup didn't make it, so whether to stop or remove it is your call; setup won't touch it.".to_owned(),
             Self::Unreadable => format!(
                 "This computer's install records couldn't be read, so it wasn't added as a device. Run sudo infraternal up {address} in a terminal here; it finishes or says what's wrong."
@@ -271,7 +271,7 @@ fn command_word(origin: Option<&str>) -> String {
         .unwrap_or_else(|| "<address>".to_owned())
 }
 
-/// The origin D joins, from the operator's `--public-origin` only (paper r6 §4.4).
+/// The origin D joins, from the operator's `--public-origin` only (#901 own-device paper §4.4).
 ///
 /// It is the roster's canonical form ([`join_link::canonical_origin`]: HTTPS, lower-case
 /// host, the port only when it isn't 443, no path), so the link and its digest use exactly
@@ -323,14 +323,14 @@ pub(crate) struct Facts {
 }
 
 /// D's settled state, or `None` when `up` has to run: nothing is installed yet, or an
-/// unfinished install that `up` itself settles (paper r6 §4.6 "Install states").
+/// unfinished install that `up` itself settles (#901 own-device paper §4.6 "Install states").
 ///
 /// A pending join (durable keys in `join/`, a rolled-back first start) is `None` too: `up`
 /// reuses its keys, and the root helper reports a start-over itself.
 ///
 /// The settle marker comes first: with it, an identity in the agent folder may be a cut-off
 /// install the root helper recovers, not a foreign agent, so every marked state goes to `up`
-/// (paper r8 §4.6 "settling", #901).
+/// (#901 own-device paper §4.6 "settling").
 pub(crate) const fn classify(facts: Facts) -> Option<State> {
     if facts.settling {
         return None;
@@ -613,7 +613,7 @@ pub(crate) trait Person {
     fn say(&mut self, line: &str);
 }
 
-/// Wait for the person, run `up` once per Enter, and settle D's state (paper r6 §4.6).
+/// Wait for the person, run `up` once per Enter, and settle D's state (#901 own-device paper §4.6).
 ///
 /// `join` runs one `up`; `facts` reads D's state again after it. A request that ended
 /// without a join asks for Enter again; nothing here starts a request on its own.
@@ -709,8 +709,9 @@ pub(crate) fn set_up(public_origin: Option<&str>) -> State {
         .write(true)
         .open("/dev/tty");
     // Slice a's check, the same one `up` makes: the marker in this process's environment or
-    // in any ancestor's start-up environment, which `sudo`'s env_reset can't hide (paper r7
-    // §4.6; it is best effort, so the person runs this from a terminal they trust).
+    // in any ancestor's start-up environment, which `sudo`'s env_reset can't hide (#901
+    // own-device paper §4.6; it is best effort, so the person runs this from a terminal they
+    // trust).
     let relayed = crate::relayed_session::session_is_relayed();
     if let Err(refusal) = check_link_mode(LinkSituation {
         terminal: tty.is_ok(),
@@ -879,7 +880,7 @@ fn proven_program(root: &Path, program: &Path, owner: u32) -> Option<PathBuf> {
         .then_some(program)
 }
 
-/// The origin, state, wait-loop and copy tests (paper r6 §10.2).
+/// The origin, state, wait-loop and copy tests (#901 own-device paper §10.2).
 #[cfg(test)]
 #[path = "up_server_device_tests.rs"]
 mod tests;

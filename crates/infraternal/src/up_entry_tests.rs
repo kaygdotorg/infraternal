@@ -2888,7 +2888,7 @@ fn server_init_and_up_take_a_foreign_agent_folder_through_the_printed_steps() {
     TEST_SERVER_CHECK.set(None);
 }
 
-/// Orch on JL1-UP r11, D545: what another install left with no marker and no journal, `up`'s
+/// #901, D545: what another install left with no marker and no journal, `up`'s
 /// own unit included, is foreign to `server init`, which prints `up`'s commands for it and
 /// then `up`. Run exactly as printed, the commands move the folder and the service files into
 /// a root-only kept folder, setup then hands the computer to `up`, and that `up` goes on
@@ -2940,7 +2940,7 @@ fn server_init_and_up_take_an_unmarked_foreign_install_through_the_printed_steps
     );
 }
 
-/// Orch on JL1-UP r12, D545: an /etc unit `up` didn't write is foreign like the rest; `up`'s
+/// #901, D545: an /etc unit `up` didn't write is foreign like the rest; `up`'s
 /// commands name it with everything else, and `server init` prints them. Run as printed, they
 /// keep its bytes unchanged in the kept folder, and `up` goes on.
 #[test]
@@ -2978,7 +2978,7 @@ fn server_init_and_up_take_a_foreign_unit_through_the_printed_steps() {
     );
 }
 
-/// Orch on JL1-UP r12 and r13, D545: a drop-in for the agent's unit makes the install foreign
+/// #901, D545: a drop-in for the agent's unit makes the install foreign
 /// and is moved by `up`'s commands with it. A drop-in for every service (`service.d`) that only
 /// sets `TimeoutStopFailureMode`, as some distributions ship, is never named or moved: the
 /// commands leave it where it is and `up` goes on. (Under a scratch root `up` reads the files
@@ -3082,7 +3082,7 @@ fn server_init_and_up_take_a_lone_drop_in_through_the_printed_steps() {
     );
 }
 
-/// Orch on JL1-UP r11 and r13c: an agent unit a package put in /usr/lib is the package's.
+/// #901: an agent unit a package put in /usr/lib is the package's.
 /// With nothing for `up`'s commands to move, `server init` names it with no command, `up`
 /// refuses it, and once the package's tool has removed it `server init` hands the computer to
 /// `up`, which goes past the preflight.
@@ -3120,7 +3120,7 @@ fn server_init_and_up_leave_a_packaged_agent_to_its_tool() {
     );
 }
 
-/// Orch + JL1-UP on r13e, G2 side: on the computer a system server runs on, the server's data
+/// #901, G2 side: on the computer a system server runs on, the server's data
 /// sits in the shared base and `/usr/local/bin/infraternal` is its published CLI, a root link
 /// to a proven `RELEASE_CLI_IMAGE`. `server init` sees nothing foreign there and hands the
 /// computer to `up`; `up` prints no command, gets past its preflight (the stubbed server check

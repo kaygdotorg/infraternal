@@ -974,14 +974,14 @@ fn check_product_service(
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
         format!(
-            "Server service {} may use the system runtime or host mesh. {ROOT_SERVER}",
+            "Server service {} may use the system runtime or this device's mesh network. {ROOT_SERVER}",
             shown(&unit.to_string_lossy())
         ),
     ))
 }
 
 /// What `up` says when it finds an infraternal server running, or installed to run, as root
-/// beside it (docs/design/server-own-device.md r6 §6.3). Such a server predates #892, which
+/// beside it (docs/design/server-own-device.md §6.3). Such a server predates #892, which
 /// ships no migration, and this release supports only a fresh OS for it (§5). So the text
 /// points to the release steps, which save Secrets first, and names no command that moves or
 /// deletes data: a shortcut here would skip that step (#901).
@@ -1892,7 +1892,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
     }
 
     /// The root-server refusal points to the release steps and hands no command that moves,
-    /// deletes or reinstalls anything (own-device paper r6 §6.3, #901).
+    /// deletes or reinstalls anything (own-device paper §6.3, #901).
     #[test]
     fn the_root_server_refusal_names_no_destructive_command() {
         assert!(ROOT_SERVER.contains("release steps"));
