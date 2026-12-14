@@ -18,6 +18,8 @@
 //!   with `WireGuard` keys;
 //! - every `WireGuard` key belongs to at most one live machine, never to a
 //!   retired one or to a replaced host key;
+//! - every mesh IPv4 and IPv6 address belongs to at most one live machine
+//!   (a removed machine's address may be given out again);
 //! - no key is retired twice, and replaced keys name a live or retired host;
 //! - each person's approved host changes stay within
 //!   [`crate::limits::MAX_PERSON_HOST_CHANGES`];
@@ -112,6 +114,12 @@ pub struct RosterState {
     pub(crate) by_mldsa: HashSet<[u8; 32]>,
     /// Reverse index: `WireGuard` key to installation.
     pub(crate) by_wireguard: HashMap<[u8; 32], InstallationId>,
+    /// Reverse index: mesh IPv4 address to the live machine holding it. An
+    /// add checks it in constant time, so replaying a chain that fills the
+    /// roster stays linear (#951).
+    pub(crate) by_mesh_v4: HashMap<[u8; 4], InstallationId>,
+    /// Reverse index: mesh IPv6 address to the live machine holding it.
+    pub(crate) by_mesh_v6: HashMap<[u8; 16], InstallationId>,
     /// Active setup policies.
     pub(crate) policies: BTreeMap<PolicyId, PolicyState>,
     /// Removal permissions of live ephemeral machines. A policy revocation stops new uses.
@@ -317,6 +325,32 @@ impl RosterState {
             || self.delegations.values().any(|d| shares(&d.key))
     }
 
+    /// True when a live machine already holds `v4` or `v6`. A `None` half
+    /// matches nothing. Mesh addresses must be unique among live machines,
+    /// or two devices would answer for one address and a peer could not
+    /// tell them apart. Two index lookups, so the cost does not grow with
+    /// the roster.
+    pub(crate) fn mesh_address_in_use(&self, v4: Option<&[u8; 4]>, v6: Option<&[u8; 16]>) -> bool {
+        v4.is_some_and(|a| self.by_mesh_v4.contains_key(a))
+            || v6.is_some_and(|a| self.by_mesh_v6.contains_key(a))
+    }
+
+    /// Drop `record`'s entries from the mesh address indexes, when they
+    /// still point at it. Callers remove the machine itself.
+    pub(crate) fn forget_mesh_addresses(&mut self, record: &MachineRecord) {
+        let id = record.installation_id;
+        if let Some(a) = record.mesh_v4
+            && self.by_mesh_v4.get(&a) == Some(&id)
+        {
+            self.by_mesh_v4.remove(&a);
+        }
+        if let Some(a) = record.mesh_v6
+            && self.by_mesh_v6.get(&a) == Some(&id)
+        {
+            self.by_mesh_v6.remove(&a);
+        }
+    }
+
     /// Move a removed admin, person or delegation key to the retired list, so
     /// neither half can enter the roster again.
     pub(crate) fn retire_signing_key(&mut self, key: &CompositeKey) {
@@ -373,6 +407,8 @@ impl RosterState {
             by_identity: HashMap::new(),
             by_mldsa: HashSet::new(),
             by_wireguard: HashMap::new(),
+            by_mesh_v4: HashMap::new(),
+            by_mesh_v6: HashMap::new(),
             policies: BTreeMap::new(),
             offline_admissions: BTreeMap::new(),
             retired_machines: BTreeMap::new(),
@@ -396,6 +432,12 @@ impl RosterState {
         self.by_mldsa.insert(record.identity_key.mldsa_rho());
         if let Some(wg) = record.wireguard_key {
             self.by_wireguard.insert(wg, id);
+        }
+        if let Some(a) = record.mesh_v4 {
+            self.by_mesh_v4.insert(a, id);
+        }
+        if let Some(a) = record.mesh_v6 {
+            self.by_mesh_v6.insert(a, id);
         }
         self.machines.insert(id, Arc::new(record));
     }
@@ -780,6 +822,34 @@ impl RosterState {
         {
             return Err(RosterError::Refused(
                 "a live machine uses a retired WireGuard key",
+            ));
+        }
+        // Each address index holds one entry per live machine with that
+        // address kind, pointing back at a machine that holds it. Two
+        // machines sharing an address leave one entry for two machines.
+        let v4 = self
+            .machines
+            .values()
+            .filter(|m| m.mesh_v4.is_some())
+            .count();
+        let v6 = self
+            .machines
+            .values()
+            .filter(|m| m.mesh_v6.is_some())
+            .count();
+        if v4 != self.by_mesh_v4.len()
+            || v6 != self.by_mesh_v6.len()
+            || self
+                .by_mesh_v4
+                .iter()
+                .any(|(a, id)| self.machine(id).is_none_or(|m| m.mesh_v4 != Some(*a)))
+            || self
+                .by_mesh_v6
+                .iter()
+                .any(|(a, id)| self.machine(id).is_none_or(|m| m.mesh_v6 != Some(*a)))
+        {
+            return Err(RosterError::Refused(
+                "two live machines share a mesh address",
             ));
         }
         if self.admins.keys().any(|a| self.retired_admins.contains(a)) {

@@ -176,9 +176,10 @@ fn check_header_and_approver<'d>(
             Ok(None)
         }
         (Some(Approver::Admin(id)), true) => {
-            state
+            let admin = state
                 .admin(id)
                 .ok_or(RosterError::Signature("change signed by an unknown admin"))?;
+            check_admin_scope(state, &delta.op, &admin.account_id)?;
             Ok(Some(id))
         }
         (Some(Approver::Person(account)), true) => {
@@ -195,6 +196,176 @@ fn check_header_and_approver<'d>(
     }
 }
 
+/// Check that an admin acts on no one else's own device (D520, owner,
+/// 2026-12-12 23:31 IST: "the person approves every change that touches their
+/// own devices"; #951 slice A6a).
+///
+/// A device belongs to a person when its owner account holds a live person
+/// key. For such a device an admin may neither add it nor replace its keys,
+/// unless the account is the admin's own. Either would let the admin's key
+/// stand in for the person's device (trust-compare §1.3 (b)): an added device
+/// signs as the person, and a replaced key locks the real device out while
+/// the admin's key is trusted in its place.
+///
+/// Everything else stays as it was:
+/// - Removal stays open to admins, because it only takes access away. When
+///   another admin removes a whole account, its kept devices (D-M3) move to
+///   the removing admin's account (`give_kept_devices`, D531).
+/// - Tag and role changes stay admin-signed, a person's own devices included
+///   (D524: the admin assigns roles on every device; the person does not
+///   co-sign).
+/// - An account with no live person key (for example the deployment's own
+///   machines) is not a person's, so admins still add and re-key there.
+///   Company devices proper come with #951 OQ2.
+///
+/// An admin also never takes over another account (#976, #951 A4′):
+/// - **No person key for an account that owns devices.** Otherwise an admin
+///   could give a person key it holds to an account whose devices it did not
+///   enrol and act as that account. A removal already moves the removed
+///   person's devices to the removing admin (D531), so a re-added person
+///   starts with none. Every account's first person key comes before its
+///   devices, and the admin's own account is exempt (the deployment's own
+///   hosts belong to the owner).
+/// - **No admin key on another account that is a person's or owns devices.**
+///   An admin key on that account would pass the own-account exemption above.
+/// - **No key on another admin's account.** An admin's own account gets new
+///   person and admin keys from that admin only. Otherwise an admin could
+///   plant a key on a device-free admin account and act as it once that
+///   account enrols or keeps a device (#951).
+///
+/// Devices never lose their owner's keys (#951):
+/// - **Ownership moves only with the whole account.** Removing one key of an
+///   account (`RemovePerson`, `RemoveAdmin`) moves nothing, so an admin
+///   cannot take the devices of an account whose other key is still live.
+/// - **No removal leaves devices behind with no key.** A `RemovePerson` or
+///   `RemoveAdmin` that takes the last key of an account owning live devices
+///   is refused; the admin removes the whole account instead, which hands
+///   the devices to that admin (D531). An admin's own `RemoveAccount` is
+///   refused while the account owns devices, because there is no one else to
+///   hand them to. Otherwise the devices would sit under an account with no
+///   key, where any admin could re-key them.
+///
+/// The same holds between admins: a device whose owner account holds a live
+/// admin key is added or re-keyed only by an admin of that account. Without
+/// this, any admin could swap the key of a device another admin owns, a
+/// removed person's kept devices included (D531). Optional rule, a question
+/// for kayg under D524: it also stops admins re-keying each other's devices,
+/// the owner's genesis hosts included.
+///
+/// These rules only refuse, so the roster format and the genesis bytes stay
+/// as they are. Telling a re-added person apart from the one removed
+/// (incarnation) comes with access grants (#951 A6), which change the format
+/// anyway, and a person replacing their own key comes in a later slice.
+///
+/// # Errors
+///
+/// [`RosterError::Refused`] for an admin-approved add or key replacement of a
+/// device whose owner is another account with a live person or admin key; an
+/// admin-approved person or admin key for another account that holds a
+/// person key, an admin key or owns a live device; and a removal that would
+/// leave live devices under an account with no key.
+fn check_admin_scope(
+    state: &RosterState,
+    op: &Operation,
+    admin_account: &crate::ids::AccountId,
+) -> Result<(), RosterError> {
+    let owner = match op {
+        Operation::AddPerson(record) => {
+            if record.account_id != *admin_account && owns_live_device(state, &record.account_id) {
+                return Err(RosterError::Refused(
+                    "an admin never gives a person key to an account that owns devices; remove its devices first",
+                ));
+            }
+            if record.account_id != *admin_account && has_admin_key(state, &record.account_id) {
+                return Err(RosterError::Refused(
+                    "an admin never adds a key to another admin's account; that admin adds it",
+                ));
+            }
+            return Ok(());
+        }
+        Operation::AddAdmin(record) => {
+            if record.account_id != *admin_account
+                && (state.person(&record.account_id).is_some()
+                    || owns_live_device(state, &record.account_id))
+            {
+                return Err(RosterError::Refused(
+                    "an admin never adds an admin key to another person's account",
+                ));
+            }
+            if record.account_id != *admin_account && has_admin_key(state, &record.account_id) {
+                return Err(RosterError::Refused(
+                    "an admin never adds a key to another admin's account; that admin adds it",
+                ));
+            }
+            return Ok(());
+        }
+        Operation::RemoveAdmin(id) => {
+            let Some(account) = state.admin(id).map(|admin| admin.account_id) else {
+                // `check_operation` refuses an admin that is not live.
+                return Ok(());
+            };
+            let keeps_admin = state
+                .admins()
+                .any(|admin| admin.account_id == account && admin.admin_id != *id);
+            if !keeps_admin && state.person(&account).is_none() && owns_live_device(state, &account)
+            {
+                return Err(RosterError::Refused(
+                    "removing this key leaves its account's devices with no owner; remove the whole account instead",
+                ));
+            }
+            return Ok(());
+        }
+        Operation::RemovePerson(account) => {
+            if !has_admin_key(state, account) && owns_live_device(state, account) {
+                return Err(RosterError::Refused(
+                    "removing this key leaves its account's devices with no owner; remove the whole account instead",
+                ));
+            }
+            return Ok(());
+        }
+        Operation::RemoveAccount(account) => {
+            if account == admin_account && owns_live_device(state, account) {
+                return Err(RosterError::Refused(
+                    "an admin never removes their own account while it owns devices; remove or hand over the devices first",
+                ));
+            }
+            return Ok(());
+        }
+        Operation::AddMachine(record) => record.owner,
+        Operation::ReplaceMachineKey(MachineKeyReplacement {
+            installation_id, ..
+        }) => match state.machine(installation_id) {
+            Some(record) => record.owner,
+            // `check_key_replacement` refuses a host that is not live.
+            None => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    if owner != *admin_account && state.person(&owner).is_some() {
+        return Err(RosterError::Refused(
+            "an admin never adds or re-keys a person's own device; the person approves it",
+        ));
+    }
+    if owner != *admin_account && state.admins().any(|admin| admin.account_id == owner) {
+        return Err(RosterError::Refused(
+            "an admin never adds or re-keys another admin's device; that admin approves it",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `account` owns a live device. A linear scan: person and admin
+/// additions and removals are rare, and an owner index would grow every
+/// state copy and the browser verifier's WebAssembly.
+fn owns_live_device(state: &RosterState, account: &crate::ids::AccountId) -> bool {
+    state.machines().any(|machine| machine.owner == *account)
+}
+
+/// Whether `account` holds a live admin key.
+fn has_admin_key(state: &RosterState, account: &crate::ids::AccountId) -> bool {
+    state.admins().any(|admin| admin.account_id == *account)
+}
+
 /// Check that a host approves only the rotation of its own keys, that it
 /// is still live (a removed host has no key to sign with), and that the
 /// record really is a host.
@@ -207,6 +378,13 @@ fn check_header_and_approver<'d>(
 /// (JD4 review P2-3, #801). Every path that accepts a host approval (the
 /// builder, the keeper, a verifier, the join-link checks) runs through
 /// [`check_header_and_approver`], so this one refusal covers them all.
+///
+/// A rotation replaces a `WireGuard` key; it never grants the first one
+/// (#951). A host admitted without a mesh key (a setup claim, whose proof
+/// peers cannot check) would otherwise sign its own way into the mesh with
+/// no admin or person at any step. Its first key comes only from an
+/// enrollment peers can verify: today an admin's or its person's
+/// `ReplaceMachineKey`. A rotation that keeps no mesh key is still allowed.
 fn check_host_scope(
     state: &RosterState,
     op: &Operation,
@@ -228,6 +406,11 @@ fn check_host_scope(
     if record.kind != MachineKind::Host {
         return Err(RosterError::Refused(
             "only a host's own key approves its key rotation; a device's key approves nothing",
+        ));
+    }
+    if record.wireguard_key.is_none() && rotation.wireguard_key.is_some() {
+        return Err(RosterError::Refused(
+            "a host's own rotation never gives it a first WireGuard key; an admin or its person enrols it",
         ));
     }
     Ok(())
@@ -522,6 +705,7 @@ fn check_admins_remain(state: &RosterState, removing: usize) -> Result<(), Roste
 }
 
 /// Check a machine about to be admitted, by an admin or a setup claim.
+/// Its mesh addresses, when it has any, must not be held by a live device.
 pub(crate) fn check_new_machine(
     state: &RosterState,
     record: &MachineRecord,
@@ -546,6 +730,11 @@ pub(crate) fn check_new_machine(
         && (state.by_wireguard.contains_key(wg) || state.retired_wireguard.contains(wg))
     {
         return Err(RosterError::Refused("WireGuard key is in use or retired"));
+    }
+    if state.mesh_address_in_use(record.mesh_v4.as_ref(), record.mesh_v6.as_ref()) {
+        return Err(RosterError::Refused(
+            "mesh address is held by another device",
+        ));
     }
     if state.machines.len() >= limits::MAX_MACHINES {
         return Err(RosterError::OverLimit("hosts"));
@@ -675,7 +864,8 @@ fn check_delegation(
 }
 
 /// Check one setup use as every peer replays it: scope, window at the
-/// keeper's acceptance time, exact increment and the machine rules.
+/// keeper's acceptance time, exact increment and the machine rules. A
+/// claimed host never carries a mesh address or a `WireGuard` key.
 fn check_claim(state: &RosterState, claim: &SetupClaimOp) -> Result<(), RosterError> {
     let entry = state
         .policies
@@ -700,6 +890,17 @@ fn check_claim(state: &RosterState, claim: &SetupClaimOp) -> Result<(), RosterEr
     if record.mesh_v4.is_some() || record.mesh_v6.is_some() {
         return Err(RosterError::Refused(
             "setup claims cannot assign mesh addresses",
+        ));
+    }
+    // A WireGuard key is what lets a host into the mesh, and a claim has no
+    // approver: the keeper alone orders it, and peers cannot check the join
+    // key's secret, only its commitment. So a claimed host always starts
+    // without one and gets it through the restricted mesh enrollment
+    // handshake (D449). Without this rule a keeper that holds a live policy
+    // could add a mesh-ready host in one change (#951, #949).
+    if record.wireguard_key.is_some() {
+        return Err(RosterError::Refused(
+            "setup claims cannot carry a WireGuard key",
         ));
     }
     // A host admitted by a join key belongs to the account of the admin who
@@ -733,6 +934,11 @@ fn check_claim(state: &RosterState, claim: &SetupClaimOp) -> Result<(), RosterEr
 
 /// Apply a change that [`check_change`] and [`check_order`] accepted.
 pub(crate) fn commit_change(state: &mut RosterState, delta: &Delta, digest: Digest) {
+    // Read before the match: RemoveAccount may retire the approving key.
+    let approving_account = match &delta.approver {
+        Some(Approver::Admin(id)) => state.admin(id).map(|admin| admin.account_id),
+        _ => None,
+    };
     match &delta.op {
         Operation::AddMachine(record) => state.insert_machine(record.clone()),
         Operation::RemoveMachine(id) => retire_machine(state, id),
@@ -751,6 +957,7 @@ pub(crate) fn commit_change(state: &mut RosterState, delta: &Delta, digest: Dige
                 retire_admin(state, id);
             }
             retire_person(state, account);
+            give_kept_devices(state, account, approving_account);
         }
         Operation::AddPerson(record) => {
             // check_change refused an account that already has a key.
@@ -759,6 +966,8 @@ pub(crate) fn commit_change(state: &mut RosterState, delta: &Delta, digest: Dige
                 state.person_changes.insert(at, 0);
             }
         }
+        // A person key goes alone only while another key of the account
+        // stays (`check_admin_scope`), so the devices stay with the account.
         Operation::RemovePerson(account) => retire_person(state, account),
         Operation::ReplaceMachineKey(replacement) => replace_machine_key(
             state,
@@ -844,6 +1053,7 @@ pub(crate) fn commit_change(state: &mut RosterState, delta: &Delta, digest: Dige
 fn retire_machine(state: &mut RosterState, id: &InstallationId) {
     if let Some(record) = state.machines.remove(id) {
         state.offline_admissions.remove(id);
+        state.forget_mesh_addresses(&record);
         let half = record.identity_key.ed25519_half();
         let rho = record.identity_key.mldsa_rho();
         state.by_identity.remove(&half);
@@ -877,6 +1087,8 @@ fn replace_machine_key(
         return;
     };
     let mut record = Arc::unwrap_or_clone(old);
+    // insert_machine below puts the unchanged addresses back.
+    state.forget_mesh_addresses(&record);
     let half = record.identity_key.ed25519_half();
     let rho = record.identity_key.mldsa_rho();
     state.by_identity.remove(&half);
@@ -896,6 +1108,39 @@ fn replace_machine_key(
     record.identity_key = identity_key.clone();
     record.wireguard_key = wireguard_key;
     state.insert_machine(record);
+}
+
+/// Move the live devices a removed account still owns to the account of the
+/// admin who approved the removal (D531, owner 2026-12-13, #951 A4″).
+///
+/// When an account is removed and "Also remove their devices" is unticked,
+/// the devices stay (D-M3), and they need an owner who answers for them. kayg
+/// chose the removing admin. The rejected options were leaving them frozen,
+/// and letting every admin open them. Moving the owner also means a re-added
+/// person starts with no devices, so a new person key never inherits the old
+/// one's (#976).
+///
+/// Only `RemoveAccount` moves them. Removing one key of an account whose
+/// other key stays moves nothing, and removing its last key alone is refused
+/// (`check_admin_scope`, #951).
+///
+/// Nothing moves when there is no approving admin, or when the admin removes
+/// their own account (`check_admin_scope` refuses that while devices
+/// remain). Retired devices keep the owner they had. Every verifier makes the same move from the same
+/// signed change, so the result needs no new field in the roster.
+fn give_kept_devices(
+    state: &mut RosterState,
+    removed: &crate::ids::AccountId,
+    approving_account: Option<crate::ids::AccountId>,
+) {
+    let Some(new_owner) = approving_account.filter(|account| account != removed) else {
+        return;
+    };
+    for record in state.machines.values_mut() {
+        if record.owner == *removed {
+            Arc::make_mut(record).owner = new_owner;
+        }
+    }
 }
 
 /// Remove a person's signing key and retire it, so it never signs again
@@ -1034,6 +1279,60 @@ mod tests {
         ));
         retire_machine(&mut state, &record.installation_id);
         state.check_invariants().unwrap();
+    }
+
+    /// A mesh address is held by one live device at a time: an add that
+    /// repeats a live device's IPv4 or IPv6 address is refused, a fresh
+    /// address or none at all passes, a removed device's address is free
+    /// again, and a state with a shared address fails its invariants.
+    #[test]
+    fn a_live_mesh_address_is_never_given_twice() {
+        let (mut state, mut held) = state_with_machine();
+        state.machines.remove(&held.installation_id);
+        held.mesh_v4 = Some([100, 64, 0, 2]);
+        held.mesh_v6 = Some([0xfd; 16]);
+        state.insert_machine(held.clone());
+        state.check_invariants().unwrap();
+
+        let with = |v4: Option<[u8; 4]>, v6: Option<[u8; 16]>| {
+            let mut record = machine(fresh_key());
+            record.mesh_v4 = v4;
+            record.mesh_v6 = v6;
+            Operation::AddMachine(record)
+        };
+        let refused = Err(RosterError::Refused(
+            "mesh address is held by another device",
+        ));
+        assert_eq!(
+            check_operation(&state, &with(held.mesh_v4, None), None),
+            refused
+        );
+        assert_eq!(
+            check_operation(&state, &with(None, held.mesh_v6), None),
+            refused
+        );
+        assert_eq!(
+            check_operation(&state, &with(Some([100, 64, 0, 3]), held.mesh_v6), None),
+            refused
+        );
+        assert!(
+            check_operation(&state, &with(Some([100, 64, 0, 3]), Some([0xfe; 16])), None).is_ok()
+        );
+        assert!(check_operation(&state, &with(None, None), None).is_ok());
+
+        let mut twin = machine(fresh_key());
+        twin.mesh_v4 = held.mesh_v4;
+        let mut shared = state.clone();
+        shared.insert_machine(twin);
+        assert_eq!(
+            shared.check_invariants(),
+            Err(RosterError::Refused(
+                "two live machines share a mesh address"
+            ))
+        );
+
+        retire_machine(&mut state, &held.installation_id);
+        assert!(check_operation(&state, &with(held.mesh_v4, held.mesh_v6), None).is_ok());
     }
 
     /// F8 for key replacements: the old keys take a retirement entry, so at

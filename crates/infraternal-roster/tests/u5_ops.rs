@@ -57,11 +57,21 @@ struct World {
     host: MachineRecord,
     /// The host's identity secret.
     secret: infraternal_sig::SecretKey,
+    /// The host-signed capability report that allowed its `relay` role, so
+    /// a keeper replaying the chain sees the same evidence.
+    role_report: Vec<u8>,
 }
 
 impl World {
-    /// Build it: add the person key, then the host with its tags.
+    /// Build it the way a real deployment does: the admin adds the person
+    /// key, the person adds their own host (no tags, no mesh addresses), and
+    /// the admin then gives it a plain tag and the `relay` role (D524), with
+    /// the host's signed capability report. An admin never adds a person's
+    /// device (D520) nor gives a person key to an account that already owns
+    /// one (#976).
     fn new() -> Self {
+        use infraternal_roster::host_statement::{Body, Capability, Statement, signed_digest};
+
         let fx = Fixture::new();
         let mut verifier = fx.verifier();
         let person = LocalPersonKey::generate(AccountId::random().unwrap()).unwrap();
@@ -73,16 +83,53 @@ impl World {
             &fx.keeper,
         );
         assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
-        let (mut host, secret) = machine(sorted(vec![PLAIN_A, HostRole::Relay.tag()]));
+
+        let (mut host, secret) = machine(vec![]);
         host.owner = person.account_id();
-        let change = add_machine_change(&fx, &verifier.view(), &host, &secret);
+        host.mesh_v4 = None;
+        host.mesh_v6 = None;
+        let op = Operation::AddMachine(host.clone());
+        let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+        let change = order(
+            propose_as_person(&verifier.view(), op, &person, Some(proof)).unwrap(),
+            &fx.keeper,
+        );
         assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+
+        let role_report = Statement {
+            deployment: verifier.view().deployment(),
+            host: host.installation_id,
+            roster_generation: verifier.view().head(),
+            issued_at: 1,
+            body: Body::Capability(vec![Capability {
+                role: HostRole::Relay.tag(),
+                refusal: None,
+            }]),
+        }
+        .sign(&secret)
+        .unwrap();
+        let set = SetHostTags {
+            installation_id: host.installation_id,
+            tags: sorted(vec![PLAIN_A, HostRole::Relay.tag()]),
+            capability_report: Some(signed_digest(&role_report)),
+        };
+        let change = order(
+            propose_host_tags(&verifier.view(), set, &fx.admin).unwrap(),
+            &fx.keeper,
+        );
+        assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+        let host = verifier
+            .view()
+            .machine(&host.installation_id)
+            .unwrap()
+            .clone();
         Self {
             fx,
             verifier,
             person,
             host,
             secret,
+            role_report,
         }
     }
 
@@ -701,7 +748,16 @@ fn a_device_key_cannot_rotate_itself_as_a_host() {
     let (mut device, device_secret) = machine(vec![]);
     device.kind = MachineKind::Device;
     device.owner = w.person.account_id();
-    let change = add_machine_change(&w.fx, &w.state(), &device, &device_secret);
+    // The person enrols their own device: an admin never adds a person's
+    // device (D520, #951). Only an admin assigns mesh addresses, so it has none.
+    device.mesh_v4 = None;
+    device.mesh_v6 = None;
+    let op = Operation::AddMachine(device.clone());
+    let proof = prove_possession(&w.fx.deployment, &op, &device_secret).unwrap();
+    let change = order(
+        propose_as_person(&w.state(), op, &w.person, Some(proof)).unwrap(),
+        &w.fx.keeper,
+    );
     assert_eq!(w.offer(&change).unwrap(), Offer::Applied);
     let (rotation, new) = rotation_for(&device, 1_000);
 
@@ -866,11 +922,14 @@ mod keeper_limits {
             Keeper::create(dir.path().join("k"), &w.fx.genesis, &w.fx.pin, key).unwrap();
         for change in w.verifier.suffix_after(0).unwrap() {
             // The verifier holds ordered changes; the keeper takes them as
-            // proposals, so strip the keeper signature first.
+            // proposals, so strip the keeper signature first. The role tags
+            // World set need the host's report the keeper checks.
             let mut delta = Delta::from_bytes(&change).unwrap();
             delta.keeper_sig = None;
+            let report =
+                matches!(delta.op, Operation::SetHostTags(_)).then_some(&w.role_report[..]);
             keeper
-                .order(&delta.to_bytes(), &common::SystemClock)
+                .order_with_report(&delta.to_bytes(), &common::SystemClock, report)
                 .unwrap();
         }
         (keeper, dir)
@@ -1009,7 +1068,8 @@ mod keeper_limits {
             )
             .unwrap();
 
-        // An admin recovery inside the day goes through.
+        // A key recovery inside the day goes through. The host belongs to a
+        // person, so the person approves it (an admin may not, D520, #951).
         let (fresh, recovered) = machine(vec![]);
         let op = Operation::ReplaceMachineKey(MachineKeyReplacement {
             installation_id: w.host.installation_id,
@@ -1017,7 +1077,7 @@ mod keeper_limits {
             wireguard_key: fresh.wireguard_key,
         });
         let proof = prove_possession(&w.fx.deployment, &op, &recovered).unwrap();
-        let recovery = propose(&keeper.view(), op, &w.fx.admin, Some(proof)).unwrap();
+        let recovery = propose_as_person(&keeper.view(), op, &w.person, Some(proof)).unwrap();
         keeper.order(&recovery.to_bytes(), &clock).unwrap();
         let bytes = proposal(&keeper, &second, &recovered, &second_secret);
         assert!(matches!(

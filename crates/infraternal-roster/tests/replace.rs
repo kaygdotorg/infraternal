@@ -15,12 +15,46 @@ mod common;
 
 use common::{Fixture, add_machine_change, machine, order, plain_change};
 use infraternal_roster::object::{
-    MachineKeyReplacement, contexts, possession_context, possession_statement,
+    Approver, MachineKeyReplacement, contexts, possession_context, possession_statement,
 };
 use infraternal_roster::{
-    AccountId, CompositeKey, LocalPersonKey, MachineRecord, Offer, Operation, PersonSigner,
-    RosterError, RosterState, Verifier, propose, propose_as_person, prove_possession,
+    AccountId, AdminSigner, CompositeKey, LocalPersonKey, MachineRecord, Offer, Operation,
+    PersonSigner, RosterError, RosterState, Verifier, propose, propose_as_person, prove_possession,
 };
+
+/// Add `person`'s key to the roster, proved by the key itself and approved by
+/// the fixture's admin.
+fn add_person(fx: &Fixture, verifier: &mut Verifier, person: &LocalPersonKey) {
+    let op = Operation::AddPerson(person.record());
+    let statement = possession_statement(&fx.deployment, &op).unwrap();
+    let proof = PersonSigner::sign(person, contexts::PERSON_POSSESSION, &statement.0).unwrap();
+    let change = order(
+        propose(&verifier.view(), op, &fx.admin, Some(proof)).unwrap(),
+        &fx.keeper,
+    );
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+}
+
+/// The person adds a fresh host to their own account, as a person adds any
+/// device: no tags and no mesh addresses. Returns the record and its secret.
+fn person_adds_host(
+    fx: &Fixture,
+    verifier: &mut Verifier,
+    person: &LocalPersonKey,
+) -> (MachineRecord, infraternal_sig::SecretKey) {
+    let (mut host, secret) = machine(vec![]);
+    host.owner = person.account_id();
+    host.mesh_v4 = None;
+    host.mesh_v6 = None;
+    let op = Operation::AddMachine(host.clone());
+    let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+    let change = order(
+        propose_as_person(&verifier.view(), op, person, Some(proof)).unwrap(),
+        &fx.keeper,
+    );
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+    (host, secret)
+}
 
 /// Fresh replacement keys for `host`: a new identity key and `WireGuard`
 /// key, with the new identity secret.
@@ -284,26 +318,13 @@ fn the_owner_replaces_their_hosts_key_and_nobody_else_can() {
     let mut verifier = fx.verifier();
     let owner = LocalPersonKey::generate(AccountId::random().unwrap()).unwrap();
     let stranger = LocalPersonKey::generate(AccountId::random().unwrap()).unwrap();
+    // The person enrols first and adds their own host: an admin neither adds
+    // a person's device (D520) nor gives a person key to an account that
+    // already owns one (#976).
     for person in [&owner, &stranger] {
-        let op = Operation::AddPerson(person.record());
-        let statement = possession_statement(&fx.deployment, &op).unwrap();
-        let proof = PersonSigner::sign(person, contexts::PERSON_POSSESSION, &statement.0).unwrap();
-        let change = order(
-            propose(&verifier.view(), op, &fx.admin, Some(proof)).unwrap(),
-            &fx.keeper,
-        );
-        verifier.offer(&change).unwrap();
+        add_person(&fx, &mut verifier, person);
     }
-    let (mut host, host_secret) = machine(vec![]);
-    host.owner = owner.account_id();
-    verifier
-        .offer(&add_machine_change(
-            &fx,
-            &verifier.view(),
-            &host,
-            &host_secret,
-        ))
-        .unwrap();
+    let (host, _) = person_adds_host(&fx, &mut verifier, &owner);
 
     let (replacement, secret) = new_keys(&host);
     let op = Operation::ReplaceMachineKey(replacement.clone());
@@ -502,4 +523,109 @@ fn a_host_replaced_twice_then_removed_round_trips() {
             Err(RosterError::Refused(_))
         ));
     }
+}
+
+/// D520 (#951 A6a): an admin never adds or re-keys a person's own device.
+/// The person does, and admins may still remove it. A device whose account
+/// has no live person key stays under admin control, and so does the admin's
+/// own account. A removed person's kept device moves to the removing admin
+/// (D531), who then re-keys it as their own.
+#[test]
+fn an_admin_never_adds_or_rekeys_a_persons_own_device() {
+    let fx = Fixture::new();
+    let mut verifier = fx.verifier();
+    let mira = LocalPersonKey::generate(AccountId::random().unwrap()).unwrap();
+    // Mira enrols, then adds two hosts of her own.
+    add_person(&fx, &mut verifier, &mira);
+    let hosts = [
+        person_adds_host(&fx, &mut verifier, &mira).0,
+        person_adds_host(&fx, &mut verifier, &mira).0,
+    ];
+
+    // The admin can neither replace the key of Mira's host nor add a new
+    // device for her. Each change carries a valid possession proof; signed by
+    // the admin and ordered by the keeper without the builder, the verifier
+    // refuses it on its own (#951, P2), and the builder refuses it too.
+    let (replacement, secret) = new_keys(&hosts[0]);
+    let op = Operation::ReplaceMachineKey(replacement.clone());
+    let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+    let (mut extra, extra_secret) = machine(vec![]);
+    extra.owner = mira.account_id();
+    let add = Operation::AddMachine(extra);
+    let add_proof = prove_possession(&fx.deployment, &add, &extra_secret).unwrap();
+    for (forbidden, forbidden_proof) in [(&op, &proof), (&add, &add_proof)] {
+        let forged = common::hand_signed_by(
+            &fx,
+            &verifier.view(),
+            forbidden.clone(),
+            Some(forbidden_proof.clone()),
+            Approver::Admin(fx.admin.admin_id()),
+            |context, digest| AdminSigner::sign(&fx.admin, context, digest).unwrap(),
+        );
+        assert!(matches!(
+            verifier.clone().offer(&forged),
+            Err(RosterError::Refused(_))
+        ));
+        assert!(matches!(
+            propose(
+                &verifier.view(),
+                forbidden.clone(),
+                &fx.admin,
+                Some(forbidden_proof.clone())
+            ),
+            Err(RosterError::Refused(_))
+        ));
+    }
+    assert!(verifier.halted().is_none());
+
+    // Mira replaces her own host's key.
+    let change = order(
+        propose_as_person(&verifier.view(), op, &mira, Some(proof)).unwrap(),
+        &fx.keeper,
+    );
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+    assert!(
+        verifier
+            .view()
+            .authorizes(&hosts[0].installation_id, &replacement.identity_key)
+    );
+
+    // Removal only takes access away, so the admin may still remove it.
+    let removal = plain_change(
+        &fx,
+        &verifier.view(),
+        Operation::RemoveMachine(hosts[0].installation_id),
+    );
+    assert_eq!(verifier.offer(&removal).unwrap(), Offer::Applied);
+
+    // The admin's own account: a person key there does not lock the admin out.
+    let admin_account = fx.admin.record().account_id;
+    let own = LocalPersonKey::generate(admin_account).unwrap();
+    add_person(&fx, &mut verifier, &own);
+    let (mut mine, mine_secret) = machine(vec![]);
+    mine.owner = admin_account;
+    let change = add_machine_change(&fx, &verifier.view(), &mine, &mine_secret);
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
+
+    // Once Mira's account is removed, her kept device moves to the removing
+    // admin (D531). Her person key alone is not removed: that would leave the
+    // device under an account with no key.
+    assert!(matches!(
+        propose(
+            &verifier.view(),
+            Operation::RemovePerson(mira.account_id()),
+            &fx.admin,
+            None
+        ),
+        Err(RosterError::Refused(_))
+    ));
+    let removed = plain_change(
+        &fx,
+        &verifier.view(),
+        Operation::RemoveAccount(mira.account_id()),
+    );
+    assert_eq!(verifier.offer(&removed).unwrap(), Offer::Applied);
+    let (kept, kept_secret) = new_keys(&hosts[1]);
+    let change = admin_replace(&fx, &verifier.view(), &kept, &kept_secret);
+    assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
 }

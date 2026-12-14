@@ -29,16 +29,27 @@ interface Vector {
   host_b_identity: string;
 }
 
+/** A native checkpoint of the vector's head and its pin, written by crates/infraternal-browser-peer/tests/roster_pin.rs (#951). */
+interface CheckpointVector {
+  anchor: string;
+  generation: number;
+  checkpoint: string;
+  pin: string;
+}
+
 /** Standard base64 to bytes. */
 const bytes = (text: string): Uint8Array => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
 
 /** The vector, read once before the tests. */
 let vector: Vector;
+/** The checkpoint vector, read once before the tests. */
+let checkpoints: CheckpointVector;
 
 beforeAll(async () => {
   const wasm = await Bun.file(new URL("../vendor/infraternal_browser_peer_bg.wasm", import.meta.url)).arrayBuffer();
   await initWasm({ module_or_path: wasm });
   vector = await Bun.file(new URL("../../../contracts/vectors/browser-roster/tab-roster-v1.json", import.meta.url)).json();
+  checkpoints = await Bun.file(new URL("../../../contracts/vectors/browser-roster/tab-roster-checkpoint.json", import.meta.url)).json();
 });
 
 /** A server that serves `changes` after the asked generation, with genesis on the first page. */
@@ -79,6 +90,24 @@ describe("tab roster pin (#580 JPIN)", () => {
     expect(next.generation).toBe(3);
     first.release();
     next.release();
+  });
+
+  test("native and WASM agree on checkpoints: the native copy of the same head opens here (#951)", async () => {
+    // The WASM build's own checkpoint of the same head is byte for byte the native one, under the same pin.
+    const fresh = await verifyRoster({ anchor: bytes(vector.anchor), fetchPage: server(vector.changes) });
+    expect(fresh.saved.checkpoint).toEqual(bytes(checkpoints.checkpoint));
+    expect(fresh.saved.pin).toEqual(bytes(checkpoints.pin));
+    fresh.release();
+    const saved = {
+      anchor: bytes(checkpoints.anchor),
+      checkpoint: bytes(checkpoints.checkpoint),
+      pin: bytes(checkpoints.pin),
+      generation: checkpoints.generation,
+    };
+    const opened = await verifyRoster({ anchor: bytes(checkpoints.anchor), saved, fetchPage: server([], false) });
+    expect(opened.generation).toBe(3);
+    expect(opened.nodeIdentity(bytes(vector.host_b))).toEqual(bytes(vector.host_b_identity));
+    opened.release();
   });
 
   test("forged: a change the admins did not sign is refused as tampering", async () => {
