@@ -1055,8 +1055,8 @@ impl IdentityEntry {
     /// The kind of entry the agent writes at `name` when `name` is this entry or a copy of it
     /// the agent was writing, else `None`. A copy is a regular file, except for the roster
     /// pointer's, which is a link like the pointer itself. A name that only looks like a copy
-    /// (another token, an upper-case or short UUID, a process ID with a leading zero) is not
-    /// the agent's.
+    /// (another token, an upper-case or short UUID, hex that is not a version 4 UUID, a
+    /// process ID with a leading zero or past `u32::MAX`) is not the agent's.
     #[must_use]
     pub fn kind_of(&self, name: &[u8]) -> Option<EntryKind> {
         if name == self.name.as_bytes() {
@@ -1073,31 +1073,49 @@ impl IdentityEntry {
         };
         match self.temp {
             TempName::None => None,
-            TempName::Uuid => (token.len() == 32
-                && token
-                    .iter()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)))
-            .then_some(copy),
-            TempName::Pid => (!token.is_empty()
-                && token.len() <= 10
-                && token[0] != b'0'
-                && token.iter().all(u8::is_ascii_digit))
-            .then_some(copy),
+            TempName::Uuid => is_v4_simple(token).then_some(copy),
+            TempName::Pid => is_process_id(token).then_some(copy),
         }
     }
 }
 
+/// Whether `token` is a random version 4 UUID in the simple form [`uuid_temporary`] writes:
+/// 32 lowercase hex digits, version nibble `4` (the 13th digit) and an RFC 4122 variant
+/// nibble `8`, `9`, `a` or `b` (the 17th). Any other 32 hex digits, all zeros among them, is
+/// a name someone else chose.
+fn is_v4_simple(token: &[u8]) -> bool {
+    token.len() == 32
+        && token
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+        && token[12] == b'4'
+        && matches!(token[16], b'8' | b'9' | b'a' | b'b')
+}
+
+/// Whether `token` is a process ID as [`pid_temporary`] writes it: the canonical decimal
+/// form of a positive `u32` (no sign, no leading zero, at most `u32::MAX`).
+fn is_process_id(token: &[u8]) -> bool {
+    token
+        .first()
+        .is_some_and(|first| (b'1'..=b'9').contains(first))
+        && token.iter().all(u8::is_ascii_digit)
+        && std::str::from_utf8(token).is_ok_and(|digits| digits.parse::<u32>().is_ok())
+}
+
 /// The name of a fresh copy of `path` to write before renaming it into place:
-/// `<file name>.<simple UUID>.new` beside it ([`TempName::Uuid`]).
-pub(crate) fn uuid_temporary(path: &Path) -> PathBuf {
+/// `<file name>.<simple UUID>.new` beside it ([`TempName::Uuid`]). Public so a test of
+/// `up --start-over` can make the copy the agent leaves, under the exact name it gives it.
+#[must_use]
+pub fn uuid_temporary(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_owned();
     name.push(format!(".{}.new", Uuid::new_v4().simple()));
     path.with_file_name(name)
 }
 
 /// The name of this process's copy of `path`: `<file name>.<process ID>.new` beside it
-/// ([`TempName::Pid`]).
-pub(crate) fn pid_temporary(path: &Path) -> PathBuf {
+/// ([`TempName::Pid`]). Public for the same tests as [`uuid_temporary`].
+#[must_use]
+pub fn pid_temporary(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_owned();
     name.push(format!(".{}.new", std::process::id()));
     path.with_file_name(name)

@@ -756,13 +756,27 @@ async fn files_up_did_not_make_survive_every_clear_of_the_pending_join() {
     // writing under the names it gives them, and keeps the files beside it: names that only
     // look like the agent's copies, and entries of another kind than the agent writes at a
     // name it uses (a folder of notes where it writes a file, a file where it keeps a link).
-    let uuid = "0123456789abcdef0123456789abcdef";
-    std::fs::write(identity.join(format!("roster-anchor.{uuid}.new")), b"half").unwrap();
-    std::fs::write(identity.join(format!("key.{uuid}.new")), b"half").unwrap();
-    std::os::unix::fs::symlink("set-1", identity.join("roster-current.4321.new")).unwrap();
+    // The copies are named by the agent's own writers' helpers, so they are the names a
+    // stopped write leaves.
+    std::fs::write(
+        infraternal_agent::browser_peers::uuid_temporary(&identity.join("roster-anchor")),
+        b"half",
+    )
+    .unwrap();
+    std::fs::write(
+        infraternal_agent::browser_peers::uuid_temporary(&identity.join("key")),
+        b"half",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        "set-1",
+        infraternal_agent::browser_peers::pid_temporary(&identity.join("roster-current")),
+    )
+    .unwrap();
     let theirs = [
         "notes.1234.new",
         "key.personal.new",
+        "key.00000000000000000000000000000000.new",
         "roster-anchor.backup.new",
         "roster-anchor.1234.new",
         "roster-current",
@@ -771,6 +785,8 @@ async fn files_up_did_not_make_survive_every_clear_of_the_pending_join() {
         std::fs::write(identity.join(name), b"mine").unwrap();
     }
     std::os::unix::fs::symlink("elsewhere", identity.join("roster-current.abc.new")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", identity.join("roster-current.4294967296.new"))
+        .unwrap();
     std::fs::create_dir(identity.join("rotation-pending")).unwrap();
     std::fs::write(identity.join("rotation-pending").join("notes"), b"mine").unwrap();
     start_over(&join).unwrap();
@@ -791,7 +807,12 @@ async fn files_up_did_not_make_survive_every_clear_of_the_pending_join() {
     left.sort();
     let mut expected: Vec<_> = theirs
         .iter()
-        .chain(&["notes", "roster-current.abc.new", "rotation-pending"])
+        .chain(&[
+            "notes",
+            "roster-current.abc.new",
+            "roster-current.4294967296.new",
+            "rotation-pending",
+        ])
         .map(|name| (*name).to_owned())
         .collect();
     expected.sort();
@@ -804,7 +825,11 @@ async fn files_up_did_not_make_survive_every_clear_of_the_pending_join() {
     // With nothing else there, the identity folder and the pending join go too. A mesh
     // folder alone shows it is an identity: a run can stop after it made the mesh key and
     // before the identity key.
-    for name in theirs.iter().chain(&["notes", "roster-current.abc.new"]) {
+    for name in theirs.iter().chain(&[
+        "notes",
+        "roster-current.abc.new",
+        "roster-current.4294967296.new",
+    ]) {
         std::fs::remove_file(identity.join(name)).unwrap();
     }
     std::fs::remove_dir_all(identity.join("rotation-pending")).unwrap();

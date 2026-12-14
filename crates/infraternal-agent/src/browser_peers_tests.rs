@@ -1331,6 +1331,19 @@ fn identity_entries_name_the_copies_the_writers_make() {
     let made = copy(pid_temporary(&base.join(pointer.name)));
     assert_eq!(pointer.kind_of(&made), Some(EntryKind::Link));
     assert_eq!(pointer.kind_of(b"roster-current"), Some(EntryKind::Link));
+    // The edges the writers can reach: the largest process ID, and every variant nibble.
+    assert_eq!(
+        pointer.kind_of(b"roster-current.4294967295.new"),
+        Some(EntryKind::Link)
+    );
+    for variant in ['8', '9', 'a', 'b'] {
+        let name = format!("key.0123456789ab4def{variant}123456789abcdef.new");
+        assert_eq!(
+            entry(IDENTITY_FILE).kind_of(name.as_bytes()),
+            Some(EntryKind::File),
+            "{name}"
+        );
+    }
     assert_eq!(
         entry(MESH_DIRECTORY).kind_of(b"mesh"),
         Some(EntryKind::Folder)
@@ -1341,6 +1354,24 @@ fn identity_entries_name_the_copies_the_writers_make() {
         (crate::host_roster::ANCHOR_FILE, b"roster-anchor.backup.new"),
         (crate::host_roster::ANCHOR_FILE, b"roster-anchor.1234.new"),
         (IDENTITY_FILE, b"key.0123456789ABCDEF0123456789abcdef.new"),
+        // 32 hex digits that are not a version 4 UUID: all zeros, version 1, variant c.
+        (IDENTITY_FILE, b"key.00000000000000000000000000000000.new"),
+        (IDENTITY_FILE, b"key.0123456789ab1def8123456789abcdef.new"),
+        (IDENTITY_FILE, b"key.0123456789ab4defc123456789abcdef.new"),
+        // Process IDs past u32::MAX, zero, or signed.
+        (
+            crate::host_roster::CURRENT_LINK,
+            b"roster-current.4294967296.new",
+        ),
+        (
+            crate::host_roster::CURRENT_LINK,
+            b"roster-current.9999999999.new",
+        ),
+        (crate::host_roster::CURRENT_LINK, b"roster-current.0.new"),
+        (
+            crate::host_roster::CURRENT_LINK,
+            b"roster-current.+1234.new",
+        ),
         (IDENTITY_FILE, b"key.0123456789abcdef0123456789abcde.new"),
         (IDENTITY_FILE, b"key..new"),
         (crate::host_roster::CURRENT_LINK, b"roster-current.abc.new"),
