@@ -14,6 +14,13 @@
  * transparency setting (by style alone), and a device that cannot keep its frame rate while scrolling with the blur on.
  * The second is measured here: frames are timed while an edged box scrolls, and after two scrolls that drop too many of
  * them the root gets `data-edge="fade"` for the rest of the page's life.
+ *
+ * Cost (#1016, #1031). A scroll reads one number, the scroll offset, and writes only when the edge shows or hides: the
+ * scroll range is read with the layout (a resize of the scroller or a child, a change of its children, `update`), never in
+ * a scroll handler, where a read could force a layout another handler left dirty. A change of the scroller's children
+ * visits only the boxes that came or went. Accepted limit: content that overflows without resizing the scroller or any
+ * child of it (an absolutely placed box deep inside) changes the range unseen until the next resize, child change or
+ * `update`; the callers' scrollers hold rows that size their own children.
  */
 
 /** Where an edge sits and how long it is. */
@@ -43,8 +50,12 @@ export interface EdgeOptions {
   fade?(): number;
 }
 
-/** A laid edge. `update` places it again after the layout around it changed. */
-export interface Edge { readonly root: HTMLElement; update(): void; dispose(): void }
+/**
+ * A laid edge. `update` places it again after the layout around it changed. `measure` is the read half of `update`: it
+ * reads and returns the write, so a caller that moves several edges at once reads them all before it writes any and the
+ * page is laid out once, not once per edge.
+ */
+export interface Edge { readonly root: HTMLElement; update(): void; measure(): () => void; dispose(): void }
 
 /** The blur layers of one edge, weakest and longest first. */
 const LAYERS = 3;
@@ -92,7 +103,7 @@ function sample(root: HTMLElement): void {
 }
 
 /** An edge as the shared size watch sees it: measured with the others, then written with the others. */
-interface Laid { measure(): () => void }
+export interface Laid { measure(): () => void }
 /** The edges each watched box belongs to. */
 const watched = new Map<Element, Set<Laid>>();
 /** One watch for every edge on the page: all edges whose boxes changed are measured first and written after, so a resize
@@ -109,6 +120,22 @@ function watchSize(box: Element, laid: Laid): void {
   if (all) { all.add(laid); return; }
   watched.set(box, new Set([laid]));
   sizes?.observe(box);
+}
+/** Stops watching one box for an edge, and stops the shared watch on it once no edge needs it. */
+function unwatchBox(box: Element, laid: Laid): void {
+  const all = watched.get(box);
+  if (all?.delete(laid) && !all.size) { watched.delete(box); sizes?.unobserve(box); }
+}
+/**
+ * Brings an edge's watch up to date after its scroller's children changed. It visits only the nodes in the records, so a
+ * log that appends one line costs O(1), not O(lines). A node that was removed and is still a child (it moved) stays
+ * watched; one that was added and has already left again is not watched. Exported for the tests.
+ */
+export function rewatchChildren(scroller: Element, records: readonly Pick<MutationRecord, "addedNodes" | "removedNodes">[], laid: Laid): void {
+  for (const record of records) {
+    for (const node of record.removedNodes) if (node instanceof Element && node.parentElement !== scroller) unwatchBox(node, laid);
+    for (const node of record.addedNodes) if (node instanceof Element && node.parentElement === scroller) watchSize(node, laid);
+  }
 }
 /** Stops watching every box for an edge. */
 function unwatch(laid: Laid): void {
@@ -129,8 +156,15 @@ export function attachEdge(scroller: HTMLElement, options: EdgeOptions): Edge {
   let shown: boolean | undefined;
   /** What was last written, for the same reason. */
   let placed = "";
-  /** Reads whether content is beyond this side. */
-  const beyond = (): boolean => size > 0 && scroller.clientHeight > 0 && (options.side === "top" ? scroller.scrollTop > 0.5 : scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 0.5);
+  /** How far the scroller can scroll, and whether it has a height: read with the layout by `extent`, never on a scroll. */
+  let range = 0, tall = false;
+  const extent = (): void => {
+    const height = scroller.clientHeight;
+    tall = height > 0;
+    range = scroller.scrollHeight - height;
+  };
+  /** Whether content is beyond this side. It reads only the scroll offset, so a scroll handler never forces a layout. */
+  const beyond = (): boolean => size > 0 && tall && (options.side === "top" ? scroller.scrollTop > 0.5 : scroller.scrollTop < range - 0.5);
   const write = (on: boolean): void => {
     if (on === shown) return;
     shown = on;
@@ -150,6 +184,7 @@ export function attachEdge(scroller: HTMLElement, options: EdgeOptions): Edge {
     const parent = scroller.parentElement;
     const left = scroller.offsetLeft, right = (parent?.clientWidth ?? 0) - left - scroller.offsetWidth;
     const near = options.side === "top" ? scroller.offsetTop : (parent?.clientHeight ?? 0) - scroller.offsetTop - scroller.offsetHeight;
+    extent();
     const on = beyond();
     return () => {
       const next = [near, left, right, size, run, inset, fade].join();
@@ -202,10 +237,11 @@ export function attachEdge(scroller: HTMLElement, options: EdgeOptions): Edge {
   scroller.addEventListener("scroll", onScroll, { passive: true });
   watchSize(scroller, laid);
   for (const child of scroller.children) watchSize(child, laid);
-  const children = new MutationObserver(() => {
+  const children = new MutationObserver((records) => {
     // Boxes that left are let go, so that a long-lived scroller (a log) does not keep every line it ever held.
-    for (const [box, all] of watched) if (box !== scroller && all.has(laid) && box.parentElement !== scroller && all.delete(laid) && !all.size) { watched.delete(box); sizes?.unobserve(box); }
-    for (const child of scroller.children) watchSize(child, laid);
+    rewatchChildren(scroller, records, laid);
+    // New or removed rows change how far the content scrolls: read the range once per batch of changes, never per scroll.
+    extent();
     show();
   });
   children.observe(scroller, { childList: true });
@@ -213,6 +249,7 @@ export function attachEdge(scroller: HTMLElement, options: EdgeOptions): Edge {
   return {
     root,
     update,
+    measure,
     dispose() {
       cancelAnimationFrame(glide);
       scroller.removeEventListener("scroll", onScroll);
