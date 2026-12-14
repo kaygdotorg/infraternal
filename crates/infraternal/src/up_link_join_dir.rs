@@ -409,7 +409,7 @@ impl JoinDir {
 /// Whether the entry `name` of kind `kind` in an identity folder is the agent's: one of
 /// [`IDENTITY_ENTRIES`], or a copy of one the agent was still writing when it stopped under
 /// the exact name the agent gives that copy, and in both cases the kind of entry the agent
-/// writes there ([`infraternal_agent::browser_peers::IdentityEntry::kind_of`]). A folder
+/// writes there ([`infraternal_agent::node_identity::IdentityEntry::kind_of`]). A folder
 /// where the agent writes a file, a file where it keeps a folder, and a name that only looks
 /// like a copy (`key.personal.new`) are someone else's.
 fn agent_entry(name: &OsStr, kind: FileType) -> bool {

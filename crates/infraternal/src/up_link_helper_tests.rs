@@ -905,18 +905,18 @@ async fn files_up_did_not_make_survive_every_clear_of_the_pending_join() {
     // The copies are named by the agent's own writers' helpers, so they are the names a
     // stopped write leaves.
     std::fs::write(
-        infraternal_agent::browser_peers::uuid_temporary(&identity.join("roster-anchor")),
+        infraternal_agent::node_identity::uuid_temporary(&identity.join("roster-anchor")),
         b"half",
     )
     .unwrap();
     std::fs::write(
-        infraternal_agent::browser_peers::uuid_temporary(&identity.join("key")),
+        infraternal_agent::node_identity::uuid_temporary(&identity.join("key")),
         b"half",
     )
     .unwrap();
     std::os::unix::fs::symlink(
         "set-1",
-        infraternal_agent::browser_peers::pid_temporary(&identity.join("roster-current")),
+        infraternal_agent::node_identity::pid_temporary(&identity.join("roster-current")),
     )
     .unwrap();
     let theirs = [
@@ -1174,7 +1174,7 @@ fn a_mounted_agent_folder_stops_the_start_over_before_anything_is_removed() {
         );
         assert!(marked(&join), "{name}: the marker went");
         assert_eq!(
-            infraternal_agent::browser_peers::stored_installation(&join).unwrap(),
+            infraternal_agent::node_identity::stored_installation(&join).unwrap(),
             installation,
             "{name}"
         );
@@ -1372,7 +1372,7 @@ async fn a_mounted_agent_folder_stops_recovery_before_anything_changes() {
             assert_eq!(tree_of(&identity), before, "moved {moved}, {name}");
             assert!(marked(&join), "moved {moved}, {name}: the marker went");
             assert_eq!(
-                infraternal_agent::browser_peers::stored_installation(identity.parent().unwrap())
+                infraternal_agent::node_identity::stored_installation(identity.parent().unwrap())
                     .unwrap(),
                 Some(settle.installation()),
                 "moved {moved}, {name}"
