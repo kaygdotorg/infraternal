@@ -348,8 +348,8 @@ pub(super) fn present(path: &Path) -> io::Result<bool> {
 ///
 /// # Errors
 /// The installation's key file breaks a rule, or a filesystem error; or the offer could not be
-/// read for any reason but the identity being unusable ([`no_usable_offer`]), with text that
-/// says to run up again.
+/// read for any reason but the identity being unusable ([`no_usable_offer`]), with fixed text
+/// that names the error's kind and says to run up again.
 fn settled_offer(
     data: &Path,
 ) -> io::Result<Option<(uuid::Uuid, infraternal_roster::join_link::HostOffer)>> {
@@ -373,28 +373,39 @@ fn settled_offer(
     // recovery then says to start over, or that the folder is not this join's. Any other
     // failure to read it, a transient one among them, is an error that says to run up again
     // and never asks to start over (#801 L1): a start-over would retire an approved identity.
+    // The text names only the error's kind: what a parser or the system said about the files
+    // stays out of it. Reading may already have tidied the mesh folder (the store sweeps its
+    // own leftover temporary files), so the text promises nothing about the files.
     match offer {
         Ok(offer) => Ok(Some((installation, offer))),
         Err(error) if no_usable_offer(&error) => Ok(None),
         Err(error) => Err(io::Error::new(
             error.kind(),
             format!(
-                "up could not read this device's identity to recover its join ({error}); nothing was changed, so run infraternal up again"
+                "up could not read this device's identity to recover its join ({}); run infraternal up again, and report this if it happens again",
+                error.kind()
             ),
         )),
     }
 }
 
 /// Whether `error`, from building the offer of an identity, says no offer can be made from
-/// that identity at all (#801 L1): its key file is not a private key file of the right size
-/// (`PermissionDenied`) or has an unknown format (`InvalidData`), or the offer breaks the
-/// record rules (`InvalidInput`, from `HostOffer::new`). Every other error is a failure to
-/// read, which a later run may not see.
-fn no_usable_offer(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
-    )
+/// that identity at all (#801 L1). Only refusals that carry their own type count, never an
+/// error kind alone: the mesh key file breaks a key rule or is not 32 bytes
+/// (`infraternal_plugin_mesh::node_state::KeyFileRefused`), or the offer breaks a record rule
+/// ([`infraternal_roster::join_link::OfferError`]). Everything else is a failure to read that
+/// a later run may not see, even with the same kind: an `EACCES` from the system opening a
+/// valid key, or a machine ID that could not be read for the mesh enrolment (both
+/// `PermissionDenied`).
+pub(super) fn no_usable_offer(error: &io::Error) -> bool {
+    let Some(inner) = error.get_ref() else {
+        return false;
+    };
+    #[cfg(feature = "plugin-mesh")]
+    if inner.is::<infraternal_plugin_mesh::node_state::KeyFileRefused>() {
+        return true;
+    }
+    inner.is::<infraternal_roster::join_link::OfferError>()
 }
 
 #[cfg(test)]

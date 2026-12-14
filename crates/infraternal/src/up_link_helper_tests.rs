@@ -1704,18 +1704,88 @@ async fn a_failed_read_of_the_identity_never_asks_to_start_over() {
     let result = recovered(&join, &agent, InstallState::Unfinished);
     super::recover_settle::fail_offer_reads(false);
     let error = result.unwrap_err();
-    let text = error.to_string();
-    assert!(
-        text.ends_with("nothing was changed, so run infraternal up again"),
-        "{text}"
+    assert_eq!(
+        error.to_string(),
+        "up could not read this device's identity to recover its join (other error); run infraternal up again, and report this if it happens again"
     );
-    assert!(!text.contains("start-over"), "{text}");
     assert_eq!(tree_of(&identity), before);
     assert!(marked(&join));
     assert_eq!(
         recovered(&join, &agent, InstallState::Unfinished).unwrap(),
         Recovered::Fresh
     );
+}
+
+/// The mesh key in the identity recovery would take back cannot be opened (#801 L1): a real
+/// `EACCES` from the system, which a later run may not see. The run stops with an error that
+/// says to run up again, never [`Recovered::StartOver`]. A key that breaks a key rule (mode
+/// 0644) is one no later run will accept, so recovery asks to start over, with nothing
+/// changed. Once the key is right again, the same recovery takes the settle back. The test
+/// user must be one the mode binds (not root), as the runner's rows are.
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
+#[tokio::test]
+async fn only_a_mesh_key_that_breaks_a_rule_asks_to_start_over() {
+    let root = Scratch::new();
+    let (join, _, settle, agent) = settled_join(&root).await;
+    settle.apply(&agent).unwrap();
+    let key = agent
+        .join(IDENTITY_FOLDER)
+        .join(MESH_FOLDER)
+        .join("mesh-private-key");
+    let set_mode = |mode| {
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o000);
+    assert!(
+        std::fs::File::open(&key).is_err(),
+        "the test user can open a 0000 file; run it as a user the mode binds"
+    );
+    let error = recovered(&join, &agent, InstallState::Unfinished).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "up could not read this device's identity to recover its join (permission denied); run infraternal up again, and report this if it happens again"
+    );
+    assert!(marked(&join));
+    set_mode(0o644);
+    let before = tree_of(&agent.join(IDENTITY_FOLDER));
+    assert_eq!(
+        recovered(&join, &agent, InstallState::Unfinished).unwrap(),
+        Recovered::StartOver
+    );
+    assert_eq!(tree_of(&agent.join(IDENTITY_FOLDER)), before);
+    assert!(marked(&join));
+    set_mode(0o600);
+    assert_eq!(
+        recovered(&join, &agent, InstallState::Unfinished).unwrap(),
+        Recovered::Fresh
+    );
+}
+
+/// Only a refusal that carries its own type means no offer can be made from an identity
+/// (#801 L1). An error kind alone never does: not a real `EACCES`, not a machine ID the
+/// mesh enrolment could not read (both `PermissionDenied`), not a bare `InvalidData`. An
+/// offer that breaks a record rule does.
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
+#[test]
+fn only_a_typed_refusal_means_no_usable_offer() {
+    use super::recover_settle::no_usable_offer;
+    use infraternal_plugin_mesh::node::MachineBindingError;
+    use std::io::{Error, ErrorKind};
+    let transient = [
+        Error::from_raw_os_error(nix::libc::EACCES),
+        Error::new(ErrorKind::PermissionDenied, MachineBindingError::MissingId),
+        Error::from(ErrorKind::PermissionDenied),
+        Error::from(ErrorKind::InvalidData),
+        Error::new(ErrorKind::InvalidInput, "a field rule, as text"),
+    ];
+    for error in transient {
+        assert!(!no_usable_offer(&error), "{error:?}");
+    }
+    let refused = Error::new(
+        ErrorKind::InvalidInput,
+        infraternal_roster::join_link::OfferError::Invalid("a field rule"),
+    );
+    assert!(no_usable_offer(&refused), "{refused:?}");
 }
 
 /// The undo's look for the mesh folder in the agent's folder fails (#801 L1; the test seam

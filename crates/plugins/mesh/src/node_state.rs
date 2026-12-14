@@ -36,6 +36,26 @@ mod delta;
 /// Bound public snapshots consistently with the macOS node's state reader.
 #[cfg(target_os = "linux")]
 const MAX_PUBLIC_STATE_BYTES: u64 = 16 * 1024 * 1024;
+/// Why [`Store::read_private_key`] refused the private key file it found: the file breaks a key
+/// rule (not a plain file of this user's, a second link, other mode bits than 0600) or is not 32
+/// bytes. It rides inside the `io::Error` (`PermissionDenied` or `InvalidData`, as before), so a
+/// caller can tell this key, which no later read will accept, apart from a failure to read it
+/// (an `EACCES` from the system, an I/O error), which a later run may not see: `up`'s recovery
+/// asks to start over only for this refusal (#801 L1). Look for it with
+/// `error.get_ref().is_some_and(|inner| inner.is::<KeyFileRefused>())`.
+#[derive(Debug)]
+pub struct KeyFileRefused(&'static str);
+
+impl std::fmt::Display for KeyFileRefused {
+    /// The refusal's own text, which names the rule the file breaks.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+/// So the refusal can be the payload of an `io::Error`.
+impl std::error::Error for KeyFileRefused {}
+
 /// One node's durable local state: public snapshot, routes, identity record, private key and rotation journal.
 /// A shared directory lease stays open for this store's lifetime, so migration cannot move state while
 /// this handle can write. Short writer locks serialize updates from independent stores.
@@ -1116,7 +1136,9 @@ impl Store {
     }
     /// Read the private key through a checked no-follow descriptor.
     /// # Errors
-    /// Refuses symlinks, wrong ownership or mode, and non-32-byte data.
+    /// Refuses a file of another kind, owner, link count or mode, and non-32-byte data, each
+    /// with a [`KeyFileRefused`] inside. A link at the name fails the no-follow open; that and
+    /// every other error is a failure to read the file.
     pub fn read_private_key(&self) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
         match OpenOptions::new()
             .read(true)
@@ -1131,12 +1153,18 @@ impl Store {
                     || metadata.mode() & 0o777 != 0o600
                     || metadata.len() != 32
                 {
-                    return Err(io::ErrorKind::PermissionDenied.into());
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        KeyFileRefused("the mesh private key is not a private 32-byte key file"),
+                    ));
                 }
                 let mut key = Zeroizing::new(Vec::with_capacity(32));
                 file.read_to_end(&mut key)?;
                 if key.len() != 32 {
-                    return Err(io::ErrorKind::InvalidData.into());
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        KeyFileRefused("the mesh private key is not 32 bytes"),
+                    ));
                 }
                 Ok(Some(key))
             }

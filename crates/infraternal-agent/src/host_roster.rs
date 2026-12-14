@@ -517,7 +517,9 @@ pub fn genesis_admit(input: &[u8], execution_uid: Option<u32>) -> io::Result<Vec
 /// in the unprivileged `up` process and never reaches the key holder (#801 L1).
 ///
 /// # Errors
-/// The identity key or mesh folder cannot be read, or a field breaks a §5 rule.
+/// The identity key or mesh folder cannot be read, or a field breaks a §5 rule: then the
+/// `InvalidInput` error holds the [`infraternal_roster::join_link::OfferError`] itself, so a
+/// caller can tell an offer no later run can make from a failure to read (#801 L1).
 pub fn own_offer(
     home: &IdentityHome,
     name: String,
@@ -533,7 +535,7 @@ pub fn own_offer(
         execution_uid,
         name,
     )
-    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 }
 
 /// The possession-proof signer the key holder hands to [`link::LinkHost::sign`]: the node
