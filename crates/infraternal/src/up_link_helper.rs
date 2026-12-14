@@ -45,6 +45,7 @@
 
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use infraternal_agent::browser_peers::IdentityHome;
@@ -516,6 +517,10 @@ pub(super) struct Settle {
     /// in their own).
     #[cfg(feature = "plugin-mesh")]
     enrolment: EnrolmentSource,
+    /// Whether [`Settle::undo`] has moved the identity back into the pending join and synced
+    /// that. Until then a failed undo may leave the keys in the agent's folder
+    /// ([`Settle::may_leave_keys_for_rollback`]).
+    identity_back: AtomicBool,
     /// Tests only: make [`Settle::undo`] fail at one step, as a full disk or a dying device
     /// would.
     #[cfg(test)]
@@ -548,9 +553,25 @@ impl Settle {
             offer,
             #[cfg(feature = "plugin-mesh")]
             enrolment: crate::remote::local_mesh_enrolment,
+            identity_back: AtomicBool::new(false),
             #[cfg(test)]
             fail_undo: None,
         }
+    }
+
+    /// Whether the installer's rollback could take this device's keys with the agent's folder
+    /// after [`Self::undo`] failed (#801 L1): true until the undo has moved the identity back
+    /// into the pending join and synced that. An undo that found the identity already out of
+    /// the agent's folder still answers true: holding the installer then keeps more than it
+    /// needs to, never less. On any undo failure while this is true,
+    /// [`activate_settled`] holds the installer, so no failure the checks before the undo did
+    /// not foresee (the mesh crate's own refusals of a key's mode, owner or links among them)
+    /// can let the rollback remove the identity and its keys.
+    ///
+    /// A platform whose undo puts a key back from elsewhere in the agent's state as a step of
+    /// its own answers true until that step is done too, here.
+    pub(super) fn may_leave_keys_for_rollback(&self) -> bool {
+        !self.identity_back.load(Ordering::SeqCst)
     }
 
     /// The same settle, whose [`Self::undo`] fails at `step`.
@@ -710,9 +731,9 @@ impl Settle {
     /// # Errors
     /// A folder in the identity on another device, a link on a key's or roster's path, a key
     /// or the anchor that is not a plain file, or a failed look for where the identity is, all
-    /// refused before anything changed ([`Unchanged`]: [`activate_settled`] then holds the
-    /// installer, so the key stays), or a filesystem error; the key may then go with the
-    /// rollback.
+    /// refused before anything changed ([`Unchanged`]), or any other error. Until the identity
+    /// is shown out of `agent`, [`Self::may_leave_keys_for_rollback`] stays true, and
+    /// [`activate_settled`] holds the installer on either, so the keys stay.
     pub(super) fn undo(&self, agent: &Path) -> io::Result<Undone> {
         let from = agent.join(IDENTITY_FOLDER);
         let to = self.join.data.join(IDENTITY_FOLDER);
@@ -743,6 +764,7 @@ impl Settle {
             open_join_folder(&self.join.data)?;
             std::fs::rename(&from, &to)?;
             std::fs::File::open(&self.join.data)?.sync_all()?;
+            self.identity_back.store(true, Ordering::SeqCst);
         }
         #[cfg(test)]
         self.undo_fails_at(UndoStep::Unpin)?;
@@ -907,17 +929,20 @@ pub(super) fn kept_for_next_up(error: &io::Error) -> bool {
 /// and the installer keeps its journal (`Install::quiesce`), so the next `up` recovers once
 /// the service is stopped.
 ///
-/// When the undo refuses before it changes anything (a folder of the identity on another
-/// device, or a link on a key's or roster's path; [`Unchanged`]), the identity is still in
-/// `agent`, and the installer's rollback would remove it with that folder, following a mount
-/// into whatever is there. So `hold` is called: the installer must then change nothing on
-/// rollback and keep its journal, as after a failed `quiesce` (#801 L1). The error is then
-/// [`KeptForNextUp`].
+/// When the undo refuses before it changes anything ([`Unchanged`]), or fails in any way
+/// while the identity may still be in `agent` ([`Settle::may_leave_keys_for_rollback`]),
+/// the installer's rollback would remove the identity and its keys with that folder,
+/// following a mount into whatever is there. So `hold` is called: the installer must then
+/// change nothing on rollback and keep its journal, as after a failed `quiesce` (#801 L1),
+/// and the settle marker stays for the next `up`. The error is then [`KeptForNextUp`]. Only
+/// an undo that failed after the identity was shown back in the pending join lets the
+/// rollback go on.
 ///
 /// # Errors
 /// Settling or activation failed; after a failed activation the identity is back in the
-/// pending join, unless the service could not be shown stopped or the undo refused
-/// ([`KeptForNextUp`]). When the join must start over, the error is [`MustStartOver`].
+/// pending join, unless the service could not be shown stopped or the undo failed before
+/// the identity was back ([`KeptForNextUp`]). When the join must start over, the error is
+/// [`MustStartOver`].
 pub(super) fn activate_settled<I>(
     settle: Option<&Settle>,
     agent: &Path,
@@ -967,8 +992,9 @@ pub(super) fn activate_settled<I>(
                 MustStartOver,
             ))
         }
-        // Nothing changed, and the identity may be in `agent`: the installer keeps it all.
-        Err(error) if left_unchanged(&error) => {
+        // Nothing changed, or the identity and its keys may still be in `agent` (#801 L1):
+        // the installer keeps it all.
+        Err(error) if left_unchanged(&error) || settle.may_leave_keys_for_rollback() => {
             hold(installer);
             eprintln!("{failed}");
             eprintln!(
@@ -976,9 +1002,10 @@ pub(super) fn activate_settled<I>(
             );
             Err(io::Error::new(error.kind(), KeptForNextUp(error)))
         }
-        // The marker stays: the next `up` checks what is left before anything else and
-        // either recovers the join or asks to start over (`recover`), never making fresh keys
-        // while the approved record is live.
+        // The identity is back in the pending join, out of the rollback's way, and the marker
+        // stays: the next `up` checks what is left before anything else and either recovers
+        // the join or asks to start over (`recover`), never making fresh keys while the
+        // approved record is live.
         Err(error) => {
             eprintln!(
                 "infraternal up could not put this device's join back: {error}. The next infraternal up checks it first."

@@ -2336,20 +2336,22 @@ mod tests {
         }
     }
 
-    /// A failed first start whose join undo refuses (#801 L1), all the way through the
-    /// installer's drop, in three ways: the identity moved into the agent's folder holds a
+    /// A failed first start whose join undo refuses or fails (#801 L1), all the way through
+    /// the installer's drop, in four ways: the identity moved into the agent's folder holds a
     /// folder that reads as on another device (the join's test seam), its mesh key is
-    /// replaced by a link to a copy outside when the start fails, or a folder stands where
-    /// the mesh crate keeps a plain file (its public file). The undo refuses before it
-    /// changes anything, `activate_settled` holds the installer, and its drop changes
-    /// nothing: what the "mounted" folder holds, the link and its copy, or the folder and the
-    /// mesh key, the installation ID, the settle marker and the install's records all stay
-    /// for the next `up`.
+    /// replaced by a link to a copy outside when the start fails, a folder stands where the
+    /// mesh crate keeps a plain file (its public file), or the mesh key's mode is not private
+    /// (#1027: no check before the undo looks at it, and the mesh crate's reset refuses it as
+    /// a plain error, with the identity still in the agent's folder). The undo changes
+    /// nothing, `activate_settled` holds the installer, and its drop changes nothing: what
+    /// the "mounted" folder holds, the link and its copy, the folder or the mode and the mesh
+    /// key, the installation ID, the settle marker and the install's records all stay for
+    /// the next `up`.
     #[cfg(feature = "plugin-mesh")]
     #[test]
     fn a_refused_join_undo_holds_the_rollback_and_keeps_the_keys() {
         use crate::up_link_helper::{InstallState, tests as link};
-        for case in ["mounted", "linked", "mesh folder"] {
+        for case in ["mounted", "linked", "mesh folder", "mesh key mode"] {
             let owner = nix::unistd::geteuid().as_raw();
             let fixture = super::j218_review::Fixture::new();
             let manager = fixture.0.join("systemctl");
@@ -2396,6 +2398,10 @@ mod tests {
                             }
                             fs::create_dir(&public).unwrap();
                         }
+                        "mesh key mode" => {
+                            use std::os::unix::fs::PermissionsExt as _;
+                            fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+                        }
                         _ => {
                             fs::create_dir(&mounted).unwrap();
                             fs::write(mounted.join("notes"), b"theirs").unwrap();
@@ -2425,6 +2431,12 @@ mod tests {
                         "mesh-public.json is a link or not a plain file where up expects one of this device's own files, so up changed nothing in it; report this before you run infraternal up again"
                     );
                     assert!(public.is_dir());
+                    assert_eq!(fs::read(&key).unwrap().len(), 32);
+                }
+                "mesh key mode" => {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let mode = fs::symlink_metadata(&key).unwrap().permissions().mode();
+                    assert_eq!(mode & 0o777, 0o644);
                     assert_eq!(fs::read(&key).unwrap().len(), 32);
                 }
                 _ => {

@@ -1723,27 +1723,62 @@ async fn a_mounted_agent_folder_stops_the_undo_before_anything_changes() {
     assert!(std::fs::symlink_metadata(&identity).is_err());
 }
 
-/// An undo that failed before it moved anything (#901), so the installer's
-/// rollback then took the agent's folder and the identity with it: the marker stays, and the
-/// next run is told to start over, never offered fresh keys while the record is live. Only
-/// `--start-over` clears it. This is the failed undo, not [`Undone::StartOver`].
+/// An undo that fails before it moved anything (#801 L1), with a plain error (not a
+/// refusal the checks before it typed [`Unchanged`]): the identity is still in the agent's
+/// folder, so `activate_settled` holds the installer as for a refusal, and nothing the
+/// rollback would remove goes: the identity, its mesh key and the marker all stay.
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn a_failed_undo_holds_the_installer_while_the_identity_is_in_the_agent_folder() {
+    let root = Scratch::new();
+    let (join, _, settle, agent) = settled_join(&root).await;
+    let settle = settle.failing_undo_at(UndoStep::Reset);
+    let identity = agent.join(IDENTITY_FOLDER);
+    let mut before = Vec::new();
+    let mut held = false;
+    let result = activate_settled(
+        Some(&settle),
+        &agent,
+        &mut held,
+        |_installer| {
+            before = tree_of(&identity);
+            Err(io::Error::other("the service did not start"))
+        },
+        |_installer| Ok(()),
+        |installer| *installer = true,
+    );
+    let error = result.unwrap_err();
+    assert!(kept_for_next_up(&error), "{error}");
+    assert!(!left_unchanged(&error), "{error}");
+    assert_eq!(error.to_string(), "the test stopped the undo here");
+    assert!(held, "the installer was not held");
+    assert!(settle.may_leave_keys_for_rollback());
+    assert_ne!(
+        before,
+        Vec::new(),
+        "the identity was not in the agent's folder"
+    );
+    assert_eq!(tree_of(&identity), before);
+    assert!(marked(&join));
+}
+
+/// An undo that failed before it moved anything (#901), after which the agent's folder went
+/// anyway (the installer is held then, but a run killed at that moment or a person can still
+/// remove the folder), the identity with it: the marker stays, and the next run is told to
+/// start over, never offered fresh keys while the record is live. Only `--start-over` clears
+/// it. This is the failed undo, not [`Undone::StartOver`].
 #[cfg(feature = "plugin-mesh")]
 #[tokio::test]
 async fn a_failed_undo_makes_the_next_run_start_over() {
     let root = Scratch::new();
     let (join, offer, settle, agent) = settled_join(&root).await;
     let settle = settle.failing_undo_at(UndoStep::Reset);
-    let result = activate_settled(
-        Some(&settle),
-        &agent,
-        &mut (),
-        |&mut ()| Err(io::Error::other("the service did not start")),
-        |&mut ()| Ok(()),
-        |&mut ()| panic!("the installer is held only after a refused undo"),
+    settle.apply(&agent).unwrap();
+    assert_eq!(
+        settle.undo(&agent).unwrap_err().to_string(),
+        "the test stopped the undo here"
     );
-    assert_eq!(result.unwrap_err().to_string(), "the service did not start");
     assert!(marked(&join), "a failed undo left no record");
-    // The installer's rollback removes the agent's folder, the identity in it too.
     std::fs::remove_dir_all(&agent).unwrap();
     assert_eq!(
         recovered(&join, &agent, InstallState::Absent).unwrap(),
@@ -1857,6 +1892,7 @@ async fn an_undo_cut_off_after_the_move_back_is_finished_next_time() {
         |&mut ()| panic!("the installer is held only after a refused undo"),
     )
     .unwrap_err();
+    assert!(!settle.may_leave_keys_for_rollback());
     assert!(marked(&join));
     assert!(host_roster::holds_anchor(&settle.join).unwrap());
     std::fs::remove_dir_all(&agent).unwrap();
