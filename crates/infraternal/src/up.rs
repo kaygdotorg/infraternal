@@ -1608,6 +1608,7 @@ fn install_handoff(
                         install.activate(&source, (metadata.dev(), metadata.ino()), host)
                     },
                     macos::Install::quiesce,
+                    macos::Install::hold,
                 );
                 activation.map_err(|error| activation_failure(&error))
             }
@@ -1652,7 +1653,7 @@ fn activation_failure(error: &io::Error) -> Failure {
         return Failure::Partial;
     }
     #[cfg(target_os = "macos")]
-    if macos::service_still_running(error) {
+    if macos::service_still_running(error) || crate::up_link_helper::kept_for_next_up(error) {
         return Failure::Partial;
     }
     eprintln!("{error}");

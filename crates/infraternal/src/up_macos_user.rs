@@ -1570,10 +1570,13 @@ async fn enroll_and_start(
         install,
         |install| install.activate(executable, host_id, cancelled),
         Install::quiesce,
+        Install::hold,
     )
     .map_err(|error| {
         // `activate_settled` has already said why the agent and the keys stay.
-        if !super::macos::service_still_running(&error) {
+        if !super::macos::service_still_running(&error)
+            && !crate::up_link_helper::kept_for_next_up(&error)
+        {
             eprintln!("{error}");
         }
         Failure::Partial
@@ -1690,6 +1693,16 @@ impl Install {
             self.held = true;
             super::macos::still_running(error)
         })
+    }
+
+    /// Keep everything this install wrote for the next `up`: its rollback then changes
+    /// nothing. `up_link_helper::activate_settled` calls this when the join's undo after a
+    /// failed start refused to change anything (#801 L1, #876): the identity is still in the
+    /// install's data folder and the key in its state folder, both of which the rollback
+    /// would remove whole, following a mount inside them. The next `up` recovers the join
+    /// first, and its own checks refuse the same folders until they are put right.
+    fn hold(&mut self) {
+        self.held = true;
     }
 
     /// Track the inode published by this run so rollback preserves a replacement.
@@ -2166,6 +2179,65 @@ mod rollback_tests {
             b"replacement directory"
         );
         assert_eq!(fs::read_link(receipt).unwrap(), data.join("keep"));
+    }
+
+    /// A failed first start whose join undo refuses (#801 L1, #876), all the way through this
+    /// install's drop: the identity the settle moved into the install's data folder holds a
+    /// folder that reads as on another device (the join's test seam) when the start fails.
+    /// The undo refuses, `activate_settled` holds the install ([`Install::hold`]), and its drop
+    /// changes nothing: what the "mounted" folder holds, the identity, the mesh key in the
+    /// state folder and the settle marker all stay for the next `up`. Without the hold, the
+    /// rollback would remove the data and state folders whole.
+    #[cfg(feature = "plugin-mesh")]
+    #[test]
+    fn a_refused_join_undo_holds_the_user_rollback_and_keeps_the_keys() {
+        use crate::up_link_helper::tests as link;
+        let home = Home::new();
+        let uid = nix::unistd::geteuid().as_raw();
+        let paths = Paths::from_home(home.0.clone());
+        let (data, state) = (paths.data.clone(), paths.state.clone());
+        let join = home.0.join("join");
+        // The settle moves the key into this install's state folder, as `run_install` asks.
+        let settle = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(link::settle_for_install(&join))
+            .with_mesh_state(&state);
+        // The helper was there before this run, so the drop never asks to remove one.
+        let mut install = Install::new(paths, uid, true);
+        install.directories().unwrap();
+        let identity = data.join("node-identity");
+        let mounted = identity.join("roster").join("mounted");
+        let result = crate::up_link_helper::activate_settled(
+            Some(&settle),
+            &data,
+            &mut install,
+            |_| {
+                fs::create_dir(&mounted).unwrap();
+                fs::write(mounted.join("notes"), b"theirs").unwrap();
+                link::mark_mounted(&mounted);
+                Err(io::Error::other("the agent did not start"))
+            },
+            Install::quiesce,
+            Install::hold,
+        );
+        let error = result.unwrap_err();
+        assert!(crate::up_link_helper::kept_for_next_up(&error), "{error}");
+        drop(install);
+        link::clear_mounted();
+        assert_eq!(fs::read(mounted.join("notes")).unwrap(), b"theirs");
+        assert!(
+            state
+                .join(infraternal_plugin_mesh::macos_key::KEY_FILE)
+                .is_file(),
+            "the rollback took the key"
+        );
+        assert_eq!(
+            infraternal_agent::node_identity::stored_installation(&data).unwrap(),
+            Some(settle.installation())
+        );
+        assert!(link::still_marked(&join));
     }
 
     /// Remove an empty cache this run created and keep an earlier cache and durable reservations.

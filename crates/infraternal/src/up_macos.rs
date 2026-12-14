@@ -652,6 +652,17 @@ impl Install {
         })
     }
 
+    /// Keep everything this install wrote, its journal included, for the next `up`: its
+    /// rollback then changes nothing. `up_link_helper::activate_settled` calls this when the
+    /// join's undo after a failed start refused to change anything (#801 L1, #876): the
+    /// identity is still in the agent's folder and the key in the machine state folder, both
+    /// of which the rollback would remove whole, following a mount inside them. The next `up`
+    /// recovers the join under the journal's lock, and its own checks refuse the same folders
+    /// until they are put right.
+    pub(super) fn hold(&mut self) {
+        self.held = true;
+    }
+
     /// Stop the service if this run started it, then remove only this run's own paths. A held
     /// install ([`Install::quiesce`]) changes nothing.
     fn rollback(&mut self) {
