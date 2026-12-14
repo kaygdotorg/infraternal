@@ -526,6 +526,8 @@ pub(super) struct Settle {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum UndoStep {
+    /// The first look, for where the identity is: it fails as an I/O error would.
+    Lookup,
     /// Before anything moved: the identity stays in the agent's folder.
     Reset,
     /// After the identity moved back, before the pin is taken back.
@@ -706,14 +708,18 @@ impl Settle {
     /// to the installer's rollback.
     ///
     /// # Errors
-    /// A folder in the identity on another device, a link on a key's or roster's path, or a
-    /// key or the anchor that is not a plain file, refused before anything changed ([`Unchanged`]: [`activate_settled`] then holds the
+    /// A folder in the identity on another device, a link on a key's or roster's path, a key
+    /// or the anchor that is not a plain file, or a failed look for where the identity is, all
+    /// refused before anything changed ([`Unchanged`]: [`activate_settled`] then holds the
     /// installer, so the key stays), or a filesystem error; the key may then go with the
     /// rollback.
     pub(super) fn undo(&self, agent: &Path) -> io::Result<Undone> {
         let from = agent.join(IDENTITY_FOLDER);
         let to = self.join.data.join(IDENTITY_FOLDER);
-        let present = std::fs::symlink_metadata(&from).is_ok();
+        // Only "nothing there" sends the check to the pending join: any other failure to look
+        // is a refusal before anything changed (#801 L1), never read as the identity being
+        // back already.
+        let present = self.identity_in(&from).map_err(unchanged)?;
         // The agent folders the undo resets or removes are checked where the identity is now,
         // before anything changes (#801 L1); a refusal is a failed undo, so the marker stays.
         join_dir::check_identity_at(if present { agent } else { &self.join.data })
@@ -737,6 +743,22 @@ impl Settle {
         // [`recover`].
         unmark(&self.join.data)?;
         Ok(undone)
+    }
+
+    /// Whether something is at `identity`, the identity's place in the agent's folder, looked
+    /// at without following a link: `false` only when nothing is there. In tests a settle made
+    /// with [`UndoStep::Lookup`] fails here, as a transient I/O error would.
+    ///
+    /// # Errors
+    /// The look failed for any reason other than nothing being there.
+    fn identity_in(&self, identity: &Path) -> io::Result<bool> {
+        #[cfg(test)]
+        self.undo_fails_at(UndoStep::Lookup)?;
+        match std::fs::symlink_metadata(identity) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// The mesh half of [`Self::undo`], in the agent's folder before the move back.

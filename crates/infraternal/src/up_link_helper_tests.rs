@@ -1571,6 +1571,40 @@ async fn a_refused_undo_holds_the_installer() {
     assert!(marked(&join));
 }
 
+/// The undo's first look, for where the identity is (#801 L1): when it fails for any reason
+/// other than nothing being there (an I/O error, made through the test seam), the undo
+/// refuses as [`Unchanged`] and never takes it to mean the identity is back in the pending
+/// join. Through `activate_settled` the installer is then held, and the identity, its mesh
+/// key and the marker stay in the agent's folder.
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn a_failed_look_for_the_identity_holds_the_installer() {
+    let root = Scratch::new();
+    let (join, _, settle, agent) = settled_join(&root).await;
+    let settle = settle.failing_undo_at(UndoStep::Lookup);
+    let identity = agent.join(IDENTITY_FOLDER);
+    let mut before = Vec::new();
+    let mut held = false;
+    let result = activate_settled(
+        Some(&settle),
+        &agent,
+        &mut held,
+        |_installer| {
+            before = tree_of(&identity);
+            Err(io::Error::other("the service did not start"))
+        },
+        |_installer| Ok(()),
+        |installer| *installer = true,
+    );
+    let error = result.unwrap_err();
+    assert!(kept_for_next_up(&error), "{error}");
+    assert_eq!(error.to_string(), "the test stopped the undo here");
+    assert!(held, "the installer was not held");
+    assert!(!before.is_empty());
+    assert_eq!(tree_of(&identity), before);
+    assert!(marked(&join));
+}
+
 /// The undo after a failed start (#801 L1) checks the identity's agent folders before it
 /// resets the mesh folder or takes back the pin: with the roster store in the agent's folder
 /// on another device (marked so through the test seam), the undo fails with nothing changed,
