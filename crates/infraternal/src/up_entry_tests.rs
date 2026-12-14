@@ -973,6 +973,81 @@ fn uninstall_leaves_pending_join_contents_it_cannot_prove() {
     assert!(join.join("settling").exists());
 }
 
+/// Files a person keeps in the pending join survive a real `uninstall --system` and the joins
+/// after it (#801 L1), one after the other on the same device: a file beside the leftover
+/// marker, and a folder at the identity folder's name that holds only notes. The uninstall
+/// removes the proven marker and the install, keeps both, and names the folder. The next
+/// `up --start-over` keeps the identity folder whole, since it isn't an identity (no key, no
+/// mesh), and its offer makes its key beside the notes; the start-over after that removes that
+/// key and its mesh folder, keeps the notes, and offers new keys.
+#[test]
+fn files_in_the_pending_join_survive_the_uninstall_and_the_next_joins() {
+    let owner = nix::unistd::geteuid().as_raw();
+    let machine = Substitute::new(true);
+    let host = uuid::Uuid::new_v4();
+    let old = committed_with_leftover_join(&machine.0, host);
+    let join = machine.0.join("var/lib/infraternal/join");
+    let identity = join.join("node-identity");
+    fs::write(join.join("notes"), "kept\n").unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&identity).unwrap();
+    fs::write(identity.join("notes"), "kept\n").unwrap();
+    let kept = |folder: &Path| {
+        assert_eq!(
+            fs::read_to_string(folder.join("notes")).unwrap(),
+            "kept\n",
+            "{}",
+            folder.display()
+        );
+    };
+    let left = super::install::uninstall::tests::uninstall_system(&machine.0, owner, host).unwrap();
+    assert!(!machine.0.join("var/lib/infraternal/agent").exists());
+    assert!(!join.join("settling").exists(), "{left:?}");
+    kept(&join);
+    kept(&identity);
+    assert!(
+        left.iter().any(|line| line
+            == &format!(
+                "Left {} because it holds files this install didn't make.",
+                join.display()
+            )),
+        "{left:?}"
+    );
+
+    let lock = crate::up_link_helper::lock_join(&machine.0).unwrap();
+    let (recovered, _) = super::link_flow::recover_settle(&Machine::this(), false, &lock).unwrap();
+    assert_eq!(recovered, crate::up_link_helper::Recovered::Nothing);
+    let first = crate::up_link_helper::fresh_holder_locked(
+        &join,
+        "build-01".to_owned(),
+        true,
+        &lock,
+        recovered,
+    )
+    .unwrap()
+    .offer()
+    .clone();
+    kept(&join);
+    kept(&identity);
+    assert_ne!(first.installation_id.0, old.installation_id.0);
+    assert!(identity.join("key").is_file());
+
+    let second = crate::up_link_helper::fresh_holder_locked(
+        &join,
+        "build-01".to_owned(),
+        true,
+        &lock,
+        recovered,
+    )
+    .unwrap()
+    .offer()
+    .clone();
+    kept(&join);
+    kept(&identity);
+    assert_ne!(second.installation_id.0, first.installation_id.0);
+    assert_ne!(second.identity_key, first.identity_key);
+    assert!(join.join("retired-1/agent").is_dir());
+}
+
 /// How a join can be cut off after the roster commit landed, before anything finished
 /// installing (#801 L1): what the device has then.
 #[derive(Clone, Copy, Debug)]
