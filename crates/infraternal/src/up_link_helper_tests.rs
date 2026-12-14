@@ -1883,6 +1883,9 @@ async fn a_failed_read_of_the_identity_never_asks_to_start_over() {
         "up could not read this device's identity to recover its join (other error); run infraternal up again, and report this if it happens again"
     );
     assert_eq!(tree_of(&identity), before);
+    // A Mac's recovery reads the offer before the key leaves the node's state folder (#876).
+    #[cfg(target_os = "macos")]
+    assert!(key_in_state(&root.0), "the failed read moved the key");
     assert!(marked(&join));
     assert_eq!(recover().unwrap(), Recovered::Fresh);
 }

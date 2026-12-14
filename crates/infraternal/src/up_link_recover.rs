@@ -320,9 +320,11 @@ pub(crate) fn check_mac_identities(join: &Path, agent: &Path) -> io::Result<()> 
 /// in `install` as its journal says, that journal's offer digest `journal_offer`, and
 /// `remove_half_install`, which removes the unfinished install's leftovers and its journal.
 ///
-/// The order, agreed with the orchestrator and JL1-UP on #876 and #801: the key goes back
-/// beside the identity, wherever that is, before anything else, so the offer's digest is
-/// checked with the key it names; then the identity goes back and the pin is taken back; only
+/// The order, agreed with the orchestrator and JL1-UP on #876 and #801: the offer is read
+/// first, naming the key where the settle put it (the node's state folder), so a failed read
+/// moves nothing; then the key goes back beside the identity, wherever that is, so the offer's
+/// digest is checked with the key it names and a start-over finds the state folder free;
+/// then the identity goes back and the pin is taken back; only
 /// then, for an unfinished install, are its leftovers removed; the marker goes last. A step
 /// that fails stops there and keeps the marker, and a rerun picks up where it stopped.
 ///
@@ -404,16 +406,25 @@ pub(crate) fn recover_mac(
         (false, true) => join,
         (false, false) => return Ok(Recovered::StartOver),
     };
-    // The key first: the offer names it, and it is read from beside the identity.
-    if infraternal_plugin_mesh::macos_key::public_key(state)?.is_some() {
+    // The offer is read before anything moves: a failed read asks for another run, so it must
+    // leave the key where it was (#801 L1). The offer names the key; while a settle has it
+    // in the node's state folder, it is taken from there, as [`mac_identity_digest`] does.
+    let state_key = infraternal_plugin_mesh::macos_key::public_key(state)?;
+    let read = settled_offer(data)?;
+    // Then the key goes back beside the identity, on every way on from here: a fresh install,
+    // the start-over one too, refuses a state folder that still holds a key.
+    if state_key.is_some() {
         infraternal_plugin_mesh::macos_key::return_join_key(
             state,
             &data.join(IDENTITY_FOLDER).join(super::MESH_FOLDER),
         )?;
     }
-    let Some((installation, offer)) = settled_offer(data)? else {
+    let Some((installation, mut offer)) = read else {
         return Ok(Recovered::StartOver);
     };
+    if offer.wireguard_key.is_none() {
+        offer.wireguard_key = state_key.map(|key| key.0);
+    }
     if super::settle_digest(&offer) != settled {
         return Ok(Recovered::StartOver);
     }
