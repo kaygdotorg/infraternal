@@ -979,7 +979,11 @@ fn uninstall_leaves_pending_join_contents_it_cannot_prove() {
 /// removes the proven marker and the install, keeps both, and names the folder. The next
 /// `up --start-over` keeps the identity folder whole, since it isn't an identity (no key, no
 /// mesh), and its offer makes its key beside the notes; the start-over after that removes that
-/// key and its mesh folder, keeps the notes, and offers new keys.
+/// key and its mesh folder, keeps the notes, and offers new keys. That join then completes:
+/// the install commits, the identity folder moves into the agent's folder whole (notes and
+/// all, as the settle's one rename moves it), and the next `up`'s recovery removes the marker
+/// the settle's finish left, proven by its installation ID, and keeps the notes beside it and
+/// the folder an earlier `up` set aside.
 #[test]
 fn files_in_the_pending_join_survive_the_uninstall_and_the_next_joins() {
     let owner = nix::unistd::geteuid().as_raw();
@@ -1045,6 +1049,35 @@ fn files_in_the_pending_join_survive_the_uninstall_and_the_next_joins() {
     kept(&identity);
     assert_ne!(second.installation_id.0, first.installation_id.0);
     assert_ne!(second.identity_key, first.identity_key);
+    assert!(join.join("retired-1/agent").is_dir());
+
+    // The second join completes: the install commits, the settle moves the identity into the
+    // agent's folder, and its finish never runs, so its marker stays.
+    drop(lock);
+    super::install::committed_install(&machine.0, None);
+    let agent = machine.0.join("var/lib/infraternal/agent");
+    fs::rename(&identity, agent.join("node-identity")).unwrap();
+    let installation = uuid::Uuid::from_bytes(second.installation_id.0);
+    crate::up_link_helper::write_marker(
+        &join,
+        &[
+            crate::up_link_helper::settle_digest(&second).as_slice(),
+            installation.as_bytes().as_slice(),
+        ]
+        .concat(),
+    );
+    let lock = crate::up_link_helper::lock_join(&machine.0).unwrap();
+    let (recovered, install) =
+        super::link_flow::recover_settle(&Machine::this(), false, &lock).unwrap();
+    assert_eq!(recovered, crate::up_link_helper::Recovered::Installed);
+    assert_eq!(install, crate::up_link_helper::InstallState::Committed);
+    assert!(!join.join("settling").exists());
+    kept(&join);
+    kept(&agent.join("node-identity"));
+    assert_eq!(
+        infraternal_agent::browser_peers::stored_installation(&agent).unwrap(),
+        Some(installation)
+    );
     assert!(join.join("retired-1/agent").is_dir());
 }
 
