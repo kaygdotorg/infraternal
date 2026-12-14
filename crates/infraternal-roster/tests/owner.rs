@@ -1008,7 +1008,7 @@ fn kept_devices_go_to_the_removing_admin() {
 /// An admin removing their own person key moves nothing: the devices stay
 /// with that account, which keeps its admin key. Removing their own whole
 /// account is refused while it owns devices, since there is no one to hand
-/// them to (Astra review of #951 A4″, P1), and allowed once they are gone.
+/// them to (#951), and allowed once they are gone.
 #[test]
 fn removing_your_own_account_moves_nothing() {
     // The admin's own person key.
@@ -1134,7 +1134,7 @@ fn only_the_owning_admin_adds_or_rekeys_an_admins_device() {
 }
 
 // ---------------------------------------------------------------------------
-// No admin takes over another admin's account (Astra review of #951 A4″)
+// No admin takes over another admin's account (#951)
 
 /// An admin never plants a key on another admin's account, even one with no
 /// devices and no person key yet. A planted key would act as that account
@@ -1302,8 +1302,8 @@ fn no_removal_leaves_devices_with_no_key() {
 /// A checkpoint pinned under the rules before A4″ never loads: the same
 /// signed head now yields a different state (kept devices change owner on
 /// removal, a setup claim carries no `WireGuard` key), so the checkpoint
-/// digest is versioned and an old pin no longer matches (Astra review of
-/// #951 A4″, P2). The checkpoint bytes are the same encoding as before, so
+/// digest is versioned and an old pin no longer matches (#951). The
+/// checkpoint bytes are the same encoding as before, so
 /// a v1 pin over them is exactly what an older peer saved. A trusted replay
 /// from genesis rebuilds the state at the same head.
 #[test]

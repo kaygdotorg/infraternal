@@ -88,7 +88,7 @@ pub(crate) mod domains {
     ///   and a setup claim never carries a `WireGuard` key. A v1 checkpoint
     ///   taken after a removal keeps the old owner, and one taken after a
     ///   keyed claim keeps its key, while a replay of the same changes does
-    ///   neither (Astra review of A4″, P2).
+    ///   neither (#951).
     pub const CHECKPOINT: &[u8] = b"infraternal roster checkpoint digest v2";
     /// Possession statement for a machine record.
     pub const MACHINE: &[u8] = b"infraternal roster machine possession v1";

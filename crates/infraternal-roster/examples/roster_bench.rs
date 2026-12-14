@@ -27,7 +27,7 @@
 //! machines, and prints one `replay` CSV row: the total replay time and the
 //! mean time per add over the first and the last 1,000 adds. A per-add check
 //! that grows with the roster shows up as a last mean well above the first
-//! (#951, Astra review P2). `--replay 16384` fills the roster to
+//! (#951). `--replay 16384` fills the roster to
 //! `MAX_MACHINES`.
 //!
 //! Memory is the growth of `Private_Clean + Private_Dirty` in

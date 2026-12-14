@@ -231,9 +231,9 @@ fn check_header_and_approver<'d>(
 /// - **No key on another admin's account.** An admin's own account gets new
 ///   person and admin keys from that admin only. Otherwise an admin could
 ///   plant a key on a device-free admin account and act as it once that
-///   account enrols or keeps a device (Astra review of #951 A4″, P1).
+///   account enrols or keeps a device (#951).
 ///
-/// Devices never lose their owner's keys (Astra review of #951 A4″, P1):
+/// Devices never lose their owner's keys (#951):
 /// - **Ownership moves only with the whole account.** Removing one key of an
 ///   account (`RemovePerson`, `RemoveAdmin`) moves nothing, so an admin
 ///   cannot take the devices of an account whose other key is still live.
@@ -1122,7 +1122,7 @@ fn replace_machine_key(
 ///
 /// Only `RemoveAccount` moves them. Removing one key of an account whose
 /// other key stays moves nothing, and removing its last key alone is refused
-/// (`check_admin_scope`, Astra review of #951 A4″).
+/// (`check_admin_scope`, #951).
 ///
 /// Nothing moves when there is no approving admin, or when the admin removes
 /// their own account (`check_admin_scope` refuses that while devices

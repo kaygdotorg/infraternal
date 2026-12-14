@@ -116,7 +116,7 @@ pub struct RosterState {
     pub(crate) by_wireguard: HashMap<[u8; 32], InstallationId>,
     /// Reverse index: mesh IPv4 address to the live machine holding it. An
     /// add checks it in constant time, so replaying a chain that fills the
-    /// roster stays linear (#951, Astra review P2).
+    /// roster stays linear (#951).
     pub(crate) by_mesh_v4: HashMap<[u8; 4], InstallationId>,
     /// Reverse index: mesh IPv6 address to the live machine holding it.
     pub(crate) by_mesh_v6: HashMap<[u8; 16], InstallationId>,
