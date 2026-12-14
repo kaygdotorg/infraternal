@@ -2274,7 +2274,9 @@ macro_rules! trusted_walk {
 /// 4. the new folder, made by `mktemp -d` in that home, as `fresh`;
 /// 5. a check that `fresh` is the folder `mktemp` made: `$home/infraternal.` and six letters
 ///    or digits, its own real path (so not a link), and empty (so the download overwrites
-///    nothing). Its `||` sits inside braces: `&&` and `||` bind alike from the left, so
+///    nothing): `ls -A` must succeed and list nothing, read with an `x` after it, since
+///    `$(…)` drops trailing line breaks and an entry named only line breaks would list as
+///    nothing, and a failed `ls` prints nothing too. Its `||` sits inside braces: `&&` and `||` bind alike from the left, so
 ///    unbraced it would run whenever any earlier command failed;
 /// 6. the walk from that folder, which `mktemp` made only the person's;
 /// 7. the download, the installer and their checks ([`FRESH_COPY_COMMANDS`]' others);
@@ -2303,7 +2305,7 @@ pub(in crate::up) const TRUSTED_COPY_COMMANDS: [&str; 12] = [
     r#"home=$(realpath -e -- "$HOME" && printf x) && home=${home%?x}"#,
     trusted_walk!("home"),
     r#"fresh=$(mktemp -d "$home/infraternal.XXXXXX")"#,
-    r#"{ { case "$fresh" in "$home"/infraternal.[[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]]) ;; *) false ;; esac && [ "$(realpath -e -- "$fresh")" = "$fresh" ] && [ -z "$(ls -A -- "$fresh")" ]; } || { echo "The new folder $fresh is not an empty folder mktemp made in $home, so these commands stop here." >&2; false; }; }"#,
+    r#"{ { case "$fresh" in "$home"/infraternal.[[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]]) ;; *) false ;; esac && [ "$(realpath -e -- "$fresh")" = "$fresh" ] && listed=$(ls -A -- "$fresh" && echo x) && [ "$listed" = x ]; } || { echo "The new folder $fresh is not an empty folder mktemp made in $home, so these commands stop here." >&2; false; }; }"#,
     trusted_walk!("fresh"),
     FRESH_COPY_COMMANDS[1],
     FRESH_COPY_COMMANDS[2],

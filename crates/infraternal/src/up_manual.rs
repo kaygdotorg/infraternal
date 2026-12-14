@@ -1163,7 +1163,9 @@ mod tests {
     /// folder is made, with the reason named. So does a new folder that isn't the empty one
     /// `mktemp` made in the checked home: one swapped for a link between `mktemp` and the
     /// check (`redirect`), one `realpath` can't resolve (`unresolved`), one of another name
-    /// (`named`) and one with an installer already in it (`filled`). A new folder any account
+    /// (`named`), one with an installer already in it (`filled`), one holding an entry named
+    /// only a line break, listed by an `ls` that prints names as they are (`broken`), and one
+    /// `ls` can't list (`unlisted`). A new folder any account
     /// can write (`open`) is stopped by its own walk before the download. An installer that swaps
     /// the folder for a link to another one, with a copy there, stops it before the
     /// uninstall: the copy must be at its real path. So does one that saves a copy any
@@ -1179,6 +1181,8 @@ mod tests {
             "unresolved",
             "named",
             "filled",
+            "broken",
+            "unlisted",
             "open",
             "swapped",
             "copy",
@@ -1218,6 +1222,21 @@ mod tests {
                         "d=$({system} mktemp \"$@\") && echo old > \"$d/install.sh\" && echo \"$d\""
                     ),
                 ),
+                "broken" => {
+                    stand_in(
+                        "mktemp",
+                        &format!(
+                            "d=$({system} mktemp \"$@\") && nl=$(printf '\\n.') && nl=${{nl%.}} && : > \"$d/$nl\" && echo \"$d\""
+                        ),
+                    );
+                    stand_in(
+                        "ls",
+                        &format!(
+                            "{system} exec ls --show-control-chars --quoting-style=literal \"$@\""
+                        ),
+                    );
+                }
+                "unlisted" => stand_in("ls", "exit 2"),
                 _ => {}
             }
             let real = fs::canonicalize(&root).unwrap();
@@ -1291,7 +1310,7 @@ mod tests {
                         && !stderr.contains("/infraternal, so"),
                     "{case}: {stderr}"
                 ),
-                "redirect" | "unresolved" | "named" | "filled" => assert!(
+                "redirect" | "unresolved" | "named" | "filled" | "broken" | "unlisted" => assert!(
                     stderr.starts_with(&format!(
                         "The new folder {}/infraternal.",
                         real.join("elsewhere").display()
