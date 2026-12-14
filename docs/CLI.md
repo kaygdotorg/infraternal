@@ -60,7 +60,7 @@ flags and wording. This is the map:
 | `mesh status`, `mesh up`, `mesh down` | this host's Mesh node |
 | `mesh peers`, `mesh routes` | this host's mesh peers and routes (Linux only for now; a Mac has `mesh status`, `mesh up` and `mesh down`) |
 | `publish`, `unpublish` | expose a local service through the node proxy |
-| `server` and `server init`, `setup-token`, `channel`, `release`, `restart`, `mesh` | run and manage the server |
+| `server` and `server init`, `setup-token`, `channel`, `release`, `update`, `restart`, `mesh`, `roster` | run and manage the server |
 
 ## Command shape
 
@@ -112,7 +112,8 @@ running without a relay and logs an error with the cause that names both
 flags. A Linux system server installed with `server init --system` runs
 without root and gets the port from systemd's
 `infraternal-server-relay-udp.socket`; without that socket it runs no relay
-and says to run `sudo infraternal server init --system`. A foreground server
+and says to reinstall with `sudo infraternal server init --system`, or pass
+`--no-relay`. A foreground server
 without root can still run the relay on a port above 1023. On Linux, nodes
 that cannot reach the relay's UDP socket can connect through
 `/remote/mesh-relay` on the server's existing public HTTPS origin.
@@ -278,7 +279,8 @@ sudo infraternal server update rollback
 ```
 
 The server must be running, because it restores its own copy of the database.
-A stopped server is refused with "start it, then roll back". The command takes
+A stopped server is refused with "The server is not running, so nothing was
+rolled back." The command takes
 the release folder's lock, asks the server to get ready, then points `current`
 at the previous release and tells the server to switch. All of this has
 10 seconds. If anything fails before the switch, nothing changes and the server

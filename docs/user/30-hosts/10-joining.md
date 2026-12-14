@@ -114,7 +114,7 @@ infraternal uninstall
 ```
 
 Review the service, files, and mesh settings the command lists. Type `Remove`
-to uninstall, or press Enter to keep the installation. Run as the person who
+to uninstall, or press Enter to keep it. Run as the person who
 installed it in user mode. Use `--system` to select the system installation.
 Removing a system installation may ask for your administrator password.
 
