@@ -2793,13 +2793,20 @@ fn server_init_says_joined_only_for_the_enrolled_server() {
     }
 }
 
-/// The commands `server init` prints above its foreign line, and the line itself: `up`'s own
-/// commands for what is there now, so the two never disagree, then `up` with no flag (D545).
+/// The commands `server init` prints above its foreign line, as setup itself works them out
+/// and prints them (`server_device::opening`, the same read that judged the state), and the
+/// line itself: `up`'s own commands for what is there now, then `up` with no flag (D545).
 /// Returns the commands' text.
 fn printed_foreign_steps(root: &Path, server: &str) -> String {
-    let steps = super::install::manual_steps_now(root, nix::unistd::geteuid().as_raw())
-        .unwrap()
-        .expect("setup prints up's commands above its foreign line");
+    let (state, above) =
+        super::server_device::opening(root, nix::unistd::geteuid().as_raw(), server, || true);
+    assert_eq!(state, Some(super::server_device::State::Foreign));
+    let steps = above.expect("setup prints up's commands above its foreign line");
+    // The same commands `up` itself prints for what is there now (D545).
+    assert_eq!(
+        super::install::manual_steps_now(root, nix::unistd::geteuid().as_raw()).unwrap(),
+        Some(steps.clone())
+    );
     let line = super::server_device::State::Foreign.text(Some(server), "box");
     assert!(
         line.ends_with(&format!("then run sudo infraternal up {server}.")),

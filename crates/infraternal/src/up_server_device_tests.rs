@@ -198,6 +198,40 @@ fn an_unreadable_journal_is_never_foreign_and_a_marker_still_wins() {
     assert_eq!(settle(&facts_of(&root.0, || true)), None);
 }
 
+/// A private journal (this test's own regular file, 0600, as `up` writes it) passes every
+/// check on the file itself, so these fixtures reach the record parser: an empty one is "no
+/// records", which leaves the agent folder beside it foreign, and one whose records don't
+/// parse is unreadable, never foreign, with nothing printed above its line (#901).
+#[test]
+fn a_malformed_private_journal_is_unreadable_never_foreign() {
+    let owner = nix::unistd::geteuid().as_raw();
+    let root = PrivateRoot::new();
+    root.folders("var/lib/infraternal/agent/node-identity");
+    let journal = root.0.join(".infraternal-up.journal");
+    private_file(&journal, b"");
+    assert_eq!(settle(&facts_of(&root.0, || true)), Some(State::Foreign));
+    let malformed: [&[u8]; 3] = [b"not a journal\n", b"{}\n", b"not a journal"];
+    for bytes in malformed {
+        private_file(&journal, bytes);
+        let unread = facts_of(&root.0, || true);
+        assert!(unread.is_err(), "{bytes:?}");
+        assert_eq!(settle(&unread), Some(State::Unreadable), "{bytes:?}");
+        assert_eq!(
+            super::opening(&root.0, owner, ORIGIN, || true),
+            (Some(State::Unreadable), None),
+            "{bytes:?}"
+        );
+    }
+}
+
+/// Write `bytes` to `path` with mode 0600 whatever the umask: a private file of this test's
+/// account, as `up` writes its journal.
+fn private_file(path: &std::path::Path, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
 /// Makes one wrong kind of journal at the given path.
 type MakeJournal = fn(&std::path::Path);
 
