@@ -2531,6 +2531,35 @@ async fn a_macs_committed_install_only_loses_its_leftover_marker() {
     assert!(host_roster::holds_anchor(&settled).unwrap());
 }
 
+/// A Mac cut off after the commit keeps a marker it can't prove is this install's, and
+/// anything else in the pending join, as Linux recovery does (#876, #801 L1); a committed
+/// journal goes, and what stays is named.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+#[tokio::test]
+async fn a_macs_committed_install_keeps_a_marker_it_cannot_prove() {
+    let root = Scratch::new();
+    let (join, _, settle, agent) = settled_join(&root).await;
+    let mut journal = mac_install::Writer::begin(&join, settle.offer, &[]).unwrap();
+    settle.apply(&agent).unwrap();
+    journal.committed().unwrap();
+    write_marker(&join, &[7; 32]);
+    let (outcome, removals) = recovered_mac(
+        &root.0,
+        &join,
+        &agent,
+        InstallState::Committed,
+        Some(settle.offer),
+    );
+    assert_eq!(outcome.unwrap(), Recovered::Installed);
+    assert_eq!(removals, 0);
+    assert!(marked(&join), "recovery removed a marker it can't prove");
+    assert!(
+        std::fs::symlink_metadata(join.join(mac_install::JOURNAL)).is_err(),
+        "recovery kept a committed journal"
+    );
+    assert!(key_in_state(&root.0));
+}
+
 /// A Mac's undo that failed before it moved anything (F2), after which the rollback removed
 /// the agent's and the state folder: the marker stays and the next run must start over.
 #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
@@ -2620,8 +2649,9 @@ async fn a_macs_unrecorded_agent_folder_is_orphaned_only_when_it_is_ours() {
 /// A Mac's `uninstall --system` proves the pending join's marker as Linux's does (#876, as
 /// `proven_settle_marker`, #801 L1): this settle's own marker by its installation ID, also
 /// once its keys rotated and the digest is stale, while another installation's ID is
-/// unproven; an older digest-only marker by the digest, with the key read from the node's state folder where the
-/// settle moved it; another identity's digest is unproven and stays; no marker is absent.
+/// unproven; an older digest-only marker by the digest, with the key read from the node's
+/// state folder where the settle moved it; another identity's digest is unproven and stays;
+/// no marker is absent.
 #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
 #[tokio::test]
 async fn a_macs_uninstall_proves_the_marker_with_the_key_in_the_state_folder() {

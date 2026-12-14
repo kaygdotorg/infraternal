@@ -54,7 +54,7 @@ use std::path::Path;
 use infraternal_agent::host_roster;
 use infraternal_agent::node_identity::IdentityHome;
 
-use super::{IDENTITY_FOLDER, SETTLING, clear_pending_join, left_lines, open_join_folder, unmark};
+use super::{IDENTITY_FOLDER, SETTLING, left_lines, open_join_folder, unmark};
 
 /// The state of the install a marker's settle belonged to, read from the installer's journal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,7 +142,8 @@ pub(super) fn recover_with(
     if install == InstallState::Committed {
         // The marker goes only once it is shown to be this install's; anything else in the
         // pending join stays and is named, as `uninstall --system` does (#801 L1).
-        let (marker, cleared) = clear_pending_join(join, proven_settle_marker(join, agent)?)?;
+        let (marker, cleared) =
+            super::clear_pending_join(join, proven_settle_marker(join, agent)?)?;
         for line in left_lines(join, marker, cleared) {
             eprintln!("infraternal up: {line}");
         }
@@ -301,6 +302,10 @@ fn in_both(agent: &Path, join: &Path) -> io::Error {
 /// then, for an unfinished install, are its leftovers removed; the marker goes last. A step
 /// that fails stops there and keeps the marker, and a rerun picks up where it stopped.
 ///
+/// Beside a committed install the marker goes only once [`proven_mac_settle_marker`] shows it
+/// is this install's, as `recover` does on Linux; anything else in the pending join stays
+/// and is named ([`left_lines`]).
+///
 /// An identity in an agent folder that no unfinished install records is judged before
 /// anything moves (#901), with the key read where it is
 /// ([`mac_identity_digest`]): this settle's own is [`Recovered::Orphaned`], anything else is
@@ -325,17 +330,14 @@ pub(crate) fn recover_mac(
     }
     open_join_folder(join)?;
     if install == InstallState::Committed {
-        // A committed journal goes first, the marker last; an unfinished or unreadable
-        // journal and anything else in the pending join stay, as on Linux (#801 L1).
-        if let Ok(Some(journal)) = super::mac_install::read(join, nix::unistd::geteuid().as_raw())
-            && journal.committed()
-        {
-            super::mac_install::remove(join)?;
+        // As on Linux (#801 L1): the marker goes only once it is shown to be this install's,
+        // a committed journal goes with it, and anything else in the pending join stays and
+        // is named, as a Mac's `uninstall --system` does.
+        let proof = proven_mac_settle_marker(join, agent, state)?;
+        let (left, cleared) = super::clear_mac_pending_join(join, proof)?;
+        for line in left_lines(join, left, cleared) {
+            eprintln!("infraternal up: {line}");
         }
-        // Beside a committed install the marker is that install's leftover; it goes only as
-        // the file read here ([`clear_pending_join`]).
-        let (_, file) = marker_file(&marker)?;
-        clear_pending_join(join, MarkerProof::Proven(file))?;
         return Ok(Recovered::Installed);
     }
     let digest = read_marker(&marker)?;
@@ -452,6 +454,7 @@ fn marker_contents(marker: &Path) -> io::Result<Vec<u8>> {
 /// the removal through the held join folder then doesn't find, so it keeps the marker.
 ///
 /// [`FileId`]: super::FileId
+/// [`clear_pending_join`]: super::clear_pending_join
 ///
 /// # Errors
 /// The marker is not such a file, or a filesystem error.
