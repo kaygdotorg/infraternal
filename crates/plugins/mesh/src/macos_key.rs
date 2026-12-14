@@ -317,7 +317,9 @@ pub(crate) fn adopt_join_key_on(
 /// # Errors
 /// A folder is not private, a file in `state` could not be looked at, `join` already holds a
 /// key, the key is in neither folder (`NotFound`), the key in `join` is not `expected`
-/// (`InvalidData`), or a filesystem error.
+/// (`InvalidData`), or a filesystem error. An error leaves `state` in place, but not as it
+/// was: files moved before the error (a key that turned out not to be `expected` among them)
+/// stay in `join`.
 pub fn return_join_key(state: &Path, join: &Path, expected: [u8; 32]) -> io::Result<()> {
     check_directory(state)?;
     match fs::DirBuilder::new().mode(0o700).create(join) {
@@ -367,7 +369,9 @@ pub fn return_join_key(state: &Path, join: &Path, expected: [u8; 32]) -> io::Res
     File::open(join)?.sync_all()?;
     // Ok promises the key is back: a state folder that held none (the failed start removed
     // it) has nothing to give back, and a key file in the join that is not the one the roster
-    // names was never this join's; either is an error, and the state folder stays as it is.
+    // names was never this join's. Either is an error. What moved above stays moved (a wrong
+    // key from `state` is then in the join); the state folder, with what did not move and any
+    // name of a file the join also names, is not removed.
     let Some(back) = read_key(&join.join(KEY_FILE))? else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
