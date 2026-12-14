@@ -762,7 +762,11 @@ async fn a_committed_install_only_loses_its_leftover_marker() {
 ///   the next offer made its key there, the start-over after it removes the key, the mesh
 ///   folder and the copies the agent was still writing, and keeps those files, names that
 ///   only look like the agent's copies, and entries of another kind than the agent writes.
-#[cfg(feature = "plugin-mesh")]
+///
+/// Linux only: recovery and the marker proof here go through the Linux enrolment
+/// (`recovered`, `proven_settle_marker`). A Mac's recovery and uninstall clears have their
+/// own tests, by its state folder (#876).
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
 #[tokio::test]
 async fn files_up_did_not_make_survive_every_clear_of_the_pending_join() {
     let root = Scratch::new();
