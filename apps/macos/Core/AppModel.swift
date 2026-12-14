@@ -51,6 +51,9 @@ final class AppModel: ObservableObject {
     /// Set while `message` reports a status read that failed, which the next good
     /// read answers. Any other message clears it.
     private var statusFailed = false
+    /// A calm note about a step that goes on elsewhere, such as a join Terminal
+    /// finishes (#876); `nil` otherwise. Unlike `message`, nothing went wrong.
+    @Published private(set) var notice: String?
     /// Words for the work in progress; `nil` when idle.
     @Published private(set) var progress: String?
     /// The approval being waited for.
@@ -225,6 +228,7 @@ final class AppModel: ObservableObject {
     func back() {
         guard progress == nil else { return }
         message = nil
+        notice = nil
         screen = .server
     }
 
@@ -233,6 +237,7 @@ final class AppModel: ObservableObject {
     func setUp() async {
         guard progress == nil else { return }
         message = nil
+        notice = nil
         guard (1...DeviceName.longest).contains(name.count), name.allSatisfy(DeviceName.allowed.contains) else {
             message = Words.failure(code: "invalid_name", detail: nil, server: server)
             return
@@ -265,6 +270,8 @@ final class AppModel: ObservableObject {
             case let .done(result, _):
                 finished = true
                 joinedNow = result == "joined"
+            case .failed("terminal_join", _):
+                joinInTerminal()
             case let .failed(code, detail):
                 report(code, detail)
             default:
@@ -279,8 +286,22 @@ final class AppModel: ObservableObject {
             if joinedNow, let host = status?.host { defaults.set(name, forKey: Key.name(host)) }
             finishSetup(server: server)
         } else {
-            if message == nil { message = Words.failure(code: "failed", detail: nil, server: server) }
+            if message == nil && notice == nil {
+                message = Words.failure(code: "failed", detail: nil, server: server)
+            }
             screen = .setup
+        }
+    }
+
+    /// Continues a join the command sent to Terminal (#876, D532): opens Terminal
+    /// running `infraternal up <server>`, which shows the join link there. When
+    /// Terminal can't be opened, the message names the command to run instead.
+    private func joinInTerminal() {
+        let script = TerminalJoin.script(TerminalJoin.arguments(command: command, server: server))
+        if platform.runInTerminal(script) {
+            notice = Words.joinInTerminal(server: server)
+        } else {
+            report("terminal_join", nil)
         }
     }
 

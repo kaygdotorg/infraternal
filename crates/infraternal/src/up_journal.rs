@@ -131,6 +131,13 @@ pub(super) struct Journal {
     root: PathBuf,
 }
 
+/// How every journal open behaves (#901): never through a final link, and never
+/// blocking. A FIFO or device put at the journal's name would otherwise hang the open, and
+/// with it `up` and `server init`, before [`checked`] could refuse it; with `O_NONBLOCK` the
+/// open returns and [`checked`] refuses anything but a regular file. Reads and writes of a
+/// regular file are unaffected by the flag.
+const OPEN_FLAGS: i32 = nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK;
+
 /// Refuse unsafe recovery metadata without printing any journal contents.
 fn invalid() -> io::Error {
     refused(
@@ -312,7 +319,7 @@ pub(super) fn inspect(root: &Path, owner: u32) -> io::Result<Snapshot> {
     let path = root.join(NAME);
     let mut file = match OpenOptions::new()
         .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW)
+        .custom_flags(OPEN_FLAGS)
         .open(&path)
     {
         Ok(file) => file,
@@ -367,7 +374,7 @@ impl Journal {
         let file = OpenOptions::new()
             .read(true)
             .append(true)
-            .custom_flags(nix::libc::O_NOFOLLOW)
+            .custom_flags(OPEN_FLAGS)
             .open(&path)?;
         checked(&file, &path, owner)?;
         file.try_lock().map_err(lock_error)?;
@@ -426,7 +433,7 @@ impl Journal {
             .append(true)
             .create_new(true)
             .mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW)
+            .custom_flags(OPEN_FLAGS)
             .open(&path)
         {
             Ok(file) => {
@@ -438,7 +445,7 @@ impl Journal {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => OpenOptions::new()
                 .read(true)
                 .append(true)
-                .custom_flags(nix::libc::O_NOFOLLOW)
+                .custom_flags(OPEN_FLAGS)
                 .open(&path)?,
             Err(error) => return Err(error),
         };
@@ -580,6 +587,28 @@ mod tests {
         drop(next);
         assert!(inherited.metadata().unwrap().is_file());
         drop(inherited);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A FIFO at the journal's name is refused at once by every open, never
+    /// waited on, so a planted FIFO cannot hang `up` or `server init`.
+    #[test]
+    fn a_fifo_at_the_journal_name_is_refused_without_blocking() {
+        let root = std::env::temp_dir().join(format!("jl-{}", uuid::Uuid::new_v4().simple()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let owner = nix::unistd::geteuid().as_raw();
+        nix::unistd::mkfifo(
+            &root.join(NAME),
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )
+        .unwrap();
+        let refused = |result: io::Result<()>| {
+            let error = result.unwrap_err();
+            assert_eq!(error.to_string(), invalid().to_string());
+        };
+        refused(inspect(&root, owner).map(drop));
+        refused(Journal::open(&root, owner).map(drop));
+        refused(Journal::open_removal(&root, owner).map(drop));
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -57,6 +57,11 @@ mod move_to_system;
     all(feature = "plugin-agent", target_os = "linux")
 ))]
 mod output;
+/// Whether `up` runs in a terminal the infraternal agent relays, also under sudo's scrubbed
+/// environment (#801 L1, #901 review r5 P1-1). Link mode asks it on Linux and on a Mac
+/// (#876).
+#[cfg(all(machine_up, any(target_os = "linux", target_os = "macos")))]
+mod relayed_session;
 #[cfg(feature = "remote")]
 mod remote;
 #[cfg(feature = "plugin-server")]
@@ -98,6 +103,14 @@ mod up;
 /// Link mode for `up`: the join link's secret, link text, QR code and refusals (#801, D498).
 #[cfg(machine_up)]
 mod up_link;
+/// The root helper as the key holder of a join link, and the pipe `up` reaches it over
+/// (#801 L1).
+#[cfg(all(machine_up, any(target_os = "linux", target_os = "macos")))]
+mod up_link_helper;
+/// Link mode for `up`: waiting for the join answer, checking its tag and handing the rest to
+/// the process that holds the identity key (#801 L1, D498).
+#[cfg(all(machine_up, any(target_os = "linux", target_os = "macos")))]
+mod up_link_wait;
 
 #[cfg(feature = "plugin-server")]
 mod install;
@@ -1047,15 +1060,59 @@ fn run_up(matches: &ArgMatches, json_output: bool) -> ExitCode {
         any(feature = "plugin-server", feature = "plugin-mesh")
     )))]
     let host_firewall_allow = Vec::new();
+    // The join link's options exist only where a device joins by link (#801 L1, #876).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let flags = up::LinkFlags {
+        link: matches.get_flag("link"),
+        rejoin: matches.get_flag("rejoin"),
+        abort: matches.get_flag("abort"),
+        start_over: matches.get_flag("start-over"),
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let flags = up::LinkFlags::default();
+    if flags.abort && !flags.rejoin {
+        return report_failure_as(
+            "up",
+            "--abort only stops a re-join.",
+            "run infraternal up --rejoin --abort".to_owned(),
+            json_output,
+            Exit::Usage,
+        );
+    }
+    if flags.start_over && (flags.rejoin || flags.abort) {
+        return report_failure_as(
+            "up",
+            "--start-over is for a device that couldn't finish joining, not for a re-join.",
+            // A Mac's start-over belongs to the system install, so it names `--system`.
+            format!(
+                "run sudo infraternal up {}{} --start-over",
+                up::command_address(server).unwrap_or_else(|| "<address>".to_owned()),
+                if cfg!(target_os = "macos") {
+                    " --system"
+                } else {
+                    ""
+                }
+            ),
+            json_output,
+            Exit::Usage,
+        );
+    }
     up::with_cancellation(
         Some(server.as_str()),
         |cancelled| async move {
             // User mode is the Mac default (#146, owner 2026-11-20); --system keeps root mode.
             #[cfg(target_os = "macos")]
             if !matches.get_flag("system") {
-                return up::macos_user::run(server, json_output, &cancelled).await;
+                return up::macos_user::run(server, flags, json_output, &cancelled).await;
             }
-            up::run(server, &host_firewall_allow, json_output, &cancelled).await
+            Box::pin(up::run(
+                server,
+                &host_firewall_allow,
+                flags,
+                json_output,
+                &cancelled,
+            ))
+            .await
         },
         json_output,
     )
@@ -2587,6 +2644,26 @@ fn install_server(
                 }
                 None => (String::new(), plan),
             };
+            // The server's own computer as a device (#901 G2, D512): only after the
+            // server's install finished, never in a dry run. Under --json the result waits
+            // for it and carries its state; for a person the server's result shows first.
+            #[cfg(all(machine_up, target_os = "linux"))]
+            let device = (!install_args.dry_run).then(|| ServerDevice::new(args, install_args));
+            #[cfg(all(machine_up, target_os = "linux"))]
+            let plan = if install_args.dry_run && install_args.system {
+                format!("{plan}\nWould set up this computer as a device with infraternal up.\n")
+            } else {
+                plan
+            };
+            #[cfg(all(machine_up, target_os = "linux"))]
+            let device = match device {
+                Some(device) if json_output => {
+                    let state = device.set_up();
+                    data["device"] = state.json();
+                    None
+                }
+                other => other,
+            };
             if install_args.dry_run {
                 data["plan"] = json!(plan);
             }
@@ -2621,6 +2698,12 @@ fn install_server(
                 }
             }
             print_result(&result, json_output, false);
+            // A failure in the device's part never fails or undoes the server's install.
+            #[cfg(all(machine_up, target_os = "linux"))]
+            if let Some(device) = device {
+                let state = device.set_up();
+                println!("\n{}", state.text(device.origin.as_deref()));
+            }
             ExitCode::SUCCESS
         }
         Err(error) => report_failure(
@@ -2629,6 +2712,44 @@ fn install_server(
             error.to_string(),
             json_output,
         ),
+    }
+}
+
+/// The last part of `server init`: the server's own computer as a device (#901 G2, D512).
+#[cfg(all(feature = "plugin-server", machine_up, target_os = "linux"))]
+struct ServerDevice {
+    /// `--system`: only a machine-wide server sets up a machine-wide device.
+    system: bool,
+    /// The operator's `--public-origin`, as typed; the device module canonicalises it.
+    public_origin: Option<String>,
+    /// The server's canonical origin, when the operator gave a usable one; the device
+    /// module prints it in a command only as `up` would (`command_address`).
+    origin: Option<String>,
+}
+
+#[cfg(all(feature = "plugin-server", machine_up, target_os = "linux"))]
+impl ServerDevice {
+    /// Take what the device needs from the server's arguments. Nothing derived from the
+    /// listener is kept: without `--public-origin` the device is skipped.
+    fn new(args: &ServerArgs, install_args: &InstallArgs) -> Self {
+        let public_origin = args.public_origin.clone();
+        let origin = public_origin
+            .as_deref()
+            .and_then(|origin| up::server_device::device_origin(Some(origin)).ok());
+        Self {
+            system: install_args.system,
+            public_origin,
+            origin,
+        }
+    }
+
+    /// Set the device up, or say why not. A per-user server sets up nothing.
+    fn set_up(&self) -> up::server_device::State {
+        use up::server_device::{Skip, State, set_up};
+        if !self.system {
+            return State::Skipped(Skip::PerUser);
+        }
+        set_up(self.public_origin.as_deref())
     }
 }
 
@@ -3666,7 +3787,7 @@ fn run_shim(
 mod adopt_skip_tests {
     //! Keeps the server's socket adoption away from the app file server (D436, #892).
 
-    use super::{WEB_FILES_COMMAND, adopts_server_listeners};
+    use super::adopts_server_listeners;
     use std::ffi::OsStr;
 
     /// The file server keeps `LISTEN_*` for itself; every other command adopts.
@@ -3690,7 +3811,11 @@ mod adopt_skip_tests {
     #[cfg(all(feature = "release", target_os = "linux"))]
     #[test]
     fn web_files_command_matches_the_file_server() {
-        assert_eq!(WEB_FILES_COMMAND, infraternal_server::web_files::COMMAND);
+        // By path: the import would be unused where this test isn't built (a Mac).
+        assert_eq!(
+            super::WEB_FILES_COMMAND,
+            infraternal_server::web_files::COMMAND
+        );
     }
 }
 

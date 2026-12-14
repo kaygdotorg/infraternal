@@ -131,9 +131,10 @@ pub(super) fn running_install_in(
                 })
             })
     {
-        return Err(refused(
-            "The host mesh interface is already present. Only one node can own the host mesh. Inspect the existing mesh before retrying infraternal up.",
-        ));
+        return Err(refused(format!(
+            "The host mesh interface is already present: {} exists, and infraternal up didn't make it. Only one mesh can use it on this device, so up can't install beside it. {OTHER_SOFTWARE}",
+            infraternal_plugin_mesh::wireguard::INTERFACE
+        )));
     }
     Ok(())
 }
@@ -246,6 +247,133 @@ fn process_data(process: &Path, value: &[u8]) -> io::Result<PathBuf> {
     }
 }
 
+/// What every refusal about something `up` didn't make and doesn't own ends with: it is named,
+/// whether to remove it is the person's call, and `up` prints no command for it (orch on
+/// r13c). Things that are `up`'s own or infraternal-shaped get exact commands instead
+/// (`up::install::manual`, D545).
+pub(in crate::up) const OTHER_SOFTWARE: &str = "infraternal up didn't make it, so whether to stop or remove it is your call; up won't touch it.";
+
+/// `text` as `up` may print it on the person's terminal: unchanged when it has no control
+/// character, else with each one escaped (`\n`, `\r`, `\u{1b}`), so text read from disk or
+/// from the service manager can never start a new line or move the cursor inside a refusal.
+/// Any account can run a program from a path it names, so a process's program path is such
+/// text; unit names and setting values come from root's configuration and are escaped too.
+pub(in crate::up) fn shown(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.chars().any(char::is_control) {
+        text.chars()
+            .map(|character| {
+                if character.is_control() {
+                    character.escape_default().collect()
+                } else {
+                    character.to_string()
+                }
+            })
+            .collect::<String>()
+            .into()
+    } else {
+        text.into()
+    }
+}
+
+/// A running process as the person can find it: its process ID and program,
+/// `process 4242 (/opt/x/infraternal)`. The program is left out when the kernel no longer
+/// shows it.
+fn process_named(process: &Path) -> String {
+    let id = process
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    match fs::read_link(process.join("exe")) {
+        Ok(program) => format!("process {id} ({})", shown(&program.to_string_lossy())),
+        Err(_) => format!("process {id}"),
+    }
+}
+
+/// The package that installed `path`, when the device's package manager says so cheaply
+/// (`rpm -qf`, then `dpkg -S`; orch on r13c), so a refusal can name whose file it is. Only
+/// asked while refusing; it reads the package database and changes nothing. `None` when no
+/// package manager is there, none owns the file, or the answer isn't a plain name.
+pub(in crate::up) fn package_of(path: &Path) -> Option<String> {
+    let ask = |program: &str, arguments: &[&OsStr]| -> Option<String> {
+        if !Path::new(program).exists() {
+            return None;
+        }
+        let output = Command::new(program)
+            .args(arguments)
+            .env_clear()
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8(output.stdout).ok())
+            .flatten()
+    };
+    let plain = |name: &str| {
+        let name = name.trim();
+        (!name.is_empty()
+            && name.len() <= 128
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b".+_-:, ".contains(&byte)))
+        .then(|| name.to_owned())
+    };
+    if let Some(answer) = ask(
+        "/usr/bin/rpm",
+        &[
+            OsStr::new("-qf"),
+            OsStr::new("--queryformat"),
+            OsStr::new("%{NAME}\n"),
+            path.as_os_str(),
+        ],
+    ) && let Some(name) = answer.lines().next().and_then(plain)
+    {
+        return Some(name);
+    }
+    // `dpkg -S` answers `package[, package]: path`.
+    let answer = ask("/usr/bin/dpkg", &[OsStr::new("-S"), path.as_os_str()])?;
+    answer
+        .lines()
+        .next()
+        .and_then(|line| line.split_once(": "))
+        .and_then(|(name, _)| plain(name))
+}
+
+/// Test check for [`OTHER_SOFTWARE`] refusals: the text holds no command a person could run
+/// against the other software (no shell command words, no indented command lines).
+#[cfg(test)]
+pub(in crate::up) fn assert_no_command(text: &str) {
+    assert!(
+        !text.contains("\n  "),
+        "an indented command line in: {text}"
+    );
+    for word in text.split(|c: char| c.is_whitespace() || c == '`') {
+        assert!(
+            ![
+                "sudo",
+                "systemctl",
+                "mv",
+                "rm",
+                "cp",
+                "kill",
+                "pkill",
+                "ip",
+                "chmod",
+                "mkdir",
+                "rpm",
+                "dpkg",
+                "apt",
+                "dnf",
+                "yum",
+            ]
+            .contains(&word),
+            "the command word {word:?} in: {text}"
+        );
+    }
+}
+
 /// Protect shared data and allow the rootless infraternal agents of other accounts.
 fn running_conflict(process: &Path, arguments: &[u8]) -> io::Result<()> {
     let role = command(arguments);
@@ -255,33 +383,40 @@ fn running_conflict(process: &Path, arguments: &[u8]) -> io::Result<()> {
             if let Some(data) = option(&words[1..], b"--data")
                 && data_conflicts(&process_data(process, data)?)?
             {
-                return Err(refused(
-                    "A running infraternal process uses the system installation's data directory. Move its data before retrying infraternal up.",
-                ));
+                return Err(refused(format!(
+                    "A running infraternal process, {}, uses the system install's data directory, so up can't install beside it. {OTHER_SOFTWARE}",
+                    process_named(process)
+                )));
             }
             if role == Some(b"agent")
                 && let Some(state) = option(&words[1..], b"--state")
                 && runtime_conflicts(&process_data(process, state)?)?
             {
-                return Err(refused(
-                    "A running infraternal agent uses the system runtime directory. Give it a separate runtime directory before retrying infraternal up.",
-                ));
+                return Err(refused(format!(
+                    "A running infraternal agent, {}, uses the system runtime directory, so up can't install beside it. {OTHER_SOFTWARE}",
+                    process_named(process)
+                )));
             }
-            if role == Some(b"agent")
-                && effective_uid(process)? == 0
-                && (option(&words[1..], b"--fd").is_none()
-                    || (option(&words[1..], b"--state").is_none()
-                        && shares_machine_runtime(process)?))
-            {
-                return Err(refused(
-                    "A root infraternal agent is already running. Only one service can own the host runtime state and host mesh. Manage the existing service before retrying infraternal up.",
-                ));
+            if role == Some(b"agent") && effective_uid(process)? == 0 {
+                if option(&words[1..], b"--fd").is_none() {
+                    return Err(refused(format!(
+                        "A root infraternal agent is already running as {}. Only one can own this device's runtime state and mesh, so up can't install beside it. {OTHER_SOFTWARE}",
+                        process_named(process)
+                    )));
+                }
+                // `--fd` is a server's own node (K1). Running as root and sharing the machine
+                // runtime means a server from before #892: it is reinstalled fresh, never
+                // migrated (docs/design/server-own-device.md §4.3, §6.3).
+                if option(&words[1..], b"--state").is_none() && shares_machine_runtime(process)? {
+                    return Err(refused(ROOT_SERVER));
+                }
             }
             Ok(())
         }
-        None => Err(refused(
-            "Could not resolve a running infraternal command. Inspect the existing process before retrying infraternal up.",
-        )),
+        None => Err(refused(format!(
+            "Couldn't tell what the running infraternal program {} does, so up stops here. {OTHER_SOFTWARE}",
+            process_named(process)
+        ))),
         _ => Ok(()),
     }
 }
@@ -368,13 +503,13 @@ fn unresolved(unit: &OsStr) -> io::Error {
         io::ErrorKind::PermissionDenied,
         format!(
             "Could not resolve the command for service {} through systemd. Inspect that service or restore manager access before retrying infraternal up.",
-            unit.to_string_lossy()
+            shown(&unit.to_string_lossy())
         ),
     )
 }
 
 /// Read a manager property with locale-stable formatting and no inherited terminal input.
-fn manager(systemctl: &Path, arguments: &[&OsStr]) -> io::Result<String> {
+pub(in crate::up) fn manager(systemctl: &Path, arguments: &[&OsStr]) -> io::Result<String> {
     let output = Command::new(systemctl)
         .args(arguments)
         .env_clear()
@@ -517,7 +652,7 @@ fn installed(unit: &OsStr) -> io::Error {
         io::ErrorKind::PermissionDenied,
         format!(
             "Service {} invokes infraternal. Use its existing server or infraternal agent; inspect that service before retrying infraternal up on a fresh host.",
-            unit.to_string_lossy()
+            shown(&unit.to_string_lossy())
         ),
     )
 }
@@ -645,7 +780,7 @@ const EXEC_PROPERTIES: &[(&str, &str)] = &[
 ];
 
 /// Read one systemd display property without interpreting any unit-file text.
-fn property<'a>(output: &'a str, name: &str) -> Option<&'a str> {
+pub(in crate::up) fn property<'a>(output: &'a str, name: &str) -> Option<&'a str> {
     output.lines().find_map(|line| line.strip_prefix(name))
 }
 
@@ -823,7 +958,7 @@ fn check_product_service(
             io::ErrorKind::PermissionDenied,
             format!(
                 "Server service {} has ambient capabilities or manages a protected infraternal directory. Inspect its settings before retrying infraternal up.",
-                unit.to_string_lossy()
+                shown(&unit.to_string_lossy())
             ),
         ));
     }
@@ -839,11 +974,18 @@ fn check_product_service(
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
         format!(
-            "Server service {} may use the system runtime or host mesh. Run it under a non-root account or give it private runtime and network namespaces before retrying infraternal up.",
-            unit.to_string_lossy()
+            "Server service {} may use the system runtime or this device's mesh network. {ROOT_SERVER}",
+            shown(&unit.to_string_lossy())
         ),
     ))
 }
+
+/// What `up` says when it finds an infraternal server running, or installed to run, as root
+/// beside it (docs/design/server-own-device.md §6.3). Such a server predates #892, which
+/// ships no migration, and this release supports only a fresh OS for it (§5). So the text
+/// points to the release steps, which save Secrets first, and names no command that moves or
+/// deletes data: a shortcut here would skip that step (#901).
+const ROOT_SERVER: &str = "This computer runs an older infraternal server as root. This version can't be installed beside it. Follow this version's release steps to save your data and set this computer up fresh.";
 
 /// The account a helper unit of the unprivileged system server runs as (D436, #892).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1146,11 +1288,51 @@ fn unit_mentions_install(root: &Path, unit: &OsStr) -> bool {
 }
 
 /// Resolve installed services through the manager, including custom unit and data paths.
+/// `owner` (root) is whom an agent unit in /etc must belong to for `up` to call it its own.
 pub(super) fn installed_services(
     root: &Path,
+    owner: u32,
     systemctl: &Path,
     recovery: &super::journal::Snapshot,
 ) -> io::Result<()> {
+    installed_services_except(root, owner, systemctl, recovery, &[])
+}
+
+/// The refusal for an agent unit outside /etc (a package's): the file, the package when the
+/// package manager names it, why `up` can't install beside it, and whose call it is; no
+/// command (orch on r13c).
+fn packaged_unit_text(path: &Path) -> String {
+    let from = package_of(path).map_or_else(String::new, |package| {
+        format!(" (from the package {package})")
+    });
+    format!(
+        "An infraternal agent service is already installed: {}{from}. Only one infraternal agent service can run on a device, so up can't install beside it. {OTHER_SOFTWARE}",
+        path.display()
+    )
+}
+
+/// [`installed_services`], with the agent unit files in `retiring` not counted: a set aside
+/// has proven them `up`'s own and is about to move them (#901). They are kept
+/// apart from `recovery`, an unfinished install's own records, so a set aside never turns
+/// off what only an unfinished install may skip (the existing-interface check).
+pub(super) fn installed_services_except(
+    root: &Path,
+    owner: u32,
+    systemctl: &Path,
+    recovery: &super::journal::Snapshot,
+    retiring: &[PathBuf],
+) -> io::Result<()> {
+    // A drop-in for the agent's unit alone changes how it would run, whether or not a unit
+    // file is there yet (#901); one left by another install is named.
+    if let Some(path) = super::set_aside::drop_in(root)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} changes how the infraternal agent service runs, and infraternal up didn't write it, so up won't install the service. Keep that file. If it's no longer needed, move it to a folder you keep, then run infraternal up again.",
+                path.display()
+            ),
+        ));
+    }
     let mut units = BTreeSet::new();
     for relative in [
         "etc/systemd/system",
@@ -1165,13 +1347,36 @@ pub(super) fn installed_services(
         };
         for entry in entries {
             let entry = entry?;
-            if recovery.owns(&entry.path()) {
+            if recovery.owns(&entry.path()) || retiring.contains(&entry.path()) {
                 continue;
             }
             if entry.file_name() == SERVICE_NAME {
-                return Err(refused(
-                    "An infraternal agent service is already installed. Manage that service instead of running infraternal up.",
-                ));
+                // An /etc unit is told apart as `up`'s or not (JU5 on r10, #901);
+                // the preflight's printed commands name it first (D545). One a
+                // package put elsewhere is the package's.
+                if relative != "etc/systemd/system" {
+                    return Err(refused(packaged_unit_text(&entry.path())));
+                }
+                // Each cause keeps its own text: a proof that couldn't be read is that error,
+                // and shared configuration is named as shared, never as a file to move
+                // (#901).
+                return Err(
+                    match super::set_aside::agent_unit_proof(root, owner, systemctl)? {
+                        super::set_aside::UnitProof::Ours => refused(super::UNRECORDED_INSTALL),
+                        super::set_aside::UnitProof::NotOurs(path) => {
+                            // The exact file the refusal is about (#901).
+                            eprintln!(
+                                "infraternal up: {} wasn't written by infraternal up.",
+                                path.display()
+                            );
+                            refused(super::UNKNOWN_AGENT_UNIT)
+                        }
+                        super::set_aside::UnitProof::Shared(text) => {
+                            io::Error::new(io::ErrorKind::PermissionDenied, text)
+                        }
+                        super::set_aside::UnitProof::Missing => refused(super::UNKNOWN_AGENT_UNIT),
+                    },
+                );
             }
             if entry
                 .path()
@@ -1187,7 +1392,8 @@ pub(super) fn installed_services(
     }
     // Skip the unit files that still match this transaction's publication journal.
     units.retain(|unit| {
-        if unit == SERVICE_NAME && recovery.owns(&root.join("etc/systemd/system").join(unit)) {
+        let published = root.join("etc/systemd/system").join(unit);
+        if unit == SERVICE_NAME && (recovery.owns(&published) || retiring.contains(&published)) {
             return false;
         }
         #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
@@ -1429,6 +1635,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
             );
             let result = installed_services(
                 &fixture.0,
+                nix::unistd::geteuid().as_raw(),
                 &manager,
                 &super::super::journal::Snapshot::default(),
             );
@@ -1481,12 +1688,15 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
             b"harmless\0--unknown-output\0value\0server\0",
         )
         .unwrap();
+        // A program whose role can't be told is named, with no command (orch on r13c).
+        let text = processes(&root, &super::super::journal::Snapshot::default())
+            .unwrap_err()
+            .to_string();
         assert!(
-            processes(&root, &super::super::journal::Snapshot::default())
-                .unwrap_err()
-                .to_string()
-                .contains("Could not resolve")
+            text.contains("Couldn't tell what the running infraternal program process 123 ("),
+            "{text}"
         );
+        assert_no_command(&text);
         fs::remove_file(root.join("123/exe")).unwrap();
         std::os::unix::fs::symlink("/usr/bin/true", root.join("123/exe")).unwrap();
         fs::write(root.join("123/cmdline"), b"infraternal\0server\0").unwrap();
@@ -1525,11 +1735,9 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
         let embedded = proc.join("103");
         fs::write(embedded.join("status"), b"Uid:\t0\t0\t0\t0\n").unwrap();
         std::os::unix::fs::symlink("/", embedded.join("root")).unwrap();
-        assert!(
-            processes(&proc, &recovery)
-                .unwrap_err()
-                .to_string()
-                .contains("host runtime")
+        assert_eq!(
+            processes(&proc, &recovery).unwrap_err().to_string(),
+            ROOT_SERVER
         );
         fs::remove_file(embedded.join("root")).unwrap();
         let private = fixture.0.join("private-root");
@@ -1548,6 +1756,149 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
                 .contains("A root infraternal agent is already running")
         );
         println!("{error}");
+    }
+
+    /// Something `up` didn't make and doesn't own is named (process ID and program, unit
+    /// file, interface) with why `up` can't install beside it and whose call it is, and no
+    /// command (orch on r13c).
+    #[test]
+    fn other_software_is_named_and_given_no_command() {
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        let process = fixture.0.join("4242");
+        fs::create_dir(&process).unwrap();
+        std::os::unix::fs::symlink("/opt/other/infraternal", process.join("exe")).unwrap();
+        let text = running_conflict(&process, b"infra\0")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            text.contains("process 4242 (/opt/other/infraternal)") && text.contains("your call"),
+            "{text}"
+        );
+        assert_no_command(&text);
+
+        std::os::unix::fs::symlink(&process, process.join("cwd")).unwrap();
+        std::os::unix::fs::symlink("/var/lib", process.join("alias")).unwrap();
+        let text = running_conflict(&process, b"infra\0server\0--data=alias/infraternal/agent\0")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            text.contains("process 4242 (/opt/other/infraternal)")
+                && text.contains("data directory"),
+            "{text}"
+        );
+        assert_no_command(&text);
+
+        let units = fixture.0.join("root/usr/lib/systemd/system");
+        fs::create_dir_all(&units).unwrap();
+        fs::write(units.join(SERVICE_NAME), "[Service]\n").unwrap();
+        let text = installed_services(
+            &fixture.0.join("root"),
+            nix::unistd::geteuid().as_raw(),
+            Path::new("/bin/false"),
+            &super::super::journal::Snapshot::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            text.contains(&units.join(SERVICE_NAME).display().to_string())
+                && text.contains("Only one infraternal agent service"),
+            "{text}"
+        );
+        assert_no_command(&text);
+    }
+
+    /// Text from disk or the service manager is printed with its control characters escaped
+    /// (orch on r13f): any account can run a program from a path holding a line break, a
+    /// carriage return or an escape sequence, and a refusal naming that process must stay one
+    /// line that hides nothing. Plain text is printed as it is.
+    #[test]
+    fn a_name_from_disk_is_printed_escaped() {
+        assert!(matches!(
+            shown("/opt/x/infraternal"),
+            std::borrow::Cow::Borrowed("/opt/x/infraternal")
+        ));
+        assert_eq!(
+            shown("/opt/x\nsudo id\r\u{1b}[2K"),
+            r"/opt/x\nsudo id\r\u{1b}[2K"
+        );
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        let process = fixture.0.join("4242");
+        fs::create_dir(&process).unwrap();
+        std::os::unix::fs::symlink("/opt/x\nsudo id #", process.join("exe")).unwrap();
+        let text = running_conflict(&process, b"infra\0")
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains(r"process 4242 (/opt/x\nsudo id #)"), "{text}");
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+    }
+
+    /// A mesh interface `up` didn't make is named, with no command (orch on r13c).
+    #[cfg(feature = "plugin-mesh")]
+    #[test]
+    fn a_mesh_interface_up_didnt_make_is_named() {
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        fs::create_dir_all(fixture.0.join("self/net")).unwrap();
+        fs::write(
+            fixture.0.join("self/net/dev"),
+            format!(
+                "Inter-|   Receive\n face |bytes\n  {}: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+                infraternal_plugin_mesh::wireguard::INTERFACE
+            ),
+        )
+        .unwrap();
+        let text = running_install_in(&fixture.0, &super::super::journal::Snapshot::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            text.starts_with("The host mesh interface is already present")
+                && text.contains(infraternal_plugin_mesh::wireguard::INTERFACE)
+                && text.contains("your call"),
+            "{text}"
+        );
+        assert_no_command(&text);
+    }
+
+    /// The server's own node after #892 (`agent --fd` with its own `--state`, running as the
+    /// server account) is no reason to refuse `up` beside it; a root one is, with the fresh
+    /// install as the next step (docs/design/server-own-device.md §4.2, §6.3).
+    #[test]
+    fn an_unprivileged_server_node_allows_up_and_a_root_one_names_the_fresh_install() {
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        let proc = fixture.0.join("proc");
+        let process = proc.join("201");
+        fs::create_dir_all(&process).unwrap();
+        std::os::unix::fs::symlink("/proc/self/exe", process.join("exe")).unwrap();
+        std::os::unix::fs::symlink(&fixture.0, process.join("cwd")).unwrap();
+        std::os::unix::fs::symlink("/", process.join("root")).unwrap();
+        fs::write(
+            process.join("cmdline"),
+            b"infraternal\0agent\0--fd\x003\0--state\0/var/lib/infraternal/server/sessions\0",
+        )
+        .unwrap();
+        fs::write(
+            process.join("status"),
+            b"Uid:\t60514\t60514\t60514\t60514\n",
+        )
+        .unwrap();
+        let recovery = super::super::journal::Snapshot::default();
+        processes(&proc, &recovery).unwrap();
+
+        fs::write(process.join("cmdline"), b"infraternal\0agent\0--fd\x003\0").unwrap();
+        fs::write(process.join("status"), b"Uid:\t0\t0\t0\t0\n").unwrap();
+        assert_eq!(
+            processes(&proc, &recovery).unwrap_err().to_string(),
+            ROOT_SERVER
+        );
+    }
+
+    /// The root-server refusal points to the release steps and hands no command that moves,
+    /// deletes or reinstalls anything (own-device paper §6.3, #901).
+    #[test]
+    fn the_root_server_refusal_names_no_destructive_command() {
+        assert!(ROOT_SERVER.contains("release steps"));
+        for word in ["sudo", " mv", " rm", "init", "move", "delete", "aside"] {
+            assert!(!ROOT_SERVER.contains(word), "{word}");
+        }
     }
 
     /// A live relative path can alias the system state through a symlink.
@@ -1772,6 +2123,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
         );
         let result = installed_services(
             &fixture.0,
+            nix::unistd::geteuid().as_raw(),
             &manager,
             &super::super::journal::Snapshot::default(),
         );
@@ -2049,6 +2401,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
             );
             let result = installed_services(
                 &fixture.0,
+                nix::unistd::geteuid().as_raw(),
                 &manager,
                 &super::super::journal::Snapshot::default(),
             );
@@ -2105,6 +2458,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
         );
         let result = installed_services(
             &fixture.0,
+            nix::unistd::geteuid().as_raw(),
             &manager,
             &super::super::journal::Snapshot::default(),
         );

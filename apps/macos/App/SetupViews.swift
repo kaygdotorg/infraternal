@@ -60,7 +60,8 @@ struct SetupStep: View {
             title: "Set up this Mac",
             detail: "This Mac joins your mesh and runs terminals for \(model.server.hostName).",
             message: model.message,
-            progress: model.progress
+            progress: model.progress,
+            note: model.notice
         ) {
             VStack(alignment: .leading, spacing: 16) {
                 FlowField(
@@ -71,8 +72,7 @@ struct SetupStep: View {
                     submit: next
                 )
                 .disabled(model.progress != nil)
-                Text("Next, macOS asks an administrator to approve the mesh helper once. "
-                    + "Then you approve this Mac with your passkey on your server.")
+                Text(Words.setupNext)
                     .typeRole(.label)
                     .foregroundStyle(Ink.secondary)
                     .fixedSize(horizontal: false, vertical: true)

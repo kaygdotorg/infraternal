@@ -227,16 +227,19 @@ mod tests {
         let fits = home.join(MANAGED_MACOS_STATE);
         let long_home = Path::new("/").join("a".repeat(103 - used));
         let long = long_home.join(MANAGED_MACOS_STATE);
-        let user = Uid::from_raw(501);
+        let account = Uid::from_raw(501);
         assert_eq!(fits.join("sessions").join(&leaf).as_os_str().len(), 103);
         assert_eq!(long.join("sessions").join(&leaf).as_os_str().len(), 104);
-        assert_eq!(macos_session_dir_for_uid(&fits, user), None);
+        assert_eq!(macos_session_dir_for_uid(&fits, account), None);
         assert_eq!(
-            macos_session_dir_for_uid(&long, user),
+            macos_session_dir_for_uid(&long, account),
             Some(long_home.join("Library/Caches/infraternal/up"))
         );
         assert_eq!(macos_session_dir_for_uid(&long, Uid::from_raw(0)), None);
-        assert_eq!(macos_session_dir_for_uid(&long.join("custom"), user), None);
+        assert_eq!(
+            macos_session_dir_for_uid(&long.join("custom"), account),
+            None
+        );
     }
 
     /// Cache creation and uninstall both reject links at every owned level.

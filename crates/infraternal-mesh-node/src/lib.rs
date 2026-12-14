@@ -28,6 +28,8 @@ pub mod node_actions;
 pub mod node_presentation;
 /// Persistable mesh state and rotation metadata.
 pub mod node_state;
+/// Which coordinator peers a node accepts, from the host's verified roster (U5 S3, #801, #876).
+pub mod peer_gate;
 /// Public peer counters and conversion from device statistics.
 pub mod peer_stats;
 

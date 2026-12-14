@@ -4,6 +4,11 @@
 #[cfg(target_os = "linux")]
 #[path = "up_install.rs"]
 mod install;
+/// Folders held open and moves that never follow a link, for setting an install aside on
+/// Linux and macOS (#801 L1, #901).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "up_pinned.rs"]
+mod pinned;
 
 #[cfg(target_os = "linux")]
 /// Find and remove Linux installations published by `up`.
@@ -27,6 +32,19 @@ pub(crate) mod macos_user;
 #[path = "up_termination.rs"]
 mod termination;
 
+/// `up`'s join link on Linux and on a Mac: the person's side and the key holder's (#801 L1,
+/// #876).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "up_link_flow.rs"]
+mod link_flow;
+
+/// `server init --system` sets up the server's own computer as a device with `up` (#901 G2,
+/// D512). Only `server init` calls it, so it is built where that command is: with the server
+/// plugin, on Linux. The device payload has no server and leaves it out.
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
+#[path = "up_server_device.rs"]
+pub(crate) mod server_device;
+
 /// Exercise private setup-key input while the roster installer handoff is being built.
 #[cfg(test)]
 #[path = "up_setup_key.rs"]
@@ -38,9 +56,10 @@ use base64::{
 };
 use hyper::StatusCode;
 use infraternal_plugin_remote::enrollment::{JoinInvitation, JoinRefusalReason, Mode};
-use infraternal_sign_in::{
-    DeviceApproval, DeviceRedeemRequest, join_approval_link, parse_start_response,
-};
+/// A Mac still shows the plain approval link; a Linux device shows only its join link.
+#[cfg(not(target_os = "linux"))]
+use infraternal_sign_in::join_approval_link;
+use infraternal_sign_in::{DeviceApproval, DeviceRedeemRequest, parse_start_response};
 use serde_json::json;
 use std::{
     env, fs,
@@ -81,8 +100,72 @@ const MAX_HANDOFF_BYTES: usize = 16 * 1024;
 /// The whole private input of a root helper that only checks the machine: it runs the
 /// privileged preflight and changes nothing (#714). No enrollment input starts like this.
 const INSTALL_CHECK_REQUEST: &[u8] = b"UPCHECK1";
+/// The root helper's request to reconcile a join settle before `up`'s preflight (#801 L1, #901).
+/// The last byte says whether `--start-over` was given.
+const SETTLE_CHECK_REQUEST: &[u8] = b"UPSETTL";
+/// The tag of the frame every private input to the root helper starts with: the device and
+/// inode of the program `up` runs (`image_frame`, #901; a Mac's too, #876).
+const IMAGE_FRAME: &[u8; 4] = b"UPIM";
+/// The root helper's result line when the settle check found a committed install and only
+/// cleared its leftover marker: the device had already joined.
+const SETTLED_INSTALLED_MARKER: &str = "UP_SETTLE_INSTALLED";
 /// The root helper's result line for a machine without `nft` (#713).
 const MISSING_NFT_MARKER: &str = "UP_MISSING_NFT";
+/// The root helper's result line for a join that must start over (#801 L1, #901):
+/// its exit code alone reads as a refused permission.
+const START_OVER_MARKER: &str = "UP_START_OVER";
+/// The root helper's result line for an agent folder this join did not make
+/// (`LinkRefusal::ForeignAgentFolder`, #901).
+const FOREIGN_AGENT_MARKER: &str = "UP_FOREIGN_AGENT";
+/// The root helper's result line for a set aside refused because the infraternal agent
+/// service is not shown stopped (`LinkRefusal::AgentRunning`, #901).
+const AGENT_RUNNING_MARKER: &str = "UP_AGENT_RUNNING";
+/// The root helper's result line for `--start-over` refused over install files no journal
+/// records (`LinkRefusal::AgentInstalled`, #901).
+const AGENT_INSTALLED_MARKER: &str = "UP_AGENT_INSTALLED";
+/// The root helper's result line for a set aside refused over an agent unit `up` did not
+/// write (`LinkRefusal::UnknownAgentUnit`, #901).
+const UNKNOWN_AGENT_UNIT_MARKER: &str = "UP_UNKNOWN_AGENT_UNIT";
+/// The link refusals the root helper reports by a result line of their own, since an exit
+/// code alone reads as a refused permission (#901).
+const LINK_REFUSAL_MARKERS: [(crate::up_link::LinkRefusal, &str); 5] = [
+    (crate::up_link::LinkRefusal::StartOver, START_OVER_MARKER),
+    (
+        crate::up_link::LinkRefusal::ForeignAgentFolder,
+        FOREIGN_AGENT_MARKER,
+    ),
+    (
+        crate::up_link::LinkRefusal::AgentRunning,
+        AGENT_RUNNING_MARKER,
+    ),
+    (
+        crate::up_link::LinkRefusal::AgentInstalled,
+        AGENT_INSTALLED_MARKER,
+    ),
+    (
+        crate::up_link::LinkRefusal::UnknownAgentUnit,
+        UNKNOWN_AGENT_UNIT_MARKER,
+    ),
+];
+/// What `up` says about an agent folder this join did not make: it names the folder and
+/// changes nothing in it, since it may hold Secrets (D539).
+#[cfg(target_os = "linux")]
+const FOREIGN_AGENT_TEXT: &str = "This device's agent folder, /var/lib/infraternal/agent, holds keys from an install that infraternal up didn't finish, and up won't change it.";
+/// [`FOREIGN_AGENT_TEXT`] on a Mac, naming the Mac's agent folder (#876).
+#[cfg(target_os = "macos")]
+const FOREIGN_AGENT_TEXT: &str = "This device's agent folder, /Library/Application Support/infraternal/agent, holds keys from an install that infraternal up didn't finish, and up won't change it.";
+/// The next step for an install `up` didn't make (D545): the exact commands, printed above it
+/// by `install::manual_steps` (on a Mac `macos::manual`), that move it into a root-only
+/// folder the person keeps. Each one is tested as printed, by a person who isn't root, on a
+/// real device.
+const MANUAL_STEPS_NEXT: &str = "To keep its keys and any Secrets and go on, run the commands printed above, then run this again.";
+/// What a printed system-mode `up` command adds so it reaches system mode: nothing on Linux,
+/// `--system` on a Mac, whose `up` runs in user mode by default (#876, #901).
+#[cfg(target_os = "linux")]
+const SYSTEM_MODE_FLAG: &str = "";
+/// [`SYSTEM_MODE_FLAG`] on a Mac.
+#[cfg(target_os = "macos")]
+const SYSTEM_MODE_FLAG: &str = " --system";
 #[cfg(any(target_os = "macos", test))]
 /// User-mode Mac refresh message shared with a Linux regression test.
 const MACOS_USER_REFRESH_MESSAGE: &str = "this Mac already runs infraternal in user mode with another build; updating its CLI, mesh helper, infraternal-desktop-helper, InfraternalCaptureHelper.app, and infraternal agent to this one.";
@@ -108,6 +191,11 @@ const SERVICE_DATA: &str = "/var/lib/infraternal/agent";
 #[cfg(target_os = "macos")]
 use macos::{SERVICE_DATA, SERVICE_NAME};
 const PATH_BINARY: &str = "/usr/local/bin/infraternal";
+/// The CLI image a system server install publishes and links from [`PATH_BINARY`]
+/// (`infraternal_plugin_release::cli_link`, D532 server device): on a server device the command
+/// on the PATH is the server's, and `up` keeps it as it is (orch + JU5 on r13d).
+#[cfg(target_os = "linux")]
+const RELEASE_CLI_IMAGE: &str = "/usr/local/lib/infraternal/infraternal";
 /// The image this process is running. Root installs this, never the file the
 /// invoking user's path names: that file may be the user's to replace between
 /// sudo starting the helper and the copy (#263, J134 P3-4).
@@ -172,6 +260,11 @@ pub(crate) enum Failure {
     MissingNft(Distribution),
     /// The host firewall rules given to `up`, or the SSH session, could not be read.
     HostFirewall,
+    /// Join-link mode cannot start here (join-link §4, §7 "Re-joining").
+    Link(crate::up_link::LinkRefusal),
+    /// The join link's request ended without a join, and how: it expired, the server ended
+    /// it, or this device signed and no commit arrived.
+    LinkEnded(crate::up_link::LinkEndKind),
 }
 
 impl Failure {
@@ -187,7 +280,9 @@ impl Failure {
             | Self::HostFirewall
             | Self::SudoDenied
             | Self::UntrustedTool
-            | Self::InstallConflict => CommandState::Refused,
+            | Self::InstallConflict
+            | Self::Link(_)
+            | Self::LinkEnded(_) => CommandState::Refused,
             Self::Unreachable | Self::Certificate => CommandState::Unknown,
             Self::Partial
             | Self::Throttled
@@ -210,7 +305,9 @@ impl Failure {
             | Self::SudoDenied
             | Self::UntrustedTool
             | Self::InstallConflict
-            | Self::HostFirewall => Exit::NotAllowed,
+            | Self::HostFirewall
+            | Self::Link(_)
+            | Self::LinkEnded(_) => Exit::NotAllowed,
             Self::Unsupported
             | Self::NotInfraternal
             | Self::SudoUnavailable
@@ -263,6 +360,8 @@ impl Failure {
             Self::NoSystemd => {
                 "infraternal up installs a systemd system service, and systemctl is not installed in a system directory."
             }
+            Self::Link(refusal) => link_refusal_text(refusal).0,
+            Self::LinkEnded(kind) => link_end_text(kind).0,
         }
     }
 
@@ -340,6 +439,8 @@ impl Failure {
                 "This host doesn't have systemd.",
                 "Run infraternal up on a host that uses systemd.",
             ),
+            Self::Link(refusal) => link_refusal_text(refusal),
+            Self::LinkEnded(kind) => link_end_text(kind),
         }
     }
 
@@ -361,6 +462,105 @@ impl Failure {
             _ => None,
         }
     }
+}
+
+/// How a join link ended without a join, and what to do next, in the words a person reads
+/// (D469: "device"). After a signature the approval may have gone through, so the person
+/// checks Devices before approving again.
+const fn link_end_text(kind: crate::up_link::LinkEndKind) -> (&'static str, &'static str) {
+    use crate::up_link::LinkEndKind;
+    match kind {
+        LinkEndKind::Expired | LinkEndKind::Ended => (
+            "The join link ended before this device joined.",
+            "Run infraternal up again for a new link, and approve it within ten minutes.",
+        ),
+        LinkEndKind::CommitUnknown => (
+            "This device's approval may already have gone through.",
+            "Check Devices on the server before you approve it again.",
+        ),
+    }
+}
+
+/// Why link mode refused to start, and what to do instead, in the words a person reads (D469:
+/// "device"; join-link §4 and §7 "Re-joining").
+const fn link_refusal_text(refusal: crate::up_link::LinkRefusal) -> (&'static str, &'static str) {
+    use crate::up_link::LinkRefusal;
+    match refusal {
+        LinkRefusal::NoTerminal => (
+            "Joining shows a link on this device's terminal, and there is no terminal here.",
+            "Run infraternal up in a terminal on this device.",
+        ),
+        LinkRefusal::RelayedSession => (
+            "This terminal passes through the infraternal server, so it can't show the join link.",
+            "Run infraternal up over SSH or at the console.",
+        ),
+        LinkRefusal::AlreadyInRoster => (
+            "This device is already in a roster.",
+            "Run infraternal up --rejoin to join again.",
+        ),
+        #[cfg(target_os = "linux")]
+        LinkRefusal::StartOver => (
+            "This device couldn't finish joining.",
+            "To join it again as a new device, run sudo infraternal up <address> --start-over.",
+        ),
+        // A system install's refusal on a Mac names `--system`: without it `up` runs in user
+        // mode, where this state does not exist (#876, #901).
+        #[cfg(target_os = "macos")]
+        LinkRefusal::StartOver => (
+            "This device couldn't finish joining.",
+            "To join it again as a new device, run sudo infraternal up <address> --system --start-over.",
+        ),
+        LinkRefusal::ForeignAgentFolder => (FOREIGN_AGENT_TEXT, MANUAL_STEPS_NEXT),
+        #[cfg(target_os = "linux")]
+        LinkRefusal::AgentRunning => (
+            "The infraternal agent service is still running, so its folder wasn't set aside.",
+            "Stop it with sudo systemctl stop infraternal-agent.service, then run this again.",
+        ),
+        #[cfg(target_os = "linux")]
+        LinkRefusal::UnknownAgentUnit => (
+            "This device has an infraternal-agent.service file that infraternal up didn't write, so up won't move it.",
+            MANUAL_STEPS_NEXT,
+        ),
+        // Each launchd job up didn't write, or folder up can't prove, is named above, with
+        // why, and no command (D545, #876, #901).
+        #[cfg(target_os = "macos")]
+        LinkRefusal::UnknownAgentUnit => (
+            "This device has infraternal files that infraternal up didn't make, or a folder it can't check, so up can't go on. Each is named above, with why.",
+            "Run this again once that is dealt with.",
+        ),
+        // The label is `macos_service::LABEL`; a Mac test checks the two agree (#876).
+        #[cfg(target_os = "macos")]
+        LinkRefusal::AgentRunning => (
+            "The infraternal agent's launchd job is still loaded, so its folder wasn't set aside.",
+            "Stop it with sudo launchctl bootout system/kayg.infraternal.mesh, then run this again.",
+        ),
+        LinkRefusal::AgentInstalled => (
+            "This device has infraternal agent service files that up didn't install, so up won't move them.",
+            MANUAL_STEPS_NEXT,
+        ),
+        LinkRefusal::InstalledStartOver => (
+            "This device already has an infraternal install.",
+            "To join it again as a new device, run this again with the server's address as its join link shows it.",
+        ),
+    }
+}
+
+/// What the person asked `up` for besides the server: the join link's options (#801 L1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four independent command-line switches, checked together in main"
+)]
+pub(crate) struct LinkFlags {
+    /// `--link`: join by link. Every join of a Linux device or a Mac in system mode does; on an
+    /// installed device it re-joins.
+    pub(crate) link: bool,
+    /// `--rejoin`: join again, even with a roster (join-link §7 "Re-joining").
+    pub(crate) rejoin: bool,
+    /// `--rejoin --abort`: leave the re-joining state for the roster in force.
+    pub(crate) abort: bool,
+    /// `--start-over`: retire a pending join whose first start failed, then join fresh.
+    pub(crate) start_over: bool,
 }
 
 /// The Linux family of this machine, only to name the command that installs a missing tool.
@@ -634,6 +834,10 @@ thread_local! {
     /// so entry tests can stand in for a healthy server without TLS.
     static TEST_SERVER_CHECK: std::cell::Cell<Option<Result<(), Failure>>> =
         const { std::cell::Cell::new(None) };
+    /// The path a test on this thread stands in for `up`'s own program, whose folders the
+    /// check before sudo walks (#901).
+    static TEST_EXECUTABLE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 impl Machine {
@@ -680,12 +884,13 @@ impl Machine {
 pub(crate) async fn run(
     server_input: &str,
     host_firewall_allow: &[String],
+    flags: LinkFlags,
     json_output: bool,
     cancelled: &Cancellation,
 ) -> Result<ExitCode, Failure> {
     let machine = Machine::this();
     let server = server_url(server_input)?;
-    let origin = server.origin().ascii_serialization();
+    let origin = server_origin(&server)?;
     // The code and link are a live approval capability for ten minutes. Show
     // them only to a person at a terminal, never into a pipe, file or CI log,
     // and do not wait out the lifetime when nobody can see them (#263).
@@ -727,19 +932,53 @@ pub(crate) async fn run(
     };
     // Find both privileged programs before an approval is requested, so a
     // missing or replaceable one never wastes the owner's passkey approval.
-    let executable =
-        env::current_exe().map_err(|_| Failure::Refused(JoinRefusalReason::LocalExecutable))?;
+    let executable = own_executable()?;
+    // Only root may be able to change the program sudo runs as root, or anything on the way
+    // to it (#901; a Mac's too, #876).
+    trusted_image(&machine, &executable, nix::unistd::getuid().as_raw())?;
     #[cfg(target_os = "macos")]
     if let Err(error) = macos::validate_desktop_source(&executable) {
         eprintln!("{error}");
         return Err(Failure::Refused(JoinRefusalReason::LocalExecutable));
     }
     let sudo = sudo_command(&machine, &executable, &origin, json_output)?;
+    // `--start-over` skips the settle check, the refresh and the preflight below: the root
+    // helper this run starts recovers, sets aside and runs the preflight itself, before it
+    // offers a link (#901). So nothing moves before the one sudo launch,
+    // and the program sudo starts is never one a set aside has moved. On a Mac this join's
+    // own install folder would otherwise read as an install to refresh (#876).
+    let helper_sets_aside = flags.start_over;
     // Contact the server before the system-mode refresh asks for administrator access (#802).
     #[cfg(target_os = "macos")]
     check_server(&server).await?;
+    // A join settle a crash or a failed undo left behind is reconciled first, as root, before
+    // the re-join and the refresh below: a half install's receipt would read as an installed
+    // Mac (#876, #901). Only `--rejoin --abort` skips it.
     #[cfg(target_os = "macos")]
-    match macos::system_install_exists() {
+    if settled_as_installed(
+        &machine,
+        &executable,
+        &origin,
+        flags,
+        json_output,
+        cancelled,
+    )
+    .await?
+    {
+        return Ok(already_joined(&origin, json_output));
+    }
+    // An installed Mac joins the roster again by link, with no new install (join-link §7
+    // "Re-joining", §9). It comes before the refresh below, which any installed Mac takes.
+    #[cfg(target_os = "macos")]
+    if link_flow::installed() && (flags.link || flags.rejoin) {
+        return link_flow::rejoin(&server, &origin, sudo, flags, json_output, cancelled).await;
+    }
+    #[cfg(target_os = "macos")]
+    match if helper_sets_aside {
+        Ok(false)
+    } else {
+        macos::system_install_exists()
+    } {
         Ok(true) => {
             let refreshed = invoke_sudo(sudo, &[], json_output, cancelled).await;
             if cancelled.received().is_some() {
@@ -785,7 +1024,38 @@ pub(crate) async fn run(
     machine.tool(&machine.systemctl, Failure::NoSystemd)?;
     #[cfg(target_os = "linux")]
     require_system_tools(&machine)?;
-    install_preflight(&machine)?;
+    // An installed device joins the roster again by link, with no new install (join-link §7
+    // "Re-joining", §9).
+    // A join settle a crash or a failed undo left behind is reconciled first, as root, so a
+    // marked root is never refused by the preflight below or taken for an installed device
+    // before it is recovered (#901). Only `--rejoin --abort` skips it, as in
+    // the link helper.
+    // `--start-over` skips it (see `helper_sets_aside` above).
+    #[cfg(target_os = "linux")]
+    if settled_as_installed(
+        &machine,
+        &executable,
+        &origin,
+        flags,
+        json_output,
+        cancelled,
+    )
+    .await?
+    {
+        // The install had committed and only its marker was left: the device joined, and
+        // `up` says so calmly instead of refusing an existing install (#901). Only
+        // when its enrollment names this server: a device joined elsewhere, or with no
+        // enrollment, goes on to the existing install's refusal.
+        return Ok(already_joined(&origin, json_output));
+    }
+    #[cfg(target_os = "linux")]
+    if link_flow::installed() && (flags.link || flags.rejoin) {
+        check_server(&server).await?;
+        return link_flow::rejoin(&server, &origin, sudo, flags, json_output, cancelled).await;
+    }
+    if !helper_sets_aside {
+        install_preflight(&machine)?;
+    }
     // The local refusals above need neither the network nor privileges, so they still come
     // first (#713). Everything below asks for administrator access or the server's approval,
     // so the server must answer before it (#802).
@@ -795,6 +1065,7 @@ pub(crate) async fn run(
     // now, so a joined machine never costs the owner a passkey approval (#714).
     #[cfg(target_os = "linux")]
     if !machine.is_root
+        && !helper_sets_aside
         && install::has_install_records(&machine.root).map_err(|_| Failure::LocalState)?
     {
         eprintln!(
@@ -804,7 +1075,19 @@ pub(crate) async fn run(
         run_sudo_helper(check, INSTALL_CHECK_REQUEST, cancelled).await?;
     }
     let hostname = local_hostname();
-    let host_id = uuid::Uuid::new_v4();
+    // Every join of a Linux device or a Mac in system mode is a join link (join-link §7,
+    // "Downgrade is closed"; #876). The terminal is checked before sudo or the server is asked
+    // for anything, and the root helper holds the identity key and names the installation ID,
+    // so a second run reuses both.
+    let terminal = link_flow::open_terminal(flags)?;
+    let mut link = match link_flow::Link::begin(sudo, flags, &hostname, terminal, json_output)
+        .await
+        .inspect_err(|_| eprintln!("{}", nothing_installed()))?
+    {
+        link_flow::Begun::Offer(link) => *link,
+        link_flow::Begun::Aborted => return Ok(nothing_to_abort(json_output)),
+    };
+    let host_id = link.host_id();
     #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
     let old = retire_previous::inspect(json_output);
     #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
@@ -817,10 +1100,10 @@ pub(crate) async fn run(
             .map_err(|error| map_remote_failure(&error))?;
         let fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode(key_digest));
         let short_key = machine_key_short(&fingerprint).ok_or(Failure::Failed)?;
-        let body = machine_start_body(host_id, &hostname, &fingerprint, JoinMode::System)?;
+        let body = link.start_body(&server, &hostname, &fingerprint, JoinMode::System)?;
         let approval = start_approval(&server, &body).await?;
-        let link = join_approval_link(&server, &approval.user_code);
-        print_approval(json_output, &short_key, &approval.user_code, &link)?;
+        // The link carries the join secret: only the controlling terminal sees it (§4).
+        link.show(&server, &approval.user_code)?;
         let progress = Progress::start(
             "Waiting for approval",
             infraternal_plugin_api::present::OutputStyle::for_progress(
@@ -830,6 +1113,10 @@ pub(crate) async fn run(
             ),
             infraternal_plugin_api::present::Tone::Attention,
         );
+        // The approver's answer, this device's possession proof and the keeper's commit come
+        // first; the server approves the request only once the roster took this device.
+        link.wait(&server, &approval.poll_token, approval.lifetime)
+            .await?;
         let invitation = wait_for_approval(
             &server,
             &approval,
@@ -857,7 +1144,7 @@ pub(crate) async fn run(
         _ => None,
     };
     invitation.wipe();
-    let installed = invoke_sudo(sudo, &payload, json_output, cancelled).await;
+    let installed = link.install(&payload).await;
     if cancelled.received().is_some() {
         if installed.is_ok() {
             eprintln!(
@@ -918,6 +1205,88 @@ pub(crate) async fn run(
         json_output,
         Exit::Ok,
     ))
+}
+
+/// `up` on a device whose join had already committed, with only the settle marker left
+/// behind (a crash after the commit): recovery cleared the marker, and this is the same
+/// calm outcome as a finished join, never the refusal an existing install gets (#901).
+/// `data.joined` is true; the service's state is read by `infraternal status`.
+fn already_joined(origin: &str, json_output: bool) -> ExitCode {
+    let hostname = local_hostname();
+    emit(
+        CommandResult::new(
+            "up",
+            CommandState::Ready,
+            "This device had already joined the server.",
+            json!({
+                "server": origin,
+                "hostname": hostname,
+                "mode": "system",
+                "joined": true,
+                "service": SERVICE_NAME,
+                "path": PATH_BINARY,
+            }),
+        )
+        .with_body(format!("Server   {origin}\nCommand  {PATH_BINARY}"))
+        .with_text_next(vec![
+            "Check this device with infraternal status.".to_owned(),
+        ]),
+        json_output,
+        Exit::Ok,
+    )
+}
+
+/// Reconcile a join settle a crash or a failed undo left behind, before `up` looks at the
+/// install (#801 L1, #876, #901). Nothing happens when no marker (or, on a
+/// Mac, no install journal) can be there, for `--rejoin --abort`, and for `--start-over`,
+/// whose recovery and set aside the root helper the run starts does itself (#901).
+/// Otherwise recovery runs as root: here when `up` already is root, else through the
+/// root helper's [`SETTLE_CHECK_REQUEST`]. Returns whether the install
+/// had committed, only its marker was left, and its enrollment names exactly this server
+/// (`link_flow::settle_check`, #901), so the device had already joined it.
+///
+/// # Errors
+/// The recovery's [`Failure`], or the root helper's.
+async fn settled_as_installed(
+    machine: &Machine,
+    executable: &Path,
+    origin: &str,
+    flags: LinkFlags,
+    json_output: bool,
+    cancelled: &Cancellation,
+) -> Result<bool, Failure> {
+    #[cfg(target_os = "linux")]
+    let root = machine.root.as_path();
+    #[cfg(target_os = "macos")]
+    let root = Path::new("/");
+    // `--start-over` leaves this to the root helper the run starts (#901).
+    if flags.abort || flags.start_over || !link_flow::settle_marker_seen(root) {
+        return Ok(false);
+    }
+    if machine.is_root {
+        return link_flow::settle_check(machine, origin, false);
+    }
+    let check = sudo_command(machine, executable, origin, json_output)?;
+    // 0: no `--start-over` (`server init` may still ask for 1 itself).
+    let request = [SETTLE_CHECK_REQUEST, &[0]].concat();
+    Ok(run_sudo_helper(check, &request, cancelled)
+        .await?
+        .split(|byte| *byte == b'\n')
+        .any(|line| line == SETTLED_INSTALLED_MARKER.as_bytes()))
+}
+
+/// `up --rejoin --abort` on a device with no install: there is no re-joining state to leave.
+fn nothing_to_abort(json_output: bool) -> ExitCode {
+    emit(
+        CommandResult::new(
+            "up",
+            CommandState::Ready,
+            "This device has no install, so it is not re-joining.",
+            json!({"rejoin": "none"}),
+        ),
+        json_output,
+        Exit::Ok,
+    )
 }
 
 /// Parse the small administrator-rule list used by a fresh system installation.
@@ -1006,6 +1375,11 @@ pub(crate) fn run_helper(server_input: &str, _json_output: bool) -> ExitCode {
     if matches!(result, Err(Failure::MissingNft(_))) {
         println!("{MISSING_NFT_MARKER}");
     }
+    for (refusal, marker) in LINK_REFUSAL_MARKERS {
+        if result == Err(Failure::Link(refusal)) {
+            println!("{marker}");
+        }
+    }
     if let Err(Failure::Refused(reason)) = result {
         println!("UP_REASON={}", reason.as_str());
     }
@@ -1020,8 +1394,47 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
     if !machine.is_root {
         return Err(Failure::Refused(JoinRefusalReason::HelperNotRoot));
     }
+    // Before anything is done as root: this must be the program `up` was started from.
+    check_image(private_input)?;
     let server = server_url(server_input)?;
-    let origin = server.origin().ascii_serialization();
+    let origin = server_origin(&server)?;
+    // The first four bytes say what `up` asks for: a join link's start frame keeps the pipe
+    // open for the whole link (#801 L1); anything else is one private input read to its end.
+    // They are read before a Mac's refresh below, because an installed Mac's re-join by link
+    // must reach the link, not refresh the install (#876). So is the rest of the input: the
+    // refresh sends none, and a settle check must not be taken for one.
+    let mut marker = [0; 4];
+    let mut marker_read = 0;
+    while marker_read < marker.len() {
+        match private_input.read(&mut marker[marker_read..]) {
+            Ok(0) => break,
+            Ok(read) => marker_read += read,
+            Err(_) => return Err(Failure::Refused(JoinRefusalReason::HandoffInvalid)),
+        }
+    }
+    if marker_read == marker.len() && marker == crate::up_link_helper::START {
+        return link_flow::helper(&machine, &origin, private_input);
+    }
+    let mut input = Zeroizing::new(marker[..marker_read].to_vec());
+    private_input
+        .take((MAX_HANDOFF_BYTES + 1 - marker_read) as u64)
+        .read_to_end(&mut input)
+        .map_err(|_| Failure::Refused(JoinRefusalReason::HandoffInvalid))?;
+    if let Some(start_over) = input
+        .strip_prefix(SETTLE_CHECK_REQUEST)
+        .and_then(|rest| match rest {
+            [0] => Some(false),
+            [1] => Some(true),
+            _ => None,
+        })
+    {
+        if link_flow::settle_check(&machine, &origin, start_over)? {
+            println!("{SETTLED_INSTALLED_MARKER}");
+        }
+        return Ok(());
+    }
+    // A Mac's refresh of an existing install comes after the settle check, which reconciles
+    // a half install first: that install's receipt would read as an existing one (#876).
     #[cfg(target_os = "macos")]
     {
         let executable =
@@ -1035,16 +1448,24 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
             }
         }
     }
-    let mut input = Zeroizing::new(Vec::new());
-    private_input
-        .take((MAX_HANDOFF_BYTES + 1) as u64)
-        .read_to_end(&mut input)
-        .map_err(|_| Failure::Refused(JoinRefusalReason::HandoffInvalid))?;
     if input.as_slice() == INSTALL_CHECK_REQUEST {
         install_preflight(&machine)?;
         return Ok(());
     }
     let handoff = read_handoff(&mut input.as_slice())?;
+    install_handoff(&machine, &origin, handoff, None)
+}
+
+/// Install from an approved handoff as root, keeping the local install under rollback until
+/// the service is active. A join link's accepted roster (`settle`) is pinned into the agent's
+/// folder right before the service first starts, and taken back if that start fails
+/// (`up_link_helper::activate_settled`).
+fn install_handoff(
+    machine: &Machine,
+    origin: &str,
+    handoff: Handoff,
+    settle: Option<crate::up_link_helper::Settle>,
+) -> Result<(), Failure> {
     #[cfg(all(
         target_os = "linux",
         any(feature = "plugin-mesh", feature = "plugin-server")
@@ -1065,23 +1486,23 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
         .map_err(|_| Failure::Failed)?;
     // Authoritative for tools the ordinary account could not see (#713).
     #[cfg(target_os = "linux")]
-    require_system_tools(&machine)?;
+    require_system_tools(machine)?;
     let mut invitation = ApprovedInvitation(
         serde_json::from_slice(&handoff.invitation)
             .map_err(|_| Failure::Refused(JoinRefusalReason::HandoffInvalid))?,
         #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
         false,
     );
-    validate_invitation(&invitation.0, &origin, None, JoinMode::System)?;
+    validate_invitation(&invitation.0, origin, None, JoinMode::System)?;
     if crate::remote::key_digest_from_pkcs8(&handoff.key_pkcs8).ok() != Some(handoff.key_digest) {
         return Err(Failure::Refused(JoinRefusalReason::HandoffInvalid));
     }
     let host = invitation.0.host_id;
     invitation.wipe();
     #[cfg(target_os = "linux")]
-    let accepted = install_preflight(&machine)?;
+    let accepted = install_preflight(machine)?;
     #[cfg(target_os = "macos")]
-    install_preflight(&machine)?;
+    install_preflight(machine)?;
     let join_url = format!("{origin}/remote/join");
     let (result, signal) = termination::scope(|cancelled| async move {
         let result = async {
@@ -1089,8 +1510,14 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
             println!("UP_STAGE=installation");
             #[cfg(target_os = "linux")]
             let install = install::Install::begin_accepted(accepted, &systemctl);
+            // A join link's install journals what it creates beside the settle marker, so the
+            // next `up` can remove what a crash leaves (`up_link_helper::mac_install`, #876).
             #[cfg(target_os = "macos")]
-            let install = macos::Install::begin();
+            let install = macos::Install::begin(
+                settle
+                    .as_ref()
+                    .map(|settle| (settle.join_folder(), settle.offer_digest())),
+            );
             let install = install
                 .map_err(|error| {
                     eprintln!("{error}");
@@ -1107,11 +1534,10 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
                     eprintln!("{error}");
                     Failure::HostFirewall
                 })?;
+            let mut install = install;
             // The Linux installer copies the binary while the server issues the
             // certificate: neither needs the other, and each takes a large part of
             // the time between the approval and the service start (#580).
-            #[cfg(target_os = "linux")]
-            let mut install = install;
             #[cfg(target_os = "linux")]
             let copy = {
                 let pending = install
@@ -1140,23 +1566,66 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
                 .map_err(|error| map_remote_failure(&error))?;
             // From here the server lists this machine, so a failure removes that record
             // while the installer still holds the key that may ask for it (#713).
+            // Not when a failed start left the service running with the keys in place
+            // (#901), or the join's undo refused and the installer was held with the keys in
+            // place (#801 L1): that record is what the next `up` recovers into.
+            #[cfg(target_os = "linux")]
+            let mut kept = false;
             let finished: Result<(), Failure> = async {
                 cancelled.check().map_err(|_| Failure::Failed)?;
                 #[cfg(target_os = "linux")]
-                let activation = copied
-                    .map_err(io::Error::other)
-                    .and_then(|image| install.activate_copied(image?));
+                let activation = crate::up_link_helper::activate_settled(
+                    settle.as_ref(),
+                    Path::new(SERVICE_DATA),
+                    &mut install,
+                    |install| {
+                        copied
+                            .map_err(io::Error::other)
+                            .and_then(|image| install.activate_copied(image?))
+                    },
+                    install::Install::quiesce,
+                    install::Install::hold,
+                );
+                #[cfg(target_os = "linux")]
+                {
+                    kept = activation.as_ref().is_err_and(|error| {
+                        install::service_still_running(error)
+                            || crate::up_link_helper::kept_for_next_up(error)
+                    });
+                }
+                // The Mac node keeps its key in the machine state folder, not beside the
+                // identity, so the join's key is moved there (`Settle::with_mesh_state`).
                 #[cfg(target_os = "macos")]
-                let activation =
-                    env::current_exe().and_then(|image| install.activate(&image, host));
-                activation.map_err(|error| {
-                    eprintln!("{error}");
-                    Failure::Partial
-                })
+                let settle = settle.map(|settle| {
+                    settle.with_mesh_state(Path::new(
+                        infraternal_plugin_mesh::macos_service::MACHINE_STATE,
+                    ))
+                });
+                #[cfg(target_os = "macos")]
+                let activation = crate::up_link_helper::activate_settled(
+                    settle.as_ref(),
+                    Path::new(SERVICE_DATA),
+                    &mut install,
+                    |install| {
+                        // The file this helper runs, which `check_image` matched to `up`'s
+                        // start frame, from wherever it is now (#876, #901).
+                        let image = own_image()?;
+                        let source = macos::set_aside::held_path(image)?;
+                        let metadata = image.metadata()?;
+                        install.activate(&source, (metadata.dev(), metadata.ino()), host)
+                    },
+                    macos::Install::quiesce,
+                    macos::Install::hold,
+                );
+                activation.map_err(|error| activation_failure(&error))
             }
             .await;
             #[cfg(target_os = "linux")]
-            let finished = settle_join(finished, Path::new(SERVICE_DATA), host).await;
+            let finished = if kept {
+                finished
+            } else {
+                settle_join(finished, Path::new(SERVICE_DATA), host).await
+            };
             finished
         }
         .await;
@@ -1178,6 +1647,26 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
     result
 }
 
+/// What a failed activation means for the person. A join that must start over is that typed
+/// refusal, whose words `up` prints with the server's address (#901); anything else
+/// is printed here and is a partial install.
+fn activation_failure(error: &io::Error) -> Failure {
+    if crate::up_link_helper::must_start_over(error) {
+        return Failure::Link(crate::up_link::LinkRefusal::StartOver);
+    }
+    // `activate_settled` has already said why and that the keys stay.
+    #[cfg(target_os = "linux")]
+    if install::service_still_running(error) || crate::up_link_helper::kept_for_next_up(error) {
+        return Failure::Partial;
+    }
+    #[cfg(target_os = "macos")]
+    if macos::service_still_running(error) || crate::up_link_helper::kept_for_next_up(error) {
+        return Failure::Partial;
+    }
+    eprintln!("{error}");
+    Failure::Partial
+}
+
 /// The server origin given to `up`: HTTPS only, with nothing after the host and port.
 fn server_url(input: &str) -> Result<Url, Failure> {
     let server = Url::parse(input).map_err(|_| Failure::InvalidServer)?;
@@ -1192,6 +1681,29 @@ fn server_url(input: &str) -> Result<Url, Failure> {
         return Err(Failure::InvalidServer);
     }
     Ok(server)
+}
+
+/// The server's origin in the join link's canonical form (`join_link::canonical_origin`): no
+/// default port, no trailing DNS dot. `up` names, compares and records the server in this one
+/// form, the same one `server init` writes into a join link, so `https://example.org.` and
+/// `https://example.org` are one server everywhere (#901).
+fn server_origin(server: &Url) -> Result<String, Failure> {
+    infraternal_roster::join_link::canonical_origin(server.as_str())
+        .map_err(|_| Failure::InvalidServer)
+}
+
+/// Whether a stored origin and a requested one name the same server once both are in the join
+/// link's canonical form ([`server_origin`]'s), so `https://example.org.` and
+/// `https://example.org` match whichever side has the dot (#901). A stored
+/// value that does not parse is compared as it is, so it never matches a canonical one by
+/// accident.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn same_server(stored: &str, requested: &str) -> bool {
+    let canonical = |origin: &str| {
+        infraternal_roster::join_link::canonical_origin(origin)
+            .unwrap_or_else(|_| origin.to_owned())
+    };
+    canonical(stored) == canonical(requested)
 }
 
 /// Pass on how a join ended. When its service never started, first remove the server's
@@ -1266,6 +1778,13 @@ fn joined_message(hostname: &str) -> String {
 
 /// The device-approval request body for one fresh machine, built by the shared sign-in crate
 /// from this join mode's wire text and execution uid.
+#[cfg_attr(
+    target_os = "linux",
+    allow(
+        dead_code,
+        reason = "a Linux device joins by link (#801 L1); macOS and the tests still use it"
+    )
+)]
 fn machine_start_body(
     host_id: uuid::Uuid,
     hostname: &str,
@@ -1300,6 +1819,13 @@ fn machine_key_short(fingerprint: &str) -> Option<String> {
 }
 
 /// Draw the same terminal QR used for other browser approval links.
+#[cfg_attr(
+    target_os = "linux",
+    allow(
+        dead_code,
+        reason = "a Linux device joins by link (#801 L1); macOS and the tests still use it"
+    )
+)]
 fn approval_qr(link: &str) -> Result<String, Failure> {
     crate::sign_in::terminal_qr(link).ok_or(Failure::Failed)
 }
@@ -1321,7 +1847,7 @@ fn needs_terminal(origin: &str, json_output: bool) -> ExitCode {
         CommandResult::new(
             "up",
             CommandState::Pending,
-            "Approving this host needs a terminal; no join was started.",
+            "Approving this device needs a terminal; no join was started.",
             json!({ "server": origin }),
         )
         .with_next_step(format!(
@@ -1341,6 +1867,13 @@ fn nothing_installed() -> String {
 }
 
 /// Print the link and matching codes on the interactive stream used for approval.
+#[cfg_attr(
+    target_os = "linux",
+    allow(
+        dead_code,
+        reason = "a Linux device joins by link (#801 L1); macOS and the tests still use it"
+    )
+)]
 fn print_approval(
     json_output: bool,
     short_key: &str,
@@ -1756,6 +2289,495 @@ const fn system_elevation_prompt() -> ElevationPrompt {
     }
 }
 
+/// The path of the program this run is, the one sudo is asked to run as root.
+///
+/// # Errors
+/// [`JoinRefusalReason::LocalExecutable`] when the path cannot be read.
+fn own_executable() -> Result<PathBuf, Failure> {
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(path) = TEST_EXECUTABLE.with_borrow(Clone::clone) {
+        return Ok(path);
+    }
+    // A Mac names the program as it was started, which may be through a link such as the
+    // command in `/usr/local/bin`; the walk below and sudo need the file itself. Linux already
+    // names the file.
+    #[cfg(target_os = "macos")]
+    let executable = env::current_exe().and_then(fs::canonicalize);
+    #[cfg(not(target_os = "macos"))]
+    let executable = env::current_exe();
+    executable.map_err(|_| Failure::Refused(JoinRefusalReason::LocalExecutable))
+}
+
+/// The file this process runs, held open from its first use, on a Mac (#876).
+///
+/// A Mac has no `/proc/self/exe`, so the program is opened by the path it was started from
+/// the first time it is needed: in `up` by [`trusted_image`] right after it checked that path,
+/// and in the root helper by [`check_image`] before it does anything as root. From then on the
+/// handle names the same file wherever it moves, and the helper installs this very file
+/// (`macos::set_aside::held_path`). The printed commands that move an install aside name it
+/// too, when it is inside what they move (`macos::manual`).
+///
+/// # Errors
+/// This process's own program cannot be opened.
+#[cfg(target_os = "macos")]
+fn own_image() -> io::Result<&'static fs::File> {
+    static IMAGE: std::sync::OnceLock<fs::File> = std::sync::OnceLock::new();
+    if let Some(image) = IMAGE.get() {
+        return Ok(image);
+    }
+    let image = fs::File::open(env::current_exe()?)?;
+    Ok(IMAGE.get_or_init(|| image))
+}
+
+/// The device, inode and kind of the file this process runs, on Linux: `/proc/self/exe`.
+///
+/// # Errors
+/// This process's own program cannot be read.
+#[cfg(target_os = "linux")]
+fn running_image() -> io::Result<fs::Metadata> {
+    fs::metadata("/proc/self/exe")
+}
+
+/// The device, inode and kind of the file this process runs, on a Mac: [`own_image`]'s handle.
+///
+/// # Errors
+/// This process's own program cannot be opened or read.
+#[cfg(target_os = "macos")]
+fn running_image() -> io::Result<fs::Metadata> {
+    own_image()?.metadata()
+}
+
+/// The commands that save a fresh, verified copy of infraternal for the person: the way out
+/// whenever `up` won't run, or is about to move, the program running now.
+/// They run as the person, never with sudo, and are always printed joined by `&&`, so each
+/// runs only when the one before it worked:
+/// 1. a new folder only the person can open, under their home, with a name nobody chose
+///    before (`mktemp -d`), so the copy never replaces anything already there;
+/// 2. the documented installer, saved to a file there; `curl -f` fails on any error, where
+///    `curl | sh` would hand `sh` nothing, which exits 0 and lets the next command run;
+/// 3. a check that the installer isn't empty: an answer of 200 with no body saves an empty
+///    file, which `sh` runs as nothing and exits 0;
+/// 4. the installer, which checks the signed channel and the payload's checksum and fails
+///    unless it saved the copy;
+/// 5. a check that the copy is there, a regular file (not a link) that can run, so an
+///    installer that exits 0 without saving one stops the list too.
+///
+/// Every command that stops a service or moves a file comes after these, so a download that
+/// gives nothing to run leaves the install as it was.
+///
+/// The person runs the copy from that folder only, by the path [`fresh_copy_run`] prints.
+/// Copying the refused program instead would trust a file `up` just found it couldn't trust,
+/// and print a path from disk into a shell command, so `up` never does that.
+#[cfg(target_os = "linux")]
+pub(in crate::up) const FRESH_COPY_COMMANDS: [&str; 5] = [
+    r#"fresh=$(mktemp -d "$HOME/infraternal.XXXXXX")"#,
+    r#"curl -fsSL https://infraternal.com/install.sh -o "$fresh/install.sh""#,
+    r#"test -s "$fresh/install.sh""#,
+    r#"sh "$fresh/install.sh" --output "$fresh/infraternal""#,
+    r#"test -f "$fresh/infraternal" && test ! -L "$fresh/infraternal" && test -x "$fresh/infraternal""#,
+];
+
+/// One printed command that stops the list unless no account but root's and the person's
+/// can change the path in the shell variable `$start`, or any folder above it: it walks from
+/// that path up to `/`, and each one must be root's or the person's, with no write bit for
+/// group or others. The path must have no line break in it, checked first: `$(dirname …)`
+/// drops trailing line breaks, so for a folder named `team` and a line break the walk
+/// would check the folder `team` beside it instead. The walk names the path it stopped at.
+#[cfg(target_os = "linux")]
+macro_rules! trusted_walk {
+    ($start:literal) => {
+        concat!(
+            "(p=$",
+            $start,
+            r#"; [ "$(printf '%s\n' "$p" | wc -l)" -eq 1 ] || { echo "The path $p has a line break in it, so these commands stop here." >&2; exit 1; }; no() { echo "Another account can change $p, so these commands stop here." >&2; exit 1; }; while :; do s=$(stat -c '%u %A' -- "$p") || exit 1; case "${s%% *}" in 0|"$(id -u)") ;; *) no ;; esac; case "${s#* }" in ?????w*|????????w*) no ;; esac; [ "$p" = / ] && exit 0; p=$(dirname -- "$p"); done)"#
+        )
+    };
+}
+
+/// The commands that take the place of [`FRESH_COPY_COMMANDS`] wherever the fresh copy then
+/// runs with sudo (#801 L1), so root never runs a file another account could have swapped
+/// in, and nothing is made, downloaded or run until the folder it lands in is shown safe:
+/// 1. a stop when the home folder's path has a line break in it, before anything is made;
+/// 2. the home folder's real path, with every link resolved, as `home`. A line break at its
+///    end would be dropped by `$(…)`, so the command keeps one (`printf x`, then strips the
+///    `x` and the one break `realpath` adds), and the walk refuses it;
+/// 3. the walk (`trusted_walk!`) from that home up to `/`, before the new folder is made:
+///    from here on no other account can rename anything on the way, so nothing can redirect
+///    what is made in it;
+/// 4. the new folder, made by `mktemp -d` in that home, as `fresh`;
+/// 5. a check that `fresh` is the folder `mktemp` made: `$home/infraternal.` and six letters
+///    or digits, its own real path (so not a link), and empty (so the download overwrites
+///    nothing): `ls -A` must succeed and list nothing, read with an `x` after it, since
+///    `$(…)` drops trailing line breaks and an entry named only line breaks would list as
+///    nothing, and a failed `ls` prints nothing too. Its `||` sits inside braces: `&&` and `||` bind alike from the left, so
+///    unbraced it would run whenever any earlier command failed;
+/// 6. the walk from that folder, which `mktemp` made only the person's;
+/// 7. the download, the installer and their checks ([`FRESH_COPY_COMMANDS`]' others);
+/// 8. the copy's real path as `copy`, which must be `$fresh/infraternal` itself: a copy
+///    reached through a link stops the list;
+/// 9. the walk again, from the copy itself, just before sudo runs it.
+///
+/// Every later command, and the path the person is told to run ([`TRUSTED_COPY_RUN`]), is
+/// `$copy`, the absolute path checked here, never `$HOME` again: a home reached through a
+/// link the person changes later would name another program.
+///
+/// Once the walks hold, only root or the person can change anything on that path, and the
+/// person could already change what their own `sudo` runs: the same rule `up` holds its own
+/// program to before it asks sudo to run it ([`trusted_image`]). A walk that refuses names
+/// the path, and nothing after it runs.
+///
+/// Rejected: root copying the fresh copy into a folder of root's (`sudo mktemp -d`) and
+/// running it from there, since the copy would read the same path an ancestor's rename can
+/// swap, so root would copy whatever was there; running the download and the installer as
+/// root, which would run the saved installer script as root; and refusing a home reached
+/// through a link, which would stop every person whose home is one, while the walk of the
+/// resolved path already covers what the link leads to.
+#[cfg(target_os = "linux")]
+pub(in crate::up) const TRUSTED_COPY_COMMANDS: [&str; 12] = [
+    r#"[ "$(printf '%s\n' "$HOME" | wc -l)" -eq 1 ] || { echo "The path of your home folder has a line break in it, so these commands stop here." >&2; false; }"#,
+    r#"home=$(realpath -e -- "$HOME" && printf x) && home=${home%?x}"#,
+    trusted_walk!("home"),
+    r#"fresh=$(mktemp -d "$home/infraternal.XXXXXX")"#,
+    r#"{ { case "$fresh" in "$home"/infraternal.[[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]]) ;; *) false ;; esac && [ "$(realpath -e -- "$fresh")" = "$fresh" ] && listed=$(ls -A -- "$fresh" && echo x) && [ "$listed" = x ]; } || { echo "The new folder $fresh is not an empty folder mktemp made in $home, so these commands stop here." >&2; false; }; }"#,
+    trusted_walk!("fresh"),
+    FRESH_COPY_COMMANDS[1],
+    FRESH_COPY_COMMANDS[2],
+    FRESH_COPY_COMMANDS[3],
+    FRESH_COPY_COMMANDS[4],
+    r#"copy=$(realpath -e -- "$fresh/infraternal") && { [ "$copy" = "$fresh/infraternal" ] || { echo "The fresh copy leads somewhere else than $fresh/infraternal, so these commands stop here." >&2; false; }; }"#,
+    trusted_walk!("copy"),
+];
+
+/// The last command after [`TRUSTED_COPY_COMMANDS`] where the person runs `up` themselves
+/// next (the preflight's way out): it prints the checked copy's absolute path, `$copy`, as
+/// one shell word in single quotes, any single quote in it written `'\''`, so the person can
+/// paste it whatever their home's real path holds. It never prints `$HOME`: a home reached
+/// through a link can be repointed before the person runs it.
+#[cfg(target_os = "linux")]
+pub(in crate::up) const TRUSTED_COPY_RUN: &str = r#"printf 'Now run %s up with the same options.\n' "'$(printf '%s' "$copy" | sed "s/'/'\\\\''/g")'""#;
+
+/// The last command after [`FRESH_COPY_COMMANDS`] and anything chained after them: it prints
+/// what to run, so the person sees a path to run only when every command before it worked.
+/// `start_over` adds `--start-over` to that line.
+///
+/// The path it prints is one shell word the person can paste as it is, whatever their home
+/// folder's name holds (a space, a quote, a `$`): `"$HOME/<folder>/infraternal"`, in double
+/// quotes, with `$HOME` left for their shell to fill in and only the folder's name filled in
+/// here. That name is the one `mktemp` made from `infraternal.XXXXXX`, letters and digits
+/// only, so nothing in it is shell syntax.
+#[cfg(target_os = "linux")]
+pub(in crate::up) fn fresh_copy_run(start_over: bool) -> &'static str {
+    if start_over {
+        r#"printf 'Now run "$HOME/%s/infraternal" up with the same options and --start-over.\n' "${fresh##*/}""#
+    } else {
+        r#"printf 'Now run "$HOME/%s/infraternal" up with the same options.\n' "${fresh##*/}""#
+    }
+}
+
+/// `commands` as one shell command list a person can paste: one per line, joined by `&&`,
+/// so the list stops at the first command that fails. Each line starts with two spaces.
+#[cfg(target_os = "linux")]
+pub(in crate::up) fn chained<S: AsRef<str>>(commands: &[S]) -> String {
+    commands
+        .iter()
+        .map(|command| format!("  {}", command.as_ref()))
+        .collect::<Vec<_>>()
+        .join(" &&\n")
+}
+
+/// [`FRESH_COPY_COMMANDS`] when the installer can get a fresh copy on this device, else
+/// `None`: the one gate every printed way out asks before it prints them (the untrusted
+/// program's step, the D545 manual steps, the installed start-over and the preflight's
+/// refusal of a finished install). The installer's `--output` gives a copy only on x86-64
+/// Linux (`scripts/release/install.sh`, #1014), so on any other device the commands would stop
+/// at the installer with nothing to run, and each way out says what works there instead:
+/// [`ADD_DEVICE_INSTEAD`], after an uninstall with the device's own program when an install
+/// is there.
+#[cfg(target_os = "linux")]
+pub(in crate::up) fn fresh_copy_commands() -> Option<[&'static str; 5]> {
+    // Tests take x86-64 unless they set another, so the fresh-copy tests read the same on
+    // every runner (build-std is aarch64).
+    #[cfg(test)]
+    let arch = TEST_ARCH.get().unwrap_or("x86_64");
+    #[cfg(not(test))]
+    let arch = std::env::consts::ARCH;
+    (arch == "x86_64").then_some(FRESH_COPY_COMMANDS)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    /// Tests only: the architecture [`fresh_copy_commands`] takes this device to have, on
+    /// this thread; `None` is x86-64, whatever the runner is.
+    pub(in crate::up) static TEST_ARCH: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// What to do instead of getting a fresh copy where the installer gives none
+/// ([`fresh_copy_commands`]): the app's Add device installs the build for the device's own
+/// architecture over SSH (`infraternal_plugin_ssh::release_check::direct_download`).
+#[cfg(target_os = "linux")]
+pub(in crate::up) const ADD_DEVICE_INSTEAD: &str = "Add this device from Devices in the app instead, which installs the build for this device: up can get a fresh copy of infraternal only on x86-64 Linux.";
+
+/// The way out for an installed device where the installer gives no fresh copy
+/// ([`fresh_copy_commands`]): the uninstall with the device's own program, which is still on
+/// `PATH` when it runs, then Add device in the app.
+#[cfg(target_os = "linux")]
+const UNINSTALL_THEN_ADD_DEVICE: &str = "up can get a fresh copy of infraternal only on x86-64 Linux, so to join this device again as a new device, run this command, which uninstalls this install with its own program, then add the device from Devices in the app:\n  sudo infraternal uninstall --system";
+
+/// The way out [`trusted_image`] prints: [`FRESH_COPY_COMMANDS`], then [`fresh_copy_run`], or
+/// [`ADD_DEVICE_INSTEAD`] where the installer gives no copy ([`fresh_copy_commands`]).
+/// Not `/usr/local/bin`: the install's preflight refuses an `infraternal` there that isn't its
+/// own link, so that step would be refused again when followed (D545).
+#[cfg(target_os = "linux")]
+fn fresh_copy_step() -> String {
+    let Some(fresh) = fresh_copy_commands() else {
+        return ADD_DEVICE_INSTEAD.to_owned();
+    };
+    let mut commands = fresh.to_vec();
+    commands.push(fresh_copy_run(false));
+    format!(
+        "Get a fresh copy, which the installer checks, in a new folder only you can open. These commands stop at the first one that fails, and the last one says what to run:\n{}",
+        chained(&commands)
+    )
+}
+
+/// The next step after [`installed_start_over_steps`] printed the way out above the result.
+const INSTALLED_STEPS_NEXT: &str =
+    "To join it again as a new device, run the commands printed above.";
+
+/// The way out for `--start-over` on a device that already has an install
+/// ([`LinkRefusal::InstalledStartOver`](crate::up_link::LinkRefusal::InstalledStartOver),
+/// #801 L1): one list a person pastes whole, which gets a fresh copy where no other account
+/// can change it ([`TRUSTED_COPY_COMMANDS`]), uninstalls this install with that copy, then
+/// joins with it.
+/// `address` is the server as [`command_address`] prints it, one shell word.
+///
+/// The uninstall removes `/usr/local/bin/infraternal` and the program it points to, so after
+/// it no `infraternal` is left on `PATH` for a shell to find: both later commands run the
+/// fresh copy by its path, the one [`TRUSTED_COPY_COMMANDS`] checked no other account can
+/// change. The commands are joined by `&&`, so a download that gives nothing to run, or a
+/// copy another account could swap, stops the list before the uninstall, and a failed
+/// uninstall stops it before the join.
+#[cfg(target_os = "linux")]
+fn installed_start_over_steps(address: &str) -> String {
+    if fresh_copy_commands().is_none() {
+        return UNINSTALL_THEN_ADD_DEVICE.to_owned();
+    }
+    let mut commands = Vec::from(TRUSTED_COPY_COMMANDS.map(str::to_owned));
+    commands.push(r#"sudo "$copy" uninstall --system"#.to_owned());
+    commands.push(format!(r#"sudo "$copy" up {address}"#));
+    format!(
+        "These commands make a new folder only you can open, check that no other account can change it, get a fresh copy there, which the installer checks, check the copy the same way, uninstall this install with that copy, then join with it as a new device. They stop at the first one that fails:\n{}",
+        chained(&commands)
+    )
+}
+
+/// The way out the install's preflight prints when it finds a finished install it wasn't
+/// asked to replace (#801 L1): the same list as [`installed_start_over_steps`] up to the
+/// uninstall through the fresh copy ([`TRUSTED_COPY_COMMANDS`] first), then
+/// [`TRUSTED_COPY_RUN`] instead of the join. The person runs that `up` as themselves, and it
+/// checks its own program before it asks sudo ([`trusted_image`]). The
+/// preflight doesn't know the server's address, so the last command prints the fresh copy's
+/// checked absolute path, to run `up` with the same options. Nothing in the list names `infraternal` on
+/// `PATH`, which the uninstall removes.
+#[cfg(target_os = "linux")]
+pub(in crate::up) fn installed_preflight_steps() -> String {
+    if fresh_copy_commands().is_none() {
+        return format!(
+            "This device already has a finished infraternal up install, so up changed nothing. {UNINSTALL_THEN_ADD_DEVICE}"
+        );
+    }
+    let mut commands = Vec::from(TRUSTED_COPY_COMMANDS.map(str::to_owned));
+    commands.push(r#"sudo "$copy" uninstall --system"#.to_owned());
+    commands.push(TRUSTED_COPY_RUN.to_owned());
+    format!(
+        "This device already has a finished infraternal up install, so up changed nothing. To join it again as a new device, run these commands. They make a new folder only you can open, check that no other account can change it, get a fresh copy there, which the installer checks, check the copy the same way, then uninstall this install with that copy. They stop at the first one that fails, and the last one says what to run:\n{}",
+        chained(&commands)
+    )
+}
+
+/// The commands `up` prints to standard error above the result for `failure` at `server`:
+/// [`installed_start_over_steps`] when an installed device asked to start over and the
+/// server's address can stand in a command ([`command_address`]). `None` for every other
+/// failure, and the result's next step says what to do instead.
+fn printed_steps(failure: Failure, server: &str) -> Option<String> {
+    match failure {
+        Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver) => {
+            Some(installed_start_over_steps(&command_address(server)?))
+        }
+        _ => None,
+    }
+}
+
+/// [`installed_start_over_steps`] on a Mac (#876, #801 L1): one list a person pastes whole,
+/// which saves the installer in a new folder only they can open and checks it isn't empty,
+/// uninstalls this install, then runs the installer with the join link's address
+/// (`--join <address> --root`). The installer checks the download's signature and
+/// notarization and runs `up` for this Mac's system mode itself. `address` is the server as
+/// [`command_address`] prints it, one shell word.
+///
+/// The Mac's installer saves no copy of the program to run before the uninstall (its
+/// `--output` is Linux-only), so the download is checked only when its last command runs,
+/// after the uninstall. That order is accepted for this release (the orch on #876; D544 keeps
+/// a Mac's link joins out of it): the uninstall touches nothing the installer needs, so when
+/// the last command fails, running it again recovers, and the text says so. The `infraternal`
+/// on `PATH` is still this install's when the uninstall runs, and nothing after it names it.
+#[cfg(target_os = "macos")]
+fn installed_start_over_steps(address: &str) -> String {
+    let commands = [
+        macos::manual::REINSTALL_COMMANDS[0].to_owned(),
+        macos::manual::REINSTALL_COMMANDS[1].to_owned(),
+        r#"test -s "$fresh/install.sh""#.to_owned(),
+        "sudo infraternal uninstall --system".to_owned(),
+        format!(r#"sh "$fresh/install.sh" --join {address} --root"#),
+    ];
+    format!(
+        "These commands save the installer in a new folder only you can open, uninstall this install, then run the installer, which checks the download and joins this Mac as a new device. They stop at the first one that fails. If only the last one fails, nothing is lost: run that line again in the same terminal.\n{}",
+        macos::manual::chained(&commands)
+    )
+}
+
+/// [`fresh_copy_step`] on a Mac (#876, #901): the installer
+/// commands (`macos::manual::REINSTALL_COMMANDS`), joined by `&&`, which save the installer to
+/// a new folder only the person can open, and run it; it checks the download's signature and
+/// notarization and runs `up` for this Mac's system mode itself. Nothing of the refused
+/// program is copied or named in a command. The framing is Linux's.
+#[cfg(target_os = "macos")]
+fn fresh_copy_step() -> String {
+    format!(
+        "Get a fresh copy, which the installer checks, in a new folder only you can open. These commands stop at the first one that fails, and the last one runs up for you:\n{}",
+        macos::manual::chained(&macos::manual::REINSTALL_COMMANDS)
+    )
+}
+
+/// `path` as `up` may print it beside a refusal: any control character escaped, so a path
+/// from disk can't start a new line or move the cursor (`install::inspect::shown` on Linux;
+/// a Mac escapes with `str::escape_debug`, since that module is built on Linux only).
+fn shown_path(path: &Path) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        install::inspect::shown(&path.to_string_lossy()).into_owned()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        path.to_string_lossy().escape_debug().to_string()
+    }
+}
+
+/// Refuse to ask sudo to run `executable` as root unless only root or `person` (the account
+/// running `up`, which asks sudo) can change it or any folder on the way to it (#901).
+/// The walk starts at the machine's root and goes down one held folder at a
+/// time ([`pinned::walk_owned`], never following a link), so no folder can be swapped between
+/// two checks; every folder and the program must be root's or the person's and not writable
+/// by group or others, and the program a regular file. Last, the file must be the one this
+/// process runs (same device and inode); the helper checks that again from its side, as a
+/// consistency check only.
+///
+/// sudo finds the file again by its path when it runs it. Only root or the person could
+/// change it in between, and that is no new power: anything running as the person can
+/// already change what their `sudo` runs (their shell, its startup files, their `PATH`). So a
+/// program in the person's own folders, where the install script puts it, is run. One that
+/// any other account could change is refused, with [`fresh_copy_step`] as the way out.
+///
+/// # Errors
+/// [`JoinRefusalReason::LocalExecutable`], with the path and the way out printed.
+fn trusted_image(machine: &Machine, executable: &Path, person: u32) -> Result<(), Failure> {
+    // A Mac's install has no scratch root: its paths are the system's.
+    #[cfg(target_os = "linux")]
+    let machine_root = machine.root.as_path();
+    #[cfg(target_os = "macos")]
+    let machine_root = Path::new("/");
+    let refuse = || {
+        eprintln!(
+            "infraternal up: {} can be changed by an account other than root or yours, so up won't ask for administrator access to run it. {}",
+            shown_path(executable),
+            fresh_copy_step()
+        );
+        Failure::Refused(JoinRefusalReason::LocalExecutable)
+    };
+    let relative = executable
+        .strip_prefix(machine_root)
+        .map_err(|_| refuse())?;
+    let (Some(name), Some(folders)) = (
+        relative.file_name().and_then(std::ffi::OsStr::to_str),
+        relative.parent().and_then(Path::to_str),
+    ) else {
+        return Err(refuse());
+    };
+    let owners = [machine.owner, person];
+    let root = pinned::open_root_owned(machine_root, &owners).map_err(|_| refuse())?;
+    let folder = if folders.is_empty() {
+        root
+    } else {
+        pinned::walk_owned(&root, folders, &owners)
+            .ok()
+            .flatten()
+            .ok_or_else(refuse)?
+    };
+    let program = pinned::stat_at(&folder, name)
+        .ok()
+        .flatten()
+        .ok_or_else(refuse)?;
+    if !pinned::is(&program, nix::libc::S_IFREG)
+        || !owners.contains(&program.st_uid)
+        || program.st_mode & 0o022 != 0
+    {
+        return Err(refuse());
+    }
+    // The file checked must be the one this process runs, whose device and inode go to the
+    // helper in `image_frame`; otherwise the path was changed since `up` started.
+    #[cfg(all(test, target_os = "linux"))]
+    let substituted = TEST_EXECUTABLE.with_borrow(Option::is_some);
+    #[cfg(not(all(test, target_os = "linux")))]
+    let substituted = false;
+    if !substituted {
+        let running = running_image().map_err(|_| refuse())?;
+        if (running.dev(), running.ino()) != pinned::identity(&program) {
+            eprintln!(
+                "infraternal up: {} changed since infraternal up started. Nothing was changed. Run infraternal up again.",
+                executable.display()
+            );
+            return Err(Failure::Refused(JoinRefusalReason::LocalExecutable));
+        }
+    }
+    Ok(())
+}
+
+/// The first bytes of every private input `up` gives its root helper: [`IMAGE_FRAME`] and the
+/// device and inode of the program this process runs. The helper compares them with its own
+/// before it does anything as root, so the program sudo started is the very file `up` was
+/// started from, checked by [`trusted_image`] (#901). It is a consistency check
+/// only: the trust comes from the root-only path `trusted_image` proved.
+///
+/// # Errors
+/// This process's own program cannot be read.
+fn image_frame() -> io::Result<Vec<u8>> {
+    let image = running_image()?;
+    let mut frame = IMAGE_FRAME.to_vec();
+    frame.extend_from_slice(&image.dev().to_be_bytes());
+    frame.extend_from_slice(&image.ino().to_be_bytes());
+    Ok(frame)
+}
+
+/// The root helper's first step: read [`image_frame`] from `input` and refuse unless it names
+/// the program this process runs.
+///
+/// # Errors
+/// [`JoinRefusalReason::LocalExecutable`] for a missing or different frame.
+fn check_image(input: &mut dyn Read) -> Result<(), Failure> {
+    let refused = || Failure::Refused(JoinRefusalReason::LocalExecutable);
+    let mut sent = [0; IMAGE_FRAME.len() + 16];
+    input.read_exact(&mut sent).map_err(|_| refused())?;
+    let own = image_frame().map_err(|_| refused())?;
+    if sent.as_slice() != own.as_slice() {
+        eprintln!(
+            "infraternal up: the program sudo started isn't the one infraternal up was started from. Nothing was changed. Run infraternal up again."
+        );
+        return Err(refused());
+    }
+    Ok(())
+}
+
 /// The one sudo invocation: a root-owned sudo runs this binary's hidden helper.
 fn sudo_command(
     machine: &Machine,
@@ -1785,6 +2807,13 @@ fn trusted_tool(candidates: &[&str], missing: Failure) -> Result<PathBuf, Failur
 }
 
 /// Send enrollment input privately and preserve local preflight refusals from the helper.
+#[cfg_attr(
+    target_os = "linux",
+    allow(
+        dead_code,
+        reason = "a Linux device joins by link (#801 L1); macOS and the tests still use it"
+    )
+)]
 async fn invoke_sudo(
     command: Command,
     payload: &[u8],
@@ -1796,15 +2825,18 @@ async fn invoke_sudo(
         return Err(Failure::Failed);
     }
     system_elevation_prompt().print_to_stderr(json_output);
-    run_sudo_helper(command, payload, cancelled).await
+    run_sudo_helper(command, payload, cancelled)
+        .await
+        .map(|_| ())
 }
 
-/// Run one root helper through `sudo` with its private input, and read its bounded result.
+/// Run one root helper through `sudo` with its private input, read its bounded result, and
+/// return its output when it succeeded, for result lines beyond the shared ones.
 async fn run_sudo_helper(
     command: Command,
     payload: &[u8],
     cancelled: &Cancellation,
-) -> Result<(), Failure> {
+) -> Result<Vec<u8>, Failure> {
     let mut child = tokio::process::Command::from(command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1813,6 +2845,14 @@ async fn run_sudo_helper(
         .map_err(|_| Failure::SudoUnavailable)?;
     let mut stdin = child.stdin.take().ok_or(Failure::Runtime)?;
     let mut stdout = child.stdout.take().ok_or(Failure::Runtime)?;
+    // The helper first checks that it is the program `up` runs (#901).
+    let payload = &[
+        image_frame()
+            .map_err(|_| Failure::Refused(JoinRefusalReason::LocalExecutable))?
+            .as_slice(),
+        payload,
+    ]
+    .concat();
     let mut output = Vec::new();
     let (status, sent, read) = tokio::join!(
         cancelled.wait_for_child(&mut child),
@@ -1821,6 +2861,20 @@ async fn run_sudo_helper(
     );
     let status = status.map_err(|_| Failure::Partial)?;
     read.map_err(|_| Failure::Partial)?;
+    judge_helper(&output, status, sent.is_ok()).map(|()| output)
+}
+
+/// Read the root helper's result from its text markers (`UP_RESULT=`, `UP_STAGE=`,
+/// `UP_REASON=` and the preflight markers) and its exit status. `sent` says whether its
+/// private input was written in full, which tells a refused sudo from a helper that failed.
+///
+/// # Errors
+/// The helper's [`Failure`].
+fn judge_helper(
+    output: &[u8],
+    status: std::process::ExitStatus,
+    sent: bool,
+) -> Result<(), Failure> {
     if output
         .split(|byte| *byte == b'\n')
         .any(|line| line == b"UP_PREFLIGHT_REFUSED")
@@ -1833,10 +2887,18 @@ async fn run_sudo_helper(
     {
         return Err(Failure::MissingNft(Distribution::current()));
     }
+    for (refusal, marker) in LINK_REFUSAL_MARKERS {
+        if output
+            .split(|byte| *byte == b'\n')
+            .any(|line| line == marker.as_bytes())
+        {
+            return Err(Failure::Link(refusal));
+        }
+    }
     let installation_started = output
         .split(|byte| *byte == b'\n')
         .any(|line| line == b"UP_STAGE=installation");
-    if let Some(code) = parse_result_marker(&output) {
+    if let Some(code) = parse_result_marker(output) {
         if code == 0 {
             return Ok(());
         }
@@ -1844,7 +2906,7 @@ async fn run_sudo_helper(
             eprintln!("{}", nothing_installed());
         }
         if code == Failure::Permission.exit_code()
-            && let Some(reason) = parse_reason_marker(&output)
+            && let Some(reason) = parse_reason_marker(output)
         {
             return Err(Failure::Refused(reason));
         }
@@ -1861,7 +2923,7 @@ async fn run_sudo_helper(
     } else {
         eprintln!("{}", nothing_installed());
     }
-    if status.code() == Some(1) && sent.is_ok() {
+    if status.code() == Some(1) && sent {
         Err(Failure::SudoDenied)
     } else {
         Err(Failure::Partial)
@@ -2056,6 +3118,18 @@ fn map_remote_failure(error: &io::Error) -> Failure {
     }
 }
 
+/// The typed `data` of a failed `up`'s JSON result. `data.link` names how link mode ended,
+/// never the link itself: `server init` reads it to offer a new link, to say the approval may
+/// already have gone through, or to print the start-over recovery (#901 G2).
+fn failure_data(failure: Failure) -> serde_json::Value {
+    match failure {
+        Failure::Refused(reason) => json!({ "reason": reason.as_str() }),
+        Failure::Link(refusal) => json!({ "link": refusal.as_str() }),
+        Failure::LinkEnded(kind) => json!({ "link": kind.as_str() }),
+        _ => json!({}),
+    }
+}
+
 /// Report the join failure with the original script message and a human recovery step.
 fn fail(json_output: bool, failure: Failure) -> ExitCode {
     fail_for(json_output, failure, None)
@@ -2064,24 +3138,29 @@ fn fail(json_output: bool, failure: Failure) -> ExitCode {
 /// [`fail`] for a join to `server`: an unreachable server is named in both the text and the
 /// JSON message, so the person sees which address to check (#802, D311).
 fn fail_for(json_output: bool, failure: Failure, server: Option<&str>) -> ExitCode {
+    if let Some(steps) = server.and_then(|server| printed_steps(failure, server)) {
+        eprintln!("infraternal up: {steps}");
+    }
+    emit(failure_result(failure, server), json_output, failure.exit())
+}
+
+/// The result [`fail_for`] prints for `failure`, before [`emit`] stamps `ok` and `error` from
+/// the exit code. Tests render exactly this to read it as `server init` does (#901).
+fn failure_result(failure: Failure, server: Option<&str>) -> CommandResult<serde_json::Value> {
     let (message, next) = failure.text();
     let named = server.and_then(|server| named_failure(failure, server));
-    let data = match failure {
-        Failure::Refused(reason) => json!({ "reason": reason.as_str() }),
-        _ => json!({}),
-    };
-    emit(
-        CommandResult::new(
-            "up",
-            failure.state(),
-            named.as_deref().unwrap_or(failure.message()),
-            data,
-        )
-        .with_text_message(named.as_deref().unwrap_or(message))
-        .with_text_next(vec![next.to_owned()]),
-        json_output,
-        failure.exit(),
+    let next = server
+        .and_then(|server| named_next(failure, server))
+        .unwrap_or_else(|| next.to_owned());
+    let data = failure_data(failure);
+    CommandResult::new(
+        "up",
+        failure.state(),
+        named.as_deref().unwrap_or(failure.message()),
+        data,
     )
+    .with_text_message(named.as_deref().unwrap_or(message))
+    .with_text_next(vec![next])
 }
 
 /// The sentence for `failure` with the server named, when naming it helps: the failures of
@@ -2098,6 +3177,80 @@ fn named_failure(failure: Failure, server: &str) -> Option<String> {
     }
 }
 
+/// The next step for `failure` with the server's real address in the command, when the step
+/// is a command that needs it: starting over takes the address (#901). On an installed
+/// device the step points at the commands [`printed_steps`] printed with the address in them
+/// (#801 L1). `None` keeps the generic step, which names `<address>` or asks for the
+/// address, as it does when the address can't stand in a command ([`command_address`]).
+fn named_next(failure: Failure, server: &str) -> Option<String> {
+    match failure {
+        Failure::Link(crate::up_link::LinkRefusal::StartOver) => Some(format!(
+            "To join it again as a new device, run sudo infraternal up {}{SYSTEM_MODE_FLAG} --start-over.",
+            command_address(server)?
+        )),
+        Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver) => {
+            printed_steps(failure, server).map(|_| INSTALLED_STEPS_NEXT.to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// The server's address as `up` prints it in a command a person pastes into a root shell:
+/// the join link's canonical origin (`server_origin`'s form: `https://`, the host in lower
+/// case with no trailing dot, the port only when it isn't 443), never the text the person
+/// typed, as one shell word. `None` when it can't be one, and the caller then names
+/// `<address>`.
+///
+/// The word follows the server's and the web page's rule for the same sentence (keep the
+/// three the same): the origin must be `https://`, then DNS labels (lower-case letters,
+/// digits and inner hyphens, 1 to 63 characters each, at most 253 in all) or a bracketed IPv6
+/// literal (hex digits, colons and dots), then an optional port of one to five digits, and
+/// nothing else, so no shell syntax can pass. A bracketed address comes back in single quotes,
+/// since a shell reads the brackets as a pattern; nothing inside can break out of them. A name
+/// comes back as it is.
+pub(crate) fn command_address(server: &str) -> Option<String> {
+    let origin = infraternal_roster::join_link::canonical_origin(server).ok()?;
+    let rest = origin.strip_prefix("https://")?;
+    let (bracketed, port) = if let Some(inside) = rest.strip_prefix('[') {
+        let (literal, port) = inside.split_once(']')?;
+        let literal_ok = !literal.is_empty()
+            && literal
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f' | b':' | b'.'));
+        if !literal_ok {
+            return None;
+        }
+        (true, port)
+    } else {
+        let end = rest.find(':').unwrap_or(rest.len());
+        let (host, port) = rest.split_at(end);
+        let label = |label: &str| {
+            (1..=63).contains(&label.len())
+                && label
+                    .bytes()
+                    .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        };
+        if host.is_empty() || host.len() > 253 || !host.split('.').all(label) {
+            return None;
+        }
+        (false, port)
+    };
+    let port_ok = port.is_empty()
+        || port.strip_prefix(':').is_some_and(|digits| {
+            (1..=5).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
+        });
+    if !port_ok {
+        return None;
+    }
+    Some(if bracketed {
+        format!("'{origin}'")
+    } else {
+        origin
+    })
+}
+
 /// The two `up` entry points over a private machine (#713, #714).
 #[cfg(all(test, target_os = "linux"))]
 #[path = "up_entry_tests.rs"]
@@ -2111,6 +3264,272 @@ mod tests {
         approval_qr, encode_handoff, install_system_service, invoke_sudo, machine_key_short,
         map_remote_failure, named_failure, read_handoff, sudo_command, trusted_program,
     };
+
+    /// A stored and a requested origin are one server with or without a trailing DNS dot,
+    /// in either order, and as the Mac entry points read them: the requested side in
+    /// `server_origin`'s form, the stored side as written (#901).
+    #[test]
+    fn a_trailing_dot_names_the_same_server_both_ways() {
+        let dotted = super::server_url("https://Infra.Example.org.:443/").unwrap();
+        let plain = super::server_url("https://infra.example.org").unwrap();
+        for requested in [&dotted, &plain] {
+            let requested = super::server_origin(requested).unwrap();
+            assert_eq!(requested, "https://infra.example.org");
+            for stored in ["https://infra.example.org.", "https://infra.example.org"] {
+                assert!(super::same_server(stored, &requested), "{stored}");
+                assert!(super::same_server(&requested, stored), "{stored}");
+            }
+            assert!(!super::same_server(
+                "https://other.example.org.",
+                &requested
+            ));
+        }
+        assert!(!super::same_server(
+            "not an origin",
+            "https://infra.example.org"
+        ));
+    }
+
+    /// A join that must start over reaches the person as that typed refusal, with the
+    /// server's real address in the command, both on the first failure (the failed start in
+    /// the root helper, carried back by its marker) and on the retry (#901). Only
+    /// without an address does the text name `<address>`.
+    #[test]
+    fn a_start_over_names_the_whole_command_on_the_first_failure_and_the_retry() {
+        use crate::up_link::LinkRefusal;
+        use std::os::unix::process::ExitStatusExt as _;
+        let start_over = Failure::Link(LinkRefusal::StartOver);
+        // First failure: the helper's failed start is the typed refusal, not a partial one.
+        let failed = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            crate::up_link_helper::MustStartOver,
+        );
+        assert_eq!(super::activation_failure(&failed), start_over);
+        assert_eq!(
+            super::activation_failure(&std::io::Error::other("the service did not start")),
+            Failure::Partial
+        );
+        let output = format!(
+            "UP_STAGE=installation\n{}\nUP_RESULT={}\n",
+            super::START_OVER_MARKER,
+            start_over.exit_code()
+        );
+        let status = std::process::ExitStatus::from_raw(i32::from(start_over.exit_code()) << 8);
+        assert_eq!(
+            super::judge_helper(output.as_bytes(), status, true),
+            Err(start_over)
+        );
+        // The retry ends the same way (`Started::StartOver`), and both print the command with
+        // the server's address.
+        let next = super::named_next(start_over, "https://infra.example.org/").unwrap();
+        assert!(
+            next.contains("sudo infraternal up https://infra.example.org --start-over"),
+            "{next}"
+        );
+        let (_, generic) = start_over.text();
+        assert!(
+            generic.contains("sudo infraternal up <address> --start-over"),
+            "{generic}"
+        );
+    }
+
+    /// The address in a printed command is the canonical origin as one shell word, never
+    /// the text typed (#801 L1): a name in lower case with no trailing dot or default port,
+    /// a bracketed IPv6 address in single quotes (a shell would read the brackets as a
+    /// pattern), and nothing at all for an address that can't stand in a command, so the
+    /// step names `<address>` instead.
+    #[test]
+    fn a_printed_address_is_the_canonical_origin_as_one_shell_word() {
+        for (typed, word) in [
+            (
+                "https://infra.example.org/",
+                Some("https://infra.example.org"),
+            ),
+            (
+                "https://Infra.Example.ORG.:443/",
+                Some("https://infra.example.org"),
+            ),
+            (
+                "https://infra.example.org:8443",
+                Some("https://infra.example.org:8443"),
+            ),
+            ("https://192.0.2.7:8443/", Some("https://192.0.2.7:8443")),
+            (
+                "https://[2001:DB8::1]:8443/",
+                Some("'https://[2001:db8::1]:8443'"),
+            ),
+            ("https://[::1]", Some("'https://[::1]'")),
+            ("http://infra.example.org", None),
+            ("https://infra.example.org/path", None),
+            ("https://user@infra.example.org", None),
+            (
+                "https://xn--bcher-kva.example",
+                Some("https://xn--bcher-kva.example"),
+            ),
+            (
+                "https://bücher.example",
+                Some("https://xn--bcher-kva.example"),
+            ),
+            ("https://under_score.example", None),
+            ("not an address; rm -rf ~", None),
+        ] {
+            assert_eq!(super::command_address(typed).as_deref(), word, "{typed}");
+        }
+        let start_over = Failure::Link(crate::up_link::LinkRefusal::StartOver);
+        let next = super::named_next(start_over, "https://[2001:db8::1]/").unwrap();
+        assert!(
+            next.contains("sudo infraternal up 'https://[2001:db8::1]' --start-over."),
+            "{next}"
+        );
+        assert_eq!(
+            super::named_next(start_over, "https://under_score.example"),
+            None
+        );
+    }
+
+    /// `--start-over` on an installed device prints the way out as one list with the server's
+    /// address in it, and the next step points at it (#801 L1). An IPv6 address is one quoted
+    /// word; an address that can't stand in a command prints nothing and asks for the address.
+    #[test]
+    fn start_over_on_an_installed_device_prints_the_way_out_with_the_address() {
+        let installed = Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver);
+        let (message, generic) = installed.text();
+        assert_eq!(message, "This device already has an infraternal install.");
+        assert_eq!(
+            super::named_next(installed, "https://infra.example.org/").as_deref(),
+            Some("To join it again as a new device, run the commands printed above.")
+        );
+        let trusted = super::chained(&super::TRUSTED_COPY_COMMANDS);
+        assert_eq!(
+            super::printed_steps(installed, "https://infra.example.org/").unwrap(),
+            format!(
+                "These commands make a new folder only you can open, check that no other account can change it, get a fresh copy there, which the installer checks, check the copy the same way, uninstall this install with that copy, then join with it as a new device. They stop at the first one that fails:\n{trusted} &&\n  sudo \"$copy\" uninstall --system &&\n  sudo \"$copy\" up https://infra.example.org"
+            )
+        );
+        assert!(
+            super::printed_steps(installed, "https://[2001:db8::1]:8443")
+                .unwrap()
+                .ends_with("\n  sudo \"$copy\" up 'https://[2001:db8::1]:8443'")
+        );
+        for unusable in ["https://under_score.example", "not an address"] {
+            assert_eq!(
+                super::printed_steps(installed, unusable),
+                None,
+                "{unusable}"
+            );
+            assert_eq!(super::named_next(installed, unusable), None, "{unusable}");
+        }
+        assert_eq!(
+            generic,
+            "To join it again as a new device, run this again with the server's address as its join link shows it."
+        );
+        for other in [
+            Failure::Link(crate::up_link::LinkRefusal::StartOver),
+            Failure::Unreachable,
+        ] {
+            assert_eq!(
+                super::printed_steps(other, "https://infra.example.org"),
+                None
+            );
+        }
+    }
+
+    /// Where the installer gives no fresh copy (any Linux but x86-64, #1014), no way out
+    /// prints the fresh-copy commands (#801 L1): the untrusted program's step names Add device,
+    /// and an installed device's start-over and the preflight's refusal print the uninstall with
+    /// the device's own program, then Add device. On x86-64 the commands are there.
+    #[test]
+    fn without_a_fresh_copy_every_way_out_says_what_works() {
+        super::TEST_ARCH.set(Some("aarch64"));
+        assert_eq!(super::fresh_copy_commands(), None);
+        assert_eq!(
+            super::fresh_copy_step(),
+            "Add this device from Devices in the app instead, which installs the build for this device: up can get a fresh copy of infraternal only on x86-64 Linux."
+        );
+        let uninstall = "up can get a fresh copy of infraternal only on x86-64 Linux, so to join this device again as a new device, run this command, which uninstalls this install with its own program, then add the device from Devices in the app:\n  sudo infraternal uninstall --system";
+        let installed = Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver);
+        assert_eq!(
+            super::printed_steps(installed, "https://infra.example.org").as_deref(),
+            Some(uninstall)
+        );
+        assert_eq!(
+            super::installed_preflight_steps(),
+            format!(
+                "This device already has a finished infraternal up install, so up changed nothing. {uninstall}"
+            )
+        );
+        super::TEST_ARCH.set(Some("x86_64"));
+        assert_eq!(
+            super::fresh_copy_commands(),
+            Some(super::FRESH_COPY_COMMANDS)
+        );
+        assert!(super::fresh_copy_step().contains(super::FRESH_COPY_COMMANDS[0]));
+        super::TEST_ARCH.set(None);
+    }
+
+    /// Every way a join link ends is a refusal with the same D303 exit, and only the end
+    /// after a signature tells the person to check Devices instead of asking for a new link.
+    /// The words say "device", never "host" (D469).
+    #[test]
+    fn a_link_that_ended_after_a_signature_is_told_apart() {
+        use crate::up_link::LinkEndKind;
+        let kinds = [
+            LinkEndKind::Expired,
+            LinkEndKind::Ended,
+            LinkEndKind::CommitUnknown,
+        ];
+        for kind in kinds {
+            let failure = Failure::LinkEnded(kind);
+            assert_eq!(failure.exit(), super::Exit::NotAllowed, "{kind:?}");
+            let (cause, next) = failure.text();
+            assert_eq!(failure.message(), cause);
+            assert!(!format!("{cause} {next}").contains("host"), "{kind:?}");
+        }
+        let (_, unknown) = Failure::LinkEnded(LinkEndKind::CommitUnknown).text();
+        assert!(unknown.contains("Devices"), "{unknown}");
+        for kind in [LinkEndKind::Expired, LinkEndKind::Ended] {
+            let (_, next) = Failure::LinkEnded(kind).text();
+            assert!(next.contains("new link"), "{kind:?}: {next}");
+        }
+    }
+
+    /// `up --json` names how link mode ended with a stable code and nothing else, so
+    /// `server init` can offer a new link or print the start-over recovery (#901 G2).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_link_names_its_end_in_json_data_only() {
+        use crate::up_link::{LinkEndKind, LinkRefusal};
+        use serde_json::json;
+        let data = super::failure_data;
+        for (kind, code) in [
+            (LinkEndKind::Expired, "expired"),
+            (LinkEndKind::CommitUnknown, "commit_unknown"),
+            (LinkEndKind::Ended, "ended"),
+        ] {
+            assert_eq!(data(Failure::LinkEnded(kind)), json!({ "link": code }));
+        }
+        assert_eq!(
+            data(Failure::Link(LinkRefusal::StartOver)),
+            json!({ "link": "start_over" })
+        );
+        assert_eq!(
+            data(Failure::Link(LinkRefusal::NoTerminal)),
+            json!({ "link": "no_terminal" })
+        );
+        assert_eq!(
+            data(Failure::Link(LinkRefusal::RelayedSession)),
+            json!({ "link": "relayed" })
+        );
+        assert_eq!(
+            data(Failure::Link(LinkRefusal::AlreadyInRoster)),
+            json!({ "link": "in_roster" })
+        );
+        assert_eq!(
+            data(Failure::Link(LinkRefusal::InstalledStartOver)),
+            json!({ "link": "installed_start_over" })
+        );
+        assert_eq!(data(Failure::Failed), json!({}));
+    }
 
     /// Only a ready infraternal server's health answer lets `up` go on (#802).
     #[test]
@@ -2459,11 +3878,13 @@ mod tests {
             fs::write(&source, b"binary").unwrap();
             let systemctl = temporary.0.join("systemctl");
             let reached = temporary.0.join("activation-reached");
+            // Activation's reload fails once the alias is there; the rollback's reload after
+            // it works, as a rollback needs before it can finish (#801 L1).
             fs::write(
                 &systemctl,
                 format!(
-                    "#!/bin/sh\n[ \"$1\" != stop ] || exit 0\n[ -e '{}' ] || [ -L '{}' ] || exit 2\nprintf reached > '{}'\nexit 1\n",
-                    alias.display(), alias.display(), reached.display()
+                    "#!/bin/sh\n[ \"$1\" != stop ] || exit 0\nif [ \"$1\" = daemon-reload ] && [ -e '{}' ]; then exit 0; fi\n[ -e '{}' ] || [ -L '{}' ] || exit 2\nprintf reached > '{}'\nexit 1\n",
+                    reached.display(), alias.display(), alias.display(), reached.display()
                 ),
             )
             .unwrap();
@@ -2536,9 +3957,10 @@ mod tests {
         assert_eq!(mode(&base.join("agent")), 0o700, "state stays private");
     }
 
+    /// J134 P3-4: the root helper installs the image it is running (`/proc/self/exe`), byte
+    /// for byte, never a file found by path.
     #[test]
     fn root_installs_the_running_image_byte_for_byte() {
-        // J134 P3-4: the helper copies /proc/self/exe, not a path.
         let temporary = TemporaryDirectory::new();
         let systemctl = temporary.0.join("systemctl");
         crate::test_executable::write(
@@ -2563,6 +3985,44 @@ mod tests {
             "installed binary is not the running test binary"
         );
         assert_eq!(super::RUNNING_IMAGE, "/proc/self/exe");
+    }
+
+    /// On a server device the command on the PATH is the server's published CLI (a root link
+    /// to [`RELEASE_CLI_IMAGE`]): the install goes on and leaves that link as it is (orch +
+    /// JU5 on r13d).
+    #[test]
+    fn system_install_keeps_a_servers_published_command() {
+        let temporary = TemporaryDirectory::new();
+        let source = temporary.0.join("running-infraternal");
+        let systemctl = temporary.0.join("systemctl");
+        fs::write(&source, b"running version bytes").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::write(
+            &systemctl,
+            "#!/bin/sh\n[ \"$1\" != is-active ] || echo active\n",
+            0o755,
+        );
+        let bin_dir = temporary.0.join("usr/local/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let link = bin_dir.join("infraternal");
+        super::install::place_release_image(&temporary.0);
+        std::os::unix::fs::symlink(super::RELEASE_CLI_IMAGE, &link).unwrap();
+
+        install_system_service(
+            &temporary.0,
+            &source,
+            &systemctl,
+            nix::unistd::geteuid().as_raw(),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            Path::new(super::RELEASE_CLI_IMAGE)
+        );
+        assert_eq!(
+            fs::read(temporary.0.join("var/lib/infraternal/bin/infraternal")).unwrap(),
+            b"running version bytes"
+        );
     }
 
     #[test]

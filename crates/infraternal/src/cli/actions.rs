@@ -1231,6 +1231,35 @@ fn up_action() -> ActionDefinition {
             "Administrator input rules saved for a host policy that drops by default. A joined host only opens mesh input, so these take effect only if a server policy is added; `up` records the current SSH port automatically.",
         ),
     ));
+    // Join links (#801 L1, join-link §7): every join of a Linux device or a Mac in system mode
+    // is one (#876); these say how.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    inputs.extend([
+        (
+            "link".to_owned(),
+            JsonSchema::boolean(
+                "Join with a link shown on this terminal, approved on your own device. A device with no install always joins this way; on an installed device it joins the roster again, like --rejoin.",
+            ),
+        ),
+        (
+            "rejoin".to_owned(),
+            JsonSchema::boolean(
+                "Join the roster again, for a device that is already in one. Run it over SSH or at the console, never in a terminal the server relays.",
+            ),
+        ),
+        (
+            "abort".to_owned(),
+            JsonSchema::boolean(
+                "With --rejoin: stop re-joining and use the earlier roster again.",
+            ),
+        ),
+        (
+            "start-over".to_owned(),
+            JsonSchema::boolean(
+                "For a device that couldn't finish joining: clear what the earlier try left on this device, then join again as a new device with new keys.",
+            ),
+        ),
+    ]);
     #[cfg(target_os = "macos")]
     inputs.push((
         "system".to_owned(),
@@ -1271,11 +1300,21 @@ fn up_action() -> ActionDefinition {
         "up https://infra.example.org --host-firewall-allow wt0,10.69.69.0/24,tcp,22",
         "Keep another SSH path after the host firewall is installed.",
     );
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "linux")]
     let action = action.with_example(
-        "up https://infra.example.org --system",
-        "Add a Mac that has no logged-in user, as a root system service.",
+        "up https://infra.example.org --rejoin",
+        "Join the roster again from a device that is already installed.",
     );
+    #[cfg(target_os = "macos")]
+    let action = action
+        .with_example(
+            "up https://infra.example.org --system",
+            "Add a Mac that has no logged-in user, as a root system service.",
+        )
+        .with_example(
+            "up https://infra.example.org --system --rejoin",
+            "Join the roster again from a Mac that is already installed in system mode.",
+        );
     #[cfg(not(machine_up))]
     let action = action.not_available_yet();
     action

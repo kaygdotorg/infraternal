@@ -70,8 +70,7 @@ struct Owner {
     path: Option<std::path::PathBuf>,
     /// Suppress repeated restore failures until the next successful restore.
     restore_failed: bool,
-    /// The validated roster gate to install before any lazy restore.
-    #[cfg(target_os = "linux")]
+    /// The validated roster gate to install before any lazy restore (Linux and macOS, #876).
     peer_gate: Option<crate::peer_gate::PeerGate>,
     /// The last applied read view while a configuration owns the live node.
     applying: Option<OwnerView>,
@@ -83,10 +82,13 @@ impl Owner {
             let path = self.path.as_deref().ok_or(PluginError::Rejected)?;
             #[cfg(target_os = "linux")]
             let node = Node::restore_with_peer_gate(path, self.peer_gate.clone());
-            // The Mac registry restores eagerly with its enrolment (`from_node`);
-            // only Linux reaches this lazy path, through `new`.
+            // The Mac registry restores eagerly with its enrolment (`from_node`); a Mac reaches
+            // this lazy path only through `new`, and still restores through its gate (#876).
             #[cfg(target_os = "macos")]
-            let node = Node::restore(path, None);
+            let node = match self.peer_gate.clone() {
+                Some(gate) => Node::restore_with_peer_gate(path, None, gate),
+                None => Node::restore(path, None),
+            };
             self.node = Some(startup_result(node, &mut self.restore_failed, "restore")?);
         }
         self.node.as_mut().ok_or(PluginError::Rejected)
@@ -337,10 +339,8 @@ impl Drop for ApplyReads {
 }
 
 /// Stops the roster follower when its mesh plugin leaves the registry.
-#[cfg(target_os = "linux")]
 struct PeerWatch(tokio::task::AbortHandle);
 
-#[cfg(target_os = "linux")]
 impl Drop for PeerWatch {
     fn drop(&mut self) {
         self.0.abort();
@@ -405,7 +405,6 @@ pub struct MeshNodePlugin {
     /// [`MeshNodePlugin::with_peer_gate`]. `None` accepts the coordinator's peers as before.
     peer_gate: Option<crate::peer_gate::PeerGate>,
     /// Lifetime of the task reconciling installed peers on roster publication.
-    #[cfg(target_os = "linux")]
     peer_watch: Option<PeerWatch>,
     /// The host roster's authorization of local Linux key changes.
     #[cfg(target_os = "linux")]
@@ -819,7 +818,6 @@ impl MeshNodePlugin {
             node: None,
             path: Some(path.to_owned()),
             restore_failed: false,
-            #[cfg(target_os = "linux")]
             peer_gate: None,
             applying: None,
         }));
@@ -848,7 +846,6 @@ impl MeshNodePlugin {
             network_changes: None,
             dump: None,
             peer_gate: None,
-            #[cfg(target_os = "linux")]
             peer_watch: None,
             #[cfg(target_os = "linux")]
             rotation_gate: None,
@@ -863,7 +860,6 @@ impl MeshNodePlugin {
                 node: Some(node),
                 path: None,
                 restore_failed: false,
-                #[cfg(target_os = "linux")]
                 peer_gate: None,
                 applying: None,
             })),
@@ -885,7 +881,6 @@ impl MeshNodePlugin {
             network_changes: None,
             dump: None,
             peer_gate: None,
-            #[cfg(target_os = "linux")]
             peer_watch: None,
             #[cfg(target_os = "linux")]
             rotation_gate: None,
@@ -923,7 +918,6 @@ impl MeshNodePlugin {
             node: Some(node),
             path: Some(path.to_owned()),
             restore_failed: false,
-            #[cfg(target_os = "linux")]
             peer_gate: None,
             applying: None,
         }));
@@ -962,7 +956,6 @@ impl MeshNodePlugin {
             network_changes: network_changes.cloned(),
             dump: None,
             peer_gate: None,
-            #[cfg(target_os = "linux")]
             peer_watch: None,
             #[cfg(target_os = "linux")]
             rotation_gate: None,
@@ -1098,9 +1091,14 @@ impl MeshNodePlugin {
     /// backed by its verified roster, so a server can no longer add a peer, swap a peer's
     /// `WireGuard` key or keep a removed host in this node's mesh (U5 S3, #801, D491). See
     /// [`crate::peer_gate`].
+    ///
+    /// The gate reaches three places: each chunk before the node sees it, the node itself (a
+    /// restore and each complete revision), and, with [`Self::watch_peer_admission`], the
+    /// installed peers whenever the roster changes. On macOS a node bound with
+    /// [`Self::from_node`] was restored before this call: restore it with
+    /// `Node::restore_with_peer_gate` so saved peers are filtered too (#876).
     #[must_use]
     pub fn with_peer_gate(mut self, gate: crate::peer_gate::PeerGate) -> Self {
-        #[cfg(target_os = "linux")]
         {
             let mut owner = self
                 .owner
@@ -1115,9 +1113,21 @@ impl MeshNodePlugin {
         self
     }
 
-    /// Reconcile installed peers whenever the host publishes a roster or begins re-join.
-    /// The watcher does not start an inactive node just to check its roster.
-    #[cfg(target_os = "linux")]
+    /// The roster peer gate this node checks peers against, if the host set one (#876). The
+    /// infraternal agent's wiring checks read it; the node itself never needs it from outside.
+    #[must_use]
+    pub const fn peer_gate(&self) -> Option<&crate::peer_gate::PeerGate> {
+        self.peer_gate.as_ref()
+    }
+
+    /// Whether a roster follower is running for this node (see [`Self::watch_peer_admission`]).
+    #[must_use]
+    pub const fn follows_peer_admission(&self) -> bool {
+        self.peer_watch.is_some()
+    }
+
+    /// Reconcile installed peers whenever the host publishes a roster or begins re-join, and
+    /// once at start. The watcher does not start an inactive node just to check its roster.
     #[must_use]
     pub fn watch_peer_admission<T: Send + Sync + 'static>(
         mut self,
@@ -1251,7 +1261,6 @@ impl Default for MeshNodePlugin {
                 node: Some(Node::default()),
                 path: None,
                 restore_failed: false,
-                #[cfg(target_os = "linux")]
                 peer_gate: None,
                 applying: None,
             })),
@@ -1273,7 +1282,6 @@ impl Default for MeshNodePlugin {
             network_changes: None,
             dump: None,
             peer_gate: None,
-            #[cfg(target_os = "linux")]
             peer_watch: None,
             #[cfg(target_os = "linux")]
             rotation_gate: None,

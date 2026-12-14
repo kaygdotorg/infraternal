@@ -4,6 +4,16 @@ import Foundation
 
 /// Turns the bundled command's stable codes into words for a person.
 enum Words {
+    /// What happens after Continue on the setup card. While the app can't show a
+    /// join link itself, the join goes on in Terminal (#876, D532); change this line
+    /// with `APP_SHOWS_JOIN_LINKS` in `up_macos_app.rs`.
+    static let setupNext = "Joining opens Terminal, which shows a link to approve from your browser."
+
+    /// The message once Terminal opened to finish a join with `server` (#876, D532).
+    static func joinInTerminal(server: String) -> String {
+        "Terminal opened with infraternal up \(server). Finish joining there; it shows the join link."
+    }
+
     /// The message above the primary button after `code` stopped a step.
     /// `detail` names a local fact; `server` is the address being used.
     static func failure(code: String, detail: String?, server: String) -> String {
@@ -21,6 +31,9 @@ enum Words {
             return "The server refused this Mac. Ask a server administrator."
         case "expired":
             return "The approval expired. Try again to get a new one."
+        case "terminal_join":
+            // Shown only when Terminal could not be opened; `joinInTerminal` is the usual words.
+            return "Join this Mac from Terminal: run infraternal up \(server). It shows the join link there."
         case "unsupported":
             return "This server can't join Macs yet. Update the server, then try again."
         case "throttled":

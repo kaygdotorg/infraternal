@@ -57,7 +57,9 @@ use user_mode::configure_host_dns;
 use user_mode::{HelperApplied, configure_through_helper, user_mode_interface_mtu};
 
 const UTUN_CONTROL: &str = "com.apple.net.utun_control";
-const PUBLIC_STATE: &str = "mesh-public.json";
+/// The node's public state file in its state folder; it holds no keys. `macos_key` looks for it
+/// too, to tell a state folder a node already used.
+pub(crate) const PUBLIC_STATE: &str = "mesh-public.json";
 const MAX_PUBLIC_STATE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Pause a Mac rotation child at a durable boundary so its parent can send SIGKILL.

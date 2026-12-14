@@ -58,8 +58,8 @@ fn main() -> Result<(), String> {
     use std::path::{Path, PathBuf};
 
     use infraternal_agent::{
-        browser_peers::{IdentityHome, set_identity_home},
         host_roster,
+        node_identity::{IdentityHome, set_identity_home},
     };
 
     std::hint::black_box(TEST_ONLY_MARKER);

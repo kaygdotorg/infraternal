@@ -118,6 +118,13 @@ impl From<Failure> for Stop {
     }
 }
 
+/// Whether the app may join this Mac itself. It may not yet: every join is a join link, the
+/// link may be shown only on a controlling terminal (join-link §4), and how the app shows one
+/// waits on the owner (#876 Q3). While this is `false`, `join` answers `terminal_join` and
+/// the app tells the person to run `infraternal up` in Terminal. The rest of the app's join is
+/// kept, unchanged, for the answer.
+const APP_SHOWS_JOIN_LINKS: bool = false;
+
 /// Run an app verb when the binary was started with [`ENTRY`]; `None` means a
 /// normal command. The exit status is zero unless the last event is `failed`.
 #[must_use]
@@ -410,9 +417,13 @@ fn saved_server(data: &Path, uid: u32) -> Option<String> {
         usize::try_from(ENROLMENT_BYTES).ok()? + 1,
     ));
     file.take(ENROLMENT_BYTES).read_to_end(&mut bytes).ok()?;
+    // In the canonical form `up` compares in, so an enrollment stored with a trailing dot is
+    // still this server (#901); a value that does not parse is kept as it is
+    // and never matches a canonical one.
     serde_json::from_slice::<Enrolled>(&bytes)
         .ok()?
         .public_origin
+        .map(|stored| infraternal_roster::join_link::canonical_origin(&stored).unwrap_or(stored))
 }
 
 /// Ask the running agent one read-only question over its private local socket.
@@ -514,7 +525,7 @@ async fn check(server_input: &str) -> Result<Value, Stop> {
     Ok(json!({
         "event": "done",
         "result": "reachable",
-        "server": server.origin().ascii_serialization(),
+        "server": super::super::server_origin(&server)?,
     }))
 }
 
@@ -537,7 +548,8 @@ async fn join(
     cancelled: &Cancellation,
 ) -> Result<Value, Stop> {
     let server = server_url(server_input)?;
-    let origin = server.origin().ascii_serialization();
+    // The join link's canonical form, as on Linux (#901).
+    let origin = super::super::server_origin(&server)?;
     if !acceptable_name(name) {
         return Err(Stop::new("invalid_name"));
     }
@@ -548,7 +560,7 @@ async fn join(
     let _lock = paths.lock().map_err(|_| Stop::new("busy"))?;
     if install_state(&paths, uid).map_err(|error| Stop::because("local_state", error))? == "user" {
         return match saved_server(&paths.data, uid) {
-            Some(joined) if joined == origin => Ok(json!({
+            Some(joined) if super::super::same_server(&joined, &origin) => Ok(json!({
                 "event": "done", "result": "already_joined", "server": origin,
             })),
             joined => Err(Stop::because(
@@ -556,6 +568,12 @@ async fn join(
                 joined.unwrap_or_default(),
             )),
         };
+    }
+    // Every join is a join link (D532), and the link may be shown only on a
+    // controlling terminal (§4). How the app shows one is the owner's decision (#876 Q3), so
+    // until then the app refuses before it asks for anything and names `up` in Terminal.
+    if !APP_SHOWS_JOIN_LINKS {
+        return Err(Stop::new("terminal_join"));
     }
     preflight(&paths, uid).map_err(|error| Stop::because("conflict", error))?;
     if helper_state(&executable, uid).map_err(|error| Stop::because("local_state", error))?
@@ -570,12 +588,15 @@ async fn join(
     emit_event(&json!({"event": "step", "step": "requesting"}))
         .map_err(|error| Stop::because("failed", error))?;
     // Keep the enrollment's TLS state out of the app command's own future.
+    // Reached only once the app shows join links (`APP_SHOWS_JOIN_LINKS`); it then passes
+    // its link here instead of `None`.
     let enrollment = enroll_and_start(
         &mut install,
         &server,
         &origin,
         name,
         &executable,
+        None,
         None,
         |approval| {
             emit_event(&json!({
@@ -730,7 +751,7 @@ fn cleanup(uid: u32) -> Result<Value, Stop> {
 /// The pure rules; the install paths are exercised end to end on a test Mac.
 #[cfg(test)]
 mod tests {
-    use super::{Failure, Stop, acceptable_name, saved_server, stops_with_input};
+    use super::{Failure, Stop, acceptable_name, saved_server, server_url, stops_with_input};
     use std::{fs, os::unix::fs::PermissionsExt};
 
     /// Closing the input cancels setup and repair, which can roll back; a read goes on.
@@ -781,6 +802,21 @@ mod tests {
             Some("https://example.test")
         );
         assert_eq!(saved_server(&directory, uid + 1), None);
+        // Dotted against undotted: the stored origin and the typed server are both canonical
+        // (#901).
+        fs::write(
+            &identity,
+            br#"{"public_origin":"https://example.test.","key_der":"secret"}"#,
+        )
+        .unwrap();
+        let typed =
+            super::super::super::server_origin(&server_url("https://example.test.").unwrap())
+                .unwrap();
+        assert_eq!(
+            saved_server(&directory, uid).as_deref(),
+            Some(typed.as_str())
+        );
+        assert_eq!(typed, "https://example.test");
         fs::remove_dir_all(&directory).unwrap();
     }
 }

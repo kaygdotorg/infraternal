@@ -260,19 +260,23 @@ fn the_relay_is_on_by_default_and_no_relay_turns_it_off() {
     let remote = ["infraternal", "server", "--remote-listen", "0.0.0.0:7444"];
     let on = parsed(&remote);
     assert_eq!(on.remote.relay_port_in_effect(), Some(443));
-    let policy = crate::host_firewall_policy(&parsed(&[
-        "infraternal",
-        "server",
-        "--remote-listen",
-        "0.0.0.0:7444",
-        "--host-firewall-allow",
-        "*,*,tcp,22",
-    ]))
-    .expect("valid default relay policy");
-    assert!(policy.listeners.iter().any(|listener| {
-        listener.address == "0.0.0.0:443".parse().expect("relay wildcard")
-            && listener.protocol == infraternal_plugin_mesh::host_firewall::Protocol::Udp
-    }));
+    // Only Linux hosts get a host firewall, so its policy check is Linux-only (#998).
+    #[cfg(target_os = "linux")]
+    {
+        let policy = crate::host_firewall_policy(&parsed(&[
+            "infraternal",
+            "server",
+            "--remote-listen",
+            "0.0.0.0:7444",
+            "--host-firewall-allow",
+            "*,*,tcp,22",
+        ]))
+        .expect("valid default relay policy");
+        assert!(policy.listeners.iter().any(|listener| {
+            listener.address == "0.0.0.0:443".parse().expect("relay wildcard")
+                && listener.protocol == infraternal_plugin_mesh::host_firewall::Protocol::Udp
+        }));
+    }
 
     let off = parsed(&[remote.as_slice(), &["--no-relay"]].concat());
     assert_eq!(off.remote.relay_port_in_effect(), None);

@@ -62,7 +62,7 @@ impl TestRoster {
             verifier,
             changes: Vec::new(),
         };
-        let secret = crate::browser_peers::identity(Some(home)).unwrap();
+        let secret = crate::node_identity::identity(Some(home)).unwrap();
         let record = MachineRecord {
             installation_id: InstallationId(home.installation.into_bytes()),
             owner: AccountId([7; 16]),
@@ -179,7 +179,7 @@ fn a_refused_roster_never_turns_into_unanchored_peer_admission() {
 }
 
 /// Rotation reads the selected roster set after a re-join and refuses a missing set anchor.
-#[cfg(feature = "mesh")]
+#[cfg(all(feature = "mesh", target_os = "linux"))]
 #[test]
 fn rotation_uses_the_rejoined_roster_and_refuses_its_missing_anchor() {
     let data = Scratch::new();
@@ -375,7 +375,7 @@ fn genesis_proof_signs_this_hosts_own_record() {
     let mut reader = Reader::new(&record_bytes);
     let record = MachineRecord::read(&mut reader).unwrap();
     reader.finish().unwrap();
-    let secret = crate::browser_peers::identity(Some(&home)).unwrap();
+    let secret = crate::node_identity::identity(Some(&home)).unwrap();
     assert_eq!(
         record.installation_id,
         InstallationId(home.installation.into_bytes())
@@ -456,7 +456,7 @@ fn genesis_record(bytes: &[u8]) -> MachineRecord {
 /// `<server data>/host` and its mesh key in `<server data>/mesh`. Its genesis record is a
 /// `Host` that names that mesh key, and after a restart (a new holder, the key read back from
 /// disk) it names the same installation ID, identity key and mesh key.
-#[cfg(feature = "mesh")]
+#[cfg(all(feature = "mesh", target_os = "linux"))]
 #[test]
 fn the_server_hosts_genesis_record_is_a_host_and_survives_a_restart() {
     let server = Scratch::new();
@@ -494,7 +494,7 @@ fn the_server_hosts_genesis_record_is_a_host_and_survives_a_restart() {
 
     // Restart: drop the cached key by loading another host's, then read ours from disk.
     let other = Scratch::new();
-    crate::browser_peers::identity(Some(&self::home(&other))).unwrap();
+    crate::node_identity::identity(Some(&self::home(&other))).unwrap();
     let again = start();
     assert_eq!(again.installation_id, first.installation_id);
     assert_eq!(again.identity_key, first.identity_key);
@@ -643,7 +643,7 @@ fn admit_into<'a>(
     deployment: &'a TestRoster,
 ) -> impl FnOnce(PathBuf) -> Result<HostPin, HostPinError> + 'a {
     move |store| {
-        let secret = crate::browser_peers::identity(Some(home)).unwrap();
+        let secret = crate::node_identity::identity(Some(home)).unwrap();
         let changes: Vec<&[u8]> = deployment.changes.iter().map(Vec::as_slice).collect();
         HostPin::admit(
             store,
@@ -676,12 +676,14 @@ fn deployment_of(held: &Held) -> Option<[u8; 32]> {
 
 /// Entering `up --rejoin` is written to disk before the pin is dropped, and holds across a
 /// restart: no pin, no verified roster, no peer admitted (not even one the old roster lists),
-/// no genesis record, no genesis reset, no direct admission. The old files stay.
+/// no genesis record, no genesis reset, no direct admission, and no roster sync writes a
+/// change, so `up`'s own pin is the only writer while it re-joins (#801 L1). The old files
+/// stay.
 #[test]
 fn rejoining_admits_no_peer_and_refuses_genesis_calls() {
     let data = Scratch::new();
     let home = home(&data);
-    let old = TestRoster::admitting(&home);
+    let mut old = TestRoster::admitting(&home);
     let held = admitted_host(&home, &old);
     assert!(admits_peer_in(&held, &[0x11; 32]));
     assert!(!admits_peer_in(&held, &[0x22; 32]));
@@ -696,8 +698,30 @@ fn rejoining_admits_no_peer_and_refuses_genesis_calls() {
         std::fs::metadata(&state).unwrap().permissions().mode() & 0o777,
         0o600
     );
+    // The server moves on after the host entered the state: a newer change it would sync.
+    let secret = infraternal_sig::SecretKey::generate().unwrap();
+    let op = Operation::AddMachine(MachineRecord {
+        installation_id: InstallationId([9; 16]),
+        owner: AccountId([7; 16]),
+        identity_key: CompositeKey::from_public(secret.public_key()),
+        wireguard_key: Some([0x22; 32]),
+        kind: MachineKind::Host,
+        mode: InstallMode::System,
+        execution_uid: None,
+        mesh_v4: Some([100, 80, 0, 3]),
+        mesh_v6: None,
+        tags: Vec::new(),
+    });
+    let proof = prove_possession(&old.deployment, &op, &secret).unwrap();
+    old.push(op, Some(proof));
+    let newest = old.changes.last().unwrap().clone();
     for held in [&held, &held_from_disk(Some(&home))] {
         assert!(is_rejoining(held));
+        let synced = answer(&sync_in(held, &old.sync_input(Some(&newest))).unwrap());
+        assert!(
+            synced["head"].is_null(),
+            "a re-joining host reported a head"
+        );
         assert!(held.pin.lock().unwrap().is_none());
         assert!(held.view.borrow().verified().is_none());
         assert!(!admits_peer_in(held, &[0x11; 32]));
@@ -715,8 +739,8 @@ fn rejoining_admits_no_peer_and_refuses_genesis_calls() {
         let changes: Vec<&[u8]> = old.changes.iter().map(Vec::as_slice).collect();
         assert!(admit_in(held, &home, &old.anchor(1), &old.genesis, &changes).is_err());
     }
-    // The old roster is still on disk, only not trusted.
-    assert!(load(&home).unwrap().is_some());
+    // The old roster is still on disk at its own head, only not trusted: the sync wrote nothing.
+    assert_eq!(load(&home).unwrap().unwrap().head().generation, 1);
 }
 
 /// A re-join interrupted at any point leaves the old set or the new set in force, never a mix,
@@ -936,7 +960,7 @@ fn the_local_rejoin_calls_enter_and_abort() {
 /// The offer the host of `home` sends: its own installation, identity key and the `WireGuard`
 /// key [`TestRoster::admitting`] records for it.
 fn own_offer(home: &IdentityHome) -> infraternal_roster::join_link::HostOffer {
-    let secret = crate::browser_peers::identity(Some(home)).unwrap();
+    let secret = crate::node_identity::identity(Some(home)).unwrap();
     infraternal_roster::join_link::HostOffer::new(
         InstallationId(home.installation.into_bytes()),
         CompositeKey::from_public(secret.public_key()),
@@ -1026,7 +1050,7 @@ fn the_link_offer_is_this_hosts_own() {
     let data = Scratch::new();
     let home = home(&data);
     let offer = super::own_offer(&home, "host-1".to_owned()).unwrap();
-    let secret = crate::browser_peers::identity(Some(&home)).unwrap();
+    let secret = crate::node_identity::identity(Some(&home)).unwrap();
     assert_eq!(
         offer.installation_id,
         InstallationId(home.installation.into_bytes())
@@ -1035,10 +1059,61 @@ fn the_link_offer_is_this_hosts_own() {
         offer.identity_key,
         CompositeKey::from_public(secret.public_key())
     );
-    // No mesh folder in a scratch home: no WireGuard key.
+    // No mesh folder in a scratch home: no WireGuard key, and reading the offer makes none.
     assert_eq!(offer.wireguard_key, None);
+    let mesh = home.data.join(IDENTITY_DIRECTORY).join(MESH_DIRECTORY);
+    assert!(std::fs::symlink_metadata(&mesh).is_err());
     assert_eq!((offer.mode, offer.execution_uid), install_mode());
     assert_eq!(offer.name, "host-1");
+}
+
+/// The file the pending join's `WireGuard` key is saved in: the Linux mesh store's key file,
+/// or the Mac node's own key file, which moves into its state folder at install (#876).
+#[cfg(all(feature = "mesh", target_os = "linux"))]
+const JOIN_KEY_FILE: &str = "mesh-private-key";
+/// See the Linux [`JOIN_KEY_FILE`].
+#[cfg(all(feature = "mesh", target_os = "macos"))]
+const JOIN_KEY_FILE: &str = infraternal_plugin_mesh::macos_key::KEY_FILE;
+
+/// A fresh device's pending join makes its `WireGuard` key before the offer, so the record it
+/// offers names the key its mesh node will use; a re-run (after a rolled-back install) offers
+/// the same key and makes no second one (#801 L1, on a Mac too, #876).
+#[cfg(feature = "mesh")]
+#[test]
+fn a_fresh_join_offers_the_key_it_made_and_keeps_it() {
+    let data = Scratch::new();
+    let home = home(&data);
+    let made = super::ensure_join_wireguard_key(&home).unwrap();
+    let offer = super::own_offer(&home, "host-1".to_owned()).unwrap();
+    assert_eq!(offer.wireguard_key, Some(made));
+    let mesh = home.data.join(IDENTITY_DIRECTORY).join(MESH_DIRECTORY);
+    let saved = std::fs::read(mesh.join(JOIN_KEY_FILE)).unwrap();
+    assert_eq!(super::ensure_join_wireguard_key(&home).unwrap(), made);
+    assert_eq!(
+        std::fs::read(mesh.join(JOIN_KEY_FILE)).unwrap(),
+        saved,
+        "a re-run makes no second key"
+    );
+}
+
+/// An installed device's offer names the key its mesh node already holds, and reading it
+/// writes nothing. Linux-only: it makes the key through the Linux mesh store
+/// (`node::ensure_local_key`), which a Mac's node does not use (#876).
+#[cfg(all(feature = "mesh", target_os = "linux"))]
+#[test]
+fn an_installed_device_offers_its_mesh_key_unchanged() {
+    let data = Scratch::new();
+    let home = home(&data);
+    let mesh = home.data.join(IDENTITY_DIRECTORY).join(MESH_DIRECTORY);
+    private_directory(&home.data.join(IDENTITY_DIRECTORY)).unwrap();
+    private_directory(&mesh).unwrap();
+    let (store, _) = infraternal_plugin_mesh::node_state::Store::open(&mesh).unwrap();
+    let (_, running) = infraternal_plugin_mesh::node::ensure_local_key(&store).unwrap();
+    drop(store);
+    let saved = std::fs::read(mesh.join("mesh-private-key")).unwrap();
+    let offer = super::own_offer(&home, "host-1".to_owned()).unwrap();
+    assert_eq!(offer.wireguard_key, Some(running.0));
+    assert_eq!(std::fs::read(mesh.join("mesh-private-key")).unwrap(), saved);
 }
 
 /// `up`'s signer is this host's identity key: a roster accepts its possession proof for this
@@ -1158,7 +1233,7 @@ fn a_crash_between_pin_and_reload_is_recovered() {
 
 /// Rotation preflight extends the existing sync envelope. An unanchored host
 /// acknowledges the request without offering a proposal.
-#[cfg(feature = "mesh")]
+#[cfg(all(feature = "mesh", target_os = "linux"))]
 #[test]
 fn host_rotation_preflight_uses_the_roster_sync_envelope() {
     let data = Scratch::new();
@@ -1170,4 +1245,188 @@ fn host_rotation_preflight_uses_the_roster_sync_envelope() {
     let response = answer(&reply);
     assert!(response["head"].is_null());
     assert!(response.get("proposal").is_none());
+}
+
+/// Taking back a link pin never removes anything across a device (#801 L1): when the stored
+/// roster, or a folder inside it, is on another device (something mounted there; the test
+/// marks it so through `seem_mounted`), the undo is refused with the folder named, and the
+/// anchor, the stored roster folder and what the mounted folder holds all stay. With nothing
+/// mounted the same undo goes through.
+#[test]
+fn the_link_undo_never_removes_a_mounted_folder_in_the_stored_roster() {
+    let data = Scratch::new();
+    let home = home(&data);
+    let old = TestRoster::admitting(&home);
+    drop(admitted_host(&home, &old));
+    let (_, store) = paths(&home).unwrap();
+    let inside = store.join("mounted");
+    std::fs::create_dir(&inside).unwrap();
+    std::fs::write(inside.join("notes"), b"theirs").unwrap();
+    for folder in [&store, &inside] {
+        seem_mounted(folder);
+        let refused = unpin_link_join(&home).unwrap_err();
+        seem_unmounted();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "{} is on another device (something is mounted there), so up removed nothing of the stored roster; report this before you run infraternal up again",
+                folder.display()
+            )
+        );
+        assert!(holds_anchor(&home).unwrap(), "{}", folder.display());
+        assert!(store.is_dir(), "{}", folder.display());
+        assert_eq!(std::fs::read(inside.join("notes")).unwrap(), b"theirs");
+    }
+    unpin_link_join(&home).unwrap();
+    assert!(!holds_anchor(&home).unwrap());
+    assert!(std::fs::symlink_metadata(&store).is_err());
+}
+
+/// A folder in the stored roster that goes missing while the undo walks it (#801 L1; the
+/// test seam removes it just before the walk looks) fails the undo: only nothing at the
+/// stored roster's own name counts as nothing to remove, so the anchor and the rest of the
+/// stored roster stay. Run again, the undo finishes.
+#[test]
+fn a_folder_gone_during_the_link_undo_walk_keeps_the_anchor() {
+    let data = Scratch::new();
+    let home = home(&data);
+    let old = TestRoster::admitting(&home);
+    drop(admitted_host(&home, &old));
+    let (_, store) = paths(&home).unwrap();
+    let inside = store.join("inside");
+    std::fs::create_dir(&inside).unwrap();
+    vanish_during_walk(&inside);
+    let failed = unpin_link_join(&home).unwrap_err();
+    assert_eq!(failed.kind(), io::ErrorKind::NotFound);
+    assert!(
+        std::fs::symlink_metadata(&inside).is_err(),
+        "the seam removed it"
+    );
+    assert!(holds_anchor(&home).unwrap());
+    assert!(store.is_dir());
+    unpin_link_join(&home).unwrap();
+    assert!(!holds_anchor(&home).unwrap());
+    assert!(std::fs::symlink_metadata(&store).is_err());
+}
+
+/// Taking back a link pin reaches the anchor and the stored roster only through the
+/// identity's own folders (#801 L1). A valid pointer names a set, but the way to it goes
+/// through a link (`roster-sets` itself, or the set folder) to a folder outside the identity
+/// that holds a roster and an anchor, or through a set folder on another device: the undo is
+/// refused with that folder named, and everything outside, the identity's own anchor and its
+/// stored roster all stay.
+#[test]
+fn the_link_undo_never_follows_a_link_to_a_set_outside_the_identity() {
+    use std::os::unix::fs::symlink;
+    const SET: &str = "0123456789abcdef0123456789abcdef";
+    for way in ["sets link", "set link", "set mounted"] {
+        let data = Scratch::new();
+        let home = home(&data);
+        let old = TestRoster::admitting(&home);
+        drop(admitted_host(&home, &old));
+        let identity = home.data.join(crate::node_identity::IDENTITY_DIRECTORY);
+        let outside = data.0.join("outside");
+        let theirs = outside.join(SET);
+        std::fs::create_dir_all(theirs.join(STORE_DIRECTORY)).unwrap();
+        std::fs::write(theirs.join(ANCHOR_FILE), b"their anchor").unwrap();
+        std::fs::write(theirs.join(STORE_DIRECTORY).join("notes"), b"theirs").unwrap();
+        let sets = identity.join(rejoin::SETS_DIRECTORY);
+        let named = match way {
+            "sets link" => {
+                symlink(outside.as_path(), &sets).unwrap();
+                sets.clone()
+            }
+            "set link" => {
+                std::fs::create_dir(&sets).unwrap();
+                symlink(&theirs, sets.join(SET)).unwrap();
+                sets.join(SET)
+            }
+            _ => {
+                std::fs::create_dir_all(sets.join(SET).join(STORE_DIRECTORY)).unwrap();
+                std::fs::write(sets.join(SET).join(ANCHOR_FILE), b"set anchor").unwrap();
+                seem_mounted(&sets.join(SET));
+                sets.join(SET)
+            }
+        };
+        symlink(SET, identity.join(rejoin::CURRENT_LINK)).unwrap();
+        let refused = unpin_link_join(&home).unwrap_err();
+        seem_unmounted();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{way}");
+        let why = if way == "set mounted" {
+            "is on another device (something is mounted there)"
+        } else {
+            "is not a folder of this device's identity (a link or a file is there)"
+        };
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "{} {why}, so up removed nothing of the stored roster; report this before you run infraternal up again",
+                named.display()
+            ),
+            "{way}"
+        );
+        assert_eq!(
+            std::fs::read(theirs.join(ANCHOR_FILE)).unwrap(),
+            b"their anchor",
+            "{way}"
+        );
+        assert_eq!(
+            std::fs::read(theirs.join(STORE_DIRECTORY).join("notes")).unwrap(),
+            b"theirs",
+            "{way}"
+        );
+        assert!(identity.join(ANCHOR_FILE).is_file(), "{way}");
+        assert!(identity.join(STORE_DIRECTORY).is_dir(), "{way}");
+        if way == "set mounted" {
+            assert!(sets.join(SET).join(ANCHOR_FILE).is_file());
+            assert!(sets.join(SET).join(STORE_DIRECTORY).is_dir());
+        }
+    }
+}
+
+/// `up` link mode's disk reads and its one undo (#801 L1): the key file names its
+/// installation, an anchor shows on disk (and so does the re-joining state), and taking back a
+/// pin removes the roster and the anchor but keeps the key. A re-joining host is never unpinned
+/// this way.
+#[test]
+fn link_mode_reads_the_installation_and_takes_back_only_its_own_pin() {
+    let data = Scratch::new();
+    let home = home(&data);
+    assert_eq!(
+        crate::node_identity::stored_installation(&home.data).unwrap(),
+        None
+    );
+    assert!(!holds_anchor(&home).unwrap());
+    let old = TestRoster::admitting(&home);
+    assert_eq!(
+        crate::node_identity::stored_installation(&home.data).unwrap(),
+        Some(home.installation)
+    );
+    let held = admitted_host(&home, &old);
+    drop(held);
+    assert!(holds_anchor(&home).unwrap());
+
+    unpin_link_join(&home).unwrap();
+    assert!(!holds_anchor(&home).unwrap());
+    assert!(load(&home).unwrap().is_none());
+    assert_eq!(
+        crate::node_identity::stored_installation(&home.data).unwrap(),
+        Some(home.installation),
+        "the key went with the pin"
+    );
+    // Idempotent: a second undo after a crash finds nothing to remove.
+    unpin_link_join(&home).unwrap();
+
+    let rejoining = Scratch::new();
+    let rejoining = self::home(&rejoining);
+    let old = TestRoster::admitting(&rejoining);
+    let held = admitted_host(&rejoining, &old);
+    rejoin::enter_in(&held, &rejoining).unwrap();
+    assert!(holds_anchor(&rejoining).unwrap());
+    assert_eq!(
+        unpin_link_join(&rejoining).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(load(&rejoining).unwrap().is_some());
 }

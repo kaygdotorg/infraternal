@@ -548,7 +548,9 @@ fn read_pending_key(data: &Path) -> io::Result<Option<PKey<openssl::pkey::Privat
     };
     let file = match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW)
+        // Nonblocking, so a FIFO at the name is opened, refused as not a file, and never
+        // waited on (#901).
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(data.join(PENDING_JOIN_KEY))
     {
         Ok(file) => file,
@@ -1259,7 +1261,9 @@ fn load_snapshot(data: &Path) -> io::Result<(StoredIdentity, Snapshot)> {
     };
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW)
+        // Nonblocking, so a FIFO at the name is opened, refused as not a file, and never
+        // waited on (#901).
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(data.join("identity.json"))?;
     let metadata = file.metadata()?;
     if !metadata.is_file()
@@ -1286,14 +1290,42 @@ fn load_snapshot(data: &Path) -> io::Result<(StoredIdentity, Snapshot)> {
     Ok((stored, snapshot))
 }
 
-/// Read the host ID from this account's private Linux enrollment.
-#[cfg(all(machine_up, target_os = "linux"))]
+/// Read the host ID from this account's private enrollment (Linux, and a Mac's system mode
+/// for its join link, #876).
+#[cfg(all(machine_up, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn local_enrolled_host(data: &Path, uid: u32) -> io::Result<uuid::Uuid> {
     let (identity, _) = load_snapshot(data)?;
     if identity.execution_uid != uid {
         return Err(refused());
     }
     Ok(identity.host_id)
+}
+
+/// The canonical server origin the device's infraternal agent is enrolled to, read from the
+/// private identity in `data` through the same checked, no-follow read as
+/// [`local_enrolled_host`]; `None` only when no identity is stored there (#901).
+///
+/// The origin is in the join link's canonical form (`join_link::canonical_origin`: no default
+/// port, no trailing DNS dot), the one form `up` and `server init` both compare in (#901).
+/// A legacy identity without a public origin is read as `https://<server name>`,
+/// the way the service's own migration reads it. `up` and `server init` both decide "this device
+/// already joined this server" from this one reader, never from the install alone.
+///
+/// # Errors
+/// The identity is unsafe, unreadable, or names no valid HTTPS origin.
+#[cfg(all(machine_up, target_os = "linux"))]
+pub(crate) fn local_enrolled_origin(data: &Path) -> io::Result<Option<String>> {
+    let identity = match load_snapshot(data) {
+        Ok((identity, _)) => identity,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let value = identity
+        .public_origin
+        .unwrap_or_else(|| format!("https://{}", identity.server_name));
+    infraternal_roster::join_link::canonical_origin(&value)
+        .map(Some)
+        .map_err(|_| refused())
 }
 
 /// Check whether the Mac's private enrollment names this host, user and HTTPS origin.
@@ -1307,7 +1339,15 @@ pub(crate) fn local_enrollment_matches(
     let (identity, _) = load_snapshot(data)?;
     Ok(identity.execution_uid == uid
         && identity.host_id == host
-        && identity.public_origin.as_deref() == Some(origin))
+        && identity.public_origin.as_deref().map(canonical_or_same) == Some(origin.to_owned()))
+}
+
+/// A stored origin in the join link's canonical form, so one written before `up` canonicalized
+/// (`https://example.org.`) still names the same server; a value that does not parse is kept
+/// as it is and so never matches a canonical one (#901).
+#[cfg(all(machine_up, target_os = "macos"))]
+fn canonical_or_same(stored: &str) -> String {
+    infraternal_roster::join_link::canonical_origin(stored).unwrap_or_else(|_| stored.to_owned())
 }
 
 /// The server origin this machine's infraternal agent is enrolled to, read from the private
@@ -1318,7 +1358,7 @@ pub(crate) fn local_enrollment_matches(
 #[cfg(all(machine_up, target_os = "macos"))]
 pub(crate) fn local_enrollment_origin(data: &Path) -> io::Result<Option<String>> {
     match load_snapshot(data) {
-        Ok((identity, _)) => Ok(identity.public_origin),
+        Ok((identity, _)) => Ok(identity.public_origin.as_deref().map(canonical_or_same)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
@@ -1382,6 +1422,32 @@ async fn direct_endpoint(
         .ok()?
         .into_iter()
         .next()
+}
+
+/// The mesh enrolment the infraternal agent binds its mesh folder to at every start, read from
+/// the enrolled identity in `data` the same way the agent derives it (coordinator CA, host ID,
+/// public half of the enrolled key). `up`'s install binds a join link's fresh mesh key to it
+/// before the first start (#801 L1, `Node::bind_fresh_key`). Read-only: it never migrates
+/// the stored identity.
+///
+/// # Errors
+/// No identity is stored in `data`, or it does not decode.
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
+pub(crate) fn local_mesh_enrolment(
+    data: &Path,
+) -> io::Result<infraternal_plugin_mesh::node::Enrolment> {
+    let (stored, _) = load_snapshot(data)?;
+    let key_der = decode_candidate_key(&stored.key_der)?;
+    let key = PKey::private_key_from_pkcs8(&key_der).map_err(|_| refused())?;
+    // Re-encoded through OpenSSL, as the agent's `roots.first().to_der()` is.
+    let coordinator = X509::from_der(&B64.decode(&stored.ca_der).map_err(|_| refused())?)
+        .and_then(|ca| ca.to_der())
+        .map_err(|_| refused())?;
+    Ok(infraternal_plugin_mesh::node::Enrolment::new(
+        &coordinator,
+        &stored.host_id.simple().to_string(),
+        &key.public_key_to_der().map_err(|_| refused())?,
+    ))
 }
 
 /// The enrolled host leaf, its key and the deployment CA from `data`, for relay connections.
@@ -1716,12 +1782,13 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
     // start leaves none behind, a refusal that needs no key reports its own reason (never a
     // clash with a home set earlier), and a test process can check several stored identities.
     // The node identity key lives in this data folder, bound to this host ID, so it survives
-    // reboots and upgrades instead of changing with the runtime folder (#801 U5). Browser peers
-    // end only on Linux hosts, where the infraternal agent builds them. The home is set once per
-    // process and still precedes the first link.
-    #[cfg(target_os = "linux")]
-    if !infraternal_agent::browser_peers::set_identity_home(
-        infraternal_agent::browser_peers::IdentityHome {
+    // reboots and upgrades instead of changing with the runtime folder (#801 U5). Linux and macOS
+    // hosts both set it: the host roster keeps its anchor and pin store there, and a Mac gates
+    // its mesh peers on that roster too (#876, D531). Browser peers end only on Linux hosts. The
+    // home is set once per process and still precedes the first link.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if !infraternal_agent::node_identity::set_identity_home(
+        infraternal_agent::node_identity::IdentityHome {
             data: data.to_owned(),
             installation: stored.host_id,
         },

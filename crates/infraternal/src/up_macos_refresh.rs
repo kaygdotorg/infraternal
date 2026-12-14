@@ -67,7 +67,7 @@ pub(super) fn refresh_existing_as_root(source: &Path) -> io::Result<bool> {
         ));
     }
     let lock = MachineLock::acquire()?;
-    validate_installation()?;
+    ours_or_steps(validate_installation, super::preflight)?;
     // Every system refresh must come from code whose signature we can verify.
     // An unsigned development build may install a fresh system service, but it
     // must not replace an existing service without checking the release signer.
@@ -337,6 +337,26 @@ fn cleanup_staging(replacements: &[Replacement]) {
     }
 }
 
+/// Refresh only an install `up` itself made (#876, D545): `validate` proves it by its
+/// private root receipt for a valid host, the trusted program and a property list with the
+/// exact bytes `up` renders. Any other install folder reaches the preflight's refusal
+/// instead (`steps`), which prints the commands that move it aside, or names what `up`
+/// can't install beside, and nothing changes. Refresh's own error follows if the preflight
+/// found nothing to say.
+///
+/// # Errors
+/// What `steps` refused with, else `validate`'s error.
+fn ours_or_steps(
+    validate: impl FnOnce() -> io::Result<()>,
+    steps: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let Err(error) = validate() else {
+        return Ok(());
+    };
+    steps()?;
+    Err(error)
+}
+
 /// Remove one path without following its final component.
 fn remove_path(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
@@ -363,5 +383,46 @@ fn wait_until_running() -> io::Result<()> {
         }
         // launchd exposes service readiness through polling.
         std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The refresh's ownership gate (#876, D545), tested without root or launchd.
+    #![allow(
+        clippy::unwrap_used,
+        reason = "a test fails loudly on an unexpected result"
+    )]
+
+    use std::cell::Cell;
+    use std::io;
+
+    /// An install `up` made is refreshed and the preflight isn't asked. Any other gets the
+    /// preflight's refusal, with its printed commands, never a refresh; with nothing for the
+    /// preflight to say, the refresh's own error stands.
+    #[test]
+    fn only_an_install_up_made_is_refreshed() {
+        let asked = Cell::new(false);
+        let steps = || {
+            asked.set(true);
+            Err(io::Error::other("the commands that move it aside"))
+        };
+        assert!(super::ours_or_steps(|| Ok(()), steps).is_ok());
+        assert!(!asked.get());
+
+        let refused = super::ours_or_steps(
+            || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            steps,
+        )
+        .unwrap_err();
+        assert!(asked.get());
+        assert_eq!(refused.to_string(), "the commands that move it aside");
+
+        let refused = super::ours_or_steps(
+            || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
     }
 }

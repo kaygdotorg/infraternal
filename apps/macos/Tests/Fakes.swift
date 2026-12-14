@@ -36,6 +36,16 @@ final class FakeMac: MacPlatform {
         calls.append("approval-page")
         return true
     }
+    /// Whether the fake Terminal opens a script.
+    var terminalOpens = true
+    /// The scripts handed to Terminal, in order.
+    private(set) var terminalScripts: [String] = []
+    /// Records the script instead of opening Terminal.
+    func runInTerminal(_ script: String) -> Bool {
+        calls.append("terminal")
+        terminalScripts.append(script)
+        return terminalOpens
+    }
     /// There is no page to close.
     func closeApprovalPage() {}
     /// Records the copy; secret text is not kept.

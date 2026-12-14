@@ -20,9 +20,10 @@
 //! `SERVER_HOST_ANCHORS_AT_GENESIS`), so the server's host admits other hosts too. The L1 land
 //! removes this exception.
 //!
-//! The roster check is Linux-only today: this module, and the mesh peer gate that asks it
-//! (`plugins.rs`, `roster_peer_gate`), compile only for Linux builds with `remote` and `mesh`.
-//! A macOS host has no host roster yet and does not run this check.
+//! Linux and macOS hosts run the same module and the same admission rule, the exception above
+//! included (#876, D531): the mesh peer gate that asks it (`plugins.rs`, `roster_peer_gate`) is
+//! wired into the Linux node and the Mac node alike. Only identity rotation under the roster
+//! (`host_rotation`) is Linux-only; its hooks below are compiled out on macOS.
 //!
 //! # Sync on reconnect (`roster.sync`)
 //!
@@ -66,15 +67,15 @@ use infraternal_roster::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch as channel;
 
-use crate::browser_peers::{IDENTITY_DIRECTORY, IdentityHome, MESH_DIRECTORY, private_directory};
+use crate::node_identity::{IDENTITY_DIRECTORY, IdentityHome, MESH_DIRECTORY, private_directory};
 
 /// File inside [`IDENTITY_DIRECTORY`] holding the anchor.
-const ANCHOR_FILE: &str = "roster-anchor";
+pub(crate) const ANCHOR_FILE: &str = "roster-anchor";
 /// Folder inside [`IDENTITY_DIRECTORY`] holding the pin store.
-const STORE_DIRECTORY: &str = "roster";
+pub(crate) const STORE_DIRECTORY: &str = "roster";
 /// File inside [`IDENTITY_DIRECTORY`] naming the one deployment this host signs a genesis
 /// record for.
-const GENESIS_DEPLOYMENT_FILE: &str = "genesis-deployment";
+pub(crate) const GENESIS_DEPLOYMENT_FILE: &str = "genesis-deployment";
 
 /// The process-wide roster: the pin (if admitted) and the published view.
 struct Held {
@@ -89,7 +90,7 @@ struct Held {
 pub enum Published {
     /// No anchor has been installed yet. Exception dated 2026-12-12, extended 2026-12-13 (#994):
     /// it admits every mesh peer until a host can take an anchor through the join link (#801
-    /// L1); the L1 land removes it. (Linux only, like this whole module; see the module docs.)
+    /// L1); the L1 land removes it, on Linux and macOS at once (#876, D532).
     Unanchored,
     /// The holder verified and stored this roster.
     Verified(Arc<PinnedView>),
@@ -132,11 +133,12 @@ pub mod link;
 /// `up --rejoin` on the host's side.
 #[path = "host_roster_rejoin.rs"]
 mod rejoin;
+pub(crate) use rejoin::{CURRENT_LINK, REJOINING_FILE, SETS_DIRECTORY};
 
 /// The one roster of this process, loaded from the identity home on first use.
 fn held() -> &'static Held {
     static HELD: OnceLock<Held> = OnceLock::new();
-    HELD.get_or_init(|| held_from_disk(crate::browser_peers::identity_home()))
+    HELD.get_or_init(|| held_from_disk(crate::node_identity::identity_home()))
 }
 
 /// A holder as a starting process finds it on disk: re-joining (no pin), the pin of the set in
@@ -147,7 +149,7 @@ fn held_from_disk(home: Option<&IdentityHome>) -> Held {
             return Ok((None, Published::Rejoining));
         }
         let pin = load(home)?;
-        #[cfg(feature = "mesh")]
+        #[cfg(all(feature = "mesh", target_os = "linux"))]
         if let Some(pin) = &pin
             && let Err(error) = crate::host_rotation::reconcile(home, &pin.view())
         {
@@ -200,7 +202,7 @@ fn is_rejoining(held: &Held) -> bool {
 /// # Errors
 /// No identity home, or the state could not be written.
 pub fn enter_rejoin() -> io::Result<()> {
-    let home = crate::browser_peers::identity_home()
+    let home = crate::node_identity::identity_home()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no identity home"))?;
     rejoin::enter_in(held(), home)
 }
@@ -210,7 +212,7 @@ pub fn enter_rejoin() -> io::Result<()> {
 /// # Errors
 /// No identity home, or the state could not be removed.
 pub fn abort_rejoin() -> io::Result<Option<Arc<PinnedView>>> {
-    let home = crate::browser_peers::identity_home()
+    let home = crate::node_identity::identity_home()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no identity home"))?;
     rejoin::abort_in(held(), home)
 }
@@ -225,7 +227,7 @@ pub fn abort_rejoin() -> io::Result<Option<Arc<PinnedView>>> {
 /// # Errors
 /// An unknown step, a malformed input, no identity home, or the state change failed.
 pub fn local_rejoin(step: &str, input: &[u8]) -> io::Result<Vec<u8>> {
-    let home = crate::browser_peers::identity_home()
+    let home = crate::node_identity::identity_home()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no identity home"))?;
     local_rejoin_in(held(), home, step, input)
 }
@@ -284,7 +286,7 @@ fn reload_in(held: &Held, home: &IdentityHome) -> io::Result<()> {
     let rejoining = rejoin::on_disk(home)?;
     let pin = if rejoining { None } else { load(home)? };
     if let Some(pin) = &pin {
-        let identity = crate::browser_peers::identity(Some(home))?;
+        let identity = crate::node_identity::identity(Some(home))?;
         let identity = CompositeKey::from_public(identity.public_key());
         let view = pin.view();
         if !view
@@ -309,7 +311,7 @@ fn refuse_while_rejoining(held: &Held) -> io::Result<()> {
     if is_rejoining(held) {
         Err(io::Error::new(
             io::ErrorKind::WouldBlock,
-            "this host is re-joining a roster",
+            "this device is re-joining",
         ))
     } else {
         Ok(())
@@ -324,14 +326,14 @@ pub fn verified() -> Option<Arc<PinnedView>> {
 }
 
 /// Read the rotation authority without treating a refused anchor as an unanchored host.
-#[cfg(feature = "mesh")]
+#[cfg(all(feature = "mesh", target_os = "linux"))]
 pub(crate) fn rotation_view() -> io::Result<Option<(&'static IdentityHome, Arc<PinnedView>)>> {
-    let home = crate::browser_peers::identity_home();
+    let home = crate::node_identity::identity_home();
     rotation_view_in(held(), home)
 }
 
 /// Read one authoritative roster publication, including after a layout switch.
-#[cfg(feature = "mesh")]
+#[cfg(all(feature = "mesh", target_os = "linux"))]
 fn rotation_view_in<'a>(
     held: &Held,
     home: Option<&'a IdentityHome>,
@@ -415,7 +417,7 @@ pub fn admit(
     execution_uid: Option<u32>,
 ) -> io::Result<Arc<PinnedView>> {
     only_the_server(execution_uid)?;
-    let home = crate::browser_peers::identity_home()
+    let home = crate::node_identity::identity_home()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no identity home"))?;
     admit_in(held(), home, anchor, genesis, changes)
 }
@@ -441,16 +443,16 @@ fn admit_in(
         }
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "this host already holds an anchor",
+            "this device has already joined",
         ));
     }
     if held_pin.is_some() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "this host already holds a roster",
+            "this device already has a device list",
         ));
     }
-    let identity = crate::browser_peers::identity(Some(home))?;
+    let identity = crate::node_identity::identity(Some(home))?;
     let identity = CompositeKey::from_public(identity.public_key());
     let pin = HostPin::admit(
         store,
@@ -511,18 +513,20 @@ pub fn genesis_admit(input: &[u8], execution_uid: Option<u32>) -> io::Result<Vec
 /// `WireGuard` key (if it is in the mesh), and install mode and uid. `name` is only shown on
 /// the approval screen.
 ///
-/// `up` runs as the same user as this infraternal agent and reads the same data folder, so it
-/// builds the offer, checks proposals and signs in its own process (`link`): the local control
-/// socket carries at most 8 KiB per call, less than one checkpoint.
+/// The key holder calls this: `up`'s root helper, which reads the agent's data folder (or the
+/// pending join folder on a fresh device) and signs with `link::LinkHost`. The link secret stays
+/// in the unprivileged `up` process and never reaches the key holder (#801 L1).
 ///
 /// # Errors
-/// The identity key or mesh folder cannot be read, or a field breaks a §5 rule.
+/// The identity key or mesh folder cannot be read, or a field breaks a §5 rule: then the
+/// `InvalidInput` error holds the [`infraternal_roster::join_link::OfferError`] itself, so a
+/// caller can tell an offer no later run can make from a failure to read (#801 L1).
 pub fn own_offer(
     home: &IdentityHome,
     name: String,
 ) -> io::Result<infraternal_roster::join_link::HostOffer> {
     let wireguard = own_wireguard_key(home)?;
-    let secret = crate::browser_peers::identity(Some(home))?;
+    let secret = crate::node_identity::identity(Some(home))?;
     let (mode, execution_uid) = install_mode();
     infraternal_roster::join_link::HostOffer::new(
         InstallationId(home.installation.into_bytes()),
@@ -532,10 +536,10 @@ pub fn own_offer(
         execution_uid,
         name,
     )
-    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 }
 
-/// The possession-proof signer `up` hands to [`link::LinkRequest::check_approval`]: the node
+/// The possession-proof signer the key holder hands to [`link::LinkHost::sign`]: the node
 /// identity key of `home`, used only after every step-4 check passed (§7 step 4.5).
 ///
 /// # Errors
@@ -548,7 +552,7 @@ pub fn link_signer(
         &infraternal_roster::Operation,
     ) -> Result<infraternal_roster::object::RawSignature, infraternal_roster::RosterError>,
 > {
-    let secret = crate::browser_peers::identity(Some(home))?;
+    let secret = crate::node_identity::identity(Some(home))?;
     Ok(
         move |deployment: &infraternal_roster::DeploymentId, op: &infraternal_roster::Operation| {
             infraternal_roster::prove_possession(deployment, op, &secret)
@@ -566,6 +570,237 @@ pub fn pin_link_join(
     accepted: &link::Accepted,
 ) -> io::Result<Arc<PinnedView>> {
     pin_link_join_in(&held_from_disk(Some(home)), home, accepted)
+}
+
+/// Whether `home` holds a roster anchor (or is re-joining, which counts: it held one), read
+/// from disk. `up` link mode refuses a host that holds one unless `--rejoin` was given
+/// (join-link §7 "Re-joining").
+///
+/// # Errors
+/// The identity folder or the anchor cannot be read.
+pub fn holds_anchor(home: &IdentityHome) -> io::Result<bool> {
+    if rejoin::on_disk(home)? {
+        return Ok(true);
+    }
+    let (anchor, _) = paths(home)?;
+    Ok(read_anchor(&anchor)?.is_some())
+}
+
+/// Take back a link join this process pinned into `home` moments ago, when the install it was
+/// part of failed before the infraternal agent first started: the stored roster goes first,
+/// then the anchor. The identity key stays, so the next `up` offers the same installation ID
+/// and keys and recovers anchor-only. A re-joining host is refused: its sets are switched only
+/// by [`rejoin::finish_in`].
+///
+/// Both are reached only through folders that are the identity's own ([`pinned_set`]): a link
+/// or another device anywhere on the way refuses the call before anything is removed.
+///
+/// # Errors
+/// A re-joining host, a link or another device on the way to the pin, or a filesystem error.
+pub fn unpin_link_join(home: &IdentityHome) -> io::Result<()> {
+    if rejoin::on_disk(home)? {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "this device is re-joining",
+        ));
+    }
+    let Some((base, device)) = pinned_set(home)? else {
+        return Ok(());
+    };
+    remove_store(&base.join(STORE_DIRECTORY), device)?;
+    match std::fs::remove_file(base.join(ANCHOR_FILE)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    rejoin::sync_folder(&home.data.join(IDENTITY_DIRECTORY))
+}
+
+/// The folder holding the anchor and the stored roster of `home` (the set `roster-current`
+/// names, or the identity folder itself without a pointer), and the identity folder's device;
+/// `None` when a folder on the way is not there, so there is nothing to take back.
+///
+/// Every folder from the identity folder down to that one is looked at without following a
+/// link (#801 L1): each must be a folder, not a link, and on the identity folder's device. A
+/// valid pointer can name a set inside a `roster-sets` that is a link to somewhere else, and
+/// a path built through it would reach a roster and an anchor that are not this identity's,
+/// so a link there refuses the call. Unlike [`paths`], nothing is made on the way.
+///
+/// # Errors
+/// A link, something that is not a folder, or a folder on another device on the way, a
+/// malformed pointer, or a filesystem error.
+fn pinned_set(home: &IdentityHome) -> io::Result<Option<(PathBuf, u64)>> {
+    let identity = home.data.join(IDENTITY_DIRECTORY);
+    let Some(device) = own_folder(&identity, None)? else {
+        return Ok(None);
+    };
+    let Some(chosen) = rejoin::current_set(&identity)? else {
+        return Ok(Some((identity, device)));
+    };
+    let sets = identity.join(rejoin::SETS_DIRECTORY);
+    for step in [&sets, &chosen] {
+        if own_folder(step, Some(device))?.is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(Some((chosen, device)))
+}
+
+/// The device of the folder at `path`, looked at without following a link, or `None` when
+/// nothing is there. With `device`, the folder must be on it.
+///
+/// # Errors
+/// A link or something else that is not a folder at `path`, a folder on another device than
+/// `device`, or a filesystem error.
+fn own_folder(path: &Path, device: Option<u64>) -> io::Result<Option<u64>> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not a folder of this device's identity (a link or a file is there), so up removed nothing of the stored roster; report this before you run infraternal up again",
+                path.display()
+            ),
+        ));
+    }
+    let found = device_of(&metadata);
+    if device.is_some_and(|device| device != found) {
+        return Err(on_another_device(path));
+    }
+    Ok(Some(found))
+}
+
+/// Remove the stored roster folder `store` and everything in it (#801 L1), never leaving
+/// `device`, the identity folder's: every folder in it is first looked at without following a
+/// link ([`same_device_tree`]), and one on another device (something mounted there) refuses
+/// the removal before anything is removed. Then [`std::fs::remove_dir_all`] removes it, which
+/// never follows a link inside it either. Nothing at `store` is not an error; that is asked
+/// once, before the walk. Anything inside that goes missing during the walk is an error, so
+/// a walk that did not finish never counts as "nothing there" and the anchor stays.
+///
+/// A mount made between the look and the removal needs root, which the lock and the
+/// root-only folders above the identity already trust.
+///
+/// # Errors
+/// A folder on another device, something in the store gone during the walk, or a filesystem
+/// error.
+fn remove_store(store: &Path, device: u64) -> io::Result<()> {
+    match std::fs::symlink_metadata(store) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    same_device_tree(store, device)?;
+    match std::fs::remove_dir_all(store) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Refuse when `path`, or any folder inside it, is a folder on another device than `device`;
+/// a link is never followed, and anything that is not a folder is not looked into.
+///
+/// # Errors
+/// A folder on another device (named), or a filesystem error.
+fn same_device_tree(path: &Path, device: u64) -> io::Result<()> {
+    #[cfg(test)]
+    vanish_if_marked(path);
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    if device_of(&metadata) != device {
+        return Err(on_another_device(path));
+    }
+    for entry in std::fs::read_dir(path)? {
+        same_device_tree(&entry?.path(), device)?;
+    }
+    Ok(())
+}
+
+/// The refusal for the folder at `path` on another device than the identity folder's.
+fn on_another_device(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "{} is on another device (something is mounted there), so up removed nothing of the stored roster; report this before you run infraternal up again",
+            path.display()
+        ),
+    )
+}
+
+/// The device `metadata`'s file is on. In tests a folder named by [`seem_mounted`] reads as
+/// on another device, so a test can show the refusal without mounting anything (which needs
+/// root).
+fn device_of(metadata: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+    #[cfg(test)]
+    if SEEM_MOUNTED.with(|mounted| mounted.borrow().contains(&(metadata.dev(), metadata.ino()))) {
+        return !metadata.dev();
+    }
+    metadata.dev()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The folders (device, inode) [`device_of`] reports on another device in this test
+    /// thread.
+    static SEEM_MOUNTED: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Make the folder at `path` read as on another device in this test thread, as if something
+/// were mounted there.
+///
+/// # Panics
+/// Nothing is at `path`.
+#[cfg(test)]
+pub(crate) fn seem_mounted(path: &Path) {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = std::fs::symlink_metadata(path).expect("a folder to mark");
+    SEEM_MOUNTED.with(|mounted| mounted.borrow_mut().push((metadata.dev(), metadata.ino())));
+}
+
+/// Undo every [`seem_mounted`] in this test thread.
+#[cfg(test)]
+pub(crate) fn seem_unmounted() {
+    SEEM_MOUNTED.with(|mounted| mounted.borrow_mut().clear());
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The path [`same_device_tree`] removes just before it looks at it, in this test thread.
+    static VANISHING: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Make the folder at `path` go away just before [`same_device_tree`] looks at it, once, in
+/// this test thread: as if something else removed it while the walk was under way.
+#[cfg(test)]
+pub(crate) fn vanish_during_walk(path: &Path) {
+    VANISHING.with(|vanishing| *vanishing.borrow_mut() = Some(path.to_owned()));
+}
+
+/// Remove `path` when [`vanish_during_walk`] named it.
+///
+/// # Panics
+/// The removal failed.
+#[cfg(test)]
+fn vanish_if_marked(path: &Path) {
+    let marked = VANISHING.with(|vanishing| {
+        let mut vanishing = vanishing.borrow_mut();
+        if vanishing.as_deref() == Some(path) {
+            vanishing.take()
+        } else {
+            None
+        }
+    });
+    if let Some(path) = marked {
+        std::fs::remove_dir_all(path).expect("the folder to vanish");
+    }
 }
 
 /// Pin a roster this host accepted through a join link (§7 step 6, or anchor-only recovery):
@@ -589,7 +824,7 @@ fn pin_link_join_in(
     accepted: &link::Accepted,
 ) -> io::Result<Arc<PinnedView>> {
     let installation = InstallationId(home.installation.into_bytes());
-    let identity = crate::browser_peers::identity(Some(home))?;
+    let identity = crate::node_identity::identity(Some(home))?;
     let identity = CompositeKey::from_public(identity.public_key());
     if !accepted.roster.view().authorizes(&installation, &identity) {
         return Err(refused(HostPinError::NotAMember));
@@ -613,7 +848,7 @@ fn pin_link_join_in(
     if held_pin.is_some() || read_anchor(&anchor_path)?.is_some() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "this host is already in a roster: run `up --rejoin` to join again",
+            "this device has already joined: run `infraternal up --rejoin` to join again",
         ));
     }
     let pin = store_into(store).map_err(refused)?;
@@ -635,7 +870,7 @@ struct SyncRequest {
     #[serde(default)]
     change: Option<String>,
     /// Present only on a keeper-backed rotation preflight.
-    #[cfg(feature = "mesh")]
+    #[cfg(all(feature = "mesh", target_os = "linux"))]
     #[serde(default)]
     rotation: Option<crate::host_rotation::Window>,
 }
@@ -648,7 +883,7 @@ struct SyncReply {
     /// Set when this host is behind: send the change after this generation next.
     after: Option<u64>,
     /// Standard base64 of a host-only op 16 proposal, without the keeper signature.
-    #[cfg(feature = "mesh")]
+    #[cfg(all(feature = "mesh", target_os = "linux"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     proposal: Option<String>,
 }
@@ -676,7 +911,7 @@ fn sync_in(held: &Held, input: &[u8]) -> io::Result<Vec<u8>> {
         return reply(&SyncReply {
             head: None,
             after: None,
-            #[cfg(feature = "mesh")]
+            #[cfg(all(feature = "mesh", target_os = "linux"))]
             proposal: None,
         });
     };
@@ -700,8 +935,8 @@ fn sync_in(held: &Held, input: &[u8]) -> io::Result<Vec<u8>> {
             .is_none_or(|view| view.head != local)
     {
         let view = pin.view();
-        #[cfg(feature = "mesh")]
-        if let Some(home) = crate::browser_peers::identity_home()
+        #[cfg(all(feature = "mesh", target_os = "linux"))]
+        if let Some(home) = crate::node_identity::identity_home()
             && let Err(error) = crate::host_rotation::reconcile(home, &view)
         {
             // A local key error can stall this host's switch. It must not
@@ -714,10 +949,10 @@ fn sync_in(held: &Held, input: &[u8]) -> io::Result<Vec<u8>> {
     reply(&SyncReply {
         head: Some(BASE64.encode(local.to_bytes())),
         after,
-        #[cfg(feature = "mesh")]
+        #[cfg(all(feature = "mesh", target_os = "linux"))]
         proposal: match (
             request.rotation.as_ref(),
-            crate::browser_peers::identity_home(),
+            crate::node_identity::identity_home(),
         ) {
             (Some(window), Some(home)) if local == remote => crate::host_rotation::propose(
                 home,
@@ -770,7 +1005,7 @@ struct GenesisProofReply {
 /// that cannot be read.
 pub fn genesis_proof(input: &[u8], execution_uid: Option<u32>) -> io::Result<Vec<u8>> {
     only_the_server(execution_uid)?;
-    let home = crate::browser_peers::identity_home()
+    let home = crate::node_identity::identity_home()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no identity home"))?;
     let wireguard = own_wireguard_key(home)?;
     genesis_proof_in(held(), home, wireguard, input)
@@ -800,15 +1035,64 @@ fn own_wireguard_key(home: &IdentityHome) -> io::Result<Option<[u8; 32]>> {
     wireguard_key_in(&folder)
 }
 
+/// Make sure a fresh device's pending join holds its `WireGuard` key before [`own_offer`] names
+/// it (#801 L1), and return it: the key in `<data>/node-identity/mesh` when there is one (a
+/// re-run after a rolled-back install offers the same key), else a new one made by the mesh
+/// node's own writer (`infraternal_plugin_mesh::node::ensure_local_key`). The install binds
+/// it to its enrolment (`Node::bind_fresh_key`), so the infraternal agent's first start keeps
+/// it and the roster record names the key the device really uses.
+///
+/// Only for the pending join: an installed device's key is its mesh node's business, and its
+/// offer just reads it. A pending join whose failed first start made a link is refused, not
+/// cleaned: its key cannot be kept, and only `up --start-over` retires it.
+///
+/// # Errors
+/// `infraternal_plugin_mesh::node::StartOverNeeded` when the join must start over; a folder
+/// is not private, or the key cannot be read, made or saved.
+#[cfg(all(feature = "mesh", target_os = "linux"))]
+pub fn ensure_join_wireguard_key(home: &IdentityHome) -> io::Result<[u8; 32]> {
+    let identity = home.data.join(IDENTITY_DIRECTORY);
+    private_directory(&identity)?;
+    let folder = identity.join(MESH_DIRECTORY);
+    infraternal_plugin_mesh::node::Node::check_join_folder(&folder)?;
+    private_directory(&folder)?;
+    let (store, _) = infraternal_plugin_mesh::node_state::Store::open(&folder)?;
+    let (_, public) = infraternal_plugin_mesh::node::ensure_local_key(&store)?;
+    Ok(public.0)
+}
+
+/// [`ensure_join_wireguard_key`] on a Mac: the same folder, and the Mac node's own key writer
+/// (`infraternal_plugin_mesh::macos_key::ensure_join_key`). The install moves the key into the
+/// node's state folder before the first start (`macos_key::adopt_join_key`), since a Mac's
+/// node keeps its key there rather than in the identity folder.
+///
+/// # Errors
+/// A folder is not private, or the key cannot be read, made or saved.
+#[cfg(all(feature = "mesh", target_os = "macos"))]
+pub fn ensure_join_wireguard_key(home: &IdentityHome) -> io::Result<[u8; 32]> {
+    let identity = home.data.join(IDENTITY_DIRECTORY);
+    private_directory(&identity)?;
+    let folder = identity.join(MESH_DIRECTORY);
+    private_directory(&folder)?;
+    Ok(infraternal_plugin_mesh::macos_key::ensure_join_key(&folder)?.0)
+}
+
 /// The `WireGuard` public key of the mesh store in `folder`, or `None` when there is no folder
 /// or no key yet.
-#[cfg(feature = "mesh")]
+#[cfg(all(feature = "mesh", target_os = "linux"))]
 fn wireguard_key_in(folder: &Path) -> io::Result<Option<[u8; 32]>> {
     if !folder.try_exists()? {
         return Ok(None);
     }
     let (store, _) = infraternal_plugin_mesh::node_state::Store::open(folder)?;
     Ok(store.public_key()?.map(|key| key.0))
+}
+
+/// The Mac node's `WireGuard` public key from its state folder `folder`, read-only, or `None`
+/// before it made one (#876).
+#[cfg(all(feature = "mesh", target_os = "macos"))]
+fn wireguard_key_in(folder: &Path) -> io::Result<Option<[u8; 32]>> {
+    Ok(infraternal_plugin_mesh::macos_key::public_key(folder)?.map(|key| key.0))
 }
 
 /// Without the mesh feature a host has no `WireGuard` key.
@@ -851,7 +1135,7 @@ fn genesis_proof_in(
             "this host already keeps a roster",
         ));
     }
-    let secret = crate::browser_peers::identity(Some(home))?;
+    let secret = crate::node_identity::identity(Some(home))?;
     commit_to_deployment(
         &home
             .data
@@ -917,7 +1201,7 @@ struct GenesisResetRequest {}
 /// no identity home, or a filesystem error.
 pub fn genesis_reset(input: &[u8], execution_uid: Option<u32>) -> io::Result<Vec<u8>> {
     only_the_server(execution_uid)?;
-    let home = crate::browser_peers::identity_home()
+    let home = crate::node_identity::identity_home()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no identity home"))?;
     genesis_reset_in(held(), home, input)
 }
@@ -996,7 +1280,7 @@ fn commit_to_deployment(path: &Path, deployment: &[u8; 32]) -> io::Result<()> {
         let folder = path
             .parent()
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        let temporary = path.with_extension(format!("{}.new", uuid::Uuid::new_v4().simple()));
+        let temporary = crate::node_identity::uuid_temporary(path);
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1085,7 +1369,7 @@ fn write_anchor(path: &Path, anchor: &Anchor) -> io::Result<()> {
     let folder = path
         .parent()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let temporary = path.with_extension(format!("{}.new", uuid::Uuid::new_v4().simple()));
+    let temporary = crate::node_identity::uuid_temporary(path);
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)

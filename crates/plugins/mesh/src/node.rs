@@ -907,31 +907,260 @@ impl Node {
         }
         let (store, state) = Store::open(path)?;
         if store.has_mesh_state()? {
-            // A link or filter can only be ours if saved state has an ownership proof.
-            if state.backend.is_some()
-                || state
-                    .config
-                    .as_ref()
-                    .is_some_and(|config| config.local_key.is_some())
-                || store.recorded_interface()?.is_some()
-            {
-                let plan = Self::plan_retirement(path)?;
-                if !plan.left().is_empty() {
-                    return Err(unproven_enrolment_retirement(plan.left()));
-                }
-                // Removing the proven link also retires its old peer routes.
-                let left = plan.execute()?;
-                if !left.is_empty() {
-                    return Err(unproven_enrolment_retirement(&left));
-                }
-            } else {
-                store.discard_rotation_state()?;
-                store.remove_private_key()?;
-            }
-            store.clear_publish_assignment()?;
-            store.reset_enrolment_state(state.enabled)?;
+            Self::retire_unbound(path, &store, &state, state.enabled)?;
         }
         store.record_enrolment(path, machine, enrolment)
+    }
+
+    /// Whether saved state proves this installation made a link or filter: only then can one be
+    /// ours to retire.
+    fn owns_kernel_state(
+        store: &crate::node_state::Store,
+        state: &crate::node_state::State,
+    ) -> io::Result<bool> {
+        Ok(state.backend.is_some()
+            || state
+                .config
+                .as_ref()
+                .is_some_and(|config| config.local_key.is_some())
+            || store.recorded_interface()?.is_some())
+    }
+
+    /// Retire mesh state no enrolment vouches for (#265, #325): the proven link, filter, key
+    /// and journal through [`Retirement::execute`], or without a link the journal and key; then
+    /// the publish assignment, leaving the public baseline with `enabled`.
+    fn retire_unbound(
+        path: &std::path::Path,
+        store: &crate::node_state::Store,
+        state: &crate::node_state::State,
+        enabled: bool,
+    ) -> io::Result<()> {
+        if Self::owns_kernel_state(store, state)? {
+            let plan = Self::plan_retirement(path)?;
+            if !plan.left().is_empty() {
+                return Err(unproven_enrolment_retirement(plan.left()));
+            }
+            // Removing the proven link also retires its old peer routes.
+            let left = plan.execute()?;
+            if !left.is_empty() {
+                return Err(unproven_enrolment_retirement(&left));
+            }
+        } else {
+            store.discard_rotation_state()?;
+            store.remove_private_key()?;
+        }
+        store.clear_publish_assignment()?;
+        store.reset_enrolment_state(enabled)
+    }
+
+    /// Whether a [`JoinShape::MaybeRetired`](crate::node_state::JoinShape) folder really is the
+    /// retired baseline [`Self::reset_to_fresh_key`] leaves: the public state is the default
+    /// with the mesh off, no routes and no interface record.
+    fn is_retired_baseline(
+        store: &crate::node_state::Store,
+        state: &crate::node_state::State,
+    ) -> io::Result<bool> {
+        let baseline = crate::node_state::State {
+            enabled: false,
+            ..crate::node_state::State::default()
+        };
+        let encode =
+            |state: &crate::node_state::State| serde_json::to_vec(state).map_err(io::Error::other);
+        Ok(encode(state)? == encode(&baseline)?
+            && store.route_inventory()?.is_empty()
+            && store.recorded_interface()?.is_none())
+    }
+
+    /// Bind the key a join link made before the install (#801 L1) to the enrolment that install
+    /// just made, so the infraternal agent's first start keeps it.
+    ///
+    /// This and [`Self::reset_to_fresh_key`] are the one exception to the rule
+    /// [`Self::prepare_enrolled_restore`] enforces (#265, #325): mesh state with no saved
+    /// enrolment, or another one, is retired before anything is restored. A fresh device's join
+    /// link must name its `WireGuard` key in the roster record it offers, before any enrolment
+    /// exists, so `up` makes the key first ([`ensure_local_key`]) in the pending join's mesh
+    /// folder. Without this binding the first start would retire that key and make another,
+    /// and the signed record would name a key the device never uses.
+    ///
+    /// The refusals keep the exception to exactly that case:
+    /// - the folder holds the key and nothing a node wrote while running: only the key and the
+    ///   store's write lock, or those plus the retired baseline (default public state with the
+    ///   mesh off, no routes, no rotation, interface, engine, publish or enrolment file), read
+    ///   and checked; every entry is a private regular file of this user, nothing a symlink
+    ///   (`node_state::join_mesh_shape`);
+    /// - the key's public half equals `expected_public`, the key in the roster record this
+    ///   device accepted, so only the key the roster names is ever bound;
+    /// - this machine has a persistent machine ID, as every enrolment needs.
+    ///
+    /// Nothing is repaired: any refusal leaves the folder unchanged, and the install stops.
+    ///
+    /// # Errors
+    /// One of the refusals above, or the binding cannot be written.
+    pub fn bind_fresh_key(
+        path: &std::path::Path,
+        enrolment: Enrolment,
+        expected_public: [u8; 32],
+    ) -> io::Result<()> {
+        Self::bind_fresh_key_with_machine(
+            path,
+            enrolment,
+            expected_public,
+            crate::node_state::machine_fingerprint(),
+        )
+    }
+
+    /// [`Self::bind_fresh_key`] with a snapshot of the machine fingerprint.
+    pub(crate) fn bind_fresh_key_with_machine(
+        path: &std::path::Path,
+        enrolment: Enrolment,
+        expected_public: [u8; 32],
+        machine: Option<[u8; 32]>,
+    ) -> io::Result<()> {
+        use crate::node_state::{JoinShape, Store, join_mesh_shape};
+
+        let machine = require_enrolment_machine(machine)?;
+        let shape = join_mesh_shape(path)?;
+        if !matches!(shape, JoinShape::Fresh | JoinShape::MaybeRetired) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the mesh folder holds more than a fresh key",
+            ));
+        }
+        let (store, state) = Store::open(path)?;
+        if shape == JoinShape::MaybeRetired && !Self::is_retired_baseline(&store, &state)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the mesh folder holds more than a fresh key",
+            ));
+        }
+        Self::check_named_key(&store, expected_public)?;
+        store.record_enrolment(path, machine, enrolment)
+    }
+
+    /// Refuse unless the stored key's public half is `expected_public`.
+    fn check_named_key(
+        store: &crate::node_state::Store,
+        expected_public: [u8; 32],
+    ) -> io::Result<()> {
+        let public = store.public_key()?.ok_or(io::ErrorKind::NotFound)?;
+        if public.0 == expected_public {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the mesh key is not the key the roster names",
+            ))
+        }
+    }
+
+    /// After the first start failed, bring a bound join folder back to its key, so the next
+    /// install binds the same key again and the device recovers anchor-only with the record it
+    /// already committed (#801 L1).
+    ///
+    /// The other half of the [`Self::bind_fresh_key`] exception, under the same guarantees:
+    /// the key is this join's (its public half equals `expected_public`, the key the accepted
+    /// record names), the saved enrolment, if any, is `enrolment` (this install's), and every
+    /// entry is a private regular file of this user. Everything else is retired by the crate's
+    /// own code: the rotation journal and interface record, the publish assignment, the
+    /// engine record and public state (back to the baseline with the mesh off), then the
+    /// enrolment. The key file is never touched.
+    ///
+    /// When saved state proves the failed start made a link or filter, this refuses and changes
+    /// nothing: retiring a link retires its key too ([`Retirement::execute`], #260, #367), so
+    /// that key cannot be kept. The device then starts over ([`Self::start_over`]).
+    ///
+    /// # Errors
+    /// One of the refusals above (`PermissionDenied`; [`StartOverNeeded`] when a link was
+    /// made), or a filesystem error.
+    pub fn reset_to_fresh_key(
+        path: &std::path::Path,
+        enrolment: &Enrolment,
+        expected_public: [u8; 32],
+    ) -> io::Result<()> {
+        use crate::node_state::{JoinShape, Store, forget_enrolment, join_mesh_shape};
+
+        if join_mesh_shape(path)? == JoinShape::Empty {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the mesh folder holds no key",
+            ));
+        }
+        let (store, state) = Store::open(path)?;
+        Self::check_named_key(&store, expected_public)?;
+        if let Some(saved) = crate::node_state::read_enrolment(path)?
+            && saved.enrolment != *enrolment
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the mesh folder is bound to another install",
+            ));
+        }
+        if Self::owns_kernel_state(&store, &state)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                StartOverNeeded,
+            ));
+        }
+        store.discard_rotation_state()?;
+        store.clear_publish_assignment()?;
+        store.reset_enrolment_state(false)?;
+        forget_enrolment(path)
+    }
+
+    /// Whether a join link's pending mesh folder can give the next offer its key as it is: no
+    /// folder, no key yet, a fresh key, or the retired baseline [`Self::reset_to_fresh_key`]
+    /// leaves. Anything else (a node ran or bound there) needs [`Self::start_over`]; this only
+    /// reads, so nothing is retired without `up --start-over`.
+    ///
+    /// # Errors
+    /// [`StartOverNeeded`] inside `PermissionDenied`, an unsafe entry, or a filesystem error.
+    pub fn check_join_folder(path: &std::path::Path) -> io::Result<()> {
+        use crate::node_state::{JoinShape, Store, join_mesh_shape};
+
+        let ready = match join_mesh_shape(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+            Ok(JoinShape::Empty | JoinShape::Fresh) => true,
+            Ok(JoinShape::Used) => false,
+            Ok(JoinShape::MaybeRetired) => {
+                let (store, state) = Store::open(path)?;
+                Self::is_retired_baseline(&store, &state)?
+            }
+        };
+        if ready {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                StartOverNeeded,
+            ))
+        }
+    }
+
+    /// Start a join over (#801 L1, `up --start-over`): retire everything in the pending join's
+    /// mesh folder with the crate's full retirement, the proven link, filter, journal and key
+    /// included ([`Retirement::execute`]), then drop the enrolment. Afterwards the folder holds
+    /// no key, so the next offer names a new one. Only `up --start-over` calls this; nothing
+    /// is retired without it.
+    ///
+    /// # Errors
+    /// A link whose ownership is unproven, an unsafe file, or a filesystem error.
+    pub fn start_over(path: &std::path::Path) -> io::Result<()> {
+        use crate::node_state::{Store, forget_enrolment, join_mesh_shape};
+
+        join_mesh_shape(path)?;
+        let (store, state) = Store::open(path)?;
+        Self::retire_unbound(path, &store, &state, false)?;
+        forget_enrolment(path)
+    }
+
+    /// Take back [`Self::bind_fresh_key`]'s binding alone, so the pending join again holds only
+    /// its key. Removes only the enrolment file; a folder without one is left as it is.
+    ///
+    /// # Errors
+    /// The enrolment file cannot be removed or the folder synced.
+    pub fn unbind_fresh_key(path: &std::path::Path) -> io::Result<()> {
+        crate::node_state::forget_enrolment(path)
     }
 
     /// Remove an adopted mesh filter that no live link depends on.
@@ -1340,20 +1569,13 @@ impl Node {
         Key::from_private(&private[..]).map(Some)
     }
     /// This node's `GotaTun` key: the saved key file when there is one, else a new key that is
-    /// saved before use so a restart keeps the same identity.
+    /// saved before use so a restart keeps the same identity ([`ensure_local_key`]). A node
+    /// without a store gets a new key that lives only as long as it does.
     fn local_key(&self) -> io::Result<(Key, crate::policy::model::PublicKey)> {
-        if let Some(store) = &self.store
-            && let Some(bytes) = store.read_private_key()?
-        {
-            let (secret, public_key) = crate::gotatun_node::secret_from_bytes(&bytes)?;
-            drop(secret);
-            return Ok((Key::from_private_bytes(&bytes)?, public_key));
+        match &self.store {
+            Some(store) => ensure_local_key(store),
+            None => Key::generate(),
         }
-        let (key, public_key) = Key::generate()?;
-        if let Some(store) = &self.store {
-            store.write_private_key(key.private_bytes())?;
-        }
-        Ok((key, public_key))
     }
     /// The index of this installation's persisted `GotaTun` TUN, if a live one passes the
     /// ownership proof (D332) and only this agent's user and group may attach it; the engine
@@ -3698,6 +3920,54 @@ impl Node {
 // No Drop cleanup: kernel state and established flows survive control process loss [166].
 
 /// Require a stable fingerprint before a remote host can start or publish its Mesh binding.
+/// This node's `WireGuard` key in `store`: the saved key when there is one, else a new key,
+/// saved before it is returned so every later start keeps the same identity.
+///
+/// The one writer of a first key: the engine's start calls it, and so does `up`'s join link
+/// (#801 L1), which makes the key in the pending join so the roster record it offers names
+/// the key the engine will use ([`Node::bind_fresh_key`]).
+///
+/// # Errors
+/// The store refuses the key file, or the key cannot be made or saved.
+pub fn ensure_local_key(
+    store: &crate::node_state::Store,
+) -> io::Result<(Key, crate::policy::model::PublicKey)> {
+    if let Some(bytes) = store.read_private_key()? {
+        let (secret, public_key) = crate::gotatun_node::secret_from_bytes(&bytes)?;
+        drop(secret);
+        return Ok((Key::from_private_bytes(&bytes)?, public_key));
+    }
+    let (key, public_key) = Key::generate()?;
+    store.write_private_key(key.private_bytes())?;
+    Ok((key, public_key))
+}
+
+/// What [`StartOverNeeded`] says: the failed start made a link, so its key cannot be kept.
+pub const LINK_MADE: &str = "the mesh started before the install failed, so its key cannot be kept";
+
+/// A join link's pending mesh folder holds state a running node left (a failed first start
+/// that made a link), so its key cannot be kept or bound: the join starts over (`up
+/// --start-over`, [`Node::start_over`]). Carried inside an `io::Error`; see
+/// [`needs_start_over`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartOverNeeded;
+
+impl std::fmt::Display for StartOverNeeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(LINK_MADE)
+    }
+}
+
+impl std::error::Error for StartOverNeeded {}
+
+/// Whether `error` is a [`StartOverNeeded`] refusal.
+#[must_use]
+pub fn needs_start_over(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.downcast_ref::<StartOverNeeded>().is_some())
+}
+
 fn require_enrolment_machine(machine: Option<[u8; 32]>) -> io::Result<[u8; 32]> {
     machine.ok_or_else(|| {
         io::Error::new(

@@ -43,6 +43,10 @@ pub mod login_handoff;
 /// Observe cleared synthetic HTTP and TLS bytes in Linux integration tests.
 #[cfg(all(target_os = "linux", feature = "plaintext-probe"))]
 pub mod plaintext_probe;
+/// A macOS process's parent and start-up environment record, for the relayed-session check
+/// of `infraternal up` (#801 L1, #901 review r5 P1-1, #876).
+#[cfg(target_os = "macos")]
+pub mod process_ancestry;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 /// Short foreground process and directory reports (D236).
 mod process_label;

@@ -17,6 +17,18 @@
 //!
 //! Neither the CLI nor a UI process reads the private key: callers must be root,
 //! and the key never reaches JSON state, argv or logs.
+//!
+//! A join link (#801 L1, D532) needs the key before the device is enrolled: the roster record
+//! the device offers names it, and peers admit the device by it. So `up` makes the key with
+//! [`ensure_join_key`] in the pending join's own folder, through the same writer a first start
+//! uses, and the install moves it into the state directory with [`adopt_join_key`] before the
+//! infraternal agent first starts. A Mac's first start keeps a key file it finds when no
+//! public state was saved (the engine's `reconcile` rotates only state bound to another
+//! enrolment), so unlike Linux no enrolment binding is written: the guarantees live in
+//! [`adopt_join_key`]'s refusals instead. It moves only the key the accepted roster record
+//! names, only from a folder that holds nothing but that key and its rotation files, and
+//! only into a state directory that has never held a key or public state, which it binds to
+//! this Mac first (`macos_machine`), as a first start would.
 
 use crate::policy::model::PublicKey;
 use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
@@ -25,8 +37,9 @@ use nix::unistd::Uid;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
@@ -97,6 +110,23 @@ pub fn load_or_create(state: &Path) -> io::Result<(StaticSecret, PublicKey)> {
     load_or_create_with(state, legacy::retire)
 }
 
+/// The node's `WireGuard` public key from the key file in `state`, or `None` before the node
+/// first made one. Read-only: it never creates a key, retires the slice-1 item or writes a log.
+///
+/// The host roster names this key in this Mac's own genesis record (#876, D531, U5). The
+/// private bytes are read only long enough to derive the public key and are wiped after.
+///
+/// # Errors
+/// Refuses an exposed state directory or key file and a key of the wrong length, as
+/// [`load_or_create`] does.
+pub fn public_key(state: &Path) -> io::Result<Option<PublicKey>> {
+    if !state.try_exists()? {
+        return Ok(None);
+    }
+    check_directory(state)?;
+    Ok(read_key(&state.join(KEY_FILE))?.map(|bytes| identity(&bytes).1))
+}
+
 /// Delete the key so the next start generates a new one, and log why.
 ///
 /// The rotation log gets a line only when a key existed: removing nothing
@@ -119,6 +149,350 @@ pub fn retire_key(state: &Path, reason: RotationReason) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+/// Make (or find) the key of a pending join in `folder`, a private `0700` folder of the caller,
+/// and return its public half for the device's roster offer (see the module docs).
+///
+/// The same writer as a first start: as root it is [`load_or_create`], so a slice-1 keychain
+/// item is retired now rather than at the first start; for a user install (`up` runs as the
+/// person) no slice-1 item can exist, as in user mode. A re-run finds the key an earlier run
+/// made, so the offer names the same key.
+///
+/// # Errors
+/// As [`load_or_create`]: an exposed folder or key file, a key of the wrong length, or a
+/// failed durable write.
+pub fn ensure_join_key(folder: &Path) -> io::Result<PublicKey> {
+    let (_, public) = if Uid::effective().is_root() {
+        load_or_create(folder)?
+    } else {
+        load_or_create_with(folder, || Legacy::Absent)?
+    };
+    Ok(public)
+}
+
+/// The files a pending join's key folder may hold: the key, and the rotation log and retry
+/// marker [`load_or_create`] may write beside it. The marker moves with the key, so the first
+/// start still retries a slice-1 retirement that failed during the join.
+const JOIN_FILES: [&str; 3] = [KEY_FILE, LEGACY_PENDING, ROTATION_LOG];
+
+/// Move a pending join's key from `join` into the state directory `state`, where the Mac node
+/// reads it, before the infraternal agent first starts (#801 L1; see the module docs).
+///
+/// Refuses, and repairs nothing, unless:
+/// - `join` is a real folder of the caller with mode `0700` that holds the key and at most
+///   the rotation log and retry marker, each a regular `0600` file of the caller with one link;
+/// - the key's public half is `expected`, the key the accepted roster record names;
+/// - `state` (made `0700` when missing) is the caller's private folder and holds no key and
+///   no public state, so a key is never put beside state another enrolment left;
+/// - this Mac has its machine ID, and `state` holds no other Mac's record: the folder is bound
+///   to this Mac (`macos_machine::bind`) before the key goes in, as a first start would bind
+///   it, since that start refuses a key in a folder with no record as copied state (#221).
+///
+/// Each file is linked into `state` without replacing anything and then unlinked from
+/// `join`, the key last, so a crash leaves the key in one of the two folders. `join` is
+/// removed once empty. A refusal of the join folder or its key leaves both folders unchanged.
+///
+/// `moved` is set just before the key is linked into `state`, and never cleared here: from
+/// then on the key may be out of `join` whatever this returns, since the syncs and the removal
+/// of `join` that follow can still fail (#876). A caller that sees it set must give the key
+/// back with [`return_join_key`] before anything removes `state`.
+///
+/// # Errors
+/// One of the refusals above (`PermissionDenied`, `AlreadyExists` or `NotFound`), or a
+/// filesystem error.
+pub fn adopt_join_key(
+    join: &Path,
+    state: &Path,
+    expected: [u8; 32],
+    moved: &AtomicBool,
+) -> io::Result<()> {
+    adopt_join_key_on(
+        join,
+        state,
+        expected,
+        crate::macos_machine::fingerprint(),
+        moved,
+    )
+}
+
+/// [`adopt_join_key`] with this Mac's machine ID given; tests pass their own.
+pub(crate) fn adopt_join_key_on(
+    join: &Path,
+    state: &Path,
+    expected: [u8; 32],
+    machine: Option<[u8; 32]>,
+    moved: &AtomicBool,
+) -> io::Result<()> {
+    let refused = |what: &'static str| io::Error::new(io::ErrorKind::PermissionDenied, what);
+    check_directory(join).map_err(|_| refused("the join key folder is not private"))?;
+    let mut present = Vec::new();
+    for entry in fs::read_dir(join)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = JOIN_FILES
+            .iter()
+            .find(|known| name.to_str() == Some(**known))
+        else {
+            return Err(refused("the join key folder holds more than its key"));
+        };
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if !owned_private_file(&metadata) || metadata.nlink() != 1 {
+            return Err(refused("a join key file is not as the key writer left it"));
+        }
+        present.push(*name);
+    }
+    let key = read_key(&join.join(KEY_FILE))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the join holds no key"))?;
+    if identity(&key).1.0 != expected {
+        return Err(refused("the join key is not the key the roster names"));
+    }
+    match fs::DirBuilder::new().mode(0o700).create(state) {
+        Ok(()) => {
+            if let Some(parent) = state.parent() {
+                File::open(parent)?.sync_all()?;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    check_directory(state).map_err(|_| refused("the mesh state folder is not private"))?;
+    for used in [KEY_FILE, crate::macos_node::PUBLIC_STATE] {
+        if fs::symlink_metadata(state.join(used)).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the mesh state folder already holds a key or state",
+            ));
+        }
+    }
+    crate::macos_machine::bind(state, machine)?;
+    // The key last: until it moves, the join still holds a complete key.
+    present.sort_by_key(|name| *name == KEY_FILE);
+    // The key counts as moved from its link into the state folder on: from then a failure
+    // (even the unlink of its join name) leaves a key the caller must give back.
+    for name in present {
+        if name == KEY_FILE {
+            moved.store(true, Ordering::SeqCst);
+        }
+        let (from, to) = (join.join(name), state.join(name));
+        link_file(&from, &to)?;
+        #[cfg(test)]
+        if name == KEY_FILE {
+            seams::adopt_fails_at(seams::AdoptStep::KeyUnlink)?;
+        }
+        fs::remove_file(&from)?;
+    }
+    #[cfg(test)]
+    seams::adopt_fails_at(seams::AdoptStep::StateSync)?;
+    File::open(state)?.sync_all()?;
+    #[cfg(test)]
+    seams::adopt_fails_at(seams::AdoptStep::JoinSync)?;
+    File::open(join)?.sync_all()?;
+    #[cfg(test)]
+    seams::adopt_fails_at(seams::AdoptStep::RemoveJoin)?;
+    fs::remove_dir(join)?;
+    #[cfg(test)]
+    seams::adopt_fails_at(seams::AdoptStep::ParentSync)?;
+    if let Some(parent) = join.parent() {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Take back [`adopt_join_key`] after the first start failed, before the installer's rollback
+/// removes `state`: the key (and its rotation files) go back into `join`, made `0700` when
+/// missing, so the next `up` offers the same key. Only the files [`adopt_join_key`] moves are
+/// moved; anything the failed start wrote stays for the rollback. A state folder left with
+/// nothing but this Mac's machine record is removed, since [`adopt_join_key`] may have made it
+/// and a system install's rollback removes only an empty base folder. Nothing is replaced: a `join` that already holds a key
+/// is refused, unless its file is the very file `state` names (an adoption stopped between the
+/// link and the unlink): that key is back already, and only its state name is removed.
+///
+/// `Ok` means the key in `join` is the key whose public half is `expected` (the one the
+/// accepted roster record names, which [`adopt_join_key`] moved), and `join` is synced; the
+/// caller may then let the rollback remove `state`. A key it cannot give back is an error,
+/// never `Ok`: a failed look into `state` is that error, never read as "nothing there", and a
+/// file at the key's place in `join` that is not that key is refused (#876).
+///
+/// # Errors
+/// A folder is not private, a file in `state` could not be looked at, `join` already holds a
+/// key, the key is in neither folder (`NotFound`), the key in `join` is not `expected`
+/// (`InvalidData`), or a filesystem error. An error leaves `state` in place, but not as it
+/// was: files moved before the error (a key that turned out not to be `expected` among them)
+/// stay in `join`.
+pub fn return_join_key(state: &Path, join: &Path, expected: [u8; 32]) -> io::Result<()> {
+    check_directory(state)?;
+    match fs::DirBuilder::new().mode(0o700).create(join) {
+        Ok(()) => {
+            if let Some(parent) = join.parent() {
+                File::open(parent)?.sync_all()?;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    check_directory(join)?;
+    // Only "nothing there" leaves a file out: any other failure to look stops the give-back,
+    // since the key could be the file that was not seen.
+    let mut present = Vec::new();
+    for name in JOIN_FILES {
+        #[cfg(test)]
+        let looked =
+            seams::state_look_fails().and_then(|()| fs::symlink_metadata(state.join(name)));
+        #[cfg(not(test))]
+        let looked = fs::symlink_metadata(state.join(name));
+        match looked {
+            Ok(here) => present.push((name, here)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    // The key first: a crash then leaves it in the join, where the next run looks.
+    present.sort_by_key(|(name, _)| *name != KEY_FILE);
+    // An adoption that failed between a file's link into `state` and the unlink of its join
+    // name leaves both folders naming that one file: it is back already, and only its state
+    // name goes, once the key is proven below. A different file in the way is still refused.
+    let mut doubled = Vec::new();
+    for (name, here) in present {
+        let (from, to) = (state.join(name), join.join(name));
+        let there = match fs::symlink_metadata(&to) {
+            Ok(there) => Some(there),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        if there.is_some_and(|there| same_file(&here, &there) && owned_private_file(&there)) {
+            doubled.push(from);
+        } else {
+            move_file(&from, &to)?;
+        }
+    }
+    File::open(join)?.sync_all()?;
+    // Ok promises the key is back: a state folder that held none (the failed start removed
+    // it) has nothing to give back, and a key file in the join that is not the one the roster
+    // names was never this join's. Either is an error. What moved above stays moved (a wrong
+    // key from `state` is then in the join); the state folder, with what did not move and any
+    // name of a file the join also names, is not removed.
+    let Some(back) = read_key(&join.join(KEY_FILE))? else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the mesh state folder held no key to give back",
+        ));
+    };
+    if identity(&back).1.0 != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the key in the join is not the key the roster names",
+        ));
+    }
+    if !doubled.is_empty() {
+        for name in &doubled {
+            fs::remove_file(name)?;
+        }
+        File::open(state)?.sync_all()?;
+    }
+    // The machine record alone is what `adopt_join_key` wrote; it goes with the folder.
+    let mut left = fs::read_dir(state)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    left.retain(|name| name.to_str() != Some(crate::macos_machine::MACHINE_FILE));
+    if left.is_empty() {
+        match fs::remove_file(state.join(crate::macos_machine::MACHINE_FILE)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    match fs::remove_dir(state) {
+        Ok(()) => match state.parent() {
+            Some(parent) => File::open(parent)?.sync_all(),
+            None => Ok(()),
+        },
+        Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
+            File::open(state)?.sync_all()
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Test seams for the steps no real folder fails on demand (#876): a step of
+/// [`adopt_join_key_on`] after the key moved, and the look into the state folder that
+/// [`return_join_key`] makes. Each fails as a filesystem error would.
+#[cfg(test)]
+pub(crate) mod seams {
+    use std::{cell::Cell, io};
+
+    /// A step of [`super::adopt_join_key_on`] after the key moved into the state folder.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum AdoptStep {
+        /// Between the key's link into the state folder and the unlink of its join name:
+        /// both folders then name the same file.
+        KeyUnlink,
+        /// The sync of the state folder.
+        StateSync,
+        /// The sync of the emptied join folder.
+        JoinSync,
+        /// The removal of the emptied join folder.
+        RemoveJoin,
+        /// The sync of the join folder's parent.
+        ParentSync,
+    }
+
+    thread_local! {
+        /// The step at which this thread's next adoptions fail, if any.
+        static ADOPT_FAILS_AT: Cell<Option<AdoptStep>> = const { Cell::new(None) };
+        /// Whether this thread's looks into the state folder fail.
+        static STATE_LOOK_FAILS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Make this thread's adoptions fail at `step` (or at no step, with `None`).
+    pub(crate) fn fail_adopt_at(step: Option<AdoptStep>) {
+        ADOPT_FAILS_AT.with(|cell| cell.set(step));
+    }
+
+    /// Make this thread's looks into the state folder fail, or work again.
+    pub(crate) fn fail_state_looks(fail: bool) {
+        STATE_LOOK_FAILS.with(|cell| cell.set(fail));
+    }
+
+    /// An error when this thread's adoptions fail at `step`.
+    pub(super) fn adopt_fails_at(step: AdoptStep) -> io::Result<()> {
+        if ADOPT_FAILS_AT.with(Cell::get) == Some(step) {
+            return Err(io::Error::other("the test stopped the adoption here"));
+        }
+        Ok(())
+    }
+
+    /// An error when this thread's looks into the state folder fail.
+    pub(super) fn state_look_fails() -> io::Result<()> {
+        if STATE_LOOK_FAILS.with(Cell::get) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the test stopped the look here",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Move one private file between two folders on the same volume without replacing anything:
+/// link it at `to` (which fails when `to` exists), then unlink `from`.
+fn move_file(from: &Path, to: &Path) -> io::Result<()> {
+    link_file(from, to)?;
+    fs::remove_file(from)
+}
+
+/// The first half of [`move_file`]: link the private file `from` at `to` too, which fails
+/// when `to` exists. Until `from` is unlinked, both names are the same file.
+fn link_file(from: &Path, to: &Path) -> io::Result<()> {
+    if !owned_private_file(&fs::symlink_metadata(from)?) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    fs::hard_link(from, to)
+}
+
+/// Whether two looked-at names are one file: the same inode on the same volume.
+fn same_file(one: &fs::Metadata, other: &fs::Metadata) -> bool {
+    one.dev() == other.dev() && one.ino() == other.ino()
 }
 
 /// The testable body of [`load_or_create`]; `retire_legacy` deletes the slice-1 item.
@@ -729,3 +1103,8 @@ mod tests {
         );
     }
 }
+
+/// The join key's moves between a pending join and the node's state folder.
+#[cfg(test)]
+#[path = "macos_key_join_tests.rs"]
+mod join_tests;

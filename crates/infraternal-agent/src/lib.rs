@@ -65,8 +65,9 @@ pub mod host_os;
 /// Host roles from the signed roster: checks, signed reports and statuses, the apply loop (#801).
 #[cfg(all(feature = "remote", target_os = "linux"))]
 pub mod host_roles;
-/// This host's own verified roster: anchor, pin store, reconnect sync (U5 S3, #801).
-#[cfg(all(feature = "remote", target_os = "linux"))]
+/// This host's own verified roster: anchor, pin store, reconnect sync (U5 S3, #801), on Linux
+/// and macOS hosts alike (#876, D531).
+#[cfg(all(feature = "remote", any(target_os = "linux", target_os = "macos")))]
 pub mod host_roster;
 /// Linux mesh and roster identity rotation, queued until the keeper can order it.
 #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
@@ -82,6 +83,9 @@ mod native_dispatch;
 /// Host network-change watcher (Linux netlink and macOS routing socket) (#580).
 #[cfg(feature = "remote")]
 mod network_watch;
+/// This host's durable identity home, node identity key and private folders (#801 U5, #876).
+#[cfg(all(feature = "remote", any(target_os = "linux", target_os = "macos")))]
+pub mod node_identity;
 /// Recent logs over the common authenticated node service (D260, D416).
 #[cfg(all(feature = "logs", feature = "remote", target_os = "linux"))]
 mod node_logs;

@@ -740,7 +740,7 @@ impl Service {
     /// Start a remote plugin service while retaining its validated runtime lifetime lock.
     ///
     /// `mesh_state` is the folder of the mesh node's files, from
-    /// [`crate::browser_peers::mesh_home`]: the durable data folder on an installed host, so its
+    /// [`crate::node_identity::mesh_home`]: the durable data folder on an installed host, so its
     /// `WireGuard` key survives a reboot (#801 U5 S3).
     /// # Errors
     /// Returns an error if the state lock, plugin service, or control socket cannot start.
@@ -1298,8 +1298,9 @@ async fn serve_inner(
         return write_reply(socket, call_id, &reply).await.map(|()| None);
     }
     // `up --rejoin` on this host tells the agent it entered or left the re-joining state
-    // (#801 L1). Only this socket, which admits callers of the agent's own user, reaches it.
-    #[cfg(all(feature = "remote", target_os = "linux"))]
+    // (#801 L1), on Linux and on a Mac in system mode (#876). Only this socket, which admits
+    // callers of the agent's own user, reaches it.
+    #[cfg(all(feature = "remote", any(target_os = "linux", target_os = "macos")))]
     if let Some(step) = action_id.strip_prefix("roster.rejoin.") {
         let (ok, reply) = match crate::host_roster::local_rejoin(step, input_json) {
             Ok(reply) => (true, reply),

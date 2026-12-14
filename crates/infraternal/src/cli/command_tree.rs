@@ -99,7 +99,7 @@ fn up_help(action: &ActionDefinition) -> String {
         ]
     } else {
         [
-            "Open the link or scan the code, then approve this host with your passkey.",
+            "Open the link or scan the code, then approve this device with your passkey.",
             "Enter your administrator password to install and start the infraternal agent.",
             "Check the connection with infraternal status.",
         ]
@@ -538,6 +538,68 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["wt0,10.69.69.0/24,tcp,22", "eth0,10.69.0.99,tcp,7011"]
         );
+    }
+
+    /// The join link's options parse as flags on Linux `up` (#801 L1).
+    #[cfg(all(feature = "remote", target_os = "linux"))]
+    #[test]
+    fn up_accepts_the_join_link_flags() {
+        let registry = registry().expect("action registry");
+        let matches = build(&registry)
+            .try_get_matches_from([
+                "infraternal",
+                "up",
+                "https://mesh.example.org",
+                "--rejoin",
+                "--abort",
+            ])
+            .expect("join link flags");
+        let selected = selected(&matches);
+        assert!(selected.matches.get_flag("rejoin"));
+        assert!(selected.matches.get_flag("abort"));
+        assert!(!selected.matches.get_flag("link"));
+        assert!(!selected.matches.get_flag("start-over"));
+        let matches = build(&registry)
+            .try_get_matches_from([
+                "infraternal",
+                "up",
+                "https://mesh.example.org",
+                "--start-over",
+            ])
+            .expect("the start-over flag");
+        assert!(super::selected(&matches).matches.get_flag("start-over"));
+        // D545: no command sets aside an install up didn't make in this release.
+        assert!(
+            build(&registry)
+                .try_get_matches_from([
+                    "infraternal",
+                    "up",
+                    "https://mesh.example.org",
+                    "--set-aside-foreign",
+                ])
+                .is_err()
+        );
+    }
+
+    /// The step a Mac's start-over refusal prints (`sudo infraternal up <address> --system
+    /// --start-over`) parses as written: system mode, which carries out the set aside, with
+    /// the flag on (#876, #901).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_macs_printed_start_over_step_parses_as_system_mode() {
+        let registry = registry().expect("action registry");
+        let matches = build(&registry)
+            .try_get_matches_from([
+                "infraternal",
+                "up",
+                "https://a.example",
+                "--system",
+                "--start-over",
+            ])
+            .expect("the printed step");
+        let selected = super::selected(&matches);
+        assert!(selected.matches.get_flag("system"));
+        assert!(selected.matches.get_flag("start-over"));
     }
 
     #[test]

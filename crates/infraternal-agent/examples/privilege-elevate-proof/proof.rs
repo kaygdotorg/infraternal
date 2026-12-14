@@ -79,7 +79,7 @@ fn seal(
 }
 
 /// Hands a relay start to the relay, otherwise runs the proof for the way named in argv.
-fn main() -> ExitCode {
+pub(super) fn main() -> ExitCode {
     if let Some(code) = privilege_relay_host::run_if_requested() {
         return code;
     }

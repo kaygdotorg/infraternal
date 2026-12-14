@@ -72,6 +72,40 @@ impl MachineLock {
     /// # Errors
     /// Refuses unsafe filesystem ownership or an unavailable lock.
     pub fn acquire() -> io::Result<Self> {
+        let file = Self::lock_file()?;
+        // Keep this inode across runs. Unlinking a live lock would let another
+        // helper open a second inode and enter while the first still owns it.
+        file.lock()?;
+        Ok(Self { _file: file })
+    }
+
+    /// Like [`Self::acquire`], but refuses at once when another helper holds the lock, instead
+    /// of waiting for it. A join settle's recovery uses it (#876, #801 L1): a lock someone
+    /// holds means an install or uninstall is running right now, and recovery must change
+    /// nothing under it.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::WouldBlock`] while another helper holds the lock, or what
+    /// [`Self::acquire`] refuses.
+    pub fn try_acquire() -> io::Result<Self> {
+        let file = Self::lock_file()?;
+        file.try_lock()?;
+        Ok(Self { _file: file })
+    }
+
+    /// Stop the fixed launchd job, under either name, without naming its binary. A join
+    /// settle's recovery (#876, #801 L1) stops the job an interrupted install left loaded, and
+    /// that install's binary may be the half-published thing it is recovering from, so the
+    /// stop must not depend on it the way [`Self::set_service`] does.
+    ///
+    /// # Errors
+    /// A failed launchd operation.
+    pub fn stop_service(&self) -> io::Result<()> {
+        stop()
+    }
+
+    /// Open the lifecycle lock file, checking every folder on the way, without locking it.
+    fn lock_file() -> io::Result<File> {
         require_root()?;
         let directory = Path::new(LIFECYCLE_DIRECTORY);
         let parent = directory.parent().ok_or(io::ErrorKind::InvalidInput)?;
@@ -93,10 +127,7 @@ impl MachineLock {
             .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
             .open(directory.join("lock"))?;
         require_owned_plist(&file.metadata()?)?;
-        // Keep this inode across runs. Unlinking a live lock would let another
-        // helper open a second inode and enter while the first still owns it.
-        file.lock()?;
-        Ok(Self { _file: file })
+        Ok(file)
     }
 
     /// Publish or stop the fixed launchd service while holding the lifecycle lock.
@@ -842,6 +873,54 @@ fn render_plist(executable: &Path) -> io::Result<String> {
     render_plist_for(LABEL, executable)
 }
 
+/// Every machine property list an install of any build has written under [`LABEL`], with the
+/// commit that made that form, oldest first. Earlier forms used the old label at its own path
+/// and are the old-name migration's (#580), never this label's.
+///
+/// A set aside of an install no journal records moves a property list only when it is
+/// byte-equal to one of these (#876, #901 on the Mac): then `up` wrote it, whichever
+/// build did. A change to the rendering adds a row here; the test
+/// `the_current_plist_is_the_last_written_form` fails until it does.
+const WRITTEN_PLISTS: &[(&str, &str)] = &[(
+    "15cf29a3eb",
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+     <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+     <plist version=\"1.0\"><dict>\n\
+     <key>Label</key><string>kayg.infraternal.mesh</string>\n\
+     <key>ProgramArguments</key><array>\n\
+     <string>/Library/Application Support/infraternal/bin/infraternal</string><string>agent</string><string>run</string>\n\
+     <string>--data</string><string>/Library/Application Support/infraternal/agent</string>\n\
+     <string>--state</string><string>/Library/Application Support/infraternal/state</string>\n\
+     </array>\n\
+     <key>RunAtLoad</key><true/>\n\
+     <key>KeepAlive</key><true/>\n\
+     <key>ThrottleInterval</key><integer>5</integer>\n\
+     <key>ProcessType</key><string>Interactive</string>\n\
+     <key>StandardOutPath</key><string>/dev/null</string>\n\
+     <key>StandardErrorPath</key><string>/dev/null</string>\n\
+     </dict></plist>\n",
+)];
+
+/// Whether `contents` is byte-equal to a machine property list some build's install wrote
+/// under [`LABEL`] ([`WRITTEN_PLISTS`]). This is the proof a set aside needs before it moves a
+/// property list no journal records; anything else is never moved.
+#[must_use]
+pub fn is_written_machine_plist(contents: &[u8]) -> bool {
+    WRITTEN_PLISTS
+        .iter()
+        .any(|(_, written)| written.as_bytes() == contents)
+}
+
+/// Whether `contents` is exactly the property list an install of this build writes for the
+/// machine binary. A join settle's recovery proves with it that a plist an interrupted
+/// install left is its own before it removes it (#876, #801 L1); anything else is kept.
+///
+/// # Errors
+/// The property list cannot be rendered.
+pub fn is_machine_plist(contents: &[u8]) -> io::Result<bool> {
+    Ok(render_plist(Path::new(MACHINE_BINARY))?.as_bytes() == contents)
+}
+
 /// [`render_plist`] under `label`, so a root-mode install of an older build can be recognised.
 fn render_plist_for(label: &str, executable: &Path) -> io::Result<String> {
     if !executable.is_absolute() {
@@ -1015,6 +1094,22 @@ mod tests {
             assert!(plist.contains(value), "missing {value:?} in {plist}");
         }
         assert!(!plist.contains("--fd"));
+    }
+
+    /// The property list this build writes is the last row of the written forms, so a change
+    /// to the rendering can't land without its row, and a set aside keeps recognising every
+    /// install `up` made under this label.
+    #[test]
+    fn the_current_plist_is_the_last_written_form() {
+        let current = render_plist(Path::new(MACHINE_BINARY)).expect("render the plist");
+        let (_, last) = super::WRITTEN_PLISTS.last().expect("a written form");
+        assert_eq!(current, *last);
+        assert!(super::is_written_machine_plist(current.as_bytes()));
+        assert!(!super::is_written_machine_plist(
+            current.replace("Interactive", "Background").as_bytes()
+        ));
+        let old = render_plist_for(LEGACY.label, Path::new(MACHINE_BINARY)).expect("old plist");
+        assert!(!super::is_written_machine_plist(old.as_bytes()));
     }
 
     /// A root-mode install of a build before #580 differs from a new one only in its label, so

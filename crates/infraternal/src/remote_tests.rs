@@ -2017,3 +2017,17 @@ fn linux_default_agent_data_is_the_xdg_folder() {
             .contains("Library/Application Support")
     );
 }
+
+/// A FIFO at the identity's or the pending join key's name is refused at once, never waited
+/// on: `server init`'s enrolled-origin read and `up`'s recovery would otherwise hang until
+/// something wrote to it (#901).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fifo_at_the_identity_or_pending_key_is_refused_without_blocking() {
+    let directory = Directory::new();
+    let mode = nix::sys::stat::Mode::from_bits_truncate(0o600);
+    nix::unistd::mkfifo(&directory.0.join("identity.json"), mode).unwrap();
+    nix::unistd::mkfifo(&directory.0.join(PENDING_JOIN_KEY), mode).unwrap();
+    assert!(load_snapshot(&directory.0).is_err());
+    assert!(read_pending_key(&directory.0).is_err());
+}

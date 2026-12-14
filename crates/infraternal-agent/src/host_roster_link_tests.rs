@@ -610,3 +610,64 @@ fn the_start_request_carries_offer_key_and_machine_tag() {
     assert_eq!(opened, host.offer);
     assert!(HostOffer::open(&JoinSecret::random().unwrap(), &offer, key, &tag).is_err());
 }
+
+/// The split used in production: `up` checks the tag with [`LinkTags`], and the key holder's
+/// [`LinkHost`], which never sees `s`, signs and later pins the commit. A fifth proposal is
+/// refused before the key is used, as in one process.
+#[test]
+fn the_tag_half_and_the_key_half_join_apart() {
+    let mut roster = Roster::new();
+    let host = Host::new();
+    let tags = LinkTags::new(JoinSecret::random().unwrap(), &host.offer, ORIGIN);
+    let mut holder = LinkHost::new(host.offer.clone());
+    let approved = roster.approve(tags.secret(), &host.offer);
+    let Tagged::Proposal(proposal) = tags.check_tags(&approved.with_proposal()).unwrap() else {
+        panic!("a proposal answer is a proposal");
+    };
+    let calls = Cell::new(0);
+    let signature = holder
+        .sign(
+            &proposal,
+            approved.pin,
+            approved.genesis,
+            &approved.checkpoint,
+            host.signer(&calls),
+            Instant::now(),
+        )
+        .unwrap();
+    for _ in 1..MAX_TAGGED_PINS {
+        holder
+            .sign(
+                &proposal,
+                approved.pin,
+                approved.genesis,
+                &approved.checkpoint,
+                host.signer(&calls),
+                Instant::now(),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        holder
+            .sign(
+                &proposal,
+                approved.pin,
+                approved.genesis,
+                &approved.checkpoint,
+                host.signer(&calls),
+                Instant::now(),
+            )
+            .unwrap_err(),
+        ApprovalRefusal::TooManyProposals
+    );
+    assert_eq!(calls.get(), 4);
+    let commit = roster.commit(proposal.attach_possession(signature));
+    let accepted = holder.accept(&[&commit]).unwrap();
+    assert_eq!(accepted.anchor, roster.genesis);
+    assert!(host.offer.is_live_in(&accepted.roster.view()));
+    // `up`'s own copy of the listening rule matches the holder's.
+    let signed = Instant::now();
+    assert!(still_listening(false, Some(signed), signed));
+    assert!(!still_listening(false, None, signed));
+    assert_eq!(format!("{tags:?}"), "LinkTags { .. }");
+}

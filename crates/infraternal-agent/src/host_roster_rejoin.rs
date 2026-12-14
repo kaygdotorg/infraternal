@@ -32,14 +32,14 @@ use super::{
     ANCHOR_FILE, GENESIS_DEPLOYMENT_FILE, Held, Published, STORE_DIRECTORY, is_rejoining,
     publication, refused, write_anchor,
 };
-use crate::browser_peers::{IDENTITY_DIRECTORY, IdentityHome, private_directory};
+use crate::node_identity::{IDENTITY_DIRECTORY, IdentityHome, private_directory};
 
 /// File inside [`IDENTITY_DIRECTORY`] whose presence means "re-joining".
-pub(super) const REJOINING_FILE: &str = "roster-rejoining";
+pub(crate) const REJOINING_FILE: &str = "roster-rejoining";
 /// Folder inside [`IDENTITY_DIRECTORY`] holding one folder per roster set.
-pub(super) const SETS_DIRECTORY: &str = "roster-sets";
+pub(crate) const SETS_DIRECTORY: &str = "roster-sets";
 /// Symlink inside [`IDENTITY_DIRECTORY`] naming the set in force.
-pub(super) const CURRENT_LINK: &str = "roster-current";
+pub(crate) const CURRENT_LINK: &str = "roster-current";
 
 /// Where [`finish_in`] stops, for the crash-point tests: each stage is a point a crash could
 /// interrupt, and the test checks what a restart finds there.
@@ -114,7 +114,7 @@ pub(super) fn finish_in(
     if !is_rejoining(held) || !on_disk(home)? {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "this host is not re-joining a roster",
+            "this device is not re-joining",
         ));
     }
     // 1. The new set, beside the old one; nothing points to it yet.
@@ -138,7 +138,7 @@ pub(super) fn finish_in(
     }
     // 2. One rename switches the pointer: the old set or the new one, never a mix.
     let previous = current_set(&identity)?;
-    let temporary = identity.join(format!("{CURRENT_LINK}.{}.new", std::process::id()));
+    let temporary = crate::node_identity::pid_temporary(&identity.join(CURRENT_LINK));
     let _ = std::fs::remove_file(&temporary);
     std::os::unix::fs::symlink(&name, &temporary)?;
     std::fs::rename(&temporary, identity.join(CURRENT_LINK))?;
@@ -255,6 +255,6 @@ fn remove_other_sets(sets: &Path, keep: Option<&std::ffi::OsStr>) -> io::Result<
 }
 
 /// Make a folder's entries durable.
-fn sync_folder(folder: &Path) -> io::Result<()> {
+pub(super) fn sync_folder(folder: &Path) -> io::Result<()> {
     std::fs::File::open(folder)?.sync_all()
 }

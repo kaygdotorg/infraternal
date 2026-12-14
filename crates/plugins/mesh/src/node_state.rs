@@ -36,6 +36,26 @@ mod delta;
 /// Bound public snapshots consistently with the macOS node's state reader.
 #[cfg(target_os = "linux")]
 const MAX_PUBLIC_STATE_BYTES: u64 = 16 * 1024 * 1024;
+/// Why [`Store::read_private_key`] refused the private key file it found: the file breaks a key
+/// rule (not a plain file of this user's, a second link, other mode bits than 0600) or is not 32
+/// bytes. It rides inside the `io::Error` (`PermissionDenied` or `InvalidData`, as before), so a
+/// caller can tell this key, which no later read will accept, apart from a failure to read it
+/// (an `EACCES` from the system, an I/O error), which a later run may not see: `up`'s recovery
+/// asks to start over only for this refusal (#801 L1). Look for it with
+/// `error.get_ref().is_some_and(|inner| inner.is::<KeyFileRefused>())`.
+#[derive(Debug)]
+pub struct KeyFileRefused(&'static str);
+
+impl std::fmt::Display for KeyFileRefused {
+    /// The refusal's own text, which names the rule the file breaks.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+/// So the refusal can be the payload of an `io::Error`.
+impl std::error::Error for KeyFileRefused {}
+
 /// One node's durable local state: public snapshot, routes, identity record, private key and rotation journal.
 /// A shared directory lease stays open for this store's lifetime, so migration cannot move state while
 /// this handle can write. Short writer locks serialize updates from independent stores.
@@ -405,6 +425,99 @@ pub(crate) fn read_enrolment_with(
         }
     }
     Ok(record)
+}
+
+/// The private key file's name in a mesh folder.
+#[cfg(target_os = "linux")]
+const PRIVATE_KEY_FILE: &str = "mesh-private-key";
+
+/// Files whose presence means a node ran, or is bound, in a join's mesh folder: the rotation
+/// journal, the interface and engine records, the publish assignment and the enrolment.
+#[cfg(target_os = "linux")]
+const RUN_FILES: [&str; 5] = [
+    "mesh-key-rotation.bin",
+    "mesh-interface.json",
+    "mesh-engine.json",
+    infraternal_plugin_api::mesh_publish::FILE,
+    ENROLMENT_FILE,
+];
+
+/// What a join link's mesh folder holds (#801 L1), after [`join_mesh_shape`] checked every
+/// entry.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JoinShape {
+    /// No key yet.
+    Empty,
+    /// The key and at most the store's empty write lock: what `ensure_local_key` leaves.
+    Fresh,
+    /// The key plus public files and no run file: a retired baseline if its contents say so
+    /// (`Node::is_retired_baseline` reads them).
+    MaybeRetired,
+    /// A key and at least one run file: a node ran or bound here.
+    Used,
+}
+
+/// Check a join's mesh folder and say what it holds. The folder must be a real directory owned
+/// by this user with mode 0700; every entry a regular file (never a link) owned by this user,
+/// one link, mode 0600; the key exactly 32 bytes and the write lock empty. Nothing is
+/// followed and nothing is repaired.
+///
+/// # Errors
+/// `PermissionDenied` naming the first rule broken, or a filesystem error.
+#[cfg(target_os = "linux")]
+pub(crate) fn join_mesh_shape(parent: &Path) -> io::Result<JoinShape> {
+    let refused = |what: &'static str| io::Error::new(io::ErrorKind::PermissionDenied, what);
+    let euid = nix::unistd::Uid::effective().as_raw();
+    let folder = fs::symlink_metadata(parent)?;
+    if !folder.is_dir() || folder.uid() != euid || folder.mode() & 0o7777 != 0o700 {
+        return Err(refused("the mesh folder is not this join's private folder"));
+    }
+    let (mut key, mut public, mut ran) = (false, false, false);
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let metadata = fs::symlink_metadata(entry.path())?;
+        let length_ok = match name.to_str() {
+            Some(PRIVATE_KEY_FILE) => metadata.len() == 32,
+            Some(STORE_WRITE_LOCK) => metadata.len() == 0,
+            _ => true,
+        };
+        if !metadata.is_file()
+            || metadata.uid() != euid
+            || metadata.nlink() != 1
+            || metadata.mode() & 0o7777 != 0o600
+            || !length_ok
+        {
+            return Err(refused("a mesh file is not a private regular file"));
+        }
+        match name.to_str() {
+            Some(PRIVATE_KEY_FILE) => key = true,
+            Some(STORE_WRITE_LOCK) => {}
+            Some(name) if RUN_FILES.contains(&name) => ran = true,
+            _ => public = true,
+        }
+    }
+    Ok(match (key, ran, public) {
+        (false, false, false) => JoinShape::Empty,
+        (true, false, false) => JoinShape::Fresh,
+        (true, false, true) => JoinShape::MaybeRetired,
+        _ => JoinShape::Used,
+    })
+}
+
+/// Remove `parent`'s enrolment binding, if any, and sync the folder (`Node::unbind_fresh_key`,
+/// `Node::reset_to_fresh_key`).
+///
+/// # Errors
+/// The file cannot be removed or the folder synced.
+#[cfg(target_os = "linux")]
+pub(crate) fn forget_enrolment(parent: &Path) -> io::Result<()> {
+    match fs::remove_file(parent.join(ENROLMENT_FILE)) {
+        Ok(()) => fs::File::open(parent)?.sync_all(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 impl Store {
@@ -1023,7 +1136,9 @@ impl Store {
     }
     /// Read the private key through a checked no-follow descriptor.
     /// # Errors
-    /// Refuses symlinks, wrong ownership or mode, and non-32-byte data.
+    /// Refuses a file of another kind, owner, link count or mode, and non-32-byte data, each
+    /// with a [`KeyFileRefused`] inside. A link at the name fails the no-follow open; that and
+    /// every other error is a failure to read the file.
     pub fn read_private_key(&self) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
         match OpenOptions::new()
             .read(true)
@@ -1038,12 +1153,18 @@ impl Store {
                     || metadata.mode() & 0o777 != 0o600
                     || metadata.len() != 32
                 {
-                    return Err(io::ErrorKind::PermissionDenied.into());
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        KeyFileRefused("the mesh private key is not a private 32-byte key file"),
+                    ));
                 }
                 let mut key = Zeroizing::new(Vec::with_capacity(32));
                 file.read_to_end(&mut key)?;
                 if key.len() != 32 {
-                    return Err(io::ErrorKind::InvalidData.into());
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        KeyFileRefused("the mesh private key is not 32 bytes"),
+                    ));
                 }
                 Ok(Some(key))
             }
@@ -2950,3 +3071,9 @@ mod order_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "node_state_restore_tests.rs"]
 mod restore_tests;
+
+/// Tests for the join link's fresh mesh key: the bind, reset and start-over exception to
+/// retiring unbound state (#801 L1, #265, #325).
+#[cfg(all(test, target_os = "linux"))]
+#[path = "node_state_fresh_key_tests.rs"]
+mod fresh_key_tests;

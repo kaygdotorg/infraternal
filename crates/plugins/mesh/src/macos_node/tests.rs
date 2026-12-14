@@ -7,6 +7,8 @@
 
 /// Real-Mac authority refresh proofs with encrypted traffic and kernel MTU checks.
 mod authority_mtu;
+/// A join link's key, adopted before the first start, is the key that start keeps (#876).
+mod join_key;
 /// The Mac UDP listener: socket reuse and the handshake admission guard.
 mod listener;
 /// An enrolled restore binds the folder to this Mac and refuses another Mac's (#221).
@@ -16,6 +18,8 @@ use machine_binding::bind_this_mac;
 mod retirement;
 /// Real-Mac proof that a roamed peer's confirmed endpoint reaches the admission guard.
 mod roamed_peer;
+/// The Mac node accepts only the peers its host's verified roster lists (#876, D531).
+mod roster_gate;
 /// Startup and journal writes sweep crash-left rotation journal temporaries.
 mod rotation_journal;
 /// Which peers use the second UDP socket, and what the Mac's socket factory binds (#260).

@@ -126,7 +126,7 @@ impl Link {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(
                     state.clone(),
-                    crate::browser_peers::IdentityHome {
+                    crate::node_identity::IdentityHome {
                         data: state.clone(),
                         installation: uuid::Uuid::new_v4(),
                     },

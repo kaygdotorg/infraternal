@@ -22,9 +22,18 @@ use std::{
     },
 };
 
-/// Explain a local refusal without exposing enrollment input or command arguments.
-fn refused(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, message)
+#[cfg(test)]
+thread_local! {
+    /// The `busctl` a test on this thread stands in for the service manager's, so the proof
+    /// of the hand-written firewall unit runs on a scratch root too ([`Install::busctl`]).
+    static TEST_BUSCTL: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Explain a local refusal without exposing enrollment input or command arguments. A text
+/// built at run time names only paths, process IDs, programs and packages.
+fn refused(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message.into())
 }
 
 /// Inspect an entry itself, including dangling symlinks, without creating anything.
@@ -38,7 +47,23 @@ fn existing(path: &Path) -> io::Result<Option<fs::Metadata>> {
 
 /// Kernel and manager inspection stays separate from filesystem installation writes.
 #[path = "up_inspect.rs"]
-mod inspect;
+pub(super) mod inspect;
+/// The check that a refusal about other software prints no command, for `up`'s tests.
+#[cfg(test)]
+pub(super) use inspect::assert_no_command;
+
+/// Setting aside an install no journal records, with every proof first (#801 L1, #901).
+#[path = "up_set_aside.rs"]
+pub(super) mod set_aside;
+
+/// What the service manager would really run for `up`'s two root units, the agent's and the
+/// firewall loader's, checked before either starts (#901).
+#[path = "up_effective_unit.rs"]
+pub(super) mod effective_unit;
+
+/// The exact commands `up` prints for an install it didn't make (D545).
+#[path = "up_manual.rs"]
+pub(super) mod manual;
 
 /// Durable ownership records permit a later privileged run to recover an interrupted install.
 #[path = "up_journal.rs"]
@@ -76,6 +101,410 @@ pub(super) fn has_install_records(root: &Path) -> io::Result<bool> {
         .is_some_and(|metadata| metadata.is_file() && metadata.len() > 0))
 }
 
+/// The commands for an infraternal agent install `up` didn't make under `root`
+/// ([`manual::manual_steps`], D545), worked out from what is there now: a header line, then
+/// one command per line. `None` when there is nothing foreign to move.
+///
+/// Tests and the VM rows read the commands this way; `up` itself works them out from the
+/// records it already holds ([`RecoveryHold::manual_steps`], and the preflight), since a
+/// second open of the journal while this process holds its lock is refused.
+///
+/// # Errors
+/// The install journal or a path can't be read.
+#[cfg(test)]
+pub(super) fn manual_steps_now(root: &Path, owner: u32) -> io::Result<Option<String>> {
+    let recovery = journal::inspect(root, owner)?;
+    manual::manual_steps(root, owner, &recovery, manual::Rerun::Same)
+}
+
+/// What an infraternal agent install `up` didn't make leaves under a root, as `server init`
+/// needs it (#901 G2, `server_device`): from one scan ([`manual::foreign_paths`]), whether
+/// there is anything, and whether `up` would print commands for it or only name it.
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Unmade {
+    /// Nothing `up` would print commands for or name.
+    Nothing,
+    /// `up`'s own commands that move it aside, as `up` prints them ([`manual::manual_steps`],
+    /// D545).
+    Commands(String),
+    /// Something `up` only names, with no command: an unknown name, or a folder on the way
+    /// another account may change. There is nothing to hand the person as commands to run.
+    Named,
+}
+
+/// What `server init` reads about the install under `root` before it runs `up` (#901 G2,
+/// `server_device`): the install's state, and, only when no journal records an install, what
+/// an install `up` didn't make left ([`Unmade`]), worked out from that same read of the
+/// journal and one scan of the paths.
+///
+/// One read serves both, so a journal that can't be read (a directory, a symlink, a file
+/// that isn't root's private regular file) is an error here and never an absent journal
+/// that would make an agent folder look foreign (#901).
+///
+/// It opens the journal, so nothing that holds a [`RecoveryHold`] or the journal's lock may
+/// call it: the read would be refused as `WouldBlock`, and a foreign install would read as a
+/// local error. `server init` runs `up` as a child and holds no lock itself.
+///
+/// # Errors
+/// The install journal or a path can't be read.
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
+pub(super) fn state_and_unmade(
+    root: &Path,
+    owner: u32,
+) -> io::Result<(crate::up_link_helper::InstallState, Unmade)> {
+    let records = journal::inspect(root, owner)?;
+    let state = state_of(&records);
+    let unmade = if state == crate::up_link_helper::InstallState::Absent {
+        // `server init` is run again as it was, so the steps end with the same command.
+        unmade_in(root, owner, &records, manual::Rerun::Same)?
+    } else {
+        Unmade::Nothing
+    };
+    Ok((state, unmade))
+}
+
+/// [`Unmade`] under `root` as it is now, whatever the install's state: what a join settle's
+/// recovery judged when it refused an agent folder it didn't make (`server init` reads it
+/// after `up` ended that way, #901 G2), from a fresh read of the journal. `rerun` is how the
+/// commands, if any, say to run `up` again.
+///
+/// Nothing may hold the journal's lock meanwhile, as for [`state_and_unmade`]: `server init`
+/// calls it once its child `up` has ended.
+///
+/// # Errors
+/// The install journal or a path can't be read.
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
+pub(super) fn unmade_now(root: &Path, owner: u32, rerun: manual::Rerun) -> io::Result<Unmade> {
+    let records = journal::inspect(root, owner)?;
+    unmade_in(root, owner, &records, rerun)
+}
+
+/// [`Unmade`] under `root` for the journal's `records`, from one scan: a name-only finding
+/// is [`Unmade::Named`], never turned into text, and anything else gets `up`'s commands for
+/// exactly what that scan found ([`manual::manual_steps_found`]).
+///
+/// # Errors
+/// A path can't be read.
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
+fn unmade_in(
+    root: &Path,
+    owner: u32,
+    records: &journal::Snapshot,
+    rerun: manual::Rerun,
+) -> io::Result<Unmade> {
+    Ok(match manual::foreign_paths(root, owner, records)? {
+        manual::Found::Name(_) => Unmade::Named,
+        found @ manual::Found::Move(_) => {
+            manual::manual_steps_found(root, owner, records, rerun, found)?
+                .map_or(Unmade::Nothing, Unmade::Commands)
+        }
+    })
+}
+
+/// Print the commands for an install `up` didn't make ([`RecoveryHold::manual_steps`]) to
+/// standard error, where the person reads them, `rerun` saying how to run `up` after. Whether
+/// there was anything to print. Only a join settle's recovery prints them, and it holds the
+/// journal's lock while it does.
+///
+/// # Errors
+/// A path can't be read.
+pub(super) fn print_manual_steps(
+    hold: &RecoveryHold,
+    root: &Path,
+    owner: u32,
+    rerun: manual::Rerun,
+) -> io::Result<bool> {
+    Ok(match hold.manual_steps(root, owner, rerun)? {
+        Some(text) => {
+            eprintln!("infraternal up: {text}");
+            true
+        }
+        None => false,
+    })
+}
+
+/// The state of the install under `root` as a join settle's recovery needs it (#801 L1,
+/// `up_link_helper::recover`): committed, unfinished (records without a commit, which the
+/// next install's rollback removes), or absent. Only root can read the records. This only
+/// reads; [`hold_for_recovery`] is the variant that locks.
+///
+/// # Errors
+/// The journal cannot be read or is malformed.
+pub(super) fn install_state(
+    root: &Path,
+    owner: u32,
+) -> io::Result<crate::up_link_helper::InstallState> {
+    Ok(state_of(&journal::inspect(root, owner)?))
+}
+
+/// The join settle's view of one journal snapshot.
+fn state_of(recovery: &journal::Snapshot) -> crate::up_link_helper::InstallState {
+    use crate::up_link_helper::InstallState;
+    if recovery.committed {
+        InstallState::Committed
+    } else if recovery.registered || !recovery.created.is_empty() || !recovery.replaced.is_empty() {
+        InstallState::Unfinished
+    } else {
+        InstallState::Absent
+    }
+}
+
+/// The install journal's lock, held while a join settle is recovered, so no other `up` or
+/// uninstall changes the install meanwhile. Dropping it lets go.
+pub(super) struct RecoveryHold {
+    /// The locked journal; nothing is written to it here.
+    _journal: journal::Journal,
+    /// The records read through the lock when it was taken. Nothing else can change them
+    /// while the lock is held, so they stay current for as long as the hold lives.
+    recovery: journal::Snapshot,
+}
+
+impl RecoveryHold {
+    /// The commands for an install `up` didn't make under `root` ([`manual::manual_steps`],
+    /// D545), worked out from the records read under this lock. The journal can't be opened
+    /// again meanwhile: a second open takes its own lock, which this process's hold refuses
+    /// as another `up` still running.
+    ///
+    /// # Errors
+    /// A path can't be read.
+    pub(super) fn manual_steps(
+        &self,
+        root: &Path,
+        owner: u32,
+        rerun: manual::Rerun,
+    ) -> io::Result<Option<String>> {
+        manual::manual_steps(root, owner, &self.recovery, rerun)
+    }
+}
+
+/// Lock the install journal under `root` for a join settle's recovery and say what state the
+/// install is in. When an unfinished install recorded its service's unit or enablement link
+/// ([`service_recorded`]), that service may still be running from a first start whose helper
+/// died, or from a reboot (#901): recovery must never move keys under a
+/// running infraternal agent.
+///
+/// This fails closed (#901). When the unit file is the one this install
+/// created, the service is stopped through `systemctl` first, exactly as the rollback would.
+/// Whether or not it was stopped, the service manager must then report the service inactive
+/// with no main process; a service can outlive its unit file, so a missing, replaced or
+/// unreadable unit proves nothing by itself. Anything else, including an answer that cannot
+/// be read, is an error.
+///
+/// # Errors
+/// The journal is locked by another run or cannot be read, the stop failed, or the service
+/// cannot be shown to be stopped. The caller then keeps the settle marker and changes
+/// nothing.
+pub(super) fn hold_for_recovery(
+    root: &Path,
+    owner: u32,
+    systemctl: &Path,
+) -> io::Result<(RecoveryHold, crate::up_link_helper::InstallState)> {
+    let (journal, recovery) = journal::Journal::open(root, owner)?;
+    let state = state_of(&recovery);
+    if state == crate::up_link_helper::InstallState::Unfinished
+        && service_recorded(root, &recovery.created)
+    {
+        stop_agent_service(root, systemctl, &recovery.created).map_err(|error| {
+            io::Error::other(format!("An earlier install of this device: {error}"))
+        })?;
+    }
+    Ok((
+        RecoveryHold {
+            _journal: journal,
+            recovery,
+        },
+        state,
+    ))
+}
+
+/// Whether an install's records hold the infraternal agent's unit or its enablement link,
+/// that is, whether the service may have been started (#901). The records, not
+/// the `Registered` record, decide this: a journal an older build wrote may lack
+/// `Registered` while its unit is published and enabled, and a reboot then starts the
+/// service. Each path is recorded before it is published, so a recorded path that was never
+/// published only costs a check that finds the service stopped.
+fn service_recorded(root: &Path, created: &[Created]) -> bool {
+    let unit = root.join("etc/systemd/system").join(SERVICE_NAME);
+    let enabled = root
+        .join("etc/systemd/system/multi-user.target.wants")
+        .join(SERVICE_NAME);
+    created
+        .iter()
+        .any(|entry| entry.path == unit || entry.path == enabled)
+}
+
+/// Stop the infraternal agent service a registered install may have started, and prove it
+/// stopped, before any key moves (#901). Shared by a join
+/// settle's recovery ([`hold_for_recovery`]) and a failed activation ([`Install::quiesce`]).
+///
+/// The service is stopped only when the unit file is the one `created` records, so a unit
+/// someone else wrote is never touched. Either way the service manager must then report it
+/// `inactive` or `failed` with no main process ([`service_stopped`]): a service can outlive
+/// its unit file, so the file alone proves nothing.
+///
+/// # Errors
+/// The stop failed, or the service cannot be shown to be stopped. The text says how to stop
+/// it by hand.
+fn stop_agent_service(root: &Path, systemctl: &Path, created: &[Created]) -> io::Result<()> {
+    let unit = root.join("etc/systemd/system/infraternal-agent.service");
+    let own_unit = created.iter().any(|entry| {
+        entry.path == unit
+            && existing(&unit)
+                .ok()
+                .flatten()
+                .is_some_and(|metadata| entry.identity == (metadata.dev(), metadata.ino()))
+    });
+    if own_unit {
+        run_systemctl(systemctl, &["stop", SERVICE_NAME], None)?;
+    }
+    if service_stopped(systemctl)? {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "{SERVICE_NAME} is still running. Stop it with sudo systemctl stop {SERVICE_NAME}, then run infraternal up again."
+        )))
+    }
+}
+
+/// The error [`Install::quiesce`] gives when the infraternal agent service could not be shown
+/// stopped after a failed activation. The installer then keeps everything, its journal
+/// included, and `up_link_helper::activate_settled` leaves the identity and the settle
+/// marker where they are, so the next `up` recovers once the service is stopped.
+#[derive(Debug)]
+pub(super) struct ServiceStillRunning(pub(super) io::Error);
+
+impl std::fmt::Display for ServiceStillRunning {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the failed start left this device's service in place: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ServiceStillRunning {}
+
+/// Whether `error` is [`Install::quiesce`]'s [`ServiceStillRunning`].
+pub(super) fn service_still_running(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.downcast_ref::<ServiceStillRunning>().is_some())
+}
+
+/// Write a stand-in service manager to `path` for tests: `show` answers `shown` (for example
+/// `ActiveState=inactive\nMainPID=0\n`, the stopped proof), every other call succeeds
+/// silently. Shared by the `up` entry tests and the G2 `server init` tests (#901).
+#[cfg(test)]
+pub(crate) fn service_manager_stub(path: &Path, shown: &str) {
+    let answer = path.with_extension("shown");
+    fs::write(&answer, shown).expect("stub answer");
+    crate::test_executable::write(
+        path,
+        format!(
+            "#!/bin/sh\n[ \"$1\" != show ] || cat '{}'\nexit 0\n",
+            answer.display()
+        ),
+        0o700,
+    );
+}
+
+/// Whether the service manager reports the infraternal agent service as stopped: its state
+/// is `inactive` or `failed` and it has no main process. Every other state, `deactivating`
+/// included, counts as running. Only the two properties asked for are read; a missing one
+/// or one that appears twice is an error, so an unexpected answer never reads as stopped.
+///
+/// # Errors
+/// The service manager cannot be run, fails, or answers in an unexpected shape.
+fn service_stopped(systemctl: &Path) -> io::Result<bool> {
+    let unclear = || io::Error::other(format!("couldn't tell whether {SERVICE_NAME} is stopped"));
+    let output = std::process::Command::new(systemctl)
+        .args([
+            "show",
+            "--property=ActiveState",
+            "--property=MainPID",
+            SERVICE_NAME,
+        ])
+        .env_clear()
+        .env("PATH", super::HELPER_PATH)
+        .env("LC_ALL", "C")
+        .output()?;
+    if !output.status.success() {
+        return Err(unclear());
+    }
+    let text = std::str::from_utf8(&output.stdout).map_err(|_| unclear())?;
+    let (mut state, mut main) = (None, None);
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        let slot = match line.split_once('=') {
+            Some(("ActiveState", value)) => (&mut state, value),
+            Some(("MainPID", value)) => (&mut main, value),
+            _ => return Err(unclear()),
+        };
+        if slot.0.replace(slot.1).is_some() {
+            return Err(unclear());
+        }
+    }
+    let (Some(state), Some(main)) = (state, main) else {
+        return Err(unclear());
+    };
+    let main = main.parse::<u32>().map_err(|_| unclear())?;
+    Ok(matches!(state, "inactive" | "failed") && main == 0)
+}
+
+/// Leave a finished, committed install under the private `root`: its service answered
+/// active and the journal holds the commit. With `origin`, the agent's folder holds an
+/// enrollment to that server (only what `remote::local_enrolled_origin` reads; the
+/// certificate fields are placeholders). Tests add the leftover settle marker themselves.
+#[cfg(test)]
+pub(super) fn committed_install(root: &Path, origin: Option<&str>) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    committed_install_only(root);
+    let Some(origin) = origin else {
+        return;
+    };
+    let identity = serde_json::json!({
+        "host_id": uuid::Uuid::new_v4(),
+        "execution_uid": nix::unistd::geteuid().as_raw(),
+        "server_name": url::Url::parse(origin).expect("fixture origin").host_str().expect("host"),
+        "public_origin": origin,
+        "ca_der": "",
+        "certificate_der": "",
+        "key_der": "",
+    });
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join("var/lib/infraternal/agent/identity.json"))
+        .expect("fixture enrollment");
+    file.write_all(identity.to_string().as_bytes())
+        .expect("fixture enrollment written");
+}
+
+/// [`committed_install`] without an enrollment.
+#[cfg(test)]
+fn committed_install_only(root: &Path) {
+    let manager = root.join("systemctl-active");
+    crate::test_executable::write(
+        &manager,
+        "#!/bin/sh\n[ \"$1\" != is-active ] || echo active\n",
+        0o700,
+    );
+    let source = root.join("test-binary");
+    fs::write(&source, b"fixture executable").expect("fixture source");
+    let owner = nix::unistd::geteuid().as_raw();
+    let mut install = Install::begin(root, owner, &manager).expect("fixture install");
+    let image = install
+        .stage_image(&source)
+        .expect("staged fixture")
+        .copy()
+        .expect("copied fixture");
+    install
+        .activate_copied_in(image, None)
+        .expect("the service answers active");
+}
+
 /// Leave the install under the private `root` as an abrupt stop before its commit does.
 #[cfg(test)]
 pub(super) fn cut_off_before_commit(root: &Path) {
@@ -97,6 +526,19 @@ pub(super) fn cut_off_before_commit(root: &Path) {
     // No rollback and no commit; only the journal lock goes away.
     install.committed = true;
 }
+
+/// The install's shared data folder under the root.
+const BASE_DATA: &str = "var/lib/infraternal";
+
+/// The preflight's refusal of an `infraternal-agent.service` unit in /etc that `up` did not
+/// write (`set_aside::agent_unit_proof`), when only a later check finds it:
+/// [`manual::manual_steps`] names such a unit first, with its commands (D545).
+pub(super) const UNKNOWN_AGENT_UNIT: &str = "This device has an infraternal-agent.service file that infraternal up didn't write, so up won't move it. The file is named above. Run infraternal up again to see the commands that move it aside.";
+
+/// The preflight's refusal of an /etc agent unit `up` wrote that no install journal records.
+/// [`manual::manual_steps`] names every such install first, with its commands (D545); this
+/// is the text for one only a later check finds.
+pub(super) const UNRECORDED_INSTALL: &str = "An infraternal agent install that infraternal up has no record of is already on this device, so up stops here and changes nothing. Run infraternal up again to see the commands that move it aside, keeping its keys and any Secrets.";
 
 /// Check every installation destination and its ancestry before the first write.
 /// Existing shared bases must already be 0711: this command never repairs their modes.
@@ -133,17 +575,22 @@ fn check_preflight(
     recovery: &journal::Snapshot,
 ) -> io::Result<()> {
     if recovery.committed {
-        return Err(refused(
-            "This host already has a finished infraternal up install. To join again, run infraternal uninstall --system, then run infraternal up. Nothing was changed.",
-        ));
+        // The way out runs a fresh copy by its path: the uninstall removes the `infraternal`
+        // on `PATH`, so "uninstall, then up" could not be followed (#801 L1).
+        return Err(refused(super::installed_preflight_steps()));
     }
     validate_recovery(root, recovery)?;
+    // An install `up` didn't make stops everything here, with the exact commands that move
+    // it aside (D545), before any check that would refuse a part of it with a vaguer text.
+    if let Some(text) = manual::manual_steps(root, owner, recovery, manual::Rerun::Same)? {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, text));
+    }
     // The early user check cannot read other users' executable descriptors. Only
     // the privileged repeat can authorize writes, and it inspects the whole host.
     if root == Path::new("/") && nix::unistd::geteuid().is_root() {
         inspect::running_install(recovery)?;
     }
-    inspect::installed_services(root, systemctl, recovery)?;
+    inspect::installed_services(root, owner, systemctl, recovery)?;
     let base = root.join("var/lib/infraternal");
     if let Some(metadata) = remaining(&base, recovery)? {
         check_directory(&metadata, owner)?;
@@ -154,23 +601,12 @@ fn check_preflight(
         }
     }
 
-    for relative in [
-        "var/lib/infraternal/bin",
-        "var/lib/infraternal/agent",
-        "etc/systemd/system/infraternal-agent.service",
-        "etc/systemd/system/multi-user.target.wants/infraternal-agent.service",
-    ] {
-        if remaining(&root.join(relative), recovery)?.is_some() {
-            return Err(refused(
-                "An infraternal agent installation already exists. Manage the existing service; inspect an obsolete installation before removing it and retrying infraternal up.",
-            ));
-        }
+    if legacy_sessions(root, owner)? {
+        return Err(refused(LEGACY_SHELL));
     }
     let link = root.join(PATH_BINARY.trim_start_matches('/'));
     if let Some(metadata) = remaining(&link, recovery)?
-        && (!metadata.file_type().is_symlink()
-            || metadata.uid() != owner
-            || fs::read_link(&link)? != Path::new(SERVICE_BINARY))
+        && !known_path_link(root, &link, &metadata, owner)?
     {
         return Err(refused(
             "A different /usr/local/bin/infraternal already exists. Keep using it or move it aside yourself before retrying infraternal up.",
@@ -194,11 +630,202 @@ fn check_preflight(
     Ok(())
 }
 
-/// Allow a shared base with protected server state and its separate firewall policy.
+/// Whether `link`, the command on the PATH under `root` (`metadata` from lstat, never
+/// followed), is one `up` keeps as it is: a symlink the installing owner (root) owns whose
+/// target is exactly [`SERVICE_BINARY`] (`up`'s own link, as before) or
+/// [`RELEASE_CLI_IMAGE`] (the one a system server install publishes, orch + JU5 on r13d),
+/// that target then proven by [`release_image_trusted`]. Anything else, a file, another
+/// owner, another or relative target, or a server image that can't be proven, is an install
+/// `up` didn't make (`manual`, D545). The one rule the preflight, the printed commands and the
+/// install all use.
+///
+/// # Errors
+/// The link can't be read.
+pub(super) fn known_path_link(
+    root: &Path,
+    link: &Path,
+    metadata: &fs::Metadata,
+    owner: u32,
+) -> io::Result<bool> {
+    if !metadata.file_type().is_symlink() || metadata.uid() != owner {
+        return Ok(false);
+    }
+    let target = fs::read_link(link)?;
+    // up's own link keeps its #338 rule, link facts only (orch on r13e): SERVICE_BINARY lives
+    // in the root-made tree up's own install creates and proves, so proving it again here
+    // could only turn a leftover own link into a printed move of up's own file. The server's
+    // image is in a tree up didn't make, so it is proven before its link is kept.
+    Ok(target == Path::new(SERVICE_BINARY)
+        || (target == Path::new(super::RELEASE_CLI_IMAGE) && release_image_trusted(root, owner)))
+}
+
+/// Whether [`RELEASE_CLI_IMAGE`] under `root` is a regular file only `owner` (root) can
+/// change, reached from `root` one held folder at a time without following a link, each
+/// folder `owner`'s and not writable by group or others (`pinned::walk`, orch on r13d). Any
+/// failure on the way is `false`: the link is then treated as foreign.
+fn release_image_trusted(root: &Path, owner: u32) -> bool {
+    let relative = Path::new(super::RELEASE_CLI_IMAGE.trim_start_matches('/'));
+    let (Some(folders), Some(name)) = (
+        relative.parent().and_then(Path::to_str),
+        relative.file_name().and_then(std::ffi::OsStr::to_str),
+    ) else {
+        return false;
+    };
+    let Ok(top) = super::pinned::open_root(root, owner) else {
+        return false;
+    };
+    let Ok(Some(folder)) = super::pinned::walk(&top, folders, owner) else {
+        return false;
+    };
+    let Ok(Some(image)) = super::pinned::stat_at(&folder, name) else {
+        return false;
+    };
+    super::pinned::is(&image, nix::libc::S_IFREG)
+        && image.st_uid == owner
+        && image.st_mode & 0o022 == 0
+}
+
+/// For `up`'s tests: place a server's published CLI image at [`RELEASE_CLI_IMAGE`] under the
+/// scratch `root`, with `root` and every folder on the way not writable by group or others,
+/// as [`release_image_trusted`] requires.
+#[cfg(test)]
+pub(super) fn place_release_image(root: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let image = root.join(super::RELEASE_CLI_IMAGE.trim_start_matches('/'));
+    fs::create_dir_all(image.parent().unwrap()).unwrap();
+    let mut folder = image.parent().unwrap().to_path_buf();
+    while folder.starts_with(root) {
+        let mode = fs::metadata(&folder).unwrap().permissions().mode() & 0o7777 & !0o022;
+        fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+        if !folder.pop() {
+            break;
+        }
+    }
+    fs::write(&image, b"server cli").unwrap();
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// What `up` says while an earlier install's shell still holds a socket in the runtime the
+/// agent is about to own.
+const LEGACY_SHELL: &str = "A shell from an earlier infraternal install is still running on this device; its socket is in /run/infraternal/sessions. End it first (see the release notes), then run this command again.";
+
+/// Whether `/run/infraternal/sessions` under `root` holds any entry.
+///
+/// A server from before #892 ran with `KillMode=process`, so stopping it leaves its shells, and
+/// their sockets, alive in the runtime this install's agent takes over
+/// (docs/design/server-own-device.md §4.2, §5.2 step 4). Any entry refuses; `up` never ends
+/// someone else's shell. The ordinary-user pass may be unable to list the folder; the
+/// privileged pass always can, and decides.
+fn legacy_sessions(root: &Path, owner: u32) -> io::Result<bool> {
+    match fs::read_dir(root.join("run/infraternal/sessions")) {
+        Ok(mut entries) => Ok(entries.next().transpose()?.is_some()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied
+                && nix::unistd::geteuid().as_raw() != owner =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The accounts that may own entries in the shared base: root, and the system server's account
+/// when it exists.
+#[derive(Clone, Copy, Debug)]
+struct BaseOwners {
+    /// The installing owner, root in production.
+    root: u32,
+    /// The `infraternal-server` account's `(uid, gid)`, or `None` when it does not exist.
+    server: Option<(u32, u32)>,
+}
+
+impl BaseOwners {
+    /// Look the server account up; it is never created here. A failed lookup counts as no
+    /// account, which refuses any entry that needs it.
+    fn lookup(root: u32) -> Self {
+        let server =
+            nix::unistd::User::from_name(infraternal_plugin_api::system_account::SERVER_ACCOUNT)
+                .ok()
+                .flatten()
+                .map(|user| (user.uid.as_raw(), user.gid.as_raw()));
+        Self { root, server }
+    }
+}
+
+/// What kind of filesystem entry a base entry is, read without following links.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryKind {
+    /// A real directory.
+    Directory,
+    /// A regular file.
+    File,
+    /// Anything else, a symlink included.
+    Other,
+}
+
+/// Whether one entry of `/var/lib/infraternal` may sit beside the agent's install.
+///
+/// The list is exactly what a system server and a pending join leave there
+/// (docs/operations/deploy.md "Folders and modes", docs/design/server-own-device.md §4.2),
+/// each with its one mode, compared exactly (the permission and special bits, not the kind):
+/// - `server/`: the server's data, a directory owned by root or the server account, 0700;
+/// - `releases/`: root's release folder, a root directory, 0755;
+/// - `tls/`: root's copies of the HTTPS files, a root directory in the server's group, 0750;
+/// - `host-firewall-server.json`: the server's firewall policy, a root file, 0600;
+/// - `join/`: a pending join link's key (`up_link_helper.rs`), a root directory, 0700. The
+///   installer moves its identity in; it never fixes one.
+///
+/// `same_device` says the entry is on the base's own filesystem. An entry mounted from
+/// another one is refused whatever its name: what the base holds is then decided by another
+/// filesystem's owner and modes, which this check never sees (#901).
+///
+/// Anything else, and any other owner, group or mode, refuses the install. Exact modes
+/// rather than "no write for others": a mode the server's install never makes (`server/`
+/// 0500, `releases/` 0700) means something else made or changed the entry.
+fn base_entry_allowed(
+    name: &[u8],
+    kind: EntryKind,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    same_device: bool,
+    owners: BaseOwners,
+) -> bool {
+    if !same_device {
+        return false;
+    }
+    let mode = mode & 0o7777;
+    let root = uid == owners.root;
+    match (name, kind) {
+        (b"server", EntryKind::Directory) => {
+            mode == 0o700 && (root || owners.server.is_some_and(|(server, _)| uid == server))
+        }
+        (b"join", EntryKind::Directory) => mode == 0o700 && root,
+        (b"host-firewall-server.json", EntryKind::File) => mode == 0o600 && root,
+        (b"releases", EntryKind::Directory) => mode == 0o755 && root,
+        (b"tls", EntryKind::Directory) => {
+            mode == 0o750 && root && owners.server.is_some_and(|(_, group)| gid == group)
+        }
+        _ => false,
+    }
+}
+
+/// Allow a shared base that holds only a system server's entries and a pending join.
 fn shared_base(
     root: &Path,
     base: &Path,
     owner: u32,
+    recovery: &journal::Snapshot,
+) -> io::Result<bool> {
+    shared_base_with(root, base, BaseOwners::lookup(owner), recovery)
+}
+
+/// [`shared_base`] with the owners given, so tests can name a server account.
+fn shared_base_with(
+    root: &Path,
+    base: &Path,
+    owners: BaseOwners,
     recovery: &journal::Snapshot,
 ) -> io::Result<bool> {
     let entries = match fs::read_dir(base) {
@@ -207,28 +834,78 @@ fn shared_base(
         // must still enumerate it before making any changes.
         Err(error)
             if error.kind() == io::ErrorKind::PermissionDenied
-                && nix::unistd::geteuid().as_raw() != owner =>
+                && nix::unistd::geteuid().as_raw() != owners.root =>
         {
             return Ok(true);
         }
         Err(error) => return Err(error),
     };
+    // Read after the listing, so the base read is the one listed (a missing base already
+    // failed above).
+    let device = fs::symlink_metadata(base)?.dev();
     for entry in entries {
         let entry = entry?;
         if owns_recovery_path(root, recovery, &entry.path()) {
             continue;
         }
         let metadata = fs::symlink_metadata(entry.path())?;
-        let server_entry = match entry.file_name().as_encoded_bytes() {
-            b"server" => metadata.is_dir(),
-            b"host-firewall-server.json" => metadata.is_file(),
-            _ => false,
-        };
-        if !server_entry || metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
+        if !base_entry_fits(
+            entry.file_name().as_encoded_bytes(),
+            &metadata,
+            device,
+            owners,
+        ) {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// [`base_entry_allowed`] for the entry `name` of the base, as `metadata` (read without
+/// following a link) shows it, where `device` is the base's own filesystem: the facts the
+/// check takes, read from the entry itself, the same device only when `metadata` names
+/// `device` (#901).
+fn base_entry_fits(name: &[u8], metadata: &fs::Metadata, device: u64, owners: BaseOwners) -> bool {
+    let kind = if metadata.is_dir() {
+        EntryKind::Directory
+    } else if metadata.is_file() {
+        EntryKind::File
+    } else {
+        EntryKind::Other
+    };
+    base_entry_allowed(
+        name,
+        kind,
+        metadata.uid(),
+        metadata.gid(),
+        metadata.mode(),
+        metadata.dev() == device,
+        owners,
+    )
+}
+
+/// A pending join link's private `join` folder may wait beside the install; one that others
+/// may read, or a link in its place, is refused like any other stranger in the base.
+#[cfg(test)]
+#[test]
+fn preflight_accepts_a_private_pending_join_only() {
+    let fixture = crate::restart_binary::fixture::Directory::new();
+    let shared = fixture.0.join("var/lib/infraternal");
+    let join = shared.join("join");
+    fs::create_dir_all(&join).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o711)).unwrap();
+    fs::set_permissions(&join, fs::Permissions::from_mode(0o700)).unwrap();
+    let owner = nix::unistd::geteuid().as_raw();
+    preflight(&fixture.0, owner).unwrap();
+
+    fs::set_permissions(&join, fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(preflight(&fixture.0, owner).is_err());
+    fs::set_permissions(&join, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let elsewhere = fixture.0.join("elsewhere");
+    fs::rename(&join, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &join).unwrap();
+    assert!(preflight(&fixture.0, owner).is_err());
 }
 
 /// Run the ordinary installer preflight against a system base with split server state.
@@ -251,6 +928,11 @@ fn preflight_accepts_protected_server_child_but_refuses_data_alias() {
     std::os::unix::fs::symlink(&server, shared.join("agent")).unwrap();
     assert!(preflight(&fixture.0, owner).is_err());
 }
+
+/// `up` beside a system server: the shared base entries and the release helper's CLI link.
+#[cfg(test)]
+#[path = "up_install_server_tests.rs"]
+mod server_tests;
 
 /// Hide only an exact pending inode from the hypothetical post-recovery filesystem.
 fn remaining(path: &Path, recovery: &journal::Snapshot) -> io::Result<Option<fs::Metadata>> {
@@ -379,6 +1061,13 @@ fn require_owner(owner: u32) -> io::Result<()> {
 }
 
 /// Owns only new install paths until the service is confirmed active.
+#[cfg_attr(
+    any(feature = "plugin-mesh", feature = "plugin-server"),
+    expect(
+        clippy::struct_excessive_bools,
+        reason = "four independent facts of one install transaction: registered, committed, rollback held for the next run, and the firewall unit published"
+    )
+)]
 pub(super) struct Install {
     /// The namespace root, injectable for root tests without touching the host install.
     root: PathBuf,
@@ -396,6 +1085,12 @@ pub(super) struct Install {
     registered: bool,
     /// Successful activation transfers ownership to the installed service.
     committed: bool,
+    /// The rollback is left to the next `up`: it changes nothing more and keeps the journal.
+    /// Set after a failed activation whose service could not be shown stopped
+    /// ([`Install::quiesce`]), so no file moves under a running service, and after a rollback
+    /// whose service manager reload failed, so the `Drop` that follows doesn't try again and
+    /// restart units or clear the journal after `up` said it started nothing (#801 L1).
+    held: bool,
     /// A scoped signal listener requests rollback even during synchronous activation.
     interrupted: Option<Arc<AtomicBool>>,
     /// The agent's host policy is held until its protected file is published with the unit.
@@ -446,6 +1141,7 @@ impl Install {
             systemctl: systemctl.to_owned(),
             registered: recovery.registered,
             committed: false,
+            held: false,
             interrupted: None,
             #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
             host_firewall_policy: None,
@@ -567,6 +1263,9 @@ impl Install {
                 "The host firewall unit does not match the supported nftables file loader. Inspect it before allowing infraternal up to take it over.",
             ));
         }
+        // A rollback puts this unit back and restarts it as root, so what the manager runs
+        // for it must be this file alone before anything is replaced.
+        self.prove_hand_firewall()?;
 
         let (staging, mut output) = self.staging(destination)?;
         output.write_all(unit)?;
@@ -612,6 +1311,39 @@ impl Install {
                 .ok_or_else(|| io::Error::other("missing host firewall unit parent"))?,
         )?
         .sync_all()
+    }
+
+    /// The `busctl` that proves what the service manager would run: the one beside the
+    /// trusted `systemctl` on the real root, a test's stand-in ([`TEST_BUSCTL`]), else none
+    /// (a scratch root has no manager to ask).
+    ///
+    /// # Errors
+    /// On the real root, no `busctl` only root can change ([`effective_unit::busctl_beside`]).
+    fn busctl(&self) -> io::Result<Option<PathBuf>> {
+        #[cfg(test)]
+        if let Some(busctl) = TEST_BUSCTL.with_borrow(Clone::clone) {
+            return Ok(Some(busctl));
+        }
+        if self.root == Path::new("/") {
+            effective_unit::busctl_beside(&self.systemctl).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Prove that the service manager would run the hand-written firewall loader unit at
+    /// `/etc/systemd/system/infraternal-firewall.service` as it is, and nothing more
+    /// ([`effective_unit::Unit::HandFirewall`]): no drop-in of its own, wherever the manager
+    /// finds one, and no setting that changes what runs or as whom. Checked before `up` takes
+    /// that unit over and again before a rollback restarts it.
+    ///
+    /// # Errors
+    /// The disagreement, in words that name the file or setting and give no command.
+    fn prove_hand_firewall(&self) -> io::Result<()> {
+        match self.busctl()? {
+            Some(busctl) => effective_unit::verify_io(&busctl, effective_unit::Unit::HandFirewall),
+            None => Ok(()),
+        }
     }
 
     /// Observe cancellation between synchronous writes and manager operations, before commit.
@@ -873,9 +1605,44 @@ impl Install {
         self.activate_copied_in(image, proc)
     }
 
+    /// After a failed activation, before anything moves keys out of the agent's folder: stop
+    /// the infraternal agent service a registered install may have started and prove it
+    /// stopped (#901). A failure after `enable --now`, such as an interruption,
+    /// a failed active check or a journal error, can leave the service running, and the
+    /// join's undo must not reset the mesh or move the identity under it. Nothing to do when
+    /// no unit or enablement link was recorded ([`service_recorded`]) or the install committed.
+    ///
+    /// # Errors
+    /// [`ServiceStillRunning`] when the stop failed or the service cannot be shown stopped.
+    /// The installer is then held: its rollback changes nothing and keeps the journal.
+    pub(super) fn quiesce(&mut self) -> io::Result<()> {
+        if self.committed || !service_recorded(&self.root, &self.created) {
+            return Ok(());
+        }
+        stop_agent_service(&self.root, &self.systemctl, &self.created).map_err(|error| {
+            self.held = true;
+            io::Error::other(ServiceStillRunning(error))
+        })
+    }
+
+    /// Keep everything this install wrote, its journal included, for the next `up`: its
+    /// rollback then changes nothing. `up_link_helper::activate_settled` calls this when the
+    /// join's undo after a failed start refused to change anything, so the identity and its
+    /// keys are still in the agent's folder, which the rollback would remove whole, following
+    /// a mount inside it (#801 L1). The next `up` recovers the join under the journal's lock
+    /// first, and its own checks refuse the same folders until they are put right.
+    pub(super) fn hold(&mut self) {
+        self.held = true;
+    }
+
     /// Activate in the installer's process and network namespaces when a proc tree is present.
     fn activate_copied_in(&mut self, image: VerifiedImage, proc: Option<&Path>) -> io::Result<()> {
         self.check_interruption()?;
+        // Registration is durable before any unit or enablement link is published (#901):
+        // an enabled unit starts at the next boot, so power lost after it is
+        // published must leave a journal whose recovery stops the service first.
+        self.journal.register()?;
+        self.registered = true;
         #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
         if self.host_firewall_policy.is_some() {
             self.install_host_firewall()?;
@@ -891,11 +1658,9 @@ impl Install {
         if existing(&path)?.is_none() {
             self.link(Path::new(SERVICE_BINARY), &path)?;
         } else {
+            // `up`'s own link, or a server's published CLI, which stays as it is.
             let metadata = fs::symlink_metadata(&path)?;
-            if !metadata.file_type().is_symlink()
-                || metadata.uid() != self.owner
-                || fs::read_link(&path)? != Path::new(SERVICE_BINARY)
-            {
+            if !known_path_link(&self.root, &path, &metadata, self.owner)? {
                 return Err(refused(
                     "The CLI pathname changed during installation. Inspect it before retrying infraternal up.",
                 ));
@@ -919,14 +1684,26 @@ impl Install {
             &enabled,
         )?;
         self.check_interruption()?;
-        self.journal.register()?;
-        self.registered = true;
         run_systemctl(&self.systemctl, &["daemon-reload"], None)?;
         self.check_interruption()?;
         // Reload can expose a changed configuration or a unit written during enrollment.
         // Skip only the unit files that still match this transaction's journal.
         let recovery = self.journal.current_snapshot()?;
-        inspect::installed_services(&self.root, &self.systemctl, &recovery)?;
+        inspect::installed_services(&self.root, self.owner, &self.systemctl, &recovery)?;
+        self.check_interruption()?;
+        // What the manager would run must be exactly the units just published: no drop-in
+        // may change their commands, user, environment or mounts (#901). The
+        // firewall unit runs as root too, before the network is up, so it gets the same
+        // proof before it is enabled or restarted: the inspection above
+        // skips it when this transaction published it, which proves only its file.
+        if self.root == Path::new("/") {
+            let busctl = effective_unit::busctl_beside(&self.systemctl)?;
+            effective_unit::verify_io(&busctl, effective_unit::Unit::Agent { with_pre: true })?;
+            #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+            if self.host_firewall_installed {
+                effective_unit::verify_io(&busctl, effective_unit::Unit::Firewall)?;
+            }
+        }
         self.check_interruption()?;
         if let Some(proc) = proc {
             // The retained journal lock coordinates up, but a server or SSH
@@ -1103,6 +1880,11 @@ impl Install {
         if self.committed {
             return Ok(());
         }
+        if self.held {
+            return Err(io::Error::other(
+                "this rollback is left to the next infraternal up",
+            ));
+        }
         let mut failure = None;
         let unit = self
             .root
@@ -1128,8 +1910,10 @@ impl Install {
                     .is_some_and(|metadata| entry.identity == (metadata.dev(), metadata.ino()))
         });
         // Stop affects runtime state only. Disable would also delete administrator-owned
-        // unit aliases; the inode journal already owns our sole enablement link.
-        if self.registered && own_unit {
+        // unit aliases; the inode journal already owns our sole enablement link. Our own unit
+        // is stopped even without a `Registered` record: an older build published it first,
+        // and a reboot may have started it (#901).
+        if own_unit {
             run_systemctl(&self.systemctl, &["stop", SERVICE_NAME], None)?;
         }
         if self.registered && own_firewall_unit {
@@ -1175,9 +1959,30 @@ impl Install {
             }
         }
         if self.registered {
-            let _ = run_systemctl(&self.systemctl, &["daemon-reload"], None);
+            // The manager must read the files just put back before anything is restarted or
+            // the records go: a manager still holding `up`'s units would run them. So a
+            // failed reload keeps the journal and starts nothing, and the next `up` finishes
+            // this rollback from the journal (#801 L1).
+            if let Err(error) = run_systemctl(&self.systemctl, &["daemon-reload"], None) {
+                self.held = true;
+                eprintln!(
+                    "infraternal up: up put the files it had written back as they were, but the service manager didn't reload them, so up kept its records and started nothing. Run sudo systemctl daemon-reload, then run the same infraternal up command again: it finishes putting things back, then goes on."
+                );
+                return Err(io::Error::other(format!(
+                    "The service manager didn't reload after the rollback: {error}"
+                )));
+            }
         }
         if self.registered && !self.replaced.is_empty() {
+            // The restored unit runs as root: restart it only when the manager, just
+            // reloaded, would run that file alone. Otherwise the journal stays and nothing
+            // starts; the next `up` checks again before it restarts anything (D545: what to settle is named, with no command for a file `up` didn't write).
+            if let Err(error) = self.prove_hand_firewall() {
+                eprintln!(
+                    "infraternal up: {error} The firewall unit that was here before is back in place, and up didn't start it again. Once that is settled, run the same infraternal up command again: it starts that unit first, then goes on."
+                );
+                return Err(error);
+            }
             run_systemctl(&self.systemctl, &["restart", HOST_FIREWALL_SERVICE], None).map_err(
                 |error| {
                     io::Error::other(format!(
@@ -1506,6 +2311,386 @@ mod tests {
         super::preflight(&fixture.0, owner).unwrap();
     }
 
+    /// A join settle's recovery after the root helper died once the service had started
+    /// (#901): the unfinished install's own service may still be running, so it is
+    /// stopped under the journal's lock before any key moves; while the hold lasts no other
+    /// run can open the journal; and a stop that fails is an error, so the caller keeps its
+    /// marker and changes nothing.
+    #[test]
+    fn recovery_stops_a_surviving_service_under_the_journal_lock() {
+        use crate::up_link_helper::InstallState;
+        let fixture = super::j218_review::Fixture::new();
+        let owner = nix::unistd::geteuid().as_raw();
+        super::cut_off_before_commit(&fixture.0);
+        let calls = fixture.0.join("calls");
+        let answer = fixture.0.join("show-answer");
+        let manager = fixture.0.join("recovery-systemctl");
+        crate::test_executable::write(
+            &manager,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" != show ] || cat '{}'\n",
+                calls.display(),
+                answer.display()
+            ),
+            0o700,
+        );
+        let show = format!("show --property=ActiveState --property=MainPID {SERVICE_NAME}\n");
+        let stop = format!("stop {SERVICE_NAME}\n");
+        let recover = |answer_text: &str| {
+            fs::write(&answer, answer_text).unwrap();
+            let _ = fs::remove_file(&calls);
+            let result = super::hold_for_recovery(&fixture.0, owner, &manager);
+            (result, fs::read_to_string(&calls).unwrap_or_default())
+        };
+
+        // Its own unit: stopped first, then shown to be stopped, all under the lock.
+        let (result, called) = recover("ActiveState=inactive\nMainPID=0\n");
+        let (hold, state) = result.unwrap();
+        assert_eq!(state, InstallState::Unfinished);
+        assert_eq!(called, format!("{stop}{show}"));
+        assert!(
+            super::journal::Journal::open(&fixture.0, owner).is_err(),
+            "another run opened the journal during recovery"
+        );
+        drop(hold);
+        assert_eq!(
+            recover("ActiveState=failed\nMainPID=0\n").0.unwrap().1,
+            InstallState::Unfinished
+        );
+
+        // A stop that leaves it running, or an answer that cannot be read, never reads as
+        // stopped (#901).
+        for running in [
+            "ActiveState=active\nMainPID=4242\n",
+            "ActiveState=deactivating\nMainPID=0\n",
+            "ActiveState=inactive\nMainPID=4242\n",
+            "ActiveState=inactive\n",
+            "MainPID=0\n",
+            "ActiveState=inactive\nActiveState=inactive\nMainPID=0\n",
+            "ActiveState=inactive\nMainPID=none\n",
+            "ActiveState=inactive\nMainPID=0\nUser=root\n",
+            "",
+        ] {
+            let (result, called) = recover(running);
+            assert!(result.is_err(), "{running:?} read as stopped");
+            assert_eq!(called, format!("{stop}{show}"));
+        }
+
+        // A failed stop keeps everything.
+        let failing = fixture.0.join("failing-systemctl");
+        crate::test_executable::write(&failing, "#!/bin/sh\nexit 1\n", 0o700);
+        assert!(super::hold_for_recovery(&fixture.0, owner, &failing).is_err());
+
+        // A service can outlive its unit file: with the unit missing, replaced or unreadable
+        // nothing is stopped, and recovery goes on only when the service is shown stopped.
+        let unit = fixture
+            .0
+            .join("etc/systemd/system/infraternal-agent.service");
+        let units = unit.parent().unwrap().to_owned();
+        let kept = fixture.0.join("kept-units");
+        let unit_cases: [(&str, &dyn Fn()); 3] = [
+            ("missing", &|| fs::remove_file(&unit).unwrap()),
+            ("replaced", &|| {
+                let _ = fs::remove_file(&unit);
+                fs::write(&unit, b"[Service]\n").unwrap();
+            }),
+            ("unreadable", &|| {
+                fs::rename(&units, &kept).unwrap();
+                fs::write(&units, b"not a folder").unwrap();
+            }),
+        ];
+        for (case, change) in unit_cases {
+            change();
+            let (result, called) = recover("ActiveState=active\nMainPID=4242\n");
+            assert!(
+                result.is_err(),
+                "{case} unit: a running service read as stopped"
+            );
+            assert_eq!(
+                called, show,
+                "{case} unit: stopped a service it does not own"
+            );
+            let (result, called) = recover("ActiveState=inactive\nMainPID=0\n");
+            assert_eq!(
+                result.unwrap().1,
+                InstallState::Unfinished,
+                "{case} unit: a stopped service blocked recovery"
+            );
+            assert_eq!(called, show, "{case} unit");
+        }
+        fs::remove_file(&units).unwrap();
+        fs::rename(&kept, &units).unwrap();
+    }
+
+    /// The `Registered` record is durable before the service's unit or
+    /// its enablement link is recorded, so no crash leaves an enabled unit in a journal that
+    /// does not say the service may run.
+    #[test]
+    fn registration_is_journalled_before_the_unit_is_published() {
+        let fixture = super::j218_review::Fixture::new();
+        super::cut_off_before_commit(&fixture.0);
+        let records = fs::read_to_string(fixture.0.join(journal::NAME)).unwrap();
+        let position = |needle: &str| {
+            records
+                .lines()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("no {needle} record in {records}"))
+        };
+        let registered = position("\"Registered\"");
+        for published in [
+            "etc/systemd/system/infraternal-agent.service",
+            "multi-user.target.wants/infraternal-agent.service",
+        ] {
+            assert!(
+                registered < position(published),
+                "{published} was recorded before the registration: {records}"
+            );
+        }
+    }
+
+    /// The crash boundary as an older build left it: the unit and its
+    /// enablement link are published and recorded, the `Registered` record is missing, and a
+    /// reboot started the service. Recovery still stops it and asks whether it stopped
+    /// before anything else; while it runs, recovery fails and the unit stays.
+    #[test]
+    fn an_unregistered_journal_with_an_enabled_unit_stops_the_service_first() {
+        use crate::up_link_helper::InstallState;
+        let fixture = super::j218_review::Fixture::new();
+        let owner = nix::unistd::geteuid().as_raw();
+        super::cut_off_before_commit(&fixture.0);
+        let path = fixture.0.join(journal::NAME);
+        let records = fs::read_to_string(&path).unwrap();
+        let unregistered: String = records
+            .lines()
+            .filter(|line| *line != "\"Registered\"")
+            .flat_map(|line| [line, "\n"])
+            .collect();
+        assert_ne!(unregistered, records, "the fixture registered nothing");
+        fs::write(&path, unregistered).unwrap();
+        let recovery = journal::inspect(&fixture.0, owner).unwrap();
+        assert!(!recovery.registered && !recovery.committed);
+
+        let calls = fixture.0.join("calls");
+        let answer = fixture.0.join("show-answer");
+        let manager = fixture.0.join("recovery-systemctl");
+        crate::test_executable::write(
+            &manager,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" != show ] || cat '{}'\n",
+                calls.display(),
+                answer.display()
+            ),
+            0o700,
+        );
+        let unit = fixture
+            .0
+            .join("etc/systemd/system/infraternal-agent.service");
+        fs::write(&answer, "ActiveState=active\nMainPID=4242\n").unwrap();
+        assert!(super::hold_for_recovery(&fixture.0, owner, &manager).is_err());
+        assert_eq!(
+            fs::read_to_string(&calls).unwrap(),
+            format!(
+                "stop {SERVICE_NAME}\nshow --property=ActiveState --property=MainPID {SERVICE_NAME}\n"
+            )
+        );
+        assert!(
+            unit.exists(),
+            "recovery changed the install under a running service"
+        );
+        fs::write(&answer, "ActiveState=inactive\nMainPID=0\n").unwrap();
+        let (_hold, state) = super::hold_for_recovery(&fixture.0, owner, &manager).unwrap();
+        assert_eq!(state, InstallState::Unfinished);
+    }
+
+    /// A start that failed after `enable --now` (#901): `quiesce` stops the
+    /// service and asks whether it stopped. Shown stopped, the rollback runs as before. Not
+    /// shown stopped, the installer is held: its rollback changes nothing, so the files and
+    /// the journal stay for the next run's recovery.
+    #[test]
+    fn a_failed_start_is_rolled_back_only_once_the_service_is_shown_stopped() {
+        use crate::up_link_helper::InstallState;
+        let owner = nix::unistd::geteuid().as_raw();
+        for (answer, held) in [
+            ("ActiveState=inactive\nMainPID=0\n", false),
+            ("ActiveState=active\nMainPID=4242\n", true),
+            ("", true),
+        ] {
+            let fixture = super::j218_review::Fixture::new();
+            let calls = fixture.0.join("calls");
+            let shown = fixture.0.join("show-answer");
+            fs::write(&shown, answer).unwrap();
+            let manager = fixture.0.join("systemctl");
+            crate::test_executable::write(
+                &manager,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n is-active) echo inactive ;;\n show) [ \"$2\" = --property=ActiveState ] && cat '{}' ;;\nesac\nexit 0\n",
+                    calls.display(),
+                    shown.display()
+                ),
+                0o700,
+            );
+            let source = fixture.0.join("test-binary");
+            fs::write(&source, b"fixture executable").unwrap();
+            let mut install = Install::begin(&fixture.0, owner, &manager).unwrap();
+            let image = install
+                .stage_image(&source)
+                .expect("staged fixture")
+                .copy()
+                .expect("copied fixture");
+            install
+                .activate_copied_in(image, None)
+                .expect_err("the service never answers active");
+            let quiesced = install.quiesce();
+            assert_eq!(quiesced.is_err(), held, "{answer:?}");
+            if let Err(error) = &quiesced {
+                assert!(super::service_still_running(error));
+            }
+            let called = fs::read_to_string(&calls).unwrap();
+            assert!(
+                called.contains(&format!(
+                    "stop {SERVICE_NAME}\nshow --property=ActiveState --property=MainPID {SERVICE_NAME}\n"
+                )),
+                "{called}"
+            );
+            drop(install);
+            let unit = fixture
+                .0
+                .join("etc/systemd/system/infraternal-agent.service");
+            assert_eq!(unit.exists(), held, "{answer:?}");
+            assert_eq!(
+                super::install_state(&fixture.0, owner).unwrap(),
+                if held {
+                    InstallState::Unfinished
+                } else {
+                    InstallState::Absent
+                },
+                "{answer:?}"
+            );
+        }
+    }
+
+    /// A failed first start whose join undo refuses or fails (#801 L1), all the way through
+    /// the installer's drop, in four ways: the identity moved into the agent's folder holds a
+    /// folder that reads as on another device (the join's test seam), its mesh key is
+    /// replaced by a link to a copy outside when the start fails, a folder stands where the
+    /// mesh crate keeps a plain file (its public file), or the mesh key's mode is not private
+    /// (#1027: no check before the undo looks at it, and the mesh crate's reset refuses it as
+    /// a plain error, with the identity still in the agent's folder). The undo changes
+    /// nothing, `activate_settled` holds the installer, and its drop changes nothing: what
+    /// the "mounted" folder holds, the link and its copy, the folder or the mode and the mesh
+    /// key, the installation ID, the settle marker and the install's records all stay for
+    /// the next `up`.
+    #[cfg(feature = "plugin-mesh")]
+    #[test]
+    fn a_refused_join_undo_holds_the_rollback_and_keeps_the_keys() {
+        use crate::up_link_helper::{InstallState, tests as link};
+        for case in ["mounted", "linked", "mesh folder", "mesh key mode"] {
+            let owner = nix::unistd::geteuid().as_raw();
+            let fixture = super::j218_review::Fixture::new();
+            let manager = fixture.0.join("systemctl");
+            crate::test_executable::write(
+                &manager,
+                "#!/bin/sh\ncase \"$1\" in\n is-active) echo inactive ;;\n show) [ \"$2\" = --property=ActiveState ] && printf 'ActiveState=inactive\\nMainPID=0\\n' ;;\nesac\nexit 0\n",
+                0o700,
+            );
+            let source = fixture.0.join("test-binary");
+            fs::write(&source, b"fixture executable").unwrap();
+            let join = fixture.0.join("join");
+            let settle = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(link::settle_for_install(&join));
+            let mut install = Install::begin(&fixture.0, owner, &manager).unwrap();
+            let agent = fixture.0.join("var/lib/infraternal/agent");
+            let mut image = Some(
+                install
+                    .stage_image(&source)
+                    .expect("staged fixture")
+                    .copy()
+                    .expect("copied fixture"),
+            );
+            let identity = agent.join("node-identity");
+            let mounted = identity.join("roster").join("mounted");
+            let key = identity.join("mesh").join("mesh-private-key");
+            let public = identity.join("mesh").join("mesh-public.json");
+            let copy = fixture.0.join("copy-of-the-mesh-key");
+            let result = crate::up_link_helper::activate_settled(
+                Some(&settle),
+                &agent,
+                &mut install,
+                |install| {
+                    match case {
+                        "linked" => {
+                            fs::rename(&key, &copy).unwrap();
+                            std::os::unix::fs::symlink(&copy, &key).unwrap();
+                        }
+                        "mesh folder" => {
+                            if fs::symlink_metadata(&public).is_ok() {
+                                fs::remove_file(&public).unwrap();
+                            }
+                            fs::create_dir(&public).unwrap();
+                        }
+                        "mesh key mode" => {
+                            use std::os::unix::fs::PermissionsExt as _;
+                            fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+                        }
+                        _ => {
+                            fs::create_dir(&mounted).unwrap();
+                            fs::write(mounted.join("notes"), b"theirs").unwrap();
+                            link::mark_mounted(&mounted);
+                        }
+                    }
+                    install.activate_copied_in(image.take().unwrap(), None)
+                },
+                Install::quiesce,
+                Install::hold,
+            );
+            let error = result.unwrap_err();
+            assert!(
+                crate::up_link_helper::kept_for_next_up(&error),
+                "{case}: {error}"
+            );
+            drop(install);
+            link::clear_mounted();
+            match case {
+                "linked" => {
+                    assert!(fs::symlink_metadata(&key).unwrap().is_symlink());
+                    assert_eq!(fs::read(&copy).unwrap().len(), 32);
+                }
+                "mesh folder" => {
+                    assert_eq!(
+                        error.to_string(),
+                        "mesh-public.json is a link or not a plain file where up expects one of this device's own files, so up changed nothing in it; report this before you run infraternal up again"
+                    );
+                    assert!(public.is_dir());
+                    assert_eq!(fs::read(&key).unwrap().len(), 32);
+                }
+                "mesh key mode" => {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let mode = fs::symlink_metadata(&key).unwrap().permissions().mode();
+                    assert_eq!(mode & 0o777, 0o644);
+                    assert_eq!(fs::read(&key).unwrap().len(), 32);
+                }
+                _ => {
+                    assert_eq!(fs::read(mounted.join("notes")).unwrap(), b"theirs");
+                    assert!(key.is_file());
+                }
+            }
+            assert_eq!(
+                infraternal_agent::node_identity::stored_installation(&agent).unwrap(),
+                Some(settle.installation()),
+                "{case}"
+            );
+            assert!(link::still_marked(&join), "{case}");
+            assert_eq!(
+                super::install_state(&fixture.0, owner).unwrap(),
+                InstallState::Unfinished,
+                "{case}"
+            );
+        }
+    }
+
     /// #713: a service that does not start is reported with the unit's result and log, not
     /// with a bare refusal, and the unfinished install is removed.
     #[cfg(feature = "plugin-mesh")]
@@ -1603,6 +2788,217 @@ mod tests {
         drop(install);
         assert_eq!(fs::read(&unit_path).unwrap(), hand_unit);
         assert!(!policy_path.exists());
+    }
+
+    /// A hand-written firewall loader unit as `known_hand_firewall_unit` accepts it.
+    #[cfg(feature = "plugin-mesh")]
+    const HAND_UNIT: &[u8] =
+        b"[Service]\nExecStart=/nix/store/test-nftables/bin/nft -f /etc/nftables/infraternal-host.nft\n";
+
+    /// Stand-ins for the service manager in `tools`: a `systemctl` that records its
+    /// arguments in `tools/calls` and does only `stop`, `daemon-reload` and `restart`, and a
+    /// `busctl` that answers as systemd 257 would for [`HAND_UNIT`] with the drop-ins written
+    /// in `tools/drop-ins` (a `busctl` `as` value). Starts with none.
+    #[cfg(feature = "plugin-mesh")]
+    fn manager_stand_ins(tools: &Path) -> (PathBuf, PathBuf) {
+        fs::create_dir_all(tools).unwrap();
+        let systemctl = tools.join("systemctl");
+        crate::test_executable::write(
+            &systemctl,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$1\" in stop|daemon-reload|restart) exit 0 ;; esac\nexit 1\n",
+                tools.join("calls").display()
+            ),
+            0o700,
+        );
+        fs::write(tools.join("drop-ins"), "as 0\n").unwrap();
+        let busctl = tools.join("busctl");
+        crate::test_executable::write(
+            &busctl,
+            format!(
+                r#"#!/bin/sh
+shift 5
+for name in "$@"; do
+  case "$name" in
+    Version) echo 's "257"' ;;
+    ExecStart) echo 'a(sasbttttuii) 1 "/nix/store/test-nftables/bin/nft" 3 "/nix/store/test-nftables/bin/nft" "-f" "/etc/nftables/infraternal-host.nft" false 0 0 0 0 0 0 0' ;;
+    Exec*) echo 'a(sasbttttuii) 0' ;;
+    FragmentPath) echo 's "/etc/systemd/system/infraternal-firewall.service"' ;;
+    DropInPaths) cat '{}' ;;
+    User|Group|RootDirectory|RootImage|WorkingDirectory|PAMName|UserNamespacePath|NetworkNamespacePath|RootMStack) echo 's ""' ;;
+    DynamicUser) echo 'b false' ;;
+    SELinuxContext|AppArmorProfile|SmackProcessLabel) echo '(bs) false ""' ;;
+    *) echo 'as 0' ;;
+  esac
+done
+"#,
+                tools.join("drop-ins").display()
+            ),
+            0o700,
+        );
+        (systemctl, busctl)
+    }
+
+    /// A drop-in of the firewall unit's own in a folder `up` never lists.
+    #[cfg(feature = "plugin-mesh")]
+    const OTHER_DROP_IN: &str =
+        "/usr/local/lib/systemd/system/infraternal-firewall.service.d/10-x.conf";
+
+    /// A hand-written firewall unit that a drop-in of its own changes, in a
+    /// folder `up` never lists, is never taken over: the proof runs before anything is
+    /// replaced, names the drop-in, and the unit stays as it was.
+    #[cfg(feature = "plugin-mesh")]
+    #[test]
+    fn a_hand_firewall_unit_a_drop_in_changes_is_never_taken_over() {
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        let owner = nix::unistd::geteuid().as_raw();
+        let unit_path = fixture
+            .0
+            .join("etc/systemd/system/infraternal-firewall.service");
+        fs::create_dir_all(unit_path.parent().unwrap()).unwrap();
+        fs::write(&unit_path, HAND_UNIT).unwrap();
+        let tools = fixture.0.join("tools");
+        let (systemctl, busctl) = manager_stand_ins(&tools);
+        fs::write(
+            tools.join("drop-ins"),
+            format!("as 1 \"{OTHER_DROP_IN}\"\n"),
+        )
+        .unwrap();
+        TEST_BUSCTL.set(Some(busctl));
+        let policy = Policy {
+            admin_rules: vec!["wt0,10.69.69.0/24,tcp,22".parse().expect("valid SSH rule")],
+            ..Policy::default()
+        };
+        let mut install = Install::begin(&fixture.0, owner, &systemctl)
+            .unwrap()
+            .with_host_firewall_policy(policy)
+            .unwrap();
+        let refused = install.install_host_firewall().unwrap_err().to_string();
+        assert!(refused.contains(OTHER_DROP_IN), "{refused}");
+        assert_eq!(fs::read(&unit_path).unwrap(), HAND_UNIT);
+        assert!(install.replaced.is_empty());
+        drop(install);
+        TEST_BUSCTL.set(None);
+        assert_eq!(fs::read(&unit_path).unwrap(), HAND_UNIT);
+    }
+
+    /// A rollback that put the hand-written firewall unit back restarts it
+    /// only when the manager, reloaded, would run that file alone. A drop-in that turned up
+    /// after the takeover keeps the journal and starts nothing; once it is gone, the next
+    /// install's recovery restarts the unit and finishes.
+    #[cfg(feature = "plugin-mesh")]
+    #[test]
+    fn a_rollback_restarts_the_hand_firewall_unit_only_when_proven() {
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        let owner = nix::unistd::geteuid().as_raw();
+        let unit_path = fixture
+            .0
+            .join("etc/systemd/system/infraternal-firewall.service");
+        fs::create_dir_all(unit_path.parent().unwrap()).unwrap();
+        fs::write(&unit_path, HAND_UNIT).unwrap();
+        let tools = fixture.0.join("tools");
+        let (systemctl, busctl) = manager_stand_ins(&tools);
+        TEST_BUSCTL.set(Some(busctl));
+        let policy = Policy {
+            admin_rules: vec!["wt0,10.69.69.0/24,tcp,22".parse().expect("valid SSH rule")],
+            ..Policy::default()
+        };
+        let mut install = Install::begin(&fixture.0, owner, &systemctl)
+            .unwrap()
+            .with_host_firewall_policy(policy)
+            .unwrap();
+        // As activation does: registration first, then the takeover.
+        install.journal.register().unwrap();
+        install.registered = true;
+        install.install_host_firewall().unwrap();
+        assert_ne!(fs::read(&unit_path).unwrap(), HAND_UNIT);
+        fs::write(
+            tools.join("drop-ins"),
+            format!("as 1 \"{OTHER_DROP_IN}\"\n"),
+        )
+        .unwrap();
+        drop(install);
+        let calls = fs::read_to_string(tools.join("calls")).unwrap();
+        assert_eq!(fs::read(&unit_path).unwrap(), HAND_UNIT);
+        assert!(calls.contains("daemon-reload"), "{calls}");
+        assert!(!calls.contains("restart"), "{calls}");
+        assert!(fixture.0.join(journal::NAME).exists(), "the journal went");
+
+        fs::write(tools.join("drop-ins"), "as 0\n").unwrap();
+        drop(Install::begin(&fixture.0, owner, &systemctl).unwrap());
+        TEST_BUSCTL.set(None);
+        let calls = fs::read_to_string(tools.join("calls")).unwrap();
+        assert!(
+            calls.contains(&format!("restart {HOST_FIREWALL_SERVICE}")),
+            "{calls}"
+        );
+        assert_eq!(fs::read(&unit_path).unwrap(), HAND_UNIT);
+    }
+
+    /// A rollback whose service manager reload fails stops there (#801 L1): the journal
+    /// stays, the hand-written firewall unit that was put back isn't restarted, though every
+    /// other answer of the manager is fine and the unit would be proven. The manager here
+    /// fails the reload exactly once, so the `Drop` that follows must not try the rollback
+    /// again: one reload, no restart, the journal kept. The next install's recovery then
+    /// reloads, restarts the unit and finishes.
+    #[cfg(feature = "plugin-mesh")]
+    #[test]
+    fn a_failed_reload_keeps_the_journal_and_restarts_nothing() {
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        let owner = nix::unistd::geteuid().as_raw();
+        let unit_path = fixture
+            .0
+            .join("etc/systemd/system/infraternal-firewall.service");
+        fs::create_dir_all(unit_path.parent().unwrap()).unwrap();
+        fs::write(&unit_path, HAND_UNIT).unwrap();
+        let tools = fixture.0.join("tools");
+        let (systemctl, busctl) = manager_stand_ins(&tools);
+        // The same stand-in, except that the first reload after `tools/reload-fails` appears
+        // fails, and takes the file away so every later one works.
+        let failing = tools.join("reload-fails");
+        crate::test_executable::write(
+            &systemctl,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{calls}'\ncase \"$1\" in daemon-reload) if [ -e '{failing}' ]; then rm '{failing}'; exit 1; fi ;; stop|restart) exit 0 ;; *) exit 1 ;; esac\n",
+                calls = tools.join("calls").display(),
+                failing = failing.display()
+            ),
+            0o700,
+        );
+        TEST_BUSCTL.set(Some(busctl));
+        let policy = Policy {
+            admin_rules: vec!["wt0,10.69.69.0/24,tcp,22".parse().expect("valid SSH rule")],
+            ..Policy::default()
+        };
+        let mut install = Install::begin(&fixture.0, owner, &systemctl)
+            .unwrap()
+            .with_host_firewall_policy(policy)
+            .unwrap();
+        install.journal.register().unwrap();
+        install.registered = true;
+        install.install_host_firewall().unwrap();
+        fs::write(&failing, "").unwrap();
+        let refused = install.rollback().unwrap_err().to_string();
+        assert!(refused.contains("didn't reload"), "{refused}");
+        let calls = fs::read_to_string(tools.join("calls")).unwrap();
+        assert!(calls.contains("daemon-reload"), "{calls}");
+        assert!(!calls.contains("restart"), "{calls}");
+        assert_eq!(fs::read(&unit_path).unwrap(), HAND_UNIT);
+        assert!(fixture.0.join(journal::NAME).exists(), "the journal went");
+        drop(install);
+        let calls = fs::read_to_string(tools.join("calls")).unwrap();
+        assert_eq!(calls.matches("daemon-reload").count(), 1, "{calls}");
+        assert!(!calls.contains("restart"), "{calls}");
+        assert!(fixture.0.join(journal::NAME).exists(), "the journal went");
+
+        drop(Install::begin(&fixture.0, owner, &systemctl).unwrap());
+        TEST_BUSCTL.set(None);
+        let calls = fs::read_to_string(tools.join("calls")).unwrap();
+        assert!(
+            calls.contains(&format!("restart {HOST_FIREWALL_SERVICE}")),
+            "{calls}"
+        );
+        assert_eq!(fs::read(&unit_path).unwrap(), HAND_UNIT);
     }
 }
 
