@@ -2319,7 +2319,7 @@ pub(in crate::up) const TRUSTED_COPY_COMMANDS: [&str; 12] = [
 /// paste it whatever their home's real path holds. It never prints `$HOME`: a home reached
 /// through a link can be repointed before the person runs it.
 #[cfg(target_os = "linux")]
-pub(in crate::up) const TRUSTED_COPY_RUN: &str = r##"printf 'Now run %s up with the same options.\n' "'$(printf '%s' "$copy" | sed "s/'/'\\\\''/g")'""##;
+pub(in crate::up) const TRUSTED_COPY_RUN: &str = r#"printf 'Now run %s up with the same options.\n' "'$(printf '%s' "$copy" | sed "s/'/'\\\\''/g")'""#;
 
 /// The last command after [`FRESH_COPY_COMMANDS`] and anything chained after them: it prints
 /// what to run, so the person sees a path to run only when every command before it worked.
