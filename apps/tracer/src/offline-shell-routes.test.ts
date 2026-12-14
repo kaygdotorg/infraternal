@@ -1,6 +1,6 @@
 /** Which cached file answers a request in the offline shell worker (offline-shell-routes.ts, #769 F1). */
 import { expect, test } from "bun:test";
-import { hashedName, olderReleaseKey, shellKey } from "./offline-shell-routes";
+import { hashedName, keepable, olderReleaseKey, runtimeFontKey, shellKey } from "./offline-shell-routes";
 
 /** The site the requests come from. */
 const origin = "https://infra.example";
@@ -47,4 +47,33 @@ test("an earlier release's hashed file is looked up in older caches; listed, unh
   expect(olderReleaseKey(req("/chunk-oldold12.js", "cors", "POST"), origin, listed)).toBeUndefined();
   expect(olderReleaseKey(req("/chunk-oldold12.js", "cors", "GET", "https://other.example"), origin, listed)).toBeUndefined();
   expect(olderReleaseKey(req("/v1/main.0123456789.js"), origin, listed)).toBeUndefined();
+});
+
+/** The build's list of fonts kept on first use (#1005): another family's faces, never the shell's. */
+const runtime = new Set(["/fonts/hack/roman-400.latin.woff2", "/fonts/hack/roman-700.latin.woff2"]);
+
+test("a font kept on first use is routed to the font cache; the shell's own fonts are not", () => {
+  // FontFace fetches in cors mode, a style sheet's @font-face in no-cors; both qualify.
+  expect(runtimeFontKey(req("/fonts/hack/roman-400.latin.woff2"), origin, runtime)).toBe("/fonts/hack/roman-400.latin.woff2");
+  expect(runtimeFontKey(req("/fonts/hack/roman-700.latin.woff2", "no-cors"), origin, runtime)).toBe("/fonts/hack/roman-700.latin.woff2");
+  // A shell font stays with the shell, and a font file nobody listed is not kept either.
+  expect(runtimeFontKey(req("/fonts/a.woff2"), origin, runtime)).toBeUndefined();
+  expect(runtimeFontKey(req("/fonts/hack/italic-400.latin.woff2"), origin, runtime)).toBeUndefined();
+  expect(shellKey(req("/fonts/hack/roman-400.latin.woff2"), origin, listed)).toBeUndefined();
+});
+
+test("only plain GETs from this origin enter the font cache", () => {
+  expect(runtimeFontKey(req("/fonts/hack/roman-400.latin.woff2?v=2"), origin, runtime)).toBeUndefined();
+  expect(runtimeFontKey(req("/fonts/hack/roman-400.latin.woff2", "cors", "POST"), origin, runtime)).toBeUndefined();
+  expect(runtimeFontKey(req("/fonts/hack/roman-400.latin.woff2", "cors", "GET", "https://other.example"), origin, runtime)).toBeUndefined();
+  expect(runtimeFontKey(req("/fonts/hack/roman-400.latin.woff2", "navigate"), origin, runtime)).toBeUndefined();
+  expect(runtimeFontKey({ url: "not a url", method: "GET", mode: "cors" }, origin, runtime)).toBeUndefined();
+});
+
+test("only a complete, same-origin, unredirected answer is kept", () => {
+  expect(keepable({ status: 200, type: "basic", redirected: false })).toBe(true);
+  expect(keepable({ status: 206, type: "basic", redirected: false })).toBe(false);
+  expect(keepable({ status: 404, type: "basic", redirected: false })).toBe(false);
+  expect(keepable({ status: 200, type: "opaque", redirected: false })).toBe(false);
+  expect(keepable({ status: 200, type: "basic", redirected: true })).toBe(false);
 });

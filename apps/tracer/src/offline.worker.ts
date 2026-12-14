@@ -24,6 +24,14 @@
  * - **Fetch** answers a listed file from the cache, opening an app page from the cached `/`, and only asks the network
  *   when the file is not there. Requests to the server's interfaces (`/auth`, `/v1`, `/remote`) are never touched, so
  *   no account data is ever stored here (D312).
+ * - **Fonts kept on first use** (#1005). The shell holds the page font and the default terminal font only; keeping all
+ *   26 terminal families put 1.7 MB most people never pick into every device's first download, and pushed the release
+ *   shell (which adds the Secrets module) over its 8 MiB budget. The build lists the other families' face files
+ *   separately (`fonts`). The first fetch of one is stored in {@link fontCache}, a single cache that outlives releases,
+ *   and later fetches are answered from it, also offline. Install revalidates every listed font already on the device
+ *   (from that cache, or from an earlier shell that still held all fonts) into it, best effort: an update never makes a
+ *   font that worked offline stop working, and never keeps a stale copy of a font that changed. A font that was never
+ *   fetched is not on the device; the page does not ask for it while offline and draws its fallback (`loadFont`).
  *
  * It also shows push notifications for approvals, phone joins and finished commands (#770), and opens the right window
  * when one is tapped (see the end of this file).
@@ -33,7 +41,7 @@
  * (owner battery rule, 2026-12-02).
  */
 /// <reference lib="webworker" />
-import { hashedName, olderReleaseKey, shellKey } from "./offline-shell-routes";
+import { hashedName, keepable, olderReleaseKey, runtimeFontKey, shellKey } from "./offline-shell-routes";
 
 /** The worker's global, with the list the build put at the top of the file. */
 const worker = globalThis as unknown as ServiceWorkerGlobalScope & { __infraternalPrecache?: unknown };
@@ -43,18 +51,32 @@ const cachePrefix = "infraternal-shell-";
 /** The cache of the earlier worker, which kept only files a signed-in page had used; deleted on activate. */
 const legacyCaches = ["infraternal-drawing-v1"];
 
-/** The build's list, checked: a version of 16 hex digits and root-relative paths. A worker built without one keeps nothing. */
-const precache = ((): { version: string; paths: string[] } => {
+/** Root-relative paths from an unchecked list value; anything else is dropped. */
+const rootPaths = (value: unknown): string[] => Array.isArray(value) ? value.filter((path): path is string => typeof path === "string" && path.startsWith("/")) : [];
+
+/**
+ * The build's list, checked: a version of 16 hex digits, the shell's root-relative paths, and the fonts kept on first use
+ * (absent from a list built before #1005: none). A worker built without a list keeps nothing.
+ */
+const precache = ((): { version: string; paths: string[]; fonts: string[] } => {
   const value = worker.__infraternalPrecache;
   if (value && typeof value === "object" && "version" in value && "paths" in value && typeof value.version === "string" && /^[0-9a-f]{16}$/.test(value.version) && Array.isArray(value.paths)) {
-    return { version: value.version, paths: value.paths.filter((path): path is string => typeof path === "string" && path.startsWith("/")) };
+    return { version: value.version, paths: rootPaths(value.paths), fonts: "fonts" in value ? rootPaths(value.fonts) : [] };
   }
-  return { version: "unlisted", paths: [] };
+  return { version: "unlisted", paths: [], fonts: [] };
 })();
 /** This release's cache. */
 const cacheName = `${cachePrefix}${precache.version}`;
 /** The listed paths, for routing. */
 const listed: ReadonlySet<string> = new Set(precache.paths);
+/** The fonts this release keeps on first use, for routing. */
+const runtimeFonts: ReadonlySet<string> = new Set(precache.fonts);
+/**
+ * The cache of fonts kept on first use. One cache for every release, so a font used once stays on the device across
+ * updates; its name does not start with {@link cachePrefix}, so the shell clean-up never deletes it. Install keeps it
+ * current and activate drops the fonts a release no longer lists.
+ */
+const fontCache = "infraternal-fonts";
 
 /** How many files install fetches at once: about what a browser opens to one server anyway. */
 const INSTALL_PARALLEL = 6;
@@ -97,8 +119,63 @@ worker.addEventListener("install", (event) => {
     }));
     const cache = await caches.open(cacheName);
     await Promise.all(files.map(([path, response]) => cache.put(path, response)));
+    await carryFonts(earlier);
   })());
 });
+
+/**
+ * Revalidates into {@link fontCache} every font this release keeps on first use that is already on the device: in that
+ * cache, or in an earlier shell cache (a shell built before #1005 held every font, and it is deleted once this release
+ * takes over). Each one is fetched again with `no-cache`, which costs a `304` when it did not change, so a copy never
+ * outlives a change to its font. Best effort, after the shell is written: a font that fails stays as it was (a kept copy
+ * stays, a missing one stays missing) and install still succeeds; install runs online, so this is rare.
+ */
+async function carryFonts(earlier: readonly string[]): Promise<void> {
+  const onDevice: string[] = [];
+  for (const path of runtimeFonts) {
+    for (const name of [fontCache, ...earlier]) {
+      if (await caches.match(path, { cacheName: name }).catch(() => undefined)) { onDevice.push(path); break; }
+    }
+  }
+  if (onDevice.length === 0) return;
+  const fonts = await caches.open(fontCache);
+  let next = 0;
+  await Promise.all(Array.from({ length: INSTALL_PARALLEL }, async () => {
+    while (next < onDevice.length) {
+      const path = onDevice[next++]!;
+      try {
+        const response = await fetch(new Request(path, { cache: "no-cache", credentials: "same-origin" }));
+        if (keepable(response)) await fonts.put(path, response);
+      } catch { /* left as it was; see above */ }
+    }
+  }));
+}
+
+/**
+ * Drops the fonts this release no longer lists from {@link fontCache}. Skipped by a worker built without a list, which
+ * would otherwise empty it. A tab of an earlier release that asks for a dropped font gets it from the network.
+ */
+async function pruneFonts(): Promise<void> {
+  if (precache.paths.length === 0 || !await caches.has(fontCache)) return;
+  const fonts = await caches.open(fontCache);
+  for (const request of await fonts.keys()) {
+    if (!runtimeFonts.has(new URL(request.url).pathname)) await fonts.delete(request);
+  }
+}
+
+/**
+ * The answer for a font kept on first use (`path`): the kept copy, else the network. A complete answer from the network is
+ * also stored; `stored` settles when it is, so the fetch event can wait for it. A network failure rejects, which the page
+ * sees as the same failed request it would get with no worker.
+ */
+async function fontFile(path: string, request: Request): Promise<{ response: Response; stored: Promise<void> }> {
+  const hit = await caches.match(path, { cacheName: fontCache }).catch(() => undefined);
+  if (hit) return { response: hit, stored: Promise.resolve() };
+  const response = await fetch(request);
+  if (!keepable(response)) return { response, stored: Promise.resolve() };
+  const copy = response.clone();
+  return { response, stored: caches.open(fontCache).then((fonts) => fonts.put(path, copy)) };
+}
 
 /** True when no window of the app exists, so no tab can still use an earlier release's files. */
 async function noWindows(): Promise<boolean> {
@@ -128,6 +205,7 @@ worker.addEventListener("activate", (event) => {
   event.waitUntil((async () => {
     if (await noWindows()) await deleteOldCaches();
     else await capOldCaches();
+    await pruneFonts().catch(() => undefined);
     await worker.clients.claim();
   })());
 });
@@ -177,6 +255,14 @@ worker.addEventListener("fetch", (event) => {
   if (older !== undefined) {
     // An earlier release's hashed file (a tab that still runs it): its cache, else the network.
     event.respondWith(cached(older, cacheName).catch(() => undefined).then((hit) => hit ?? fetch(event.request)));
+    return;
+  }
+  const font = runtimeFontKey(event.request, worker.location.origin, runtimeFonts);
+  if (font !== undefined) {
+    // A terminal font the shell leaves out: the kept copy, else the network, keeping what arrives (#1005).
+    const answer = fontFile(font, event.request);
+    event.respondWith(answer.then(({ response }) => response));
+    event.waitUntil(answer.then(({ stored }) => stored).catch(() => undefined));
     return;
   }
   const key = shellKey(event.request, worker.location.origin, listed);
