@@ -5,6 +5,7 @@
  * sign-in adopts the account's sealed anchor and re-seals a higher local floor.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { RosterRefusedError } from "../../../packages/browser-peer/src/anchor";
 import { installFakeIndexedDb } from "../test/fake-indexeddb";
 
 /**
@@ -208,6 +209,38 @@ describe("roster anchor (#580 JPIN)", () => {
       if (seenOld) expect(start.seen).toEqual(pin(55));
       if (sawNew) expect(start.saved).toEqual(migrated);
     }
+  });
+
+  test("a damaged copy from older roster rules is refused, never read as no head (#951)", async () => {
+    const { createKvStore } = await import("./kv-store");
+    const db = createKvStore("infraternal-roster", "roster storage");
+    await roster.adoptAnchor(anchor(1, 5));
+    const good = { anchor: anchor(1, 5), checkpoint: new Uint8Array([5]), pin: pin(55), generation: 5 };
+    const wrongMarker = pin(55);
+    wrongMarker[0] = 0;
+    const damaged: unknown[] = [
+      { ...good, pin: undefined },
+      { ...good, pin: new Uint8Array(12) },
+      { ...good, pin: pin(55).slice(1) },
+      { ...good, pin: wrongMarker },
+      { ...good, pin: Array.from(pin(55)) },
+      { ...good, anchor: undefined },
+      { ...good, anchor: new Uint8Array(3) },
+      "saved",
+      null,
+    ];
+    for (const copy of damaged) {
+      await db.write("saved", copy);
+      const error = await roster.rosterStart(anchor(1, 5)).catch((e) => e);
+      expect(error).toBeInstanceOf(RosterRefusedError);
+      expect((error as RosterRefusedError).kind).toBe("malformed");
+    }
+    // Only a truly absent old copy starts from the floor alone.
+    await db.write("saved", good);
+    expect(await roster.rosterStart(anchor(1, 5))).toEqual({ seen: pin(55) });
+    const { readModifyWrite } = db;
+    await readModifyWrite<void>((store) => { store.delete("saved"); });
+    expect(await roster.rosterStart(anchor(1, 5))).toEqual({});
   });
 
   test("a verified copy of another roster than the trusted one is not saved", async () => {
