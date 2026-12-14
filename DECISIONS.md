@@ -8829,3 +8829,34 @@ access (#341 B19).
        D540 prototype is measured. No separate small root helper is built.
      - Nothing changes in this release. The design paper and the work
        start after the release.
+
+547. **The offline shell keeps only the fonts it needs (owner, 2026-12-14
+     ~15:55 IST, #1005, #1025):**
+     - The release offline shell was 8,453,310 bytes, over its 8 MiB budget,
+       because release builds add the Secrets module and the dev gate did not.
+     - kayg picked option (b), "this is indeed the correct way!": the offline
+       shell keeps only the default terminal font, the page fonts and the
+       symbols font. Any other terminal font is kept the first time it is used.
+       Offline, a font never used before draws in the system monospace font;
+       the picker still shows the choice, with no notice. The release shell
+       becomes 6,754,907 bytes.
+     - The release web build with Secrets, checked against the 8 MiB budget,
+       becomes a blocking gate row (#1025).
+     - Rejected: raising the budget to 10 MiB (every first install grows),
+       loading Secrets lazily (Secrets breaks offline), and only removing
+       duplicate docs (frees about 170 KB).
+
+548. **No backwards compatibility; account calls for #951 (owner,
+     2026-12-14 ~15:55 IST):**
+     - **No backwards compatibility, anywhere.** kayg: "there are no existing
+       planes, there are no existing servers, no backwards compatibility to
+       care for, and this is the last time I'm telling you that." Nothing is
+       deployed, so code never reads, migrates or carries an older format,
+       and such options are never put to the owner. This restates the earlier
+       "no backwards compat needed" rulings as one standing rule.
+     - For #951 this means the old (v1) saved browser checkpoint is not read
+       at all: its reader, migration and tests are removed, and the roster
+       checkpoint digest keeps its first domain name.
+     - **An admin who still owns devices cannot remove themself.** kayg
+       "agreed with the recommendation": the change is refused for now, and an
+       explicit hand-over operation comes later (it is a format change).
