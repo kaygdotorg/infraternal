@@ -105,6 +105,13 @@ export interface VerifyRosterOptions {
   anchor: Uint8Array;
   /** The browser's saved copy, if any. */
   saved?: SavedRoster;
+  /**
+   * Without a saved copy: the pin bytes of a copy this browser saved under older roster rules, which the current
+   * verifier can no longer read. The replay from genesis must then reach exactly the head that pin names, so the server
+   * cannot hand back another history of the same length that leaves out a change this browser already verified
+   * (#951). Ignored with a saved copy, which supersedes it.
+   */
+  seen?: Uint8Array;
   /** Reads one page after a generation, or from genesis when `after` is `undefined`. */
   fetchPage(after: number | undefined): Promise<RosterPage>;
   /** The verifier class; tests may pass a stand-in. Defaults to the WASM `RosterPin`. */
@@ -167,7 +174,8 @@ export async function verifyRoster(options: VerifyRosterOptions): Promise<Verifi
   const Impl = options.RosterPinImpl ?? RosterPin;
   let roster: RosterPin;
   try {
-    roster = new Impl(anchor, saved?.anchor, saved?.checkpoint, saved?.pin, genesis, frameChanges(changes));
+    const seen = saved ? undefined : options.seen;
+    roster = new Impl(anchor, saved?.anchor, saved?.checkpoint, saved?.pin, genesis, frameChanges(changes), seen);
   } catch (error) {
     throw rosterRefusal(error);
   }

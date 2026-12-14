@@ -36,14 +36,17 @@ const ANCHOR_KEY = "anchor";
 /**
  * Key of the verified roster copy ({@link SavedRoster}). It names the roster rules version, the same "v2" as the
  * checkpoint digest domain in crates/infraternal-roster/src/object.rs, and the two change together. A copy saved under
- * older rules holds a state those rules produced, and the new verifier refuses its pin as `tampered`. Reading it would
- * stop every terminal open in a browser that only upgraded. Under its own key the old copy is simply not found: the
- * next check replays the roster from genesis, from this browser's trusted anchor and its floor, exactly as a new
- * browser does, then saves a copy under this key (#951, Astra review of A4″, P2).
+ * older rules holds a state those rules produced, and the new verifier refuses its checkpoint as `tampered`. Reading it
+ * as the saved copy would stop every terminal open in a browser that only upgraded. Under its own key the old copy is
+ * not taken as the starting point: the next check replays the roster from genesis, then saves a copy under this key.
+ *
+ * The old copy still names the head this browser verified, and the floor alone does not: another history of the same
+ * length could leave out a removal the browser already saw. So the old copy stays until a replay has reached exactly
+ * its head ({@link seenRosterHead}), and only then is it deleted (#951).
  */
 const SAVED_KEY = "saved-v2";
-/** Keys of copies saved under older roster rules, deleted at the next save. */
-const OLD_SAVED_KEYS = ["saved"];
+/** Key of a copy saved under the previous roster rules. Its head must be reached again before it is deleted. */
+const OLD_SAVED_KEY = "saved";
 /** Key of the account sealing key and its account. */
 const SEAL_KEY = "seal";
 /** Key of the highest floor already sealed to the server, so an unchanged anchor is not resent. */
@@ -230,6 +233,17 @@ export function savedRoster(): Promise<SavedRoster | undefined> {
 }
 
 /**
+ * The pin bytes of the copy this browser saved under older roster rules, for `verifyRoster`'s `seen`: the replay from
+ * genesis must reach exactly the head it names (#951). `undefined` when there is none, or when it belongs to another
+ * roster than `anchor` (that roster is no longer trusted here, so its head binds nothing). Pass it only when
+ * {@link savedRoster} has no copy; {@link keepVerifiedRoster} deletes it once a copy under the current rules is saved.
+ */
+export async function seenRosterHead(anchor: Uint8Array): Promise<Uint8Array | undefined> {
+  const old = await read<SavedRoster>(OLD_SAVED_KEY);
+  return old && sameRoster(old.anchor, anchor) ? old.pin : undefined;
+}
+
+/**
  * Keep a newly verified roster: save the copy, raise the trusted anchor, and seal the higher floor
  * for the account. Sealing is best effort; the local copy already protects this browser.
  *
@@ -251,7 +265,8 @@ export async function keepVerifiedRoster(saved: SavedRoster): Promise<void> {
       if (!next) return; // another roster than the trusted one: keep everything as it is
       const newer = !current || !sameRoster(current.anchor, saved.anchor) || saved.generation > current.generation;
       if (newer) store.put(saved, SAVED_KEY);
-      for (const old of OLD_SAVED_KEYS) store.delete(old);
+      // Every check without a current copy passed the old copy's head (seenRosterHead), so it binds nothing more.
+      store.delete(OLD_SAVED_KEY);
       if (next !== anchor) { store.put(next.slice(), ANCHOR_KEY); changed = true; }
       done(next);
     };

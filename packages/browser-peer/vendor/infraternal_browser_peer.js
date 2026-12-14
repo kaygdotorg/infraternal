@@ -613,6 +613,8 @@ export class RosterPin {
     /**
      * Verify a roster; see [`TabRoster::open`]. `saved_anchor`, `saved_checkpoint` and
      * `saved_pin` come together or not at all, and `changes` is `[u32 BE length][change]...`.
+     * `seen_pin` is the pin of a copy saved under older roster rules, given only without a
+     * saved copy: the replay must then reach its head ([`TabRoster::open_reaching`]).
      *
      * # Errors
      * A `kind: detail` string (see the module docs).
@@ -622,11 +624,12 @@ export class RosterPin {
      * @param {Uint8Array | number[] | null | undefined} saved_pin
      * @param {Uint8Array | number[] | null | undefined} genesis
      * @param {Uint8Array | number[]} changes
+     * @param {Uint8Array | number[] | null} [seen_pin]
      */
-    constructor(anchor, saved_anchor, saved_checkpoint, saved_pin, genesis, changes) {
+    constructor(anchor, saved_anchor, saved_checkpoint, saved_pin, genesis, changes, seen_pin) {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
-            let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5;
+            let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5, ptr6, len6;
             try {
                 ptr0 = passArray8ToWasm0(anchor, wasm.__wbindgen_export5);
                 len0 = WASM_VECTOR_LEN;
@@ -640,7 +643,10 @@ export class RosterPin {
                 len4 = WASM_VECTOR_LEN;
                 ptr5 = passArray8ToWasm0(changes, wasm.__wbindgen_export5);
                 len5 = WASM_VECTOR_LEN;
+                ptr6 = isLikeNone(seen_pin) ? 0 : passArray8ToWasm0(seen_pin, wasm.__wbindgen_export5);
+                len6 = WASM_VECTOR_LEN;
             } catch (e) {
+                if (ptr6) { wasm.__wbindgen_export4(ptr6, len6 * 1, 1); }
                 if (ptr5) { wasm.__wbindgen_export4(ptr5, len5 * 1, 1); }
                 if (ptr4) { wasm.__wbindgen_export4(ptr4, len4 * 1, 1); }
                 if (ptr3) { wasm.__wbindgen_export4(ptr3, len3 * 1, 1); }
@@ -649,7 +655,7 @@ export class RosterPin {
                 if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
                 throw e;
             }
-            wasm.rosterpin_new(retptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5);
+            wasm.rosterpin_new(retptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5, ptr6, len6);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
             var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
             var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);

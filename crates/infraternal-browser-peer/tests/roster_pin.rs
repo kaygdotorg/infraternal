@@ -8,7 +8,7 @@ use infraternal_browser_peer::pq::{
     self, Binding, PqError,
     providers::{CompositeNodeProver, MlKem1024Initiator, MlKem1024Responder, PinnedNodeVerifier},
 };
-use infraternal_browser_peer::roster::{Anchor, PinError, SavedCopy, TabRoster};
+use infraternal_browser_peer::roster::{Anchor, PinError, SavedCopy, SeenHead, TabRoster};
 use infraternal_roster::object::contexts;
 use infraternal_roster::{
     AccountId, CompositeKey, Delta, DeploymentId, GenesisBuilder, GenesisPin, InstallMode,
@@ -293,6 +293,76 @@ fn a_branch_that_does_not_extend_the_saved_head_is_refused() {
         matches!(result, Err(PinError::Tampered(_))),
         "{:?}",
         result.err()
+    );
+}
+
+/// A browser whose saved copy was written under older roster rules replays from genesis, and the
+/// replay must reach the head that copy named (#951). The tab saw a host added and then removed.
+/// A keeper serving another history of the same length, which keeps the host and adds another
+/// instead, passes the floor alone but is refused once the head is required. The true history
+/// still opens, and a replay that stops short of the seen head is a rollback.
+#[test]
+fn a_replay_must_reach_the_head_an_old_copy_saw() {
+    let mut deployment = Deployment::new();
+    let (host, _) = deployment.add_host();
+    let first_changes = deployment.changes.clone();
+    let first_verifier = deployment.verifier.clone();
+    deployment.remove_host(host);
+    let seen_pin = TabRoster::open(
+        &deployment.anchor(0),
+        None,
+        Some(&deployment.genesis),
+        &deployment.after(0),
+    )
+    .unwrap()
+    .saved()
+    .1;
+    let seen = SeenHead::from_pin_bytes(&seen_pin).unwrap();
+    assert_eq!(seen.generation, 2);
+    let true_history = deployment.changes.clone();
+
+    let open_true = |seen: SeenHead, changes: &[Vec<u8>]| {
+        let changes: Vec<&[u8]> = changes.iter().map(Vec::as_slice).collect();
+        TabRoster::open_reaching(
+            &deployment.anchor(0),
+            seen,
+            Some(&deployment.genesis),
+            &changes,
+        )
+    };
+    let reopened = open_true(seen, &true_history).unwrap();
+    assert_eq!(reopened.generation(), 2);
+    assert_eq!(reopened.node_identity(host), None);
+    assert_eq!(
+        open_true(seen, &true_history[..1]).err(),
+        Some(PinError::Rollback { floor: 2, got: 1 })
+    );
+    let mut elsewhere = seen;
+    elsewhere.deployment.0[0] ^= 1;
+    assert_eq!(
+        open_true(elsewhere, &true_history).err(),
+        Some(PinError::Tampered(RosterError::WrongDeployment))
+    );
+
+    // Another history at generation 2: the same first change, then an addition, not the removal.
+    let genesis = deployment.genesis.clone();
+    let mut branch = Deployment {
+        changes: first_changes,
+        verifier: first_verifier,
+        ..deployment
+    };
+    branch.add_host();
+    let floor_only =
+        TabRoster::open(&branch.anchor(2), None, Some(&genesis), &branch.after(0)).unwrap();
+    assert!(
+        floor_only.node_identity(host).is_some(),
+        "the floor alone accepts the branch that keeps the removed host"
+    );
+    let result =
+        TabRoster::open_reaching(&branch.anchor(0), seen, Some(&genesis), &branch.after(0));
+    assert_eq!(
+        result.err(),
+        Some(PinError::Tampered(RosterError::PinMismatch))
     );
 }
 

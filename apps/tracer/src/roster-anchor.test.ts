@@ -156,19 +156,25 @@ describe("roster anchor (#580 JPIN)", () => {
     expect(await roster.trustedAnchor()).toEqual(anchor(1, 10));
   });
 
-  test("a copy saved under older roster rules is not read, and the next save deletes it (#951 A4″ P2)", async () => {
+  test("a copy saved under older roster rules is not the starting point, but its head binds the replay until a save (#951)", async () => {
     const { createKvStore } = await import("./kv-store");
     const db = createKvStore("infraternal-roster", "roster storage");
-    const old = { anchor: anchor(1, 5), checkpoint: new Uint8Array([5]), pin: new Uint8Array([5]), generation: 5 };
+    const old = { anchor: anchor(1, 5), checkpoint: new Uint8Array([5]), pin: new Uint8Array([55]), generation: 5 };
     await roster.adoptAnchor(anchor(1, 5));
     await db.write("saved", old);
-    // Not found: the next check replays from genesis under the anchor, whose floor stays 5.
+    // Not the saved copy: the next check replays from genesis under the anchor, whose floor stays 5 ...
     expect(await roster.savedRoster()).toBeUndefined();
     expect(await roster.trustedAnchor()).toEqual(anchor(1, 5));
+    // ... and must reach the head the old copy's pin names. Reading it twice keeps it: only a save deletes it.
+    expect(await roster.seenRosterHead(anchor(1, 5))).toEqual(new Uint8Array([55]));
+    expect(await roster.seenRosterHead(anchor(1, 5))).toEqual(new Uint8Array([55]));
+    // An old copy of another roster binds nothing for this one.
+    expect(await roster.seenRosterHead(anchor(2, 5))).toBeUndefined();
     const replayed = { anchor: anchor(1, 6), checkpoint: new Uint8Array([6]), pin: new Uint8Array([6]), generation: 6 };
     await roster.keepVerifiedRoster(replayed);
     expect(await roster.savedRoster()).toEqual(replayed);
     expect(await db.read("saved")).toBeUndefined();
+    expect(await roster.seenRosterHead(anchor(1, 6))).toBeUndefined();
   });
 
   test("a verified copy of another roster than the trusted one is not saved", async () => {

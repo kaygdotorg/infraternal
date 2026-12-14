@@ -28,7 +28,7 @@ import * as browserPeer from "../../../packages/browser-peer/vendor/infraternal_
 import { loadBrowserPeerWasm } from "../../../packages/browser-peer/src";
 import { RosterRefusedError } from "../../../packages/browser-peer/src/anchor";
 import { sameRoster, verifyRoster, type RosterPage, type VerifiedRoster } from "../../../packages/browser-peer/src/roster";
-import { keepVerifiedRoster, savedRoster, trustedAnchor } from "./roster-anchor.on-demand";
+import { keepVerifiedRoster, savedRoster, seenRosterHead, trustedAnchor } from "./roster-anchor.on-demand";
 
 /**
  * The operation the approver's roster allows for this offer (§7 "Which operation"): `add`,
@@ -238,11 +238,13 @@ const realEngine: JoinEngine = {
     if (!anchor) throw new JoinEngineError("no-roster", "this browser has no trusted roster anchor");
     const reuse = lastVerified && sameRoster(lastVerified.saved.anchor, anchor) ? lastVerified : undefined;
     const saved = reuse?.saved ?? (await savedRoster());
+    const seen = saved ? undefined : await seenRosterHead(anchor);
     let verified: VerifiedRoster;
     try {
       verified = await verifyRoster({
         anchor,
         ...(saved ? { saved } : {}),
+        ...(seen ? { seen } : {}),
         ...(reuse ? { current: reuse } : {}),
         fetchPage: (after) => post<RosterPage>("roster", after === undefined ? {} : { after }),
       });

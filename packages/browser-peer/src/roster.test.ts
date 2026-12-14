@@ -93,6 +93,31 @@ describe("tab roster pin (#580 JPIN)", () => {
     expect((error as RosterRefusedError).kind).toBe("rollback");
   });
 
+  test("a copy saved under older rules: the replay must reach its exact head, or it is tampering (#951)", async () => {
+    const seenAt2 = await verifyRoster({ anchor: bytes(vector.anchor), fetchPage: server(vector.changes.slice(0, 2)) });
+    const seen = seenAt2.saved.pin;
+    seenAt2.release();
+    // The true history passes through the seen head and verifies past it.
+    const replayed = await verifyRoster({ anchor: bytes(vector.anchor), seen, fetchPage: server(vector.changes) });
+    expect(replayed.generation).toBe(3);
+    replayed.release();
+    // Another head at generation 2 (the pin's head digest starts at byte 44) is another history: refused.
+    const other = seen.slice();
+    other[44] ^= 1;
+    const error = await verifyRoster({ anchor: bytes(vector.anchor), seen: other, fetchPage: server(vector.changes) }).catch((e) => e);
+    expect(error).toBeInstanceOf(RosterRefusedError);
+    expect((error as RosterRefusedError).kind).toBe("tampered");
+    // Stopping short of the seen head is a rollback, whatever the anchor's floor.
+    const short = await verifyRoster({ anchor: bytes(vector.anchor), seen, fetchPage: server(vector.changes.slice(0, 1)) }).catch((e) => e);
+    expect((short as RosterRefusedError).kind).toBe("rollback");
+    // A readable saved copy supersedes the old one, which is then not passed on.
+    const first = await verifyRoster({ anchor: bytes(vector.anchor), fetchPage: server(vector.changes) });
+    const next = await verifyRoster({ anchor: first.saved.anchor, saved: first.saved, seen: other, fetchPage: server(vector.changes) });
+    expect(next.generation).toBe(3);
+    first.release();
+    next.release();
+  });
+
   test("missing: no saved copy and no roster on the server fails closed", async () => {
     const error = await verifyRoster({ anchor: bytes(vector.anchor), fetchPage: server([], false) }).catch((e) => e);
     expect((error as RosterRefusedError).kind).toBe("missing");

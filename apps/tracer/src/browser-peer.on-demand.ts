@@ -44,7 +44,7 @@ import { NOT_YET_RETRY_MS, retryAfter } from "./retry-schedule";
 // Re-exported so the window code reaches the refusal copy through this on-demand chunk only.
 export { accountUnconfirmedRefusal, identityUnconfirmedRefusal, privateWaitMessage, unverifiedRefusal } from "./terminal-refusal";
 export { MeshRefused, type MeshRefusalReason } from "../../../packages/browser-peer/src/index";
-import { adoptAnchorCode, anchorCode, keepVerifiedRoster, onAnchorChanged, savedRoster, trustedAnchor } from "./roster-anchor.on-demand";
+import { adoptAnchorCode, anchorCode, keepVerifiedRoster, onAnchorChanged, savedRoster, seenRosterHead, trustedAnchor } from "./roster-anchor.on-demand";
 // Preview builds only: production builds resolve this import to an empty module (build.ts, `leave-out-mockups`).
 import { previewPrivatePath } from "./mock-private-path.preview";
 
@@ -222,9 +222,11 @@ async function rosterKey(anchor: Uint8Array, hostId: Uint8Array, signal: AbortSi
   await loadBrowserPeerWasm(undefined, undefined, signal);
   const reuse = verified && sameRoster(verified.saved.anchor, anchor) ? verified : undefined;
   const saved = reuse?.saved ?? (await savedRoster());
+  const seen = saved ? undefined : await seenRosterHead(anchor);
   const roster = await verifyRoster({
     anchor,
     ...(saved ? { saved } : {}),
+    ...(seen ? { seen } : {}),
     ...(reuse ? { current: reuse } : {}),
     fetchPage: (after) => post<RosterPage>("roster", after === undefined ? {} : { after }, {}, signal),
   });

@@ -23,6 +23,12 @@
 //! saved head is refused as tampering. So a server can withhold newer generations (the accepted
 //! D449 cost), but it cannot hand back an older one to a browser that has seen newer.
 //!
+//! A floor alone does not name a head. When a rules change makes the saved copy unreadable
+//! (its checkpoint digest is versioned), the browser keeps that copy's head as a [`SeenHead`]
+//! and replays from genesis with [`TabRoster::open_reaching`]: the replay must pass through
+//! exactly that head, so a keeper cannot hand back another history of the same length that
+//! leaves out a change this browser already verified, such as a removal (#951).
+//!
 //! # Cost
 //!
 //! Verifying runs once per new generation: genesis and each change carry composite signatures.
@@ -123,6 +129,45 @@ pub struct SavedCopy<'a> {
     pub pin: &'a [u8],
 }
 
+/// A roster head this browser verified before, kept when its saved copy can no longer be read
+/// (a copy saved under older roster rules, #951). A replay from genesis must reach exactly this
+/// head; see [`TabRoster::open_reaching`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeenHead {
+    /// The deployment the head belongs to.
+    pub deployment: DeploymentId,
+    /// The generation of the head.
+    pub generation: u64,
+    /// The digest of the change at that generation (the genesis digest at generation 0).
+    pub head: Digest,
+}
+
+impl SeenHead {
+    /// The head named by the pin bytes of an old saved copy. Change digests do not depend on the
+    /// checkpoint rules version, so the head of a copy saved under older rules is the head the
+    /// current verifier computes for the same change. Its state digest is not used.
+    ///
+    /// # Errors
+    /// [`PinError::Malformed`] when the bytes are not a pin.
+    pub fn from_pin_bytes(bytes: &[u8]) -> Result<Self, PinError> {
+        let pin = Pin::from_bytes(bytes).map_err(|_| PinError::Malformed)?;
+        Ok(Self {
+            deployment: pin.deployment,
+            generation: pin.generation,
+            head: pin.head,
+        })
+    }
+
+    /// Refuse `head` when it is at this generation and is not this head. A replay checks every
+    /// head it reaches, so the first diverging change is refused before any change after it.
+    fn check(&self, head: &infraternal_roster::HeadTuple) -> Result<(), PinError> {
+        if head.generation == self.generation && head.digest != self.head {
+            return Err(PinError::Tampered(RosterError::PinMismatch));
+        }
+        Ok(())
+    }
+}
+
 /// A roster this tab verified from its anchor.
 pub struct TabRoster {
     /// The verified chain and its current view.
@@ -159,7 +204,46 @@ impl TabRoster {
         genesis: Option<&[u8]>,
         changes: &[&[u8]],
     ) -> Result<Self, PinError> {
+        Self::verify(anchor, saved, None, genesis, changes)
+    }
+
+    /// Verify the roster from genesis for a browser whose saved copy can no longer be read, and
+    /// require the replay to pass through `seen`, the head that copy named (#951).
+    ///
+    /// The anchor's floor already keeps the result at or above `seen`'s generation, but a floor
+    /// names no head: a keeper could serve another history of the same length that leaves out a
+    /// removal this browser already verified. Here the change at `seen`'s generation must be
+    /// exactly `seen`'s head, checked as the replay reaches it, so no change after a diverging
+    /// one is applied. `seen`'s generation also raises the floor, so a replay that stops short of
+    /// it is a rollback.
+    ///
+    /// # Errors
+    /// As [`TabRoster::open`] without a saved copy, plus [`PinError::Tampered`] when `seen`
+    /// names another deployment or the replay reaches another head at its generation.
+    pub fn open_reaching(
+        anchor: &Anchor,
+        seen: SeenHead,
+        genesis: Option<&[u8]>,
+        changes: &[&[u8]],
+    ) -> Result<Self, PinError> {
+        Self::verify(anchor, None, Some(seen), genesis, changes)
+    }
+
+    /// The verification behind [`TabRoster::open`] and [`TabRoster::open_reaching`].
+    fn verify(
+        anchor: &Anchor,
+        saved: Option<SavedCopy<'_>>,
+        seen: Option<SeenHead>,
+        genesis: Option<&[u8]>,
+        changes: &[&[u8]],
+    ) -> Result<Self, PinError> {
         let mut floor = anchor.floor;
+        if let Some(seen) = &seen {
+            if seen.deployment != anchor.genesis.deployment {
+                return Err(PinError::Tampered(RosterError::WrongDeployment));
+            }
+            floor = floor.max(seen.generation);
+        }
         let mut verifier = match (saved, genesis) {
             (Some(saved), _) => {
                 let pin = Pin::from_bytes(saved.pin).map_err(|_| PinError::Malformed)?;
@@ -180,11 +264,17 @@ impl TabRoster {
             (None, None) => return Err(PinError::Missing),
         };
         let start = verifier.head();
+        if let Some(seen) = &seen {
+            seen.check(&start)?;
+        }
         let mut heads = vec![(start.generation, start.digest)];
         for change in changes {
             match verifier.offer(change).map_err(PinError::Tampered)? {
                 Offer::Applied => {
                     let head = verifier.head();
+                    if let Some(seen) = &seen {
+                        seen.check(&head)?;
+                    }
                     heads.push((head.generation, head.digest));
                 }
                 Offer::Known | Offer::Stale => {}
@@ -270,7 +360,7 @@ impl TabRoster {
 /// yet" apart from evidence of tampering.
 #[cfg(target_arch = "wasm32")]
 pub mod wasm {
-    use super::{Anchor, PinError, SavedCopy, TabRoster};
+    use super::{Anchor, PinError, SavedCopy, SeenHead, TabRoster};
     use wasm_bindgen::prelude::*;
 
     /// A roster the tab verified; see [`TabRoster`].
@@ -316,6 +406,8 @@ pub mod wasm {
     impl RosterPin {
         /// Verify a roster; see [`TabRoster::open`]. `saved_anchor`, `saved_checkpoint` and
         /// `saved_pin` come together or not at all, and `changes` is `[u32 BE length][change]...`.
+        /// `seen_pin` is the pin of a copy saved under older roster rules, given only without a
+        /// saved copy: the replay must then reach its head ([`TabRoster::open_reaching`]).
         ///
         /// # Errors
         /// A `kind: detail` string (see the module docs).
@@ -329,6 +421,7 @@ pub mod wasm {
             saved_pin: Option<Vec<u8>>,
             genesis: Option<Vec<u8>>,
             changes: &[u8],
+            seen_pin: Option<Vec<u8>>,
         ) -> Result<Self, JsValue> {
             let anchor = Anchor::from_bytes(anchor).map_err(|e| to_js(&e))?;
             let saved = match (&saved_anchor, &saved_checkpoint, &saved_pin) {
@@ -341,9 +434,17 @@ pub mod wasm {
                 _ => return Err(to_js(&PinError::Malformed)),
             };
             let changes = split(changes).map_err(|e| to_js(&e))?;
-            TabRoster::open(&anchor, saved, genesis.as_deref(), &changes)
-                .map(Self)
-                .map_err(|e| to_js(&e))
+            match (saved, seen_pin) {
+                (saved, None) => TabRoster::open(&anchor, saved, genesis.as_deref(), &changes),
+                (None, Some(seen)) => {
+                    let seen = SeenHead::from_pin_bytes(&seen).map_err(|e| to_js(&e))?;
+                    TabRoster::open_reaching(&anchor, seen, genesis.as_deref(), &changes)
+                }
+                // A readable saved copy supersedes an old one; both at once is a caller bug.
+                (Some(_), Some(_)) => Err(PinError::Malformed),
+            }
+            .map(Self)
+            .map_err(|e| to_js(&e))
         }
 
         /// The head digest (64 bytes) at `generation`, or `undefined` when this open did not
