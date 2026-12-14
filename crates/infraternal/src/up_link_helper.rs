@@ -686,7 +686,8 @@ impl Settle {
         }
         let from = self.join.data.join(IDENTITY_FOLDER);
         let to = agent.join(IDENTITY_FOLDER);
-        if std::fs::symlink_metadata(&to).is_ok() {
+        // A failure to look is an error, never "nothing there" (#801 L1).
+        if recover_settle::present(&to)? {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "the agent folder already has an identity",
@@ -1058,7 +1059,9 @@ pub(super) fn start_over(join: &Path) -> io::Result<()> {
     #[cfg(feature = "plugin-mesh")]
     if identity.is_some_and(|identity| identity.proven) {
         let mesh = join.join(IDENTITY_FOLDER).join(MESH_FOLDER);
-        if std::fs::symlink_metadata(&mesh).is_ok() {
+        // A failure to look stops the start-over (#801 L1): read as no mesh folder, it would
+        // skip the mesh crate's retirement and leave a link the failed start made.
+        if recover_settle::present(&mesh)? {
             infraternal_plugin_mesh::node::Node::start_over(&mesh)?;
         }
     }
@@ -1370,7 +1373,7 @@ fn fresh_holder_checked(
 ) -> io::Result<Holder> {
     if start_over_first
         && recovered.is_some_and(|recovered| recovered != Recovered::StartOver)
-        && std::fs::symlink_metadata(join.join(SETTLING)).is_ok()
+        && recover_settle::present(&join.join(SETTLING))?
     {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -1380,8 +1383,9 @@ fn fresh_holder_checked(
     if start_over_first {
         start_over(join)?;
     }
-    // A settle left unreconciled is [`recover`]'s, which runs first; never offer over it.
-    if std::fs::symlink_metadata(join.join(SETTLING)).is_ok() {
+    // A settle left unreconciled is [`recover`]'s, which runs first; never offer over it, nor
+    // over a marker that could not be looked at (#801 L1).
+    if recover_settle::present(&join.join(SETTLING))? {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "the pending join has an unfinished settle",
