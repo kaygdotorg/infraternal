@@ -2793,15 +2793,36 @@ fn server_init_says_joined_only_for_the_enrolled_server() {
     }
 }
 
+/// A person at `server init`'s terminal who only reads: every line said to them, in order.
+struct Reader(Vec<String>);
+
+impl super::server_device::Person for Reader {
+    fn enter(&mut self, line: &str) -> bool {
+        self.0.push(line.to_owned());
+        false
+    }
+
+    fn say(&mut self, line: &str) {
+        self.0.push(line.to_owned());
+    }
+}
+
 /// The commands `server init` prints above its foreign line, as setup itself works them out
-/// and prints them (`server_device::opening`, the same read that judged the state), and the
-/// line itself: `up`'s own commands for what is there now, then `up` with no flag (D545).
-/// Returns the commands' text.
+/// and says them at the terminal (`server_device::opened`, the same read that judged the
+/// state), and the line itself: `up`'s own commands for what is there now, then `up` with no
+/// flag (D545). Returns the commands' text, exactly as the person was shown it.
 fn printed_foreign_steps(root: &Path, server: &str) -> String {
-    let (state, above) =
-        super::server_device::opening(root, nix::unistd::geteuid().as_raw(), server, || true);
+    let mut reader = Reader(Vec::new());
+    let state = super::server_device::opened(
+        &mut reader,
+        root,
+        nix::unistd::geteuid().as_raw(),
+        server,
+        || true,
+    );
     assert_eq!(state, Some(super::server_device::State::Foreign));
-    let steps = above.expect("setup prints up's commands above its foreign line");
+    let [steps] = <[String; 1]>::try_from(reader.0)
+        .expect("setup says up's commands, and only them, above its foreign line");
     // The same commands `up` itself prints for what is there now (D545).
     assert_eq!(
         super::install::manual_steps_now(root, nix::unistd::geteuid().as_raw()).unwrap(),

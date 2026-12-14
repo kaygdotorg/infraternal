@@ -501,8 +501,7 @@ pub(crate) fn settle(facts: &io::Result<Facts>) -> Option<State> {
 /// What setup knows before it hands the computer to `up`: D's settled state ([`settle`], `None`
 /// when `up` has to run), and the text it prints above that state's line, `up`'s commands for
 /// an install it didn't make, only when the state is [`State::Foreign`], whose line says to
-/// run them. Both come from one read (`read_facts_and_steps`), and [`set_up`] prints exactly
-/// this, so a test reads what a person would see (#901, D545).
+/// run them. Both come from one read (`read_facts_and_steps`); [`opened`] prints them.
 pub(crate) fn opening(
     root: &Path,
     owner: u32,
@@ -517,6 +516,23 @@ pub(crate) fn opening(
         None
     };
     (state, above)
+}
+
+/// [`opening`], with the text above the line said to `person`: what [`set_up`] does at the
+/// terminal before it runs `up`, so a test that hands it its own [`Person`] reads exactly
+/// what a person would see (#901, D545). D's settled state, `None` when `up` has to run.
+pub(crate) fn opened(
+    person: &mut impl Person,
+    root: &Path,
+    owner: u32,
+    origin: &str,
+    active: impl FnOnce() -> bool,
+) -> Option<State> {
+    let (state, above) = opening(root, owner, origin, active);
+    if let Some(above) = above {
+        person.say(&above);
+    }
+    state
 }
 
 /// The agent's unit file under the filesystem root, as `up` writes it.
@@ -760,16 +776,12 @@ pub(crate) fn set_up(public_origin: Option<&str>) -> State {
     ) else {
         return State::Skipped(Skip::UntrustedProgram);
     };
+    let mut person = Terminal { tty };
     // The foreign line says to run the commands above: `up`'s own, printed as `up` prints
     // them (D545), from the same read that judged the state.
-    let (state, above) = opening(root, 0, &origin, service_active);
-    if let Some(above) = above {
-        let _ = writeln!(&tty, "{above}");
-    }
-    if let Some(state) = state {
+    if let Some(state) = opened(&mut person, root, 0, &origin, service_active) {
         return state;
     }
-    let mut person = Terminal { tty };
     person.say(&format!(
         "\nTo finish setup, run this in a second terminal on this computer:\n\n  sudo infraternal server setup-token\n\nthen open {origin} and enter the token.\n\n{TRUSTED_TERMINAL}"
     ));
