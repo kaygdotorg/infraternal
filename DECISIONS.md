@@ -8860,3 +8860,21 @@ access (#341 B19).
      - **An admin who still owns devices cannot remove themself.** kayg
        "agreed with the recommendation": the change is refused for now, and an
        explicit hand-over operation comes later (it is a format change).
+
+549. **No TUI (owner, 2026-12-14, #768):** "we previously discussed adding
+     a TUI for infraternal, please remove it". The interactive terminal
+     client is out of scope. This ends the two 2026-12-05 TUI amendments
+     under D311 and D473. The plain CLI stays automation-only (D311),
+     and `infraternal ssh <machine>` stays (D314). The device-code sign-in
+     and the signed-in sessions list stay, because the iPhone app and
+     #564 use them. Branch `j1869-tui` (97248aa7c3) never reached dev and
+     is deleted.
+
+550. **Join links ship without re-joining as the same computer (owner,
+     2026-12-14, #801, #1009):** "this is fine!". In this release a
+     computer already in the device list that runs the join command again
+     is refused, and told to join as a new device with
+     `sudo infraternal up <address> --start-over`. After the release, the
+     computer signs its join request with the key it already has and the
+     server checks that signature. A single start-over command for an
+     enrolled computer (#1009) is "agreed but later": after the release.
