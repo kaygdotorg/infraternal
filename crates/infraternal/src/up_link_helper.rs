@@ -555,7 +555,8 @@ pub(super) struct Settle {
     #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
     mesh_state: Option<std::path::PathBuf>,
     /// Whether [`Self::apply`] moved the key into `mesh_state`, so [`Self::undo`] gives back
-    /// only a key it moved, never one an earlier install left there.
+    /// only a key it moved, never one an earlier install left there. It stays set until the
+    /// undo has brought the key back ([`Self::may_leave_keys_for_rollback`]).
     #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
     moved_key: std::sync::atomic::AtomicBool,
 }
@@ -611,8 +612,16 @@ impl Settle {
     ///
     /// A platform whose undo puts a key back from elsewhere in the agent's state as a step of
     /// its own answers true until that step is done too, here.
+    ///
+    /// On a Mac that step is the key's return from the node's state folder
+    /// ([`Self::return_mesh_key`]): the rename can bring the identity back while the key stays
+    /// in that folder (a name in the way, so `macos_key::return_join_key` replaces nothing),
+    /// and an installer's rollback removes that folder whole, the key with it (#876).
     pub(super) fn may_leave_keys_for_rollback(&self) -> bool {
-        !self.identity_back.load(Ordering::SeqCst)
+        let keys_out = !self.identity_back.load(Ordering::SeqCst);
+        #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+        let keys_out = keys_out || self.moved_key.load(Ordering::SeqCst);
+        keys_out
     }
 
     /// The same settle, whose [`Self::undo`] fails at `step`.
@@ -918,18 +927,21 @@ impl Settle {
 
     /// Bring a Mac's key back from the node's state folder into the identity folder `identity`
     /// of the pending join, if [`Self::apply`] moved it (`macos_key::return_join_key`).
+    ///
+    /// The moved flag is cleared only once the key is back: when the return fails, the key
+    /// may still be in the state folder, and [`Self::may_leave_keys_for_rollback`] then tells
+    /// [`activate_settled`] to hold the installer, whose rollback would remove that folder.
     #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
     fn return_mesh_key(&self, identity: &Path) -> io::Result<()> {
-        let moved = self
-            .moved_key
-            .swap(false, std::sync::atomic::Ordering::SeqCst);
         match &self.mesh_state {
-            Some(state) if moved => {
+            Some(state) if self.moved_key.load(Ordering::SeqCst) => {
                 open_join_folder(&self.join.data)?;
                 infraternal_plugin_mesh::macos_key::return_join_key(
                     state,
                     &identity.join(MESH_FOLDER),
-                )
+                )?;
+                self.moved_key.store(false, Ordering::SeqCst);
+                Ok(())
             }
             _ => Ok(()),
         }

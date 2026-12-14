@@ -2753,23 +2753,52 @@ async fn a_macs_committed_install_keeps_a_marker_it_cannot_prove() {
     assert!(key_in_state(&root.0));
 }
 
-/// A Mac's undo that failed before it moved anything (F2), after which the rollback removed
-/// the agent's and the state folder: the marker stays and the next run must start over.
+/// A Mac's undo that failed before it moved anything (F2), while the key the settle moved is
+/// still in the node's state folder: the undo's error is no refusal ([`super::left_unchanged`]),
+/// yet the installer is held (`Settle::may_leave_keys_for_rollback`, #876), so its rollback keeps the
+/// state folder and the key. The next run recovers the join with the same keys.
 #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
 #[tokio::test]
-async fn a_macs_failed_undo_makes_the_next_run_start_over() {
+async fn a_macs_failed_undo_holds_the_install_and_keeps_the_keys() {
     let root = Scratch::new();
     let (join, offer, settle, agent) = settled_join(&root).await;
     let settle = settle.failing_undo_at(UndoStep::Reset);
+    let mut held = false;
     let result = activate_settled(
         Some(&settle),
         &agent,
         &mut (),
         |&mut ()| Err(io::Error::other("the service did not start")),
         |&mut ()| Ok(()),
-        |&mut ()| panic!("the installer is held only after a refused undo"),
+        |&mut ()| held = true,
     );
-    assert_eq!(result.unwrap_err().to_string(), "the service did not start");
+    let error = result.unwrap_err();
+    assert!(super::kept_for_next_up(&error), "{error}");
+    assert!(held, "the installer was not held");
+    assert!(key_in_state(&root.0), "the key left the state folder");
+    assert!(marked(&join));
+    let (outcome, removals) = recovered_mac(
+        &root.0,
+        &join,
+        &agent,
+        InstallState::Unfinished,
+        Some(settle.offer),
+    );
+    assert_eq!(outcome.unwrap(), Recovered::Fresh);
+    assert_eq!(removals, 1);
+    assert!(!marked(&join));
+    let again = fresh_holder(&join, "build-01".to_owned(), false).unwrap();
+    assert_eq!(again.offer(), &offer);
+}
+
+/// A Mac join whose key went with the agent's and the state folder anyway (a rollback cut
+/// off by a crash, or one run by hand): the marker stays and the next run must start over.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+#[tokio::test]
+async fn a_mac_join_whose_key_went_with_the_rollback_starts_over() {
+    let root = Scratch::new();
+    let (join, offer, settle, agent) = settled_join(&root).await;
+    settle.apply(&agent).unwrap();
     assert!(marked(&join));
     std::fs::remove_dir_all(&agent).unwrap();
     std::fs::remove_dir_all(mac_mesh_state(&root.0)).unwrap();
