@@ -347,13 +347,19 @@ pub(super) fn present(path: &Path) -> io::Result<bool> {
 /// the fixed settle name), or `None` when `data` holds no identity an offer can be made from.
 ///
 /// # Errors
-/// The installation's key file breaks a rule, or a filesystem error; or the offer could not be
-/// read for any reason but the identity being unusable ([`no_usable_offer`]), with fixed text
-/// that names the error's kind and says to run up again.
+/// The installation's key file could not be read or breaks a rule, or the offer could not be
+/// read for any reason but the identity being unusable ([`no_usable_offer`]): each with the
+/// fixed text of [`unreadable_identity`], which names the error's kind and says to run up
+/// again.
 fn settled_offer(
     data: &Path,
 ) -> io::Result<Option<(uuid::Uuid, infraternal_roster::join_link::HostOffer)>> {
-    let Some(installation) = infraternal_agent::browser_peers::stored_installation(data)? else {
+    // The installation's key is read first, and a failure there is no different from one
+    // building the offer: the same fixed text, never the system's (#801 L1). No key at all
+    // stays "no identity here".
+    let Some(installation) = infraternal_agent::browser_peers::stored_installation(data)
+        .map_err(|error| unreadable_identity(&error))?
+    else {
         return Ok(None);
     };
     let home = IdentityHome {
@@ -373,20 +379,26 @@ fn settled_offer(
     // recovery then says to start over, or that the folder is not this join's. Any other
     // failure to read it, a transient one among them, is an error that says to run up again
     // and never asks to start over (#801 L1): a start-over would retire an approved identity.
-    // The text names only the error's kind: what a parser or the system said about the files
-    // stays out of it. Reading may already have tidied the mesh folder (the store sweeps its
-    // own leftover temporary files), so the text promises nothing about the files.
     match offer {
         Ok(offer) => Ok(Some((installation, offer))),
         Err(error) if no_usable_offer(&error) => Ok(None),
-        Err(error) => Err(io::Error::new(
-            error.kind(),
-            format!(
-                "up could not read this device's identity to recover its join ({}); run infraternal up again, and report this if it happens again",
-                error.kind()
-            ),
-        )),
+        Err(error) => Err(unreadable_identity(&error)),
     }
+}
+
+/// The error recovery stops with when it could not read the identity it would take back
+/// ([`settled_offer`]): it says to run up again and keeps `error`'s kind (#801 L1). The text
+/// names only the kind: what a parser or the system said about the files stays out of it.
+/// Reading may already have tidied the mesh folder (the store sweeps its own leftover
+/// temporary files), so the text promises nothing about the files.
+fn unreadable_identity(error: &io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!(
+            "up could not read this device's identity to recover its join ({}); run infraternal up again, and report this if it happens again",
+            error.kind()
+        ),
+    )
 }
 
 /// Whether `error`, from building the offer of an identity, says no offer can be made from

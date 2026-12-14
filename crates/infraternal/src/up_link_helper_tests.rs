@@ -1761,6 +1761,38 @@ async fn only_a_mesh_key_that_breaks_a_rule_asks_to_start_over() {
     );
 }
 
+/// The installation's own key in the identity recovery would take back cannot be opened
+/// (#801 L1): a real `EACCES` from the system. Recovery stops with the same fixed text as a
+/// failed read of the offer, naming only the kind and saying to run up again, never the
+/// system's own text or [`Recovered::StartOver`]. Once the key can be read, the same recovery
+/// takes the settle back. The test user must be one the mode binds (not root), as the
+/// runner's rows are.
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
+#[tokio::test]
+async fn an_installation_key_that_cannot_be_opened_says_to_run_up_again() {
+    let root = Scratch::new();
+    let (join, _, settle, agent) = settled_join(&root).await;
+    settle.apply(&agent).unwrap();
+    let key = agent.join(IDENTITY_FOLDER).join("key");
+    let mode = std::fs::symlink_metadata(&key).unwrap().mode() & 0o777;
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(
+        std::fs::File::open(&key).is_err(),
+        "the test user can open a 0000 file; run it as a user the mode binds"
+    );
+    let error = recovered(&join, &agent, InstallState::Unfinished).unwrap_err();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+    assert_eq!(
+        error.to_string(),
+        "up could not read this device's identity to recover its join (permission denied); run infraternal up again, and report this if it happens again"
+    );
+    assert!(marked(&join));
+    assert_eq!(
+        recovered(&join, &agent, InstallState::Unfinished).unwrap(),
+        Recovered::Fresh
+    );
+}
+
 /// Only a refusal that carries its own type means no offer can be made from an identity
 /// (#801 L1). An error kind alone never does: not a real `EACCES`, not a machine ID the
 /// mesh enrolment could not read (both `PermissionDenied`), not a bare `InvalidData`. An
