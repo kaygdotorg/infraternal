@@ -589,8 +589,11 @@ pub fn holds_anchor(home: &IdentityHome) -> io::Result<bool> {
 /// and keys and recovers anchor-only. A re-joining host is refused: its sets are switched only
 /// by [`rejoin::finish_in`].
 ///
+/// Both are reached only through folders that are the identity's own ([`pinned_set`]): a link
+/// or another device anywhere on the way refuses the call before anything is removed.
+///
 /// # Errors
-/// A re-joining host, or a filesystem error.
+/// A re-joining host, a link or another device on the way to the pin, or a filesystem error.
 pub fn unpin_link_join(home: &IdentityHome) -> io::Result<()> {
     if rejoin::on_disk(home)? {
         return Err(io::Error::new(
@@ -598,9 +601,11 @@ pub fn unpin_link_join(home: &IdentityHome) -> io::Result<()> {
             "this device is re-joining",
         ));
     }
-    let (anchor, store) = paths(home)?;
-    remove_store(&store)?;
-    match std::fs::remove_file(&anchor) {
+    let Some((base, device)) = pinned_set(home)? else {
+        return Ok(());
+    };
+    remove_store(&base.join(STORE_DIRECTORY), device)?;
+    match std::fs::remove_file(base.join(ANCHOR_FILE)) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
@@ -608,8 +613,66 @@ pub fn unpin_link_join(home: &IdentityHome) -> io::Result<()> {
     rejoin::sync_folder(&home.data.join(IDENTITY_DIRECTORY))
 }
 
-/// Remove the stored roster folder `store` and everything in it (#801 L1), never leaving the
-/// device of the folder it is in: every folder in it is first looked at without following a
+/// The folder holding the anchor and the stored roster of `home` (the set `roster-current`
+/// names, or the identity folder itself without a pointer), and the identity folder's device;
+/// `None` when a folder on the way is not there, so there is nothing to take back.
+///
+/// Every folder from the identity folder down to that one is looked at without following a
+/// link (#801 L1): each must be a folder, not a link, and on the identity folder's device. A
+/// valid pointer can name a set inside a `roster-sets` that is a link to somewhere else, and
+/// a path built through it would reach a roster and an anchor that are not this identity's,
+/// so a link there refuses the call. Unlike [`paths`], nothing is made on the way.
+///
+/// # Errors
+/// A link, something that is not a folder, or a folder on another device on the way, a
+/// malformed pointer, or a filesystem error.
+fn pinned_set(home: &IdentityHome) -> io::Result<Option<(PathBuf, u64)>> {
+    let identity = home.data.join(IDENTITY_DIRECTORY);
+    let Some(device) = own_folder(&identity, None)? else {
+        return Ok(None);
+    };
+    let Some(set) = rejoin::current_set(&identity)? else {
+        return Ok(Some((identity, device)));
+    };
+    let sets = identity.join(rejoin::SETS_DIRECTORY);
+    for step in [&sets, &set] {
+        if own_folder(step, Some(device))?.is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(Some((set, device)))
+}
+
+/// The device of the folder at `path`, looked at without following a link, or `None` when
+/// nothing is there. With `device`, the folder must be on it.
+///
+/// # Errors
+/// A link or something else that is not a folder at `path`, a folder on another device than
+/// `device`, or a filesystem error.
+fn own_folder(path: &Path, device: Option<u64>) -> io::Result<Option<u64>> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not a folder of this device's identity (a link or a file is there), so up removed nothing of the stored roster; report this before you run infraternal up again",
+                path.display()
+            ),
+        ));
+    }
+    let found = device_of(&metadata);
+    if device.is_some_and(|device| device != found) {
+        return Err(on_another_device(path));
+    }
+    Ok(Some(found))
+}
+
+/// Remove the stored roster folder `store` and everything in it (#801 L1), never leaving
+/// `device`, the identity folder's: every folder in it is first looked at without following a
 /// link ([`same_device_tree`]), and one on another device (something mounted there) refuses
 /// the removal before anything is removed. Then [`std::fs::remove_dir_all`] removes it, which
 /// never follows a link inside it either. Nothing at `store` is not an error.
@@ -619,9 +682,7 @@ pub fn unpin_link_join(home: &IdentityHome) -> io::Result<()> {
 ///
 /// # Errors
 /// A folder on another device, or a filesystem error.
-fn remove_store(store: &Path) -> io::Result<()> {
-    let parent = store.parent().unwrap_or(store);
-    let device = device_of(&std::fs::symlink_metadata(parent)?);
+fn remove_store(store: &Path, device: u64) -> io::Result<()> {
     match same_device_tree(store, device) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -645,18 +706,23 @@ fn same_device_tree(path: &Path, device: u64) -> io::Result<()> {
         return Ok(());
     }
     if device_of(&metadata) != device {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "{} is on another device (something is mounted there), so up removed nothing of the stored roster; report this before you run infraternal up again",
-                path.display()
-            ),
-        ));
+        return Err(on_another_device(path));
     }
     for entry in std::fs::read_dir(path)? {
         same_device_tree(&entry?.path(), device)?;
     }
     Ok(())
+}
+
+/// The refusal for the folder at `path` on another device than the identity folder's.
+fn on_another_device(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "{} is on another device (something is mounted there), so up removed nothing of the stored roster; report this before you run infraternal up again",
+            path.display()
+        ),
+    )
 }
 
 /// The device `metadata`'s file is on. In tests a folder named by [`seem_mounted`] reads as

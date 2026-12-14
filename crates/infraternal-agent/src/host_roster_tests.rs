@@ -1276,6 +1276,81 @@ fn the_link_undo_never_removes_a_mounted_folder_in_the_stored_roster() {
     assert!(std::fs::symlink_metadata(&store).is_err());
 }
 
+/// Taking back a link pin reaches the anchor and the stored roster only through the
+/// identity's own folders (#801 L1). A valid pointer names a set, but the way to it goes
+/// through a link (`roster-sets` itself, or the set folder) to a folder outside the identity
+/// that holds a roster and an anchor, or through a set folder on another device: the undo is
+/// refused with that folder named, and everything outside, the identity's own anchor and its
+/// stored roster all stay.
+#[test]
+fn the_link_undo_never_follows_a_link_to_a_set_outside_the_identity() {
+    use std::os::unix::fs::symlink;
+    const SET: &str = "0123456789abcdef0123456789abcdef";
+    for way in ["sets link", "set link", "set mounted"] {
+        let data = Scratch::new();
+        let home = home(&data);
+        let old = TestRoster::admitting(&home);
+        drop(admitted_host(&home, &old));
+        let identity = home.data.join(crate::browser_peers::IDENTITY_DIRECTORY);
+        let outside = data.0.join("outside");
+        let theirs = outside.join(SET);
+        std::fs::create_dir_all(theirs.join(STORE_DIRECTORY)).unwrap();
+        std::fs::write(theirs.join(ANCHOR_FILE), b"their anchor").unwrap();
+        std::fs::write(theirs.join(STORE_DIRECTORY).join("notes"), b"theirs").unwrap();
+        let sets = identity.join(rejoin::SETS_DIRECTORY);
+        let named = match way {
+            "sets link" => {
+                symlink(&outside, &sets).unwrap();
+                sets.clone()
+            }
+            "set link" => {
+                std::fs::create_dir(&sets).unwrap();
+                symlink(&theirs, sets.join(SET)).unwrap();
+                sets.join(SET)
+            }
+            _ => {
+                std::fs::create_dir_all(sets.join(SET).join(STORE_DIRECTORY)).unwrap();
+                std::fs::write(sets.join(SET).join(ANCHOR_FILE), b"set anchor").unwrap();
+                seem_mounted(&sets.join(SET));
+                sets.join(SET)
+            }
+        };
+        symlink(SET, identity.join(rejoin::CURRENT_LINK)).unwrap();
+        let refused = unpin_link_join(&home).unwrap_err();
+        seem_unmounted();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{way}");
+        let why = if way == "set mounted" {
+            "is on another device (something is mounted there)"
+        } else {
+            "is not a folder of this device's identity (a link or a file is there)"
+        };
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "{} {why}, so up removed nothing of the stored roster; report this before you run infraternal up again",
+                named.display()
+            ),
+            "{way}"
+        );
+        assert_eq!(
+            std::fs::read(theirs.join(ANCHOR_FILE)).unwrap(),
+            b"their anchor",
+            "{way}"
+        );
+        assert_eq!(
+            std::fs::read(theirs.join(STORE_DIRECTORY).join("notes")).unwrap(),
+            b"theirs",
+            "{way}"
+        );
+        assert!(identity.join(ANCHOR_FILE).is_file(), "{way}");
+        assert!(identity.join(STORE_DIRECTORY).is_dir(), "{way}");
+        if way == "set mounted" {
+            assert!(sets.join(SET).join(ANCHOR_FILE).is_file());
+            assert!(sets.join(SET).join(STORE_DIRECTORY).is_dir());
+        }
+    }
+}
+
 /// `up` link mode's disk reads and its one undo (#801 L1): the key file names its
 /// installation, an anchor shows on disk (and so does the re-joining state), and taking back a
 /// pin removes the roster and the anchor but keeps the key. A re-joining host is never unpinned
