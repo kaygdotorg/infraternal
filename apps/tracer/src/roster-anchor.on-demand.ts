@@ -25,7 +25,7 @@
  * deployment is a deliberate reset (clearing site data), never a server answer.
  */
 import { checkSession, post, rosterSignInSettled } from "./auth";
-import { ANCHOR_BYTES, anchorFloor, decodeAnchorCode, encodeAnchorCode, higherAnchor, RosterRefusedError, sameRoster } from "../../../packages/browser-peer/src/anchor";
+import { anchorFloor, decodeAnchorCode, encodeAnchorCode, higherAnchor, sameRoster } from "../../../packages/browser-peer/src/anchor";
 import type { SavedRoster } from "../../../packages/browser-peer/src/roster";
 import { createKvStore } from "./kv-store";
 
@@ -33,20 +33,8 @@ import { createKvStore } from "./kv-store";
 const { read, write, readModifyWrite } = createKvStore("infraternal-roster", "roster storage");
 /** Key of the trusted anchor (from the sealed copy, a pin code or a verified roster). */
 const ANCHOR_KEY = "anchor";
-/**
- * Key of the verified roster copy ({@link SavedRoster}). It names the roster rules version, the same "v2" as the
- * checkpoint digest domain in crates/infraternal-roster/src/object.rs, and the two change together. A copy saved under
- * older rules holds a state those rules produced, and the new verifier refuses its checkpoint as `tampered`. Reading it
- * as the saved copy would stop every terminal open in a browser that only upgraded. Under its own key the old copy is
- * not taken as the starting point: the next check replays the roster from genesis, then saves a copy under this key.
- *
- * The old copy still names the head this browser verified, and the floor alone does not: another history of the same
- * length could leave out a removal the browser already saw. So the old copy stays until a replay has reached exactly
- * its head ({@link rosterStart}), and only then is it deleted (#951).
- */
-const SAVED_KEY = "saved-v2";
-/** Key of a copy saved under the previous roster rules. Its head must be reached again before it is deleted. */
-const OLD_SAVED_KEY = "saved";
+/** Key of the verified roster copy ({@link SavedRoster}). */
+const SAVED_KEY = "saved";
 /** Key of the account sealing key and its account. */
 const SEAL_KEY = "seal";
 /** Key of the highest floor already sealed to the server, so an unchanged anchor is not resent. */
@@ -232,66 +220,6 @@ export function savedRoster(): Promise<SavedRoster | undefined> {
   return read<SavedRoster>(SAVED_KEY);
 }
 
-/** Encoded size of a roster checkpoint pin (`Pin::BYTES` in crates/infraternal-roster/src/object.rs). */
-const PIN_BYTES = 4 + 32 + 8 + 64 + 64;
-/** Format marker at the start of a roster checkpoint pin ("IFR2", `FORMAT_MARKER` in the same file). */
-const PIN_MARKER = [0x49, 0x46, 0x52, 0x32];
-
-/** What a roster check starts from ({@link rosterStart}). */
-export interface RosterStart {
-  /** This browser's verified copy under the current rules, if it has one. */
-  saved?: SavedRoster;
-  /**
-   * Without `saved`: the pin of the copy this browser saved under older roster rules, for `verifyRoster`'s `seen`. The
-   * replay from genesis must reach exactly the head it names (#951).
-   */
-  seen?: Uint8Array;
-}
-
-/**
- * What the next roster check for `anchor` starts from: the current copy, or, without one, the head an older copy saw.
- *
- * Both keys are read in one transaction (#951). Another tab's {@link keepVerifiedRoster} saves the current copy and
- * deletes the old one in one transaction too, so this read sees the copy before that save (the old copy and its pin) or
- * after it (the current copy), never the moment between two reads where neither is there and the check would replay
- * on the floor alone.
- *
- * An old copy of another roster than `anchor` binds nothing (that roster is no longer trusted here) and is skipped. An
- * old copy of this roster whose pin is missing or malformed would silently drop the head check, so it is refused.
- *
- * @throws {@link RosterRefusedError} `malformed` when the old copy is damaged.
- */
-export async function rosterStart(anchor: Uint8Array): Promise<RosterStart> {
-  const [saved, old] = await readModifyWrite<[unknown, unknown]>((store, done) => {
-    const savedRequest = store.get(SAVED_KEY);
-    const oldRequest = store.get(OLD_SAVED_KEY);
-    // Requests in one transaction answer in order, so the current copy is read by now.
-    oldRequest.onsuccess = () => done([savedRequest.result, oldRequest.result]);
-  });
-  if (saved !== undefined) return { saved: saved as SavedRoster };
-  if (old === undefined) return {};
-  const seen = oldPin(old, anchor);
-  return seen ? { seen } : {};
-}
-
-/**
- * The pin of an old saved copy when it belongs to the roster of `anchor`, or `undefined` for another roster's copy.
- *
- * @throws {@link RosterRefusedError} `malformed` when the copy is not a saved roster with an anchor and a pin.
- */
-function oldPin(old: unknown, anchor: Uint8Array): Uint8Array | undefined {
-  const copy = old as Partial<SavedRoster> | null;
-  const damaged = (): RosterRefusedError =>
-    new RosterRefusedError("malformed", "this browser's roster copy from an older version is damaged; clear this site's data and sign in again");
-  if (typeof copy !== "object" || copy === null || !(copy.anchor instanceof Uint8Array) || copy.anchor.length !== ANCHOR_BYTES) {
-    throw damaged();
-  }
-  if (!sameRoster(copy.anchor, anchor)) return undefined;
-  const pin = copy.pin;
-  if (!(pin instanceof Uint8Array) || pin.length !== PIN_BYTES || PIN_MARKER.some((byte, at) => pin[at] !== byte)) throw damaged();
-  return pin;
-}
-
 /**
  * Keep a newly verified roster: save the copy, raise the trusted anchor, and seal the higher floor
  * for the account. Sealing is best effort; the local copy already protects this browser.
@@ -314,8 +242,6 @@ export async function keepVerifiedRoster(saved: SavedRoster): Promise<void> {
       if (!next) return; // another roster than the trusted one: keep everything as it is
       const newer = !current || !sameRoster(current.anchor, saved.anchor) || saved.generation > current.generation;
       if (newer) store.put(saved, SAVED_KEY);
-      // Every check without a current copy passed the old copy's head (rosterStart), so it binds nothing more.
-      store.delete(OLD_SAVED_KEY);
       if (next !== anchor) { store.put(next.slice(), ANCHOR_KEY); changed = true; }
       done(next);
     };

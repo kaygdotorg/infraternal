@@ -29,16 +29,12 @@ interface Vector {
   host_b_identity: string;
 }
 
-/**
- * A native checkpoint of the vector's head, pinned under the roster rules v2 and v1, written by
- * crates/infraternal-browser-peer/tests/roster_pin.rs (#951 A4″).
- */
+/** A native checkpoint of the vector's head and its pin, written by crates/infraternal-browser-peer/tests/roster_pin.rs (#951). */
 interface CheckpointVector {
   anchor: string;
   generation: number;
   checkpoint: string;
-  pin_v2: string;
-  pin_v1: string;
+  pin: string;
 }
 
 /** Standard base64 to bytes. */
@@ -53,7 +49,7 @@ beforeAll(async () => {
   const wasm = await Bun.file(new URL("../vendor/infraternal_browser_peer_bg.wasm", import.meta.url)).arrayBuffer();
   await initWasm({ module_or_path: wasm });
   vector = await Bun.file(new URL("../../../contracts/vectors/browser-roster/tab-roster-v1.json", import.meta.url)).json();
-  checkpoints = await Bun.file(new URL("../../../contracts/vectors/browser-roster/tab-roster-checkpoint-v2.json", import.meta.url)).json();
+  checkpoints = await Bun.file(new URL("../../../contracts/vectors/browser-roster/tab-roster-checkpoint.json", import.meta.url)).json();
 });
 
 /** A server that serves `changes` after the asked generation, with genesis on the first page. */
@@ -96,29 +92,22 @@ describe("tab roster pin (#580 JPIN)", () => {
     next.release();
   });
 
-  test("native and WASM agree on checkpoints: a v2 copy from native opens, a v1 copy is tampered (#951 A4″ P2)", async () => {
-    // The WASM build's own checkpoint of the same head is byte for byte the native one, under the same v2 pin.
+  test("native and WASM agree on checkpoints: the native copy of the same head opens here (#951)", async () => {
+    // The WASM build's own checkpoint of the same head is byte for byte the native one, under the same pin.
     const fresh = await verifyRoster({ anchor: bytes(vector.anchor), fetchPage: server(vector.changes) });
     expect(fresh.saved.checkpoint).toEqual(bytes(checkpoints.checkpoint));
-    expect(fresh.saved.pin).toEqual(bytes(checkpoints.pin_v2));
+    expect(fresh.saved.pin).toEqual(bytes(checkpoints.pin));
     fresh.release();
-    const saved = (pin: string) => ({
+    const saved = {
       anchor: bytes(checkpoints.anchor),
       checkpoint: bytes(checkpoints.checkpoint),
-      pin: bytes(pin),
+      pin: bytes(checkpoints.pin),
       generation: checkpoints.generation,
-    });
-    const opened = await verifyRoster({ anchor: bytes(checkpoints.anchor), saved: saved(checkpoints.pin_v2), fetchPage: server([], false) });
+    };
+    const opened = await verifyRoster({ anchor: bytes(checkpoints.anchor), saved, fetchPage: server([], false) });
     expect(opened.generation).toBe(3);
     expect(opened.nodeIdentity(bytes(vector.host_b))).toEqual(bytes(vector.host_b_identity));
     opened.release();
-    const error = await verifyRoster({ anchor: bytes(checkpoints.anchor), saved: saved(checkpoints.pin_v1), fetchPage: server([], false) }).catch((e) => e);
-    expect(error).toBeInstanceOf(RosterRefusedError);
-    expect((error as RosterRefusedError).kind).toBe("tampered");
-    // The v1 pin still names the head: as `seen`, a replay from genesis reaches it and verifies (#951).
-    const replayed = await verifyRoster({ anchor: bytes(vector.anchor), seen: bytes(checkpoints.pin_v1), fetchPage: server(vector.changes) });
-    expect(replayed.generation).toBe(3);
-    replayed.release();
   });
 
   test("forged: a change the admins did not sign is refused as tampering", async () => {
@@ -131,31 +120,6 @@ describe("tab roster pin (#580 JPIN)", () => {
     const sealed = withFloor(bytes(vector.anchor), 3);
     const error = await verifyRoster({ anchor: sealed, fetchPage: server(vector.changes.slice(0, 2)) }).catch((e) => e);
     expect((error as RosterRefusedError).kind).toBe("rollback");
-  });
-
-  test("a copy saved under older rules: the replay must reach its exact head, or it is tampering (#951)", async () => {
-    const seenAt2 = await verifyRoster({ anchor: bytes(vector.anchor), fetchPage: server(vector.changes.slice(0, 2)) });
-    const seen = seenAt2.saved.pin;
-    seenAt2.release();
-    // The true history passes through the seen head and verifies past it.
-    const replayed = await verifyRoster({ anchor: bytes(vector.anchor), seen, fetchPage: server(vector.changes) });
-    expect(replayed.generation).toBe(3);
-    replayed.release();
-    // Another head at generation 2 (the pin's head digest starts at byte 44) is another history: refused.
-    const other = seen.slice();
-    other[44] ^= 1;
-    const error = await verifyRoster({ anchor: bytes(vector.anchor), seen: other, fetchPage: server(vector.changes) }).catch((e) => e);
-    expect(error).toBeInstanceOf(RosterRefusedError);
-    expect((error as RosterRefusedError).kind).toBe("tampered");
-    // Stopping short of the seen head is a rollback, whatever the anchor's floor.
-    const short = await verifyRoster({ anchor: bytes(vector.anchor), seen, fetchPage: server(vector.changes.slice(0, 1)) }).catch((e) => e);
-    expect((short as RosterRefusedError).kind).toBe("rollback");
-    // A readable saved copy supersedes the old one, which is then not passed on.
-    const first = await verifyRoster({ anchor: bytes(vector.anchor), fetchPage: server(vector.changes) });
-    const next = await verifyRoster({ anchor: first.saved.anchor, saved: first.saved, seen: other, fetchPage: server(vector.changes) });
-    expect(next.generation).toBe(3);
-    first.release();
-    next.release();
   });
 
   test("missing: no saved copy and no roster on the server fails closed", async () => {

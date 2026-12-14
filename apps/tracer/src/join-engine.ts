@@ -28,7 +28,7 @@ import * as browserPeer from "../../../packages/browser-peer/vendor/infraternal_
 import { loadBrowserPeerWasm } from "../../../packages/browser-peer/src";
 import { RosterRefusedError } from "../../../packages/browser-peer/src/anchor";
 import { sameRoster, verifyRoster, type RosterPage, type VerifiedRoster } from "../../../packages/browser-peer/src/roster";
-import { keepVerifiedRoster, rosterStart, trustedAnchor, type RosterStart } from "./roster-anchor.on-demand";
+import { keepVerifiedRoster, savedRoster, trustedAnchor } from "./roster-anchor.on-demand";
 
 /**
  * The operation the approver's roster allows for this offer (§7 "Which operation"): `add`,
@@ -237,16 +237,12 @@ const realEngine: JoinEngine = {
     const anchor = await trustedAnchor();
     if (!anchor) throw new JoinEngineError("no-roster", "this browser has no trusted roster anchor");
     const reuse = lastVerified && sameRoster(lastVerified.saved.anchor, anchor) ? lastVerified : undefined;
+    const saved = reuse?.saved ?? (await savedRoster());
     let verified: VerifiedRoster;
-    let start: RosterStart = {};
     try {
-      // The saved copy and an older copy's head come from one read, so another tab's save never falls between them (#951).
-      start = reuse ? { saved: reuse.saved } : await rosterStart(anchor);
-      const { saved, seen } = start;
       verified = await verifyRoster({
         anchor,
         ...(saved ? { saved } : {}),
-        ...(seen ? { seen } : {}),
         ...(reuse ? { current: reuse } : {}),
         fetchPage: (after) => post<RosterPage>("roster", after === undefined ? {} : { after }),
       });
@@ -254,7 +250,7 @@ const realEngine: JoinEngine = {
       if (error instanceof RosterRefusedError && error.kind === "missing") throw new JoinEngineError("no-roster", error.message);
       throw new JoinEngineError("roster", error instanceof Error ? error.message : "roster check failed");
     }
-    if (verified.saved !== start.saved) await keepVerifiedRoster(verified.saved);
+    if (verified.saved !== saved) await keepVerifiedRoster(verified.saved);
     holders.set(verified, (holders.get(verified) ?? 0) + 1);
     if (verified !== lastVerified) {
       const previous = lastVerified;
