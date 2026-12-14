@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
-# The pinned Zig cannot be swapped through INFRATERNAL_ZIG (#328 P3-2, D213).
+# The pinned Zig cannot be swapped through INFRATERNAL_ZIG (#328 P3-2, D213),
+# and a failed staging run leaves nothing behind (#1047).
 #
 # scripts/auth-toolchain trusts INFRATERNAL_ZIG only as the verified nix store
 # output of nix/zig.nix. A look-alike directory whose `zig version` prints the
 # pinned version must be refused, and nothing may be installed from it.
+#
+# Its staging folder can hold read-only folders (the store copy is read-only
+# until it is made writable), and a leftover one once broke a CI cold wipe. A
+# run that fails with such folders staged must still delete its staging folder.
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 scratch="$(mktemp -d)"
-trap 'rm -rf -- "$scratch"' EXIT
+# A failing check below can leave read-only folders here, so make them writable first.
+trap 'chmod -R u+w -- "$scratch" 2>/dev/null || :; rm -rf -- "$scratch"' EXIT
 mkdir -p "$scratch/fake" "$scratch/target"
 printf '#!/bin/sh\necho 0.17.1\n' > "$scratch/fake/zig"
 chmod 755 "$scratch/fake/zig"
@@ -23,3 +29,33 @@ fi
 grep -q 'nix store output' "$scratch/error" || {
     printf 'FAIL: unexpected refusal: %s\n' "$(cat "$scratch/error")" >&2; exit 1; }
 printf 'PASS: a look-alike INFRATERNAL_ZIG is refused\n'
+
+# A stand-in curl stages a read-only folder beside its output file, the way an
+# interrupted store copy would, then fails. No network is used.
+mkdir -p "$scratch/bin" "$scratch/target2"
+cat > "$scratch/bin/curl" <<'CURL'
+#!/usr/bin/env bash
+while (($#)); do
+    if [[ $1 == -o ]]; then out=$2; break; fi
+    shift
+done
+deep="$(dirname -- "$out")/lib/deep"
+mkdir -p "$deep"
+printf 'x' > "$deep/file.zig"
+chmod 555 "$deep" "$(dirname -- "$deep")"
+exit 22
+CURL
+chmod 755 "$scratch/bin/curl"
+if env -u INFRATERNAL_ZIG PATH="$scratch/bin:$PATH" CARGO_TARGET_DIR="$scratch/target2" \
+    "$root/scripts/auth-toolchain" 2> "$scratch/error2"; then
+    printf 'FAIL: auth-toolchain succeeded although its download failed\n' >&2
+    exit 1
+fi
+[[ -d "$scratch/target2/auth-tools" ]] || {
+    printf 'FAIL: the staging run never started: %s\n' "$(cat "$scratch/error2")" >&2; exit 1; }
+left="$(find "$scratch/target2/auth-tools" -mindepth 1 -maxdepth 1 -print)"
+if [[ -n "$left" ]]; then
+    printf 'FAIL: a failed staging run left %s\n' "$left" >&2
+    exit 1
+fi
+printf 'PASS: a failed staging run deletes its read-only staging folder\n'

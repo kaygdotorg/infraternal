@@ -220,6 +220,7 @@ def main():
 
     ci_lanes_cover_gate()
     free_space_guard()
+    cold_wipe_clears_read_only_folders()
 
     # Exercise runtime selection without executing a foreign image. The real
     # key-memory dispatcher must call prlimit only for the host's shipping target.
@@ -256,6 +257,61 @@ def free_space_guard():
     verify = (ROOT / "scripts/verify").read_text()
     assert verify.count("rust_require_free_space ") == 2, "lane and fast/iterate must both check free space"
     print("free-space guard: refuses below the threshold, names both numbers, overridable PASS")
+
+
+def cold_wipe_clears_read_only_folders():
+    """The CI cold wipe empties a target that holds read-only folders (#1047).
+
+    A Zig staging copy of a read-only Nix store path once survived in a warm target, and the
+    cold start's bare `rm -rf` failed on it, so the lane died before any row. This runs the
+    workflow's own wipe lines (the chmod line and the `rm -rf` after it) against such a tree,
+    and against a target that is a link, which must be unlinked without making the folder it
+    points at writable.
+    """
+    lines = (ROOT / ".forgejo/workflows/gate.yml").read_text().splitlines()
+    wipe_at = [i for i, line in enumerate(lines) if line.strip() == 'rm -rf -- "$target"']
+    assert len(wipe_at) == 1, wipe_at
+    wipe = "\n".join(line.strip() for line in lines[wipe_at[0] - 1:wipe_at[0] + 1])
+    assert "chmod -R u+w" in wipe, f"the cold wipe no longer makes the target writable first:\n{wipe}"
+
+    def read_only_tree(top):
+        folder = top / "auth-tools/download.TEST/lib/deep"
+        folder.mkdir(parents=True)
+        (folder / "file.zig").write_text("x")
+        for path in (folder, folder.parent, folder.parent.parent):
+            path.chmod(0o555)
+        return folder
+
+    def run(script, target):
+        return subprocess.run(["bash", "-c", "set -euo pipefail\n" + script, "wipe"],
+                              env=dict(os.environ, target=str(target)), capture_output=True, text=True)
+
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        try:
+            target = root / "target"
+            read_only_tree(target)
+            if os.geteuid() != 0:
+                # Without the chmod line the same tree defeats `rm -rf`, so this fixture
+                # would catch the old wipe. (root deletes read-only folders anyway.)
+                bare = run('rm -rf -- "$target"', target)
+                assert bare.returncode != 0 and target.exists(), bare.stderr
+            result = run(wipe, target)
+            assert result.returncode == 0, result.stderr
+            assert not target.exists(), "the cold wipe left the target behind"
+
+            outside = root / "elsewhere"
+            kept = read_only_tree(outside)
+            link = root / "linked-target"
+            link.symlink_to(outside)
+            result = run(wipe, link)
+            assert result.returncode == 0, result.stderr
+            assert not os.path.lexists(link), "the linked target was not removed"
+            assert kept.exists() and (kept.stat().st_mode & 0o777) == 0o555, \
+                "the wipe followed the target link and changed the folder behind it"
+        finally:
+            subprocess.run(["chmod", "-R", "u+w", scratch], check=False)
+    print("CI cold wipe: clears read-only folders, never chmods through a linked target PASS")
 
 
 def reaper_stops_detached_leftovers():

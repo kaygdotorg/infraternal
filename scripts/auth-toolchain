@@ -29,7 +29,11 @@ fi
 mkdir -p "$target_root/auth-tools"
 # A failed download or checksum never becomes the executable used by a build.
 staging="$(mktemp -d "$target_root/auth-tools/download.XXXXXX")"
-trap 'rm -rf -- "$staging"' EXIT
+# The store copy below arrives read-only and is made writable only after `cp`
+# finishes, so a run that fails or is stopped in between leaves folders that
+# `rm -rf` alone cannot delete; one such leftover broke a CI cold wipe (#1047).
+# scripts/test-auth-toolchain-pin checks this cleanup.
+trap 'chmod -R u+w -- "$staging" 2>/dev/null || :; rm -rf -- "$staging"' EXIT
 if [[ -n "${INFRATERNAL_ZIG:-}" ]]; then
     # Only the nix output of nix/zig.nix may stand in for the checked download:
     # a registered, verified store path with that derivation's name. A version
