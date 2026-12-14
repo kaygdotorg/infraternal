@@ -850,6 +850,25 @@ fn copy_says_device_and_names_the_next_command() {
     }
 }
 
+/// The joined line names the device as the server names a joining device, the first label
+/// of the host name in lower case, never the kernel's whole host name, and names none when
+/// the host name says nothing (#901).
+#[test]
+fn the_joined_line_names_the_device_not_the_host_name() {
+    assert_eq!(super::device_name_of("Box.example.lan"), "box");
+    assert_eq!(super::device_name_of("box"), "box");
+    assert_eq!(super::device_name_of("localhost"), "");
+    assert_eq!(super::device_name_of(""), "");
+    assert_eq!(
+        State::Joined.text(Some(ORIGIN), "box"),
+        "This computer is a device: box."
+    );
+    assert_eq!(
+        State::Joined.text(Some(ORIGIN), ""),
+        "This computer is a device."
+    );
+}
+
 /// A device of another server is moved here only by `up`'s trusted-copy commands: the
 /// uninstall removes `/usr/local/bin/infraternal`, so no step after it looks `infraternal` up
 /// on the search path, and both the uninstall and the join run the checked copy by its path.

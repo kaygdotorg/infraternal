@@ -185,6 +185,7 @@ impl State {
     pub(crate) fn text(self, origin: Option<&str>, device: &str) -> String {
         let address = command_word(origin);
         match self {
+            Self::Joined if device.is_empty() => "This computer is a device.".to_owned(),
             Self::Joined => format!("This computer is a device: {device}."),
             Self::Pending => format!(
                 "This computer isn't a device yet. Run sudo infraternal up {address} in a terminal here to add it."
@@ -787,11 +788,23 @@ fn foreign_end(finding: &io::Result<super::install::Unmade>) -> State {
     }
 }
 
-/// The name this computer offers as a device, as `up` sends it. It is the only text from the
-/// system `server init` prints, and `up` keeps it to `[A-Za-z0-9._-]`, so it can't hold a
-/// control character; the commands it prints are `up`'s own, which show disk names escaped.
+/// The name this computer has as a device: the one `up` reports when it joins, and the one
+/// the server gives a joining device, the first label of the host name `up` sends, in lower
+/// case (`host_name::machine_name`), not the kernel's whole host name. Empty when that name
+/// says nothing (`localhost`, an address), and the joined line then names none.
+///
+/// The device itself stores no name (its enrollment holds its ID and the server), so this
+/// is worked out the way the server works it out; a name the server changed to keep two
+/// devices apart is shown only on the server (#901). It is the only text from the system
+/// `server init` prints, and it holds only lower-case letters, digits and hyphens, so it can't
+/// hold a control character.
 pub(crate) fn device_name() -> String {
-    super::local_hostname()
+    device_name_of(&super::local_hostname())
+}
+
+/// [`device_name`] for the host name `hostname`.
+fn device_name_of(hostname: &str) -> String {
+    infraternal_plugin_api::host_name::machine_name(hostname).unwrap_or_default()
 }
 
 /// Whether `infraternal-agent.service` is active, asked through the trusted `systemctl`.
