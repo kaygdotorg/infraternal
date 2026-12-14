@@ -702,15 +702,18 @@ impl Settle {
     /// (`join_dir::check_identity_at`): one mounted from another device stops the undo.
     ///
     /// # Errors
-    /// A folder in the identity on another device, or a filesystem error; the key may then go
-    /// with the rollback.
+    /// A folder in the identity on another device or a link on a key's or roster's path,
+    /// refused before anything changed ([`Unchanged`]: [`activate_settled`] then holds the
+    /// installer, so the key stays), or a filesystem error; the key may then go with the
+    /// rollback.
     pub(super) fn undo(&self, agent: &Path) -> io::Result<Undone> {
         let from = agent.join(IDENTITY_FOLDER);
         let to = self.join.data.join(IDENTITY_FOLDER);
         let present = std::fs::symlink_metadata(&from).is_ok();
         // The agent folders the undo resets or removes are checked where the identity is now,
         // before anything changes (#801 L1); a refusal is a failed undo, so the marker stays.
-        join_dir::check_identity_at(if present { agent } else { &self.join.data })?;
+        join_dir::check_identity_at(if present { agent } else { &self.join.data })
+            .map_err(unchanged)?;
         #[cfg(test)]
         self.undo_fails_at(UndoStep::Reset)?;
         let undone = if present {
@@ -799,7 +802,8 @@ pub(super) fn must_start_over(error: &io::Error) -> bool {
 }
 
 /// A check that refused before anything changed: [`Settle::apply`]'s check of the pending
-/// identity, before its marker. Its words are the check's own.
+/// identity, before its marker, and [`Settle::undo`]'s check of the identity where it is,
+/// before the reset and the move back. Its words are the check's own.
 #[derive(Debug)]
 pub(super) struct Unchanged(io::Error);
 
@@ -827,13 +831,43 @@ pub(super) fn left_unchanged(error: &io::Error) -> bool {
         .is_some_and(|inner| inner.downcast_ref::<Unchanged>().is_some())
 }
 
+/// The error [`activate_settled`] gives when the undo after a failed start refused to
+/// change anything ([`Unchanged`]) and the installer was held for it: the identity, its
+/// keys, the pin and the settle marker stay in the agent's folder, and the installer's
+/// rollback changes nothing and keeps its journal, so the next `up` checks them first. The
+/// caller keeps whatever else depends on that install too (the server's record of this
+/// device), as for a service that could not be shown stopped. Its words are the refusal's.
+#[derive(Debug)]
+pub(super) struct KeptForNextUp(io::Error);
+
+impl std::fmt::Display for KeptForNextUp {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
+impl std::error::Error for KeptForNextUp {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Whether `error` is [`activate_settled`]'s [`KeptForNextUp`]: the installer was held, and
+/// everything stays for the next `up`.
+pub(super) fn kept_for_next_up(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.downcast_ref::<KeptForNextUp>().is_some())
+}
+
 /// Run `activate` (the first start of the infraternal agent's service) with a join link's
 /// accepted roster settled into `agent` just before it ([`Settle::apply`]), and taken back
 /// right after a failed start ([`Settle::undo`]), before the installer's rollback removes
 /// `agent`. Without a link, only `activate`. So the agent's first start always sees its
 /// anchor, and a failed start never takes the key with it.
 ///
-/// `installer` is what `activate` and `quiesce` act on (the installer in production).
+/// `installer` is what `activate`, `quiesce` and `hold` act on (the installer in
+/// production, on Linux and the Mac alike).
 /// After a failed start and before the undo, `quiesce` stops the service and proves it
 /// stopped (#901): a failure after the service started must not reset the
 /// mesh or move the identity under a running infraternal agent. When `quiesce` fails,
@@ -841,16 +875,24 @@ pub(super) fn left_unchanged(error: &io::Error) -> bool {
 /// and the installer keeps its journal (`Install::quiesce`), so the next `up` recovers once
 /// the service is stopped.
 ///
+/// When the undo refuses before it changes anything (a folder of the identity on another
+/// device, or a link on a key's or roster's path; [`Unchanged`]), the identity is still in
+/// `agent`, and the installer's rollback would remove it with that folder, following a mount
+/// into whatever is there. So `hold` is called: the installer must then change nothing on
+/// rollback and keep its journal, as after a failed `quiesce` (#801 L1). The error is then
+/// [`KeptForNextUp`].
+///
 /// # Errors
 /// Settling or activation failed; after a failed activation the identity is back in the
-/// pending join, unless the service could not be shown stopped. When the join must start
-/// over, the error is [`MustStartOver`].
+/// pending join, unless the service could not be shown stopped or the undo refused
+/// ([`KeptForNextUp`]). When the join must start over, the error is [`MustStartOver`].
 pub(super) fn activate_settled<I>(
     settle: Option<&Settle>,
     agent: &Path,
     installer: &mut I,
     activate: impl FnOnce(&mut I) -> io::Result<()>,
     quiesce: impl FnOnce(&mut I) -> io::Result<()>,
+    hold: impl FnOnce(&mut I),
 ) -> io::Result<()> {
     let Some(settle) = settle else {
         return activate(installer);
@@ -892,6 +934,15 @@ pub(super) fn activate_settled<I>(
                 io::ErrorKind::PermissionDenied,
                 MustStartOver,
             ))
+        }
+        // Nothing changed, and the identity may be in `agent`: the installer keeps it all.
+        Err(error) if left_unchanged(&error) => {
+            hold(installer);
+            eprintln!("{failed}");
+            eprintln!(
+                "infraternal up: {error}. This device's keys stay where they are, and up kept its install records; the next infraternal up checks them first."
+            );
+            Err(io::Error::new(error.kind(), KeptForNextUp(error)))
         }
         // The marker stays: the next `up` checks what is left before anything else and
         // either recovers the join or asks to start over (`recover`), never making fresh keys
@@ -1426,4 +1477,4 @@ pub(crate) use recover_settle::{MarkerProof, proven_settle_marker};
 /// The settle, the key holder and recovery, each on a private scratch root.
 #[cfg(test)]
 #[path = "up_link_helper_tests.rs"]
-mod tests;
+pub(crate) mod tests;

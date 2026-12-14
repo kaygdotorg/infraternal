@@ -1507,7 +1507,8 @@ fn install_handoff(
             // From here the server lists this machine, so a failure removes that record
             // while the installer still holds the key that may ask for it (#713).
             // Not when a failed start left the service running with the keys in place
-            // (#901): that record is what the next `up` recovers into.
+            // (#901), or the join's undo refused and the installer was held with the keys in
+            // place (#801 L1): that record is what the next `up` recovers into.
             #[cfg(target_os = "linux")]
             let mut kept = false;
             let finished: Result<(), Failure> = async {
@@ -1523,12 +1524,14 @@ fn install_handoff(
                             .and_then(|image| install.activate_copied(image?))
                     },
                     install::Install::quiesce,
+                    install::Install::hold,
                 );
                 #[cfg(target_os = "linux")]
                 {
-                    kept = activation
-                        .as_ref()
-                        .is_err_and(install::service_still_running);
+                    kept = activation.as_ref().is_err_and(|error| {
+                        install::service_still_running(error)
+                            || crate::up_link_helper::kept_for_next_up(error)
+                    });
                 }
                 #[cfg(target_os = "macos")]
                 let activation =
@@ -1573,7 +1576,7 @@ fn activation_failure(error: &io::Error) -> Failure {
     }
     // `activate_settled` has already said why and that the keys stay.
     #[cfg(target_os = "linux")]
-    if install::service_still_running(error) {
+    if install::service_still_running(error) || crate::up_link_helper::kept_for_next_up(error) {
         return Failure::Partial;
     }
     eprintln!("{error}");

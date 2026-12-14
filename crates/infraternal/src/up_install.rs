@@ -1392,6 +1392,16 @@ impl Install {
         })
     }
 
+    /// Keep everything this install wrote, its journal included, for the next `up`: its
+    /// rollback then changes nothing. `up_link_helper::activate_settled` calls this when the
+    /// join's undo after a failed start refused to change anything, so the identity and its
+    /// keys are still in the agent's folder, which the rollback would remove whole, following
+    /// a mount inside it (#801 L1). The next `up` recovers the join under the journal's lock
+    /// first, and its own checks refuse the same folders until they are put right.
+    pub(super) fn hold(&mut self) {
+        self.held = true;
+    }
+
     /// Activate in the installer's process and network namespaces when a proc tree is present.
     fn activate_copied_in(&mut self, image: VerifiedImage, proc: Option<&Path>) -> io::Result<()> {
         self.check_interruption()?;
@@ -2324,6 +2334,73 @@ mod tests {
                 "{answer:?}"
             );
         }
+    }
+
+    /// A failed first start whose join undo refuses (#801 L1), all the way through the
+    /// installer's drop: the identity moved into the agent's folder holds a folder that reads
+    /// as on another device (the join's test seam) when the start fails. The undo refuses,
+    /// `activate_settled` holds the installer, and its drop changes nothing: what the
+    /// "mounted" folder holds, the mesh key, the installation ID, the settle marker and the
+    /// install's records all stay for the next `up`.
+    #[cfg(feature = "plugin-mesh")]
+    #[test]
+    fn a_refused_join_undo_holds_the_rollback_and_keeps_the_keys() {
+        use crate::up_link_helper::{InstallState, tests as link};
+        let owner = nix::unistd::geteuid().as_raw();
+        let fixture = super::j218_review::Fixture::new();
+        let manager = fixture.0.join("systemctl");
+        crate::test_executable::write(
+            &manager,
+            "#!/bin/sh\ncase \"$1\" in\n is-active) echo inactive ;;\n show) [ \"$2\" = --property=ActiveState ] && printf 'ActiveState=inactive\\nMainPID=0\\n' ;;\nesac\nexit 0\n",
+            0o700,
+        );
+        let source = fixture.0.join("test-binary");
+        fs::write(&source, b"fixture executable").unwrap();
+        let join = fixture.0.join("join");
+        let settle = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(link::settle_for_install(&join));
+        let mut install = Install::begin(&fixture.0, owner, &manager).unwrap();
+        let agent = fixture.0.join("var/lib/infraternal/agent");
+        let mut image = Some(
+            install
+                .stage_image(&source)
+                .expect("staged fixture")
+                .copy()
+                .expect("copied fixture"),
+        );
+        let identity = agent.join("node-identity");
+        let mounted = identity.join("roster").join("mounted");
+        let result = crate::up_link_helper::activate_settled(
+            Some(&settle),
+            &agent,
+            &mut install,
+            |install| {
+                fs::create_dir(&mounted).unwrap();
+                fs::write(mounted.join("notes"), b"theirs").unwrap();
+                link::mark_mounted(&mounted);
+                install.activate_copied_in(image.take().unwrap(), None)
+            },
+            Install::quiesce,
+            Install::hold,
+        );
+        let error = result.unwrap_err();
+        assert!(crate::up_link_helper::kept_for_next_up(&error), "{error}");
+        drop(install);
+        link::clear_mounted();
+        assert_eq!(fs::read(mounted.join("notes")).unwrap(), b"theirs");
+        assert!(identity.join("mesh").join("mesh-private-key").is_file());
+        assert_eq!(
+            infraternal_agent::browser_peers::stored_installation(&agent).unwrap(),
+            Some(settle.installation())
+        );
+        assert!(link::still_marked(&join));
+        assert_eq!(
+            super::install_state(&fixture.0, owner).unwrap(),
+            InstallState::Unfinished
+        );
     }
 
     /// #713: a service that does not start is reported with the unit's result and log, not

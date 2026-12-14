@@ -299,6 +299,7 @@ async fn the_first_start_sees_the_anchor_and_a_failed_one_keeps_the_key() {
                 }
             },
             |&mut ()| Ok(()),
+            |&mut ()| panic!("the installer is held only after a refused undo"),
         );
         assert!(started);
         assert_eq!(result.is_err(), start_fails);
@@ -331,6 +332,7 @@ async fn the_first_start_sees_the_anchor_and_a_failed_one_keeps_the_key() {
             Ok(())
         },
         |&mut ()| Ok(()),
+        |&mut ()| panic!("the installer is held only after a refused undo"),
     )
     .unwrap();
     assert!(ran);
@@ -343,14 +345,50 @@ async fn settled_join(
     root: &Scratch,
 ) -> (std::path::PathBuf, HostOffer, Settle, std::path::PathBuf) {
     let join = root.0.join("join");
-    let (outcome, _, offer, pipe, thread) = join_through_helper(&join, vec![Answer::Propose]).await;
+    let (offer, settle) = through_the_handoff(&join).await;
+    let agent = agent_folder(&root.0);
+    (join, offer, settle, agent)
+}
+
+/// One fresh join in the pending join `join` through the helper up to the install handoff:
+/// the offer, and the settle reading the test enrolment.
+#[cfg(feature = "plugin-mesh")]
+async fn through_the_handoff(join: &Path) -> (HostOffer, Settle) {
+    let (outcome, _, offer, pipe, thread) = join_through_helper(join, vec![Answer::Propose]).await;
     outcome.unwrap();
     drop(pipe.finish(INSTALL, b"handoff").await.unwrap());
     let Served::Install(_, settle) = thread.join().unwrap().unwrap() else {
         panic!("the handoff ends the link loop");
     };
-    let agent = agent_folder(&root.0);
-    (join, offer, enrolled(settle), agent)
+    (offer, enrolled(settle))
+}
+
+/// For the installer's own tests (`up::install`), whose agent folder the install makes: one
+/// fresh join in the pending join `join` up to the install handoff, its settle reading the
+/// test enrolment.
+#[cfg(feature = "plugin-mesh")]
+pub(crate) async fn settle_for_install(join: &Path) -> Settle {
+    through_the_handoff(join).await.1
+}
+
+/// For the installer's own tests: make the folder at `path` read as on another device to the
+/// join's checks in this test thread (`join_dir`'s seam).
+#[cfg(feature = "plugin-mesh")]
+pub(crate) fn mark_mounted(path: &Path) {
+    super::join_dir::seem_mounted(path);
+}
+
+/// For the installer's own tests: undo every [`mark_mounted`] in this test thread.
+#[cfg(feature = "plugin-mesh")]
+pub(crate) fn clear_mounted() {
+    super::join_dir::seem_unmounted();
+}
+
+/// For the installer's own tests: whether the pending join `join` still holds the settle
+/// marker.
+#[cfg(feature = "plugin-mesh")]
+pub(crate) fn still_marked(join: &Path) -> bool {
+    marked(join)
 }
 
 /// The agent's mesh store, as the first start opens it.
@@ -384,6 +422,7 @@ async fn a_file_only_failed_start_recovers_with_the_same_key() {
             Err(io::Error::other("the service did not start"))
         },
         |&mut ()| Ok(()),
+        |&mut ()| panic!("the installer is held only after a refused undo"),
     );
     assert_eq!(result.unwrap_err().to_string(), "the service did not start");
     let again = fresh_holder(&join, "build-01".to_owned(), false).unwrap();
@@ -422,6 +461,7 @@ async fn a_failed_start_that_made_a_link_is_refused_until_start_over() {
             Err(io::Error::other("the service did not start"))
         },
         |&mut ()| Ok(()),
+        |&mut ()| panic!("the installer is held only after a refused undo"),
     );
     let error = result.unwrap_err();
     assert!(must_start_over(&error), "{error}");
@@ -460,6 +500,7 @@ async fn starting_over_gives_a_new_installation_and_keys() {
         &mut (),
         |&mut ()| Err(io::Error::other("the service did not start")),
         |&mut ()| Ok(()),
+        |&mut ()| panic!("the installer is held only after a refused undo"),
     );
     assert_eq!(result.unwrap_err().to_string(), "the service did not start");
     let mesh = join.join(IDENTITY_FOLDER).join(MESH_FOLDER);
@@ -1221,6 +1262,7 @@ async fn a_refused_pending_identity_stops_the_settle_before_its_marker() {
                 Ok(())
             },
             |&mut ()| panic!("nothing started, so nothing is stopped"),
+            |&mut ()| panic!("the installer is held only after a refused undo"),
         );
         seem_unmounted();
         let refused = result.unwrap_err();
@@ -1316,6 +1358,53 @@ async fn a_link_in_the_identity_stops_recovery_the_undo_and_a_start_over() {
     }
 }
 
+/// A failed start whose undo refuses (#801 L1; the roster store in the agent's folder on
+/// another device through the test seam) holds the installer: `hold` is called once, after
+/// `quiesce`, and the error says everything was kept. The identity stays in the agent's
+/// folder, whole, with its mesh key, and the marker stays for the next `up`.
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn a_refused_undo_holds_the_installer() {
+    use super::join_dir::{seem_mounted, seem_unmounted};
+    let root = Scratch::new();
+    let (join, _, settle, agent) = settled_join(&root).await;
+    let identity = agent.join(IDENTITY_FOLDER);
+    let mut before = Vec::new();
+    let mut steps = Vec::new();
+    let result = activate_settled(
+        Some(&settle),
+        &agent,
+        &mut steps,
+        |steps| {
+            steps.push("start");
+            seem_mounted(&identity.join("roster"));
+            before = tree_of(&identity);
+            Err(io::Error::other("the service did not start"))
+        },
+        |steps| {
+            steps.push("quiesce");
+            Ok(())
+        },
+        |steps| steps.push("hold"),
+    );
+    seem_unmounted();
+    let error = result.unwrap_err();
+    assert!(kept_for_next_up(&error), "{error}");
+    assert!(
+        error.to_string().starts_with("roster is on another device"),
+        "{error}"
+    );
+    assert_eq!(steps, ["start", "quiesce", "hold"]);
+    assert_eq!(tree_of(&identity), before);
+    assert!(
+        identity
+            .join(MESH_FOLDER)
+            .join("mesh-private-key")
+            .is_file()
+    );
+    assert!(marked(&join));
+}
+
 /// The undo after a failed start (#801 L1) checks the identity's agent folders before it
 /// resets the mesh folder or takes back the pin: with the roster store in the agent's folder
 /// on another device (marked so through the test seam), the undo fails with nothing changed,
@@ -1368,6 +1457,7 @@ async fn a_failed_undo_makes_the_next_run_start_over() {
         &mut (),
         |&mut ()| Err(io::Error::other("the service did not start")),
         |&mut ()| Ok(()),
+        |&mut ()| panic!("the installer is held only after a refused undo"),
     );
     assert_eq!(result.unwrap_err().to_string(), "the service did not start");
     assert!(marked(&join), "a failed undo left no record");
@@ -1410,6 +1500,7 @@ async fn a_service_left_running_after_a_failed_start_keeps_every_key_in_place() 
                 "infraternal-agent.service is still running",
             ))
         },
+        |&mut ()| panic!("the installer is held only after a refused undo"),
     );
     assert_eq!(
         result.unwrap_err().to_string(),
@@ -1458,6 +1549,7 @@ async fn the_service_is_stopped_before_the_undo_moves_anything() {
             );
             Ok(())
         },
+        |&mut ()| panic!("the installer is held only after a refused undo"),
     );
     assert_eq!(result.unwrap_err().to_string(), "the service did not start");
     assert!(join.join(IDENTITY_FOLDER).exists());
@@ -1480,6 +1572,7 @@ async fn an_undo_cut_off_after_the_move_back_is_finished_next_time() {
         &mut (),
         |&mut ()| Err(io::Error::other("the service did not start")),
         |&mut ()| Ok(()),
+        |&mut ()| panic!("the installer is held only after a refused undo"),
     )
     .unwrap_err();
     assert!(marked(&join));
