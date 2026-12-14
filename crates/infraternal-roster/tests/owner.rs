@@ -950,6 +950,56 @@ fn add_admin_edge_cases() {
     }
 }
 
+/// The verifier, not only the builder, refuses an admin key on another
+/// person's account: one with a person key, and one that owns devices but
+/// has no person key. Either key would make the admin that account's own
+/// admin, free to add and re-key its devices without the person (#951, P1).
+/// Each change is signed by hand with a valid possession proof and the
+/// keeper's order, and the same hand-signed key on a fresh account verifies,
+/// so the refusals come from the rule and not from a bad signature.
+#[test]
+fn a_hand_signed_admin_key_on_another_persons_account_is_refused() {
+    let fx = Fixture::new();
+    let (mut verifier, person) = with_person(&fx);
+    let devices_only = AccountId::random().unwrap();
+    admin_adds_device(&fx, &mut verifier, devices_only);
+    assert!(verifier.view().person(&devices_only).is_none());
+    assert!(
+        verifier
+            .view()
+            .machines()
+            .all(|machine| machine.owner != person.account_id())
+    );
+
+    for account in [person.account_id(), devices_only] {
+        let planted = LocalAdminKey::generate(account).unwrap();
+        let op = Operation::AddAdmin(planted.record());
+        let proof = admin_proof(&fx, &planted);
+        let forged = hand_signed(
+            &fx,
+            &verifier.view(),
+            op.clone(),
+            Some(proof.clone()),
+            &fx.admin,
+        );
+        assert!(matches!(
+            verifier.clone().offer(&forged),
+            Err(RosterError::Refused(_))
+        ));
+        assert!(matches!(
+            propose(&verifier.view(), op, &fx.admin, Some(proof)),
+            Err(RosterError::Refused(_))
+        ));
+    }
+    assert!(verifier.halted().is_none());
+
+    let fresh = LocalAdminKey::generate(AccountId::random().unwrap()).unwrap();
+    let op = Operation::AddAdmin(fresh.record());
+    let proof = admin_proof(&fx, &fresh);
+    let forged = hand_signed(&fx, &verifier.view(), op, Some(proof), &fx.admin);
+    assert_eq!(verifier.offer(&forged).unwrap(), Offer::Applied);
+}
+
 // ---------------------------------------------------------------------------
 // Kept devices go to the removing admin (D531, #951 A4″)
 
