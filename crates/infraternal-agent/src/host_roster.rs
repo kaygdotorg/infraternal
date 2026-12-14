@@ -631,16 +631,16 @@ fn pinned_set(home: &IdentityHome) -> io::Result<Option<(PathBuf, u64)>> {
     let Some(device) = own_folder(&identity, None)? else {
         return Ok(None);
     };
-    let Some(set) = rejoin::current_set(&identity)? else {
+    let Some(chosen) = rejoin::current_set(&identity)? else {
         return Ok(Some((identity, device)));
     };
     let sets = identity.join(rejoin::SETS_DIRECTORY);
-    for step in [&sets, &set] {
+    for step in [&sets, &chosen] {
         if own_folder(step, Some(device))?.is_none() {
             return Ok(None);
         }
     }
-    Ok(Some((set, device)))
+    Ok(Some((chosen, device)))
 }
 
 /// The device of the folder at `path`, looked at without following a link, or `None` when
