@@ -925,6 +925,111 @@ fn retiring_the_agent_folders_never_follows_a_link_out_of_them() {
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
 }
 
+/// Every file in the folder `folder`, by name, with its bytes: what a refused start-over
+/// must leave as it was.
+#[cfg(feature = "plugin-mesh")]
+fn files_in(folder: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+    let mut files: Vec<_> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), std::fs::read(entry.path()).unwrap())
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// A start-over checks every agent folder that goes whole before it removes anything (#801
+/// L1): when the identity folder, the mesh folder, the roster store, a set folder deep inside it or the sets
+/// folder is on another device (something mounted there; the test marks it so through
+/// `join_dir`'s test seam), `up --start-over` stops with the device named and the pending
+/// join is exactly as it was: the mesh key and the rest of the mesh folder, the settle
+/// marker, the installation ID. Once nothing reads as mounted, the same start-over clears it.
+#[cfg(feature = "plugin-mesh")]
+#[test]
+fn a_mounted_agent_folder_stops_the_start_over_before_anything_is_removed() {
+    use super::join_dir::{seem_mounted, seem_unmounted};
+    let root = Scratch::new();
+    let join = root.0.join("join");
+    let holder = fresh_holder(&join, "build-01".to_owned(), false).unwrap();
+    let installation = Some(uuid::Uuid::from_bytes(holder.offer().installation_id.0));
+    drop(holder);
+    let identity = join.join(IDENTITY_FOLDER);
+    let mesh = identity.join("mesh");
+    let set = identity.join("roster").join("sets").join("set-1");
+    std::fs::create_dir_all(&set).unwrap();
+    std::fs::write(set.join("roster"), b"signed").unwrap();
+    std::fs::create_dir(identity.join("roster-sets")).unwrap();
+    write_marker(&join, &[7; 32]);
+    let mesh_files = files_in(&mesh);
+    assert!(!mesh_files.is_empty(), "the offer made no mesh key");
+    for (folder, name) in [
+        (identity.clone(), IDENTITY_FOLDER),
+        (mesh.clone(), "mesh"),
+        (identity.join("roster"), "roster"),
+        (set.clone(), "set-1"),
+        (identity.join("roster-sets"), "roster-sets"),
+    ] {
+        seem_mounted(&folder);
+        let refused = start_over(&join).unwrap_err();
+        seem_unmounted();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{name}");
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "{name} in the pending join folder is on another device (something is mounted there), so up removed nothing in it; report this before you run infraternal up again"
+            )
+        );
+        assert_eq!(
+            files_in(&mesh),
+            mesh_files,
+            "{name}: the mesh folder changed"
+        );
+        assert!(marked(&join), "{name}: the marker went");
+        assert_eq!(
+            infraternal_agent::browser_peers::stored_installation(&join).unwrap(),
+            installation,
+            "{name}"
+        );
+        assert_eq!(
+            std::fs::read(set.join("roster")).unwrap(),
+            b"signed",
+            "{name}"
+        );
+    }
+    start_over(&join).unwrap();
+    assert!(std::fs::symlink_metadata(&join).is_err());
+}
+
+/// The removal itself keeps the same-device rule (#801 L1), for anything that changed after
+/// the check before it: retiring an identity whose roster store holds a folder on another
+/// device (marked so through the test seam) stops there, and what that folder holds stays.
+#[test]
+fn the_agent_folders_are_removed_only_on_the_pending_joins_device() {
+    use super::join_dir::{JoinDir, seem_mounted, seem_unmounted};
+    let root = Scratch::new();
+    let join = root.0.join("join");
+    open_join_folder(&join).unwrap();
+    let identity = join.join(IDENTITY_FOLDER);
+    let set = identity.join("roster").join("sets").join("set-1");
+    std::fs::create_dir_all(&set).unwrap();
+    std::fs::create_dir(identity.join("mesh")).unwrap();
+    std::fs::write(set.join("roster"), b"signed").unwrap();
+    let dir = JoinDir::open(&join).unwrap().unwrap();
+    let found = dir.identity(|| false).unwrap().unwrap();
+    seem_mounted(&set);
+    let refused = dir.retire_identity(found).unwrap_err();
+    seem_unmounted();
+    assert!(
+        refused
+            .to_string()
+            .starts_with("set-1 in the pending join folder is on another device"),
+        "{refused}"
+    );
+    assert_eq!(std::fs::read(set.join("roster")).unwrap(), b"signed");
+}
+
 /// An undo that failed before it moved anything (#901), so the installer's
 /// rollback then took the agent's folder and the identity with it: the marker stays, and the
 /// next run is told to start over, never offered fresh keys while the record is live. Only

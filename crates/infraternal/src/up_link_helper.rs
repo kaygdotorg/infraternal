@@ -859,7 +859,9 @@ pub(super) fn activate_settled<I>(
 /// ([`join_dir::JoinDir`]), so each removal is of the entry that was checked:
 ///
 /// - the join's identity folder is retired only when it is shown to be one infraternal made
-///   (a key file the agent can read, or a mesh folder). Its mesh folder goes through the mesh
+///   (a key file the agent can read, or a mesh folder), and only when every agent folder in
+///   it that goes whole is on this device all the way down, checked before anything is
+///   removed (`JoinDir::check_agent_folders`). Its mesh folder goes through the mesh
 ///   crate's full retirement first (a link the failed start made, its key and journal
 ///   included; `Node::start_over`), then each name the agent writes there is removed;
 ///   anything else stays inside it, and so does the folder. An identity folder that isn't
@@ -887,6 +889,11 @@ pub(super) fn start_over(join: &Path) -> io::Result<()> {
             Ok(Some(_))
         )
     })?;
+    // Every folder that goes whole is checked before the first removal, the mesh crate's
+    // included, so a refusal leaves the join as it was (#801 L1).
+    if let Some(identity) = identity {
+        dir.check_agent_folders(identity)?;
+    }
     #[cfg(feature = "plugin-mesh")]
     if identity.is_some_and(|identity| identity.proven) {
         let mesh = join.join(IDENTITY_FOLDER).join(MESH_FOLDER);

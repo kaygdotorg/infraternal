@@ -43,7 +43,10 @@
 //!   link is unlinked itself (never its target), and a folder is opened with `O_NOFOLLOW`
 //!   and emptied through its own handle;
 //! - the removal stays on the device it started on: a folder on another device (something
-//!   mounted inside) stops the clear with an error before anything in it is touched.
+//!   mounted inside) stops the clear with an error. A start-over checks every one of these
+//!   folders, all the way down, before it removes anything at all
+//!   ([`JoinDir::check_agent_folders`], before the mesh crate's retirement too), and
+//!   [`remove_tree`] checks again as it goes.
 //!
 //! A hard link to a file elsewhere loses only this name; the file itself stays.
 
@@ -302,6 +305,38 @@ impl JoinDir {
         Ok(Some(Identity { id, proven }))
     }
 
+    /// Check, before anything is removed, the agent's folders a retirement of `identity`
+    /// would remove whole (mesh, the roster store and its sets, every folder inside them):
+    /// the identity folder and each of them must be on the pending join's device, and each
+    /// must open without following a link. `up --start-over` calls this before the mesh
+    /// crate's retirement, so a folder mounted from elsewhere stops the clear while the mesh
+    /// key, the settle marker and everything else are still as they were, never halfway
+    /// through. [`remove_tree`] checks the device again as it removes. An unproven identity
+    /// is never removed, so there is nothing to check.
+    ///
+    /// # Errors
+    /// A folder on another device, a link where a folder was, the identity folder is not the
+    /// one that was checked, or a filesystem error.
+    pub(super) fn check_agent_folders(&self, identity: Identity) -> io::Result<()> {
+        if !identity.proven {
+            return Ok(());
+        }
+        let folder = open_dir(&self.dir, OsStr::new(IDENTITY_FOLDER), true)?;
+        same(&folder, identity.id)?;
+        let device_here = device(&self.dir)?;
+        if device(&folder)? != device_here {
+            return Err(mounted(OsStr::new(IDENTITY_FOLDER)));
+        }
+        for name in names(&folder)? {
+            if entry_at(&folder, &name)?.is_some_and(|(_, kind)| kind == FileType::Directory)
+                && agent_entry(&name, FileType::Directory)
+            {
+                check_tree(&folder, &name, device_here)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Retire `identity` from the pending join: when it is proven ([`Self::identity`]),
     /// remove each entry the agent writes there ([`agent_entry`]), then the folder when
     /// nothing else is in it. Anything else stays inside it: other names, an entry of
@@ -455,20 +490,16 @@ fn names(dir: &File) -> io::Result<Vec<OsString>> {
 /// Remove the folder `name` in `dir` and everything in it, never following a link and never
 /// leaving `dir`'s device (the module docs): it is opened without following one, refused when
 /// it is on another device than `dir`, emptied through its own handle (a link or a file in it
-/// is unlinked, a folder emptied the same way), then removed.
+/// is unlinked, a folder emptied the same way), then removed. [`JoinDir::check_agent_folders`]
+/// checks the same before a start-over removes anything; this check stays for what changed
+/// since.
 ///
 /// # Errors
 /// A folder on another device, or a filesystem error.
 fn remove_tree(dir: &File, name: &OsStr) -> io::Result<()> {
     let folder = open_dir(dir, name, true)?;
-    if folder.metadata()?.dev() != dir.metadata()?.dev() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "{} in the pending join folder is on another device (something is mounted there), so up removed nothing in it; report this before you run infraternal up again",
-                Path::new(name).display()
-            ),
-        ));
+    if device(&folder)? != device(dir)? {
+        return Err(mounted(name));
     }
     for entry in names(&folder)? {
         match entry_at(&folder, &entry)? {
@@ -479,4 +510,73 @@ fn remove_tree(dir: &File, name: &OsStr) -> io::Result<()> {
     }
     rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR)?;
     Ok(())
+}
+
+/// Walk the folder `name` in `dir` and every folder in it, opening each without following a
+/// link and refusing one that is not on the device `device_here`; nothing is changed
+/// ([`JoinDir::check_agent_folders`]).
+///
+/// # Errors
+/// A folder on another device, a link where a folder was, or a filesystem error.
+fn check_tree(dir: &File, name: &OsStr, device_here: u64) -> io::Result<()> {
+    let folder = open_dir(dir, name, true)?;
+    if device(&folder)? != device_here {
+        return Err(mounted(name));
+    }
+    for entry in names(&folder)? {
+        if entry_at(&folder, &entry)?.is_some_and(|(_, kind)| kind == FileType::Directory) {
+            check_tree(&folder, &entry, device_here)?;
+        }
+    }
+    Ok(())
+}
+
+/// The error for the folder `name` on another device than the pending join.
+fn mounted(name: &OsStr) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "{} in the pending join folder is on another device (something is mounted there), so up removed nothing in it; report this before you run infraternal up again",
+            Path::new(name).display()
+        ),
+    )
+}
+
+/// The device the open folder `folder` is on, for the same-device rule (the module docs).
+/// In tests a folder named by [`seem_mounted`] reads as on another device, so a test can
+/// show a refusal without mounting anything (which needs root).
+///
+/// # Errors
+/// A filesystem error.
+fn device(folder: &File) -> io::Result<u64> {
+    let metadata = folder.metadata()?;
+    #[cfg(test)]
+    if SEEM_MOUNTED.with(|mounted| mounted.borrow().contains(&FileId::of(&metadata))) {
+        return Ok(!metadata.dev());
+    }
+    Ok(metadata.dev())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The folders [`device`] reports on another device in this test thread.
+    static SEEM_MOUNTED: std::cell::RefCell<Vec<FileId>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Make the folder at `path` read as on another device in this test thread, as if something
+/// were mounted there, until [`seem_unmounted`]. The folder is named by its device and inode,
+/// so it holds for that folder under any name.
+///
+/// # Panics
+/// Nothing is at `path`.
+#[cfg(test)]
+pub(super) fn seem_mounted(path: &Path) {
+    let id = FileId::of(&std::fs::symlink_metadata(path).expect("a folder to mark"));
+    SEEM_MOUNTED.with(|mounted| mounted.borrow_mut().push(id));
+}
+
+/// Undo every [`seem_mounted`] in this test thread.
+#[cfg(test)]
+pub(super) fn seem_unmounted() {
+    SEEM_MOUNTED.with(|mounted| mounted.borrow_mut().clear());
 }
