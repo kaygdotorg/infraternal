@@ -2,7 +2,7 @@
 /** Owns one keyed window's frame, content lifetime and shared header actions. */
 import type { AnchoredPopover } from "../../../../packages/ui/src/anchored-popover";
 import { UI_SIZE_EVENT } from "../../../../packages/ui/src/ui-scale";
-import { attachEdge } from "../../../../packages/ui/src/edge";
+import { attachEdges, updateEdges } from "../../../../packages/ui/src/edge";
 import { setHeading, stickyOf, STICKY_MAX } from "../../../../packages/ui/src/heading";
 import { ICONS } from "../../../../packages/ui/src/icons";
 import type { RowAction } from "../../../../packages/ui/src/row-menu";
@@ -137,17 +137,18 @@ export function createWindowFrame(
     const words = Number.parseFloat(getComputedStyle(heading).fontSize) || 0;
     return Math.max(0, pillBox.top + pillBox.height / 2 - body.getBoundingClientRect().top + words / 2 + rem("--sh-band-gap"));
   };
-  const edges = definition.interactive ? [] : [
+  // Both edges are laid, then measured together and written together: one layout for the pair (#1031).
+  const edges = definition.interactive ? [] : attachEdges([
     // Short and soft (D432). No mask hides the rows under the header (owner, 2026-12-04), so the band starts at the page's top and covers
     // the words in the header row, the pill or the heading in its place, and ends a short gap under them (`desktopBand`, #839). Its ramp
     // is the sticky band's own (shell.css). A band that started at the header's lower end left the rows behind the heading sharp and
     // blurred a strip under it instead (PRODBUG-1220, #691). On a phone this edge is not drawn (the sticky row's band is the blur); its
     // size is the row's, so the tap-to-top shield covers the row, and the rows fade over the usual length below it where blur is off.
-    attachEdge(body, { side: "top", shield: true, run: () => rowHeight() ? rowHeight() / 1.7 : run(), size: () => rowHeight() || desktopBand(), fade: () => rowHeight() ? run() : 0 }),
+    [body, { side: "top", shield: true, run: () => rowHeight() ? rowHeight() / 1.7 : run(), size: () => rowHeight() || desktopBand(), fade: () => rowHeight() ? run() : 0 }],
     // A phone has none under its bars (owner, 2026-12-03): the bars' own glass is what the page scrolls under there.
-    attachEdge(body, { side: "bottom", shield: true, run, size: () => { if (card.root.closest(".sh-root[data-phone]")) return 0; const covered = under(); return covered ? covered + run() : 0; } }),
-  ];
-  stage.addEventListener("sh:edges", () => { for (const edge of edges) edge.update(); }, { signal });
+    [body, { side: "bottom", shield: true, run, size: () => { if (card.root.closest(".sh-root[data-phone]")) return 0; const covered = under(); return covered ? covered + run() : 0; } }],
+  ]);
+  stage.addEventListener("sh:edges", () => updateEdges(edges), { signal });
   // A tap on the band (the top edge's shield, over the sticky row) scrolls the page to its top, as on iOS.
   page.addEventListener("click", (event) => {
     const hit = event.target instanceof Element ? event.target.closest('.ui-edge-shield[data-side="top"]') : null;
