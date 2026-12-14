@@ -376,10 +376,37 @@ async fn a_lookup_keeps_the_order_and_leaves_a_late_family() {
     assert!(started.elapsed() < Duration::from_millis(800));
 }
 
-/// An address on the loopback interface that refuses connections.
-fn refusing() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
+/// What keeps a refusing address refusing: hold it until the dial is over.
+type Refusal = Box<dyn std::any::Any + Send>;
+
+/// An address on the loopback interface that refuses connections, and what keeps it
+/// refusing.
+///
+/// What is held keeps the port in use. A port that was bound for a moment and then let go
+/// could be taken by any listener on the host before the dial (#1038).
+///
+/// On Linux it is a socket that is bound but never listens. Linux answers a connection to
+/// it with a reset. No other socket can listen on the port while it is held, not even one
+/// asking to reuse the address, because this one doesn't ask.
+///
+/// macOS drops a connection to such a socket without answering, and a listener's queue
+/// there is too long to fill. So on macOS the address is the local port of a connected
+/// client. Nothing listens on that port, so macOS resets a connection to it. While the
+/// client holds the port, a listener asking for any free port on the loopback address
+/// won't be given it. A listener with address reuse could still take it, if it asks for
+/// this exact port or listens on every address.
+async fn refusing() -> (SocketAddr, Refusal) {
+    if cfg!(target_os = "macos") {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        return (client.local_addr().unwrap(), Box::new((client, server)));
+    }
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    (socket.local_addr().unwrap(), Box::new(socket))
 }
 
 /// What keeps a silent address silent, held while it is dialed.
@@ -446,7 +473,7 @@ async fn a_silent_address_does_not_use_up_the_dial() {
 async fn a_dial_that_no_first_address_accepts_tries_the_further_ones() {
     let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let open = server.local_addr().unwrap();
-    let closed = refusing();
+    let (closed, _refusal) = refusing().await;
     let (stream, used) = connect_or_ask(&[closed], further(vec![closed, open]))
         .await
         .unwrap();
@@ -461,7 +488,8 @@ async fn a_hung_family_does_not_hide_the_other() {
     let open = server.local_addr().unwrap();
     let (held, answers) = mpsc::channel(2);
     held.try_send(Ok(vec![open])).unwrap();
-    let closed = [refusing()];
+    let (refused, _refusal) = refusing().await;
+    let closed = [refused];
     let dial = connect_or_ask(&closed, || answers);
     let (_stream, used) = tokio::time::timeout(Duration::from_secs(1), dial)
         .await
@@ -474,7 +502,7 @@ async fn a_hung_family_does_not_hide_the_other() {
 /// J1495-6: a failed dial names the addresses that refused it.
 #[tokio::test]
 async fn a_failed_dial_names_the_refusals() {
-    let (one, other) = (refusing(), refusing());
+    let ((one, _one_refusal), (other, _other_refusal)) = (refusing().await, refusing().await);
     let failed = connect_or_ask(&[one], further(vec![other]))
         .await
         .unwrap_err();
@@ -491,7 +519,7 @@ async fn a_dial_asks_further_only_after_a_failure_and_keeps_that_failure() {
     let unasked = || -> mpsc::Receiver<Answer> { panic!("a connected dial asks nothing") };
     let (_stream, used) = connect_or_ask(&[open], unasked).await.unwrap();
     assert_eq!(used, open);
-    let closed = refusing();
+    let (closed, _refusal) = refusing().await;
     let same = connect_or_ask(&[closed], further(vec![closed])).await;
     assert_eq!(
         same.unwrap_err().error.kind(),
