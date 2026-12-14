@@ -194,17 +194,19 @@ fn first_write_flushes_new_parent_directories_until_it_succeeds() {
     assert_eq!(node.flushed(), vec![root]);
 }
 
-/// A stream commit reports a failed flush the same way.
+/// A stream commit reports a failed flush the same way. Streams never create
+/// a vault (#830), so the vault exists before the stream writes generation 2.
 #[test]
 fn failed_flush_after_a_stream_commit_reports_unconfirmed() {
     let node = Fixture::new();
-    let bytes = serde_json::to_vec(&node.envelope(1)).expect("serialize");
+    node.put(&node.envelope(1)).expect("first write");
+    let bytes = serde_json::to_vec(&node.envelope(2)).expect("serialize");
     let mut stream = VaultWriteStream::open(
         &node.store,
-        &node.grant(1),
+        &node.grant(2),
         &node.vault_id,
-        0,
-        "req-1",
+        1,
+        "req-2",
         bytes.len(),
         NOW,
     )
@@ -213,7 +215,7 @@ fn failed_flush_after_a_stream_commit_reports_unconfirmed() {
     node.fail_flushes_of(&[node.store.root_dir()]);
     let receipt = stream.finish(NOW).expect("the file is in place");
     assert!(!receipt.durable);
-    assert_eq!(node.stored_generation(), 1);
+    assert_eq!(node.stored_generation(), 2);
 }
 
 /// A restore counts the vaults it could not confirm, and confirms them when run again.
@@ -239,17 +241,19 @@ fn restore_counts_unconfirmed_vaults() {
 }
 
 /// A retried stream commit reports an unconfirmed file until a flush succeeds.
+/// The vault exists first, since streams never create one (#830).
 #[test]
 fn a_retried_stream_commit_reports_unconfirmed_until_flushed() {
     let node = Fixture::new();
-    let bytes = serde_json::to_vec(&node.envelope(1)).expect("serialize");
+    node.put(&node.envelope(1)).expect("first write");
+    let bytes = serde_json::to_vec(&node.envelope(2)).expect("serialize");
     let stream_commit = || {
         let mut stream = VaultWriteStream::open(
             &node.store,
-            &node.grant(1),
+            &node.grant(2),
             &node.vault_id,
-            0,
-            "req-1",
+            1,
+            "req-2",
             bytes.len(),
             NOW,
         )
@@ -400,8 +404,28 @@ fn a_tombstone_wins_over_a_file_a_crash_left_behind() {
     );
 }
 
+/// The admission a store-level create comes from: a fresh test key source that pins one account's create key, with
+/// the source's genesis. What the plugin hands the store for an admitted create (#830).
+fn test_origin() -> crate::create_keys::CreateOrigin {
+    use crate::test_support::TestCreateKeys;
+    let keys = std::sync::Arc::new(TestCreateKeys::default());
+    let account = [0x61u8; 16];
+    let signer = crate::create_statement::CreateSigningKey::derive(
+        &crate::unlock::AccountDek::from_bytes([0x62u8; 32]),
+        &account,
+    );
+    let public = signer.public();
+    assert!(keys.pin(account, &public), "pin the create key");
+    crate::create_keys::CreateOrigin::for_tests(
+        account,
+        public.sha256(),
+        TestCreateKeys::GENESIS,
+        keys,
+    )
+}
+
 /// A proven create of the fixture's vault at generation 1: write key, a wrap of the real shape, and the chained proof the
-/// host has checked by the time it commits.
+/// host has checked by the time it commits, from an admission ([`test_origin`]).
 fn proven_create(node: &Fixture) -> Result<WriteReceipt, StorageError> {
     let (envelope, proof) = signed_create(node)?;
     node.store
@@ -426,7 +450,7 @@ fn signed_create(node: &Fixture) -> Result<(VaultEnvelope, ProvenWrite), Storage
     let vault_key = VaultKey::from_bytes([0x45u8; 32]);
     let proof = crate::test_support::sign_owner_upload(&vault_key, &envelope, 0, Some(&wrap))
         .expect("sign")
-        .proven(&vault_key, 0)?;
+        .proven_create(&vault_key, test_origin())?;
     Ok((envelope, proof))
 }
 
@@ -770,9 +794,46 @@ fn the_byte_cap_counts_envelope_key_and_wrap() {
     proven_create(&exact).expect("create of exactly the cap");
 }
 
-/// A stream commit and a backup restore that would pass the vault cap are
-/// refused too: every path that can create a vault goes through the same
-/// check, and neither leaves the vault's file behind.
+/// A stream commit never creates a vault (`create_by_stream`, #830,
+/// contracts/secrets-create.md section 7), even with room under every cap:
+/// it is refused as `ProofRefused`, leaves no file and no staged file, and a
+/// grant write of the same vault still succeeds afterwards, so the refusal
+/// was the create itself and not a limit.
+#[test]
+fn a_stream_never_creates_a_vault() {
+    let node = Fixture::new();
+    let envelope = node.envelope(1);
+    let bytes = serde_json::to_vec(&envelope).expect("serialize");
+    let streamed = VaultWriteStream::open(
+        &node.store,
+        &node.grant(1),
+        &node.vault_id,
+        0,
+        "req-1",
+        bytes.len(),
+        NOW,
+    )
+    .and_then(|mut stream| {
+        stream.write_frame(&bytes, NOW)?;
+        stream.finish(NOW)
+    });
+    assert!(
+        matches!(streamed, Err(StorageError::ProofRefused)),
+        "stream create: {streamed:?}"
+    );
+    assert!(node.no_vault_files());
+    let leftover_tmp = fs::read_dir(node.store.root_dir())
+        .expect("list")
+        .flatten()
+        .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"));
+    assert!(!leftover_tmp, "the refused stream left its staged file");
+    node.put(&envelope).expect("a grant create still has room");
+    assert_eq!(node.stored_generation(), 1);
+}
+
+/// A stream commit never creates a vault (`create_by_stream`, #830), and a
+/// backup restore that would pass the vault cap is refused: neither leaves
+/// the vault's file behind.
 #[test]
 fn stream_and_restore_creates_respect_the_vault_cap() {
     let node = Fixture::limited(vault_cap(1));
@@ -795,8 +856,8 @@ fn stream_and_restore_creates_respect_the_vault_cap() {
         stream.finish(NOW)
     });
     assert!(
-        is_storage_full(&streamed),
-        "stream past the cap: {streamed:?}"
+        matches!(streamed, Err(StorageError::ProofRefused)),
+        "stream create: {streamed:?}"
     );
     assert!(node.no_vault_files());
 

@@ -1081,7 +1081,9 @@ impl infraternal_plugin_secrets::role_source::RoleSource for GrantedSecrets {
 }
 
 /// A vault stored by the hosted Secrets plugin lands in `<data>/secrets/vaults`, and a rebuild
-/// on the same data folder (an infraternal agent restart, same authority key) reads it back.
+/// on the same data folder (an infraternal agent restart, same authority key) reads it back. The
+/// create is admitted first with a statement signed by the account's create key, as every create
+/// must be since S2.
 /// Nothing is written to the runtime state folder.
 ///
 /// This is the narrow form: it drives [`secrets_plugin_in`] directly, because the process-wide
@@ -1093,8 +1095,12 @@ fn hosted_secrets_survive_restart() {
     use base64::Engine as _;
     use infraternal_plugin_secrets::{
         VaultId, VaultKey,
+        create_statement::CreateSigningKey,
         node_state::{AUTHORITY_FILE, SECRETS_DIR, VAULTS_DIR},
-        test_support::{seal_vault_envelope, sign_owner_upload},
+        test_support::{
+            TestCreateKeys, seal_vault_envelope, sign_create_request, sign_owner_upload,
+        },
+        unlock::AccountDek,
     };
     /// Unpadded base64url, the encoding Secrets actions use for chunk data.
     const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -1102,10 +1108,18 @@ fn hosted_secrets_survive_restart() {
     let data = SecretsState::new();
     let state = SecretsState::new();
     let home = secrets_home(&data);
+    // Since S2 a host makes a vault only after `owner_create` admits a create statement signed
+    // by the account's create key (#830, D434). The stand-in source pins that key for both
+    // builds, as the roster will for a real host once slice S5 lands.
+    let account = [0x5cu8; 16];
+    let create_signer = CreateSigningKey::derive(&AccountDek::from_bytes([0x5d; 32]), &account);
+    let create_keys = Arc::new(TestCreateKeys::default());
+    assert!(create_keys.pin(account, &create_signer.public()), "pin");
     let registry = || {
         let plugin = secrets_plugin_in(&home)
             .unwrap()
-            .with_role_source(Arc::new(GrantedSecrets));
+            .with_role_source(Arc::new(GrantedSecrets))
+            .with_create_keys(create_keys.clone());
         let mut registry = infraternal_plugin_api::PluginRegistry::default();
         registry.register(Box::new(plugin)).unwrap();
         registry
@@ -1127,6 +1141,26 @@ fn hosted_secrets_survive_restart() {
     .unwrap();
     let raw = serde_json::to_vec(&envelope).unwrap();
     let upload = sign_owner_upload(&key, &envelope, 0, Some(&wrap)).unwrap();
+    let clock = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let admit = sign_create_request(
+        &create_signer,
+        &TestCreateKeys::GENESIS,
+        &account,
+        &TestCreateKeys::HOST,
+        &vault_id,
+        &upload.public_key,
+        clock + 600,
+    )
+    .unwrap();
+    first
+        .call(
+            "secrets.vault.owner_create",
+            &serde_json::to_vec(&admit).unwrap(),
+        )
+        .unwrap();
     for put in upload.requests(0) {
         first
             .call(

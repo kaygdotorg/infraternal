@@ -263,6 +263,17 @@ export function chooseRow(before: ListChoice, next: string, open: boolean): List
   return { chosen, open: chosenOpen, keys: moved || chosenOpen ? chosen : before.keys };
 }
 
+/**
+ * The line a ready list of `count` vaults shows above its rows, or "" for none. When `source` cannot make vaults for a reason
+ * the person should know (`createOff`, #830), New vault is not drawn (TASTE "No control looks dead without a reason") and
+ * this line says why, under "No vaults yet." on an empty list and alone above a list that has vaults.
+ */
+export function vaultListNote(count: number, source: Pick<VaultSource, "createVault" | "createOff">): string {
+  const off = source.createVault ? "" : source.createOff ?? "";
+  if (count) return off;
+  return off ? `No vaults yet. ${off}` : "No vaults yet.";
+}
+
 /** One list page: every vault, or the items of the vault named by `ref`. A tap on a phone and a press or arrow on a wide screen both open the row beside. */
 function mountList(context: ViewContext, source: VaultSource, toast: ToastController, kind: "vaults" | "items", ref: string): MountedView {
   const { body, signal } = context;
@@ -379,7 +390,8 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
         : state === "error" ? "Couldn’t load your secrets. Try again."
           : kind === "items" && !vault ? "This vault is unavailable."
             : kind === "items" && vault?.problem ? vault.problem
-            : !items.length ? kind === "vaults" ? "No vaults yet." : "Nothing in this vault yet." : "";
+            : kind === "vaults" ? vaultListNote(items.length, source)
+              : !items.length ? "Nothing in this vault yet." : "";
     context.setActions(state !== "ready" ? [] : kind === "vaults"
       ? source.createVault && source.vaults().length ? [{ id: "new-vault", label: "New vault", icon: ICONS.plus, run: () => { void startNewVault(); } }] : []
       : vault && !vault.problem && source.createItem ? [{ id: "new-login", label: "New login", icon: ICONS.plus, run: () => context.open({ section: "secrets", kind: "item", ref: `${vault.id}/${DRAFT_ITEM}` }, "follow") }] : []);

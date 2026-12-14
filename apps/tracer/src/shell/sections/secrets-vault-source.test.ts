@@ -14,12 +14,20 @@ import { createCipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { FOREIGN_WRITE_KEY, type VaultModule, type VaultSession } from "./secrets-module";
-import { createHostsDouble, fakeSignUpload, fakeWriteKey, keyShortForm, type HostsDouble } from "../../../test/secrets-host-double";
+import { createHostsDouble as hostsDouble, fakeSignUpload, fakeWriteKey, keyShortForm, type DoubleOptions, type HostsDouble } from "../../../test/secrets-host-double";
 import { SecretsMessage } from "./secrets-source";
 import { createConnectionTransport } from "./secrets-transport";
 import { createMemoryPins, type VaultPins } from "./secrets-pins";
 import { createOwnerListSource } from "./secrets-vault-list";
-import { NO_STORAGE, createVaultSource, keepWrite, type LiveVaultSource } from "./secrets-vault-source";
+import { CREATE_OFF, NO_STORAGE, createVaultSource, keepWrite, withoutCreates, type LiveVaultSource } from "./secrets-vault-source";
+
+/**
+ * The hosts double these tests run on, taking the tab's unsigned create (`DoubleOptions.unsignedCreates`). No host takes that
+ * create since #830 S2, and the production source offers none (`withoutCreates`); these tests still make their vaults through
+ * the source's create path, so reading, saving, locking and the create path itself stay tested until the tab signs creates
+ * (S3, S4). The test at the end shows the default double, like a host, refusing it.
+ */
+const createHostsDouble = (names: readonly string[], options: DoubleOptions = {}): HostsDouble => hostsDouble(names, { ...options, unsignedCreates: true });
 
 /** The account every source in these tests belongs to. */
 const ACCOUNT = "0195c0a0-1111-7000-8000-000000000001";
@@ -703,5 +711,34 @@ describe("what a kept write records (#830, round-4)", () => {
     expect(raised).toEqual([]);
     // The generation is still noted: the host kept it, whatever this device could pin.
     expect(seen.get("vault")).toBe(2);
+  });
+});
+
+describe("making vaults is turned off until the tab signs creates (#830 S2)", () => {
+  test("the production source offers no New vault and says why; reading and saving stay", async () => {
+    const double = createHostsDouble(["host-1"]);
+    const transport = createConnectionTransport(double.call);
+    const full = createVaultSource({ accountId: ACCOUNT, transport, list: createOwnerListSource(transport, () => ["host-1"]), pins: createMemoryPins(), loadModule: async () => fakeModule(), unlockKey: async (session) => session.unlockWithPasskey(new Uint8Array(32), JSON.stringify({ ok: true })) });
+    const made = withoutCreates(full);
+    expect(made.createVault).toBeUndefined();
+    expect(made.createOff).toBe(CREATE_OFF);
+    expect(CREATE_OFF).toBe("Creating vaults is turned off until this build is finished.");
+    for (const kept of ["save", "createItem", "reveal", "unlock", "lock", "dispose", "status", "vaults", "onChange", "retry"] as const) expect(typeof made[kept]).toBe("function");
+    // The source it wraps keeps its own create, for the tests above; the wrapper only hides it.
+    expect(typeof full.createVault).toBe("function");
+    made.dispose();
+  });
+});
+
+describe("the tab's create path is refused by a host since signed creates (#830 S2)", () => {
+  test("the default double refuses the create the source sends, as a host does: nothing is stored", async () => {
+    const double = hostsDouble(["host-1"]);
+    const made = await raceSource(double);
+    await made.made.unlock!();
+    await expect(made.made.createVault!("Personal")).rejects.toThrow();
+    expect(storedFiles(double).size).toBe(0);
+    const puts = double.calls.filter((call) => call.action === "secrets.vault.owner_put_chunk");
+    expect(puts.map((call) => [call.input.offset, typeof call.input.write_public_key])).toEqual([[0, "string"]]);
+    made.made.dispose();
   });
 });

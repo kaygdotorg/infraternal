@@ -363,10 +363,14 @@ pub(crate) struct StagingRegistry {
     total_staged: usize,
     /// In-memory `put_chunk` uploads.
     pub(crate) chunks: StagedTable,
+    /// Create admissions and the spent set (#830, D434): admissions hold owner upload slots, so
+    /// they sit behind the same lock as the uploads they turn into.
+    pub(crate) creates: crate::create_admission::CreateTable,
 }
 
 impl StagingRegistry {
-    /// Evicts expired uploads and streams, closing and deleting staging files.
+    /// Evicts expired uploads, streams and admissions, closing and deleting staging files, and
+    /// drops spent statements whose `not_after` passed.
     pub(crate) fn sweep_expired(&mut self, now: i64) {
         self.entries.retain(|_, res| {
             let keep = now <= res.expires_at && now <= res.deadline_at;
@@ -377,15 +381,18 @@ impl StagingRegistry {
         });
         self.total_staged = self.entries.values().map(|r| r.staged_bytes).sum();
         self.chunks.sweep_expired(now);
+        self.creates.sweep(now);
     }
 
-    /// Discards every chunked upload and staging file and frees all slots (role disable).
+    /// Discards every chunked upload, staging file and admission and frees all slots (role
+    /// disable). The spent set stays, so a statement still admits only once.
     pub(crate) fn close_all(&mut self) {
         for (_, res) in self.entries.drain() {
             res.discard();
         }
         self.total_staged = 0;
         self.chunks.clear();
+        self.creates.clear_admissions();
     }
 
     /// Returns whether `actor_id` may stage `delta_bytes` more under both shared caps.

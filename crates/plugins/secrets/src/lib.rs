@@ -13,6 +13,12 @@ pub mod auth;
 /// HMAC-SHA256 and P-256 agreement for the browser build, where AWS-LC does not build.
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 pub(crate) mod browser_crypto;
+/// Admitting vault creates: `secrets.vault.owner_create`, its admissions and the spent set (#830, D434).
+#[cfg(feature = "host")]
+pub mod create_admission;
+/// Where a host learns which account create keys it trusts: pins nothing until the roster does (#830, D491).
+#[cfg(feature = "host")]
+pub mod create_keys;
 /// Signed vault creates: the account create key and the ISC1 statement it signs (#830, D434).
 #[cfg(feature = "codec")]
 pub mod create_statement;

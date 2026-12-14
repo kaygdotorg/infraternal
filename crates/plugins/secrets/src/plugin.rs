@@ -12,12 +12,14 @@
 
 use crate::{
     auth::TransferGrant,
+    create_admission::{CreateFlight, OWNER_CREATE, VAULT_OWNER_CREATE_ACTION, live_create},
+    create_keys::{CreateKeySource, NoCreateKeys},
     envelope::{MAX_VAULT_CIPHERTEXT_BYTES, VaultEnvelope, VaultId},
     node_state::NodeFiles,
     owner::{
-        NodeKeyOwner, OWNER_ACTOR_ID, OWNER_GET_CHUNK, OWNER_HEAD, OWNER_LIST, OWNER_PUT_CHUNK,
-        OwnerAuthority, VAULT_OWNER_GET_CHUNK_ACTION, VAULT_OWNER_HEAD_ACTION,
-        VAULT_OWNER_LIST_ACTION, VAULT_OWNER_PUT_CHUNK_ACTION,
+        CREATE_FIRST_CHUNK_BYTES, NodeKeyOwner, OWNER_ACTOR_ID, OWNER_GET_CHUNK, OWNER_HEAD,
+        OWNER_LIST, OWNER_PUT_CHUNK, OwnerAuthority, VAULT_OWNER_GET_CHUNK_ACTION,
+        VAULT_OWNER_HEAD_ACTION, VAULT_OWNER_LIST_ACTION, VAULT_OWNER_PUT_CHUNK_ACTION,
     },
     role_source::{NoSignedRoles, RoleSource},
     store::{ProvenWrite, SecretsNodeStore, StorageError, WriteReceipt},
@@ -67,9 +69,11 @@ pub const MAX_STAGED_UPLOADS: usize = 16;
 pub const MAX_STAGED_UPLOADS_PER_ACTOR: usize = 2;
 
 /// Most owner uploads staged at once, each for a different vault (#830,
-/// review P3-3). Half of [`MAX_STAGED_UPLOADS`], so callers with their own
-/// grants always keep the other half. A placeholder pending kayg's call, like
-/// the per-host vault and byte caps in `store.rs`.
+/// review P3-3), counting live create admissions, which each hold one of
+/// these slots until chunk 0 takes it over (contracts/secrets-create.md §5).
+/// Half of [`MAX_STAGED_UPLOADS`], so callers with their own grants always
+/// keep the other half. Kept at 8 by the owner (2026-12-12, "Keep + sign
+/// creates"), like the per-host vault and byte caps in `store.rs`.
 pub const MAX_STAGED_OWNER_UPLOADS: usize = MAX_STAGED_UPLOADS / 2;
 
 /// Inactivity expiry in seconds for an abandoned chunked upload (also bounded by `grant.expires_at`).
@@ -234,10 +238,11 @@ const ROLES: &[RoleDef] = &[RoleDef {
 /// (`PluginRegistry::call_public` serves public actions only), the generated
 /// CLI or API discovery (#830).
 ///
-/// The four owner actions mint a grant for actor `owner` on the host
-/// (section 4a of contracts/secrets.md). Reached locally they would let any
-/// process of the agent's user (an AI agent in a terminal included) list and
-/// read vaults, create vaults, and fill the owner's staging slots, with no
+/// The four chunk and listing owner actions mint a grant for actor `owner` on
+/// the host (section 4a of contracts/secrets.md), and `owner_create` admits a
+/// create signed by the account (contracts/secrets-create.md). Reached locally
+/// they would let any process of the agent's user (an AI agent in a terminal
+/// included) list and read vaults and fill the owner's staging slots, with no
 /// server check or audit.
 ///
 /// No action switches the `secrets` role: a host takes it from its role
@@ -247,8 +252,13 @@ const ROLES: &[RoleDef] = &[RoleDef {
 /// The server's browser relay (not built yet) must authorise a host-routed
 /// Secrets owner call from this list, not from [`DESCRIPTOR`]: the browser
 /// names the host and the server forwards the call over its admitted link.
-pub const CONTROL_ACTIONS: &[ActionDef] =
-    &[OWNER_LIST, OWNER_HEAD, OWNER_GET_CHUNK, OWNER_PUT_CHUNK];
+pub const CONTROL_ACTIONS: &[ActionDef] = &[
+    OWNER_LIST,
+    OWNER_HEAD,
+    OWNER_GET_CHUNK,
+    OWNER_PUT_CHUNK,
+    OWNER_CREATE,
+];
 
 /// Static plugin descriptor compiled into the plugin registry.
 pub const DESCRIPTOR: PluginDescriptor = PluginDescriptor {
@@ -444,10 +454,10 @@ pub(crate) struct StagedUpload {
 struct ProvenUpload {
     /// Checks each later chunk against the link the chunk before it carried.
     chain: ChainCheck,
-    /// The key the proof verified against: sent on chunk 0 of a create, else the stored one.
+    /// The key the proof verified against: the admitted one for a create, else the stored one.
     key: WritePublicKey,
-    /// Whether chunk 0 sent the key (a create).
-    create: bool,
+    /// The admission a create of a new vault came from; `None` for a write to an existing vault.
+    create: Option<CreateFlight>,
 }
 
 /// What one chunk of a proven write carries beside its bytes (contracts/secrets.md §4a).
@@ -460,14 +470,13 @@ pub(crate) struct ChunkProof {
     pub(crate) wrap: Option<String>,
 }
 
-/// What only chunk 0 of a proven write carries.
+/// What only chunk 0 of a proven write carries. It never carries a write key: a create takes the
+/// key its admission named, every other write the stored one (contracts/secrets-create.md §6).
 pub(crate) struct FirstChunkProof {
     /// The composite write proof, unpadded base64url.
     pub(crate) proof_b64: String,
     /// The ciphertext digest the proof signs.
     pub(crate) ciphertext_sha256: [u8; 32],
-    /// The public write key, on a create only; a later write uses the stored key.
-    pub(crate) public_key: Option<WritePublicKey>,
 }
 
 /// Bounded, expiring table of in-flight chunked uploads keyed by `(actor_id, vault_id, request_id)`.
@@ -519,6 +528,44 @@ impl StagedTable {
         }
     }
 
+    /// The write key and admission of the owner create upload in flight for `vault_id`, if one
+    /// is staged: the vault does not exist yet and chunk 0 consumed its admission.
+    pub(crate) fn owner_create_in_flight(
+        &self,
+        vault_id: &str,
+    ) -> Option<(&WritePublicKey, &CreateFlight)> {
+        self.entries.iter().find_map(|((actor, vault, _), entry)| {
+            if actor != OWNER_ACTOR_ID || vault != vault_id {
+                return None;
+            }
+            let upload = entry.proven.as_ref()?;
+            upload.create.as_ref().map(|flight| (&upload.key, flight))
+        })
+    }
+
+    /// The hard deadline of the owner upload staged for `vault_id`, if one is. A chunk 0 that
+    /// replaces it keeps this deadline, so a restart or a replay never extends a slot.
+    fn owner_upload_deadline(&self, vault_id: &str) -> Option<i64> {
+        self.entries
+            .iter()
+            .find(|((actor, vault, _), _)| actor == OWNER_ACTOR_ID && vault == vault_id)
+            .map(|(_, entry)| entry.deadline_at)
+    }
+
+    /// How many owner create uploads are in flight, each for a vault that does not exist yet; an
+    /// admit counts them against the host's vault limit.
+    pub(crate) fn create_uploads(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| {
+                entry
+                    .proven
+                    .as_ref()
+                    .is_some_and(|upload| upload.create.is_some())
+            })
+            .count()
+    }
+
     /// Returns `(upload_count, buffered_bytes)` currently held by `actor_id`.
     pub(crate) fn actor_usage(&self, actor_id: &str) -> (usize, usize) {
         self.entries
@@ -544,6 +591,9 @@ pub struct SecretsAgentPlugin {
     /// Where the role comes from ([`crate::role_source`]); [`NoSignedRoles`]
     /// (off) until U5's signed role tags land.
     role_source: Arc<dyn RoleSource>,
+    /// Which create keys the host trusts ([`crate::create_keys`]);
+    /// [`NoCreateKeys`] (every create refused) until the roster pins them.
+    create_keys: Arc<dyn CreateKeySource>,
 }
 
 impl SecretsAgentPlugin {
@@ -556,6 +606,7 @@ impl SecretsAgentPlugin {
             owner: None,
             role_lock: RoleLock::default(),
             role_source: Arc::new(NoSignedRoles),
+            create_keys: Arc::new(NoCreateKeys),
         }
     }
 
@@ -583,6 +634,7 @@ impl SecretsAgentPlugin {
             owner: Some(Arc::new(NodeKeyOwner::new(authority))),
             role_lock: RoleLock::default(),
             role_source: Arc::new(NoSignedRoles),
+            create_keys: Arc::new(NoCreateKeys),
         })
     }
 
@@ -621,6 +673,22 @@ impl SecretsAgentPlugin {
         let holds = self.role_source.holds_secrets_role();
         self.role_lock.step(RoleStep::SourceRead);
         self.store.set_role_enabled(holds);
+    }
+
+    /// Sets where this host learns which account create keys it trusts
+    /// ([`crate::create_keys`]). The roster's view passes its source here
+    /// (slice S5); tests pass one with a pin. Without a call the source is
+    /// [`NoCreateKeys`] and every create is refused.
+    #[must_use]
+    pub fn with_create_keys(mut self, source: Arc<dyn CreateKeySource>) -> Self {
+        self.create_keys = source;
+        self
+    }
+
+    /// The create key source, shared: an admit reads it, and a create's
+    /// commit asks it again under the store's write lock.
+    pub(crate) fn create_keys(&self) -> Arc<dyn CreateKeySource> {
+        Arc::clone(&self.create_keys)
     }
 
     /// The authority that mints owner grants, when owner calls are served.
@@ -852,49 +920,61 @@ impl SecretsAgentPlugin {
 
     /// Checks chunk 0 of a proven write and starts its chain (#830, D434).
     ///
-    /// The key is the one a create sends (only at expected generation 0) or,
-    /// for any later write, the one stored with the vault; a later write that
-    /// finds no stored key is refused. A write to an existing vault must start
-    /// from its current generation or be the retry of its latest write
-    /// ([`starts_from`]). The proof must hold over the signed
-    /// message whose chain head this chunk and its link give. The caller has
-    /// verified the grant; whether the key is still the vault's is checked
-    /// again under the store's write lock at commit.
+    /// The key is the one the vault's live create admission named, or the one
+    /// of its create upload in flight (a new vault, expected generation 0), or
+    /// for any other write the one stored with the vault; a write to an
+    /// existing vault that finds no stored key is refused, and so is a new
+    /// vault with no live admission and no create in flight (`not_admitted`,
+    /// contracts/secrets-create.md §6). A write to an existing vault must
+    /// start from its current generation or be the retry of its latest write
+    /// ([`starts_from`]). Chunk 0 of a create holds at most
+    /// [`CREATE_FIRST_CHUNK_BYTES`] and is never the last chunk, which
+    /// carries the wrap. The proof must hold over the signed message whose
+    /// chain head this chunk and its link give. The caller has verified the
+    /// grant; the admission is consumed, and the key re-checked, under the
+    /// staging lock and at commit.
     fn start_chain(
         &self,
         req: &PutChunkRequest,
         chunk: &[u8],
         next_link: &[u8; 32],
         first: &FirstChunkProof,
+        now: i64,
     ) -> Result<ProvenUpload, PluginError> {
-        // contracts/secrets.md §4a step 1, before anything is staged or replaced:
-        // a new vault sends its key; an existing vault sends none and is checked
-        // against its stored key, except the same create sent again after a lost
-        // reply, which sends the stored key itself. For an existing vault the
-        // write must also start from its current generation, or be the lost-reply
-        // retry of the latest write, so a chunk 0 kept from an older write cannot
-        // be replayed to evict an upload in progress. A tombstoned vault is
-        // refused (`Deleted`).
+        // contracts/secrets-create.md §6, before anything is staged or replaced:
+        // no chunk 0 carries a key. A new vault takes the key its admission (or
+        // its create upload in flight) names; an existing vault is checked
+        // against its stored key, including the same create sent again after a
+        // lost reply. For an existing vault the write must also start from its
+        // current generation, or be the lost-reply retry of the latest write, so
+        // a chunk 0 kept from an older write cannot be replayed to evict an
+        // upload in progress. A tombstoned vault is refused (`Deleted`).
         let head = self
             .store
             .upload_start_head(&req.vault_id)
             .map_err(map_storage_error)?;
-        let (key, create) = match (&first.public_key, head) {
-            (Some(sent), None) if req.expected_generation == 0 => (sent.clone(), true),
-            (Some(sent), Some((current, stored)))
-                if req.expected_generation == 0
-                    && stored.as_ref() == Some(sent)
-                    && starts_from(0, current) =>
-            {
-                (sent.clone(), true)
+        let (key, create) = match head {
+            None if req.expected_generation == 0 => {
+                let mut staging = self
+                    .store
+                    .staging()
+                    .lock()
+                    .map_err(|_| PluginError::Rejected)?;
+                staging.sweep_expired(now);
+                let (key, flight) =
+                    live_create(&staging, req.vault_id.as_str()).ok_or(PluginError::Rejected)?;
+                (key.clone(), Some(flight.clone()))
             }
-            (None, Some((current, Some(stored))))
-                if starts_from(req.expected_generation, current) =>
-            {
-                (stored, false)
+            Some((current, Some(stored))) if starts_from(req.expected_generation, current) => {
+                (stored, None)
             }
             _ => return Err(PluginError::Rejected),
         };
+        if create.is_some()
+            && (chunk.len() > CREATE_FIRST_CHUNK_BYTES || chunk.len() >= req.total_bytes)
+        {
+            return Err(PluginError::Rejected);
+        }
         let chain = ChainCheck::start(
             &key,
             &req.vault_id,
@@ -961,7 +1041,7 @@ impl SecretsAgentPlugin {
                 next_link,
                 first: Some(first),
                 ..
-            }) if req.offset == 0 => Some(self.start_chain(&req, &chunk, next_link, first)?),
+            }) if req.offset == 0 => Some(self.start_chain(&req, &chunk, next_link, first, now)?),
             // Chunk 0 without its proof, or a later chunk that carries one.
             Some(ChunkProof { first, .. }) if (req.offset == 0) != first.is_some() => {
                 return Err(PluginError::Rejected);
@@ -985,7 +1065,6 @@ impl SecretsAgentPlugin {
             .grant
             .expires_at
             .min(now.saturating_add(MAX_STAGED_UPLOAD_LIFETIME_SECS));
-        let initial_expiry = initial_deadline.min(now.saturating_add(STAGED_UPLOAD_IDLE_SECS));
 
         let (received_bytes, finished_bytes) = {
             // One lock covers the budget check and the append, shared with write streams.
@@ -1000,6 +1079,36 @@ impl SecretsAgentPlugin {
             staging.sweep_expired(now);
 
             if req.offset == 0 {
+                let owner = req.grant.actor_id == OWNER_ACTOR_ID;
+                let vault = req.vault_id.as_str();
+                // A create's chunk 0 must still find what `start_chain` proved it
+                // against: the same live admission, which it consumes, or the same
+                // create upload in flight, which it restarts. Checked before any
+                // upload is replaced, so a refused chunk 0 evicts nothing.
+                let mut consumes_admission = false;
+                if let Some(upload) = started.as_ref()
+                    && let Some(flight) = upload.create.as_ref()
+                {
+                    let admitted = staging.creates.admission(vault).is_some_and(|admission| {
+                        admission.write_key == upload.key && admission.flight == *flight
+                    });
+                    let in_flight = staging
+                        .chunks
+                        .owner_create_in_flight(vault)
+                        .is_some_and(|(key, live)| *key == upload.key && live == flight);
+                    if !admitted && !in_flight {
+                        return Err(PluginError::Rejected);
+                    }
+                    consumes_admission = admitted;
+                }
+                // A chunk 0 that replaces an owner upload of the same vault keeps
+                // that upload's deadline (contracts/secrets-create.md §5 and §13),
+                // so neither a restart nor a replay extends how long a slot is held.
+                let carried_deadline = if owner {
+                    staging.chunks.owner_upload_deadline(vault)
+                } else {
+                    None
+                };
                 let _ = staging.chunks.remove(&key);
                 // Owner uploads hold one slot per vault: a new start replaces the
                 // earlier upload of the same vault. Replacing, not refusing, so a
@@ -1007,19 +1116,14 @@ impl SecretsAgentPlugin {
                 // out; a device whose upload was replaced finds its next chunk
                 // refused and starts again. A replacement never changes what is
                 // stored (commits stay conditional and proven). Who can evict:
-                // only a chunk 0 whose proof verified, and for an existing vault
-                // `start_chain` takes only the vault's stored key and only a write
-                // from its current generation or the retry of its latest one. What
-                // remains is a replay of the latest write's own chunk 0 by someone
-                // who kept it (a relay sees every chunk), and a relay can drop
-                // that traffic anyway. For a vault that does not exist yet, any
-                // caller on the link can still evict a create in progress with a
-                // self-keyed create of its own.
-                let owner = req.grant.actor_id == OWNER_ACTOR_ID;
+                // only a chunk 0 whose proof verified, under the vault's stored key
+                // for an existing vault (and only a write from its current
+                // generation or the retry of its latest one), or under the key the
+                // account admitted for a new vault. What remains is a replay of a
+                // chunk 0 by someone who kept it (a relay sees every chunk), and a
+                // relay can drop that traffic anyway.
                 if owner {
-                    staging
-                        .chunks
-                        .remove_vault_uploads(OWNER_ACTOR_ID, req.vault_id.as_str());
+                    staging.chunks.remove_vault_uploads(OWNER_ACTOR_ID, vault);
                 }
                 let actor_limit = if owner {
                     MAX_STAGED_OWNER_UPLOADS
@@ -1027,20 +1131,36 @@ impl SecretsAgentPlugin {
                     MAX_STAGED_UPLOADS_PER_ACTOR
                 };
                 let (actor_uploads, _) = staging.chunks.actor_usage(&req.grant.actor_id);
+                // Live admissions hold owner slots too; the one this chunk consumes
+                // hands its slot to this upload.
+                let admitted_slots = if owner {
+                    staging
+                        .creates
+                        .admission_count()
+                        .saturating_sub(usize::from(consumes_admission))
+                } else {
+                    0
+                };
                 if staging.chunks.entries.len() >= MAX_STAGED_UPLOADS
-                    || actor_uploads >= actor_limit
+                    || actor_uploads.saturating_add(admitted_slots) >= actor_limit
                     || !staging.fits(&req.grant.actor_id, chunk.len())
                 {
                     return Err(PluginError::Rejected);
                 }
+                if consumes_admission {
+                    let _ = staging.creates.take_admission(vault);
+                }
+                let deadline_at = carried_deadline
+                    .map_or(initial_deadline, |carried| carried.min(initial_deadline));
+                let expires_at = deadline_at.min(now.saturating_add(STAGED_UPLOAD_IDLE_SECS));
                 staging.chunks.entries.insert(
                     key.clone(),
                     StagedUpload {
                         actor_id: req.grant.actor_id.clone(),
                         expected_generation: req.expected_generation,
                         total_bytes: req.total_bytes,
-                        expires_at: initial_expiry,
-                        deadline_at: initial_deadline,
+                        expires_at,
+                        deadline_at,
                         last_progress_bytes: 0,
                         bytes: Vec::with_capacity(req.total_bytes.min(MAX_VAULT_CHUNK_BYTES * 4)),
                         proven: started.take(),
@@ -1111,13 +1231,21 @@ impl SecretsAgentPlugin {
 
         let resp = if let Some((finished, proven)) = finished_bytes {
             // A proven upload is whole only when its last link is the terminator for this file
-            // and the wrap the final chunk carried; checked before the bytes are even parsed.
-            let proven = match (proven, proof) {
-                (Some(upload), Some(proof)) => Some(
-                    ProvenWrite::from_chain(&upload.chain, upload.key, upload.create, proof.wrap)
-                        .map_err(map_storage_error)?,
-                ),
-                (None, None) => None,
+            // and the wrap the final chunk carried; checked before the bytes are even parsed. A
+            // create carries its admission to the commit, which asks the create key source again.
+            let (proven, spent_statement) = match (proven, proof) {
+                (Some(upload), Some(proof)) => {
+                    let spent = upload.create.as_ref().map(|flight| flight.statement_digest);
+                    let origin = upload
+                        .create
+                        .as_ref()
+                        .map(|flight| flight.origin(self.create_keys()));
+                    let proven =
+                        ProvenWrite::from_chain(&upload.chain, upload.key, origin, proof.wrap)
+                            .map_err(map_storage_error)?;
+                    (Some(proven), spent)
+                }
+                (None, None) => (None, None),
                 _ => return Err(PluginError::Rejected),
             };
             let envelope: VaultEnvelope =
@@ -1139,6 +1267,13 @@ impl SecretsAgentPlugin {
                 }
             }
             .map_err(map_storage_error)?;
+            // A committed create's statement can never admit again (the vault exists, and after a
+            // delete its tombstone), so its spent entry is dropped (contracts/secrets-create.md §5).
+            if let Some(digest) = spent_statement
+                && let Ok(mut staging) = self.store.staging().lock()
+            {
+                staging.creates.forget_spent(&digest);
+            }
             PutChunkResponse {
                 vault_id: req.vault_id,
                 received_bytes,
@@ -1410,7 +1545,8 @@ impl AgentPlugin for SecretsAgentPlugin {
             | VAULT_OPEN_WRITE_STREAM_ACTION
             | VAULT_OWNER_HEAD_ACTION
             | VAULT_OWNER_GET_CHUNK_ACTION
-            | VAULT_OWNER_PUT_CHUNK_ACTION => Ok(Presented {
+            | VAULT_OWNER_PUT_CHUNK_ACTION
+            | VAULT_OWNER_CREATE_ACTION => Ok(Presented {
                 tone: Tone::Good,
                 message: "Secrets transfer completed.".to_owned(),
                 body: String::new(),

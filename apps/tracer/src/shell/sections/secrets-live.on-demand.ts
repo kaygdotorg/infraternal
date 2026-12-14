@@ -17,7 +17,7 @@ import { withPasskeyPrf } from "./secrets-unlock";
 import { createOwnerListSource } from "./secrets-vault-list";
 import { wireIdleLock } from "./secrets-idle-wire";
 import type { IdleLockPage } from "./secrets-idle-lock";
-import { createVaultSource, type LiveVaultSource } from "./secrets-vault-source";
+import { createVaultSource, withoutCreates, type LiveVaultSource } from "./secrets-vault-source";
 
 /**
  * What the signed-in page hands over: the account, the connection's action call, the account's hosts in order, and where
@@ -54,10 +54,13 @@ export function withIdleLock(source: LiveVaultSource, start: (source: LiveVaultS
   return Object.assign(source, { dispose() { stop(); dispose(); } });
 }
 
-/** The real source for the signed-in account. The owner disposes it on sign-out, which locks Secrets. */
+/**
+ * The real source for the signed-in account. The owner disposes it on sign-out, which locks Secrets. It cannot make vaults
+ * until the tab signs creates (#830 S3, S4): the page says so instead of sending a create every host refuses.
+ */
 export function createLiveSecrets(deps: LiveSecretsDeps): LiveVaultSource {
   const transport = createConnectionTransport(deps.call);
-  const source = createVaultSource({
+  const source = withoutCreates(createVaultSource({
     accountId: deps.accountId,
     loadModule: () => loadVaultModule(),
     transport,
@@ -68,7 +71,7 @@ export function createLiveSecrets(deps: LiveSecretsDeps): LiveVaultSource {
     page: window,
     // The PRF output exists only for this one call; the module opens the account key inside itself and wipes its copy.
     unlockKey: (session) => withPasskeyPrf((prf, wrap) => session.unlockWithPasskey(prf, wrap)),
-  });
+  }));
   const wire = deps.wire ?? pageIdleLock;
   return withIdleLock(source, (live) => wire(live, deps.activity));
 }

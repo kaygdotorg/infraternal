@@ -20,7 +20,11 @@
  *   same key, wrap and file and a valid create proof (`check_write_key`);
  * - a deleted vault (its id in a host's `deleted`, the tombstone) is never listed, and its head, chunks and writes are
  *   refused, as `refuse_deleted` does;
- * - every refusal is the same generic error, as the contract says.
+ * - every refusal is the same generic error, as the contract says;
+ * - a create through `owner_put_chunk` is refused, as on a host since signed creates (#830 S2, D434): a host takes a new
+ *   vault only after `secrets.vault.owner_create` admitted the account's signed statement, and refuses a key on any chunk.
+ *   The tab cannot sign that statement yet (S3, S4), so the double has no `owner_create`; a test that needs a vault made by
+ *   the tab's create path asks for {@link DoubleOptions.unsignedCreates}, which no real host offers.
  *
  * Proofs are checked two ways. With `composite` (the real vault module) the double verifies the Ed25519 half of the
  * composite signature (RFC 10073, D434) over the contract's message with the Ed25519 half of the vault's key; Node has no
@@ -175,10 +179,26 @@ export interface HostsDouble {
   after?: (action: string, host: string, reply: Record<string, unknown>) => void | Promise<void>;
 }
 
+/** How a double behaves; every field is optional and the defaults are a host's. */
+export interface DoubleOptions {
+  /** Hosts that answer but keep no vaults (the role is off). */
+  notStoring?: readonly string[];
+  /** Hosts that never answer. */
+  silent?: readonly string[];
+  /** How proofs are checked: the stand-in module's digests (the default) or the Ed25519 half of real composite proofs. */
+  proofs?: "composite" | "fake";
+  /**
+   * Takes a create sent the way the tab sends it today: the write key on a small chunk 0 and no signed statement before it.
+   * No real host does since #830 S2. It exists so the tab's read, save and lock paths can be tested on vaults its create
+   * path made, until the tab signs creates (S3, S4); a test that sets it says so, and the default double refuses.
+   */
+  unsignedCreates?: boolean;
+}
+
 /**
  * Double hosts named `names`. Each stores vaults unless listed in `notStoring`; one in `silent` never answers.
  */
-export function createHostsDouble(names: readonly string[], options: { notStoring?: readonly string[]; silent?: readonly string[]; proofs?: "composite" | "fake" } = {}): HostsDouble {
+export function createHostsDouble(names: readonly string[], options: DoubleOptions = {}): HostsDouble {
   const proofs = options.proofs ?? "fake";
   const hosts = new Map(names.map((name) => [name, { storing: !options.notStoring?.includes(name), answers: !options.silent?.includes(name), vaults: new Map<string, DoubleVault>(), deleted: new Set<string>() }]));
   /** An upload in progress: what chunk 0 proved, and the link the next chunk must hash to. */
@@ -257,6 +277,8 @@ export function createHostsDouble(names: readonly string[], options: { notStorin
         const proof = input.write_proof, digest = input.ciphertext_sha256, sent = input.write_public_key;
         if (typeof proof !== "string" || typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest) || !Number.isSafeInteger(total) || data.byteLength > total) return refuse();
         const create = expected === 0;
+        // A host refuses a key on any chunk and a create it never admitted (#830 S2); only the seeding option takes them.
+        if ((create || sent !== undefined) && !options.unsignedCreates) refuse();
         if (create !== (sent !== undefined)) refuse();
         // A create of a stored vault counts only as the same create sent again: the same key (`check_write_key`).
         if (sent !== undefined && vault && sent !== vault.writePublicKey) refuse();

@@ -13,7 +13,7 @@
  * setup keys are invented Base32 text, valid only so a code can be drawn.
  */
 import { isSecretType } from "../../../../../packages/ui/src/item-field-types";
-import { SecretsMessage, type Vault, type VaultField, type VaultItem, type VaultSource, type VaultSourceStatus } from "./secrets-source";
+import { CREATE_OFF, SecretsMessage, type Vault, type VaultField, type VaultItem, type VaultSource, type VaultSourceStatus } from "./secrets-source";
 
 /**
  * What a browser spec may change in the preview source, to drive the states a real source reaches on its own: exposed by
@@ -112,6 +112,12 @@ const seed = (): Vault[] => [
 ];
 
 /**
+ * True when the page asks, with `?creates=off`, for a preview that cannot make vaults, as the production source cannot until
+ * the tab signs creates (#830): no New vault, and {@link CREATE_OFF} where it would be.
+ */
+const previewCreatesOff = (): boolean => typeof location !== "undefined" && new URLSearchParams(location.search).get("creates") === "off";
+
+/**
  * How the preview starts, read from `?secrets=` so each state can be shown on its own: `locked` (after a reload; Unlock
  * brings the invented vaults), `empty` (an account with no vault yet), `unavailable` (no device stores vaults, as on a
  * server without the owner relay, #830) or, by default, unlocked with the invented vaults.
@@ -151,7 +157,7 @@ export function createPreviewVaultSource(): PreviewVaultSource {
   let held: (() => void)[] | undefined;
   const listeners = new Set<() => void>();
   const tell = (): void => { shown = listed(); for (const listener of [...listeners]) listener(); };
-  return {
+  const source: PreviewVaultSource = {
     double: {
       setStatus(next) { status = next; tell(); },
       failSaves(on, message) { failing = on; failingWith = message; },
@@ -217,4 +223,8 @@ export function createPreviewVaultSource(): PreviewVaultSource {
       return id;
     },
   };
+  if (!previewCreatesOff()) return source;
+  const off: PreviewVaultSource = { ...source, createOff: CREATE_OFF };
+  delete off.createVault;
+  return off;
 }
