@@ -67,9 +67,11 @@ impl Skip {
         }
     }
 
-    /// What the person reads, naming the command that sets the device up later.
-    /// `address` is the server's address as the operator gave it, or a placeholder.
-    pub(crate) fn text(self, address: &str) -> String {
+    /// What the person reads, naming the command that sets the device up later. `origin` is
+    /// the server's canonical origin ([`device_origin`]), or `None` when there is none; the
+    /// command names it only as [`command_word`] gives it.
+    pub(crate) fn text(self, origin: Option<&str>) -> String {
+        let address = command_word(origin);
         match self {
             Self::PerUser => format!(
                 "To open terminals on this computer, run sudo infraternal up {address} in a terminal here."
@@ -169,8 +171,12 @@ impl State {
         }
     }
 
-    /// The line `server init` ends with, for a person. `address` is the server's address.
-    pub(crate) fn text(self, address: &str, device: &str) -> String {
+    /// The line `server init` ends with, for a person. `origin` is the server's canonical
+    /// origin ([`device_origin`]), or `None` when there is none; every command here names it
+    /// only as [`command_word`] gives it, so the line never carries text a shell would read
+    /// as more than the address.
+    pub(crate) fn text(self, origin: Option<&str>, device: &str) -> String {
+        let address = command_word(origin);
         match self {
             Self::Joined => format!("This computer is a device: {device}."),
             Self::Pending => format!(
@@ -183,7 +189,7 @@ impl State {
             // printed above when the address can stand in a command, else how to run it again.
             Self::InstalledStartOver => {
                 let refusal = super::Failure::Link(LinkRefusal::InstalledStartOver);
-                let next = super::named_next(refusal, address)
+                let next = super::named_next(refusal, origin.unwrap_or_default())
                     .unwrap_or_else(|| refusal.text().1.to_owned());
                 format!(
                     "This computer already has an infraternal install, so it wasn't added as a device. {next}"
@@ -206,9 +212,22 @@ impl State {
             Self::Unreadable => format!(
                 "This computer's install records couldn't be read, so it wasn't added as a device. Run sudo infraternal up {address} in a terminal here; it finishes or says what's wrong."
             ),
-            Self::Skipped(skip) => skip.text(address),
+            Self::Skipped(skip) => skip.text(origin),
         }
     }
+}
+
+/// The server's address as the commands here print it: `up`'s own word for it
+/// ([`super::command_address`], one shell word, an IPv6 literal in quotes), or `<address>`
+/// when the origin is missing or can't be one, as `up`'s own generic steps name it.
+///
+/// An origin is valid in a URL long before it is safe in a pasted root command: a host such
+/// as `a$(id).example` parses, and printed raw it would run (#901). So nothing here prints
+/// the origin itself in a command.
+fn command_word(origin: Option<&str>) -> String {
+    origin
+        .and_then(super::command_address)
+        .unwrap_or_else(|| "<address>".to_owned())
 }
 
 /// The origin D joins, from the operator's `--public-origin` only (paper r6 §4.4).

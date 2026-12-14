@@ -93,7 +93,7 @@ fn install_states_follow_the_journal_and_the_service() {
     assert_eq!(State::OtherServer.code(), "other_server");
     assert!(
         !State::OtherServer
-            .text("a.example", "d")
+            .text(Some("https://a.example"), "d")
             .contains("is a device:")
     );
     // Without a journal, in `up`'s preflight order (D545): an install `up` would print
@@ -191,7 +191,7 @@ fn an_unreadable_journal_is_never_foreign_and_a_marker_still_wins() {
     assert_eq!(State::Unreadable.code(), "unreadable");
     assert!(
         !State::Unreadable
-            .text("a.example", "d")
+            .text(Some("https://a.example"), "d")
             .contains("uninstall")
     );
     mark_settling(&root.0);
@@ -243,7 +243,7 @@ fn a_name_with_a_control_character_is_unreadable_and_never_printed() {
         std::fs::write(base.join(name), "").unwrap();
         let state = settle(&facts_of(&root.0, || true));
         assert_eq!(state, Some(State::Unreadable), "{name:?}");
-        let text = State::Unreadable.text(ORIGIN, "box");
+        let text = State::Unreadable.text(Some(ORIGIN), "box");
         assert!(!text.chars().any(char::is_control), "{text:?}");
     }
 }
@@ -544,7 +544,7 @@ fn a_refused_agent_folder_is_foreign_and_never_moved_or_retried() {
     assert_eq!(state, State::ForeignSettle);
     assert_eq!(state.code(), "foreign");
     assert_eq!(runs, 1);
-    let text = State::ForeignSettle.text("https://example.org", "box");
+    let text = State::ForeignSettle.text(Some("https://example.org"), "box");
     assert!(
         text.ends_with("Run the commands above, which keep its keys and any Secrets, then run sudo infraternal up https://example.org --start-over."),
         "{text}"
@@ -625,17 +625,18 @@ fn json_carries_state_codes_only() {
 /// middle dot, and each skip names its own `up <address>` path (TASTE, D469, P3-10).
 #[test]
 fn copy_says_device_and_names_the_next_command() {
-    let address = "https://example.org";
+    let address = Some("https://example.org");
     let skips = [
         Skip::PerUser,
         Skip::NoOrigin,
         Skip::NoTerminal,
         Skip::Relayed,
+        Skip::UntrustedProgram,
     ];
     for skip in skips {
         let text = skip.text(address);
         assert!(
-            text.contains("sudo infraternal up https://example.org"),
+            text.contains("infraternal up https://example.org"),
             "{text}"
         );
     }
@@ -681,6 +682,64 @@ fn copy_says_device_and_names_the_next_command() {
         let middle_dot = char::from_u32(0xB7).unwrap();
         assert!(!line.contains(middle_dot), "{line}");
     }
+}
+
+/// An origin valid in a URL but holding shell syntax never reaches a printed command: every
+/// line names `<address>` instead, as `up` does for an address that can't be one shell word,
+/// and an IPv6 origin is quoted as `up` quotes it (#901).
+#[test]
+fn a_host_with_shell_characters_is_never_printed_in_a_command() {
+    let origin = device_origin(Some("https://a$(id).example")).unwrap();
+    assert_eq!(origin, "https://a$(id).example", "the URL parser keeps it");
+    let states = [
+        State::Joined,
+        State::Pending,
+        State::StartOver,
+        State::InstalledStartOver,
+        State::Unhealthy,
+        State::OtherServer,
+        State::Foreign,
+        State::ForeignSettle,
+        State::PackagedAgent,
+        State::Unreadable,
+    ];
+    let skips = [
+        Skip::PerUser,
+        Skip::NoOrigin,
+        Skip::NoTerminal,
+        Skip::Relayed,
+        Skip::UntrustedProgram,
+    ];
+    let lines = states
+        .iter()
+        .map(|state| state.text(Some(origin.as_str()), "box"))
+        .chain(skips.iter().map(|skip| skip.text(Some(origin.as_str()))));
+    for line in lines {
+        assert!(!line.contains("$("), "{line}");
+    }
+    for line in [
+        State::Pending.text(Some(origin.as_str()), "box"),
+        State::Foreign.text(Some(origin.as_str()), "box"),
+        Skip::NoTerminal.text(Some(origin.as_str())),
+    ] {
+        assert!(line.contains("sudo infraternal up <address>"), "{line}");
+    }
+    assert!(
+        State::StartOver
+            .text(Some(origin.as_str()), "box")
+            .contains("sudo infraternal up <address> --start-over"),
+    );
+    let quoted = State::Pending.text(Some("https://[2001:db8::1]"), "box");
+    assert!(
+        quoted.contains("sudo infraternal up 'https://[2001:db8::1]' "),
+        "{quoted}"
+    );
+    // No origin at all names the placeholder too.
+    assert!(
+        Skip::NoOrigin
+            .text(None)
+            .contains("sudo infraternal up <address>")
+    );
 }
 
 /// Write a program file at `relative` under `root`, mode `mode` whatever the umask, its

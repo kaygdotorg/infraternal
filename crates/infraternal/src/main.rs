@@ -2701,7 +2701,7 @@ fn install_server(
                 let state = device.set_up();
                 println!(
                     "\n{}",
-                    state.text(&device.address, &up::server_device::device_name())
+                    state.text(device.origin.as_deref(), &up::server_device::device_name())
                 );
             }
             ExitCode::SUCCESS
@@ -2722,8 +2722,9 @@ struct ServerDevice {
     system: bool,
     /// The operator's `--public-origin`, as typed; the device module canonicalises it.
     public_origin: Option<String>,
-    /// The address a person types into `infraternal up` later.
-    address: String,
+    /// The server's canonical origin, when the operator gave a usable one; the device
+    /// module prints it in a command only as `up` would (`command_address`).
+    origin: Option<String>,
 }
 
 #[cfg(all(feature = "plugin-server", machine_up, target_os = "linux"))]
@@ -2732,14 +2733,13 @@ impl ServerDevice {
     /// listener is kept: without `--public-origin` the device is skipped.
     fn new(args: &ServerArgs, install_args: &InstallArgs) -> Self {
         let public_origin = args.public_origin.clone();
-        let address = public_origin
+        let origin = public_origin
             .as_deref()
-            .and_then(|origin| up::server_device::device_origin(Some(origin)).ok())
-            .unwrap_or_else(|| "<address>".to_owned());
+            .and_then(|origin| up::server_device::device_origin(Some(origin)).ok());
         Self {
             system: install_args.system,
             public_origin,
-            address,
+            origin,
         }
     }
 
