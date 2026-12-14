@@ -18,13 +18,13 @@ curl -qfsSL --proto '=https' --proto-redir '=https' https://infraternal.com/inst
 
 On a Mac, run `infraternal up https://infra.example.org` as your regular macOS account, without `sudo`; see [What gets installed on macOS](#what-gets-installed-on-macos).
 
-The command requests a one-time approval from the server and prints:
+The command writes directly to your controlling terminal (never from a terminal relayed through the server) and prints:
 
-- an **approval link** to open in a browser where you are signed in;
-- a short **one-time code** and the **host key** fingerprint so you can verify you are approving the right device;
+- a warning to use the link only on a terminal you trust;
+- a one-time **join link** (`<origin>/#join=...&k=...`) to open in a browser on your own device where you are signed in;
 - a **QR code** you can scan with your phone.
 
-Open the link and confirm with a fresh passkey tap before the code expires (10 minutes, one use). Once approved, `infraternal up` enrolls the device over HTTPS, installs and starts the infraternal agent, and reports its status.
+Open the link on your own device and confirm with a fresh passkey tap before it expires (10 minutes, one use). Once approved, `infraternal up` enrolls the device over HTTPS, installs and starts the infraternal agent, and reports its status.
 
 > [!TIP] Existing installations
 > `infraternal up` is for fresh devices. It checks for existing infraternal files and services before requesting an approval, so a conflict never wastes a passkey tap. If an installation is interrupted, the next run rolls back only the paths created by the unfinished attempt.
@@ -38,6 +38,7 @@ On Linux, `infraternal up` requires `systemd` (with `systemctl` at a root-owned 
 | `/var/lib/infraternal/bin/infraternal` | The binary run by the system service. |
 | `/usr/local/bin/infraternal` | A symlink to the installed binary so `infraternal` is on your `PATH`. |
 | `/var/lib/infraternal/agent` | The device's enrollment data and host certificate. |
+| `/var/lib/infraternal/node-identity` | The device's roster anchor and identity keys. |
 | `/etc/systemd/system/infraternal-agent.service` | The enabled systemd service that runs the infraternal agent. |
 | `/etc/systemd/system/infraternal-firewall.service` | The boot firewall unit described below. |
 
@@ -83,7 +84,7 @@ Without `sudo`, `infraternal status` shows the root-mode service as running but 
 
 > [!NOTE] What works today
 > **Works:** test builds of the iPhone app join the mesh after the owner approves them.
-> **Planned:** the same match words in `infraternal up` on a Linux device and on a Mac; approval by administrators.
+> **Planned:** approval by administrators.
 
 A phone or tablet that asks to join shows three **match words**. Approve it in any of these ways, signed in as the server's owner:
 
