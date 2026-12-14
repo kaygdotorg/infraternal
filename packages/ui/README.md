@@ -15,6 +15,8 @@ safe-area defaults.
   `createGroupedList` adds selection and row navigation to those cards.
 - `attachEdge` takes a scrolling element and a side. Keep its parent
   positioned. Dispose the handle when the scroller leaves the surface.
+  To lay or move several edges at once, use `attachEdges` and `updateEdges`:
+  they read every edge before they write any, so the page is laid out once.
 - `createSplitHandle` and `createToolbarCapsule` take callbacks owned by the
   surface. They share focus and press styles with other controls.
 - `createSelect` and `createAccentPicker` take the current choice and report

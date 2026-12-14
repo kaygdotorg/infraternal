@@ -8,7 +8,7 @@
  * padding); this module measures those heights once per change, writes them as the results' padding and lays the edges.
  * It reads sizes only when the palette's own box changes (a resize observer), and does nothing while the palette is shut.
  */
-import { attachEdge, type Edge } from "../../../../packages/ui/src/edge";
+import { attachEdges, updateEdges } from "../../../../packages/ui/src/edge";
 
 /** A palette's edges, so a caller can remove them. */
 export interface PaletteEdges { dispose(): void }
@@ -33,11 +33,12 @@ export function attachPaletteEdges(palette: HTMLElement): PaletteEdges {
     results.style.paddingTop = `${covered(input) + GAP}px`;
     results.style.paddingBottom = `${covered(foot) + GAP}px`;
   };
-  const edges: Edge[] = [
-    attachEdge(results, { side: "top", size: () => (covered(input) ? covered(input) + runOf(palette) : 0), run: () => runOf(palette), shield: true }),
-    attachEdge(results, { side: "bottom", size: () => (covered(foot) ? covered(foot) + runOf(palette) : 0), run: () => runOf(palette), shield: true }),
-  ];
-  const sizes = new ResizeObserver(() => { pad(); for (const edge of edges) edge.update(); });
+  // Both edges are measured before either is written, on the first placement and on each resize: one layout (#1031).
+  const edges = attachEdges([
+    [results, { side: "top", size: () => (covered(input) ? covered(input) + runOf(palette) : 0), run: () => runOf(palette), shield: true }],
+    [results, { side: "bottom", size: () => (covered(foot) ? covered(foot) + runOf(palette) : 0), run: () => runOf(palette), shield: true }],
+  ]);
+  const sizes = new ResizeObserver(() => { pad(); updateEdges(edges); });
   sizes.observe(input);
   sizes.observe(foot);
   pad();

@@ -10,7 +10,7 @@
  * sidebar, with the current one open (owner, 2026-12-06: "why did the sidebar layout completely change on mobile?").
  */
 import { branchedMenu, branchRowId, type BranchSection, type BranchedMenu } from "../../../../packages/ui/src/branched";
-import { attachEdge, type Edge } from "../../../../packages/ui/src/edge";
+import { attachEdges, type Edge } from "../../../../packages/ui/src/edge";
 import { ICONS } from "../../../../packages/ui/src/icons";
 import { attachRowMenu, type RowAction } from "../../../../packages/ui/src/row-menu";
 import { createSidebarFoot } from "../../../../packages/ui/src/sidebar-foot";
@@ -221,10 +221,11 @@ export function createShellSidebar(options: SidebarOptions): ShellSidebar {
 
   // Rows pass under the wordmark and over the Inbox and the foot through the shared edge, in whichever box scrolls.
   const run = (): number => token("--sh-edge-run-side");
-  const edgesOf = (boxes: HTMLElement[]): Edge[] => boxes.flatMap((box) => (["top", "bottom"] as const).map((side) => {
+  /** Both edges of each box, laid together and measured together, so a mount of six lays the page out once (#1031). */
+  const edgesOf = (boxes: HTMLElement[]): Edge[] => attachEdges(boxes.flatMap((box) => (["top", "bottom"] as const).map((side) => {
     const length = (): number => side === "bottom" ? run() * 1.5 : run();
-    return attachEdge(box, { side, size: length, run: length });
-  }));
+    return [box, { side, size: length, run: length }] as const;
+  })));
   const edges = edgesOf([blocks, own.block, app.block]);
   /**
    * The shared scroller's edges exist only while it scrolls (a phone, a short window): a tall sidebar leaves the scrolling to the

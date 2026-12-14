@@ -15,6 +15,14 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 
+/**
+ * The stand-in layout: a write to any element leaves it dirty, and a layout read while it is dirty counts as one forced
+ * layout and cleans it, as a browser lays the page out once and then answers reads from that layout.
+ */
+const layout = { dirty: false, forced: 0 };
+/** Marks the stand-in layout dirty: called by every stand-in write. */
+const wrote = (): void => { layout.dirty = true; };
+
 /** A stand-in element: the attributes, styles and tree calls `edge.ts` uses, nothing more. */
 class FakeElement {
   /** The class list as one string, as `edge.ts` sets it. */
@@ -30,20 +38,21 @@ class FakeElement {
   /** The parent, or `null` once removed. */
   parentElement: FakeElement | null = null;
   /** The inline style: the text the edge writes and the custom properties it sets. */
-  style = { cssText: "", props: new Map<string, string>(), setProperty(name: string, value: string) { this.props.set(name, value); } };
+  style = { cssText: "", props: new Map<string, string>(), setProperty(name: string, value: string) { wrote(); this.props.set(name, value); } };
   /** The event listeners, by event type. */
   listeners = new Map<string, Array<(event: unknown) => void>>();
   /** Sets an attribute. */
-  setAttribute(name: string, value: string): void { this.attributes.set(name, value); }
+  setAttribute(name: string, value: string): void { wrote(); this.attributes.set(name, value); }
   /** Removes an attribute. */
-  removeAttribute(name: string): void { this.attributes.delete(name); }
+  removeAttribute(name: string): void { wrote(); this.attributes.delete(name); }
   /** Sets or removes an empty attribute. */
-  toggleAttribute(name: string, on: boolean): void { if (on) this.attributes.set(name, ""); else this.attributes.delete(name); }
+  toggleAttribute(name: string, on: boolean): void { wrote(); if (on) this.attributes.set(name, ""); else this.attributes.delete(name); }
   /** Moves the nodes to the end of this element's children. */
-  append(...nodes: FakeElement[]): void { for (const node of nodes) { node.remove(); node.parentElement = this; this.children.push(node); } }
+  append(...nodes: FakeElement[]): void { wrote(); for (const node of nodes) { node.remove(); node.parentElement = this; this.children.push(node); } }
   /** Puts `node` right after this element in its parent. */
   after(node: FakeElement): void {
     const parent = this.parentElement!;
+    wrote();
     node.remove();
     node.parentElement = parent;
     parent.children.splice(parent.children.indexOf(this) + 1, 0, node);
@@ -70,7 +79,11 @@ class FakeScroller extends FakeElement {
   /** The layout numbers the getters return. */
   layout = { scrollTop: 0, scrollHeight: 1000, clientHeight: 400, offsetTop: 0, offsetLeft: 0, offsetWidth: 300, offsetHeight: 400 };
   /** Counts a read of one layout number and returns it. */
-  private read(name: keyof FakeScroller["layout"]): number { this.reads[name] = (this.reads[name] ?? 0) + 1; return this.layout[name]; }
+  private read(name: keyof FakeScroller["layout"]): number {
+    if (layout.dirty) { layout.forced += 1; layout.dirty = false; }
+    this.reads[name] = (this.reads[name] ?? 0) + 1;
+    return this.layout[name];
+  }
   /** The scroll offset: the one number a scroll may read. */
   get scrollTop(): number { return this.read("scrollTop"); }
   /** The content's height: a layout read. */
@@ -272,6 +285,30 @@ describe("the child watch", () => {
     expect(observed.has(row)).toBe(true);
     bottom.deliver([{ addedNodes: [], removedNodes: [row] }]);
     expect(observed.has(row)).toBe(false);
+  });
+});
+
+describe("several edges at once", () => {
+  /** Three scrollers, each in its own positioned parent, and the options of a bottom edge for each. */
+  const three = () => Array.from({ length: 3 }, () => {
+    const parent = new FakeParent();
+    const scroller = new FakeScroller();
+    parent.append(scroller);
+    return [scroller as unknown as HTMLElement, { side: "bottom", size: () => 40, run: () => 20 }] as const;
+  });
+
+  test("laid together, they lay the page out once; one by one, once each", () => {
+    layout.forced = 0;
+    const together = edge.attachEdges(three());
+    expect(layout.forced).toBe(1);
+    layout.forced = 0;
+    for (const [scroller, options] of three()) edge.attachEdge(scroller, options);
+    expect(layout.forced).toBe(3);
+    // Placed again after a change around them: one layout for all.
+    wrote();
+    layout.forced = 0;
+    edge.updateEdges(together);
+    expect(layout.forced).toBe(1);
   });
 });
 

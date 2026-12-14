@@ -142,8 +142,32 @@ function unwatch(laid: Laid): void {
   for (const [box, all] of watched) if (all.delete(laid) && !all.size) { watched.delete(box); sizes?.unobserve(box); }
 }
 
-/** Lays an edge over one side of `scroller`. The scroller's parent must be positioned. */
+/** Lays an edge over one side of `scroller` and places it at once. The scroller's parent must be positioned. */
 export function attachEdge(scroller: HTMLElement, options: EdgeOptions): Edge {
+  const edge = layEdge(scroller, options);
+  edge.update();
+  return edge;
+}
+
+/**
+ * Lays several edges at once (a sidebar's lists, a palette's two sides): every edge's elements are added first, then
+ * every edge is measured, then every edge is written, so the page is laid out once for all of them. Placing each as it is
+ * laid out (`attachEdge` in a loop) lays the page out once per edge.
+ */
+export function attachEdges(list: ReadonlyArray<readonly [scroller: HTMLElement, options: EdgeOptions]>): Edge[] {
+  const edges = list.map(([scroller, options]) => layEdge(scroller, options));
+  updateEdges(edges);
+  return edges;
+}
+
+/** Places several edges again after the layout around them changed: all are read before any is written. */
+export function updateEdges(edges: readonly Edge[]): void {
+  const writes = edges.map((edge) => edge.measure());
+  for (const write of writes) write();
+}
+
+/** Adds an edge's elements and watches, without placing it: the caller runs `update`, or `measure` and its write. */
+function layEdge(scroller: HTMLElement, options: EdgeOptions): Edge {
   const root = document.createElement("div");
   root.className = "ui-edge";
   root.dataset.side = options.side;
@@ -245,7 +269,6 @@ export function attachEdge(scroller: HTMLElement, options: EdgeOptions): Edge {
     show();
   });
   children.observe(scroller, { childList: true });
-  update();
   return {
     root,
     update,
