@@ -347,7 +347,9 @@ pub(super) fn present(path: &Path) -> io::Result<bool> {
 /// the fixed settle name), or `None` when `data` holds no identity an offer can be made from.
 ///
 /// # Errors
-/// The installation's key file breaks a rule, or a filesystem error.
+/// The installation's key file breaks a rule, or a filesystem error; or the offer could not be
+/// read for any reason but the identity being unusable ([`no_usable_offer`]), with text that
+/// says to run up again.
 fn settled_offer(
     data: &Path,
 ) -> io::Result<Option<(uuid::Uuid, infraternal_roster::join_link::HostOffer)>> {
@@ -359,9 +361,54 @@ fn settled_offer(
         installation,
     };
     // The offer's name is in no file here: the marker's digest is taken without it.
-    Ok(host_roster::own_offer(&home, super::SETTLE_NAME.to_owned())
-        .ok()
-        .map(|offer| (installation, offer)))
+    #[cfg(test)]
+    let offer = if OFFER_READ_FAILS.with(std::cell::Cell::get) {
+        Err(io::Error::other("the test stopped the read here"))
+    } else {
+        host_roster::own_offer(&home, super::SETTLE_NAME.to_owned())
+    };
+    #[cfg(not(test))]
+    let offer = host_roster::own_offer(&home, super::SETTLE_NAME.to_owned());
+    // Only an identity no offer can be made from means "no offer" ([`no_usable_offer`]);
+    // recovery then says to start over, or that the folder is not this join's. Any other
+    // failure to read it, a transient one among them, is an error that says to run up again
+    // and never asks to start over (#801 L1): a start-over would retire an approved identity.
+    match offer {
+        Ok(offer) => Ok(Some((installation, offer))),
+        Err(error) if no_usable_offer(&error) => Ok(None),
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!(
+                "up could not read this device's identity to recover its join ({error}); nothing was changed, so run infraternal up again"
+            ),
+        )),
+    }
+}
+
+/// Whether `error`, from building the offer of an identity, says no offer can be made from
+/// that identity at all (#801 L1): its key file is not a private key file of the right size
+/// (`PermissionDenied`) or has an unknown format (`InvalidData`), or the offer breaks the
+/// record rules (`InvalidInput`, from `HostOffer::new`). Every other error is a failure to
+/// read, which a later run may not see.
+fn no_usable_offer(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether [`settled_offer`] fails its read in this test thread, as a transient I/O error
+    /// would ([`fail_offer_reads`]).
+    static OFFER_READ_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make [`settled_offer`] fail its read in this test thread (`true`), or read again
+/// (`false`). Only the mesh build's tests use it.
+#[cfg(all(test, feature = "plugin-mesh"))]
+pub(super) fn fail_offer_reads(fail: bool) {
+    OFFER_READ_FAILS.with(|fails| fails.set(fail));
 }
 
 /// The settle digest of the identity in `data` ([`settled_offer`]), if it has one.

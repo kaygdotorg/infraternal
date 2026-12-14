@@ -1687,6 +1687,37 @@ async fn a_failed_look_for_the_identity_holds_the_installer() {
     assert!(marked(&join));
 }
 
+/// Recovery that cannot read the identity it would take back (#801 L1; the test seam fails
+/// the read as a transient I/O error would): the run stops with an error that says to run up
+/// again, never [`Recovered::StartOver`] (a start-over would retire the approved identity),
+/// and the identity and the marker stay as they were. Once the read works, the same recovery
+/// takes the settle back.
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn a_failed_read_of_the_identity_never_asks_to_start_over() {
+    let root = Scratch::new();
+    let (join, _, settle, agent) = settled_join(&root).await;
+    settle.apply(&agent).unwrap();
+    let identity = agent.join(IDENTITY_FOLDER);
+    let before = tree_of(&identity);
+    super::recover_settle::fail_offer_reads(true);
+    let result = recovered(&join, &agent, InstallState::Unfinished);
+    super::recover_settle::fail_offer_reads(false);
+    let error = result.unwrap_err();
+    let text = error.to_string();
+    assert!(
+        text.ends_with("nothing was changed, so run infraternal up again"),
+        "{text}"
+    );
+    assert!(!text.contains("start-over"), "{text}");
+    assert_eq!(tree_of(&identity), before);
+    assert!(marked(&join));
+    assert_eq!(
+        recovered(&join, &agent, InstallState::Unfinished).unwrap(),
+        Recovered::Fresh
+    );
+}
+
 /// The undo's look for the mesh folder in the agent's folder fails (#801 L1; the test seam
 /// fails it as a transient I/O error would): only "nothing there" means no mesh folder to
 /// reset, so the undo refuses with nothing changed ([`Unchanged`]) instead of moving the
