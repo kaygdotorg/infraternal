@@ -2668,6 +2668,22 @@ fn server_init_reads(failure: Failure, server: &str) -> super::server_device::En
     super::server_device::read_end(false, stdout.as_bytes())
 }
 
+/// `--start-over` on a finished install, as `server init` would read `up`'s result for it:
+/// its own state, never an unknown end, and its line ends with `up`'s own next step for that
+/// server, the one that points at the commands `up` printed above (#901).
+#[test]
+fn server_init_reads_an_installed_start_over_as_up_names_it() {
+    let server = "https://example.org";
+    let failure = Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver);
+    assert_eq!(
+        server_init_reads(failure, server),
+        super::server_device::Ended::InstalledStartOver
+    );
+    assert!(super::printed_steps(failure, server).is_some());
+    let line = super::server_device::State::InstalledStartOver.text(server, "box");
+    assert!(line.ends_with(super::INSTALLED_STEPS_NEXT), "{line}");
+}
+
 /// Astra #901 r10/r12 P2-5, case a, through the production dispatch: `server init` hands a
 /// marked root (this join's own identity left in an agent folder no journal owns) to `up`
 /// instead of calling it foreign; the real `up` recovers before its preflight and ends in

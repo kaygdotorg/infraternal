@@ -95,6 +95,11 @@ pub(crate) enum State {
     /// ID and keys, so the earlier record can't be used by anything (its cleanup is #1008).
     /// Never done automatically, and no step in Devices: nothing there can remove it yet.
     StartOver,
+    /// `up` refused because this computer already has a finished install and the join asked to
+    /// start over ([`LinkRefusal::InstalledStartOver`]). `server init` never asks `up` to start
+    /// over, so this is a guard: should `up` ever end this way, the line is `up`'s own next
+    /// step, never an unknown end (#901).
+    InstalledStartOver,
     /// The install once finished, but its service isn't active now or it holds no enrollment.
     Unhealthy,
     /// The install finished, but its enrollment names another server: never reported as
@@ -134,6 +139,7 @@ impl State {
             Self::Joined => "joined",
             Self::Pending => "pending",
             Self::StartOver => "start_over",
+            Self::InstalledStartOver => "installed_start_over",
             Self::Unhealthy => "unhealthy",
             Self::OtherServer => "other_server",
             Self::Foreign | Self::ForeignSettle => "foreign",
@@ -162,6 +168,16 @@ impl State {
             Self::StartOver => format!(
                 "This computer couldn't finish joining. To join it again as a new device, run sudo infraternal up {address} --start-over."
             ),
+            // `up`'s own next step, as its result names it for this server: the commands it
+            // printed above when the address can stand in a command, else how to run it again.
+            Self::InstalledStartOver => {
+                let refusal = super::Failure::Link(LinkRefusal::InstalledStartOver);
+                let next = super::named_next(refusal, address)
+                    .unwrap_or_else(|| refusal.text().1.to_owned());
+                format!(
+                    "This computer already has an infraternal install, so it wasn't added as a device. {next}"
+                )
+            }
             Self::Unhealthy => "This computer was added as a device, but its service isn't running. Run sudo systemctl status infraternal-agent.service.".to_owned(),
             Self::OtherServer => format!(
                 "This computer is already a device of another server, so it wasn't added here. Run sudo infraternal uninstall --system, then sudo infraternal up {address}."
@@ -401,6 +417,8 @@ pub(crate) enum Ended {
     Link(LinkEndKind),
     /// The root helper refused: the person must start over (slice a's R1 rule).
     StartOver,
+    /// `up` refused to start over on a finished install ([`State::InstalledStartOver`]).
+    InstalledStartOver,
     /// `up` found an install it didn't make, changed nothing and printed the commands that
     /// move it aside (`LinkRefusal::ForeignAgentFolder`, `AgentInstalled` or
     /// `UnknownAgentUnit`; Astra #901 r12 P2-5, D545).
@@ -429,6 +447,7 @@ pub(crate) fn read_end(success: bool, stdout: &[u8]) -> Ended {
     }
     match link {
         Some(code) if code == LinkRefusal::StartOver.as_str() => Ended::StartOver,
+        Some(code) if code == LinkRefusal::InstalledStartOver.as_str() => Ended::InstalledStartOver,
         Some(code)
             if code == LinkRefusal::ForeignAgentFolder.as_str()
                 || code == LinkRefusal::AgentInstalled.as_str()
@@ -491,6 +510,7 @@ pub(crate) fn drive(
                 prompt = "Your server ended this request. Press Enter for a new link.";
             }
             Ok(Ended::StartOver) => return State::StartOver,
+            Ok(Ended::InstalledStartOver) => return State::InstalledStartOver,
             // `up` printed its commands on the terminal above, for a rerun with --start-over;
             // the facts may only say "run up" (a kept marker), so the state is foreign, whose
             // line says to run them first, then `up` with that flag.

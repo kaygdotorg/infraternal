@@ -488,6 +488,36 @@ fn a_start_over_is_reported_and_never_run() {
     assert_eq!(runs, 1);
 }
 
+/// `up`'s refusal to start over on a finished install is read as its own state, never an
+/// unknown end, and reported without running `up` again (#901).
+#[test]
+fn an_installed_start_over_is_its_own_state_and_never_run_again() {
+    let result = format!(
+        r#"{{"ok":false,"message":"m","data":{{"link":"{}"}}}}"#,
+        crate::up_link::LinkRefusal::InstalledStartOver.as_str()
+    );
+    assert_eq!(
+        read_end(false, result.as_bytes()),
+        Ended::InstalledStartOver
+    );
+    let mut person = Script {
+        enters: 5,
+        shown: Vec::new(),
+    };
+    let mut runs = 0;
+    let state = drive(
+        &mut person,
+        || {
+            runs += 1;
+            Ok(Ended::InstalledStartOver)
+        },
+        || Ok(Facts::default()),
+    );
+    assert_eq!(state, State::InstalledStartOver);
+    assert_eq!(state.code(), "installed_start_over");
+    assert_eq!(runs, 1);
+}
+
 /// An install `up` refused to change ends as foreign, whose line says to run the commands `up`
 /// printed above, then `up --start-over`, as those commands say (Astra #901 r17 P2-9);
 /// nothing runs `up` again (r12 P2-5, D545). With the marker kept, the facts alone would only
@@ -629,6 +659,7 @@ fn copy_says_device_and_names_the_next_command() {
         State::Joined,
         State::Pending,
         State::StartOver,
+        State::InstalledStartOver,
         State::Unhealthy,
         State::OtherServer,
         State::Foreign,
