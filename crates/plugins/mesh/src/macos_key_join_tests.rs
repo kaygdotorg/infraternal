@@ -354,6 +354,42 @@ fn an_adoption_that_fails_after_the_key_moved_reports_it_moved() {
     }
 }
 
+/// An adoption that stops between the key's link into the state folder and the unlink of its
+/// join name leaves both folders naming one key file (#876). It already counts as moved, and
+/// the give-back treats the join's name as the key back: `Ok`, the key in the join, the state
+/// name gone. The re-run then offers, and adopts, the same key.
+#[test]
+fn a_key_named_in_both_folders_is_given_back_once() {
+    let scratch = scratch();
+    let (join, public) = join_with_key(&scratch);
+    let state = scratch.0.join("state");
+    let moved = AtomicBool::new(false);
+
+    seams::fail_adopt_at(Some(seams::AdoptStep::KeyUnlink));
+    let failed = adopt_join_key_on(&join, &state, public, Some(THIS_MAC), &moved);
+    seams::fail_adopt_at(None);
+
+    failed.expect_err("the adoption stopped before the unlink");
+    assert!(
+        moved.load(Ordering::SeqCst),
+        "the linked key moved unreported"
+    );
+    let (in_join, in_state) = (
+        fs::symlink_metadata(join.join(KEY_FILE)).expect("the join still names the key"),
+        fs::symlink_metadata(state.join(KEY_FILE)).expect("the state names the key"),
+    );
+    assert_eq!(in_join.ino(), in_state.ino(), "one file, two names");
+
+    return_join_key(&state, &join, public).expect("the key is already back");
+
+    assert!(!state.join(KEY_FILE).exists(), "the state name is gone");
+    let back = fs::symlink_metadata(join.join(KEY_FILE)).expect("the key is in the join");
+    assert_eq!(back.nlink(), 1, "the join's key has one name again");
+    assert_eq!(ensure_join_key(&join).expect("re-run").0, public);
+    adopt(&join, &state, public).expect("the re-run adopts the same key");
+    assert_eq!(started_key(&state), public);
+}
+
 /// A failed look into the state folder stops the give-back (#876): it is never read as "no key
 /// there", which would leave the real key behind while a key file already in the join passed
 /// for it. The adopted key stays in the state folder, and the join's file is not touched.
