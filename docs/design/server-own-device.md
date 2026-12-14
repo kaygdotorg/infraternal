@@ -5,8 +5,10 @@
 **Job:** JSRVDEV-PLAN. **Issue:** #901 (follows #893 and #892). **Decisions:**
 D436 (as amended 2026-12-11), D422 and D491 (as amended 2026-12-11, "cut it
 now, accept the outage"), D498, D500, D501, D502, D503, D41, D395, D469.
-**Status:** design paper. Nothing here is built. Code anchors are on
-`origin/dev` `d849b5612c` unless a line names another ref.
+**Status:** design paper. Code anchors are on `origin/dev` `d849b5612c`
+unless a line names another ref. §4.1 and §6.1 describe what `server init`
+does since #901 G2 (`dev` `1d3d29e109`, #1054): it runs `up` for the
+server's own computer itself.
 
 ## 1. In plain words
 
@@ -109,21 +111,33 @@ ciphertext (#893 r2 §2 "Kept").
 
 ### 4.1 Order on a new install
 
-1. `sudo infraternal server init --system` (#892 slice K) installs the
-   unprivileged server, the sockets, the app file server and the release
-   helper. K1 starts under `infraternal-server`.
-2. The person signs in on the web, makes a passkey, and sets up their first
-   app or the CLI on another device. Genesis happens there (join-link §9).
-3. On the server's computer the person runs
-   `sudo infraternal up kayg.my.infraternal.cloud`. This is the ordinary
-   Linux install. It prints the join link and QR, the person approves it in
-   the app, the CLI or the extension (D501), and D pins the anchor from the
-   approver's tag (D498).
-4. D appears in Devices under its name. Its terminals open over the mesh.
+1. `sudo infraternal server init --system --public-origin <address>` (#892
+   slice K) installs the unprivileged server, the sockets, the app file
+   server and the release helper. K1 starts under `infraternal-server`.
+2. Once the server is installed, `server init` runs `up`'s link mode for
+   the server's own computer, the ordinary Linux install (#901 G2, D512;
+   `crates/infraternal/src/main.rs:2648-2707`). It shows the join link and
+   QR on its terminal and waits.
+3. The person reads the setup token (`sudo infraternal server setup-token`,
+   in a second terminal), signs in on the web and makes a passkey. Genesis
+   happens there (join-link §9).
+4. The person opens the link from step 2 and approves it in the app, the CLI
+   or the extension (D501). D pins the anchor from the approver's tag
+   (D498), and `server init` ends.
+5. D appears in Devices under its name. Its terminals open over the mesh.
 
-`server init` does not run `up` itself (morning question 1, default (a)):
-step 3 needs an approver that exists only after step 2, and `up`'s link mode
-is interactive. `server init` ends with the next step instead (§6.1).
+This replaces the earlier default (morning question 1, (a)), where
+`server init` did not run `up` and ended with the next step. Step 4's
+approver exists by the time the person answers the link, so `server init`
+only has to wait. A failure in the device's part never fails or undoes the
+server's install.
+
+`server init` sets nothing up and ends with the command to run instead
+(`crates/infraternal/src/up_server_device.rs`, `Skip`) when the server is
+per-user, when there is no `--public-origin`, when there is no terminal to
+show the link on, or when that terminal passes through the server itself.
+Later, `sudo infraternal up <address>` on the server's computer does the
+same as step 2.
 
 ### 4.2 What lets `up` run beside the server
 
@@ -319,19 +333,17 @@ manages"), names the device, hands the next step as a button (TASTE
 
 ### 6.1 `server init` (CLI)
 
-The last lines after a successful `server init --system`:
+After the server's own result, `server init --system` prints the device's
+part (`up_server_device.rs`, `State::text`): the join link and QR while it
+waits (§4.1 step 2), then how it ended. When the device part is skipped, one
+line says why and gives the command, for example without `--public-origin`:
 
 ```
-Your server is running at https://kayg.my.infraternal.cloud.
-
-To open terminals on this computer too, set it up as a device
-once you have signed in and approved your first device:
-
-  sudo infraternal up kayg.my.infraternal.cloud
+This computer was not set up as a device: the server has no public address. Once it has one, run sudo infraternal up <address> in a terminal here.
 ```
 
-The address is the configured one. Under `--json` this is a `next` field
-with the command, not prose.
+Under `--json` the result waits for the device part and carries its state
+in a `device` field.
 
 ### 6.2 The web app, a window on the server's computer
 
