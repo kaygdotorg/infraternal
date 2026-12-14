@@ -1162,10 +1162,11 @@ mod tests {
     /// through a link to another account's folder each stop the list before the download,
     /// with the reason named. An installer that swaps the folder for a link to another one,
     /// with a copy there, stops it before the uninstall: the copy must be at its real path.
+    /// So does one that saves a copy any account can write: the copy is walked again.
     #[test]
     fn the_installed_way_out_checks_the_folder_before_the_download() {
         let line_break = |name: &str| format!("{name}\n");
-        for case in ["home", "linked", "foreign", "swapped"] {
+        for case in ["home", "linked", "foreign", "swapped", "copy"] {
             let root = scratch();
             folders(&root, "tools");
             let real = fs::canonicalize(&root).unwrap();
@@ -1208,6 +1209,9 @@ mod tests {
                     "[ \"$1\" = --output ] && d=$(dirname \"$2\") && mv \"$d\" \"$d.moved\" && ln -s \"$d.moved\" \"$d\" && ",
                     1,
                 );
+            } else if case == "copy" {
+                // The installer saves a copy any account can write.
+                fetch = fetch.replacen("chmod 0755", "chmod 0777", 1);
             }
             let fetched = root.join("fetched");
             let text = super::super::super::installed_start_over_steps("https://infra.example.org");
@@ -1236,13 +1240,24 @@ mod tests {
                     ),
                     "{case}"
                 ),
+                "copy" => assert!(
+                    stderr.starts_with(&format!(
+                        "Another account can change {}/infraternal.",
+                        real.join("elsewhere").display()
+                    )) && stderr.ends_with("/infraternal, so these commands stop here.\n"),
+                    "{case}: {stderr}"
+                ),
                 _ => assert!(
                     stderr.starts_with("The fresh copy leads somewhere else than ")
                         && stderr.ends_with("/infraternal, so these commands stop here.\n"),
                     "{case}: {stderr}"
                 ),
             }
-            assert_eq!(fetched.exists(), case == "swapped", "{case}: {stderr}");
+            assert_eq!(
+                fetched.exists(),
+                matches!(case, "swapped" | "copy"),
+                "{case}: {stderr}"
+            );
             assert!(!runs.exists(), "{case}: the copy ran");
             assert!(fs::symlink_metadata(&installed).is_ok(), "{case}");
             fs::remove_dir_all(&root).unwrap();
