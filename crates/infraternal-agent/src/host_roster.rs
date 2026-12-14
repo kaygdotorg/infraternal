@@ -675,19 +675,23 @@ fn own_folder(path: &Path, device: Option<u64>) -> io::Result<Option<u64>> {
 /// `device`, the identity folder's: every folder in it is first looked at without following a
 /// link ([`same_device_tree`]), and one on another device (something mounted there) refuses
 /// the removal before anything is removed. Then [`std::fs::remove_dir_all`] removes it, which
-/// never follows a link inside it either. Nothing at `store` is not an error.
+/// never follows a link inside it either. Nothing at `store` is not an error; that is asked
+/// once, before the walk. Anything inside that goes missing during the walk is an error, so
+/// a walk that did not finish never counts as "nothing there" and the anchor stays.
 ///
 /// A mount made between the look and the removal needs root, which the lock and the
 /// root-only folders above the identity already trust.
 ///
 /// # Errors
-/// A folder on another device, or a filesystem error.
+/// A folder on another device, something in the store gone during the walk, or a filesystem
+/// error.
 fn remove_store(store: &Path, device: u64) -> io::Result<()> {
-    match same_device_tree(store, device) {
-        Ok(()) => {}
+    match std::fs::symlink_metadata(store) {
+        Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     }
+    same_device_tree(store, device)?;
     match std::fs::remove_dir_all(store) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -701,6 +705,8 @@ fn remove_store(store: &Path, device: u64) -> io::Result<()> {
 /// # Errors
 /// A folder on another device (named), or a filesystem error.
 fn same_device_tree(path: &Path, device: u64) -> io::Result<()> {
+    #[cfg(test)]
+    vanish_if_marked(path);
     let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.is_dir() {
         return Ok(());
@@ -760,6 +766,38 @@ pub(crate) fn seem_mounted(path: &Path) {
 #[cfg(test)]
 pub(crate) fn seem_unmounted() {
     SEEM_MOUNTED.with(|mounted| mounted.borrow_mut().clear());
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The path [`same_device_tree`] removes just before it looks at it, in this test thread.
+    static VANISHING: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Make the folder at `path` go away just before [`same_device_tree`] looks at it, once, in
+/// this test thread: as if something else removed it while the walk was under way.
+#[cfg(test)]
+pub(crate) fn vanish_during_walk(path: &Path) {
+    VANISHING.with(|vanishing| *vanishing.borrow_mut() = Some(path.to_owned()));
+}
+
+/// Remove `path` when [`vanish_during_walk`] named it.
+///
+/// # Panics
+/// The removal failed.
+#[cfg(test)]
+fn vanish_if_marked(path: &Path) {
+    let marked = VANISHING.with(|vanishing| {
+        let mut vanishing = vanishing.borrow_mut();
+        if vanishing.as_deref() == Some(path) {
+            vanishing.take()
+        } else {
+            None
+        }
+    });
+    if let Some(path) = marked {
+        std::fs::remove_dir_all(path).expect("the folder to vanish");
+    }
 }
 
 /// Pin a roster this host accepted through a join link (§7 step 6, or anchor-only recovery):

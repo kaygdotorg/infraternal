@@ -1276,6 +1276,33 @@ fn the_link_undo_never_removes_a_mounted_folder_in_the_stored_roster() {
     assert!(std::fs::symlink_metadata(&store).is_err());
 }
 
+/// A folder in the stored roster that goes missing while the undo walks it (#801 L1; the
+/// test seam removes it just before the walk looks) fails the undo: only nothing at the
+/// stored roster's own name counts as nothing to remove, so the anchor and the rest of the
+/// stored roster stay. Run again, the undo finishes.
+#[test]
+fn a_folder_gone_during_the_link_undo_walk_keeps_the_anchor() {
+    let data = Scratch::new();
+    let home = home(&data);
+    let old = TestRoster::admitting(&home);
+    drop(admitted_host(&home, &old));
+    let (_, store) = paths(&home).unwrap();
+    let inside = store.join("inside");
+    std::fs::create_dir(&inside).unwrap();
+    vanish_during_walk(&inside);
+    let failed = unpin_link_join(&home).unwrap_err();
+    assert_eq!(failed.kind(), io::ErrorKind::NotFound);
+    assert!(
+        std::fs::symlink_metadata(&inside).is_err(),
+        "the seam removed it"
+    );
+    assert!(holds_anchor(&home).unwrap());
+    assert!(store.is_dir());
+    unpin_link_join(&home).unwrap();
+    assert!(!holds_anchor(&home).unwrap());
+    assert!(std::fs::symlink_metadata(&store).is_err());
+}
+
 /// Taking back a link pin reaches the anchor and the stored roster only through the
 /// identity's own folders (#801 L1). A valid pointer names a set, but the way to it goes
 /// through a link (`roster-sets` itself, or the set folder) to a folder outside the identity
