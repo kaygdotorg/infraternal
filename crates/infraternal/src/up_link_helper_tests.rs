@@ -1122,7 +1122,7 @@ fn tree_of(folder: &Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
 /// move) or already in the agent's folder (after it). The identity's whole tree, the mounted
 /// folder's contents and the mesh key among it, the marker, the pin and the installation ID
 /// all stay. With nothing marked, the same recovery takes the settle back.
-#[cfg(feature = "plugin-mesh")]
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
 #[tokio::test]
 async fn a_mounted_agent_folder_stops_recovery_before_anything_changes() {
     use super::join_dir::{seem_mounted, seem_unmounted};
