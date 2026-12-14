@@ -8,8 +8,8 @@
  * Write proofs (#830, D434) are checked against an independent recomputation here of the chunk chain, of the signed
  * message, and of the Ed25519 half of the composite signature with Node's own Ed25519 (the Rust tests check the ML-DSA
  * half), and against the chain and signature vectors in contracts/vectors/secrets/write-proof-v2-chain.json and
- * write-proof-v2-signature.json. Deriving the write key and signing must leave nothing on the module's stack below what
- * the module wipes.
+ * write-proof-v2-signature.json. Deriving the write key, signing, renaming a vault and reading its name must leave
+ * nothing on the module's stack below what the module wipes.
  *
  * Usage: node vault.mjs <out-dir of INFRATERNAL_SECRETS_WASM_FEATURES=vault scripts/build-secrets-wasm> [--bench N]
  */
@@ -227,9 +227,11 @@ function stackTop(wasm) {
  * Fills a window of free stack with a pattern, runs `call`, and returns how deep it went and how many bytes it left
  * behind. The window is the 496 KiB below the top 16 KiB (which hold the export's own frames); the module wipes 256 KiB
  * below its caller's frame, so anything left in the window under that is a leftover. The stack is 1 MiB, so the window
- * is stack whatever the memory layout. The call must reach into the window, or the check would prove nothing.
+ * is stack whatever the memory layout. The call must reach into the window, or the check would prove nothing; a
+ * shallow call reaches it only through the wipe itself, so for one that is how the check sees the wipe ran. `what`
+ * names the call in a failure.
  */
-function stackAfter(call) {
+function stackAfter(call, what = "the call") {
     const top = stackTop(bytes);
     const from = top - (512 << 10);
     const below = top - (16 << 10);
@@ -242,12 +244,13 @@ function stackAfter(call) {
     for (let i = from; i < below; i += 1) {
         if (held[i] !== 0xa5) { deepest = Math.min(deepest, i); if (held[i] !== 0) left += 1; }
     }
-    expect(deepest > from, "the call stayed inside the window");
-    expect(deepest < below, "the call reached into the window, so the check is not vacuous");
+    expect(deepest > from, `${what} stayed inside the window`);
+    expect(deepest < below, `${what} reached into the window (it ran inside the stack wipe), so the check is not vacuous`);
     return { used_below_kib: +((below - deepest) / 1024).toFixed(1), left_bytes: left };
 }
 
-/** Deriving the write key and signing leave nothing on the stack below the wiped area. */
+/** Deriving the write key, signing, renaming a vault and reading its name leave nothing on the stack below the wiped
+ * area. */
 function stackHygiene() {
     const session = unlocked("stack");
     const made = JSON.parse(session.createVault("Stack"));
@@ -264,6 +267,12 @@ function stackHygiene() {
     console.log(JSON.stringify({ stack_write_key: key, stack_sign_upload: sign, write_key_us: keyMicros }));
     expect(key.left_bytes === 0, `deriving the write key left ${key.left_bytes} bytes on the stack`);
     expect(sign.left_bytes === 0, `signing left ${sign.left_bytes} bytes on the stack`);
+    // A vault name is as private as its items (#830): renaming and reading it run inside the wipe too.
+    const rename = stackAfter(() => session.renameVault(made.vault_id, "Stack renamed"), "renameVault");
+    const name = stackAfter(() => expect(session.vaultName(made.vault_id) === "Stack renamed", "the new name reads back"), "vaultName");
+    console.log(JSON.stringify({ stack_rename_vault: rename, stack_vault_name: name }));
+    expect(rename.left_bytes === 0, `renameVault left ${rename.left_bytes} bytes on the stack`);
+    expect(name.left_bytes === 0, `vaultName left ${name.left_bytes} bytes on the stack`);
     session.free();
     console.log("stack: ok");
 }
