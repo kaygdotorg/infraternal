@@ -2263,18 +2263,28 @@ macro_rules! trusted_walk {
 
 /// The commands that take the place of [`FRESH_COPY_COMMANDS`] wherever the fresh copy then
 /// runs with sudo (#801 L1), so root never runs a file another account could have swapped
-/// in, and nothing is downloaded or run until the folder it lands in is shown safe:
+/// in, and nothing is made, downloaded or run until the folder it lands in is shown safe:
 /// 1. a stop when the home folder's path has a line break in it, before anything is made;
-/// 2. the new folder ([`FRESH_COPY_COMMANDS`]' first command);
-/// 3. that folder's real path, with every link resolved, as `fresh`: every command after
-///    uses it, so no link on the way can be repointed later;
-/// 4. the walk (`trusted_walk!`) from that folder up to `/`, before the download: the
-///    installer runs as the person, so had an ancestor been replaceable, it could have read
-///    another file, and saved a copy of the person's that a later check would pass;
-/// 5. the download, the installer and their checks ([`FRESH_COPY_COMMANDS`]' others);
-/// 6. the copy's real path as `copy`, which must be `$fresh/infraternal` itself: a copy
+/// 2. the home folder's real path, with every link resolved, as `home`. A line break at its
+///    end would be dropped by `$(…)`, so the command keeps one (`printf x`, then strips the
+///    `x` and the one break `realpath` adds), and the walk refuses it;
+/// 3. the walk (`trusted_walk!`) from that home up to `/`, before the new folder is made:
+///    from here on no other account can rename anything on the way, so nothing can redirect
+///    what is made in it;
+/// 4. the new folder, made by `mktemp -d` in that home, as `fresh`;
+/// 5. a check that `fresh` is the folder `mktemp` made: `$home/infraternal.` and six letters
+///    or digits, its own real path (so not a link), and empty (so the download overwrites
+///    nothing). Its `||` sits inside braces: `&&` and `||` bind alike from the left, so
+///    unbraced it would run whenever any earlier command failed;
+/// 6. the walk from that folder, which `mktemp` made only the person's;
+/// 7. the download, the installer and their checks ([`FRESH_COPY_COMMANDS`]' others);
+/// 8. the copy's real path as `copy`, which must be `$fresh/infraternal` itself: a copy
 ///    reached through a link stops the list;
-/// 7. the walk again, from the copy itself, just before sudo runs it.
+/// 9. the walk again, from the copy itself, just before sudo runs it.
+///
+/// Every later command, and the path the person is told to run ([`TRUSTED_COPY_RUN`]), is
+/// `$copy`, the absolute path checked here, never `$HOME` again: a home reached through a
+/// link the person changes later would name another program.
 ///
 /// Once the walks hold, only root or the person can change anything on that path, and the
 /// person could already change what their own `sudo` runs: the same rule `up` holds its own
@@ -2284,14 +2294,16 @@ macro_rules! trusted_walk {
 /// Rejected: root copying the fresh copy into a folder of root's (`sudo mktemp -d`) and
 /// running it from there, since the copy would read the same path an ancestor's rename can
 /// swap, so root would copy whatever was there; running the download and the installer as
-/// root, which would run the saved installer script as root; and asking the real path to be
-/// the folder `mktemp` printed, which would stop every person whose home is reached through
-/// a link, while the walk of the resolved path already covers what the link leads to.
+/// root, which would run the saved installer script as root; and refusing a home reached
+/// through a link, which would stop every person whose home is one, while the walk of the
+/// resolved path already covers what the link leads to.
 #[cfg(target_os = "linux")]
-pub(in crate::up) const TRUSTED_COPY_COMMANDS: [&str; 10] = [
+pub(in crate::up) const TRUSTED_COPY_COMMANDS: [&str; 12] = [
     r#"[ "$(printf '%s\n' "$HOME" | wc -l)" -eq 1 ] || { echo "The path of your home folder has a line break in it, so these commands stop here." >&2; false; }"#,
-    FRESH_COPY_COMMANDS[0],
-    r#"fresh=$(realpath -e -- "$fresh")"#,
+    r#"home=$(realpath -e -- "$HOME" && printf x) && home=${home%?x}"#,
+    trusted_walk!("home"),
+    r#"fresh=$(mktemp -d "$home/infraternal.XXXXXX")"#,
+    r#"{ { case "$fresh" in "$home"/infraternal.[[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]]) ;; *) false ;; esac && [ "$(realpath -e -- "$fresh")" = "$fresh" ] && [ -z "$(ls -A -- "$fresh")" ]; } || { echo "The new folder $fresh is not an empty folder mktemp made in $home, so these commands stop here." >&2; false; }; }"#,
     trusted_walk!("fresh"),
     FRESH_COPY_COMMANDS[1],
     FRESH_COPY_COMMANDS[2],
@@ -2300,6 +2312,14 @@ pub(in crate::up) const TRUSTED_COPY_COMMANDS: [&str; 10] = [
     r#"copy=$(realpath -e -- "$fresh/infraternal") && { [ "$copy" = "$fresh/infraternal" ] || { echo "The fresh copy leads somewhere else than $fresh/infraternal, so these commands stop here." >&2; false; }; }"#,
     trusted_walk!("copy"),
 ];
+
+/// The last command after [`TRUSTED_COPY_COMMANDS`] where the person runs `up` themselves
+/// next (the preflight's way out): it prints the checked copy's absolute path, `$copy`, as
+/// one shell word in single quotes, any single quote in it written `'\''`, so the person can
+/// paste it whatever their home's real path holds. It never prints `$HOME`: a home reached
+/// through a link can be repointed before the person runs it.
+#[cfg(target_os = "linux")]
+pub(in crate::up) const TRUSTED_COPY_RUN: &str = r##"printf 'Now run %s up with the same options.\n' "'$(printf '%s' "$copy" | sed "s/'/'\\\\''/g")'""##;
 
 /// The last command after [`FRESH_COPY_COMMANDS`] and anything chained after them: it prints
 /// what to run, so the person sees a path to run only when every command before it worked.
@@ -2421,10 +2441,10 @@ fn installed_start_over_steps(address: &str) -> String {
 /// The way out the install's preflight prints when it finds a finished install it wasn't
 /// asked to replace (#801 L1): the same list as [`installed_start_over_steps`] up to the
 /// uninstall through the fresh copy ([`TRUSTED_COPY_COMMANDS`] first), then
-/// [`fresh_copy_run`] instead of the join. The person runs that `up` as themselves, and it
+/// [`TRUSTED_COPY_RUN`] instead of the join. The person runs that `up` as themselves, and it
 /// checks its own program before it asks sudo ([`trusted_image`]). The
 /// preflight doesn't know the server's address, so the last command prints the fresh copy's
-/// path, to run `up` with the same options. Nothing in the list names `infraternal` on
+/// checked absolute path, to run `up` with the same options. Nothing in the list names `infraternal` on
 /// `PATH`, which the uninstall removes.
 #[cfg(target_os = "linux")]
 pub(in crate::up) fn installed_preflight_steps() -> String {
@@ -2435,7 +2455,7 @@ pub(in crate::up) fn installed_preflight_steps() -> String {
     }
     let mut commands = Vec::from(TRUSTED_COPY_COMMANDS.map(str::to_owned));
     commands.push(r#"sudo "$copy" uninstall --system"#.to_owned());
-    commands.push(fresh_copy_run(false).to_owned());
+    commands.push(TRUSTED_COPY_RUN.to_owned());
     format!(
         "This device already has a finished infraternal up install, so up changed nothing. To join it again as a new device, run these commands. They make a new folder only you can open, check that no other account can change it, get a fresh copy there, which the installer checks, check the copy the same way, then uninstall this install with that copy. They stop at the first one that fails, and the last one says what to run:\n{}",
         chained(&commands)

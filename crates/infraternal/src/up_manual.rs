@@ -1154,21 +1154,66 @@ mod tests {
         )
     }
 
-    /// The installed way out checks the new folder before it downloads anything (#801 L1):
-    /// the installer runs as the person, so a folder another account could change would let
-    /// it read another script, and save a copy the later check would pass. A home folder
-    /// whose path has a line break in it, one reached through a link to a folder whose name
-    /// ends in a line break (where `dirname` would check the folder beside it), and one reached
-    /// through a link to another account's folder each stop the list before the download,
-    /// with the reason named. An installer that swaps the folder for a link to another one,
-    /// with a copy there, stops it before the uninstall: the copy must be at its real path.
-    /// So does one that saves a copy any account can write: the copy is walked again.
+    /// The installed way out checks the home folder and the new folder before it downloads
+    /// anything (#801 L1): the installer runs as the person, so a folder another account could
+    /// change would let it read another script, and save a copy the later check would pass.
+    /// A home folder whose path has a line break in it, one reached through a link to a folder
+    /// whose name ends in a line break (which `$(…)` and `dirname` would drop), and one
+    /// reached through a link to another account's folder each stop the list before the new
+    /// folder is made, with the reason named. So does a new folder that isn't the empty one
+    /// `mktemp` made in the checked home: one swapped for a link between `mktemp` and the
+    /// check (`redirect`), one `realpath` can't resolve (`unresolved`), one of another name
+    /// (`named`) and one with an installer already in it (`filled`). An installer that swaps
+    /// the folder for a link to another one, with a copy there, stops it before the
+    /// uninstall: the copy must be at its real path. So does one that saves a copy any
+    /// account can write: the copy is walked again.
     #[test]
     fn the_installed_way_out_checks_the_folder_before_the_download() {
         let line_break = |name: &str| format!("{name}\n");
-        for case in ["home", "linked", "foreign", "swapped", "copy"] {
+        for case in [
+            "home",
+            "linked",
+            "foreign",
+            "redirect",
+            "unresolved",
+            "named",
+            "filled",
+            "swapped",
+            "copy",
+        ] {
             let root = scratch();
             folders(&root, "tools");
+            let stand_in = |name: &str, script: &str| {
+                let path = root.join("tools").join(name);
+                fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            let system = "PATH=/usr/bin:/bin";
+            match case {
+                "redirect" => stand_in(
+                    "mktemp",
+                    &format!(
+                        "d=$({system} mktemp \"$@\") && mkdir -m 700 \"$d.moved\" && rmdir \"$d\" && ln -s \"$d.moved\" \"$d\" && echo \"$d\""
+                    ),
+                ),
+                "unresolved" => stand_in(
+                    "realpath",
+                    &format!(
+                        "case \"$3\" in */infraternal.*) exit 1 ;; esac; {system} exec realpath \"$@\""
+                    ),
+                ),
+                "named" => stand_in(
+                    "mktemp",
+                    &format!("d=$({system} mktemp \"$@\") && mv \"$d\" \"$d-x\" && echo \"$d-x\""),
+                ),
+                "filled" => stand_in(
+                    "mktemp",
+                    &format!(
+                        "d=$({system} mktemp \"$@\") && echo old > \"$d/install.sh\" && echo \"$d\""
+                    ),
+                ),
+                _ => {}
+            }
             let real = fs::canonicalize(&root).unwrap();
             let runs = root.join("runs");
             let installed = root.join("tools/infraternal");
@@ -1224,12 +1269,22 @@ mod tests {
                     "The path of your home folder has a line break in it, so these commands stop here.\n",
                     "{case}"
                 ),
-                "linked" => assert!(
-                    stderr.starts_with(&format!(
-                        "The path {}/infraternal.",
+                "linked" => assert_eq!(
+                    stderr,
+                    format!(
+                        "The path {} has a line break in it, so these commands stop here.\n",
                         real.join(line_break("team")).display()
-                    )) && stderr
-                        .ends_with(" has a line break in it, so these commands stop here.\n"),
+                    ),
+                    "{case}"
+                ),
+                "redirect" | "unresolved" | "named" | "filled" => assert!(
+                    stderr.starts_with(&format!(
+                        "The new folder {}/infraternal.",
+                        real.join("elsewhere").display()
+                    )) && stderr.ends_with(&format!(
+                        " is not an empty folder mktemp made in {}, so these commands stop here.\n",
+                        real.join("elsewhere").display()
+                    )),
                     "{case}: {stderr}"
                 ),
                 "foreign" => assert_eq!(
@@ -1258,6 +1313,22 @@ mod tests {
                 matches!(case, "swapped" | "copy"),
                 "{case}: {stderr}"
             );
+            if matches!(case, "home" | "linked" | "foreign") {
+                let made = fs::read_dir(&target).unwrap().count();
+                assert_eq!(
+                    made, 0,
+                    "{case}: a folder was made before the home was checked"
+                );
+            }
+            if case == "filled" {
+                let folder = fs::read_dir(&target)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                assert_eq!(fs::read(folder.join("install.sh")).unwrap(), b"old\n");
+            }
             assert!(!runs.exists(), "{case}: the copy ran");
             assert!(fs::symlink_metadata(&installed).is_ok(), "{case}");
             fs::remove_dir_all(&root).unwrap();
@@ -1304,7 +1375,109 @@ mod tests {
             "{text}"
         );
         assert!(fs::symlink_metadata(&installed).is_err(), "{text}");
-        let copy = home.join(printed_folder(&printed)).join("infraternal");
+        let copy = printed_copy(&printed, &home);
+        assert_eq!(
+            copy.parent().unwrap().parent().unwrap(),
+            fs::canonicalize(&home).unwrap()
+        );
+        let output = std::process::Command::new(&copy)
+            .args(["up", "https://infra.example.org"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            fs::read_to_string(&runs).unwrap(),
+            "fresh uninstall --system\nfresh up https://infra.example.org\n"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The path in the line the preflight's way out prints last, `Now run '<copy>' up with
+    /// the same options.`, read as the person's shell reads that word, with `HOME` set to
+    /// `home` (it must not matter). The path is absolute.
+    fn printed_copy(printed: &str, home: &Path) -> PathBuf {
+        let word = printed
+            .strip_prefix("Now run ")
+            .and_then(|rest| rest.strip_suffix(" up with the same options.\n"))
+            .unwrap_or_else(|| panic!("{printed:?}"));
+        let output = std::process::Command::new("sh")
+            .args(["-c", &format!("set -- {word}; printf '%s' \"$#:$1\"")])
+            .env_clear()
+            .env("HOME", home)
+            .output()
+            .unwrap();
+        let read = String::from_utf8(output.stdout).unwrap();
+        let path = read
+            .strip_prefix("1:")
+            .unwrap_or_else(|| panic!("{printed:?} is not one word: {read:?}"));
+        assert!(path.starts_with('/'), "{printed}");
+        PathBuf::from(path)
+    }
+
+    /// The preflight's way out tells the person to run the copy it checked, by its absolute
+    /// path, never by `$HOME` (#801 L1): a home reached through a link, here repointed to a
+    /// folder holding a program of someone else's while the uninstall ran, would otherwise
+    /// name that program. The printed word is one shell word, whatever the home's real path
+    /// holds (a quote, a space, a `$`), and runs the fresh copy that was checked.
+    #[test]
+    fn the_preflight_way_out_names_the_checked_copy_when_the_home_moves() {
+        let root = scratch();
+        folders(&root, "tools");
+        let real_home = root.join("it's a $home");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&real_home)
+            .unwrap();
+        let home = root.join("home");
+        std::os::unix::fs::symlink(&real_home, &home).unwrap();
+        let other = root.join("other");
+        fs::DirBuilder::new().mode(0o700).create(&other).unwrap();
+        let runs = root.join("runs");
+        let installed = root.join("tools/infraternal");
+        // Someone else's program, which the fresh copy's uninstall puts in `other` under the
+        // fresh folder's name, then repoints the home link at `other`.
+        let decoy = root.join("decoy");
+        fs::write(
+            &decoy,
+            format!(
+                "#!/bin/sh\nprintf 'other %s\\n' \"$*\" >> '{}'\n",
+                runs.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&decoy, fs::Permissions::from_mode(0o755)).unwrap();
+        let program = |name: &str| {
+            format!(
+                "#!/bin/sh\nprintf '{name} %s\\n' \"$*\" >> '{runs}'\nif [ \"$1\" = uninstall ]; then rm -f '{installed}' && d=$(basename \"$(dirname \"$0\")\") && mkdir '{other}'/\"$d\" && cp '{decoy}' '{other}'/\"$d\"/infraternal && ln -sfn '{other}' \"$HOME\" || exit 1; fi\nexit 0\n",
+                runs = runs.display(),
+                installed = installed.display(),
+                other = other.display(),
+                decoy = decoy.display(),
+            )
+        };
+        fs::write(&installed, program("installed")).unwrap();
+        fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+        let text = super::super::super::installed_preflight_steps();
+        let (ok, printed) = paste(&root, &home, &text, &serving_copy(&program("fresh")));
+        assert!(ok, "{text}");
+        assert_eq!(fs::read_link(&home).unwrap(), other, "the home didn't move");
+        let folder = fs::read_dir(&other)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(
+            folder.join("infraternal").is_file(),
+            "no decoy at {}",
+            folder.display()
+        );
+        let copy = printed_copy(&printed, &home);
+        assert_eq!(
+            copy.parent().unwrap().parent().unwrap(),
+            fs::canonicalize(&real_home).unwrap(),
+            "{printed}"
+        );
         let output = std::process::Command::new(&copy)
             .args(["up", "https://infra.example.org"])
             .output()
