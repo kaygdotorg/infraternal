@@ -1174,6 +1174,78 @@ async fn a_mounted_agent_folder_stops_recovery_before_anything_changes() {
     }
 }
 
+/// A link where the identity or one of the agent's folders belongs (#801 L1), pointing at a
+/// copy outside: at the identity's own name, at the mesh folder's, or as a roster set inside
+/// `roster-sets`. Recovery and the undo, with the identity moved into the agent's folder,
+/// and a start-over of the pending join all stop before anything changes: the key, the mesh
+/// files and the roster behind the link stay byte for byte, and so does the marker. With
+/// the link gone and the folder back, the same undo takes the settle back.
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
+#[tokio::test]
+async fn a_link_in_the_identity_stops_recovery_the_undo_and_a_start_over() {
+    const SET: &str = "0123456789abcdef0123456789abcdef";
+    for at in ["node-identity", "mesh", SET] {
+        let root = Scratch::new();
+        let (join, _, settle, agent) = settled_join(&root).await;
+        settle.apply(&agent).unwrap();
+        let identity = agent.join(IDENTITY_FOLDER);
+        let outside = root.0.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let (linked, moved) = match at {
+            "node-identity" => (identity.clone(), outside.join(IDENTITY_FOLDER)),
+            "mesh" => (identity.join(MESH_FOLDER), outside.join(MESH_FOLDER)),
+            _ => {
+                let set = outside.join(SET);
+                std::fs::create_dir_all(set.join("roster")).unwrap();
+                std::fs::write(set.join("roster-anchor"), b"their anchor").unwrap();
+                std::fs::create_dir(identity.join("roster-sets")).unwrap();
+                (identity.join("roster-sets").join(SET), set)
+            }
+        };
+        if at != SET {
+            std::fs::rename(&linked, &moved).unwrap();
+        }
+        std::os::unix::fs::symlink(&moved, &linked).unwrap();
+        let before = tree_of(&outside);
+        let text = format!(
+            "{at} is a link where up expects this device's own folders, so up changed nothing in it; report this before you run infraternal up again"
+        );
+        let refused = recovered(&join, &agent, InstallState::Unfinished).unwrap_err();
+        assert_eq!(refused.to_string(), text, "recovery, {at}");
+        let refused = settle.undo(&agent).unwrap_err();
+        assert_eq!(refused.to_string(), text, "undo, {at}");
+        assert_eq!(tree_of(&outside), before, "{at}");
+        assert!(marked(&join), "{at}: the marker went");
+        std::fs::remove_file(&linked).unwrap();
+        if at == SET {
+            std::fs::remove_dir(identity.join("roster-sets")).unwrap();
+        } else {
+            std::fs::rename(&moved, &linked).unwrap();
+        }
+        assert_eq!(settle.undo(&agent).unwrap(), Undone::Kept, "{at}");
+        assert!(!marked(&join), "{at}");
+        // Back in the pending join, the same link stops a start-over before the mesh crate's
+        // retirement or any removal.
+        if at == "node-identity" {
+            continue;
+        }
+        let pending = join.join(IDENTITY_FOLDER);
+        let linked = pending.join(linked.strip_prefix(&identity).unwrap());
+        if at == SET {
+            std::fs::create_dir(pending.join("roster-sets")).unwrap();
+        } else {
+            std::fs::rename(&linked, &moved).unwrap();
+        }
+        std::os::unix::fs::symlink(&moved, &linked).unwrap();
+        let before = tree_of(&outside);
+        let pending_before = tree_of(&pending);
+        let refused = start_over(&join).unwrap_err();
+        assert_eq!(refused.to_string(), text, "start over, {at}");
+        assert_eq!(tree_of(&outside), before, "start over, {at}");
+        assert_eq!(tree_of(&pending), pending_before, "start over, {at}");
+    }
+}
+
 /// The undo after a failed start (#801 L1) checks the identity's agent folders before it
 /// resets the mesh folder or takes back the pin: with the roster store in the agent's folder
 /// on another device (marked so through the test seam), the undo fails with nothing changed,

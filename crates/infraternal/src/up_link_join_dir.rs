@@ -46,7 +46,9 @@
 //!   mounted inside) stops the clear with an error. A start-over checks every one of these
 //!   folders, all the way down, before it removes anything at all
 //!   ([`JoinDir::check_agent_folders`], before the mesh crate's retirement too), and
-//!   [`remove_tree`] checks again as it goes. Recovery and the settle undo check the same
+//!   [`remove_tree`] checks again as it goes. A link at the identity's name, at one of these
+//!   folders' names or anywhere inside them refuses that check too, as the mesh crate and
+//!   the agent reach them by path. Recovery and the settle undo check the same
 //!   where the identity is at that moment ([`check_identity_at`]) before they reset the mesh
 //!   folder or take back the pin, and the agent's own undo of the pin refuses a mounted
 //!   folder too (`host_roster::unpin_link_join`).
@@ -509,25 +511,29 @@ fn remove_tree(dir: &File, name: &OsStr) -> io::Result<()> {
 /// identity into. The same rules as [`JoinDir::check_agent_folders`] hold: the identity folder
 /// and every agent folder in it that can go whole (mesh, the roster store and its sets, every
 /// folder inside them) must be on `data`'s device, and each opens without following a link.
-/// Nothing that is not a folder at the identity's name is looked into: whatever comes next
-/// refuses it on its own. `data` itself may be reached through a link: the rule is about
-/// what is inside the folder reached.
+/// A link at the identity's name is refused: recovery and the undo reset the mesh folder and
+/// move the key by path, and through a link they would reach a key outside the identity. A
+/// file there is not looked into: whatever comes next refuses it on its own. `data` itself
+/// may be reached through a link: the rule is about what is inside the folder reached.
 ///
 /// # Errors
-/// A folder on another device, a link where a folder was, or a filesystem error.
+/// A folder on another device, a link at the identity's name or where a folder was, or a
+/// filesystem error.
 pub(super) fn check_identity_at(data: &Path) -> io::Result<()> {
     let data = open_dir(rustix::fs::CWD, data.as_os_str(), false)?;
-    if !entry_at(&data, OsStr::new(IDENTITY_FOLDER))?
-        .is_some_and(|(_, kind)| kind == FileType::Directory)
-    {
-        return Ok(());
+    match entry_at(&data, OsStr::new(IDENTITY_FOLDER))? {
+        Some((_, FileType::Directory)) => {}
+        Some((_, FileType::Symlink)) => return Err(linked(OsStr::new(IDENTITY_FOLDER))),
+        _ => return Ok(()),
     }
     let folder = open_dir(&data, OsStr::new(IDENTITY_FOLDER), true)?;
     check_identity_folder(&data, &folder)
 }
 
 /// The walk [`JoinDir::check_agent_folders`] and [`check_identity_at`] share: `folder` is the
-/// identity folder opened in `data`.
+/// identity folder opened in `data`. A link at the name of one of the agent's folders is
+/// refused (the mesh crate and the roster store take paths through those names); anything
+/// else at those names is not one of them and stays out of the walk.
 ///
 /// # Errors
 /// A folder on another device, a link where a folder was, or a filesystem error.
@@ -537,18 +543,22 @@ fn check_identity_folder(data: &File, folder: &File) -> io::Result<()> {
         return Err(mounted(OsStr::new(IDENTITY_FOLDER)));
     }
     for name in names(folder)? {
-        if entry_at(folder, &name)?.is_some_and(|(_, kind)| kind == FileType::Directory)
-            && agent_entry(&name, FileType::Directory)
-        {
-            check_tree(folder, &name, device_here)?;
+        if !agent_entry(&name, FileType::Directory) {
+            continue;
+        }
+        match entry_at(folder, &name)? {
+            Some((_, FileType::Directory)) => check_tree(folder, &name, device_here)?,
+            Some((_, FileType::Symlink)) => return Err(linked(&name)),
+            _ => {}
         }
     }
     Ok(())
 }
 
 /// Walk the folder `name` in `dir` and every folder in it, opening each without following a
-/// link and refusing one that is not on the device `device_here`; nothing is changed
-/// ([`JoinDir::check_agent_folders`]).
+/// link and refusing one that is not on the device `device_here`, and refusing any link
+/// inside: the agent makes none in its folders, and a roster set reached through one would
+/// be somewhere else. Nothing is changed ([`JoinDir::check_agent_folders`]).
 ///
 /// # Errors
 /// A folder on another device, a link where a folder was, or a filesystem error.
@@ -558,8 +568,10 @@ fn check_tree(dir: &File, name: &OsStr, device_here: u64) -> io::Result<()> {
         return Err(mounted(name));
     }
     for entry in names(&folder)? {
-        if entry_at(&folder, &entry)?.is_some_and(|(_, kind)| kind == FileType::Directory) {
-            check_tree(&folder, &entry, device_here)?;
+        match entry_at(&folder, &entry)? {
+            Some((_, FileType::Directory)) => check_tree(&folder, &entry, device_here)?,
+            Some((_, FileType::Symlink)) => return Err(linked(&entry)),
+            _ => {}
         }
     }
     Ok(())
@@ -572,6 +584,19 @@ fn mounted(name: &OsStr) -> io::Error {
         io::ErrorKind::PermissionDenied,
         format!(
             "{} is on another device (something is mounted there), so up removed nothing in it; report this before you run infraternal up again",
+            Path::new(name).display()
+        ),
+    )
+}
+
+/// The error for a link at `name` where the identity or one of the agent's folders belongs,
+/// or inside one of them, where the agent never makes one: a path through it would reach a
+/// key or a roster outside the identity, so nothing goes on.
+fn linked(name: &OsStr) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "{} is a link where up expects this device's own folders, so up changed nothing in it; report this before you run infraternal up again",
             Path::new(name).display()
         ),
     )
