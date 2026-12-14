@@ -725,10 +725,13 @@ async fn files_up_did_not_make_survive_every_clear_of_the_pending_join() {
     // Files at the identity folder's name that aren't an identity: a start-over keeps them
     // whole, and the next offer makes its key beside them.
     let identity = join.join(IDENTITY_FOLDER);
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&identity)
-        .unwrap();
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&identity)
+            .unwrap();
+    }
     std::fs::write(identity.join("notes"), b"mine").unwrap();
     // Not even a file named like the agent's key makes it one: the agent can't read it.
     std::fs::write(identity.join("key"), b"mine").unwrap();
