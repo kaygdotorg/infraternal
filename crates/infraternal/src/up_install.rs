@@ -845,26 +845,39 @@ fn shared_base_with(
             continue;
         }
         let metadata = fs::symlink_metadata(entry.path())?;
-        let kind = if metadata.is_dir() {
-            EntryKind::Directory
-        } else if metadata.is_file() {
-            EntryKind::File
-        } else {
-            EntryKind::Other
-        };
-        if !base_entry_allowed(
+        if !base_entry_fits(
             entry.file_name().as_encoded_bytes(),
-            kind,
-            metadata.uid(),
-            metadata.gid(),
-            metadata.mode(),
-            metadata.dev() == device,
+            &metadata,
+            device,
             owners,
         ) {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// [`base_entry_allowed`] for the entry `name` of the base, as `metadata` (read without
+/// following a link) shows it, where `device` is the base's own filesystem: the facts the
+/// check takes, read from the entry itself, the same device only when `metadata` names
+/// `device` (#901).
+fn base_entry_fits(name: &[u8], metadata: &fs::Metadata, device: u64, owners: BaseOwners) -> bool {
+    let kind = if metadata.is_dir() {
+        EntryKind::Directory
+    } else if metadata.is_file() {
+        EntryKind::File
+    } else {
+        EntryKind::Other
+    };
+    base_entry_allowed(
+        name,
+        kind,
+        metadata.uid(),
+        metadata.gid(),
+        metadata.mode(),
+        metadata.dev() == device,
+        owners,
+    )
 }
 
 /// A pending join link's private `join` folder may wait beside the install; one that others

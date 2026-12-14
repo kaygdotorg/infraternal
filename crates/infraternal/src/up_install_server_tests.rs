@@ -119,6 +119,29 @@ fn a_base_entry_from_another_device_refuses() {
     }
 }
 
+/// The base check reads the device from each entry itself: a real private `join` folder
+/// passes on the base's own device and refuses for any other one, so the flag the table tests
+/// set by hand is the one production derives (#901).
+#[test]
+fn a_real_base_entry_is_judged_on_its_own_device() {
+    let fixture = crate::restart_binary::fixture::Directory::new();
+    let join = fixture.0.join("join");
+    fs::DirBuilder::new().mode(0o700).create(&join).unwrap();
+    fs::set_permissions(&join, fs::Permissions::from_mode(0o700)).unwrap();
+    let owners = BaseOwners {
+        root: nix::unistd::geteuid().as_raw(),
+        server: None,
+    };
+    let metadata = fs::symlink_metadata(&join).unwrap();
+    assert!(base_entry_fits(b"join", &metadata, metadata.dev(), owners));
+    assert!(!base_entry_fits(
+        b"join",
+        &metadata,
+        metadata.dev() ^ 1,
+        owners
+    ));
+}
+
 /// The whole layout `server init --system` leaves passes the filesystem walk, and one extra
 /// entry beside it refuses.
 #[test]
