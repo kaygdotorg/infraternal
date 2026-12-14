@@ -74,22 +74,8 @@ pub(crate) mod domains {
     pub const GENESIS: &[u8] = b"infraternal roster genesis digest v1";
     /// Change generation ID.
     pub const DELTA: &[u8] = b"infraternal roster change digest v1";
-    /// Checkpoint state digest. The version names the roster rules a
-    /// checkpoint was computed under, not only its encoding: a checkpoint is
-    /// a state the rules produced, and a peer reloading it trusts that state
-    /// without replaying the changes. When the rules change what a signed
-    /// change does to the state, the same signed head yields a different
-    /// state, so the version goes up and every older pin stops matching
-    /// (`Checkpoint::verify` returns `PinMismatch`). A peer then rebuilds its
-    /// state by a trusted replay from genesis, or re-pairs.
-    ///
-    /// - v1: up to #951 A4′.
-    /// - v2: #951 A4″. Kept devices change owner on `RemoveAccount` (D531),
-    ///   and a setup claim never carries a `WireGuard` key. A v1 checkpoint
-    ///   taken after a removal keeps the old owner, and one taken after a
-    ///   keyed claim keeps its key, while a replay of the same changes does
-    ///   neither (#951).
-    pub const CHECKPOINT: &[u8] = b"infraternal roster checkpoint digest v2";
+    /// Checkpoint state digest.
+    pub const CHECKPOINT: &[u8] = b"infraternal roster checkpoint digest v1";
     /// Possession statement for a machine record.
     pub const MACHINE: &[u8] = b"infraternal roster machine possession v1";
     /// Possession statement for an admin record.
