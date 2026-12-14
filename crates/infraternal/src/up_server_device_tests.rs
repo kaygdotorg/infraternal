@@ -295,9 +295,13 @@ fn a_name_only_refusal_is_its_own_state_with_no_commands_above() {
         super::foreign_end(&unmade_now(&root.0, owner, Rerun::StartOver)),
         State::ForeignSettle
     );
-    assert_eq!(
-        super::foreign_end(&Ok(Unmade::Nothing)),
-        State::ForeignSettle
+    // A look that finds nothing to act on disagrees with `up`'s refusal: never "the commands
+    // above", but the line that says to run `up` here (#901).
+    assert_eq!(super::foreign_end(&Ok(Unmade::Nothing)), State::Unreadable);
+    assert!(
+        !State::Unreadable
+            .text(Some(ORIGIN))
+            .contains("commands above")
     );
     assert_eq!(
         super::foreign_end(&Err(io::Error::other("unreadable"))),

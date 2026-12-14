@@ -780,16 +780,18 @@ pub(crate) fn set_up(public_origin: Option<&str>) -> State {
 }
 
 /// The state for a join `up` refused over an install it didn't make, from `finding`, what
-/// is there now: [`State::ForeignNamed`] when `up` could only name it, so no commands were
-/// printed; [`State::ForeignSettle`] otherwise; [`State::Unreadable`] when it can't be read,
-/// never a line that points at commands that may not be there (#901).
+/// is there now: [`State::ForeignSettle`] only when the commands `up` printed are there to
+/// run; [`State::ForeignNamed`] when `up` could only name it, so no commands were printed.
+/// A look that finds nothing to act on disagrees with `up`'s refusal (something changed in
+/// between), and one that can't be read says nothing sure: both are [`State::Unreadable`],
+/// whose line says to run `up` here, which finishes or says what's wrong, never a line that
+/// points at commands that may not be there (#901). `up`'s result carries no name-only flag,
+/// so this second look is how the two are told apart.
 fn foreign_end(finding: &io::Result<super::install::Unmade>) -> State {
     match finding {
+        Ok(super::install::Unmade::Commands(_)) => State::ForeignSettle,
         Ok(super::install::Unmade::Named) => State::ForeignNamed,
-        Ok(super::install::Unmade::Commands(_) | super::install::Unmade::Nothing) => {
-            State::ForeignSettle
-        }
-        Err(_) => State::Unreadable,
+        Ok(super::install::Unmade::Nothing) | Err(_) => State::Unreadable,
     }
 }
 
