@@ -39,6 +39,12 @@ installer = load_script('install-nightly-browser-suite')
 TOKEN = 'synthetic-token'
 REAL_RUN_IS_FROM_TONIGHT = service.run_is_from_tonight
 RUN_NAME = '20261109T061806Z-aaaaaaa'
+# Hang guard for the writer handoffs in the atomic write and publish tests, not a speed bound.
+# Each wait ends on an event: a worker reaching its rename, the test releasing it, or the worker
+# thread ending. Before the rename the worker copies and fsyncs files, and after it it fsyncs the
+# directory. Under a parallel build with heavy writeback one fsync took over the old 5 s (#960),
+# so a fixed 5 s timed the disk, not the code. 300 s only ends a test that is truly stuck.
+HANDOFF_HANG_S = 300
 
 
 def playwright_report(**outcomes):
@@ -115,7 +121,7 @@ class Reporter(unittest.TestCase):
             def wait_before_replace(source, target):
                 """Hold the writer immediately before the atomic destination swap."""
                 replacement_ready.set()
-                if not allow_replace.wait(5):
+                if not allow_replace.wait(HANDOFF_HANG_S):
                     raise TimeoutError('test did not release the atomic writer')
                 original_replace(source, target)
 
@@ -130,13 +136,13 @@ class Reporter(unittest.TestCase):
                     mock.patch.object(suite.os, 'fsync', wraps=os.fsync) as sync:
                 writer = threading.Thread(target=write_report)
                 writer.start()
-                self.assertTrue(replacement_ready.wait(5), 'writer reached its atomic rename')
+                self.assertTrue(replacement_ready.wait(HANDOFF_HANG_S), 'writer reached its atomic rename')
                 self.assertEqual(destination.read_bytes(), old)
                 temporary = [path for path in Path(temp).iterdir() if path != destination]
                 self.assertEqual(len(temporary), 1)
                 self.assertEqual(temporary[0].read_bytes(), new)
                 allow_replace.set()
-                writer.join(5)
+                writer.join(HANDOFF_HANG_S)
                 self.assertFalse(writer.is_alive(), 'atomic writer completed')
                 self.assertGreaterEqual(sync.call_count, 2, 'file and containing directory are synced')
             self.assertEqual(errors, [])
@@ -906,7 +912,7 @@ class SeparateAccount(unittest.TestCase):
             def wait_before_publish(*args, **kwargs):
                 """Pause immediately before the complete run folder becomes visible."""
                 rename_ready.set()
-                if not allow_rename.wait(5):
+                if not allow_rename.wait(HANDOFF_HANG_S):
                     raise TimeoutError('test did not release the directory publisher')
                 original_rename(*args, **kwargs)
 
@@ -921,7 +927,7 @@ class SeparateAccount(unittest.TestCase):
                 publisher = threading.Thread(target=publish)
                 publisher.start()
                 try:
-                    self.assertTrue(rename_ready.wait(5), 'publisher reached the final directory rename')
+                    self.assertTrue(rename_ready.wait(HANDOFF_HANG_S), 'publisher reached the final directory rename')
                     self.assertFalse(published.exists())
                     temporary = [path for path in publish_home.iterdir() if path.name.startswith('.publish-')]
                     self.assertEqual(len(temporary), 2)  # The interrupted copy is private until this publish completes.
@@ -930,7 +936,7 @@ class SeparateAccount(unittest.TestCase):
                     self.assertEqual((current / 'evidence' / 'trace.txt').read_text(), 'captured evidence\n')
                 finally:
                     allow_rename.set()
-                    publisher.join(5)
+                    publisher.join(HANDOFF_HANG_S)
                 self.assertFalse(publisher.is_alive(), 'publisher completed the directory rename')
             self.assertEqual(errors, [])
             self.assertEqual(results, [True])
