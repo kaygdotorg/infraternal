@@ -1177,6 +1177,73 @@ async fn a_mounted_agent_folder_stops_recovery_before_anything_changes() {
     }
 }
 
+/// The settle checks the pending identity before it writes its marker (#801 L1): with the
+/// roster store on another device (the test seam), or a link to an outside set inside
+/// `roster-sets`, the settle is refused before the marker, the pin or the move, and the
+/// service is never started. The pending identity stays as it was, nothing reaches the
+/// agent's folder, and the outside set stays.
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn a_refused_pending_identity_stops_the_settle_before_its_marker() {
+    use super::join_dir::{seem_mounted, seem_unmounted};
+    const SET: &str = "0123456789abcdef0123456789abcdef";
+    for linked in [false, true] {
+        let root = Scratch::new();
+        let (join, _, settle, agent) = settled_join(&root).await;
+        let identity = join.join(IDENTITY_FOLDER);
+        let outside = root.0.join("outside");
+        std::fs::create_dir_all(outside.join("roster")).unwrap();
+        std::fs::write(outside.join("roster-anchor"), b"their anchor").unwrap();
+        let (name, sets) = if linked {
+            std::fs::create_dir_all(identity.join("roster-sets")).unwrap();
+            std::os::unix::fs::symlink(&outside, identity.join("roster-sets").join(SET)).unwrap();
+            (
+                "is a link where up expects this device's own folders, so up changed nothing in it",
+                true,
+            )
+        } else {
+            std::fs::create_dir_all(identity.join("roster")).unwrap();
+            seem_mounted(&identity.join("roster"));
+            (
+                "is on another device (something is mounted there), so up removed nothing in it",
+                false,
+            )
+        };
+        let before = tree_of(&identity);
+        let outside_before = tree_of(&outside);
+        let mut started = false;
+        let result = activate_settled(
+            Some(&settle),
+            &agent,
+            &mut (),
+            |&mut ()| {
+                started = true;
+                Ok(())
+            },
+            |&mut ()| panic!("nothing started, so nothing is stopped"),
+        );
+        seem_unmounted();
+        let refused = result.unwrap_err();
+        assert!(left_unchanged(&refused), "linked {linked}");
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "{} {name}; report this before you run infraternal up again",
+                if sets { SET } else { "roster" }
+            )
+        );
+        assert!(!started, "linked {linked}: the service started");
+        assert!(!marked(&join), "linked {linked}: the marker was written");
+        assert_eq!(tree_of(&identity), before, "linked {linked}");
+        assert_eq!(tree_of(&outside), outside_before, "linked {linked}");
+        assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_err());
+        assert_eq!(
+            infraternal_agent::browser_peers::stored_installation(&join).unwrap(),
+            Some(settle.installation())
+        );
+    }
+}
+
 /// A link where the identity or one of the agent's folders belongs (#801 L1), pointing at a
 /// copy outside: at the identity's own name, at the mesh folder's, or as a roster set inside
 /// `roster-sets`. Recovery and the undo, with the identity moved into the agent's folder,

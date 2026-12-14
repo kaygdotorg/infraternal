@@ -637,9 +637,18 @@ impl Settle {
     /// first start already sees its anchor. A host whose agent folder already has a
     /// `node-identity` is refused: that folder is never replaced.
     ///
+    /// The pending identity's folders are checked where they are before the marker is
+    /// written (`join_dir::check_identity_at`, #801 L1): one on another device, or a link
+    /// where the identity or one of its folders belongs, refuses the settle while nothing of
+    /// it has happened. The refusal is [`Unchanged`], so [`activate_settled`] neither stops a
+    /// service nor undoes anything for it; the failed bind below takes the pin back through
+    /// the same checked folders.
+    ///
     /// # Errors
-    /// The pin is refused, the agent folder already has an identity, or a filesystem error.
+    /// The pending identity's folders are refused ([`Unchanged`]), the pin is refused, the
+    /// agent folder already has an identity, or a filesystem error.
     pub(super) fn apply(&self, agent: &Path) -> io::Result<()> {
+        join_dir::check_identity_at(&self.join.data).map_err(unchanged)?;
         self.mark()?;
         host_roster::pin_link_join(&self.join, &self.accepted)?;
         if let Err(error) = self.bind_mesh_key(agent) {
@@ -789,6 +798,35 @@ pub(super) fn must_start_over(error: &io::Error) -> bool {
         .is_some_and(|inner| inner.downcast_ref::<MustStartOver>().is_some())
 }
 
+/// A check that refused before anything changed: [`Settle::apply`]'s check of the pending
+/// identity, before its marker. Its words are the check's own.
+#[derive(Debug)]
+pub(super) struct Unchanged(io::Error);
+
+impl std::fmt::Display for Unchanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
+impl std::error::Error for Unchanged {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// `error` as [`Unchanged`], keeping its kind.
+fn unchanged(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), Unchanged(error))
+}
+
+/// Whether `error` is an [`Unchanged`] refusal.
+pub(super) fn left_unchanged(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.downcast_ref::<Unchanged>().is_some())
+}
+
 /// Run `activate` (the first start of the infraternal agent's service) with a join link's
 /// accepted roster settled into `agent` just before it ([`Settle::apply`]), and taken back
 /// right after a failed start ([`Settle::undo`]), before the installer's rollback removes
@@ -833,6 +871,12 @@ pub(super) fn activate_settled<I>(
         }
         return Ok(());
     };
+    if left_unchanged(&failed) {
+        // The settle was refused before its marker: nothing was written, pinned or moved,
+        // and the service never started, so there is nothing to stop or undo, and the
+        // installer's rollback reaches nothing of the pending join.
+        return Err(failed);
+    }
     if let Err(error) = quiesce(installer) {
         eprintln!("{failed}");
         eprintln!(

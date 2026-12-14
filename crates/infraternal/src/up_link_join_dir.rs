@@ -48,7 +48,7 @@
 //!   ([`JoinDir::check_agent_folders`], before the mesh crate's retirement too), and
 //!   [`remove_tree`] checks again as it goes. A link at the identity's name, at one of these
 //!   folders' names, or on a roster set's path inside them refuses that check too, as the
-//!   mesh crate and the agent reach them by path. Recovery and the settle undo check the same
+//!   mesh crate and the agent reach them by path. Recovery, the settle and its undo check the same
 //!   where the identity is at that moment ([`check_identity_at`]) before they reset the mesh
 //!   folder or take back the pin, and the agent's own undo of the pin refuses a mounted
 //!   folder too (`host_roster::unpin_link_join`).
