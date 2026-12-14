@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# fork-upstream-sync: one weekly check of every forked or vendored dependency against its upstream.
+#
+# infraternal ships some dependencies from our own forks (git pins in the workspace Cargo.toml,
+# mostly under [patch.crates-io]) and two from vendored copies under vendor/. The owner wants
+# each fork synced with upstream often, so our patches keep working with the latest code
+# (GotaTun 2026-11-15 #260, libcrux 2026-12-13 #762, all forks 2026-12-13 #971). This wrapper
+# gives the orchestrator one command to schedule weekly, with one result line per fork.
+#
+# Usage:
+#   scripts/fork-upstream-sync check [--only NAME]...
+#   scripts/fork-upstream-sync sync  [--only NAME]...
+#
+#   check  git and HTTPS only, safe on the control host. For each fork it reads the pinned rev
+#          from Cargo.toml, fetches the fork and upstream into a cached partial clone, and
+#          prints our patch count (`merge-base..pin`) and how many upstream commits the pin is
+#          behind on the release line we follow. Vendored crates are compared by version
+#          with the newest stable release on the registry.
+#   sync   runs the per-fork sync script for each fork that has one (rebase onto upstream on a
+#          dated branch and run the fork's tests). It runs cargo, so use a build host. Forks
+#          without a script are listed as `no-script`. It never moves a pin: bumping one is a
+#          normal lane through TRAIN.
+#
+# Output: one line per fork, `FORK <name> <status> exit=<code> <details>`, then `SUMMARY`.
+# Per-fork codes in check: 0 current, 1 behind upstream, 2 setup or network error.
+# Per-fork codes in sync are the per-fork script's own (0 done, 3 conflict, 4 tests failed, ...).
+# Exit code: the highest per-fork code (0 when every fork is current or synced cleanly).
+#
+# Environment: FORK_SYNC_CACHE (default ~/.cache/fork-sync) holds the partial clones for check.
+# The per-fork scripts keep their own long-lived checkouts (they rely on git rerere there).
+#
+# Secrets: none. Fetches are anonymous HTTPS; the per-fork scripts use their checkout's own
+# remotes and credential helpers.
+
+set -uo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CACHE="${FORK_SYNC_CACHE:-$HOME/.cache/fork-sync}"
+
+# The fork table: name, the crate whose rev is pinned in Cargo.toml, our fork URL, the upstream
+# URL, the upstream branch that is our release line, and the per-fork sync script (or "-").
+# rustls follows rel-0.23 because we ship 0.23.x; upstream main is the next major version.
+FORKS=(
+  "gotatun   gotatun        https://github.com/kaygdotorg/gotatun    https://github.com/mullvad/gotatun     main     gotatun-upstream-sync"
+  "libcrux   libcrux-ml-dsa https://github.com/kaygdotorg/libcrux    https://github.com/celabshq/libcrux    main     libcrux-upstream-sync"
+  "keepass   keepass        https://github.com/kaygdotorg/keepass-rs https://github.com/sseemayer/keepass-rs master -"
+  "http      http           https://github.com/kaygdotorg/http       https://github.com/hyperium/http       master   -"
+  "hyper     hyper          https://github.com/kaygdotorg/hyper      https://github.com/hyperium/hyper      master   -"
+  "rustls    rustls         https://github.com/kaygdotorg/rustls     https://github.com/rustls/rustls       rel-0.23 -"
+)
+# Vendored copies: name and the directory under vendor/ (its Cargo.toml carries the version).
+VENDORED=(
+  "russh      russh"
+  "russh-sftp russh-sftp"
+)
+
+# Print the usage block from the header comment.
+usage() {
+  sed -n '/^# Usage:/,/^# Output:/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+# The rev Cargo.toml pins for CRATE, from its `CRATE = { ... rev = "..." }` line.
+pinned_rev() {
+  sed -n "s/^$1 = .*rev = \"\([0-9a-f]*\)\".*/\1/p" "$REPO_ROOT/Cargo.toml" | head -n1
+}
+
+# Print one result line and remember the highest code for the exit status.
+WORST=0
+report() { # report <name> <status> <code> <details>
+  printf 'FORK %-10s %-9s exit=%s %s\n' "$1" "$2" "$3" "$4"
+  [[ "$3" -le "$WORST" ]] || WORST="$3"
+}
+
+# True when NAME was selected with --only, or when nothing was selected.
+selected() {
+  [[ ${#ONLY[@]} -eq 0 ]] && return 0
+  local o
+  for o in "${ONLY[@]}"; do [[ "$o" == "$1" ]] && return 0; done
+  return 1
+}
+
+# Drift of one git fork: fetch fork and upstream into a cached partial clone, then count.
+check_fork() { # check_fork <name> <crate> <fork-url> <upstream-url> <branch>
+  local name="$1" crate="$2" fork="$3" up="$4" branch="$5" dir="$CACHE/$1.git" pin mb ours behind
+  pin="$(pinned_rev "$crate")"
+  [[ -n "$pin" ]] || { report "$name" error 2 "no rev for $crate in Cargo.toml"; return; }
+  if [[ ! -d "$dir" ]]; then
+    if ! { git init -q --bare "$dir" && git -C "$dir" remote add fork "$fork" &&
+      git -C "$dir" remote add upstream "$up"; }; then
+      report "$name" error 2 "cannot create $dir"
+      return
+    fi
+  fi
+  if ! git -C "$dir" fetch -q --filter=blob:none fork "$pin" ||
+    ! git -C "$dir" fetch -q --filter=blob:none upstream "+refs/heads/$branch:refs/remotes/upstream/$branch"; then
+    report "$name" error 2 "fetch failed (fork $fork, upstream $up $branch)"
+    return
+  fi
+  mb="$(git -C "$dir" merge-base "$pin" "upstream/$branch")" ||
+    { report "$name" error 2 "pin ${pin:0:10} shares no history with upstream $branch"; return; }
+  ours="$(git -C "$dir" rev-list --count "$mb..$pin")"
+  behind="$(git -C "$dir" rev-list --count "$mb..upstream/$branch")"
+  local details
+  details="pin ${pin:0:10}, $ours ours on ${mb:0:10} ($(git -C "$dir" log -1 --format=%cs "$mb")), upstream $branch $behind newer ($(git -C "$dir" log -1 --format=%cs "upstream/$branch"))"
+  if [[ "$behind" -eq 0 ]]; then
+    report "$name" current 0 "$details"
+  else
+    report "$name" behind 1 "$details"
+  fi
+}
+
+# Drift of one vendored crate: its version against the newest stable registry release.
+check_vendored() { # check_vendored <name> <dir>
+  local name="$1" dir="$REPO_ROOT/vendor/$2" have latest
+  have="$(sed -n 's/^version = "\(.*\)"/\1/p' "$dir/Cargo.toml" | head -n1)"
+  [[ -n "$have" ]] || { report "$name" error 2 "no version in vendor/$2/Cargo.toml"; return; }
+  latest="$(curl -fsS -A fork-upstream-sync "https://crates.io/api/v1/crates/$name" |
+    sed -n 's/.*"max_stable_version":"\([^"]*\)".*/\1/p')" ||
+    { report "$name" error 2 "registry lookup failed"; return; }
+  [[ -n "$latest" ]] || { report "$name" error 2 "registry gave no stable version"; return; }
+  if [[ "$have" == "$latest" ]]; then
+    report "$name" current 0 "vendored $have, newest $latest (patches: vendor/$2/INFRATERNAL.md)"
+  else
+    report "$name" behind 1 "vendored $have, newest $latest (patches: vendor/$2/INFRATERNAL.md)"
+  fi
+}
+
+# Run one fork's own sync script and pass its exit code through.
+sync_fork() { # sync_fork <name> <script>
+  local name="$1" script="$2" t0=$SECONDS rc
+  if [[ "$script" == "-" ]]; then
+    report "$name" no-script 0 "no per-fork sync script; check only"
+    return
+  fi
+  if [[ ! -x "$REPO_ROOT/scripts/$script" ]]; then
+    report "$name" error 2 "scripts/$script is missing"
+    return
+  fi
+  printf '\n== %s: scripts/%s\n' "$name" "$script"
+  case "$name" in
+    # gotatun's script splits rebase and test; sync --test does both in one run.
+    gotatun) "$REPO_ROOT/scripts/$script" sync --test ;;
+    *) "$REPO_ROOT/scripts/$script" ;;
+  esac
+  rc=$?
+  local status=ok
+  [[ $rc -eq 0 ]] || status=failed
+  report "$name" "$status" "$rc" "scripts/$script in $((SECONDS - t0)) s"
+}
+
+cmd="${1:-}"
+[[ $# -gt 0 ]] && shift
+ONLY=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --only) ONLY+=("$2"); shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+
+mkdir -p "$CACHE"
+case "$cmd" in
+  check)
+    for row in "${FORKS[@]}"; do
+      read -r name crate fork up branch _ <<<"$row"
+      selected "$name" && check_fork "$name" "$crate" "$fork" "$up" "$branch"
+    done
+    for row in "${VENDORED[@]}"; do
+      read -r name dir <<<"$row"
+      selected "$name" && check_vendored "$name" "$dir"
+    done
+    ;;
+  sync)
+    for row in "${FORKS[@]}"; do
+      read -r name _ _ _ _ script <<<"$row"
+      selected "$name" && sync_fork "$name" "$script"
+    done
+    ;;
+  -h|--help) usage; exit 0 ;;
+  *) usage >&2; exit 2 ;;
+esac
+printf 'SUMMARY exit=%s\n' "$WORST"
+exit "$WORST"
