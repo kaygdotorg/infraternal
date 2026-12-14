@@ -2240,6 +2240,76 @@ mod rollback_tests {
         assert!(link::still_marked(&join));
     }
 
+    /// A failed first start that left a key-shaped entry in the identity's mesh folder, a link
+    /// or a plain file, all the way through this install's drop (#876). The undo's checks
+    /// refuse the link before anything moves. The plain file passes them (it is what the real
+    /// key looks like): the undo moves the identity back, but the key cannot follow
+    /// (`macos_key::return_join_key` replaces nothing), so it is still in the state folder.
+    /// Either way `activate_settled` holds the install
+    /// (`Settle::may_leave_keys_for_rollback`), and its drop keeps the state folder with the key, the entry as it was and the settle
+    /// marker for the next `up`. Without the hold, the rollback would remove the state folder
+    /// whole, and the key the roster names with it.
+    #[cfg(feature = "plugin-mesh")]
+    #[test]
+    fn a_failed_join_undo_after_the_key_moved_holds_the_user_rollback() {
+        use crate::up_link_helper::tests as link;
+        use infraternal_plugin_mesh::macos_key::KEY_FILE;
+        for linked in [true, false] {
+            let home = Home::new();
+            let uid = nix::unistd::geteuid().as_raw();
+            let paths = Paths::from_home(home.0.clone());
+            let (data, state) = (paths.data.clone(), paths.state.clone());
+            let join = home.0.join("join");
+            let settle = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(link::settle_for_install(&join))
+                .with_mesh_state(&state);
+            // The helper was there before this run, so the drop never asks to remove one.
+            let mut install = Install::new(paths, uid, true);
+            install.directories().unwrap();
+            let elsewhere = home.0.join("elsewhere");
+            fs::write(&elsewhere, b"not a key").unwrap();
+            let result = crate::up_link_helper::activate_settled(
+                Some(&settle),
+                &data,
+                &mut install,
+                |_installer| {
+                    let mesh = data.join("node-identity").join("mesh");
+                    fs::DirBuilder::new().mode(0o700).create(&mesh).unwrap();
+                    if linked {
+                        std::os::unix::fs::symlink(&elsewhere, mesh.join(KEY_FILE)).unwrap();
+                    } else {
+                        write_new(&mesh.join(KEY_FILE), b"left by the start", 0o600).unwrap();
+                    }
+                    Err(io::Error::other("the agent did not start"))
+                },
+                Install::quiesce,
+                Install::hold,
+            );
+            let error = result.unwrap_err();
+            assert!(
+                crate::up_link_helper::kept_for_next_up(&error),
+                "linked {linked}: {error}"
+            );
+            drop(install);
+            assert!(
+                state.join(KEY_FILE).is_file(),
+                "linked {linked}: the rollback took the key"
+            );
+            assert_eq!(
+                fs::read(&elsewhere).unwrap(),
+                b"not a key",
+                "linked {linked}"
+            );
+            assert!(
+                link::still_marked(&join),
+                "linked {linked}: the marker went"
+            );
+        }
+    }
+
     /// Remove an empty cache this run created and keep an earlier cache and durable reservations.
     #[test]
     fn rollback_keeps_existing_session_cache_and_reservations() {
