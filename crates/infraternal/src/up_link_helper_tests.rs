@@ -1794,12 +1794,17 @@ async fn a_refused_undo_holds_the_installer() {
     );
     assert_eq!(steps, ["start", "quiesce", "hold"]);
     assert_eq!(tree_of(&identity), before);
+    // The mesh key stays where the settle put it: in the identity's mesh folder on Linux, in
+    // the node's state folder on a Mac (#876).
+    #[cfg(target_os = "linux")]
     assert!(
         identity
             .join(MESH_FOLDER)
             .join("mesh-private-key")
             .is_file()
     );
+    #[cfg(target_os = "macos")]
+    assert!(key_in_state(&root.0), "the key left the state folder");
     assert!(marked(&join));
 }
 
@@ -1854,8 +1859,23 @@ async fn a_failed_read_of_the_identity_never_asks_to_start_over() {
     settle.apply(&agent).unwrap();
     let identity = agent.join(IDENTITY_FOLDER);
     let before = tree_of(&identity);
+    // The same recovery on each platform: a Mac's reads the identity's offer through the same
+    // seam ([`super::recover_settle::recover_mac`], #876).
+    #[cfg(target_os = "linux")]
+    let recover = || recovered(&join, &agent, InstallState::Unfinished);
+    #[cfg(target_os = "macos")]
+    let recover = || {
+        recovered_mac(
+            &root.0,
+            &join,
+            &agent,
+            InstallState::Unfinished,
+            Some(settle.offer),
+        )
+        .0
+    };
     super::recover_settle::fail_offer_reads(true);
-    let result = recovered(&join, &agent, InstallState::Unfinished);
+    let result = recover();
     super::recover_settle::fail_offer_reads(false);
     let error = result.unwrap_err();
     assert_eq!(
@@ -1864,10 +1884,7 @@ async fn a_failed_read_of_the_identity_never_asks_to_start_over() {
     );
     assert_eq!(tree_of(&identity), before);
     assert!(marked(&join));
-    assert_eq!(
-        recovered(&join, &agent, InstallState::Unfinished).unwrap(),
-        Recovered::Fresh
-    );
+    assert_eq!(recover().unwrap(), Recovered::Fresh);
 }
 
 /// The mesh key in the identity recovery would take back cannot be opened (#801 L1): a real
@@ -1978,8 +1995,9 @@ fn only_a_typed_refusal_means_no_usable_offer() {
 /// fails it as a transient I/O error would): only "nothing there" means no mesh folder to
 /// reset, so the undo refuses with nothing changed ([`Unchanged`]) instead of moving the
 /// identity back still bound to the failed install's enrolment. The identity, its mesh
-/// folder and the marker stay in the agent's folder.
-#[cfg(feature = "plugin-mesh")]
+/// folder and the marker stay in the agent's folder. Linux only: a Mac's identity keeps no
+/// mesh folder in the agent's folder to reset (its key is in the node's state folder, #876).
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
 #[tokio::test]
 async fn a_failed_look_for_the_mesh_folder_changes_nothing() {
     let root = Scratch::new();

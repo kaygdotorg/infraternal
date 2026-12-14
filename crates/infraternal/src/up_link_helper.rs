@@ -570,8 +570,9 @@ pub(super) enum UndoStep {
     /// Before anything moved: the identity stays in the agent's folder.
     Reset,
     /// The look for the mesh folder in the agent's folder, before its reset: it fails as an
-    /// I/O error would. Only the mesh build has a mesh folder to look for.
-    #[cfg(feature = "plugin-mesh")]
+    /// I/O error would. Only the Linux mesh build has a mesh folder there to look for: a Mac
+    /// keeps its key in the node's state folder (#876).
+    #[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
     MeshLookup,
     /// After the identity moved back, before the pin is taken back.
     Unpin,
