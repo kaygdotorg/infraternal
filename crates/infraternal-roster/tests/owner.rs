@@ -683,11 +683,8 @@ fn admin_removes(fx: &Fixture, verifier: &mut Verifier, id: infraternal_roster::
 }
 
 /// An ordered change of `op` on `state`'s head, signed by `admin` and the
-/// keeper without asking the builder, which would refuse it first. A test
-/// offers it to prove the verifier refuses it on its own: a builder check
-/// alone stops nothing a dishonest admin signs by hand. Tests offer it to a
-/// clone of their verifier, so a refused change never leaves evidence that
-/// could halt the verifier they go on with.
+/// keeper without asking the builder, which would refuse it first; see
+/// [`common::hand_signed_by`].
 fn hand_signed(
     fx: &Fixture,
     state: &RosterState,
@@ -696,23 +693,14 @@ fn hand_signed(
     admin: &LocalAdminKey,
 ) -> Vec<u8> {
     use infraternal_roster::AdminSigner as _;
-    let mut delta = Delta {
-        header: infraternal_roster::object::Header {
-            deployment: fx.deployment,
-            generation: state.generation() + 1,
-            parent: state.head(),
-            object_type: infraternal_roster::object::ObjectType::Delta,
-        },
+    common::hand_signed_by(
+        fx,
+        state,
         op,
-        approver: Some(Approver::Admin(admin.admin_id())),
-        keeper_id: state.keeper().delegation_id,
         subject_sig,
-        approver_sig: None,
-        keeper_sig: None,
-    };
-    let digest = delta.digest();
-    delta.approver_sig = Some(admin.sign(contexts::CHANGE, &digest.0).unwrap());
-    order(delta, &fx.keeper)
+        Approver::Admin(admin.admin_id()),
+        |context, digest| admin.sign(context, digest).unwrap(),
+    )
 }
 
 /// The possession proof `key` gives for adding itself as an admin key.
@@ -809,12 +797,6 @@ fn a_removed_person_comes_back_with_none_of_their_old_devices() {
         &fx.keeper,
     );
     assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
-    assert!(
-        verifier
-            .view()
-            .machines()
-            .all(|machine| machine.owner != mira.account_id())
-    );
     let (fresh, secret) = machine(vec![]);
     let op = Operation::ReplaceMachineKey(MachineKeyReplacement {
         installation_id: kept.installation_id,
@@ -822,10 +804,32 @@ fn a_removed_person_comes_back_with_none_of_their_old_devices() {
         wireguard_key: fresh.wireguard_key,
     });
     let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+    // The impostor signs the re-key by hand, with a valid possession proof
+    // and the keeper's order: the verifier refuses it on its own (#951, P1),
+    // and the builder agrees.
+    let forged = common::hand_signed_by(
+        &fx,
+        &verifier.view(),
+        op.clone(),
+        Some(proof.clone()),
+        Approver::Person(impostor.account_id()),
+        |context, digest| PersonSigner::sign(&impostor, context, digest).unwrap(),
+    );
+    assert!(matches!(
+        verifier.clone().offer(&forged),
+        Err(RosterError::Refused(_))
+    ));
     assert!(matches!(
         propose_as_person(&verifier.view(), op, &impostor, Some(proof)),
         Err(RosterError::Refused(_))
     ));
+    assert!(verifier.halted().is_none());
+    assert!(
+        verifier
+            .view()
+            .machines()
+            .all(|machine| machine.owner != mira.account_id())
+    );
 }
 
 /// Edge cases of the `AddPerson` rule, each on its own roster:

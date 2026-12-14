@@ -3,7 +3,7 @@
 
 #![allow(dead_code, clippy::unwrap_used)]
 
-use infraternal_roster::object::{RawSignature, contexts};
+use infraternal_roster::object::{Approver, Header, ObjectType, RawSignature, contexts};
 use infraternal_roster::{
     AccountId, Delta, DeploymentId, GenesisBuilder, GenesisPin, InstallMode, InstallationId,
     LocalAdminKey, MachineKind, MachineRecord, Operation, RoleKey, RosterState, TagId, Verifier,
@@ -92,6 +92,41 @@ pub fn order(mut delta: Delta, keeper: &RoleKey) -> Vec<u8> {
     let digest = delta.digest();
     delta.keeper_sig = Some(keeper.sign(contexts::ORDER, &digest.0).unwrap());
     delta.to_bytes()
+}
+
+/// An ordered change of `op` on `state`'s head, approved by `approver` and
+/// signed with `sign` under that approver's context, then countersigned by
+/// the keeper, all without asking the builder.
+///
+/// A builder refusal alone stops nothing a dishonest key holder signs by
+/// hand, so a test offers this to prove the verifier refuses the change on
+/// its own. Offer it to a clone of the verifier: a refused change can be
+/// fork evidence that halts the one the test goes on with.
+pub fn hand_signed_by(
+    fx: &Fixture,
+    state: &RosterState,
+    op: Operation,
+    subject_sig: Option<RawSignature>,
+    approver: Approver,
+    sign: impl FnOnce(&str, &[u8]) -> RawSignature,
+) -> Vec<u8> {
+    let mut delta = Delta {
+        header: Header {
+            deployment: fx.deployment,
+            generation: state.generation() + 1,
+            parent: state.head(),
+            object_type: ObjectType::Delta,
+        },
+        op,
+        approver: Some(approver),
+        keeper_id: state.keeper().delegation_id,
+        subject_sig,
+        approver_sig: None,
+        keeper_sig: None,
+    };
+    let digest = delta.digest();
+    delta.approver_sig = Some(sign(approver.context(), &digest.0));
+    order(delta, &fx.keeper)
 }
 
 /// An ordered `AddMachine` change on top of `state`.
