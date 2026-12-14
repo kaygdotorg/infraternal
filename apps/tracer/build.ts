@@ -164,8 +164,8 @@ if (searchAssets) {
 }
 await verifySearchWorker(dist);
 // The offline shell list goes last, when every file is final, and before the compressed copies, so the worker's copies carry it (#769).
-/** The offline shell list just written: file count, total size and version, printed below. */
+/** The offline shell list just written: file count, total size, version and the fonts kept on first use, printed below. */
 const shell = await writePrecache(dist);
-console.log(`offline shell: ${shell.paths.length} files, ${shell.totalBytes} B, version ${shell.version}`);
+console.log(`offline shell: ${shell.paths.length} files, ${shell.totalBytes} B, version ${shell.version}; fonts kept on first use: ${shell.fonts.length} files, ${shell.fontBytes} B`);
 await precompress(dist);
 console.log(`built ${build.outputs.map((output) => output.path.split("/").at(-1)).join(", ")}`);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Size-adjusted faces for independently chosen interface roles. */
-import { fontStack, LATIN_RANGE, loadFont, type MonoFont } from "./fonts";
+import { faceUrl, fontStack, LATIN_RANGE, loadFont, unavailableOffline, type MonoFont } from "./fonts";
 
 /**
  * The x-height of each font's regular face as a share of the font size, measured on the shipped woff2 files with a 100 px
@@ -34,19 +34,22 @@ let uiFaces: HTMLStyleElement | undefined;
 const adjusted = new Set<string>();
 
 /** Adds the adjusted upright faces once, when a UI role or its font picker needs them. */
-export function loadUiFont(font: MonoFont): Promise<void> {
+export async function loadUiFont(font: MonoFont): Promise<void> {
   const adjust = uiSizeAdjust(font);
   if (adjust === 100) return loadFont(font);
   if (!adjusted.has(font.id)) {
+    const upright = font.faces.filter(({ style }) => style === "normal");
+    // Offline with no copy on the device (#1005): no rule, so nothing is fetched and the stack's fallback draws the role.
+    // The font is not marked, so a later call while online adds the faces; interface text simply reflows then.
+    if (await unavailableOffline(font, upright)) return;
+    if (adjusted.has(font.id)) return loadUiFont(font);
     adjusted.add(font.id);
     uiFaces ??= document.head.appendChild(Object.assign(document.createElement("style"), { id: "ui-size-adjusted-faces" }));
-    const rules = font.faces.filter(({ style }) => style === "normal").map(({ file, style, weight }) => {
-      const url = new URL(`fonts/${file}`, document.baseURI).href;
-      return `@font-face{font-family:"${uiFamily(font)}";src:url("${url}") format("woff2");font-style:${style};font-weight:${weight};size-adjust:${adjust}%;unicode-range:${LATIN_RANGE};}`;
-    });
+    const rules = upright.map((source) =>
+      `@font-face{font-family:"${uiFamily(font)}";src:url("${faceUrl(source)}") format("woff2");font-style:${source.style};font-weight:${source.weight};size-adjust:${adjust}%;unicode-range:${LATIN_RANGE};}`);
     uiFaces.append(rules.join(""));
   }
-  return Promise.all(font.range.map((weight) => document.fonts.load(`${weight} 14px "${uiFamily(font)}"`))).then(() => undefined);
+  await Promise.all(font.range.map((weight) => document.fonts.load(`${weight} 14px "${uiFamily(font)}"`)));
 }
 
 /** The font-family list for an interface, heading or number role: the size-adjusted copy first (see {@link uiFamily}). */

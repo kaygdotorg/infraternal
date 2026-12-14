@@ -11,6 +11,8 @@
  * - Opening a Docs page `/docs/<slug>/` is answered by that page's `index.html`, when the build listed it.
  * - A hashed file that is not listed (an earlier release's chunk, asked for by a tab that still runs it) may be
  *   answered from an earlier release's cache: see {@link olderReleaseKey}.
+ * - A terminal font the shell leaves out (the build's `fonts` list, #1005) is kept the first time the page fetches it
+ *   and answered from that copy afterwards: see {@link runtimeFontKey}.
  * - Everything else (`/auth/*`, `/v1/*`, `/remote/*`, the worker itself, anything not listed) goes to the network
  *   untouched, so account data never enters the cache.
  */
@@ -77,4 +79,30 @@ export function olderReleaseKey(request: ShellRequest, origin: string, listed: R
   const path = url.pathname;
   if (NETWORK_ONLY_PREFIXES.some((prefix) => path.startsWith(prefix)) || listed.has(path)) return undefined;
   return hashedName(path) ? path : undefined;
+}
+
+/**
+ * The path of a terminal font the offline worker keeps on first use, or `undefined`. The offline shell holds only the
+ * page font and the default terminal font; every other family's face files are in the build's `fonts` list instead
+ * (precache.ts, #1005). The worker answers such a request from its font cache, and otherwise fetches it and keeps the
+ * copy, so a font used once online also draws offline. Same limits as {@link shellKey}: `GET`, this origin, no query.
+ * Only a listed path qualifies, so nothing else (and no account data) can enter that cache this way.
+ * @param request the request the page made
+ * @param origin this site's origin
+ * @param fonts the build's list of fonts kept on first use
+ */
+export function runtimeFontKey(request: ShellRequest, origin: string, fonts: ReadonlySet<string>): string | undefined {
+  if (request.method !== "GET" || request.mode === "navigate") return undefined;
+  let url: URL;
+  try { url = new URL(request.url); } catch { return undefined; }
+  if (url.origin !== origin || url.search) return undefined;
+  return fonts.has(url.pathname) ? url.pathname : undefined;
+}
+
+/**
+ * Whether a fetched response may be kept: a complete (`200`), same-origin (`basic`) answer that did not come through a
+ * redirect. A partial, opaque or redirected answer is passed to the page but never stored.
+ */
+export function keepable(response: { status: number; type: string; redirected: boolean }): boolean {
+  return response.status === 200 && response.type === "basic" && !response.redirected;
 }

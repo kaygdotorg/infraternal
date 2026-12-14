@@ -19,6 +19,12 @@
  * `loadFont`, and never sits on the critical path. Nerd Font symbols are not part of any
  * family: the "Nerd Symbols" face in style.css sits second in every stack, so prompt icons
  * draw whichever font is chosen.
+ *
+ * Offline (#1005): the offline shell keeps only the page font and the default terminal font
+ * (see {@link inOfflineShell}); every other family is kept on the device the first time it is
+ * fetched. A family that was never fetched while online has no copy, so `loadFont` does not
+ * ask for it while the device is offline: the next fonts of the stack (the Nerd symbols, then
+ * the system monospace) draw instead, with no failed request and no error.
  */
 
 /**
@@ -185,6 +191,56 @@ export const DEFAULT_TERMINAL_FONT_ID = "cascadia-code";
  */
 export const PREVIOUS_DEFAULT_TERMINAL_FONT_ID = "maple-mono-nf";
 
+/**
+ * True when the offline shell (apps/tracer/precache.ts) keeps this font's files, so it draws offline on a device that never
+ * used it: the page font (the one style.css declares) and {@link DEFAULT_TERMINAL_FONT_ID}. Every other family is kept by
+ * the offline worker the first time it is fetched instead. Keeping all of them put 1.7 MB of fonts most people never pick
+ * into every device's first download and pushed the release shell over its 8 MiB budget (#1005). The build and
+ * {@link loadFont} both read this one rule, so what the shell holds and what the page expects offline cannot drift apart.
+ */
+export function inOfflineShell(font: MonoFont): boolean {
+  return font.declared === true || font.id === DEFAULT_TERMINAL_FONT_ID;
+}
+
+/** What {@link storedCopyMissing} needs from the browser; the page passes the real one, tests a stand-in. */
+export interface OfflineProbe {
+  /** `navigator.onLine`: `false` only when the device knows it has no network. `true` is not proof of a working one. */
+  online: boolean;
+  /** `caches.match`, or `undefined` where the page has no Cache Storage (no secure context, no offline worker). */
+  match?: (url: string) => Promise<unknown>;
+}
+
+/**
+ * True when fetching `urls` now would fail for certain: the device is offline and at least one of them has no copy on the
+ * device. Online it is always false and costs nothing (no cache lookup), so the font a person uses online loads exactly as
+ * before. A lookup that throws counts as missing: offline, the fetch would fail too.
+ * @param urls the absolute URLs of the faces about to be loaded
+ * @param probe the browser's network state and cache lookup
+ */
+export async function storedCopyMissing(urls: readonly string[], probe: OfflineProbe): Promise<boolean> {
+  if (probe.online) return false;
+  if (!probe.match) return true;
+  try {
+    for (const url of urls) if (!await probe.match(url)) return true;
+    return false;
+  } catch { return true; }
+}
+
+/** The absolute URL of one face file, as the page fetches it. */
+export function faceUrl(source: FontFaceSource): string {
+  return new URL(`fonts/${source.file}`, document.baseURI).href;
+}
+
+/**
+ * True when `font`'s `faces` cannot be loaded right now because the device is offline and the font was never kept on it.
+ * Always false for a font in the offline shell and whenever the device is not known to be offline.
+ */
+export function unavailableOffline(font: MonoFont, faces: readonly FontFaceSource[]): Promise<boolean> {
+  if (inOfflineShell(font) || typeof navigator === "undefined" || navigator.onLine !== false) return Promise.resolve(false);
+  const match = typeof caches === "undefined" ? undefined : (url: string) => caches.match(url);
+  return storedCopyMissing(faces.map(faceUrl), { online: false, ...(match ? { match } : {}) });
+}
+
 /** The registered font with this `id`, or `undefined` for an unknown or missing id. */
 export function fontById(id: string | null | undefined): MonoFont | undefined {
   return FONTS.find((font) => font.id === id);
@@ -250,27 +306,33 @@ const registered = new Map<string, Promise<void>>();
  * same font is free. The faces are registered once with the document (the same set CSS
  * @font-face rules feed), so DOM text and the terminal canvas both see them. Italic faces
  * are separate (`loadItalic`) because most sessions never draw italic text.
+ *
+ * Offline, a font that was never kept on the device ({@link unavailableOffline}) is not fetched: the promise resolves at
+ * once and the stack's fallback draws it, so the app still opens (a rejection here would stop the screen from mounting).
+ * That answer is kept for the rest of the page's life, the same as a loaded font. The terminal measures its cells from the
+ * face it drew first, and a real face arriving later under the same family name would draw off those cells; the next
+ * page load while online fetches the font and keeps it.
  */
 export function loadFont(font: MonoFont, italic = false): Promise<void> {
   const key = `${font.id}:${italic ? "italic" : "normal"}`;
   const known = registered.get(key);
   if (known) return known;
   const wanted = font.faces.filter((face) => (face.style === "italic") === italic);
-  const task = Promise.all(wanted.map(async (source) => {
+  const task = unavailableOffline(font, wanted).then((missing) => missing ? undefined : Promise.all(wanted.map(async (source) => {
     if (font.declared) {
       // CSS declares the face; ask for the heaviest and the lightest role weight.
       const style = source.style === "italic" ? "italic " : "";
       await Promise.all([font.range[0], font.range[1]].map((weight) => document.fonts.load(`${style}${weight} 14px "${font.family}"`)));
       return;
     }
-    const face = new FontFace(font.family, `url("${new URL(`fonts/${source.file}`, document.baseURI).href}") format("woff2")`, {
+    const face = new FontFace(font.family, `url("${faceUrl(source)}") format("woff2")`, {
       style: source.style,
       weight: source.weight,
       unicodeRange: LATIN_RANGE,
     });
     document.fonts.add(face);
     await face.load();
-  })).then(() => undefined);
+  }))).then(() => undefined);
   // A failed fetch must not poison later attempts.
   task.catch(() => registered.delete(key));
   registered.set(key, task);

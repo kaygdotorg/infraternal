@@ -405,3 +405,105 @@ test("with a window open, a take-over keeps only its own cache and the one befor
     expect(left).toContain(`infraternal-shell-${THIRD_VERSION}`);
   } finally { await context.close(); }
 });
+
+/** The cache the worker keeps terminal fonts in the first time they are fetched (offline.worker.ts, #1005). */
+const FONT_CACHE = "infraternal-fonts";
+
+/** The paths of `family`'s upright faces kept in the font cache, sorted. */
+const keptFaces = (page: Page, family: string): Promise<string[]> => page.evaluate(async ([cache, id]) => {
+  if (!await caches.has(cache!)) return [];
+  const keys = await (await caches.open(cache!)).keys();
+  return keys.map((request) => new URL(request.url).pathname).filter((path) => path.startsWith(`/fonts/${id}/roman`)).sort();
+}, [FONT_CACHE, family]);
+
+/** Font requests that failed and console errors that name a font file, from the moment this is called on `page`. */
+function fontTrouble(page: Page): string[] {
+  const seen: string[] = [];
+  page.on("requestfailed", (request) => { if (request.url().includes("/fonts/")) seen.push(`failed ${new URL(request.url()).pathname}`); });
+  page.on("console", (message) => { if (message.type() === "error" && /font/i.test(message.text())) seen.push(`console ${message.text()}`); });
+  page.on("pageerror", (error) => { seen.push(`page error ${error.message}`); });
+  return seen;
+}
+
+/** The document's state for `family`: how many faces of it were registered, and how many of those have loaded. */
+const faceState = (page: Page, family: string): Promise<{ registered: number; loaded: number }> => page.evaluate((name) => {
+  const faces = [...document.fonts].filter((face) => face.family.replace(/"/g, "") === name);
+  return { registered: faces.length, loaded: faces.filter((face) => face.status === "loaded").length };
+}, family);
+
+/** A cold start of `/?font=<id>` (the font the page boots with, before sign-in) with font trouble recorded from the start. */
+async function coldStartWithFont(context: BrowserContext, id: string): Promise<{ page: Page; trouble: string[] }> {
+  const page = await context.newPage();
+  const trouble = fontTrouble(page);
+  await page.addInitScript(cardProbe);
+  await page.goto(`${origin}/?font=${id}`, { waitUntil: "commit", timeout: 10_000 });
+  return { page, trouble };
+}
+
+test("#1005: a terminal font the shell leaves out is kept the first time it is used, and draws offline after that", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await installShell(context);
+    const { paths, fonts } = JSON.parse(await readFile(join(dist, "precache.json"), "utf8")) as { paths: string[]; fonts: string[] };
+    expect(fonts).toContain("/fonts/hack/roman-400.latin.woff2");
+    expect(paths).not.toContain("/fonts/hack/roman-400.latin.woff2");
+    const online = await context.newPage();
+    await online.goto(`${origin}/?font=hack`);
+    await expect(online.getByRole("heading", { name: "Welcome back" })).toBeVisible();
+    await expect.poll(() => keptFaces(online, "hack"), { timeout: 10_000, message: "the first fetch keeps the font" })
+      .toEqual(["/fonts/hack/roman-400.latin.woff2", "/fonts/hack/roman-700.latin.woff2"]);
+    await online.close();
+    await context.setOffline(true);
+    const { page, trouble } = await coldStartWithFont(context, "hack");
+    await expect(page.getByText("Needs a connection.")).toBeVisible({ timeout: 3_000 });
+    await expect.poll(() => faceState(page, "Hack"), { message: "the kept faces load offline" }).toEqual({ registered: 2, loaded: 2 });
+    await test.info().attach("offline-kept-font", { body: await page.screenshot(), contentType: "image/png" });
+    expect(trouble).toEqual([]);
+  } finally { await context.close(); }
+});
+
+test("#1005: offline, a terminal font never used online is not fetched: the fallback draws, with no failed request or error", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await installShell(context);
+    await context.setOffline(true);
+    const { page, trouble } = await coldStartWithFont(context, "jetbrains-mono");
+    await expect(page.getByText("Needs a connection.")).toBeVisible({ timeout: 3_000 });
+    // The page chose the font (its stack leads with it) but registered no face, so the next fonts of the stack draw.
+    expect(await page.evaluate(() => document.documentElement.style.getPropertyValue("--font-face"))).toContain('"JetBrains Mono"');
+    expect(await faceState(page, "JetBrains Mono")).toEqual({ registered: 0, loaded: 0 });
+    expect(await page.evaluate(() => performance.getEntriesByType("resource").filter((entry) => entry.name.includes("/fonts/jetbrains-mono/")).length)).toBe(0);
+    await test.info().attach("offline-never-used-font", { body: await page.screenshot(), contentType: "image/png" });
+    expect(trouble).toEqual([]);
+    // Back online, the same page keeps its fallback (the terminal measured its cells from it); the next load fetches the font.
+    await context.setOffline(false);
+    await expect(page.getByRole("heading", { name: "Welcome back" })).toBeVisible({ timeout: 10_000 });
+    const next = await context.newPage();
+    await next.goto(`${origin}/?font=jetbrains-mono`);
+    await expect.poll(() => keptFaces(next, "jetbrains-mono"), { timeout: 10_000 }).toEqual(["/fonts/jetbrains-mono/roman.latin.woff2"]);
+  } finally { await context.close(); }
+});
+
+test("#1005: a kept font is revalidated by the next release and still draws offline after it takes over", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await installShell(context);
+    const a = await context.newPage();
+    await a.goto(`${origin}/?font=hack`);
+    await expect.poll(() => keptFaces(a, "hack"), { timeout: 10_000 }).toHaveLength(2);
+    server.release = 2;
+    const before = server.asked.length;
+    await nextReleaseWaiting(a);
+    // Install asks for each kept font again (a revalidation), and only for the fonts kept on this device.
+    const refetched = server.asked.slice(before).filter((path) => /^\/fonts\/[^/]+\/.+\.woff2$/.test(path) && !path.startsWith("/fonts/cascadia-code/") && !path.startsWith("/fonts/maple-mono-nf/"));
+    expect(refetched.sort()).toEqual(["/fonts/hack/roman-400.latin.woff2", "/fonts/hack/roman-700.latin.woff2"]);
+    await a.reload(); await expect(a).toHaveTitle("infraternal next");
+    await takeOverDone(a);
+    await a.close();
+    await context.setOffline(true);
+    const { page, trouble } = await coldStartWithFont(context, "hack");
+    await expect(page.getByText("Needs a connection.")).toBeVisible({ timeout: 3_000 });
+    await expect.poll(() => faceState(page, "Hack")).toEqual({ registered: 2, loaded: 2 });
+    expect(trouble).toEqual([]);
+  } finally { await context.close(); }
+});
