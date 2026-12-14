@@ -47,8 +47,8 @@
 //!   folders, all the way down, before it removes anything at all
 //!   ([`JoinDir::check_agent_folders`], before the mesh crate's retirement too), and
 //!   [`remove_tree`] checks again as it goes. A link at the identity's name, at one of these
-//!   folders' names or anywhere inside them refuses that check too, as the mesh crate and
-//!   the agent reach them by path. Recovery and the settle undo check the same
+//!   folders' names, or on a roster set's path inside them refuses that check too, as the
+//!   mesh crate and the agent reach them by path. Recovery and the settle undo check the same
 //!   where the identity is at that moment ([`check_identity_at`]) before they reset the mesh
 //!   folder or take back the pin, and the agent's own undo of the pin refuses a mounted
 //!   folder too (`host_roster::unpin_link_join`).
@@ -547,7 +547,14 @@ fn check_identity_folder(data: &File, folder: &File) -> io::Result<()> {
             continue;
         }
         match entry_at(folder, &name)? {
-            Some((_, FileType::Directory)) => check_tree(folder, &name, device_here)?,
+            Some((_, FileType::Directory)) => {
+                let level = if name == SETS_FOLDER {
+                    Level::Sets
+                } else {
+                    Level::Other
+                };
+                check_tree(folder, &name, device_here, level)?;
+            }
             Some((_, FileType::Symlink)) => return Err(linked(&name)),
             _ => {}
         }
@@ -555,22 +562,50 @@ fn check_identity_folder(data: &File, folder: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// The folder holding the roster sets in the identity folder, one set folder per name; the
+/// set in force holds its anchor and its stored roster.
+const SETS_FOLDER: &str = "roster-sets";
+
+/// Where [`check_tree`] is in the agent's folders, for the links it refuses: the ones a path
+/// to a key or a roster goes through.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Level {
+    /// The sets folder: every entry is a set, which the roster pointer's path goes through.
+    Sets,
+    /// One set: its stored roster folder is on the roster's path.
+    Set,
+    /// Anywhere else: a link here is on no path the agent or the mesh crate builds, and a
+    /// removal unlinks it itself ([`remove_tree`]).
+    Other,
+}
+
 /// Walk the folder `name` in `dir` and every folder in it, opening each without following a
-/// link and refusing one that is not on the device `device_here`, and refusing any link
-/// inside: the agent makes none in its folders, and a roster set reached through one would
-/// be somewhere else. Nothing is changed ([`JoinDir::check_agent_folders`]).
+/// link and refusing one that is not on the device `device_here`. A link is refused where a
+/// roster's path goes through it ([`Level`]): a set in the sets folder, or a folder's name of
+/// the agent's (the stored roster) inside a set; reached through one, the roster and its
+/// anchor would be somewhere else. Nothing is changed ([`JoinDir::check_agent_folders`]).
 ///
 /// # Errors
 /// A folder on another device, a link where a folder was, or a filesystem error.
-fn check_tree(dir: &File, name: &OsStr, device_here: u64) -> io::Result<()> {
+fn check_tree(dir: &File, name: &OsStr, device_here: u64, level: Level) -> io::Result<()> {
     let folder = open_dir(dir, name, true)?;
     if device(&folder)? != device_here {
         return Err(mounted(name));
     }
+    let inner = if level == Level::Sets {
+        Level::Set
+    } else {
+        Level::Other
+    };
     for entry in names(&folder)? {
         match entry_at(&folder, &entry)? {
-            Some((_, FileType::Directory)) => check_tree(&folder, &entry, device_here)?,
-            Some((_, FileType::Symlink)) => return Err(linked(&entry)),
+            Some((_, FileType::Directory)) => check_tree(&folder, &entry, device_here, inner)?,
+            Some((_, FileType::Symlink))
+                if level == Level::Sets
+                    || (level == Level::Set && agent_entry(&entry, FileType::Directory)) =>
+            {
+                return Err(linked(&entry));
+            }
             _ => {}
         }
     }
@@ -589,9 +624,9 @@ fn mounted(name: &OsStr) -> io::Error {
     )
 }
 
-/// The error for a link at `name` where the identity or one of the agent's folders belongs,
-/// or inside one of them, where the agent never makes one: a path through it would reach a
-/// key or a roster outside the identity, so nothing goes on.
+/// The error for a link at `name` where the identity, one of the agent's folders or a roster
+/// set's path belongs: a path through it would reach a key or a roster outside the identity,
+/// so nothing goes on.
 fn linked(name: &OsStr) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,

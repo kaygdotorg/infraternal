@@ -943,6 +943,9 @@ fn retiring_the_agent_folders_never_follows_a_link_out_of_them() {
     // A mesh folder alone shows it is an identity.
     let found = dir.identity(|| false).unwrap().unwrap();
     assert!(found.proven);
+    // A link deeper in these folders is on no path a key or a roster takes, so the check
+    // before a start-over lets it through for the removal to unlink.
+    dir.check_agent_folders(found).unwrap();
     dir.retire_identity(found).unwrap();
     assert_eq!(dir.close().unwrap(), Cleared::Removed);
     assert!(std::fs::symlink_metadata(&join).is_err());
