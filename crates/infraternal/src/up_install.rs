@@ -120,6 +120,7 @@ pub(super) fn manual_steps_now(root: &Path, owner: u32) -> io::Result<Option<Str
 /// What an infraternal agent install `up` didn't make leaves under a root, as `server init`
 /// needs it (#901 G2, `server_device`): from one scan ([`manual::foreign_paths`]), whether
 /// there is anything, and whether `up` would print commands for it or only name it.
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Unmade {
     /// Nothing `up` would print commands for or name.
@@ -147,6 +148,7 @@ pub(super) enum Unmade {
 ///
 /// # Errors
 /// The install journal or a path can't be read.
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
 pub(super) fn state_and_unmade(
     root: &Path,
     owner: u32,
@@ -172,6 +174,7 @@ pub(super) fn state_and_unmade(
 ///
 /// # Errors
 /// The install journal or a path can't be read.
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
 pub(super) fn unmade_now(root: &Path, owner: u32, rerun: manual::Rerun) -> io::Result<Unmade> {
     let records = journal::inspect(root, owner)?;
     unmade_in(root, owner, &records, rerun)
@@ -183,6 +186,7 @@ pub(super) fn unmade_now(root: &Path, owner: u32, rerun: manual::Rerun) -> io::R
 ///
 /// # Errors
 /// A path can't be read.
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
 fn unmade_in(
     root: &Path,
     owner: u32,

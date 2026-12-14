@@ -39,8 +39,9 @@ mod termination;
 mod link_flow;
 
 /// `server init --system` sets up the server's own computer as a device with `up` (#901 G2,
-/// D512).
-#[cfg(target_os = "linux")]
+/// D512). Only `server init` calls it, so it is built where that command is: with the server
+/// plugin, on Linux. The device payload has no server and leaves it out.
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
 #[path = "up_server_device.rs"]
 pub(crate) mod server_device;
 

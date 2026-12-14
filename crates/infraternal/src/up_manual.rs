@@ -380,6 +380,7 @@ pub(super) fn manual_steps(
 ///
 /// # Errors
 /// A path can't be read.
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
 pub(super) fn manual_steps_found(
     root: &Path,
     owner: u32,

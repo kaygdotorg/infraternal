@@ -2648,6 +2648,7 @@ fn real_program_rows() {
 /// What `server init` for the server at `origin` concludes about the device at `root`, read
 /// the way G2 reads it, with the journal owned by this test's account (the real installer
 /// wrote it).
+#[cfg(feature = "plugin-server")]
 fn server_init_state(root: &Path, origin: &str) -> Option<super::server_device::State> {
     let owner = nix::unistd::geteuid().as_raw();
     super::server_device::settle(&super::server_device::read_facts_owned(
@@ -2662,6 +2663,7 @@ fn server_init_state(root: &Path, origin: &str) -> Option<super::server_device::
 /// result `up`'s `fail_for` prints, rendered as JSON, without the `ok` and `error` fields
 /// that `emit` stamps from the exit code (G2 reads neither on a failure). The process
 /// itself is covered by `tests/up_json_for_server_init.rs`, for the no-terminal result.
+#[cfg(feature = "plugin-server")]
 fn server_init_reads(failure: Failure, server: &str) -> super::server_device::Ended {
     let stdout =
         crate::cli::output::render_json(&super::failure_result(failure, Some(server))).unwrap();
@@ -2672,6 +2674,7 @@ fn server_init_reads(failure: Failure, server: &str) -> super::server_device::En
 /// its own state, never an unknown end, and its line ends with `up`'s own next step for that
 /// server, the one that points at the commands `up` printed above (#901).
 #[test]
+#[cfg(feature = "plugin-server")]
 fn server_init_reads_an_installed_start_over_as_up_names_it() {
     let server = "https://example.org";
     let failure = Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver);
@@ -2691,6 +2694,7 @@ fn server_init_reads_an_installed_start_over_as_up_names_it() {
 /// the same. Then the second command `server init` names, `up --start-over`, retires the
 /// folder and gets past the preflight (the stubbed server check is the next step).
 #[test]
+#[cfg(feature = "plugin-server")]
 fn server_init_and_up_take_a_marked_root_to_start_over() {
     let machine = Substitute::new(true);
     #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
@@ -2740,6 +2744,7 @@ fn server_init_and_up_take_a_marked_root_to_start_over() {
 /// `up`; the real `up` ends calmly with success, not the existing-install refusal; and
 /// `server init` then reads the device as joined.
 #[test]
+#[cfg(feature = "plugin-server")]
 fn server_init_and_up_take_a_committed_leftover_marker_to_joined() {
     let machine = Substitute::new(true);
     #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
@@ -2766,6 +2771,7 @@ fn server_init_and_up_take_a_committed_leftover_marker_to_joined() {
 /// enrollment names, read through `up`'s own reader. Another server's enrollment is
 /// `other_server` and no enrollment is unhealthy, never joined.
 #[test]
+#[cfg(feature = "plugin-server")]
 fn server_init_says_joined_only_for_the_enrolled_server() {
     let here = "https://server.example.org";
     let cases = [
@@ -2794,8 +2800,10 @@ fn server_init_says_joined_only_for_the_enrolled_server() {
 }
 
 /// A person at `server init`'s terminal who only reads: every line said to them, in order.
+#[cfg(feature = "plugin-server")]
 struct Reader(Vec<String>);
 
+#[cfg(feature = "plugin-server")]
 impl super::server_device::Person for Reader {
     fn enter(&mut self, line: &str) -> bool {
         self.0.push(line.to_owned());
@@ -2811,6 +2819,7 @@ impl super::server_device::Person for Reader {
 /// and says them at the terminal (`server_device::opened`, the same read that judged the
 /// state), and the line itself: `up`'s own commands for what is there now, then `up` with no
 /// flag (D545). Returns the commands' text, exactly as the person was shown it.
+#[cfg(feature = "plugin-server")]
 fn printed_foreign_steps(root: &Path, server: &str) -> String {
     let mut reader = Reader(Vec::new());
     let state = super::server_device::opened(
@@ -2845,6 +2854,7 @@ fn printed_foreign_steps(root: &Path, server: &str) -> String {
 /// printed, they move the folder, whole, into a root-only kept folder, and `up --start-over`
 /// then goes on past the preflight. Only the `--start-over` run asks sudo, for the root helper.
 #[test]
+#[cfg(feature = "plugin-server")]
 fn server_init_and_up_take_a_foreign_agent_folder_through_the_printed_steps() {
     let machine = Substitute::new(true);
     #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
@@ -2915,6 +2925,7 @@ fn server_init_and_up_take_a_foreign_agent_folder_through_the_printed_steps() {
 /// a root-only kept folder, setup then hands the computer to `up`, and that `up` goes on
 /// past the preflight.
 #[test]
+#[cfg(feature = "plugin-server")]
 fn server_init_and_up_take_an_unmarked_foreign_install_through_the_printed_steps() {
     let machine = Substitute::new(true);
     #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
@@ -2965,6 +2976,7 @@ fn server_init_and_up_take_an_unmarked_foreign_install_through_the_printed_steps
 /// commands name it with everything else, and `server init` prints them. Run as printed, they
 /// keep its bytes unchanged in the kept folder, and `up` goes on.
 #[test]
+#[cfg(feature = "plugin-server")]
 fn server_init_and_up_take_a_foreign_unit_through_the_printed_steps() {
     let machine = Substitute::new(true);
     #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
@@ -3006,6 +3018,7 @@ fn server_init_and_up_take_a_foreign_unit_through_the_printed_steps() {
 /// only; what the service manager itself would run is asked on a real root, in slice a's
 /// device rows.)
 #[test]
+#[cfg(feature = "plugin-server")]
 fn server_init_moves_a_drop_in_and_leaves_a_shared_one() {
     let machine = Substitute::new(true);
     #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
@@ -3064,6 +3077,7 @@ fn server_init_moves_a_drop_in_and_leaves_a_shared_one() {
 /// foreign on its own. `server init` prints `up`'s command for it, never "run up" alone (which
 /// would only refuse again); run as printed, it is kept and `up` goes on.
 #[test]
+#[cfg(feature = "plugin-server")]
 fn server_init_and_up_take_a_lone_drop_in_through_the_printed_steps() {
     let machine = Substitute::new(true);
     #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
@@ -3108,6 +3122,7 @@ fn server_init_and_up_take_a_lone_drop_in_through_the_printed_steps() {
 /// refuses it, and once the package's tool has removed it `server init` hands the computer to
 /// `up`, which goes past the preflight.
 #[test]
+#[cfg(feature = "plugin-server")]
 fn server_init_and_up_leave_a_packaged_agent_to_its_tool() {
     let machine = Substitute::new(true);
     #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
@@ -3147,6 +3162,7 @@ fn server_init_and_up_leave_a_packaged_agent_to_its_tool() {
 /// computer to `up`; `up` prints no command, gets past its preflight (the stubbed server check
 /// is the next step) and leaves the link exactly as it was.
 #[test]
+#[cfg(feature = "plugin-server")]
 fn server_init_and_up_keep_the_servers_published_command() {
     let machine = Substitute::new(true);
     #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
