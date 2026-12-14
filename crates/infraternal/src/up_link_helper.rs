@@ -689,12 +689,19 @@ impl Settle {
     /// still moves back (nothing is lost to the rollback), and the result is
     /// `Ok(Undone::StartOver)`. Only `up --start-over` then retires the pending join.
     ///
+    /// Before anything changes, the agent folders in the identity are checked where it is
+    /// (`join_dir::check_identity_at`): one mounted from another device stops the undo.
+    ///
     /// # Errors
-    /// A filesystem error; the key may then go with the rollback.
+    /// A folder in the identity on another device, or a filesystem error; the key may then go
+    /// with the rollback.
     pub(super) fn undo(&self, agent: &Path) -> io::Result<Undone> {
         let from = agent.join(IDENTITY_FOLDER);
         let to = self.join.data.join(IDENTITY_FOLDER);
         let present = std::fs::symlink_metadata(&from).is_ok();
+        // The agent folders the undo resets or removes are checked where the identity is now,
+        // before anything changes (#801 L1); a refusal is a failed undo, so the marker stays.
+        join_dir::check_identity_at(if present { agent } else { &self.join.data })?;
         #[cfg(test)]
         self.undo_fails_at(UndoStep::Reset)?;
         let undone = if present {

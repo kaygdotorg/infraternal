@@ -1003,7 +1003,7 @@ fn a_mounted_agent_folder_stops_the_start_over_before_anything_is_removed() {
         assert_eq!(
             refused.to_string(),
             format!(
-                "{name} in the pending join folder is on another device (something is mounted there), so up removed nothing in it; report this before you run infraternal up again"
+                "{name} is on another device (something is mounted there), so up removed nothing in it; report this before you run infraternal up again"
             )
         );
         assert_eq!(
@@ -1049,10 +1049,131 @@ fn the_agent_folders_are_removed_only_on_the_pending_joins_device() {
     assert!(
         refused
             .to_string()
-            .starts_with("set-1 in the pending join folder is on another device"),
+            .starts_with("set-1 is on another device"),
         "{refused}"
     );
     assert_eq!(std::fs::read(set.join("roster")).unwrap(), b"signed");
+}
+
+/// Every file and folder under `folder`, by path relative to it, with each file's bytes:
+/// what a refused recovery or undo must leave as it was. A link is listed, never followed.
+#[cfg(feature = "plugin-mesh")]
+fn tree_of(folder: &Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
+    let mut found = Vec::new();
+    let mut pending = vec![folder.to_owned()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+            let relative = path.strip_prefix(folder).unwrap().to_owned();
+            if kind.is_dir() {
+                pending.push(path);
+                found.push((relative, None));
+            } else if kind.is_file() {
+                found.push((relative, Some(std::fs::read(&path).unwrap())));
+            } else {
+                found.push((relative, None));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A settle cut off after its pin (a crash before the commit) leaves a marker that matches
+/// the identity, so the next `up`, `--start-over` included, recovers it before anything else
+/// (#801 L1). When a folder in that identity is on another device (the roster store, or a
+/// folder deep in it; marked so through `join_dir`'s test seam), recovery stops before it
+/// changes anything, wherever the identity is: still in the pending join (cut off before the
+/// move) or already in the agent's folder (after it). The identity's whole tree, the mounted
+/// folder's contents and the mesh key among it, the marker, the pin and the installation ID
+/// all stay. With nothing marked, the same recovery takes the settle back.
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn a_mounted_agent_folder_stops_recovery_before_anything_changes() {
+    use super::join_dir::{seem_mounted, seem_unmounted};
+    for moved in [false, true] {
+        let root = Scratch::new();
+        let (join, _, settle, agent) = settled_join(&root).await;
+        if moved {
+            settle.apply(&agent).unwrap();
+        } else {
+            settle.mark().unwrap();
+            host_roster::pin_link_join(&settle.join, &settle.accepted).unwrap();
+            settle.bind_mesh_key(&agent).unwrap();
+        }
+        let identity = (if moved { &agent } else { &join }).join(IDENTITY_FOLDER);
+        let nested = identity.join("roster").join("mounted");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("notes"), b"theirs").unwrap();
+        let before = tree_of(&identity);
+        for (folder, name) in [
+            (identity.join("roster"), "roster"),
+            (nested.clone(), "mounted"),
+        ] {
+            seem_mounted(&folder);
+            let refused = recovered(&join, &agent, InstallState::Unfinished).unwrap_err();
+            seem_unmounted();
+            assert_eq!(
+                refused.to_string(),
+                format!(
+                    "{name} is on another device (something is mounted there), so up removed nothing in it; report this before you run infraternal up again"
+                ),
+                "moved {moved}"
+            );
+            assert_eq!(tree_of(&identity), before, "moved {moved}, {name}");
+            assert!(marked(&join), "moved {moved}, {name}: the marker went");
+            assert_eq!(
+                infraternal_agent::browser_peers::stored_installation(identity.parent().unwrap())
+                    .unwrap(),
+                Some(settle.installation()),
+                "moved {moved}, {name}"
+            );
+        }
+        std::fs::remove_dir_all(&nested).unwrap();
+        assert_eq!(
+            recovered(&join, &agent, InstallState::Unfinished).unwrap(),
+            Recovered::Fresh,
+            "moved {moved}"
+        );
+        assert!(!marked(&join));
+    }
+}
+
+/// The undo after a failed start (#801 L1) checks the identity's agent folders before it
+/// resets the mesh folder or takes back the pin: with the roster store in the agent's folder
+/// on another device (marked so through the test seam), the undo fails with nothing changed,
+/// so the marker stays for recovery. With nothing marked, the same undo brings it all back.
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn a_mounted_agent_folder_stops_the_undo_before_anything_changes() {
+    use super::join_dir::{seem_mounted, seem_unmounted};
+    let root = Scratch::new();
+    let (join, _, settle, agent) = settled_join(&root).await;
+    settle.apply(&agent).unwrap();
+    let identity = agent.join(IDENTITY_FOLDER);
+    let before = tree_of(&identity);
+    seem_mounted(&identity.join("roster"));
+    let refused = settle.undo(&agent).unwrap_err();
+    seem_unmounted();
+    assert!(
+        refused
+            .to_string()
+            .starts_with("roster is on another device"),
+        "{refused}"
+    );
+    assert_eq!(tree_of(&identity), before);
+    assert!(marked(&join));
+    assert!(
+        host_roster::holds_anchor(&IdentityHome {
+            data: agent.clone(),
+            installation: settle.installation(),
+        })
+        .unwrap()
+    );
+    assert_eq!(settle.undo(&agent).unwrap(), Undone::Kept);
+    assert!(!marked(&join));
+    assert!(std::fs::symlink_metadata(&identity).is_err());
 }
 
 /// An undo that failed before it moved anything (#901), so the installer's

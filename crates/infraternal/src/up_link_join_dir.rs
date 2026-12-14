@@ -46,7 +46,10 @@
 //!   mounted inside) stops the clear with an error. A start-over checks every one of these
 //!   folders, all the way down, before it removes anything at all
 //!   ([`JoinDir::check_agent_folders`], before the mesh crate's retirement too), and
-//!   [`remove_tree`] checks again as it goes.
+//!   [`remove_tree`] checks again as it goes. Recovery and the settle undo check the same
+//!   where the identity is at that moment ([`check_identity_at`]) before they reset the mesh
+//!   folder or take back the pin, and the agent's own undo of the pin refuses a mounted
+//!   folder too (`host_roster::unpin_link_join`).
 //!
 //! A hard link to a file elsewhere loses only this name; the file itself stays.
 
@@ -323,18 +326,7 @@ impl JoinDir {
         }
         let folder = open_dir(&self.dir, OsStr::new(IDENTITY_FOLDER), true)?;
         same(&folder, identity.id)?;
-        let device_here = device(&self.dir)?;
-        if device(&folder)? != device_here {
-            return Err(mounted(OsStr::new(IDENTITY_FOLDER)));
-        }
-        for name in names(&folder)? {
-            if entry_at(&folder, &name)?.is_some_and(|(_, kind)| kind == FileType::Directory)
-                && agent_entry(&name, FileType::Directory)
-            {
-                check_tree(&folder, &name, device_here)?;
-            }
-        }
-        Ok(())
+        check_identity_folder(&self.dir, &folder)
     }
 
     /// Retire `identity` from the pending join: when it is proven ([`Self::identity`]),
@@ -512,6 +504,48 @@ fn remove_tree(dir: &File, name: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
+/// Check the identity folder in `data` where it is now, before recovery or an undo changes
+/// anything (#801 L1): `data` is the pending join or the agent's folder an install moved the
+/// identity into. The same rules as [`JoinDir::check_agent_folders`] hold: the identity folder
+/// and every agent folder in it that can go whole (mesh, the roster store and its sets, every
+/// folder inside them) must be on `data`'s device, and each opens without following a link.
+/// Nothing that is not a folder at the identity's name is looked into: whatever comes next
+/// refuses it on its own. `data` itself may be reached through a link: the rule is about
+/// what is inside the folder reached.
+///
+/// # Errors
+/// A folder on another device, a link where a folder was, or a filesystem error.
+pub(super) fn check_identity_at(data: &Path) -> io::Result<()> {
+    let data = open_dir(rustix::fs::CWD, data.as_os_str(), false)?;
+    if !entry_at(&data, OsStr::new(IDENTITY_FOLDER))?
+        .is_some_and(|(_, kind)| kind == FileType::Directory)
+    {
+        return Ok(());
+    }
+    let folder = open_dir(&data, OsStr::new(IDENTITY_FOLDER), true)?;
+    check_identity_folder(&data, &folder)
+}
+
+/// The walk [`JoinDir::check_agent_folders`] and [`check_identity_at`] share: `folder` is the
+/// identity folder opened in `data`.
+///
+/// # Errors
+/// A folder on another device, a link where a folder was, or a filesystem error.
+fn check_identity_folder(data: &File, folder: &File) -> io::Result<()> {
+    let device_here = device(data)?;
+    if device(folder)? != device_here {
+        return Err(mounted(OsStr::new(IDENTITY_FOLDER)));
+    }
+    for name in names(folder)? {
+        if entry_at(folder, &name)?.is_some_and(|(_, kind)| kind == FileType::Directory)
+            && agent_entry(&name, FileType::Directory)
+        {
+            check_tree(folder, &name, device_here)?;
+        }
+    }
+    Ok(())
+}
+
 /// Walk the folder `name` in `dir` and every folder in it, opening each without following a
 /// link and refusing one that is not on the device `device_here`; nothing is changed
 /// ([`JoinDir::check_agent_folders`]).
@@ -531,12 +565,13 @@ fn check_tree(dir: &File, name: &OsStr, device_here: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// The error for the folder `name` on another device than the pending join.
+/// The error for the agent folder `name` on another device than the folder it is in (the
+/// pending join, or the agent's folder recovery and the undo check).
 fn mounted(name: &OsStr) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
         format!(
-            "{} in the pending join folder is on another device (something is mounted there), so up removed nothing in it; report this before you run infraternal up again",
+            "{} is on another device (something is mounted there), so up removed nothing in it; report this before you run infraternal up again",
             Path::new(name).display()
         ),
     )

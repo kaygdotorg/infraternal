@@ -104,7 +104,8 @@ pub(crate) fn foreign_agent_folder(error: &io::Error) -> bool {
 ///
 /// # Errors
 /// An identity in both folders (the error names them), a pending folder that breaks a rule,
-/// or a filesystem error. The marker then stays for the next run.
+/// an agent folder in the identity on another device (checked before anything changes), or a
+/// filesystem error. The marker then stays for the next run.
 pub(crate) fn recover(join: &Path, agent: &Path, install: InstallState) -> io::Result<Recovered> {
     recover_with(
         join,
@@ -142,6 +143,15 @@ pub(super) fn recover_with(
     let recorded = read_marker(&marker)?;
     let in_agent = present(&agent.join(IDENTITY_FOLDER))?;
     let in_join = present(&join.join(IDENTITY_FOLDER))?;
+    // Every agent folder a take back can reset or remove is checked where it is now, before
+    // anything changes: one mounted from another device stops recovery with the marker, the
+    // keys and the pin as they were (#801 L1).
+    if in_agent {
+        super::join_dir::check_identity_at(agent)?;
+    }
+    if in_join {
+        super::join_dir::check_identity_at(join)?;
+    }
     if in_agent && !in_join && install != InstallState::Unfinished {
         // No install of ours records this agent folder: only this settle's own identity
         // makes it ours to retire.
