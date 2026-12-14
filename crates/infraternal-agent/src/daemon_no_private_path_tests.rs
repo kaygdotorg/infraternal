@@ -103,7 +103,8 @@ impl Link {
     }
 
     /// Like [`Link::start`], but the loop has no durable identity home, as the SSH session
-    /// bridge has none (#801 U5).
+    /// bridge has none (#801 U5). Only the remote tests use it.
+    #[cfg(feature = "remote")]
     async fn start_homeless(shape: Shape) -> Self {
         Self::start_inner(shape, false, |_| {}).await
     }
@@ -612,7 +613,9 @@ async fn a_direct_viewer_is_still_served_past_the_cut() {
 /// A stand-in shim for session `id` under `state`: it listens on the session's rendezvous and
 /// greets every reader as a real shim does, naming `pid` as its process, until `pid` is gone
 /// and the test drops it. The registry watches `pid`, so the test ends the "shim" by ending
-/// that process. Call it inside the runtime: it binds and spawns there.
+/// that process. Call it inside the runtime: it binds and spawns there. Only the remote
+/// tests use it.
+#[cfg(feature = "remote")]
 fn stand_in_shim(state: &std::path::Path, id: uuid::Uuid, pid: u32) -> io::Result<()> {
     let path = sessions::rendezvous(state, id.into_bytes());
     let listener = tokio::net::UnixListener::bind(&path)?;
@@ -641,7 +644,9 @@ fn stand_in_shim(state: &std::path::Path, id: uuid::Uuid, pid: u32) -> io::Resul
     Ok(())
 }
 
-/// Whether `frame` is a session census, and if so whether it lists `session`.
+/// Whether `frame` is a session census, and if so whether it lists `session`. Only the
+/// remote tests use it.
+#[cfg(feature = "remote")]
 fn census_lists(frame: &Frame<'_>, session: uuid::Uuid) -> Option<bool> {
     let Frame::Event { event_json, .. } = frame else {
         return None;

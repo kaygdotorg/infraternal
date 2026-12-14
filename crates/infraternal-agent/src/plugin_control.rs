@@ -916,7 +916,9 @@ impl Service {
     /// Start a remote service using a registry supplied by a test or native stream.
     /// # Errors
     /// Returns an error if the service state or its control socket cannot be opened.
-    #[cfg(any(test, feature = "native-streams"))]
+    // Its callers are the remote client (remote builds, under test or native streams) and a
+    // remote-only test, so a build without remote has none.
+    #[cfg(any(all(test, feature = "remote"), feature = "native-streams"))]
     pub(crate) async fn with_registry(state: &Path, registry: Registry) -> io::Result<Self> {
         Self::start_inner(
             state,

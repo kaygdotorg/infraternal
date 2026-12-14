@@ -150,7 +150,9 @@ enum Wire {
     Close,
     /// The session's shim is gone: the final close.
     Ended,
-    /// A new attachment marker for the writer (a cursor rewind).
+    /// A new attachment marker for the writer (a cursor rewind). Only the remote
+    /// cursor-rewind test makes one.
+    #[cfg(feature = "remote")]
     Attached,
 }
 
