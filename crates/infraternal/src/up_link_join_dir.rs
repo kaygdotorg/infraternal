@@ -94,6 +94,25 @@ pub(super) struct JoinDir {
     id: FileId,
 }
 
+/// What [`JoinDir::unlink_file`] did with a name.
+#[cfg(any(target_os = "linux", all(feature = "plugin-mesh", target_os = "macos")))]
+#[cfg_attr(
+    not(all(feature = "plugin-mesh", target_os = "macos")),
+    allow(
+        dead_code,
+        reason = "the Mac pending-join clear removes its install journal with it (#876); on Linux only the tests call it yet"
+    )
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Unlinked {
+    /// The file that was checked was there and is gone.
+    Removed,
+    /// Nothing was at the name.
+    Absent,
+    /// Something else is at the name (another file, a folder); it stays.
+    Kept,
+}
+
 /// An identity folder in the pending join, as [`JoinDir::identity`] found it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Identity {
@@ -195,6 +214,69 @@ impl JoinDir {
                 MarkerProof::Proven(proven)
             }
             (_, Some(_)) => MarkerProof::Unproven,
+        })
+    }
+
+    /// Open the regular file `name` in the pending join to read, through the held folder,
+    /// without following a link and without blocking (so a FIFO at the name can't hang the
+    /// clear), with which file it is: the read a removal by [`Self::unlink_file`] is then
+    /// bound to. `None` when nothing is at the name. The caller checks the contents and the
+    /// owner as its file's rules say. Shared by every pending-join file `up` removes after
+    /// reading it (the Mac install journal among them).
+    ///
+    /// # Errors
+    /// Something other than a regular file is at the name, or a filesystem error.
+    #[cfg(any(target_os = "linux", all(feature = "plugin-mesh", target_os = "macos")))]
+    #[cfg_attr(
+        not(all(feature = "plugin-mesh", target_os = "macos")),
+        allow(
+            dead_code,
+            reason = "the Mac pending-join clear removes its install journal with it (#876); on Linux only the tests call it yet"
+        )
+    )]
+    pub(super) fn open_file(&self, name: &str) -> io::Result<Option<(File, FileId)>> {
+        let file = match rustix::fs::openat(
+            &self.dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(file) => File::from(file),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{name} in the pending join folder is not a file"),
+            ));
+        }
+        Ok(Some((file, FileId::of(&metadata))))
+    }
+
+    /// Remove the file `name` from the pending join when it is still the file `id` (read by
+    /// [`Self::open_file`]), with `unlinkat` without `AT_REMOVEDIR` through the held folder,
+    /// so a folder is never removed; anything else at the name stays.
+    ///
+    /// # Errors
+    /// A filesystem error.
+    #[cfg(any(target_os = "linux", all(feature = "plugin-mesh", target_os = "macos")))]
+    #[cfg_attr(
+        not(all(feature = "plugin-mesh", target_os = "macos")),
+        allow(
+            dead_code,
+            reason = "the Mac pending-join clear removes its install journal with it (#876); on Linux only the tests call it yet"
+        )
+    )]
+    pub(super) fn unlink_file(&self, name: &str, id: FileId) -> io::Result<Unlinked> {
+        Ok(match self.at(name)? {
+            None => Unlinked::Absent,
+            Some((found, kind)) if found == id && kind != FileType::Directory => {
+                rustix::fs::unlinkat(&self.dir, name, AtFlags::empty())?;
+                Unlinked::Removed
+            }
+            Some(_) => Unlinked::Kept,
         })
     }
 

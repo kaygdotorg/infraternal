@@ -853,6 +853,44 @@ fn the_pending_join_is_cleared_only_in_a_folder_no_other_account_can_change() {
     assert!(std::fs::symlink_metadata(&join).is_err());
 }
 
+/// The shared removal of a pending-join file after it was read (#801 L1, the Mac install
+/// journal's way out of the join, #876): the read goes through the held folder and says
+/// which file it was, and the removal takes that file and nothing else. A file put at the
+/// name since, even with the same bytes, stays; so does a folder; a link or a folder at the
+/// name is refused by the read; and nothing there is `Absent`.
+#[test]
+fn the_shared_file_unlink_removes_only_the_file_it_read() {
+    use super::join_dir::{JoinDir, Unlinked};
+    let root = Scratch::new();
+    let join = root.0.join("join");
+    open_join_folder(&join).unwrap();
+    let dir = JoinDir::open(&join).unwrap().unwrap();
+    let name = "journal";
+    assert!(dir.open_file(name).unwrap().is_none());
+    std::fs::write(join.join(name), b"entry").unwrap();
+    let (_, read) = dir.open_file(name).unwrap().unwrap();
+    // Replaced after the read by another file with the same bytes: it stays.
+    std::fs::write(join.join("replacement"), b"entry").unwrap();
+    std::fs::rename(join.join("replacement"), join.join(name)).unwrap();
+    assert_eq!(dir.unlink_file(name, read).unwrap(), Unlinked::Kept);
+    assert_eq!(std::fs::read(join.join(name)).unwrap(), b"entry");
+    // The file that was read goes.
+    let (_, read) = dir.open_file(name).unwrap().unwrap();
+    assert_eq!(dir.unlink_file(name, read).unwrap(), Unlinked::Removed);
+    assert!(std::fs::symlink_metadata(join.join(name)).is_err());
+    assert_eq!(dir.unlink_file(name, read).unwrap(), Unlinked::Absent);
+    // A folder at the name is never removed, and a link or a folder is never read.
+    std::fs::create_dir(join.join(name)).unwrap();
+    assert!(dir.open_file(name).is_err());
+    assert_eq!(dir.unlink_file(name, read).unwrap(), Unlinked::Kept);
+    assert!(join.join(name).is_dir());
+    std::fs::remove_dir(join.join(name)).unwrap();
+    std::fs::write(root.0.join("elsewhere"), b"entry").unwrap();
+    std::os::unix::fs::symlink(root.0.join("elsewhere"), join.join(name)).unwrap();
+    assert!(dir.open_file(name).is_err());
+    assert_eq!(std::fs::read(root.0.join("elsewhere")).unwrap(), b"entry");
+}
+
 /// An undo that failed before it moved anything (#901), so the installer's
 /// rollback then took the agent's folder and the identity with it: the marker stays, and the
 /// next run is told to start over, never offered fresh keys while the record is live. Only
