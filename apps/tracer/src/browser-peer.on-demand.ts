@@ -44,7 +44,7 @@ import { NOT_YET_RETRY_MS, retryAfter } from "./retry-schedule";
 // Re-exported so the window code reaches the refusal copy through this on-demand chunk only.
 export { accountUnconfirmedRefusal, identityUnconfirmedRefusal, privateWaitMessage, unverifiedRefusal } from "./terminal-refusal";
 export { MeshRefused, type MeshRefusalReason } from "../../../packages/browser-peer/src/index";
-import { adoptAnchorCode, anchorCode, keepVerifiedRoster, onAnchorChanged, savedRoster, seenRosterHead, trustedAnchor } from "./roster-anchor.on-demand";
+import { adoptAnchorCode, anchorCode, keepVerifiedRoster, onAnchorChanged, rosterStart, trustedAnchor, type RosterStart } from "./roster-anchor.on-demand";
 // Preview builds only: production builds resolve this import to an empty module (build.ts, `leave-out-mockups`).
 import { previewPrivatePath } from "./mock-private-path.preview";
 
@@ -221,8 +221,8 @@ function forgetVerified(): void {
 async function rosterKey(anchor: Uint8Array, hostId: Uint8Array, signal: AbortSignal): Promise<RosterKey> {
   await loadBrowserPeerWasm(undefined, undefined, signal);
   const reuse = verified && sameRoster(verified.saved.anchor, anchor) ? verified : undefined;
-  const saved = reuse?.saved ?? (await savedRoster());
-  const seen = saved ? undefined : await seenRosterHead(anchor);
+  // The saved copy and an older copy's head come from one read, so another tab's save never falls between them (#951).
+  const { saved, seen }: RosterStart = reuse ? { saved: reuse.saved } : await rosterStart(anchor);
   const roster = await verifyRoster({
     anchor,
     ...(saved ? { saved } : {}),

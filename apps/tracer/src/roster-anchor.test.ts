@@ -46,6 +46,13 @@ function anchor(id: number, floor: number): Uint8Array {
   return out;
 }
 
+/** A well-formed roster checkpoint pin ("IFR2" marker, 172 bytes) whose other bytes are `fill`. */
+function pin(fill: number): Uint8Array {
+  const out = new Uint8Array(172).fill(fill);
+  out.set([0x49, 0x46, 0x52, 0x32]);
+  return out;
+}
+
 /** An HKDF base from a fixed 32-byte account key, as sign-in makes it. */
 function base(byte = 7): Promise<CryptoKey> {
   return crypto.subtle.importKey("raw", new Uint8Array(32).fill(byte), "HKDF", false, ["deriveKey"]);
@@ -159,22 +166,48 @@ describe("roster anchor (#580 JPIN)", () => {
   test("a copy saved under older roster rules is not the starting point, but its head binds the replay until a save (#951)", async () => {
     const { createKvStore } = await import("./kv-store");
     const db = createKvStore("infraternal-roster", "roster storage");
-    const old = { anchor: anchor(1, 5), checkpoint: new Uint8Array([5]), pin: new Uint8Array([55]), generation: 5 };
+    const old = { anchor: anchor(1, 5), checkpoint: new Uint8Array([5]), pin: pin(55), generation: 5 };
     await roster.adoptAnchor(anchor(1, 5));
     await db.write("saved", old);
     // Not the saved copy: the next check replays from genesis under the anchor, whose floor stays 5 ...
     expect(await roster.savedRoster()).toBeUndefined();
     expect(await roster.trustedAnchor()).toEqual(anchor(1, 5));
     // ... and must reach the head the old copy's pin names. Reading it twice keeps it: only a save deletes it.
-    expect(await roster.seenRosterHead(anchor(1, 5))).toEqual(new Uint8Array([55]));
-    expect(await roster.seenRosterHead(anchor(1, 5))).toEqual(new Uint8Array([55]));
+    expect(await roster.rosterStart(anchor(1, 5))).toEqual({ seen: pin(55) });
+    expect(await roster.rosterStart(anchor(1, 5))).toEqual({ seen: pin(55) });
     // An old copy of another roster binds nothing for this one.
-    expect(await roster.seenRosterHead(anchor(2, 5))).toBeUndefined();
-    const replayed = { anchor: anchor(1, 6), checkpoint: new Uint8Array([6]), pin: new Uint8Array([6]), generation: 6 };
+    expect(await roster.rosterStart(anchor(2, 5))).toEqual({});
+    const replayed = { anchor: anchor(1, 6), checkpoint: new Uint8Array([6]), pin: pin(6), generation: 6 };
     await roster.keepVerifiedRoster(replayed);
     expect(await roster.savedRoster()).toEqual(replayed);
     expect(await db.read("saved")).toBeUndefined();
-    expect(await roster.seenRosterHead(anchor(1, 6))).toBeUndefined();
+    expect(await roster.rosterStart(anchor(1, 6))).toEqual({ saved: replayed });
+  });
+
+  test("another tab's migration never falls between the two copies' reads: a check starts from one or the other (#951)", async () => {
+    const { createKvStore } = await import("./kv-store");
+    // Tab B saves the current copy (and deletes the old one) after `delay` turns of the event loop, while tab A reads
+    // what its check starts from. Each delay is one interleaving; together they cover every point of A's read.
+    for (let delay = 0; delay <= 12; delay += 1) {
+      roster = await load();
+      const db = createKvStore("infraternal-roster", "roster storage");
+      await roster.adoptAnchor(anchor(1, 5));
+      await db.write("saved", { anchor: anchor(1, 5), checkpoint: new Uint8Array([5]), pin: pin(55), generation: 5 });
+      const migrated = { anchor: anchor(1, 6), checkpoint: new Uint8Array([6]), pin: pin(6), generation: 6 };
+      const tabA = roster.rosterStart(anchor(1, 5));
+      const tabB = (async () => {
+        for (let turn = 0; turn < delay; turn += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+        await roster.keepVerifiedRoster(migrated);
+      })();
+      const [start] = await Promise.all([tabA, tabB]);
+      // Never neither: a start with no copy and no seen head would replay on the floor alone, and accept another
+      // history of the same length that leaves out a change this browser verified.
+      const seenOld = start.seen !== undefined && start.saved === undefined;
+      const sawNew = start.saved !== undefined && start.seen === undefined;
+      expect({ delay, seenOld, sawNew, either: seenOld || sawNew }).toEqual({ delay, seenOld, sawNew, either: true });
+      if (seenOld) expect(start.seen).toEqual(pin(55));
+      if (sawNew) expect(start.saved).toEqual(migrated);
+    }
   });
 
   test("a verified copy of another roster than the trusted one is not saved", async () => {

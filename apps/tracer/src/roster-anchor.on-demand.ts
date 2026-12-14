@@ -42,7 +42,7 @@ const ANCHOR_KEY = "anchor";
  *
  * The old copy still names the head this browser verified, and the floor alone does not: another history of the same
  * length could leave out a removal the browser already saw. So the old copy stays until a replay has reached exactly
- * its head ({@link seenRosterHead}), and only then is it deleted (#951).
+ * its head ({@link rosterStart}), and only then is it deleted (#951).
  */
 const SAVED_KEY = "saved-v2";
 /** Key of a copy saved under the previous roster rules. Its head must be reached again before it is deleted. */
@@ -232,15 +232,37 @@ export function savedRoster(): Promise<SavedRoster | undefined> {
   return read<SavedRoster>(SAVED_KEY);
 }
 
+/** What a roster check starts from ({@link rosterStart}). */
+export interface RosterStart {
+  /** This browser's verified copy under the current rules, if it has one. */
+  saved?: SavedRoster;
+  /**
+   * Without `saved`: the pin of the copy this browser saved under older roster rules, for `verifyRoster`'s `seen`. The
+   * replay from genesis must reach exactly the head it names (#951).
+   */
+  seen?: Uint8Array;
+}
+
 /**
- * The pin bytes of the copy this browser saved under older roster rules, for `verifyRoster`'s `seen`: the replay from
- * genesis must reach exactly the head it names (#951). `undefined` when there is none, or when it belongs to another
- * roster than `anchor` (that roster is no longer trusted here, so its head binds nothing). Pass it only when
- * {@link savedRoster} has no copy; {@link keepVerifiedRoster} deletes it once a copy under the current rules is saved.
+ * What the next roster check for `anchor` starts from: the current copy, or, without one, the head an older copy saw.
+ *
+ * Both keys are read in one transaction (#951). Another tab's {@link keepVerifiedRoster} saves the current copy and
+ * deletes the old one in one transaction too, so this read sees the copy before that save (the old copy and its pin) or
+ * after it (the current copy), never the moment between two reads where neither is there and the check would replay
+ * on the floor alone.
+ *
+ * An old copy of another roster than `anchor` binds nothing (that roster is no longer trusted here) and is skipped.
  */
-export async function seenRosterHead(anchor: Uint8Array): Promise<Uint8Array | undefined> {
-  const old = await read<SavedRoster>(OLD_SAVED_KEY);
-  return old && sameRoster(old.anchor, anchor) ? old.pin : undefined;
+export async function rosterStart(anchor: Uint8Array): Promise<RosterStart> {
+  const [saved, old] = await readModifyWrite<[unknown, unknown]>((store, done) => {
+    const savedRequest = store.get(SAVED_KEY);
+    const oldRequest = store.get(OLD_SAVED_KEY);
+    // Requests in one transaction answer in order, so the current copy is read by now.
+    oldRequest.onsuccess = () => done([savedRequest.result, oldRequest.result]);
+  });
+  if (saved !== undefined) return { saved: saved as SavedRoster };
+  const copy = old as SavedRoster | undefined;
+  return copy && sameRoster(copy.anchor, anchor) ? { seen: copy.pin } : {};
 }
 
 /**
@@ -265,7 +287,7 @@ export async function keepVerifiedRoster(saved: SavedRoster): Promise<void> {
       if (!next) return; // another roster than the trusted one: keep everything as it is
       const newer = !current || !sameRoster(current.anchor, saved.anchor) || saved.generation > current.generation;
       if (newer) store.put(saved, SAVED_KEY);
-      // Every check without a current copy passed the old copy's head (seenRosterHead), so it binds nothing more.
+      // Every check without a current copy passed the old copy's head (rosterStart), so it binds nothing more.
       store.delete(OLD_SAVED_KEY);
       if (next !== anchor) { store.put(next.slice(), ANCHOR_KEY); changed = true; }
       done(next);
