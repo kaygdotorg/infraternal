@@ -49,6 +49,13 @@ time.sleep(600)
 # read sees end-of-file at once, so the guard only ends a test that is truly stuck.
 TREE_REPORT_HANG_S = 300
 
+# Caps tried in turn by the cap-expiry test, in seconds. That test needs the tree fully started
+# (its report sent) when the cap fires, or there are no pids to check for survivors. The cap clock
+# starts with the cap, so on a loaded host 2 s can pass before the tree has started its children
+# (#960). An attempt where the cap fired first proves nothing either way and is tried again with
+# a doubled cap. Not a speed bound: the test never fails because startup was slow.
+CAP_ATTEMPTS_S = (2, 4, 8, 16, 32, 64, 128)
+
 
 def alive(pid: int) -> bool:
     """True when `pid` is a live process; a zombie waiting to be reaped does not count."""
@@ -67,13 +74,21 @@ def children(pid: int) -> list[int]:
     return [child for child in found if alive(child)]
 
 
+def reported(ready: int, wait_s: float) -> bool:
+    """True once the tree has reported on the `ready` pipe that its pid file is complete.
+
+    Waits up to `wait_s` seconds. False on end-of-file (every holder of the write end is gone and
+    the tree never reported) or when the wait passes with neither."""
+    readable, _, _ = select.select([ready], [], [], wait_s)
+    return bool(readable) and os.read(ready, 1) == b"r"
+
+
 def wait_for_file(ready: int, path: Path) -> None:
     """Block until the tree reports on the `ready` pipe that `path` holds every pid.
 
     Fails when the pipe reaches end-of-file without the report (the tree died before it finished
     writing) or when TREE_REPORT_HANG_S passes with neither."""
-    readable, _, _ = select.select([ready], [], [], TREE_REPORT_HANG_S)
-    if not readable or os.read(ready, 1) != b"r":
+    if not reported(ready, TREE_REPORT_HANG_S):
         raise AssertionError(f"{path} was never written")
 
 
@@ -99,20 +114,26 @@ class HoldCapTest(unittest.TestCase):
         return process, ready
 
     def test_cap_stops_the_whole_tree_before_returning(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="j676-cap-") as temporary:
-            pids = Path(temporary) / "pids"
-            process, ready = self.cap_tree("2s", pids)
-            try:
-                _, stderr = process.communicate(timeout=60)
-            finally:
-                if process.poll() is None:
-                    process.kill()
-            self.assertEqual(process.returncode, 124, stderr)
-            wait_for_file(ready, pids)
-            survivors = [int(p) for p in pids.read_text().split() if alive(int(p))]
-            for pid in survivors:
-                os.kill(pid, 9)
-            self.assertEqual(survivors, [], "the cap returned while hold processes were still running")
+        for seconds in CAP_ATTEMPTS_S:
+            with tempfile.TemporaryDirectory(prefix="j676-cap-") as temporary:
+                pids = Path(temporary) / "pids"
+                process, ready = self.cap_tree(f"{seconds}s", pids)
+                try:
+                    # Hang guard: the cap itself ends at `seconds` plus its stop grace.
+                    _, stderr = process.communicate(timeout=seconds + 60)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                self.assertEqual(process.returncode, 124, stderr)
+                # The cap has returned, so a report sent before it fired is already in the pipe.
+                if not reported(ready, 0):
+                    continue  # the cap fired before the tree was fully started: try a longer cap
+                survivors = [int(p) for p in pids.read_text().split() if alive(int(p))]
+                for pid in survivors:
+                    os.kill(pid, 9)
+                self.assertEqual(survivors, [], "the cap returned while hold processes were still running")
+                return
+        self.fail(f"the tree never finished starting before a cap of up to {CAP_ATTEMPTS_S[-1]} s")
 
     def test_real_exit_status_passes_through(self) -> None:
         process = self.cap("30s", "bash", "-c", "exit 7")
