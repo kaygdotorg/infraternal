@@ -1,0 +1,376 @@
+//! The pending join folder held open while `up` clears it (#801 L1).
+//!
+//! Every clear of the pending join removes only what it proved is its own. A proof and the
+//! removal that follows it must be about the same file: when they each looked the name up
+//! again, whatever was put at that name in between (a folder in place of the settle marker,
+//! say) would be what got removed. So the folder is opened once, without following a link,
+//! and every look and every removal after that goes through that open folder
+//! (`openat`, `fstatat`, `unlinkat`), never through its path again. Each removal first checks
+//! that the entry is still the file the proof was about (its device and inode,
+//! [`FileId`]), and refuses anything that was replaced since.
+//!
+//! Three rules hold for everything here:
+//! - a marker is removed only as a file, with `unlinkat` without `AT_REMOVEDIR`, which can
+//!   never remove a folder;
+//! - a link is never followed: a link at a name is unlinked itself, and a folder is emptied
+//!   through its own open handle, so nothing outside the pending join is reached;
+//! - only names `up` and the infraternal agent write are removed. Anything else stays where
+//!   it is, and the caller names it ([`super::left_lines`]).
+//!
+//! A hard link to a file elsewhere loses only this name; the file itself stays.
+
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
+
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+
+use super::{Cleared, IDENTITY_FOLDER, MarkerProof, RETIRED_PREFIX, SETTLING};
+
+/// Which file a check was about: its device and inode numbers. A removal compares the entry
+/// at the name with the one it was given, and refuses another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileId {
+    /// The device the file is on.
+    dev: u64,
+    /// The file's inode number on that device.
+    ino: u64,
+}
+
+impl FileId {
+    /// The file `metadata` describes, read through an open handle.
+    pub(crate) fn of(metadata: &std::fs::Metadata) -> Self {
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        }
+    }
+
+    /// The file `stat` describes.
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "the stat field widths differ between the supported Linux targets"
+    )]
+    fn of_stat(stat: &rustix::fs::Stat) -> Self {
+        Self {
+            dev: stat.st_dev as u64,
+            ino: stat.st_ino as u64,
+        }
+    }
+}
+
+/// The names the infraternal agent and `up` write in an identity folder ([`IDENTITY_FOLDER`]),
+/// so a start-over removes these and nothing else: the identity key (`browser_peers`), its
+/// mesh folder, the roster anchor, the pin store and the genesis deployment (`host_roster`),
+/// the re-joining state, its roster sets and their pointer (`host_roster_rejoin`), and a
+/// prepared key rotation (`host_rotation`), and the agent's half-written copies of them
+/// ([`agent_entry`]). The agent's modules keep these names private; a name added there
+/// without being added here is kept and named, never removed.
+const IDENTITY_ENTRIES: [&str; 9] = [
+    "key",
+    "mesh",
+    "roster-anchor",
+    "roster",
+    "genesis-deployment",
+    "roster-rejoining",
+    "roster-sets",
+    "roster-current",
+    "rotation-pending",
+];
+
+/// The pending join folder, open (see the module docs), with the folder it is in, so the
+/// folder itself can be removed through that one too.
+pub(super) struct JoinDir {
+    /// The folder the pending join is in (`/var/lib/infraternal`).
+    parent: File,
+    /// The pending join's name in `parent`.
+    name: OsString,
+    /// The pending join folder.
+    dir: File,
+    /// Which folder `dir` is.
+    id: FileId,
+}
+
+/// An identity folder in the pending join, as [`JoinDir::identity`] found it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Identity {
+    /// Which folder it is.
+    id: FileId,
+    /// Whether it is shown to be an identity infraternal made: it holds a key file the agent
+    /// can read, or a mesh folder.
+    pub(super) proven: bool,
+}
+
+impl JoinDir {
+    /// Open the pending join folder `join`, or `None` when there is none. The folder must be
+    /// a folder (never a link) of this account's with no group or other permission bits, as
+    /// `open_join_folder` makes it; one that breaks a rule is refused, never fixed.
+    ///
+    /// # Errors
+    /// The folder breaks a rule, or a filesystem error.
+    pub(super) fn open(join: &Path) -> io::Result<Option<Self>> {
+        let (Some(parent_path), Some(name)) = (join.parent(), join.file_name()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the pending join folder has no name",
+            ));
+        };
+        let parent = open_dir(rustix::fs::CWD, parent_path.as_os_str(), false)?;
+        let dir = match open_dir(&parent, name, true) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let metadata = dir.metadata()?;
+        if metadata.uid() != nix::unistd::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the pending join folder is not a private folder",
+            ));
+        }
+        Ok(Some(Self {
+            parent,
+            name: name.to_owned(),
+            id: FileId::of(&metadata),
+            dir,
+        }))
+    }
+
+    /// What is at `name` in the pending join now, not following a link, or `None`.
+    ///
+    /// # Errors
+    /// A filesystem error.
+    fn at(&self, name: &str) -> io::Result<Option<(FileId, FileType)>> {
+        entry_at(&self.dir, OsStr::new(name))
+    }
+
+    /// The settle marker as a start-over finds it: [`MarkerProof::Proven`] with the file
+    /// when something that isn't a folder is there (a start-over removes it whoever wrote
+    /// it: the locked recovery already said this join starts over),
+    /// [`MarkerProof::Unproven`] for a folder, which is never removed, and
+    /// [`MarkerProof::Absent`] when there is none.
+    ///
+    /// # Errors
+    /// A filesystem error.
+    pub(super) fn marker_as_found(&self) -> io::Result<MarkerProof> {
+        Ok(match self.at(SETTLING)? {
+            None => MarkerProof::Absent,
+            Some((_, FileType::Directory)) => MarkerProof::Unproven,
+            Some((id, _)) => MarkerProof::Proven(id),
+        })
+    }
+
+    /// Remove the settle marker when `marker` proved it and it is still that file, and
+    /// say what is there afterwards: [`MarkerProof::Proven`] when it went,
+    /// [`MarkerProof::Unproven`] when something stays at its name (a marker that wasn't
+    /// proven, or one replaced since the proof), [`MarkerProof::Absent`] when nothing is there.
+    /// The removal is `unlinkat` without `AT_REMOVEDIR`, so a folder is never removed.
+    ///
+    /// # Errors
+    /// A filesystem error.
+    pub(super) fn remove_marker(&self, marker: MarkerProof) -> io::Result<MarkerProof> {
+        let found = self.at(SETTLING)?;
+        Ok(match (marker, found) {
+            (_, None) => MarkerProof::Absent,
+            (MarkerProof::Proven(proven), Some((id, kind)))
+                if id == proven && kind != FileType::Directory =>
+            {
+                rustix::fs::unlinkat(&self.dir, SETTLING, AtFlags::empty())?;
+                MarkerProof::Proven(proven)
+            }
+            (_, Some(_)) => MarkerProof::Unproven,
+        })
+    }
+
+    /// The identity folder in the pending join, or `None` when there is none; something
+    /// other than a folder at its name is never proven. `stored` says
+    /// whether it holds a key file the infraternal agent can read: the caller asks
+    /// `stored_installation`, which reads it by its path. The folder is looked up before and
+    /// after, and must be the same folder both times.
+    ///
+    /// # Errors
+    /// The folder changed while it was checked, or a filesystem error.
+    pub(super) fn identity(&self, stored: impl FnOnce() -> bool) -> io::Result<Option<Identity>> {
+        let Some((id, kind)) = self.at(IDENTITY_FOLDER)? else {
+            return Ok(None);
+        };
+        if kind != FileType::Directory {
+            // Not a folder, so no identity: it stays, and the clear names it.
+            return Ok(Some(Identity { id, proven: false }));
+        }
+        let identity = open_dir(&self.dir, OsStr::new(IDENTITY_FOLDER), true)?;
+        let mesh = entry_at(&identity, OsStr::new("mesh"))?
+            .is_some_and(|(_, kind)| kind == FileType::Directory);
+        let proven = mesh || stored();
+        same(&identity, id)?;
+        if self.at(IDENTITY_FOLDER)?.map(|(now, _)| now) != Some(id) {
+            return Err(changed());
+        }
+        Ok(Some(Identity { id, proven }))
+    }
+
+    /// Retire `identity` from the pending join: when it is proven ([`Self::identity`]),
+    /// remove each name the agent writes there ([`IDENTITY_ENTRIES`]), then the folder when
+    /// nothing else is in it. Anything else stays inside it. An unproven identity is left
+    /// whole.
+    ///
+    /// # Errors
+    /// The folder is not the one that was checked, or a filesystem error.
+    pub(super) fn retire_identity(&self, identity: Identity) -> io::Result<()> {
+        if !identity.proven {
+            return Ok(());
+        }
+        let folder = open_dir(&self.dir, OsStr::new(IDENTITY_FOLDER), true)?;
+        same(&folder, identity.id)?;
+        for name in names(&folder)? {
+            if !agent_entry(&name) {
+                continue;
+            }
+            match entry_at(&folder, &name)? {
+                None => {}
+                Some((_, FileType::Directory)) => remove_tree(&folder, &name)?,
+                Some(_) => rustix::fs::unlinkat(&folder, name.as_os_str(), AtFlags::empty())?,
+            }
+        }
+        folder.sync_all()?;
+        if names(&folder)?.is_empty() {
+            rustix::fs::unlinkat(&self.dir, IDENTITY_FOLDER, AtFlags::REMOVEDIR)?;
+        }
+        Ok(())
+    }
+
+    /// Finish a clear: make it durable, then say what the pending join still holds, and
+    /// remove the folder itself when that is nothing. Retired agent folders
+    /// ([`RETIRED_PREFIX`]) are never deleted; anything else stays as it is.
+    ///
+    /// # Errors
+    /// A filesystem error.
+    pub(super) fn close(self) -> io::Result<Cleared> {
+        self.dir.sync_all()?;
+        let mut left = Cleared::Removed;
+        for name in names(&self.dir)? {
+            let retired = name.as_bytes().starts_with(RETIRED_PREFIX.as_bytes())
+                && entry_at(&self.dir, &name)?.is_some_and(|(_, kind)| kind == FileType::Directory);
+            if !retired {
+                left = Cleared::KeptUnknown;
+            } else if left == Cleared::Removed {
+                left = Cleared::KeptRetired;
+            }
+        }
+        if left == Cleared::Removed {
+            if entry_at(&self.parent, &self.name)?.map(|(id, _)| id) != Some(self.id) {
+                return Err(changed());
+            }
+            rustix::fs::unlinkat(&self.parent, self.name.as_os_str(), AtFlags::REMOVEDIR)?;
+            self.parent.sync_all()?;
+        }
+        Ok(left)
+    }
+}
+
+/// Whether `name` in an identity folder is the agent's: one of [`IDENTITY_ENTRIES`], or a
+/// copy of one the agent was still writing when it stopped, which it names
+/// `<entry>.<token>.new` before it renames it into place.
+fn agent_entry(name: &OsStr) -> bool {
+    let name = name.as_bytes();
+    IDENTITY_ENTRIES.iter().any(|entry| {
+        let entry = entry.as_bytes();
+        name == entry
+            || name
+                .strip_prefix(entry)
+                .and_then(|rest| rest.strip_prefix(b"."))
+                .and_then(|rest| rest.strip_suffix(b".new"))
+                .is_some_and(|token| !token.is_empty() && !token.contains(&b'/'))
+    })
+}
+
+/// Open the folder `name` in `dir`, close-on-exec; with `no_link`, refuse a link at `name`.
+///
+/// # Errors
+/// `name` is not a folder, is a link when `no_link`, or a filesystem error.
+fn open_dir(dir: impl std::os::fd::AsFd, name: &OsStr, no_link: bool) -> io::Result<File> {
+    let mut flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    if no_link {
+        flags |= OFlags::NOFOLLOW;
+    }
+    Ok(File::from(rustix::fs::openat(
+        dir,
+        name,
+        flags,
+        Mode::empty(),
+    )?))
+}
+
+/// What is at `name` in `dir`, not following a link, or `None`.
+///
+/// # Errors
+/// A filesystem error.
+fn entry_at(dir: &File, name: &OsStr) -> io::Result<Option<(FileId, FileType)>> {
+    match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some((
+            FileId::of_stat(&stat),
+            FileType::from_raw_mode(stat.st_mode),
+        ))),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Refuse `folder` unless it is the folder `id`.
+///
+/// # Errors
+/// Another folder.
+fn same(folder: &File, id: FileId) -> io::Result<()> {
+    if FileId::of(&folder.metadata()?) == id {
+        Ok(())
+    } else {
+        Err(changed())
+    }
+}
+
+/// The error for an entry that was replaced after it was checked.
+fn changed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "the pending join folder changed while up was checking it. Nothing more was removed; report this before you run infraternal up again",
+    )
+}
+
+/// The names in the folder `dir`, without `.` and `..`. Each call reads the folder from its
+/// start, through its own open of it (`.`), so no read position is shared between calls.
+///
+/// # Errors
+/// A filesystem error.
+fn names(dir: &File) -> io::Result<Vec<OsString>> {
+    let mut names = Vec::new();
+    for entry in rustix::fs::Dir::new(open_dir(dir, OsStr::new("."), true)?)? {
+        let entry = entry?;
+        let name = OsStr::from_bytes(entry.file_name().to_bytes());
+        if name != "." && name != ".." {
+            names.push(name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+/// Remove the folder `name` in `dir` and everything in it, never following a link: it is
+/// opened without following one, emptied through its own handle (a link or a file in it is
+/// unlinked, a folder emptied the same way), then removed.
+///
+/// # Errors
+/// A filesystem error.
+fn remove_tree(dir: &File, name: &OsStr) -> io::Result<()> {
+    let folder = open_dir(dir, name, true)?;
+    for entry in names(&folder)? {
+        match entry_at(&folder, &entry)? {
+            None => {}
+            Some((_, FileType::Directory)) => remove_tree(&folder, &entry)?,
+            Some(_) => rustix::fs::unlinkat(&folder, entry.as_os_str(), AtFlags::empty())?,
+        }
+    }
+    rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR)?;
+    Ok(())
+}

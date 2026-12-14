@@ -15,8 +15,9 @@
 //! and `WireGuard` key. What it finds, and what it does:
 //!
 //! - **The install committed.** The crash came after the commit: the device is installed. The
-//!   marker goes once it is shown to be this install's ([`proven_settle_marker`]), then the
-//!   pending folder when nothing else is in it. Anything else there stays and is named, as
+//!   marker goes once it is shown to be this install's ([`proven_settle_marker`]), and only
+//!   while it is still the file that was proven, then the pending folder when nothing else
+//!   is in it. Anything else there stays and is named, as
 //!   `uninstall --system` does (`clear_pending_join`).
 //! - **The install is unfinished** (records, no commit). The settle is undone the way
 //!   [`Settle::undo`](super::Settle::undo) does it, without the accepted roster in memory:
@@ -132,8 +133,7 @@ pub(super) fn recover_with(
     if install == InstallState::Committed {
         // The marker goes only once it is shown to be this install's; anything else in the
         // pending join stays and is named, as `uninstall --system` does (#801 L1).
-        let marker = proven_settle_marker(join, agent)?;
-        let cleared = clear_pending_join(join, marker == MarkerProof::Proven)?;
+        let (marker, cleared) = clear_pending_join(join, proven_settle_marker(join, agent)?)?;
         for line in left_lines(join, marker, cleared) {
             eprintln!("infraternal up: {line}");
         }
@@ -190,8 +190,9 @@ pub(super) fn recover_with(
 pub(crate) enum MarkerProof {
     /// No marker.
     Absent,
-    /// A marker this install's settle wrote: uninstall removes it.
-    Proven,
+    /// A marker this install's settle wrote, the file the proof read: uninstall removes it
+    /// while it is still that file.
+    Proven(super::FileId),
     /// A marker up can't show is this install's: uninstall leaves it and names it.
     Unproven,
 }
@@ -219,20 +220,19 @@ pub(crate) fn proven_settle_marker(join: &Path, agent: &Path) -> io::Result<Mark
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(MarkerProof::Absent),
         Err(error) => return Err(error),
     }
-    let proven = || -> io::Result<bool> {
-        let contents = marker_contents(&marker)?;
-        if let Some(installation) = marker_installation(&contents) {
-            return Ok(
-                infraternal_agent::browser_peers::stored_installation(agent)? == Some(installation),
-            );
-        }
-        let recorded = marker_digest(&contents);
-        Ok(recorded.is_some() && recorded == identity_digest(agent)?)
+    let proven = || -> io::Result<Option<super::FileId>> {
+        let (contents, id) = marker_file(&marker)?;
+        let proven = if let Some(installation) = marker_installation(&contents) {
+            infraternal_agent::browser_peers::stored_installation(agent)? == Some(installation)
+        } else {
+            let recorded = marker_digest(&contents);
+            recorded.is_some() && recorded == identity_digest(agent)?
+        };
+        Ok(proven.then_some(id))
     };
-    Ok(if matches!(proven(), Ok(true)) {
-        MarkerProof::Proven
-    } else {
-        MarkerProof::Unproven
+    Ok(match proven() {
+        Ok(Some(id)) => MarkerProof::Proven(id),
+        Ok(None) | Err(_) => MarkerProof::Unproven,
     })
 }
 
@@ -259,6 +259,15 @@ fn read_marker(marker: &Path) -> io::Result<Option<[u8; 32]>> {
 /// # Errors
 /// The marker is not such a file, or a filesystem error.
 fn marker_contents(marker: &Path) -> io::Result<Vec<u8>> {
+    marker_file(marker).map(|(contents, _)| contents)
+}
+
+/// [`marker_contents`], and which file they were read from, so a removal after a proof
+/// removes that file and no other ([`clear_pending_join`]).
+///
+/// # Errors
+/// The marker is not such a file, or a filesystem error.
+pub(super) fn marker_file(marker: &Path) -> io::Result<(Vec<u8>, super::FileId)> {
     use std::io::Read as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     let file = std::fs::OpenOptions::new()
@@ -281,7 +290,7 @@ fn marker_contents(marker: &Path) -> io::Result<Vec<u8>> {
     }
     let mut bytes = Vec::new();
     file.take(49).read_to_end(&mut bytes)?;
-    Ok(bytes)
+    Ok((bytes, super::FileId::of(&metadata)))
 }
 
 /// The length of a marker this build writes: the settle digest, then the installation ID.

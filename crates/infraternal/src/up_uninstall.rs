@@ -268,12 +268,9 @@ pub(super) fn remove_at(
     // retry after a crash past this point finds the proven marker gone and has nothing to
     // prove again; one before it finds the folder the proof reads as it was. Only what is
     // proven to be this install's goes (`clear_pending_join`).
-    let cleared = match join_lock {
-        Some(_) => crate::up_link_helper::clear_pending_join(
-            &join,
-            marker == crate::up_link_helper::MarkerProof::Proven,
-        )?,
-        None => crate::up_link_helper::Cleared::Nothing,
+    let (marker, cleared) = match join_lock {
+        Some(_) => crate::up_link_helper::clear_pending_join(&join, marker)?,
+        None => (marker, crate::up_link_helper::Cleared::Nothing),
     };
     if keep {
         // A helper that owns the lock makes the open above fail without

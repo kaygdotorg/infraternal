@@ -607,9 +607,18 @@ async fn a_committed_install_only_loses_its_leftover_marker() {
 }
 
 /// A file `up` didn't make in the pending join survives every way the folder is cleared
-/// (#801 L1): a finished settle, recovery beside a committed install, `uninstall --system`,
-/// and the next join's `--start-over`. Each removes only what it shows is its own (the
-/// marker, the join's own identity) and keeps the folder, named, for the rest.
+/// (#801 L1), one after the other on the same folder: a finished settle, recovery beside a
+/// committed install, `uninstall --system`'s clear, and the next join's `--start-over`. Each
+/// removes only what it shows is its own (the marker it proved, the join's own identity) and
+/// keeps the folder, named, for the rest. Along the way:
+/// - a marker replaced after its proof, by a folder of files or by another file, stays, and
+///   so does what the folder holds: the removal is of the file that was proven, as a file;
+/// - a start-over finding a folder at the marker's name leaves it;
+/// - a finish keeps a marker its settle didn't write;
+/// - files at the identity folder's name that aren't an identity (no key the agent can read,
+///   no mesh) stay whole through a start-over, a file named like the key included, and once the next offer made its key there, the start-over after
+///   it removes the key, the mesh folder and a copy the agent was still writing, and keeps
+///   those files.
 #[cfg(feature = "plugin-mesh")]
 #[tokio::test]
 async fn files_up_did_not_make_survive_every_clear_of_the_pending_join() {
@@ -620,11 +629,22 @@ async fn files_up_did_not_make_survive_every_clear_of_the_pending_join() {
     let kept = |join: &Path| {
         assert_eq!(std::fs::read(join.join("notes")).unwrap(), b"mine");
     };
+    let proven = |marker: MarkerProof| matches!(marker, MarkerProof::Proven(_));
 
     settle.apply(&agent).unwrap();
-    assert_eq!(settle.finish().unwrap(), Cleared::KeptUnknown);
+    let (marker, cleared) = settle.finish().unwrap();
+    assert!(proven(marker), "{marker:?}");
+    assert_eq!(cleared, Cleared::KeptUnknown);
     assert!(!marked(&join));
     kept(&join);
+    // A finish keeps a marker that isn't the one its settle wrote.
+    write_marker(&join, &[7; 32]);
+    assert_eq!(
+        settle.finish().unwrap(),
+        (MarkerProof::Unproven, Cleared::KeptUnknown)
+    );
+    assert_eq!(std::fs::read(join.join(SETTLING)).unwrap(), [7; 32]);
+    std::fs::remove_file(join.join(SETTLING)).unwrap();
 
     // Power lost after the commit, before the marker went.
     settle.mark().unwrap();
@@ -638,18 +658,60 @@ async fn files_up_did_not_make_survive_every_clear_of_the_pending_join() {
     // `uninstall --system`, with a marker left again.
     settle.mark().unwrap();
     let marker = proven_settle_marker(&join, &agent).unwrap();
-    assert_eq!(marker, MarkerProof::Proven);
-    let cleared = clear_pending_join(&join, true).unwrap();
-    assert_eq!(cleared, Cleared::KeptUnknown);
+    assert!(proven(marker), "{marker:?}");
+    assert_eq!(
+        clear_pending_join(&join, marker).unwrap(),
+        (marker, Cleared::KeptUnknown)
+    );
     assert!(!marked(&join));
     kept(&join);
     assert_eq!(
-        left_lines(&join, marker, cleared),
+        left_lines(&join, marker, Cleared::KeptUnknown),
         vec![format!(
             "Left {} because it holds files this install didn't make.",
             join.display()
         )]
     );
+
+    // A proven marker replaced by a folder of files before the clear: the folder stays whole.
+    settle.mark().unwrap();
+    let marker = proven_settle_marker(&join, &agent).unwrap();
+    assert!(proven(marker), "{marker:?}");
+    std::fs::remove_file(join.join(SETTLING)).unwrap();
+    std::fs::create_dir(join.join(SETTLING)).unwrap();
+    std::fs::write(join.join(SETTLING).join("notes"), b"mine").unwrap();
+    let (after, cleared) = clear_pending_join(&join, marker).unwrap();
+    assert_eq!(
+        (after, cleared),
+        (MarkerProof::Unproven, Cleared::KeptUnknown)
+    );
+    kept(&join.join(SETTLING));
+    assert_eq!(
+        left_lines(&join, after, cleared)[0],
+        format!(
+            "Left {} because up can't tell it is this install's join marker.",
+            join.join(SETTLING).display()
+        )
+    );
+    // `--start-over` leaves a folder at the marker's name too.
+    start_over(&join).unwrap();
+    kept(&join.join(SETTLING));
+    kept(&join);
+    std::fs::remove_dir_all(join.join(SETTLING)).unwrap();
+
+    // A proven marker replaced by another file with the same bytes: that file stays. The
+    // replacement is made before the marker goes, so it can't reuse the marker's inode.
+    settle.mark().unwrap();
+    let marker = proven_settle_marker(&join, &agent).unwrap();
+    let bytes = std::fs::read(join.join(SETTLING)).unwrap();
+    std::fs::write(join.join("replacement"), &bytes).unwrap();
+    std::fs::rename(join.join("replacement"), join.join(SETTLING)).unwrap();
+    assert_eq!(
+        clear_pending_join(&join, marker).unwrap(),
+        (MarkerProof::Unproven, Cleared::KeptUnknown)
+    );
+    assert_eq!(std::fs::read(join.join(SETTLING)).unwrap(), bytes);
+    std::fs::remove_file(join.join(SETTLING)).unwrap();
 
     // A marker recovery can't prove is this install's stays beside the committed install.
     write_marker(&join, &[7; 32]);
@@ -660,19 +722,67 @@ async fn files_up_did_not_make_survive_every_clear_of_the_pending_join() {
     assert!(marked(&join), "recovery removed a marker it can't prove");
     kept(&join);
 
-    // The next join: its start-over retires only the join's own identity and that marker.
-
+    // Files at the identity folder's name that aren't an identity: a start-over keeps them
+    // whole, and the next offer makes its key beside them.
+    let identity = join.join(IDENTITY_FOLDER);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&identity)
+        .unwrap();
+    std::fs::write(identity.join("notes"), b"mine").unwrap();
+    // Not even a file named like the agent's key makes it one: the agent can't read it.
+    std::fs::write(identity.join("key"), b"mine").unwrap();
+    start_over(&join).unwrap();
+    kept(&identity);
+    assert_eq!(std::fs::read(identity.join("key")).unwrap(), b"mine");
+    std::fs::remove_file(identity.join("key")).unwrap();
+    write_marker(&join, &[7; 32]);
     let holder = fresh_holder(&join, "build-01".to_owned(), true).unwrap();
     kept(&join);
+    kept(&identity);
     assert!(!marked(&join));
     assert_eq!(
         infraternal_agent::browser_peers::stored_installation(&join).unwrap(),
         Some(uuid::Uuid::from_bytes(holder.offer().installation_id.0))
     );
+    assert!(identity.join("mesh").is_dir());
     drop(holder);
+
+    // The next join's start-over retires that identity (a copy of the agent's it was still
+    // writing included), and keeps the files beside it.
+    std::fs::write(identity.join("roster-anchor.1234.new"), b"half").unwrap();
+    std::fs::write(identity.join("notes.1234.new"), b"mine").unwrap();
     start_over(&join).unwrap();
     kept(&join);
-    assert!(std::fs::symlink_metadata(join.join(IDENTITY_FOLDER)).is_err());
+    kept(&identity);
+    let mut left: Vec<_> = std::fs::read_dir(&identity)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        vec![
+            std::ffi::OsString::from("notes"),
+            std::ffi::OsString::from("notes.1234.new")
+        ]
+    );
+    assert_eq!(
+        infraternal_agent::browser_peers::stored_installation(&join).unwrap(),
+        None
+    );
+
+    // With nothing else there, the identity folder and the pending join go too. A mesh
+    // folder alone shows it is an identity: a run can stop after it made the mesh key and
+    // before the identity key.
+    std::fs::remove_file(identity.join("notes")).unwrap();
+    std::fs::remove_file(identity.join("notes.1234.new")).unwrap();
+    let holder = fresh_holder(&join, "build-01".to_owned(), false).unwrap();
+    drop(holder);
+    std::fs::remove_file(identity.join("key")).unwrap();
+    std::fs::remove_file(&notes).unwrap();
+    start_over(&join).unwrap();
+    assert!(std::fs::symlink_metadata(&join).is_err());
 }
 
 /// An undo that failed before it moved anything (#901), so the installer's

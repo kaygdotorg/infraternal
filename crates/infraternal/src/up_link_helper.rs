@@ -661,15 +661,22 @@ impl Settle {
     }
 
     /// After the installer committed: remove the marker this settle wrote, so nothing is left
-    /// to recover, then the pending join folder when nothing else is in it. Anything this run
-    /// didn't make stays where it is ([`clear_owned`]); the caller names it
-    /// ([`left_lines`]).
+    /// to recover, then the pending join folder when nothing else is in it. The marker is
+    /// this settle's when it holds exactly what [`Self::mark`] wrote, and it goes only while
+    /// it is still that file ([`clear_pending_join`]). Anything this run didn't make stays
+    /// where it is; the caller names it ([`left_lines`]).
     ///
     /// # Errors
     /// A filesystem error; the next `up` then finds the marker beside a committed install and
     /// removes it once it proves it is this install's ([`recover`]).
-    pub(super) fn finish(&self) -> io::Result<Cleared> {
-        clear_owned(&self.join.data, &[SETTLING])
+    pub(super) fn finish(&self) -> io::Result<(MarkerProof, Cleared)> {
+        let written = [self.offer.as_slice(), self.join.installation.as_bytes()].concat();
+        let marker = match recover_settle::marker_file(&self.join.data.join(SETTLING)) {
+            Ok((contents, id)) if contents == written => MarkerProof::Proven(id),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => MarkerProof::Absent,
+            Ok(_) | Err(_) => MarkerProof::Unproven,
+        };
+        clear_pending_join(&self.join.data, marker)
     }
 
     /// After a failed activation, before the installer's rollback removes the agent's folder:
@@ -808,8 +815,8 @@ pub(super) fn activate_settled<I>(
         // The install committed. A marker left by a failure here is removed by the next
         // `up` (`recover`, the committed case), so the join still counts as done.
         match settle.finish() {
-            Ok(cleared) => {
-                for line in left_lines(&settle.join.data, MarkerProof::Proven, cleared) {
+            Ok((marker, cleared)) => {
+                for line in left_lines(&settle.join.data, marker, cleared) {
                     eprintln!("infraternal up: {line}");
                 }
             }
@@ -848,30 +855,47 @@ pub(super) fn activate_settled<I>(
 }
 
 /// `up --start-over`: retire the pending join `join` and remove it, so the next offer has a
-/// new installation ID and new keys. The mesh folder goes through the mesh crate's full
-/// retirement (a link the failed start made, its key and journal included;
-/// `Node::start_over`), then the join's own identity folder and settle marker are removed,
-/// and the folder that [`open_join_folder`] made goes when nothing else is in it. Anything
-/// else there stays and is named ([`clear_owned`], [`left_lines`]). Nothing is there to
-/// retire on a device that never started a join.
+/// new installation ID and new keys. Everything goes through the folder held open
+/// ([`join_dir::JoinDir`]), so each removal is of the entry that was checked:
+///
+/// - the join's identity folder is retired only when it is shown to be one infraternal made
+///   (a key file the agent can read, or a mesh folder). Its mesh folder goes through the mesh
+///   crate's full retirement first (a link the failed start made, its key and journal
+///   included; `Node::start_over`), then each name the agent writes there is removed;
+///   anything else stays inside it, and so does the folder. An identity folder that isn't
+///   shown to be one is left whole;
+/// - the settle marker is removed as a file, never as a folder: a folder at its name stays;
+/// - the folder that [`open_join_folder`] made goes when nothing else is in it.
+///
+/// Whatever stays is named ([`left_lines`]). Nothing is there to retire on a device that
+/// never started a join.
 ///
 /// # Errors
-/// The pending join breaks a rule [`open_join_folder`] checks, a link of unproven ownership,
-/// or a filesystem error.
+/// The pending join breaks a rule [`open_join_folder`] checks, it changed while it was
+/// checked, a link of unproven ownership, or a filesystem error.
 pub(super) fn start_over(join: &Path) -> io::Result<()> {
-    if std::fs::symlink_metadata(join).is_err() {
+    let Some(dir) = join_dir::JoinDir::open(join)? else {
         return Ok(());
-    }
-    open_join_folder(join)?;
+    };
+    let identity = dir.identity(|| {
+        matches!(
+            infraternal_agent::browser_peers::stored_installation(join),
+            Ok(Some(_))
+        )
+    })?;
     #[cfg(feature = "plugin-mesh")]
-    {
+    if identity.is_some_and(|identity| identity.proven) {
         let mesh = join.join(IDENTITY_FOLDER).join(MESH_FOLDER);
         if std::fs::symlink_metadata(&mesh).is_ok() {
             infraternal_plugin_mesh::node::Node::start_over(&mesh)?;
         }
     }
-    let cleared = clear_owned(join, &[IDENTITY_FOLDER, SETTLING])?;
-    for line in left_lines(join, MarkerProof::Proven, cleared) {
+    let marker = dir.remove_marker(dir.marker_as_found()?)?;
+    if let Some(identity) = identity {
+        dir.retire_identity(identity)?;
+    }
+    let cleared = dir.close()?;
+    for line in left_lines(join, marker, cleared) {
         eprintln!("infraternal up: {line}");
     }
     Ok(())
@@ -881,69 +905,35 @@ pub(super) fn start_over(join: &Path) -> io::Result<()> {
 /// from the pending join `join`, so the fresh `up` that follows starts a new join with no
 /// settle to recover (#801 L1). A marker can be left there when an install committed and its
 /// [`Settle::finish`] did not run; without this, the next `up` would read it as a join whose
-/// keys are gone.
+/// keys are gone. [`Settle::finish`] and the committed case of [`recover`] clear the same way.
 ///
-/// Only the [`SETTLING`] marker is removed, and only when `marker_proven`
-/// ([`proven_settle_marker`], asked before the uninstall removed anything). Everything else
-/// is left as it is: retired agent folders ([`RETIRED_PREFIX`]), which are never deleted, and
-/// anything this install can't be shown to have made (an identity of another join, a folder
-/// of someone else's). The folder itself goes only when nothing is left in it. Nothing is
-/// done when there is no pending join.
+/// This is the one way the pending join is cleared after a settle: only the [`SETTLING`]
+/// marker is removed, only when `marker` proved it ([`proven_settle_marker`], asked before
+/// the uninstall removed anything), and only while it is still the file the proof read, as a
+/// file, through the folder held open ([`join_dir::JoinDir`]). Everything else is left as it
+/// is: retired agent folders ([`RETIRED_PREFIX`]), which are never deleted, and anything this
+/// install can't be shown to have made (an identity of another join, a folder of someone
+/// else's). The folder itself goes only when nothing is left in it. Nothing is done when
+/// there is no pending join.
+///
+/// The result says what is at the marker's name afterwards ([`MarkerProof::Unproven`] when
+/// something stays there, a marker replaced since the proof included) and what the folder
+/// still holds, for [`left_lines`].
 ///
 /// The caller holds the pending join's lock ([`lock_join`]).
 ///
 /// # Errors
-/// The folder is not a private folder of this account's, or a filesystem error.
-pub(crate) fn clear_pending_join(join: &Path, marker_proven: bool) -> io::Result<Cleared> {
-    if std::fs::symlink_metadata(join).is_err() {
-        return Ok(Cleared::Nothing);
-    }
-    open_join_folder(join)?;
-    let owned: &[&str] = if marker_proven { &[SETTLING] } else { &[] };
-    clear_owned(join, owned)
-}
-
-/// Remove from the pending join `join` the entries named in `owned`, which the caller has
-/// shown are its own, then the folder itself when nothing else is in it, and make that
-/// durable. This is the one way the pending join is cleared (#801 L1): every other entry
-/// stays as it is, whoever made it. Retired agent folders ([`RETIRED_PREFIX`]) are never
-/// deleted, and anything else may be a person's own file or another join's identity, which
-/// `up` can't show is its to remove. What stays is in the result, for [`left_lines`].
-///
-/// # Errors
-/// A filesystem error.
-fn clear_owned(join: &Path, owned: &[&str]) -> io::Result<Cleared> {
-    for name in owned {
-        let path = join.join(name);
-        match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(&path)?,
-            Ok(_) => std::fs::remove_file(&path)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    std::fs::File::open(join)?.sync_all()?;
-    let mut left = Cleared::Removed;
-    for entry in std::fs::read_dir(join)? {
-        let entry = entry?;
-        let retired = entry
-            .file_name()
-            .as_encoded_bytes()
-            .starts_with(RETIRED_PREFIX.as_bytes())
-            && entry.file_type()?.is_dir();
-        if !retired {
-            left = Cleared::KeptUnknown;
-        } else if left == Cleared::Removed {
-            left = Cleared::KeptRetired;
-        }
-    }
-    if left == Cleared::Removed {
-        std::fs::remove_dir(join)?;
-        if let Some(parent) = join.parent() {
-            std::fs::File::open(parent)?.sync_all()?;
-        }
-    }
-    Ok(left)
+/// The folder is not a private folder of this account's, it changed while it was checked, or
+/// a filesystem error.
+pub(crate) fn clear_pending_join(
+    join: &Path,
+    marker: MarkerProof,
+) -> io::Result<(MarkerProof, Cleared)> {
+    let Some(dir) = join_dir::JoinDir::open(join)? else {
+        return Ok((MarkerProof::Absent, Cleared::Nothing));
+    };
+    let marker = dir.remove_marker(marker)?;
+    Ok((marker, dir.close()?))
 }
 
 /// The calm lines that name what a clear of the pending join `join` left behind: its settle
@@ -973,7 +963,7 @@ pub(crate) fn left_lines(join: &Path, marker: MarkerProof, cleared: Cleared) -> 
     lines
 }
 
-/// What [`clear_pending_join`] and [`clear_owned`] left.
+/// What a clear of the pending join left ([`clear_pending_join`], [`start_over`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cleared {
     /// There was no pending join.
@@ -1359,10 +1349,15 @@ where
     }
 }
 
+/// The pending join folder held open while it is cleared, so each removal is of what was
+/// checked.
+#[path = "up_link_join_dir.rs"]
+mod join_dir;
 /// The pipe protocol and the pending join folder against a real roster and scratch folders.
 /// What the next `up` does with a settle a crash or a failed undo left behind.
 #[path = "up_link_recover.rs"]
 mod recover_settle;
+pub(crate) use join_dir::FileId;
 pub(super) use recover_settle::{InstallState, Recovered, foreign_agent_folder, recover};
 pub(crate) use recover_settle::{MarkerProof, proven_settle_marker};
 
