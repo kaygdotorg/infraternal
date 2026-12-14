@@ -204,7 +204,8 @@ impl State {
             }
             Self::Unhealthy => "This computer was added as a device, but its service isn't running. Run sudo systemctl status infraternal-agent.service.".to_owned(),
             Self::OtherServer => format!(
-                "This computer is already a device of another server, so it wasn't added here. Run sudo infraternal uninstall --system, then sudo infraternal up {address}."
+                "This computer is already a device of another server, so it wasn't added here. {}",
+                other_server_steps(origin)
             ),
             // The commands above are `up`'s own (D545); "the same infraternal up command" in
             // their first line is the one named here.
@@ -226,6 +227,35 @@ impl State {
             Self::Skipped(skip) => skip.text(origin),
         }
     }
+}
+
+/// The way out for [`State::OtherServer`]: `up`'s own trusted-copy commands, which get a
+/// fresh copy where no other account can change it, uninstall the other server's install with
+/// that copy, then join this server with it (`installed_start_over_steps`). The uninstall
+/// removes `/usr/local/bin/infraternal`, so no later step may name `infraternal` on the
+/// search path; every one runs the checked copy by its path (#901).
+///
+/// Where the origin can't be one shell word ([`command_word`]), the list stops after the
+/// uninstall with `up`'s line that prints the copy's path, and the text says to run it with
+/// this server's address. Where the installer gives no fresh copy, it is `up`'s uninstall
+/// with the device's own program, then Add device in the app.
+fn other_server_steps(origin: Option<&str>) -> String {
+    if super::fresh_copy_commands().is_none() {
+        return super::UNINSTALL_THEN_ADD_DEVICE.to_owned();
+    }
+    if let Some(word) = origin.and_then(super::command_address) {
+        return format!(
+            "To add it here as a new device instead: {}",
+            super::installed_start_over_steps(&word)
+        );
+    }
+    let mut commands = Vec::from(super::TRUSTED_COPY_COMMANDS.map(str::to_owned));
+    commands.push(r#"sudo "$copy" uninstall --system"#.to_owned());
+    commands.push(super::TRUSTED_COPY_RUN.to_owned());
+    format!(
+        "To add it here as a new device instead, run these commands. They make a new folder only you can open, get a fresh copy there, which the installer checks, check that no other account can change either, then uninstall this install with that copy. They stop at the first one that fails, and the last one prints the copy's path: run that path's up with this server's address.\n{}",
+        super::chained(&commands)
+    )
 }
 
 /// The server's address as the commands here print it: `up`'s own word for it

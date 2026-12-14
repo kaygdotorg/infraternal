@@ -816,6 +816,45 @@ fn copy_says_device_and_names_the_next_command() {
     }
 }
 
+/// A device of another server is moved here only by `up`'s trusted-copy commands: the
+/// uninstall removes `/usr/local/bin/infraternal`, so no step after it looks `infraternal` up
+/// on the search path, and both the uninstall and the join run the checked copy by its path.
+/// An origin that can't be one shell word ends the list with the line that prints the copy's
+/// path; a device the installer gives no copy for gets `up`'s uninstall then Add device
+/// (#901).
+#[test]
+fn another_servers_device_moves_here_only_through_a_checked_copy() {
+    let text = State::OtherServer.text(Some(ORIGIN), "box");
+    assert!(
+        text.contains(r#"sudo "$copy" uninstall --system"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(r#"sudo "$copy" up {ORIGIN}"#)),
+        "{text}"
+    );
+    assert!(!text.contains("sudo infraternal"), "{text}");
+    assert!(!text.contains("Devices"), "{text}");
+    let unusable = State::OtherServer.text(Some("https://a$(id).example"), "box");
+    assert!(
+        unusable.contains(r#"sudo "$copy" uninstall --system"#),
+        "{unusable}"
+    );
+    assert!(
+        unusable.contains(super::super::TRUSTED_COPY_RUN),
+        "{unusable}"
+    );
+    assert!(!unusable.contains("sudo infraternal"), "{unusable}");
+    assert!(!unusable.contains("$(id)"), "{unusable}");
+    super::super::TEST_ARCH.set(Some("aarch64"));
+    let elsewhere = State::OtherServer.text(Some(ORIGIN), "box");
+    super::super::TEST_ARCH.set(None);
+    assert!(
+        elsewhere.ends_with(super::super::UNINSTALL_THEN_ADD_DEVICE),
+        "{elsewhere}"
+    );
+}
+
 /// An origin valid in a URL but holding shell syntax never reaches a printed command: every
 /// line names `<address>` instead, as `up` does for an address that can't be one shell word,
 /// and an IPv6 origin is quoted as `up` quotes it (#901).
@@ -848,7 +887,7 @@ fn a_host_with_shell_characters_is_never_printed_in_a_command() {
         .map(|state| state.text(Some(origin.as_str()), "box"))
         .chain(skips.iter().map(|skip| skip.text(Some(origin.as_str()))));
     for line in lines {
-        assert!(!line.contains("$("), "{line}");
+        assert!(!line.contains("a$(id)"), "{line}");
     }
     for line in [
         State::Pending.text(Some(origin.as_str()), "box"),
