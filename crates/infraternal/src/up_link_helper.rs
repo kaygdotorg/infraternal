@@ -1725,7 +1725,6 @@ pub(crate) mod mac_install;
 /// What the next `up` does with a settle a crash or a failed undo left behind.
 #[path = "up_link_recover.rs"]
 mod recover_settle;
-#[cfg(any(target_os = "linux", all(feature = "plugin-mesh", target_os = "macos")))]
 pub(crate) use recover_settle::MarkerProof;
 #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
 pub(crate) use recover_settle::proven_mac_settle_marker;

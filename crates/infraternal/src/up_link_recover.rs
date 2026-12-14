@@ -197,8 +197,8 @@ pub(super) fn recover_with(
 }
 
 /// What `uninstall --system` found of a [`SETTLING`] marker in the pending join
-/// ([`proven_settle_marker`], on a Mac `proven_mac_settle_marker`).
-#[cfg(any(target_os = "linux", all(feature = "plugin-mesh", target_os = "macos")))]
+/// (`proven_settle_marker`, on a Mac `proven_mac_settle_marker`), and what a clear of the
+/// pending join left at the marker's name ([`clear_pending_join`](super::clear_pending_join)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MarkerProof {
     /// No marker.
