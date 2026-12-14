@@ -457,16 +457,30 @@ pub(crate) enum Ended {
     Other(String),
 }
 
+/// What setup says for a result of `up` that contradicts itself ([`read_end`]).
+const CONTRADICTORY_END: &str =
+    "infraternal up gave a result that contradicts itself, so setup can't tell how it ended.";
+
 /// Read how a child `up --json` ended. `stdout` is its whole standard output, which holds
 /// only its JSON result.
+///
+/// Both halves of the envelope are read before either is believed: a join is a success exit
+/// with `ok: true` and no `data.link` end, and a link end is a failure that doesn't say
+/// `ok: true`. A result that claims both, or a success exit without `ok: true`, is
+/// [`Ended::Other`], as is any code this doesn't know: unknown stays unknown, and is never
+/// read as a join (#901).
 pub(crate) fn read_end(success: bool, stdout: &[u8]) -> Ended {
     let result: Option<Value> = serde_json::from_slice(stdout).ok();
-    if success && result.as_ref().and_then(|value| value["ok"].as_bool()) == Some(true) {
-        return Ended::Joined;
-    }
+    let ok = result.as_ref().and_then(|value| value["ok"].as_bool());
     let link = result
         .as_ref()
         .and_then(|value| value["data"]["link"].as_str());
+    if link.is_some() && (success || ok == Some(true)) {
+        return Ended::Other(CONTRADICTORY_END.to_owned());
+    }
+    if success && ok == Some(true) {
+        return Ended::Joined;
+    }
     let ends = [
         LinkEndKind::Expired,
         LinkEndKind::CommitUnknown,
@@ -545,9 +559,15 @@ pub(crate) fn drive(
             // the facts may only say "run up" (a kept marker), so the state is foreign, whose
             // line says to run them first, then `up` with that flag.
             Ok(Ended::ForeignAgent) => return State::ForeignSettle,
+            // An end this doesn't know is never a join, whatever the disk shows: the disk
+            // may hold an earlier install, and only `up`'s own result says it finished now.
+            // Every other settled state still reads from the disk (#901).
             Ok(Ended::Other(message)) => {
                 person.say(&message);
-                return settle(&facts()).unwrap_or(State::Pending);
+                return match settle(&facts()) {
+                    Some(State::Joined) | None => State::Pending,
+                    Some(state) => state,
+                };
             }
             Err(_) => {
                 person.say("infraternal up could not be started.");

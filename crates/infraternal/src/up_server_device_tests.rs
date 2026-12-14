@@ -376,6 +376,88 @@ fn a_child_up_result_is_read_by_its_codes() {
     assert!(matches!(read_end(true, b"not json"), Ended::Other(_)));
 }
 
+/// A result that contradicts itself is never a join nor a link end: `ok: true` beside a
+/// `data.link` end, a success exit beside one, a success exit with `ok: false` or no `ok`,
+/// and a failure exit that says `ok: true`. Each is an unknown end (#901).
+#[test]
+fn a_contradictory_up_result_is_an_unknown_end() {
+    let contradictory = super::CONTRADICTORY_END.to_owned();
+    let both: [(bool, &[u8]); 3] = [
+        (true, br#"{"ok":true,"data":{"link":"start_over"}}"#),
+        (false, br#"{"ok":true,"data":{"link":"expired"}}"#),
+        (
+            true,
+            br#"{"ok":false,"message":"m","data":{"link":"expired"}}"#,
+        ),
+    ];
+    for (success, result) in both {
+        assert_eq!(
+            read_end(success, result),
+            Ended::Other(contradictory.clone())
+        );
+    }
+    let halves: [(bool, &[u8]); 3] = [
+        (true, br#"{"ok":false,"message":"m","data":{}}"#),
+        (true, br#"{"message":"m","data":{}}"#),
+        (false, br#"{"ok":true,"message":"m","data":{}}"#),
+    ];
+    for (success, result) in halves {
+        assert_eq!(read_end(success, result), Ended::Other("m".to_owned()));
+    }
+    // An unknown link code stays unknown, with `up`'s own message.
+    assert_eq!(
+        read_end(
+            false,
+            br#"{"ok":false,"message":"m","data":{"link":"a_code_from_later"}}"#
+        ),
+        Ended::Other("m".to_owned())
+    );
+}
+
+/// An unknown end never reads as joined from the disk, even when the disk shows a joined,
+/// healthy install: only `up`'s own result says the join finished now. A state the disk
+/// settles otherwise is still reported (#901).
+#[test]
+fn an_unknown_end_is_never_joined_from_the_disk() {
+    let joined = Facts {
+        settling: false,
+        journal: true,
+        committed: true,
+        installed: true,
+        enrolled: true,
+        elsewhere: false,
+        foreign: false,
+        packaged: false,
+        active: true,
+    };
+    assert_eq!(classify(joined), Some(State::Joined));
+    let mut person = Script {
+        enters: 1,
+        shown: Vec::new(),
+    };
+    let state = drive(
+        &mut person,
+        || Ok(Ended::Other("m".to_owned())),
+        || Ok(joined),
+    );
+    assert_eq!(state, State::Pending);
+    let mut person = Script {
+        enters: 1,
+        shown: Vec::new(),
+    };
+    let state = drive(
+        &mut person,
+        || Ok(Ended::Other("m".to_owned())),
+        || {
+            Ok(Facts {
+                active: false,
+                ..joined
+            })
+        },
+    );
+    assert_eq!(state, State::Unhealthy);
+}
+
 /// A person who presses Enter a given number of times, and what they were shown.
 struct Script {
     enters: usize,
