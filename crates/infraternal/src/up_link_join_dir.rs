@@ -96,14 +96,11 @@ pub(super) struct JoinDir {
 }
 
 /// What [`JoinDir::unlink_file`] did with a name.
-#[cfg(any(target_os = "linux", all(feature = "plugin-mesh", target_os = "macos")))]
-#[cfg_attr(
-    not(all(feature = "plugin-mesh", target_os = "macos")),
-    allow(
-        dead_code,
-        reason = "the Mac pending-join clear removes its install journal with it (#876); on Linux only the tests call it yet"
-    )
-)]
+///
+/// [`JoinDir::open_file`], [`JoinDir::unlink_file`] and this are built on macOS, where the
+/// install journal and the settle marker leave the pending join through them, and in tests;
+/// a Linux build has no caller, so they are not in it.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Unlinked {
     /// The file that was checked was there and is gone.
@@ -227,14 +224,7 @@ impl JoinDir {
     ///
     /// # Errors
     /// Something other than a regular file is at the name, or a filesystem error.
-    #[cfg(any(target_os = "linux", all(feature = "plugin-mesh", target_os = "macos")))]
-    #[cfg_attr(
-        not(all(feature = "plugin-mesh", target_os = "macos")),
-        allow(
-            dead_code,
-            reason = "the Mac pending-join clear removes its install journal with it (#876); on Linux only the tests call it yet"
-        )
-    )]
+    #[cfg(any(target_os = "macos", test))]
     pub(super) fn open_file(&self, name: &str) -> io::Result<Option<(File, FileId)>> {
         let file = match rustix::fs::openat(
             &self.dir,
@@ -262,14 +252,7 @@ impl JoinDir {
     ///
     /// # Errors
     /// A filesystem error.
-    #[cfg(any(target_os = "linux", all(feature = "plugin-mesh", target_os = "macos")))]
-    #[cfg_attr(
-        not(all(feature = "plugin-mesh", target_os = "macos")),
-        allow(
-            dead_code,
-            reason = "the Mac pending-join clear removes its install journal with it (#876); on Linux only the tests call it yet"
-        )
-    )]
+    #[cfg(any(target_os = "macos", test))]
     pub(super) fn unlink_file(&self, name: &str, id: FileId) -> io::Result<Unlinked> {
         Ok(match self.at(name)? {
             None => Unlinked::Absent,
