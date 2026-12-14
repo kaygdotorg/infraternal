@@ -724,38 +724,45 @@ enum EntryKind {
 /// Whether one entry of `/var/lib/infraternal` may sit beside the agent's install.
 ///
 /// The list is exactly what a system server and a pending join leave there
-/// (docs/operations/deploy.md "Folders and modes", docs/design/server-own-device.md §4.2):
-/// - `server/`: the server's data, a directory owned by root or the server account, with no
-///   group or other bits;
-/// - `releases/`: root's release folder, a root directory nobody else may write;
-/// - `tls/`: root's copies of the HTTPS files, a root directory in the server's group that the
-///   group may read and enter, nobody else;
-/// - `host-firewall-server.json`: the server's firewall policy, a private root file;
-/// - `join/`: a pending join link's key (`up_link_helper.rs`), a private root directory. The
+/// (docs/operations/deploy.md "Folders and modes", docs/design/server-own-device.md §4.2),
+/// each with its one mode, compared exactly (the permission and special bits, not the kind):
+/// - `server/`: the server's data, a directory owned by root or the server account, 0700;
+/// - `releases/`: root's release folder, a root directory, 0755;
+/// - `tls/`: root's copies of the HTTPS files, a root directory in the server's group, 0750;
+/// - `host-firewall-server.json`: the server's firewall policy, a root file, 0600;
+/// - `join/`: a pending join link's key (`up_link_helper.rs`), a root directory, 0700. The
 ///   installer moves its identity in; it never fixes one.
 ///
-/// Anything else, and any other owner, group or mode, refuses the install.
+/// `same_device` says the entry is on the base's own filesystem. An entry mounted from
+/// another one is refused whatever its name: what the base holds is then decided by another
+/// filesystem's owner and modes, which this check never sees (#901).
+///
+/// Anything else, and any other owner, group or mode, refuses the install. Exact modes
+/// rather than "no write for others": a mode the server's install never makes (`server/`
+/// 0500, `releases/` 0700) means something else made or changed the entry.
 fn base_entry_allowed(
     name: &[u8],
     kind: EntryKind,
     uid: u32,
     gid: u32,
     mode: u32,
+    same_device: bool,
     owners: BaseOwners,
 ) -> bool {
-    // No group or other permission bits: the low six mode bits are all clear.
-    let private = mode.trailing_zeros() >= 6;
+    if !same_device {
+        return false;
+    }
+    let mode = mode & 0o7777;
     let root = uid == owners.root;
     match (name, kind) {
         (b"server", EntryKind::Directory) => {
-            private && (root || owners.server.is_some_and(|(server, _)| uid == server))
+            mode == 0o700 && (root || owners.server.is_some_and(|(server, _)| uid == server))
         }
-        (b"join", EntryKind::Directory) | (b"host-firewall-server.json", EntryKind::File) => {
-            private && root
-        }
-        (b"releases", EntryKind::Directory) => root && mode & 0o022 == 0,
+        (b"join", EntryKind::Directory) => mode == 0o700 && root,
+        (b"host-firewall-server.json", EntryKind::File) => mode == 0o600 && root,
+        (b"releases", EntryKind::Directory) => mode == 0o755 && root,
         (b"tls", EntryKind::Directory) => {
-            root && mode & 0o027 == 0 && owners.server.is_some_and(|(_, group)| gid == group)
+            mode == 0o750 && root && owners.server.is_some_and(|(_, group)| gid == group)
         }
         _ => false,
     }
@@ -790,6 +797,9 @@ fn shared_base_with(
         }
         Err(error) => return Err(error),
     };
+    // Read after the listing, so the base read is the one listed (a missing base already
+    // failed above).
+    let device = fs::symlink_metadata(base)?.dev();
     for entry in entries {
         let entry = entry?;
         if owns_recovery_path(root, recovery, &entry.path()) {
@@ -809,6 +819,7 @@ fn shared_base_with(
             metadata.uid(),
             metadata.gid(),
             metadata.mode(),
+            metadata.dev() == device,
             owners,
         ) {
             return Ok(false);

@@ -38,6 +38,8 @@ fn base_entries_follow_the_system_server_layout() {
         ("server", Directory, 0, 0, 0o700, OWNERS, true),
         ("server", Directory, server, group, 0o750, OWNERS, false),
         ("server", Directory, server, group, 0o701, OWNERS, false),
+        ("server", Directory, server, group, 0o500, OWNERS, false),
+        ("server", Directory, server, group, 0o4700, OWNERS, false),
         ("server", Directory, 1000, 1000, 0o700, OWNERS, false),
         ("server", Directory, server, group, 0o700, NO_SERVER, false),
         ("server", File, server, group, 0o600, OWNERS, false),
@@ -46,6 +48,8 @@ fn base_entries_follow_the_system_server_layout() {
         ("releases", Directory, 0, 0, 0o755, OWNERS, true),
         ("releases", Directory, 0, 0, 0o775, OWNERS, false),
         ("releases", Directory, 0, 0, 0o757, OWNERS, false),
+        ("releases", Directory, 0, 0, 0o700, OWNERS, false),
+        ("releases", Directory, 0, 0, 0o555, OWNERS, false),
         ("releases", Directory, server, group, 0o755, OWNERS, false),
         ("releases", Other, 0, 0, 0o755, OWNERS, false),
         // tls/: root's, in the server's group, group may read, others nothing.
@@ -53,16 +57,20 @@ fn base_entries_follow_the_system_server_layout() {
         ("tls", Directory, 0, 0, 0o750, OWNERS, false),
         ("tls", Directory, 0, group, 0o770, OWNERS, false),
         ("tls", Directory, 0, group, 0o751, OWNERS, false),
+        ("tls", Directory, 0, group, 0o700, OWNERS, false),
+        ("tls", Directory, 0, group, 0o2750, OWNERS, false),
         ("tls", Directory, server, group, 0o750, OWNERS, false),
         ("tls", Directory, 0, group, 0o750, NO_SERVER, false),
         // The server's firewall policy: a private root file.
         (POLICY, File, 0, 0, 0o600, OWNERS, true),
         (POLICY, File, 0, 0, 0o644, OWNERS, false),
+        (POLICY, File, 0, 0, 0o400, OWNERS, false),
         (POLICY, File, server, group, 0o600, OWNERS, false),
         (POLICY, Directory, 0, 0, 0o700, OWNERS, false),
         // join/: a pending join link's private root folder.
         ("join", Directory, 0, 0, 0o700, OWNERS, true),
         ("join", Directory, 0, 0, 0o750, OWNERS, false),
+        ("join", Directory, 0, 0, 0o500, OWNERS, false),
         ("join", Directory, server, group, 0o700, OWNERS, false),
         ("join", Other, 0, 0, 0o700, OWNERS, false),
         // Anything else is a stranger, including a migration's leftovers (none exist, #892).
@@ -73,10 +81,40 @@ fn base_entries_follow_the_system_server_layout() {
     ];
     for &(name, kind, uid, gid, mode, owners, allowed) in rows {
         assert_eq!(
-            base_entry_allowed(name.as_bytes(), kind, uid, gid, mode, owners),
+            base_entry_allowed(name.as_bytes(), kind, uid, gid, mode, true, owners),
             allowed,
             "{name} {kind:?} uid {uid} gid {gid} mode {mode:o} server {:?}",
             owners.server
+        );
+        // The same entry mounted from another filesystem never passes.
+        assert!(
+            !base_entry_allowed(name.as_bytes(), kind, uid, gid, mode, false, owners),
+            "{name} {kind:?} on another device"
+        );
+    }
+}
+
+/// Every entry the server's install makes, with its exact owner and mode, passes only on the
+/// base's own filesystem: the same entry from another device refuses, so a mount can't put
+/// another filesystem's folder in the base (#901).
+#[test]
+fn a_base_entry_from_another_device_refuses() {
+    use EntryKind::{Directory, File};
+    let (server, group) = SERVER;
+    for (name, kind, uid, gid, mode) in [
+        ("server", Directory, server, group, 0o700),
+        ("releases", Directory, 0, 0, 0o755),
+        ("tls", Directory, 0, group, 0o750),
+        (POLICY, File, 0, 0, 0o600),
+        ("join", Directory, 0, 0, 0o700),
+    ] {
+        assert!(
+            base_entry_allowed(name.as_bytes(), kind, uid, gid, mode, true, OWNERS),
+            "{name} on the base's device"
+        );
+        assert!(
+            !base_entry_allowed(name.as_bytes(), kind, uid, gid, mode, false, OWNERS),
+            "{name} on another device"
         );
     }
 }
