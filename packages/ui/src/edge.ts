@@ -15,12 +15,12 @@
  * The second is measured here: frames are timed while an edged box scrolls, and after two scrolls that drop too many of
  * them the root gets `data-edge="fade"` for the rest of the page's life.
  *
- * Cost (#1016, #1031). A scroll reads one number, the scroll offset, and writes only when the edge shows or hides: the
- * scroll range is read with the layout (a resize of the scroller or a child, a change of its children, `update`), never in
- * a scroll handler, where a read could force a layout another handler left dirty. A change of the scroller's children
- * visits only the boxes that came or went. Accepted limit: content that overflows without resizing the scroller or any
- * child of it (an absolutely placed box deep inside) changes the range unseen until the next resize, child change or
- * `update`; the callers' scrollers hold rows that size their own children.
+ * Cost (#1016, #1031). A scroll reads the scroll offset and range and writes only when the edge shows or hides. A change
+ * of the scroller's children visits only the boxes that came or went. Edges laid or moved together (`attachEdges`,
+ * `updateEdges`) are all read before any is written, so the page is laid out once for all of them.
+ * The range is read on each scroll on purpose: in Chromium the scroll offset's own read already lays out a page another
+ * handler left dirty, so caching the range saved no layout (`apps/tracer/test/edge-scroll-bench.ts`, 200 layouts per 200
+ * dirty scrolls either way), and a cached range goes stale for overflow no observer sees.
  */
 
 /** Where an edge sits and how long it is. */
@@ -180,15 +180,8 @@ function layEdge(scroller: HTMLElement, options: EdgeOptions): Edge {
   let shown: boolean | undefined;
   /** What was last written, for the same reason. */
   let placed = "";
-  /** How far the scroller can scroll, and whether it has a height: read with the layout by `extent`, never on a scroll. */
-  let range = 0, tall = false;
-  const extent = (): void => {
-    const height = scroller.clientHeight;
-    tall = height > 0;
-    range = scroller.scrollHeight - height;
-  };
-  /** Whether content is beyond this side. It reads only the scroll offset, so a scroll handler never forces a layout. */
-  const beyond = (): boolean => size > 0 && tall && (options.side === "top" ? scroller.scrollTop > 0.5 : scroller.scrollTop < range - 0.5);
+  /** Reads whether content is beyond this side. */
+  const beyond = (): boolean => size > 0 && scroller.clientHeight > 0 && (options.side === "top" ? scroller.scrollTop > 0.5 : scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 0.5);
   const write = (on: boolean): void => {
     if (on === shown) return;
     shown = on;
@@ -208,7 +201,6 @@ function layEdge(scroller: HTMLElement, options: EdgeOptions): Edge {
     const parent = scroller.parentElement;
     const left = scroller.offsetLeft, right = (parent?.clientWidth ?? 0) - left - scroller.offsetWidth;
     const near = options.side === "top" ? scroller.offsetTop : (parent?.clientHeight ?? 0) - scroller.offsetTop - scroller.offsetHeight;
-    extent();
     const on = beyond();
     return () => {
       const next = [near, left, right, size, run, inset, fade].join();
@@ -264,8 +256,6 @@ function layEdge(scroller: HTMLElement, options: EdgeOptions): Edge {
   const children = new MutationObserver((records) => {
     // Boxes that left are let go, so that a long-lived scroller (a log) does not keep every line it ever held.
     rewatchChildren(scroller, records, laid);
-    // New or removed rows change how far the content scrolls: read the range once per batch of changes, never per scroll.
-    extent();
     show();
   });
   children.observe(scroller, { childList: true });

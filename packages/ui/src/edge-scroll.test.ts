@@ -4,11 +4,9 @@
  * without a browser.
  *
  * What they hold the edge to:
- * - a scroll reads the scroll offset and nothing else, so a scroll handler can never force a layout;
- * - the range it compares against is read again when the layout changes (a resize, a child change, `update`), so the
- *   edge still shows and hides at the right offsets after the content grows or shrinks;
+ * - the edge shows and hides at the right offsets, also after the content grows;
  * - a child change starts and stops watching only the boxes that came or went, and a box that moved stays watched;
- * - `measure` reads and writes nothing until its returned write runs.
+ * - edges laid or moved together lay the page out once, and `measure` writes nothing until its returned write runs.
  *
  * The stand-in counts every read of a layout property on the scroller. The pixel behaviour of the edge in a real build is
  * covered by the tracer's browser specs; the cost in a real browser by `apps/tracer/test/edge-scroll-bench.ts`.
@@ -178,14 +176,7 @@ function laidBottom(rows = 3) {
 }
 
 describe("a scroll", () => {
-  test("reads only the scroll offset", () => {
-    const { scroller } = laidBottom();
-    scroller.reads = {};
-    for (let i = 0; i < 20; i++) { scroller.layout.scrollTop = i * 10; scroller.dispatch("scroll"); }
-    expect(scroller.reads).toEqual({ scrollTop: 20 });
-  });
-
-  test("shows the bottom edge until the end and hides it there, against the range read at the last layout", () => {
+  test("shows the bottom edge until the end and hides it there", () => {
     const { scroller, on } = laidBottom();
     expect(on()).toBe(true);
     scroller.layout.scrollTop = 600; // 1000 - 400: at the end.
@@ -209,7 +200,7 @@ describe("a scroll", () => {
   });
 });
 
-describe("the range follows the layout", () => {
+describe("the edge follows the content", () => {
   test("content that grows shows the edge again after a resize of a child", () => {
     const { scroller, on } = laidBottom();
     scroller.layout.scrollTop = 600;
