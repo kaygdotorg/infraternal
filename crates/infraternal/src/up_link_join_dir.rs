@@ -285,21 +285,28 @@ impl JoinDir {
         })
     }
 
-    /// The identity folder in the pending join, or `None` when there is none; something
-    /// other than a folder at its name is never proven. `stored` says
+    /// The identity folder in the pending join, or `None` when there is none; a file or
+    /// anything else that is not a folder or a link at its name is never proven. A link there
+    /// is refused (#801 L1), as recovery, the settle and its undo refuse it
+    /// ([`check_identity_at`]): the key read that proves an identity goes by path, so through
+    /// a link it would prove a folder outside the pending join, and a start-over must not go
+    /// on to remove the settle marker beside it. `stored` says
     /// whether it holds a key file the infraternal agent can read: the caller asks
     /// `stored_installation`, which reads it by its path. The folder is looked up before and
     /// after, and must be the same folder both times.
     ///
     /// # Errors
-    /// The folder changed while it was checked, or a filesystem error.
+    /// A link at the identity's name, the folder changed while it was checked, or a
+    /// filesystem error.
     pub(super) fn identity(&self, stored: impl FnOnce() -> bool) -> io::Result<Option<Identity>> {
         let Some((id, kind)) = self.at(IDENTITY_FOLDER)? else {
             return Ok(None);
         };
-        if kind != FileType::Directory {
+        match kind {
+            FileType::Directory => {}
+            FileType::Symlink => return Err(linked(OsStr::new(IDENTITY_FOLDER))),
             // Not a folder, so no identity: it stays, and the clear names it.
-            return Ok(Some(Identity { id, proven: false }));
+            _ => return Ok(Some(Identity { id, proven: false })),
         }
         let identity = open_dir(&self.dir, OsStr::new(IDENTITY_FOLDER), true)?;
         let mesh = entry_at(&identity, OsStr::new("mesh"))?

@@ -1396,24 +1396,28 @@ async fn a_link_in_the_identity_stops_recovery_the_undo_and_a_start_over() {
         assert_eq!(settle.undo(&agent).unwrap(), Undone::Kept, "{at}");
         assert!(!marked(&join), "{at}");
         // Back in the pending join, the same link stops a start-over before the mesh crate's
-        // retirement or any removal.
-        if at == "node-identity" {
-            continue;
-        }
+        // retirement or any removal, the identity's own name included: the settle marker
+        // beside it stays.
         let pending = join.join(IDENTITY_FOLDER);
-        let linked = pending.join(linked.strip_prefix(&identity).unwrap());
+        let linked = if at == "node-identity" {
+            pending.clone()
+        } else {
+            pending.join(linked.strip_prefix(&identity).unwrap())
+        };
         if at == SET {
             std::fs::create_dir(pending.join("roster-sets")).unwrap();
         } else {
             std::fs::rename(&linked, &moved).unwrap();
         }
         std::os::unix::fs::symlink(moved.as_path(), linked.as_path()).unwrap();
+        write_marker(&join, &settle.offer);
         let before = tree_of(&outside);
-        let pending_before = tree_of(&pending);
+        let pending_before = tree_of(&join);
         let refused = start_over(&join).unwrap_err();
         assert_eq!(refused.to_string(), text, "start over, {at}");
         assert_eq!(tree_of(&outside), before, "start over, {at}");
-        assert_eq!(tree_of(&pending), pending_before, "start over, {at}");
+        assert_eq!(tree_of(&join), pending_before, "start over, {at}");
+        assert!(marked(&join), "start over, {at}: the marker went");
     }
 }
 
