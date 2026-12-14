@@ -1118,8 +1118,18 @@ mod tests {
                 .unwrap();
             }
             let text = super::super::super::installed_start_over_steps("https://infra.example.org");
-            let output = pasted(&root, &home, &text, &serving_copy(&program("fresh")));
+            let fetched = root.join("fetched");
+            let output = pasted(
+                &root,
+                &home,
+                &text,
+                &noting_fetch(&serving_copy(&program("fresh")), &fetched),
+            );
             assert!(!output.status.success(), "{case}: {text}");
+            assert!(
+                !fetched.exists(),
+                "{case}: the download ran before the check"
+            );
             assert_eq!(
                 String::from_utf8(output.stderr).unwrap(),
                 format!(
@@ -1131,6 +1141,110 @@ mod tests {
             assert!(!runs.exists(), "{case}: the copy ran");
             assert!(fs::symlink_metadata(&installed).is_ok(), "{case}");
             fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// `fetch` that first writes down that it ran, at `fetched`.
+    fn noting_fetch(fetch: &str, fetched: &Path) -> String {
+        fetch.replacen(
+            "#!/bin/sh\n",
+            &format!("#!/bin/sh\ntouch '{}'\n", fetched.display()),
+            1,
+        )
+    }
+
+    /// The installed way out checks the new folder before it downloads anything (#801 L1):
+    /// the installer runs as the person, so a folder another account could change would let
+    /// it read another script, and save a copy the later check would pass. A home folder
+    /// whose path has a line break in it, one reached through a link to a folder whose name
+    /// ends in a line break (where `dirname` would check the folder beside it), and one reached
+    /// through a link to another account's folder each stop the list before the download,
+    /// with the reason named. An installer that swaps the folder for a link to another one,
+    /// with a copy there, stops it before the uninstall: the copy must be at its real path.
+    #[test]
+    fn the_installed_way_out_checks_the_folder_before_the_download() {
+        let line_break = |name: &str| format!("{name}\n");
+        for case in ["home", "linked", "foreign", "swapped"] {
+            let root = scratch();
+            folders(&root, "tools");
+            let real = fs::canonicalize(&root).unwrap();
+            let runs = root.join("runs");
+            let installed = root.join("tools/infraternal");
+            let program = |name: &str| {
+                format!(
+                    "#!/bin/sh\nprintf '{name} %s\\n' \"$*\" >> '{}'\n[ \"$1\" = uninstall ] && rm -f '{}'\nexit 0\n",
+                    runs.display(),
+                    installed.display()
+                )
+            };
+            fs::write(&installed, program("installed")).unwrap();
+            fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+            let target = match case {
+                "home" | "linked" => root.join(line_break("team")),
+                _ => root.join("elsewhere"),
+            };
+            fs::DirBuilder::new().mode(0o700).create(&target).unwrap();
+            let home = if case == "home" {
+                target.clone()
+            } else {
+                let link = root.join("home");
+                std::os::unix::fs::symlink(&target, &link).unwrap();
+                link
+            };
+            if case == "foreign" {
+                fs::write(
+                    root.join("foreign"),
+                    real.join("elsewhere").as_os_str().as_encoded_bytes(),
+                )
+                .unwrap();
+            }
+            let mut fetch = serving_copy(&program("fresh"));
+            if case == "swapped" {
+                // The installer moves its folder away, leaves a link in its place, and saves
+                // the copy in the folder the link leads to.
+                fetch = fetch.replacen(
+                    "[ \"$1\" = --output ] && ",
+                    "[ \"$1\" = --output ] && d=$(dirname \"$2\") && mv \"$d\" \"$d.moved\" && ln -s \"$d.moved\" \"$d\" && ",
+                    1,
+                );
+            }
+            let fetched = root.join("fetched");
+            let text = super::super::super::installed_start_over_steps("https://infra.example.org");
+            let output = pasted(&root, &home, &text, &noting_fetch(&fetch, &fetched));
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(!output.status.success(), "{case}: {text}");
+            match case {
+                "home" => assert_eq!(
+                    stderr,
+                    "The path of your home folder has a line break in it, so these commands stop here.\n",
+                    "{case}"
+                ),
+                "linked" => assert!(
+                    stderr.starts_with(&format!(
+                        "The path {}/infraternal.",
+                        real.join(line_break("team")).display()
+                    )) && stderr
+                        .ends_with(" has a line break in it, so these commands stop here.\n"),
+                    "{case}: {stderr}"
+                ),
+                "foreign" => assert_eq!(
+                    stderr,
+                    format!(
+                        "Another account can change {}, so these commands stop here.\n",
+                        real.join("elsewhere").display()
+                    ),
+                    "{case}"
+                ),
+                _ => assert!(
+                    stderr.starts_with("The fresh copy leads somewhere else than ")
+                        && stderr.ends_with("/infraternal, so these commands stop here.\n"),
+                    "{case}: {stderr}"
+                ),
+            }
+            assert_eq!(fetched.exists(), case == "swapped", "{case}: {stderr}");
+            assert!(!runs.exists(), "{case}: the copy ran");
+            assert!(fs::symlink_metadata(&installed).is_ok(), "{case}");
             fs::remove_dir_all(&root).unwrap();
         }
     }

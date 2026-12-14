@@ -2244,28 +2244,61 @@ pub(in crate::up) const FRESH_COPY_COMMANDS: [&str; 5] = [
     r#"test -f "$fresh/infraternal" && test ! -L "$fresh/infraternal" && test -x "$fresh/infraternal""#,
 ];
 
-/// The commands that run after [`FRESH_COPY_COMMANDS`] wherever the fresh copy then runs
-/// with sudo (#801 L1), so root never runs a file another account could have swapped in:
-/// 1. the copy's real path, with every link resolved, as `copy`; the commands after run
-///    `"$copy"`, never `"$fresh/infraternal"`;
-/// 2. a walk from that path up to `/` that stops the list unless the copy and every folder
-///    on the way are root's or the person's, and none can be written by group or others.
+/// One printed command that stops the list unless no account but root's and the person's
+/// can change the path in the shell variable `$start`, or any folder above it: it walks from
+/// that path up to `/`, and each one must be root's or the person's, with no write bit for
+/// group or others. The path must have no line break in it, checked first: `$(dirname …)`
+/// drops trailing line breaks, so for a folder named `team` and a line break the walk
+/// would check the folder `team` beside it instead. The walk names the path it stopped at.
+#[cfg(target_os = "linux")]
+macro_rules! trusted_walk {
+    ($start:literal) => {
+        concat!(
+            "(p=$",
+            $start,
+            r#"; [ "$(printf '%s\n' "$p" | wc -l)" -eq 1 ] || { echo "The path $p has a line break in it, so these commands stop here." >&2; exit 1; }; no() { echo "Another account can change $p, so these commands stop here." >&2; exit 1; }; while :; do s=$(stat -c '%u %A' -- "$p") || exit 1; case "${s%% *}" in 0|"$(id -u)") ;; *) no ;; esac; case "${s#* }" in ?????w*|????????w*) no ;; esac; [ "$p" = / ] && exit 0; p=$(dirname -- "$p"); done)"#
+        )
+    };
+}
+
+/// The commands that take the place of [`FRESH_COPY_COMMANDS`] wherever the fresh copy then
+/// runs with sudo (#801 L1), so root never runs a file another account could have swapped
+/// in, and nothing is downloaded or run until the folder it lands in is shown safe:
+/// 1. a stop when the home folder's path has a line break in it, before anything is made;
+/// 2. the new folder ([`FRESH_COPY_COMMANDS`]' first command);
+/// 3. that folder's real path, with every link resolved, as `fresh`: every command after
+///    uses it, so no link on the way can be repointed later;
+/// 4. the walk (`trusted_walk!`) from that folder up to `/`, before the download: the
+///    installer runs as the person, so had an ancestor been replaceable, it could have read
+///    another file, and saved a copy of the person's that a later check would pass;
+/// 5. the download, the installer and their checks ([`FRESH_COPY_COMMANDS`]' others);
+/// 6. the copy's real path as `copy`, which must be `$fresh/infraternal` itself: a copy
+///    reached through a link stops the list;
+/// 7. the walk again, from the copy itself, just before sudo runs it.
 ///
-/// The fresh folder is under the person's home, so whoever can rename a folder above it
-/// could put another program at the path between the check and `sudo`. Once the walk holds,
-/// only root or the person can change anything on that path, and the person could already
-/// change what their own `sudo` runs: the same rule `up` holds its own program to before it
-/// asks sudo to run it ([`trusted_image`]). The shell walk sees the resolved path, so no link
-/// is left on it to repoint. When the walk refuses, it names the path and nothing else runs.
+/// Once the walks hold, only root or the person can change anything on that path, and the
+/// person could already change what their own `sudo` runs: the same rule `up` holds its own
+/// program to before it asks sudo to run it ([`trusted_image`]). A walk that refuses names
+/// the path, and nothing after it runs.
 ///
 /// Rejected: root copying the fresh copy into a folder of root's (`sudo mktemp -d`) and
 /// running it from there, since the copy would read the same path an ancestor's rename can
-/// swap, so root would copy whatever was there; and running the download and the installer
-/// as root, which would run the saved installer script as root.
+/// swap, so root would copy whatever was there; running the download and the installer as
+/// root, which would run the saved installer script as root; and asking the real path to be
+/// the folder `mktemp` printed, which would stop every person whose home is reached through
+/// a link, while the walk of the resolved path already covers what the link leads to.
 #[cfg(target_os = "linux")]
-pub(in crate::up) const TRUSTED_COPY_COMMANDS: [&str; 2] = [
-    r#"copy=$(realpath -e -- "$fresh/infraternal")"#,
-    r#"(p=$copy; no() { echo "Another account can change $p, so these commands stop here." >&2; exit 1; }; while :; do s=$(stat -c '%u %A' -- "$p") || exit 1; case "${s%% *}" in 0|"$(id -u)") ;; *) no ;; esac; case "${s#* }" in ?????w*|????????w*) no ;; esac; [ "$p" = / ] && exit 0; p=$(dirname -- "$p"); done)"#,
+pub(in crate::up) const TRUSTED_COPY_COMMANDS: [&str; 10] = [
+    r#"[ "$(printf '%s\n' "$HOME" | wc -l)" -eq 1 ] || { echo "The path of your home folder has a line break in it, so these commands stop here." >&2; false; }"#,
+    FRESH_COPY_COMMANDS[0],
+    r#"fresh=$(realpath -e -- "$fresh")"#,
+    trusted_walk!("fresh"),
+    FRESH_COPY_COMMANDS[1],
+    FRESH_COPY_COMMANDS[2],
+    FRESH_COPY_COMMANDS[3],
+    FRESH_COPY_COMMANDS[4],
+    r#"copy=$(realpath -e -- "$fresh/infraternal") && { [ "$copy" = "$fresh/infraternal" ] || { echo "The fresh copy leads somewhere else than $fresh/infraternal, so these commands stop here." >&2; false; }; }"#,
+    trusted_walk!("copy"),
 ];
 
 /// The last command after [`FRESH_COPY_COMMANDS`] and anything chained after them: it prints
@@ -2360,8 +2393,9 @@ const INSTALLED_STEPS_NEXT: &str =
 
 /// The way out for `--start-over` on a device that already has an install
 /// ([`LinkRefusal::InstalledStartOver`](crate::up_link::LinkRefusal::InstalledStartOver),
-/// #801 L1): one list a person pastes whole, which gets a fresh copy
-/// ([`FRESH_COPY_COMMANDS`]), uninstalls this install with that copy, then joins with it.
+/// #801 L1): one list a person pastes whole, which gets a fresh copy where no other account
+/// can change it ([`TRUSTED_COPY_COMMANDS`]), uninstalls this install with that copy, then
+/// joins with it.
 /// `address` is the server as [`command_address`] prints it, one shell word.
 ///
 /// The uninstall removes `/usr/local/bin/infraternal` and the program it points to, so after
@@ -2372,15 +2406,14 @@ const INSTALLED_STEPS_NEXT: &str =
 /// uninstall stops it before the join.
 #[cfg(target_os = "linux")]
 fn installed_start_over_steps(address: &str) -> String {
-    let Some(fresh) = fresh_copy_commands() else {
+    if fresh_copy_commands().is_none() {
         return UNINSTALL_THEN_ADD_DEVICE.to_owned();
-    };
-    let mut commands = Vec::from(fresh.map(str::to_owned));
-    commands.extend(TRUSTED_COPY_COMMANDS.map(str::to_owned));
+    }
+    let mut commands = Vec::from(TRUSTED_COPY_COMMANDS.map(str::to_owned));
     commands.push(r#"sudo "$copy" uninstall --system"#.to_owned());
     commands.push(format!(r#"sudo "$copy" up {address}"#));
     format!(
-        "These commands get a fresh copy, which the installer checks, in a new folder only you can open, check that no other account can change it, uninstall this install with that copy, then join with it as a new device. They stop at the first one that fails:\n{}",
+        "These commands make a new folder only you can open, check that no other account can change it, get a fresh copy there, which the installer checks, check the copy the same way, uninstall this install with that copy, then join with it as a new device. They stop at the first one that fails:\n{}",
         chained(&commands)
     )
 }
@@ -2395,17 +2428,16 @@ fn installed_start_over_steps(address: &str) -> String {
 /// `PATH`, which the uninstall removes.
 #[cfg(target_os = "linux")]
 pub(in crate::up) fn installed_preflight_steps() -> String {
-    let Some(fresh) = fresh_copy_commands() else {
+    if fresh_copy_commands().is_none() {
         return format!(
             "This device already has a finished infraternal up install, so up changed nothing. {UNINSTALL_THEN_ADD_DEVICE}"
         );
-    };
-    let mut commands = Vec::from(fresh.map(str::to_owned));
-    commands.extend(TRUSTED_COPY_COMMANDS.map(str::to_owned));
+    }
+    let mut commands = Vec::from(TRUSTED_COPY_COMMANDS.map(str::to_owned));
     commands.push(r#"sudo "$copy" uninstall --system"#.to_owned());
     commands.push(fresh_copy_run(false).to_owned());
     format!(
-        "This device already has a finished infraternal up install, so up changed nothing. To join it again as a new device, run these commands. They get a fresh copy, which the installer checks, in a new folder only you can open, check that no other account can change it, then uninstall this install with that copy. They stop at the first one that fails, and the last one says what to run:\n{}",
+        "This device already has a finished infraternal up install, so up changed nothing. To join it again as a new device, run these commands. They make a new folder only you can open, check that no other account can change it, get a fresh copy there, which the installer checks, check the copy the same way, then uninstall this install with that copy. They stop at the first one that fails, and the last one says what to run:\n{}",
         chained(&commands)
     )
 }
@@ -3149,12 +3181,11 @@ mod tests {
             super::named_next(installed, "https://infra.example.org/").as_deref(),
             Some("To join it again as a new device, run the commands printed above.")
         );
-        let fresh = super::chained(&super::FRESH_COPY_COMMANDS);
         let trusted = super::chained(&super::TRUSTED_COPY_COMMANDS);
         assert_eq!(
             super::printed_steps(installed, "https://infra.example.org/").unwrap(),
             format!(
-                "These commands get a fresh copy, which the installer checks, in a new folder only you can open, check that no other account can change it, uninstall this install with that copy, then join with it as a new device. They stop at the first one that fails:\n{fresh} &&\n{trusted} &&\n  sudo \"$copy\" uninstall --system &&\n  sudo \"$copy\" up https://infra.example.org"
+                "These commands make a new folder only you can open, check that no other account can change it, get a fresh copy there, which the installer checks, check the copy the same way, uninstall this install with that copy, then join with it as a new device. They stop at the first one that fails:\n{trusted} &&\n  sudo \"$copy\" uninstall --system &&\n  sudo \"$copy\" up https://infra.example.org"
             )
         );
         assert!(
