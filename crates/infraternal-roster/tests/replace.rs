@@ -15,11 +15,11 @@ mod common;
 
 use common::{Fixture, add_machine_change, machine, order, plain_change};
 use infraternal_roster::object::{
-    MachineKeyReplacement, contexts, possession_context, possession_statement,
+    Approver, MachineKeyReplacement, contexts, possession_context, possession_statement,
 };
 use infraternal_roster::{
-    AccountId, CompositeKey, LocalPersonKey, MachineRecord, Offer, Operation, PersonSigner,
-    RosterError, RosterState, Verifier, propose, propose_as_person, prove_possession,
+    AccountId, AdminSigner, CompositeKey, LocalPersonKey, MachineRecord, Offer, Operation,
+    PersonSigner, RosterError, RosterState, Verifier, propose, propose_as_person, prove_possession,
 };
 
 /// Add `person`'s key to the roster, proved by the key itself and approved by
@@ -542,23 +542,41 @@ fn an_admin_never_adds_or_rekeys_a_persons_own_device() {
         person_adds_host(&fx, &mut verifier, &mira).0,
     ];
 
-    // The admin can neither replace the key of Mira's host...
+    // The admin can neither replace the key of Mira's host nor add a new
+    // device for her. Each change carries a valid possession proof; signed by
+    // the admin and ordered by the keeper without the builder, the verifier
+    // refuses it on its own (#951, P2), and the builder refuses it too.
     let (replacement, secret) = new_keys(&hosts[0]);
     let op = Operation::ReplaceMachineKey(replacement.clone());
     let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
-    assert!(matches!(
-        propose(&verifier.view(), op.clone(), &fx.admin, Some(proof.clone())),
-        Err(RosterError::Refused(_))
-    ));
-    // ...nor add a new device for her.
     let (mut extra, extra_secret) = machine(vec![]);
     extra.owner = mira.account_id();
     let add = Operation::AddMachine(extra);
     let add_proof = prove_possession(&fx.deployment, &add, &extra_secret).unwrap();
-    assert!(matches!(
-        propose(&verifier.view(), add, &fx.admin, Some(add_proof)),
-        Err(RosterError::Refused(_))
-    ));
+    for (forbidden, forbidden_proof) in [(&op, &proof), (&add, &add_proof)] {
+        let forged = common::hand_signed_by(
+            &fx,
+            &verifier.view(),
+            forbidden.clone(),
+            Some(forbidden_proof.clone()),
+            Approver::Admin(fx.admin.admin_id()),
+            |context, digest| AdminSigner::sign(&fx.admin, context, digest).unwrap(),
+        );
+        assert!(matches!(
+            verifier.clone().offer(&forged),
+            Err(RosterError::Refused(_))
+        ));
+        assert!(matches!(
+            propose(
+                &verifier.view(),
+                forbidden.clone(),
+                &fx.admin,
+                Some(forbidden_proof.clone())
+            ),
+            Err(RosterError::Refused(_))
+        ));
+    }
+    assert!(verifier.halted().is_none());
 
     // Mira replaces her own host's key.
     let change = order(
