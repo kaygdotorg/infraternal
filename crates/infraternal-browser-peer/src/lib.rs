@@ -57,7 +57,10 @@ use std::sync::Arc;
 
 use bytes::BytesMut;
 use gotatun::{
-    noise::{PresharedKey, Tunn, TunnResult, index_table::IndexTable, rate_limiter::RateLimiter},
+    noise::{
+        PresharedKey, Tunn, TunnResult, errors::WireGuardError, index_table::IndexTable,
+        rate_limiter::RateLimiter,
+    },
     packet::{Packet, WgKind},
     x25519::{PublicKey, StaticSecret},
 };
@@ -442,6 +445,15 @@ impl BrowserPeer {
     /// When a handshake response completes, this method also drains any `WireGuard` packets that
     /// `GotaTun` queued while waiting for the session key.
     ///
+    /// A handshake response that answers no initiation still pending is dropped with no events
+    /// and no error (#974). The initiator starts a new handshake at the rekey limit and retries it
+    /// every few seconds; when a busy device's answer queues behind terminal output, the answer
+    /// to an initiation that retries already replaced arrives late, or the same answer twice.
+    /// `WireGuard` drops such a packet. Ending the link instead killed live terminals at the
+    /// two-minute rekey. Only that one case is dropped: the response carries no data, changes no
+    /// session, and every other refusal (a response that fails verification included) is still
+    /// an error.
+    ///
     /// # Errors
     /// Returns [`PeerError::MalformedDatagram`] if `frame` is not a valid `WireGuard` packet,
     /// [`PeerError::Tunnel`] if decryption or handshake verification fails, or
@@ -450,6 +462,7 @@ impl BrowserPeer {
         let packet = Packet::from_bytes(BytesMut::from(frame))
             .try_into_wg()
             .map_err(|_| PeerError::MalformedDatagram)?;
+        let response = matches!(packet, WgKind::HandshakeResp(_));
         let mut events = Vec::new();
         match self.tunnel.handle_incoming_packet(packet) {
             TunnResult::WriteToNetwork(wg) => {
@@ -475,6 +488,8 @@ impl BrowserPeer {
                 }
             }
             TunnResult::Done | TunnResult::WriteToTunnel(_) => {}
+            // A stale handshake response (see above): it matches no pending initiation.
+            TunnResult::Err(WireGuardError::UnexpectedPacket) if response => {}
             TunnResult::Err(error) => return Err(PeerError::Tunnel(format!("{error:?}"))),
         }
         Ok(events)
