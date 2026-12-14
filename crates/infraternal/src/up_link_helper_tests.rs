@@ -958,8 +958,10 @@ fn the_shared_file_unlink_removes_only_the_file_it_read() {
 }
 
 /// The agent's own folders go whole when a proven identity is retired (#801 L1), and that
-/// never reaches outside them: a link inside `mesh/` or `roster/` to a folder or a file
-/// elsewhere is unlinked itself, and what it points to stays, whole.
+/// never reaches outside them: a link inside a folder in `mesh/`, or inside `roster/`, to a
+/// folder or a file elsewhere is unlinked itself, and what it points to stays, whole. (A
+/// link directly in `mesh/` is refused before any of this, as the mesh crate keeps only
+/// files there; `a_key_that_is_not_a_plain_file_stops_recovery_the_undo_and_a_start_over`.)
 #[test]
 fn retiring_the_agent_folders_never_follows_a_link_out_of_them() {
     use super::join_dir::JoinDir;
@@ -973,7 +975,11 @@ fn retiring_the_agent_folders_never_follows_a_link_out_of_them() {
     let identity = join.join(IDENTITY_FOLDER);
     std::fs::create_dir_all(identity.join("mesh").join("state")).unwrap();
     std::fs::create_dir(identity.join("roster")).unwrap();
-    symlink(&outside, identity.join("mesh").join("to-folder")).unwrap();
+    symlink(
+        &outside,
+        identity.join("mesh").join("state").join("to-folder"),
+    )
+    .unwrap();
     symlink(
         outside.join("notes"),
         identity.join("mesh").join("state").join("to-file"),
@@ -1408,6 +1414,109 @@ async fn a_link_in_the_identity_stops_recovery_the_undo_and_a_start_over() {
         assert_eq!(refused.to_string(), text, "start over, {at}");
         assert_eq!(tree_of(&outside), before, "start over, {at}");
         assert_eq!(tree_of(&pending), pending_before, "start over, {at}");
+    }
+}
+
+/// Put something other than a plain file at `at` (#801 L1 tests): the file that is there
+/// moves to `copy`, outside the identity, and `at` becomes a folder (`as_folder`) or a link
+/// to `copy`; with nothing there, `copy` is a new file someone else wrote. Says whether a
+/// file was there, for [`take_away`].
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
+fn put_in_the_way(at: &Path, copy: &Path, as_folder: bool) -> bool {
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    let had = std::fs::symlink_metadata(at).is_ok();
+    if had {
+        std::fs::rename(at, copy).unwrap();
+    } else {
+        std::fs::write(copy, b"someone else's file").unwrap();
+    }
+    if as_folder {
+        std::fs::create_dir(at).unwrap();
+    } else {
+        std::os::unix::fs::symlink(copy, at).unwrap();
+    }
+    had
+}
+
+/// Undo [`put_in_the_way`]: remove the folder or the link at `at`, and move the file that was
+/// there back from `copy`.
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
+fn take_away(at: &Path, copy: &Path, as_folder: bool, had: bool) {
+    if as_folder {
+        std::fs::remove_dir(at).unwrap();
+    } else {
+        std::fs::remove_file(at).unwrap();
+    }
+    if had {
+        std::fs::rename(copy, at).unwrap();
+    }
+}
+
+/// A key, the anchor or another file the agent keeps in the identity that is not a plain file
+/// (#801 L1): a link to a copy outside at the identity key, the anchor, a set's anchor, the
+/// genesis deployment file, the mesh key by its Linux or its Mac name, or another mesh file;
+/// or a folder where the identity key or the Mac mesh key belongs. With the identity moved
+/// into the agent's folder, recovery and the undo refuse before anything changes, the undo as
+/// [`Unchanged`] (so a failed start holds the installer instead of its rollback taking the
+/// identity); back in the pending join, so does a start-over. The copy outside, the identity
+/// and the marker stay as they were, and once the entry is taken away the same undo takes
+/// the settle back.
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
+#[tokio::test]
+async fn a_key_that_is_not_a_plain_file_stops_recovery_the_undo_and_a_start_over() {
+    for (leaf, as_folder) in [
+        ("key", false),
+        ("key", true),
+        ("roster-anchor", false),
+        (
+            "roster-sets/0123456789abcdef0123456789abcdef/roster-anchor",
+            false,
+        ),
+        ("genesis-deployment", false),
+        ("mesh/mesh-private-key", false),
+        ("mesh/mesh-wireguard.key", false),
+        ("mesh/mesh-wireguard.key", true),
+        ("mesh/mesh-public.json", false),
+    ] {
+        let case = format!("{leaf}, folder {as_folder}");
+        let root = Scratch::new();
+        let (join, _, settle, agent) = settled_join(&root).await;
+        settle.apply(&agent).unwrap();
+        let identity = agent.join(IDENTITY_FOLDER);
+        let outside = root.0.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let copy = outside.join("copy");
+        let at = identity.join(leaf);
+        let had = put_in_the_way(&at, &copy, as_folder);
+        let name = at.file_name().unwrap().to_str().unwrap().to_owned();
+        let text = format!(
+            "{name} is a link or not a plain file where up expects one of this device's own files, so up changed nothing in it; report this before you run infraternal up again"
+        );
+        let outside_before = tree_of(&outside);
+        let before = tree_of(&identity);
+        let refused = recovered(&join, &agent, InstallState::Unfinished).unwrap_err();
+        assert_eq!(refused.to_string(), text, "recovery, {case}");
+        let refused = settle.undo(&agent).unwrap_err();
+        assert!(left_unchanged(&refused), "undo, {case}");
+        assert_eq!(refused.to_string(), text, "undo, {case}");
+        assert_eq!(tree_of(&outside), outside_before, "{case}");
+        assert_eq!(tree_of(&identity), before, "{case}");
+        assert!(marked(&join), "{case}: the marker went");
+        take_away(&at, &copy, as_folder, had);
+        assert_eq!(settle.undo(&agent).unwrap(), Undone::Kept, "{case}");
+        assert!(!marked(&join), "{case}");
+        // Back in the pending join, the same entry stops a start-over before the mesh crate's
+        // retirement or any removal.
+        let at = join.join(IDENTITY_FOLDER).join(leaf);
+        put_in_the_way(&at, &copy, as_folder);
+        write_marker(&join, &settle.offer);
+        // The undo took the anchor back, so the copy may be new: look at it again.
+        let outside_before = tree_of(&outside);
+        let pending_before = tree_of(&join);
+        let refused = start_over(&join).unwrap_err();
+        assert_eq!(refused.to_string(), text, "start over, {case}");
+        assert_eq!(tree_of(&join), pending_before, "start over, {case}");
+        assert_eq!(tree_of(&outside), outside_before, "start over, {case}");
     }
 }
 

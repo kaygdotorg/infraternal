@@ -638,8 +638,9 @@ impl Settle {
     /// `node-identity` is refused: that folder is never replaced.
     ///
     /// The pending identity's folders are checked where they are before the marker is
-    /// written (`join_dir::check_identity_at`, #801 L1): one on another device, or a link
-    /// where the identity or one of its folders belongs, refuses the settle while nothing of
+    /// written (`join_dir::check_identity_at`, #801 L1): one on another device, a link where
+    /// the identity, one of its folders or one of its files belongs, or a key or the anchor
+    /// that is not a plain file, refuses the settle while nothing of
     /// it has happened. The refusal is [`Unchanged`], so [`activate_settled`] neither stops a
     /// service nor undoes anything for it; the failed bind below takes the pin back through
     /// the same checked folders.
@@ -699,11 +700,14 @@ impl Settle {
     /// `Ok(Undone::StartOver)`. Only `up --start-over` then retires the pending join.
     ///
     /// Before anything changes, the agent folders in the identity are checked where it is
-    /// (`join_dir::check_identity_at`): one mounted from another device stops the undo.
+    /// (`join_dir::check_identity_at`): one mounted from another device stops the undo, and
+    /// so does a link or another kind of entry where a key or the anchor belongs, which the
+    /// mesh reset would otherwise refuse as a plain failure, leaving the identity in `agent`
+    /// to the installer's rollback.
     ///
     /// # Errors
-    /// A folder in the identity on another device or a link on a key's or roster's path,
-    /// refused before anything changed ([`Unchanged`]: [`activate_settled`] then holds the
+    /// A folder in the identity on another device, a link on a key's or roster's path, or a
+    /// key or the anchor that is not a plain file, refused before anything changed ([`Unchanged`]: [`activate_settled`] then holds the
     /// installer, so the key stays), or a filesystem error; the key may then go with the
     /// rollback.
     pub(super) fn undo(&self, agent: &Path) -> io::Result<Undone> {
