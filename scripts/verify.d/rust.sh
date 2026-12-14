@@ -1171,9 +1171,8 @@ rust_lane_scripts_release() {
     rust_run_gate "release component publication" python3 scripts/release/test.py
     # The Worker signs with the shared composite signer as wasm (#823); build it first.
     rust_run_gate "release signer" bash -c 'scripts/build-release-signer-wasm >/dev/null && bun test scripts/release/worker.test.ts'
-    # Information only until the font trim (jprecache-b-r1) is on dev: today's release
-    # shell is over its budget, and the row must not hold every land until then (#1025).
-    rust_run_gate_info "release web build and offline shell budget" verify_release_web_budget
+    # Blocking: the release shell must fit its budget before anything lands (#1025, #1005).
+    rust_run_gate "release web build and offline shell budget" verify_release_web_budget
 }
 
 # Scripts lane, group 2: formatting, lints, policy ratchets and the kits' own tests.
