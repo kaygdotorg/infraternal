@@ -1027,6 +1027,40 @@ fn a_mounted_agent_folder_stops_the_start_over_before_anything_is_removed() {
     assert!(std::fs::symlink_metadata(&join).is_err());
 }
 
+/// A start-over leaves an identity it can't show is infraternal's whole, and so never checks
+/// or touches what is in it (#801 L1): a file at the identity folder's name, and a folder there
+/// with no key the agent can read and no mesh folder, even when a folder in it reads as on
+/// another device (marked so through `join_dir`'s test seam). The start-over goes through, the
+/// marker goes, and the identity stays as it was, named as something this install didn't make.
+#[test]
+fn a_start_over_leaves_an_unproven_identity_whole_and_unchecked() {
+    use super::join_dir::{seem_mounted, seem_unmounted};
+    for as_folder in [false, true] {
+        let root = Scratch::new();
+        let join = root.0.join("join");
+        open_join_folder(&join).unwrap();
+        let identity = join.join(IDENTITY_FOLDER);
+        let roster = identity.join("roster");
+        if as_folder {
+            std::fs::create_dir_all(&roster).unwrap();
+            std::fs::write(roster.join("notes"), b"mine").unwrap();
+            seem_mounted(&roster);
+        } else {
+            std::fs::write(&identity, b"mine").unwrap();
+        }
+        write_marker(&join, &[7; 32]);
+        let cleared = start_over(&join);
+        seem_unmounted();
+        cleared.unwrap();
+        assert!(!marked(&join), "as folder {as_folder}");
+        if as_folder {
+            assert_eq!(std::fs::read(roster.join("notes")).unwrap(), b"mine");
+        } else {
+            assert_eq!(std::fs::read(&identity).unwrap(), b"mine");
+        }
+    }
+}
+
 /// The removal itself keeps the same-device rule (#801 L1), for anything that changed after
 /// the check before it: retiring an identity whose roster store holds a folder on another
 /// device (marked so through the test seam) stops there, and what that folder holds stays.
