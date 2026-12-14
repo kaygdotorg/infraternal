@@ -122,8 +122,8 @@ pub(crate) enum State {
     /// a unit or its link, or a drop-in for the agent's unit, found by `server init` or refused
     /// by `up`. It may hold Secrets, so nothing here or in `up` moves it (#901,
     /// D545). `up`'s own commands that move it into a root-only folder the person keeps
-    /// (`install::state_and_manual_steps`) are printed on the lines before the text, so the two
-    /// never disagree; the person runs them, then `up`.
+    /// ([`opening`], from the same read that found it) are printed on the lines before the
+    /// text, so the two never disagree; the person runs them, then `up`.
     Foreign,
     /// [`Self::Foreign`] as `up` refused it for a join settle's marker (the agent folder this
     /// join didn't make, `Ended::ForeignAgent`). `up`'s recovery printed its commands for a
@@ -268,7 +268,7 @@ pub(crate) struct Facts {
     /// The agent folder or the agent's unit file exists.
     pub(crate) installed: bool,
     /// With no journal: `up` would print commands for an install it didn't make
-    /// (`install::state_and_manual_steps`).
+    /// (`install::state_and_unmade`).
     pub(crate) foreign: bool,
     /// With no journal: an agent unit sits in /run, /usr/lib or /lib/systemd/system.
     pub(crate) packaged: bool,
@@ -343,21 +343,51 @@ pub(crate) fn read_facts_owned(
     origin: &str,
     active: impl FnOnce() -> bool,
 ) -> io::Result<Facts> {
+    read_facts_and_steps(root, owner, origin, active).map(|(facts, _)| facts)
+}
+
+/// [`read_facts_owned`], and `up`'s commands for an install it didn't make when the facts
+/// call it foreign: both from one read of the journal and one scan of the paths, so the
+/// commands printed are exactly what the foreign state was judged on (#901).
+///
+/// # Errors
+/// The journal, a folder or the enrollment could not be read, or `up` would only name what
+/// it found, with no command.
+fn read_facts_and_steps(
+    root: &Path,
+    owner: u32,
+    origin: &str,
+    active: impl FnOnce() -> bool,
+) -> io::Result<(Facts, Option<String>)> {
     // The marker is probed before the journal or any folder: with it, only the root helper's
     // recovery may judge the install, and a locked or invalid journal must not decide first
     // (#901).
     if exists(&root.join(JOIN_DATA.trim_start_matches('/')).join(SETTLING))? {
-        return Ok(Facts {
+        let facts = Facts {
             settling: true,
             ..Facts::default()
-        });
+        };
+        return Ok((facts, None));
     }
     // The journal is validated before "no records" is believed: a directory, a symlink, or a
     // file that isn't root's private regular file is an error (unreadable), never an absent
     // journal that would make the agent folder look foreign (#901). An empty valid
     // journal is what a finished rollback leaves (`Journal::clear`): no records. The commands
     // for an install `up` didn't make come from the same read, so the two can't disagree.
-    let (install, steps) = super::install::state_and_manual_steps(root, owner)?;
+    let (install, unmade) = super::install::state_and_unmade(root, owner)?;
+    let steps = match unmade {
+        super::install::Unmade::Nothing => None,
+        super::install::Unmade::Commands(steps) => Some(steps),
+        // A path `up` only names, with no command, is nothing setup can hand over as commands
+        // to run. It reads as unreadable, and `up`, which the line says to run, names it
+        // itself.
+        super::install::Unmade::Named => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "an install path up names with no command",
+            ));
+        }
+    };
     let journal = install != InstallState::Absent;
     let committed = install == InstallState::Committed;
     let agent = root.join(super::SERVICE_DATA.trim_start_matches('/'));
@@ -393,7 +423,7 @@ pub(crate) fn read_facts_owned(
     } else {
         (false, false)
     };
-    Ok(Facts {
+    let facts = Facts {
         settling: false,
         journal,
         committed,
@@ -403,7 +433,8 @@ pub(crate) fn read_facts_owned(
         foreign,
         packaged,
         active: installed && active(),
-    })
+    };
+    Ok((facts, steps))
 }
 
 /// D's settled state from a read of its facts: `None` when `up` has to run, and
@@ -413,6 +444,30 @@ pub(crate) fn settle(facts: &io::Result<Facts>) -> Option<State> {
         Ok(facts) => classify(*facts),
         Err(_) => Some(State::Unreadable),
     }
+}
+
+/// What setup knows before it hands the computer to `up`: D's settled state ([`settle`], `None`
+/// when `up` has to run), and the text it prints above that state's line, `up`'s commands for
+/// an install it didn't make, only when the state is [`State::Foreign`], whose line says to
+/// run them. Both come from one read (`read_facts_and_steps`), and [`set_up`] prints exactly
+/// this, so a test reads what a person would see (#901, D545).
+pub(crate) fn opening(
+    root: &Path,
+    owner: u32,
+    origin: &str,
+    active: impl FnOnce() -> bool,
+) -> (Option<State>, Option<String>) {
+    let (facts, steps) = match read_facts_and_steps(root, owner, origin, active) {
+        Ok((facts, steps)) => (Ok(facts), steps),
+        Err(error) => (Err(error), None),
+    };
+    let state = settle(&facts);
+    let above = if state == Some(State::Foreign) {
+        steps
+    } else {
+        None
+    };
+    (state, above)
 }
 
 /// The agent's unit file under the filesystem root, as `up` writes it.
@@ -641,21 +696,14 @@ pub(crate) fn set_up(public_origin: Option<&str>) -> State {
     ) else {
         return State::Skipped(Skip::UntrustedProgram);
     };
-    if let Some(state) = settle(&read_facts(root, &origin, service_active)) {
-        if state != State::Foreign {
-            return state;
-        }
-        // The foreign line says to run the commands above: `up`'s own, printed as `up`
-        // prints them (D545). Read again here, so they name what is there now; if nothing is
-        // left to move, the join goes on, and if it can't be read, setup says so.
-        match super::install::state_and_manual_steps(root, 0) {
-            Ok((_, Some(steps))) => {
-                let _ = writeln!(&tty, "{steps}");
-                return state;
-            }
-            Ok((_, None)) => {}
-            Err(_) => return State::Unreadable,
-        }
+    // The foreign line says to run the commands above: `up`'s own, printed as `up` prints
+    // them (D545), from the same read that judged the state.
+    let (state, above) = opening(root, 0, &origin, service_active);
+    if let Some(above) = above {
+        let _ = writeln!(&tty, "{above}");
+    }
+    if let Some(state) = state {
+        return state;
     }
     let mut person = Terminal { tty };
     person.say(&format!(

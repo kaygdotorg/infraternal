@@ -365,17 +365,43 @@ pub(super) fn manual_steps(
     recovery: &journal::Snapshot,
     rerun: Rerun,
 ) -> io::Result<Option<String>> {
-    let running = fs::metadata("/proc/self/exe")
-        .ok()
-        .map(|program| (program.dev(), program.ino()));
     steps_text(
         root,
         owner,
         recovery,
         rerun,
-        running,
+        running_program(),
         manager_state(root, recovery),
     )
+}
+
+/// [`manual_steps`] for what one [`foreign_paths`] call already `found`, so a caller that
+/// needs the typed finding too (`server init`, #901 G2) scans once and gets the same text.
+///
+/// # Errors
+/// A path can't be read.
+pub(super) fn manual_steps_found(
+    root: &Path,
+    owner: u32,
+    recovery: &journal::Snapshot,
+    rerun: Rerun,
+    found: Found,
+) -> io::Result<Option<String>> {
+    steps_for(
+        found,
+        root,
+        owner,
+        rerun,
+        running_program(),
+        manager_state(root, recovery),
+    )
+}
+
+/// The device and inode of the program this process runs, or `None` when it can't be read.
+fn running_program() -> Option<(u64, u64)> {
+    fs::metadata("/proc/self/exe")
+        .ok()
+        .map(|program| (program.dev(), program.ino()))
 }
 
 /// The first sentence of every text here.
@@ -389,9 +415,28 @@ fn steps_text(
     recovery: &journal::Snapshot,
     rerun: Rerun,
     running: Option<(u64, u64)>,
+    manager: (bool, bool, bool),
+) -> io::Result<Option<String>> {
+    steps_for(
+        foreign_paths(root, owner, recovery)?,
+        root,
+        owner,
+        rerun,
+        running,
+        manager,
+    )
+}
+
+/// The text [`steps_text`] gives for what [`foreign_paths`] `found`.
+fn steps_for(
+    found: Found,
+    root: &Path,
+    owner: u32,
+    rerun: Rerun,
+    running: Option<(u64, u64)>,
     (stop, reload, reset): (bool, bool, bool),
 ) -> io::Result<Option<String>> {
-    let paths = match foreign_paths(root, owner, recovery)? {
+    let paths = match found {
         Found::Name(sentence) => {
             return Ok(Some(format!(
                 "{HEADER} {sentence} {}",

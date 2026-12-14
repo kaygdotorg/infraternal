@@ -117,10 +117,25 @@ pub(super) fn manual_steps_now(root: &Path, owner: u32) -> io::Result<Option<Str
     manual::manual_steps(root, owner, &recovery, manual::Rerun::Same)
 }
 
+/// What an infraternal agent install `up` didn't make leaves under a root, as `server init`
+/// needs it (#901 G2, `server_device`): from one scan ([`manual::foreign_paths`]), whether
+/// there is anything, and whether `up` would print commands for it or only name it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Unmade {
+    /// Nothing `up` would print commands for or name.
+    Nothing,
+    /// `up`'s own commands that move it aside, as `up` prints them ([`manual::manual_steps`],
+    /// D545).
+    Commands(String),
+    /// Something `up` only names, with no command: an unknown name, or a folder on the way
+    /// another account may change. There is nothing to hand the person as commands to run.
+    Named,
+}
+
 /// What `server init` reads about the install under `root` before it runs `up` (#901 G2,
-/// `server_device`): the install's state, and, only when no journal records an install, the
-/// commands for one `up` didn't make ([`manual::manual_steps`], D545), worked out from that
-/// same read of the journal.
+/// `server_device`): the install's state, and, only when no journal records an install, what
+/// an install `up` didn't make left ([`Unmade`]), worked out from that same read of the
+/// journal and one scan of the paths.
 ///
 /// One read serves both, so a journal that can't be read (a directory, a symlink, a file
 /// that isn't root's private regular file) is an error here and never an absent journal
@@ -132,31 +147,40 @@ pub(super) fn manual_steps_now(root: &Path, owner: u32) -> io::Result<Option<Str
 ///
 /// # Errors
 /// The install journal or a path can't be read.
-pub(super) fn state_and_manual_steps(
+pub(super) fn state_and_unmade(
     root: &Path,
     owner: u32,
-) -> io::Result<(crate::up_link_helper::InstallState, Option<String>)> {
+) -> io::Result<(crate::up_link_helper::InstallState, Unmade)> {
     let records = journal::inspect(root, owner)?;
     let state = state_of(&records);
-    let steps = if state == crate::up_link_helper::InstallState::Absent {
-        // A path `up` only names, with no command (an unknown name, or a folder on the way
-        // another account may change), is nothing setup can hand over as commands to run.
-        // It reads as unreadable, and `up`, which the line says to run, names it itself.
-        if matches!(
-            manual::foreign_paths(root, owner, &records)?,
-            manual::Found::Name(_)
-        ) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "an install path up names with no command",
-            ));
-        }
+    let unmade = if state == crate::up_link_helper::InstallState::Absent {
         // `server init` is run again as it was, so the steps end with the same command.
-        manual::manual_steps(root, owner, &records, manual::Rerun::Same)?
+        unmade_in(root, owner, &records, manual::Rerun::Same)?
     } else {
-        None
+        Unmade::Nothing
     };
-    Ok((state, steps))
+    Ok((state, unmade))
+}
+
+/// [`Unmade`] under `root` for the journal's `records`, from one scan: a name-only finding
+/// is [`Unmade::Named`], never turned into text, and anything else gets `up`'s commands for
+/// exactly what that scan found ([`manual::manual_steps_found`]).
+///
+/// # Errors
+/// A path can't be read.
+fn unmade_in(
+    root: &Path,
+    owner: u32,
+    records: &journal::Snapshot,
+    rerun: manual::Rerun,
+) -> io::Result<Unmade> {
+    Ok(match manual::foreign_paths(root, owner, records)? {
+        manual::Found::Name(_) => Unmade::Named,
+        found @ manual::Found::Move(_) => {
+            manual::manual_steps_found(root, owner, records, rerun, found)?
+                .map_or(Unmade::Nothing, Unmade::Commands)
+        }
+    })
 }
 
 /// Print the commands for an install `up` didn't make ([`RecoveryHold::manual_steps`]) to
