@@ -220,6 +220,13 @@ jobs:
           ((target_gib <= 90 && free_gib >= 80)) || reason="target ${target_gib} GiB, ${free_gib} GiB free"
           if [[ -n "$reason" ]]; then
             echo "starting $LANE/$slot cold: $reason"
+            # A build can leave read-only folders in the target (a Zig staging
+            # copy of a read-only Nix store path, #1047), and `rm -rf` cannot
+            # empty those, so the wipe makes the tree writable first. chmod -R
+            # never follows links it meets inside the tree; a target that is
+            # itself a link is only unlinked, never chmodded through.
+            # scripts/test-verify-architecture.py runs these two lines.
+            [[ -L "$target" ]] || chmod -R u+w -- "$target" 2>/dev/null || :
             rm -rf -- "$target"
             mkdir -p "$target"
             printf '%s\n' "$inputs" > "$slot_dir/toolchain"
