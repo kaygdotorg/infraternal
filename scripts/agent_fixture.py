@@ -31,6 +31,41 @@ HANG = 120
 # of a `test-only-fd-browser-peers` debug build, and the oracle's frames stay as they were.
 FD_BROWSER_PEER_ENV = 'INFRATERNAL_FD_BROWSER_PEER'
 
+# The bytes every `test-only-fd-browser-peers` build links (FD_BROWSER_PEERS_MARKER in the
+# agent's daemon.rs). A build without them serves no browser peers, so each terminal open is
+# refused as a plain plugin action; see require_browser_peer_build.
+FD_BROWSER_PEER_MARKER = b'infraternal-test-only-fd-browser-peers-v1'
+
+# Binaries already checked for the marker, by (path, size, mtime), so an oracle that restarts
+# its agent reads a large debug binary only once.
+_marked_builds = set()
+
+
+def require_browser_peer_build(binary):
+    """Refuse an agent binary built without `test-only-fd-browser-peers`, and say how to fix it.
+
+    Without the switch the agent never serves the stand-in browser, and every `terminal.open`
+    comes back "plugin action rejected", which reads like an agent bug. That happened when an
+    oracle test binary was rerun after `scripts/verify fast` (#974 take 2, #1006): its
+    CARGO_BIN_EXE_infraternal path had been rebuilt by a later row without the switch.
+    """
+    info = binary.stat()
+    key = (str(binary), info.st_size, info.st_mtime_ns)
+    if key in _marked_builds:
+        return
+    tail = b''
+    with open(binary, 'rb') as file:
+        while chunk := file.read(1 << 20):
+            if FD_BROWSER_PEER_MARKER in tail + chunk:
+                _marked_builds.add(key)
+                return
+            tail = chunk[-len(FD_BROWSER_PEER_MARKER):]
+    raise RuntimeError(
+        f'{binary} was built without test-only-fd-browser-peers, so it serves no stand-in '
+        'browser. Rebuild it by running the oracle through '
+        '`cargo test -p infraternal --features test-only-fd-browser-peers --test <name>`, '
+        'not a left-over test binary.')
+
 # Input frames that overload one stream whose shim handshake is held, on the private path.
 # The server link's shared dispatch retired a stream once its eight-command queue was full.
 # A browser link instead holds back a stalled stream: its relay awaits that same eight-slot
@@ -291,6 +326,7 @@ class Binary:
             raise FileNotFoundError(f'fixture binary not found: {self.binary}')
         if not os.access(self.binary, os.X_OK):
             raise PermissionError(f'fixture binary is not executable: {self.binary}')
+        require_browser_peer_build(self.binary)
         self.sock, test_peer = socket.socketpair()
         child_peer, agent_peer = browser_peer_pair(self.client_id)
         self.sock.settimeout(HANG)

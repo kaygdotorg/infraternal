@@ -1070,13 +1070,18 @@ rust_lane_host_rest() {
     # This probe is opt-in and stays outside the release feature sets.
     rust_run_gate "VNC Apple account probe" cargo test --locked --package infraternal-plugin-vnc --features apple-login
     rust_run_gate "SSH inode reuse fixture" scripts/test-ssh-inode-reuse
-    rust_run_gate "stand-in browser oracles" rust_test_fd_browser_peer_oracles
     if [[ "$mode" == final ]]; then
         rust_run_gate_skippable "privileged integration" verify_privileged
         rust_run_gate "mesh carrier recovery" verify_mesh_carriers
         rust_run_gate "nightly fuzz reporter" verify_nightly_fuzz
         rust_run_gate "strict umask fixtures" rust_test_strict_umask
     fi
+    # Last, after every row that rebuilds $CARGO_TARGET_DIR/debug/infraternal without the
+    # stand-in browser switch (privileged integration and mesh carrier recovery build package
+    # infraternal there too). The oracle test binaries a gate leaves behind run that path, so
+    # it must still be the switched build when the gate ends: an oracle rerun against the
+    # mesh-proof build had every terminal.open refused (#974 take 2, #1006).
+    rust_run_gate "stand-in browser oracles" rust_test_fd_browser_peer_oracles
 }
 
 # The cross lane; see rust_lane_host. Its caller points CARGO_TARGET_DIR at the nested target.
