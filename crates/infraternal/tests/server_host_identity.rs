@@ -17,6 +17,15 @@ use std::{
 };
 use uuid::Uuid;
 
+/// How long one read waits for the infraternal agent's next frame: a guard against a hang
+/// only, never a speed limit (#1049).
+///
+/// A read returns as soon as a frame arrives, and returns end-of-file once the agent's end of
+/// the socketpair closes, as it does when the agent exits. Only an agent that is alive and
+/// silent waits this long. The first frame follows a cold start of the real binary, which
+/// on a loaded build host took longer than the 20 s this used to allow (TRAIN run 72032).
+const AGENT_HANG: Duration = Duration::from_secs(300);
+
 /// A private scratch folder, removed on drop.
 struct Scratch(PathBuf);
 
@@ -78,9 +87,7 @@ impl Agent {
             .spawn()
             .unwrap();
         drop(theirs);
-        socket
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
+        socket.set_read_timeout(Some(AGENT_HANG)).unwrap();
         let mut agent = Self {
             child,
             socket,
@@ -121,7 +128,9 @@ impl Agent {
                 }
                 Err(DecodeError::Incomplete) => {
                     let mut buffer = vec![0; 64 * 1024];
-                    let read = self.socket.read(&mut buffer).unwrap();
+                    let read = self.socket.read(&mut buffer).unwrap_or_else(|error| {
+                        panic!("no frame from the infraternal agent within {AGENT_HANG:?}: {error}")
+                    });
                     assert_ne!(read, 0, "the infraternal agent closed its socket");
                     self.pending.extend_from_slice(&buffer[..read]);
                 }
