@@ -2680,7 +2680,7 @@ fn server_init_reads_an_installed_start_over_as_up_names_it() {
         super::server_device::Ended::InstalledStartOver
     );
     assert!(super::printed_steps(failure, server).is_some());
-    let line = super::server_device::State::InstalledStartOver.text(Some(server), "box");
+    let line = super::server_device::State::InstalledStartOver.text(Some(server));
     assert!(line.ends_with(super::INSTALLED_STEPS_NEXT), "{line}");
 }
 
@@ -2807,7 +2807,7 @@ fn printed_foreign_steps(root: &Path, server: &str) -> String {
         super::install::manual_steps_now(root, nix::unistd::geteuid().as_raw()).unwrap(),
         Some(steps.clone())
     );
-    let line = super::server_device::State::Foreign.text(Some(server), "box");
+    let line = super::server_device::State::Foreign.text(Some(server));
     assert!(
         line.ends_with(&format!("then run sudo infraternal up {server}.")),
         "{line}"
@@ -2849,7 +2849,7 @@ fn server_init_and_up_take_a_foreign_agent_folder_through_the_printed_steps() {
     let agent = machine.0.join("var/lib/infraternal/agent");
     assert!(agent.join("node-identity").exists());
     assert!(join.join("settling").exists());
-    let line = super::server_device::State::ForeignSettle.text(Some(server.as_str()), "box");
+    let line = super::server_device::State::ForeignSettle.text(Some(server.as_str()));
     assert!(
         line.ends_with(&format!(
             "then run sudo infraternal up {server} --start-over."
@@ -3102,7 +3102,7 @@ fn server_init_and_up_leave_a_packaged_agent_to_its_tool() {
     let (listener, server) = quiet_server();
     let state = super::server_device::State::PackagedAgent;
     assert_eq!(server_init_state(&machine.0, &server), Some(state));
-    super::install::assert_no_command(&state.text(Some(server.as_str()), "box"));
+    super::install::assert_no_command(&state.text(Some(server.as_str())));
     machine.service_stopped();
     assert_eq!(
         up_without_contact_at(&listener, &server),

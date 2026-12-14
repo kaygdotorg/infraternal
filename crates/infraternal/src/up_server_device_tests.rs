@@ -93,8 +93,8 @@ fn install_states_follow_the_journal_and_the_service() {
     assert_eq!(State::OtherServer.code(), "other_server");
     assert!(
         !State::OtherServer
-            .text(Some("https://a.example"), "d")
-            .contains("is a device:")
+            .text(Some("https://a.example"))
+            .contains("is now a device of this server")
     );
     // Without a journal, in `up`'s preflight order (D545): an install `up` would print
     // commands for comes before a packaged unit, which comes after those commands ran.
@@ -191,7 +191,7 @@ fn an_unreadable_journal_is_never_foreign_and_a_marker_still_wins() {
     assert_eq!(State::Unreadable.code(), "unreadable");
     assert!(
         !State::Unreadable
-            .text(Some("https://a.example"), "d")
+            .text(Some("https://a.example"))
             .contains("uninstall")
     );
     mark_settling(&root.0);
@@ -305,7 +305,7 @@ fn a_name_only_refusal_is_its_own_state_with_no_commands_above() {
     );
     assert_eq!(State::ForeignNamed.code(), "foreign_named");
     assert_ne!(State::ForeignNamed.code(), State::ForeignSettle.code());
-    let text = State::ForeignNamed.text(Some(ORIGIN), "box");
+    let text = State::ForeignNamed.text(Some(ORIGIN));
     assert!(!text.contains("commands above"), "{text}");
     assert!(
         text.ends_with(&format!("run sudo infraternal up {ORIGIN} --start-over.")),
@@ -326,7 +326,7 @@ fn a_name_with_a_control_character_is_unreadable_and_never_printed() {
         std::fs::write(base.join(name), "").unwrap();
         let state = settle(&facts_of(&root.0, || true));
         assert_eq!(state, Some(State::Unreadable), "{name:?}");
-        let text = State::Unreadable.text(Some(ORIGIN), "box");
+        let text = State::Unreadable.text(Some(ORIGIN));
         assert!(!text.chars().any(char::is_control), "{text:?}");
     }
 }
@@ -709,7 +709,7 @@ fn a_refused_agent_folder_is_foreign_and_never_moved_or_retried() {
     assert_eq!(state, State::ForeignSettle);
     assert_eq!(state.code(), "foreign");
     assert_eq!(runs, 1);
-    let text = State::ForeignSettle.text(Some("https://example.org"), "box");
+    let text = State::ForeignSettle.text(Some("https://example.org"));
     assert!(
         text.ends_with("Run the commands above, which keep its keys and any Secrets, then run sudo infraternal up https://example.org --start-over."),
         "{text}"
@@ -806,7 +806,7 @@ fn copy_says_device_and_names_the_next_command() {
         );
     }
     // A start-over names the address, as `up` takes it (#901).
-    let start_over = State::StartOver.text(address, "box");
+    let start_over = State::StartOver.text(address);
     assert!(
         start_over.ends_with("To join it again as a new device, run sudo infraternal up https://example.org --start-over."),
         "{start_over}"
@@ -814,7 +814,7 @@ fn copy_says_device_and_names_the_next_command() {
     // No step in Devices: nothing there can remove a device yet (#801 slice c, #1008), and a
     // way out must be one the person can carry out (D545).
     for state in [State::StartOver, State::OtherServer] {
-        let text = state.text(address, "box");
+        let text = state.text(address);
         assert!(!text.contains("Devices"), "{text}");
     }
     // The trusted-terminal lines are part of the prompt before Enter (#901).
@@ -834,10 +834,10 @@ fn copy_says_device_and_names_the_next_command() {
         State::Unreadable,
     ];
     // Another tool's unit is the person's call: no command.
-    super::super::install::assert_no_command(&State::PackagedAgent.text(address, "box"));
+    super::super::install::assert_no_command(&State::PackagedAgent.text(address));
     let lines = states
         .iter()
-        .map(|state| state.text(address, "box"))
+        .map(|state| state.text(address))
         .chain(skips.iter().map(|skip| skip.text(address)));
     for line in lines {
         let lower = line.to_lowercase();
@@ -850,22 +850,15 @@ fn copy_says_device_and_names_the_next_command() {
     }
 }
 
-/// The joined line names the device as the server names a joining device, the first label
-/// of the host name in lower case, never the kernel's whole host name, and names none when
-/// the host name says nothing (#901).
+/// The joined line claims no device name: the device keeps none of its own, and one worked
+/// out from the host name could differ from the name the server gave it, so the line says
+/// where to find it instead (#901).
 #[test]
-fn the_joined_line_names_the_device_not_the_host_name() {
-    assert_eq!(super::device_name_of("Box.example.lan"), "box");
-    assert_eq!(super::device_name_of("box"), "box");
-    assert_eq!(super::device_name_of("localhost"), "");
-    assert_eq!(super::device_name_of(""), "");
+fn the_joined_line_claims_no_device_name() {
+    let text = State::Joined.text(Some(ORIGIN));
     assert_eq!(
-        State::Joined.text(Some(ORIGIN), "box"),
-        "This computer is a device: box."
-    );
-    assert_eq!(
-        State::Joined.text(Some(ORIGIN), ""),
-        "This computer is a device."
+        text,
+        "This computer is now a device of this server; you'll find it in Devices."
     );
 }
 
@@ -877,7 +870,7 @@ fn the_joined_line_names_the_device_not_the_host_name() {
 /// (#901).
 #[test]
 fn another_servers_device_moves_here_only_through_a_checked_copy() {
-    let text = State::OtherServer.text(Some(ORIGIN), "box");
+    let text = State::OtherServer.text(Some(ORIGIN));
     assert!(
         text.contains(r#"sudo "$copy" uninstall --system"#),
         "{text}"
@@ -888,7 +881,7 @@ fn another_servers_device_moves_here_only_through_a_checked_copy() {
     );
     assert!(!text.contains("sudo infraternal"), "{text}");
     assert!(!text.contains("Devices"), "{text}");
-    let unusable = State::OtherServer.text(Some("https://a$(id).example"), "box");
+    let unusable = State::OtherServer.text(Some("https://a$(id).example"));
     assert!(
         unusable.contains(r#"sudo "$copy" uninstall --system"#),
         "{unusable}"
@@ -900,7 +893,7 @@ fn another_servers_device_moves_here_only_through_a_checked_copy() {
     assert!(!unusable.contains("sudo infraternal"), "{unusable}");
     assert!(!unusable.contains("$(id)"), "{unusable}");
     super::super::TEST_ARCH.set(Some("aarch64"));
-    let elsewhere = State::OtherServer.text(Some(ORIGIN), "box");
+    let elsewhere = State::OtherServer.text(Some(ORIGIN));
     super::super::TEST_ARCH.set(None);
     assert!(
         elsewhere.ends_with(super::super::UNINSTALL_THEN_ADD_DEVICE),
@@ -937,24 +930,24 @@ fn a_host_with_shell_characters_is_never_printed_in_a_command() {
     ];
     let lines = states
         .iter()
-        .map(|state| state.text(Some(origin.as_str()), "box"))
+        .map(|state| state.text(Some(origin.as_str())))
         .chain(skips.iter().map(|skip| skip.text(Some(origin.as_str()))));
     for line in lines {
         assert!(!line.contains("a$(id)"), "{line}");
     }
     for line in [
-        State::Pending.text(Some(origin.as_str()), "box"),
-        State::Foreign.text(Some(origin.as_str()), "box"),
+        State::Pending.text(Some(origin.as_str())),
+        State::Foreign.text(Some(origin.as_str())),
         Skip::NoTerminal.text(Some(origin.as_str())),
     ] {
         assert!(line.contains("sudo infraternal up <address>"), "{line}");
     }
     assert!(
         State::StartOver
-            .text(Some(origin.as_str()), "box")
+            .text(Some(origin.as_str()))
             .contains("sudo infraternal up <address> --start-over"),
     );
-    let quoted = State::Pending.text(Some("https://[2001:db8::1]"), "box");
+    let quoted = State::Pending.text(Some("https://[2001:db8::1]"));
     assert!(
         quoted.contains("sudo infraternal up 'https://[2001:db8::1]' "),
         "{quoted}"

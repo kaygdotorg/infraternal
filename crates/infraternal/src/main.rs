@@ -2699,10 +2699,7 @@ fn install_server(
             #[cfg(all(machine_up, target_os = "linux"))]
             if let Some(device) = device {
                 let state = device.set_up();
-                println!(
-                    "\n{}",
-                    state.text(device.origin.as_deref(), &up::server_device::device_name())
-                );
+                println!("\n{}", state.text(device.origin.as_deref()));
             }
             ExitCode::SUCCESS
         }
