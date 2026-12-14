@@ -1687,6 +1687,29 @@ async fn a_failed_look_for_the_identity_holds_the_installer() {
     assert!(marked(&join));
 }
 
+/// The undo's look for the mesh folder in the agent's folder fails (#801 L1; the test seam
+/// fails it as a transient I/O error would): only "nothing there" means no mesh folder to
+/// reset, so the undo refuses with nothing changed ([`Unchanged`]) instead of moving the
+/// identity back still bound to the failed install's enrolment. The identity, its mesh
+/// folder and the marker stay in the agent's folder.
+#[cfg(feature = "plugin-mesh")]
+#[tokio::test]
+async fn a_failed_look_for_the_mesh_folder_changes_nothing() {
+    let root = Scratch::new();
+    let (join, _, settle, agent) = settled_join(&root).await;
+    let settle = settle.failing_undo_at(UndoStep::MeshLookup);
+    settle.apply(&agent).unwrap();
+    let identity = agent.join(IDENTITY_FOLDER);
+    let before = tree_of(&identity);
+    let refused = settle.undo(&agent).unwrap_err();
+    assert!(left_unchanged(&refused), "{refused}");
+    assert_eq!(refused.to_string(), "the test stopped the undo here");
+    assert!(settle.may_leave_keys_for_rollback());
+    assert_eq!(tree_of(&identity), before);
+    assert!(identity.join(MESH_FOLDER).is_dir());
+    assert!(marked(&join));
+}
+
 /// The undo after a failed start (#801 L1) checks the identity's agent folders before it
 /// resets the mesh folder or takes back the pin: with the roster store in the agent's folder
 /// on another device (marked so through the test seam), the undo fails with nothing changed,

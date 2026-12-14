@@ -328,8 +328,14 @@ fn marker_installation(contents: &[u8]) -> Option<uuid::Uuid> {
     }
 }
 
-/// Whether `path` exists, not following a final link.
-fn present(path: &Path) -> io::Result<bool> {
+/// Whether something is at `path`, looked at without following a final link: `false` only
+/// when nothing is there (#801 L1). Recovery, the undo and the start-over read every other
+/// failure to look as an error, never as nothing being there: a transient error must not
+/// send a step down the path for a missing identity, mesh folder or marker.
+///
+/// # Errors
+/// The look failed for any reason other than nothing being there.
+pub(super) fn present(path: &Path) -> io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),

@@ -535,6 +535,10 @@ pub(super) enum UndoStep {
     Lookup,
     /// Before anything moved: the identity stays in the agent's folder.
     Reset,
+    /// The look for the mesh folder in the agent's folder, before its reset: it fails as an
+    /// I/O error would. Only the mesh build has a mesh folder to look for.
+    #[cfg(feature = "plugin-mesh")]
+    MeshLookup,
     /// After the identity moved back, before the pin is taken back.
     Unpin,
 }
@@ -730,10 +734,11 @@ impl Settle {
     ///
     /// # Errors
     /// A folder in the identity on another device, a link on a key's or roster's path, a key
-    /// or the anchor that is not a plain file, or a failed look for where the identity is, all
-    /// refused before anything changed ([`Unchanged`]), or any other error. Until the identity
-    /// is shown out of `agent`, [`Self::may_leave_keys_for_rollback`] stays true, and
-    /// [`activate_settled`] holds the installer on either, so the keys stay.
+    /// or the anchor that is not a plain file, or a failed look for where the identity or its
+    /// mesh folder is, all refused before anything changed ([`Unchanged`]), or any other
+    /// error. Until the identity is shown out of `agent`,
+    /// [`Self::may_leave_keys_for_rollback`] stays true, and [`activate_settled`] holds the
+    /// installer on either, so the keys stay.
     pub(super) fn undo(&self, agent: &Path) -> io::Result<Undone> {
         let from = agent.join(IDENTITY_FOLDER);
         let to = self.join.data.join(IDENTITY_FOLDER);
@@ -745,9 +750,9 @@ impl Settle {
         #[cfg(test)]
         let looked = self
             .undo_fails_at(UndoStep::Lookup)
-            .and_then(|()| Self::identity_in(&from));
+            .and_then(|()| recover_settle::present(&from));
         #[cfg(not(test))]
-        let looked = Self::identity_in(&from);
+        let looked = recover_settle::present(&from);
         let present = looked.map_err(unchanged)?;
         // The agent folders the undo resets or removes are checked where the identity is now,
         // before anything changes (#801 L1); a refusal is a failed undo, so the marker stays.
@@ -775,27 +780,22 @@ impl Settle {
         Ok(undone)
     }
 
-    /// Whether something is at `identity`, the identity's place in the agent's folder, looked
-    /// at without following a link: `false` only when nothing is there. It needs nothing from
-    /// the settle; [`Self::undo`] adds the test seam ([`UndoStep::Lookup`]) in front of it.
-    ///
-    /// # Errors
-    /// The look failed for any reason other than nothing being there.
-    fn identity_in(identity: &Path) -> io::Result<bool> {
-        match std::fs::symlink_metadata(identity) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
     /// The mesh half of [`Self::undo`], in the agent's folder before the move back.
     #[cfg(feature = "plugin-mesh")]
     fn reset_mesh_key(&self, agent: &Path, identity: &Path) -> io::Result<Undone> {
         use infraternal_plugin_mesh::node::{Node, needs_start_over};
 
         let mesh = identity.join(MESH_FOLDER);
-        if std::fs::symlink_metadata(&mesh).is_err() {
+        // Only "nothing there" means there is no mesh folder to reset (#801 L1): any other
+        // failure to look is a refusal before anything changed, never read as no folder,
+        // which would move the identity back still bound to the failed install's enrolment.
+        #[cfg(test)]
+        let looked = self
+            .undo_fails_at(UndoStep::MeshLookup)
+            .and_then(|()| recover_settle::present(&mesh));
+        #[cfg(not(test))]
+        let looked = recover_settle::present(&mesh);
+        if !looked.map_err(unchanged)? {
             return Ok(Undone::Kept);
         }
         let Some(named) = self.named_wireguard_key() else {
