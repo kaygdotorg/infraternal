@@ -1242,10 +1242,18 @@ pub(super) fn open_join_folder(join: &Path) -> io::Result<()> {
 
 /// The pending join's identity home in `join`: its stored installation ID, or a fresh one.
 ///
+/// The identity's folders are checked where they are right after the pending join is opened
+/// (`join_dir::check_identity_at`, #801 L1), before anything reads or writes in them: the
+/// offer that follows makes the identity key and the mesh key there when they are missing,
+/// and through a link, or into a folder mounted from another device, those keys would land
+/// outside this device's identity.
+///
 /// # Errors
-/// The folder or its key file breaks a rule.
+/// The folder or its key file breaks a rule, or a folder of the identity is on another
+/// device or reached through a link.
 pub(super) fn join_home(join: &Path) -> io::Result<IdentityHome> {
     open_join_folder(join)?;
+    join_dir::check_identity_at(join)?;
     let installation = infraternal_agent::browser_peers::stored_installation(join)?
         .unwrap_or_else(uuid::Uuid::new_v4);
     Ok(IdentityHome {
