@@ -1163,7 +1163,8 @@ mod tests {
     /// folder is made, with the reason named. So does a new folder that isn't the empty one
     /// `mktemp` made in the checked home: one swapped for a link between `mktemp` and the
     /// check (`redirect`), one `realpath` can't resolve (`unresolved`), one of another name
-    /// (`named`) and one with an installer already in it (`filled`). An installer that swaps
+    /// (`named`) and one with an installer already in it (`filled`). A new folder any account
+    /// can write (`open`) is stopped by its own walk before the download. An installer that swaps
     /// the folder for a link to another one, with a copy there, stops it before the
     /// uninstall: the copy must be at its real path. So does one that saves a copy any
     /// account can write: the copy is walked again.
@@ -1178,6 +1179,7 @@ mod tests {
             "unresolved",
             "named",
             "filled",
+            "open",
             "swapped",
             "copy",
         ] {
@@ -1205,6 +1207,10 @@ mod tests {
                 "named" => stand_in(
                     "mktemp",
                     &format!("d=$({system} mktemp \"$@\") && mv \"$d\" \"$d-x\" && echo \"$d-x\""),
+                ),
+                "open" => stand_in(
+                    "mktemp",
+                    &format!("d=$({system} mktemp \"$@\") && chmod 0777 \"$d\" && echo \"$d\""),
                 ),
                 "filled" => stand_in(
                     "mktemp",
@@ -1276,6 +1282,14 @@ mod tests {
                         real.join(line_break("team")).display()
                     ),
                     "{case}"
+                ),
+                "open" => assert!(
+                    stderr.starts_with(&format!(
+                        "Another account can change {}/infraternal.",
+                        real.join("elsewhere").display()
+                    )) && stderr.ends_with(", so these commands stop here.\n")
+                        && !stderr.contains("/infraternal, so"),
+                    "{case}: {stderr}"
                 ),
                 "redirect" | "unresolved" | "named" | "filled" => assert!(
                     stderr.starts_with(&format!(
