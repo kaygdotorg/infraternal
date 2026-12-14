@@ -69,12 +69,12 @@ use tokio::sync::watch as channel;
 use crate::browser_peers::{IDENTITY_DIRECTORY, IdentityHome, MESH_DIRECTORY, private_directory};
 
 /// File inside [`IDENTITY_DIRECTORY`] holding the anchor.
-const ANCHOR_FILE: &str = "roster-anchor";
+pub(crate) const ANCHOR_FILE: &str = "roster-anchor";
 /// Folder inside [`IDENTITY_DIRECTORY`] holding the pin store.
-const STORE_DIRECTORY: &str = "roster";
+pub(crate) const STORE_DIRECTORY: &str = "roster";
 /// File inside [`IDENTITY_DIRECTORY`] naming the one deployment this host signs a genesis
 /// record for.
-const GENESIS_DEPLOYMENT_FILE: &str = "genesis-deployment";
+pub(crate) const GENESIS_DEPLOYMENT_FILE: &str = "genesis-deployment";
 
 /// The process-wide roster: the pin (if admitted) and the published view.
 struct Held {
@@ -132,6 +132,7 @@ pub mod link;
 /// `up --rejoin` on the host's side.
 #[path = "host_roster_rejoin.rs"]
 mod rejoin;
+pub(crate) use rejoin::{CURRENT_LINK, REJOINING_FILE, SETS_DIRECTORY};
 
 /// The one roster of this process, loaded from the identity home on first use.
 fn held() -> &'static Held {

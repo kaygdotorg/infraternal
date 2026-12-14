@@ -1009,6 +1009,30 @@ const IDENTITY_MARKER: [u8; 4] = *b"INI1";
 const IDENTITY_FILE_BYTES: usize = IDENTITY_MARKER.len() + 16 + infraternal_sig::SECRET_KEY_BYTES;
 /// Folder inside [`IDENTITY_DIRECTORY`] that holds the mesh node's files.
 pub(crate) const MESH_DIRECTORY: &str = "mesh";
+/// File inside [`IDENTITY_DIRECTORY`] holding a prepared key rotation (`host_rotation`).
+pub(crate) const ROTATION_PENDING_FILE: &str = "rotation-pending";
+
+/// Every name the infraternal agent writes inside [`IDENTITY_DIRECTORY`]:
+/// - the identity key and the mesh folder;
+/// - the roster anchor, the pin store and the genesis deployment (`host_roster`);
+/// - the re-joining state, its roster sets and their pointer;
+/// - a prepared key rotation (`host_rotation`).
+///
+/// Each entry is the constant the agent itself writes with, so a renamed file stays in the
+/// list. `up --start-over` removes these names from a pending join's identity folder and
+/// nothing else (#801 L1). A file the agent starts writing there belongs in this list; `up`
+/// keeps and names one that is missing, and never removes it.
+pub const IDENTITY_ENTRIES: [&str; 9] = [
+    IDENTITY_FILE,
+    MESH_DIRECTORY,
+    crate::host_roster::ANCHOR_FILE,
+    crate::host_roster::STORE_DIRECTORY,
+    crate::host_roster::GENESIS_DEPLOYMENT_FILE,
+    crate::host_roster::REJOINING_FILE,
+    crate::host_roster::SETS_DIRECTORY,
+    crate::host_roster::CURRENT_LINK,
+    ROTATION_PENDING_FILE,
+];
 
 /// The folder where this host's mesh node keeps its files, its `WireGuard` private key included.
 ///

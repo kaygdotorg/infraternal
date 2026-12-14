@@ -28,6 +28,8 @@ use std::path::Path;
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
+use infraternal_agent::browser_peers::IDENTITY_ENTRIES;
+
 use super::{Cleared, IDENTITY_FOLDER, MarkerProof, RETIRED_PREFIX, SETTLING};
 
 /// Which file a check was about: its device and inode numbers. A removal compares the entry
@@ -61,25 +63,6 @@ impl FileId {
         }
     }
 }
-
-/// The names the infraternal agent and `up` write in an identity folder ([`IDENTITY_FOLDER`]),
-/// so a start-over removes these and nothing else: the identity key (`browser_peers`), its
-/// mesh folder, the roster anchor, the pin store and the genesis deployment (`host_roster`),
-/// the re-joining state, its roster sets and their pointer (`host_roster_rejoin`), and a
-/// prepared key rotation (`host_rotation`), and the agent's half-written copies of them
-/// ([`agent_entry`]). The agent's modules keep these names private; a name added there
-/// without being added here is kept and named, never removed.
-const IDENTITY_ENTRIES: [&str; 9] = [
-    "key",
-    "mesh",
-    "roster-anchor",
-    "roster",
-    "genesis-deployment",
-    "roster-rejoining",
-    "roster-sets",
-    "roster-current",
-    "rotation-pending",
-];
 
 /// The pending join folder, open (see the module docs), with the folder it is in, so the
 /// folder itself can be removed through that one too.

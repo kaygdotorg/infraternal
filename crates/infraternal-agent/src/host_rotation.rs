@@ -42,8 +42,9 @@ use zeroize::Zeroizing;
 
 use crate::browser_peers::{self, IDENTITY_DIRECTORY, IdentityHome};
 
-/// Fixed-size journal containing exactly one prepared rotation.
-const PENDING_FILE: &str = "rotation-pending";
+/// Fixed-size journal containing exactly one prepared rotation. Its name is kept with the
+/// identity folder's other names ([`browser_peers::IDENTITY_ENTRIES`]).
+const PENDING_FILE: &str = browser_peers::ROTATION_PENDING_FILE;
 /// Identifies this version of the journal format.
 const MARKER: [u8; 4] = *b"IRR1";
 /// Fixed size prevents an oversized file from entering memory.

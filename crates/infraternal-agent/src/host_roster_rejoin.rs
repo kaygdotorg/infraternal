@@ -35,11 +35,11 @@ use super::{
 use crate::browser_peers::{IDENTITY_DIRECTORY, IdentityHome, private_directory};
 
 /// File inside [`IDENTITY_DIRECTORY`] whose presence means "re-joining".
-pub(super) const REJOINING_FILE: &str = "roster-rejoining";
+pub(crate) const REJOINING_FILE: &str = "roster-rejoining";
 /// Folder inside [`IDENTITY_DIRECTORY`] holding one folder per roster set.
-pub(super) const SETS_DIRECTORY: &str = "roster-sets";
+pub(crate) const SETS_DIRECTORY: &str = "roster-sets";
 /// Symlink inside [`IDENTITY_DIRECTORY`] naming the set in force.
-pub(super) const CURRENT_LINK: &str = "roster-current";
+pub(crate) const CURRENT_LINK: &str = "roster-current";
 
 /// Where [`finish_in`] stops, for the crash-point tests: each stage is a point a crash could
 /// interrupt, and the test checks what a restart finds there.
