@@ -49,6 +49,10 @@ pub(crate) enum Skip {
     NoTerminal,
     /// The terminal passes through the server, which would see the link (contract §4).
     Relayed,
+    /// No program setup could run as `up` is proven root's: `/usr/local/bin/infraternal`, or
+    /// this process's own program when that isn't there, could be changed by an account other
+    /// than root (`up_program`). Setup runs nothing as root it can't prove (#901).
+    UntrustedProgram,
 }
 
 impl Skip {
@@ -59,6 +63,7 @@ impl Skip {
             Self::NoOrigin => "no_origin",
             Self::NoTerminal => "no_terminal",
             Self::Relayed => "relayed",
+            Self::UntrustedProgram => "untrusted_program",
         }
     }
 
@@ -77,6 +82,12 @@ impl Skip {
             ),
             Self::Relayed => format!(
                 "This terminal passes through your server, so it can't show this computer's link. Run sudo infraternal up {address} over SSH or at the console."
+            ),
+            // `up` run as the person checks its own program before it asks for administrator
+            // access, and prints how to get a fresh copy when it refuses one, so this way out
+            // works whichever program the person's search path finds (D545).
+            Self::UntrustedProgram => format!(
+                "This computer was not set up as a device: the infraternal program here can be changed by an account other than root, so setup won't run it as root. Run infraternal up {address} in a terminal here, without sudo: it checks its own program before it asks for administrator access, and says how to get a fresh copy if it can't use this one."
             ),
         }
     }
@@ -581,6 +592,16 @@ pub(crate) fn set_up(public_origin: Option<&str>) -> State {
         return State::Skipped(Skip::NoTerminal);
     };
     let root = Path::new("/");
+    // Proven before anything is read or shown: setup runs `up` as root, so a program another
+    // account could swap is never run (#901).
+    let Some(program) = up_program(
+        root,
+        Path::new(super::PATH_BINARY),
+        std::env::current_exe().ok().as_deref(),
+        0,
+    ) else {
+        return State::Skipped(Skip::UntrustedProgram);
+    };
     if let Some(state) = settle(&read_facts(root, &origin, service_active)) {
         if state != State::Foreign {
             return state;
@@ -608,7 +629,7 @@ pub(crate) fn set_up(public_origin: Option<&str>) -> State {
             let tty = child_tty
                 .as_ref()
                 .map_err(|error| io::Error::from(error.kind()))?;
-            run_up(&origin, tty)
+            run_up(&program, &origin, tty)
         },
         || read_facts(root, &origin, service_active),
     )
@@ -639,11 +660,11 @@ fn service_active() -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// Run `up <origin> --json` once, with this very executable. Its stdin and stderr are the
-/// terminal, where it shows the link; its stdout, which holds only its JSON result, comes
-/// back here and is read by [`read_end`].
-fn run_up(origin: &str, tty: &File) -> io::Result<Ended> {
-    let output = Command::new(up_program(Path::new(super::PATH_BINARY))?)
+/// Run `up <origin> --json` once, with `program`, the one [`up_program`] proved. Its stdin
+/// and stderr are the terminal, where it shows the link; its stdout, which holds only its
+/// JSON result, comes back here and is read by [`read_end`].
+fn run_up(program: &Path, origin: &str, tty: &File) -> io::Result<Ended> {
+    let output = Command::new(program)
         .arg("up")
         .arg(origin)
         .arg("--json")
@@ -654,23 +675,57 @@ fn run_up(origin: &str, tty: &File) -> io::Result<Ended> {
     Ok(read_end(output.status.success(), &output.stdout))
 }
 
-/// The program setup runs as `up`: `path_binary` (`/usr/local/bin/infraternal`) when it is
-/// there, else this process's own executable.
+/// The program setup runs as `up` under the filesystem `root` (`/` in production), as the
+/// path it is proven at, or `None` when it can't be proven `owner`'s (root in production).
 ///
-/// A system server install publishes that path, and it is what `sudo infraternal up` finds
-/// in the person's search path, so setup runs the program the printed commands name. `up`
-/// refuses, as `LocalExecutable`, a program any account but root could change (JL1-UP r13,
-/// #901): a copy of `infraternal` in a home folder that ran `sudo ./infraternal
-/// server init` would make every setup join fail before it starts.
+/// `path_binary` (`/usr/local/bin/infraternal` under `root`) comes first: a system server
+/// install publishes it, and it is what `sudo infraternal up` finds in the person's search
+/// path, so setup runs the program the printed commands name. Only when nothing is there does
+/// setup fall back to `own`, this process's own program. A `path_binary` that is there but
+/// can't be proven is never passed over for `own`: the printed commands would then name a
+/// program setup refused (#901).
 ///
-/// # Errors
-/// Neither is there: `path_binary` is missing and this process's path can't be read.
-fn up_program(path_binary: &Path) -> io::Result<PathBuf> {
+/// Setup runs `up` as root, before `up`'s own check of its program (`LocalExecutable`) runs,
+/// so this check is root's own: see [`proven_program`].
+fn up_program(root: &Path, path_binary: &Path, own: Option<&Path>, owner: u32) -> Option<PathBuf> {
     match std::fs::symlink_metadata(path_binary) {
-        Ok(_) => Ok(path_binary.to_owned()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => std::env::current_exe(),
-        Err(error) => Err(error),
+        Ok(_) => proven_program(root, path_binary, owner),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            own.and_then(|own| proven_program(root, own, owner))
+        }
+        Err(_) => None,
     }
+}
+
+/// `program`'s real path under `root` when only `owner` can change it, else `None`.
+///
+/// The path is resolved once (a link such as `/usr/local/bin/infraternal` leads to its
+/// image), then walked again from `root` one folder at a time, never following a link
+/// (`pinned::walk`): every folder on the way must be `owner`'s and not writable by group or
+/// others, and the program a regular file of `owner`'s that group and others can't write.
+/// Once that holds, only `owner` can change what the path names, so running it by that path
+/// runs what was checked.
+///
+/// Rejected: checking the program's own file only, which a folder another account can write
+/// lets that account swap; and following the link at run time, which would run what the link
+/// names then, not what was proven.
+fn proven_program(root: &Path, program: &Path, owner: u32) -> Option<PathBuf> {
+    let root = std::fs::canonicalize(root).ok()?;
+    let program = std::fs::canonicalize(program).ok()?;
+    let relative = program.strip_prefix(&root).ok()?;
+    let name = relative.file_name()?.to_str()?;
+    let folders = relative.parent()?.to_str()?;
+    let top = super::pinned::open_root(&root, owner).ok()?;
+    let folder = if folders.is_empty() {
+        top
+    } else {
+        super::pinned::walk(&top, folders, owner).ok().flatten()?
+    };
+    let found = super::pinned::stat_at(&folder, name).ok().flatten()?;
+    (super::pinned::is(&found, nix::libc::S_IFREG)
+        && found.st_uid == owner
+        && found.st_mode & 0o022 == 0)
+        .then_some(program)
 }
 
 /// The origin, state, wait-loop and copy tests (paper r6 §10.2).

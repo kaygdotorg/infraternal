@@ -683,18 +683,108 @@ fn copy_says_device_and_names_the_next_command() {
     }
 }
 
-/// Setup runs the published `/usr/local/bin/infraternal` as `up` when it is there, the program
-/// `sudo infraternal up` finds, and its own executable only when it isn't (JL1-UP r13).
+/// Write a program file at `relative` under `root`, mode `mode` whatever the umask, its
+/// folders made by [`PrivateRoot::folders`]. Its path.
+fn program_at(root: &PrivateRoot, relative: &str, mode: u32) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = root.0.join(relative);
+    if let Some(parent) = std::path::Path::new(relative).parent() {
+        root.folders(parent.to_str().unwrap());
+    }
+    std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    path
+}
+
+/// [`super::up_program`] under `root`, for this test's own account in the place of root, with
+/// `/usr/local/bin/infraternal` there and `own` as this process's program.
+fn program_under(root: &PrivateRoot, own: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    super::up_program(
+        &root.0,
+        &root.0.join("usr/local/bin/infraternal"),
+        own,
+        nix::unistd::geteuid().as_raw(),
+    )
+}
+
+/// The real path of `path`, as [`super::up_program`] gives it back.
+fn real(path: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(path).unwrap()
+}
+
+/// Setup runs the published `/usr/local/bin/infraternal` as `up` when it is there and proven,
+/// by the real path of the image it leads to, the program `sudo infraternal up` finds; its
+/// own program only when nothing is published there (#901).
 #[test]
 fn setup_runs_the_published_program_as_up() {
-    let folder = std::env::temp_dir().join(format!("up-program-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir(&folder).unwrap();
-    let published = folder.join("infraternal");
+    let root = PrivateRoot::new();
+    let own = program_at(&root, "opt/own/infraternal", 0o755);
+    assert_eq!(program_under(&root, Some(own.as_path())), Some(real(&own)));
+    let image = program_at(&root, "usr/local/lib/infraternal/infraternal", 0o755);
+    root.folders("usr/local/bin");
+    std::os::unix::fs::symlink(&image, root.0.join("usr/local/bin/infraternal")).unwrap();
     assert_eq!(
-        super::up_program(&published).unwrap(),
-        std::env::current_exe().unwrap()
+        program_under(&root, Some(own.as_path())),
+        Some(real(&image))
     );
-    std::os::unix::fs::symlink("/usr/local/lib/infraternal/infraternal", &published).unwrap();
-    assert_eq!(super::up_program(&published).unwrap(), published);
-    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(program_under(&root, None), Some(real(&image)));
+}
+
+/// A published `/usr/local/bin/infraternal` another account could change is never run as
+/// root, nor passed over for setup's own program: the image group or others may write, one
+/// in a folder they may write, a plain file they may write, and a link out of the root all
+/// skip the device as an untrusted program (#901).
+#[test]
+fn setup_never_runs_a_published_program_another_account_can_change() {
+    use std::os::unix::fs::PermissionsExt as _;
+    // The image itself is writable by its group.
+    let root = PrivateRoot::new();
+    let own = program_at(&root, "opt/own/infraternal", 0o755);
+    let image = program_at(&root, "usr/local/lib/infraternal/infraternal", 0o775);
+    root.folders("usr/local/bin");
+    let link = root.0.join("usr/local/bin/infraternal");
+    std::os::unix::fs::symlink(&image, &link).unwrap();
+    assert_eq!(program_under(&root, Some(own.as_path())), None);
+    // A sound image in a folder others may write.
+    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        program_under(&root, Some(own.as_path())),
+        Some(real(&image))
+    );
+    let folder = root.0.join("usr/local/lib/infraternal");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(program_under(&root, Some(own.as_path())), None);
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A plain file at the published path that others may write.
+    std::fs::remove_file(&link).unwrap();
+    std::fs::write(&link, b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o757)).unwrap();
+    assert_eq!(program_under(&root, Some(own.as_path())), None);
+    // A link that leaves the root.
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &link).unwrap();
+    assert_eq!(program_under(&root, Some(own.as_path())), None);
+}
+
+/// With nothing published, setup's own program runs only when proven: one another account
+/// could change, or in a folder others may write, skips the device, as does an own program
+/// that can't be read at all (#901).
+#[test]
+fn setup_never_runs_its_own_program_when_another_account_can_change_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = PrivateRoot::new();
+    let own = program_at(&root, "opt/own/infraternal", 0o755);
+    assert_eq!(program_under(&root, Some(own.as_path())), Some(real(&own)));
+    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o757)).unwrap();
+    assert_eq!(program_under(&root, Some(own.as_path())), None);
+    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let folder = root.0.join("opt/own");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o775)).unwrap();
+    assert_eq!(program_under(&root, Some(own.as_path())), None);
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(program_under(&root, None), None);
+    assert_eq!(
+        program_under(&root, Some(root.0.join("opt/own/missing").as_path())),
+        None
+    );
 }
