@@ -15,6 +15,7 @@ use std::{
     io::ErrorKind,
     os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _, symlink},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 /// A private scratch folder removed on drop.
@@ -46,7 +47,13 @@ const THIS_MAC: [u8; 32] = [7; 32];
 
 /// [`super::adopt_join_key`] on [`THIS_MAC`].
 fn adopt(join: &Path, state: &Path, expected: [u8; 32]) -> std::io::Result<()> {
-    adopt_join_key_on(join, state, expected, Some(THIS_MAC))
+    adopt_join_key_on(
+        join,
+        state,
+        expected,
+        Some(THIS_MAC),
+        &AtomicBool::new(false),
+    )
 }
 
 /// A pending join's key folder in `scratch` holding a fresh key; returns it and the key.
@@ -131,8 +138,13 @@ fn no_key_moves_without_this_macs_id_or_into_another_macs_folder() {
     let scratch = scratch();
     let (join, public) = join_with_key(&scratch);
     let state = scratch.0.join("state");
-    assert!(adopt_join_key_on(&join, &state, public, None).is_err());
+    let moved = AtomicBool::new(false);
+    assert!(adopt_join_key_on(&join, &state, public, None, &moved).is_err());
     assert!(!state.join(KEY_FILE).exists());
+    assert!(
+        !moved.load(Ordering::SeqCst),
+        "a refusal before the move marks nothing moved"
+    );
 
     crate::macos_machine::bind(&state, Some([8; 32])).expect("another Mac's record");
     assert!(adopt(&join, &state, public).is_err());
@@ -302,6 +314,44 @@ fn giving_back_a_key_that_is_gone_is_an_error() {
     assert_eq!(refused.kind(), ErrorKind::NotFound);
     assert!(!join.join(KEY_FILE).exists(), "no key appeared in the join");
     assert!(state.exists(), "the state folder stays for the caller");
+}
+
+/// An adoption that fails after the key left the join (a sync, or the removal of the emptied
+/// join folder) still reports the key moved (#876): the caller then gives it back before
+/// anything removes the state folder, and the next run offers the same key.
+#[test]
+fn an_adoption_that_fails_after_the_key_moved_reports_it_moved() {
+    for step in [
+        seams::AdoptStep::StateSync,
+        seams::AdoptStep::JoinSync,
+        seams::AdoptStep::RemoveJoin,
+        seams::AdoptStep::ParentSync,
+    ] {
+        let scratch = scratch();
+        let (join, public) = join_with_key(&scratch);
+        let state = scratch.0.join("state");
+        let moved = AtomicBool::new(false);
+
+        seams::fail_adopt_at(Some(step));
+        let failed = adopt_join_key_on(&join, &state, public, Some(THIS_MAC), &moved);
+        seams::fail_adopt_at(None);
+
+        assert!(failed.is_err(), "{step:?}: the adoption did not fail");
+        assert!(
+            moved.load(Ordering::SeqCst),
+            "{step:?}: the key moved unreported"
+        );
+        assert!(
+            state.join(KEY_FILE).exists(),
+            "{step:?}: the key is in the state"
+        );
+        return_join_key(&state, &join, public).expect("give back");
+        assert_eq!(
+            ensure_join_key(&join).expect("re-run").0,
+            public,
+            "{step:?}"
+        );
+    }
 }
 
 /// A failed look into the state folder stops the give-back (#876): it is never read as "no key

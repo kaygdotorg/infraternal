@@ -555,7 +555,9 @@ pub(super) struct Settle {
     #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
     mesh_state: Option<std::path::PathBuf>,
     /// Whether [`Self::apply`] moved the key into `mesh_state`, so [`Self::undo`] gives back
-    /// only a key it moved, never one an earlier install left there. It stays set until the
+    /// only a key it moved, never one an earlier install left there. The mesh crate sets it
+    /// just before the key leaves the pending join (`macos_key::adopt_join_key`), so an
+    /// adoption that fails after that still counts as moved (#876). It stays set until the
     /// undo has brought the key back ([`Self::may_leave_keys_for_rollback`]).
     #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
     moved_key: std::sync::atomic::AtomicBool,
@@ -694,10 +696,9 @@ impl Settle {
             ));
         };
         let mesh = self.join.data.join(IDENTITY_FOLDER).join(MESH_FOLDER);
-        infraternal_plugin_mesh::macos_key::adopt_join_key(&mesh, state, named)?;
-        self.moved_key
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        Ok(())
+        // The mesh crate marks the key moved itself, the moment it leaves the join: a sync or
+        // the removal of the emptied join can still fail after that (#876).
+        infraternal_plugin_mesh::macos_key::adopt_join_key(&mesh, state, named, &self.moved_key)
     }
 
     /// Without the mesh, a record that names a key cannot be honoured: refuse it.

@@ -35,7 +35,8 @@ fn adopted(scratch: &TestDirectory) -> (PathBuf, [u8; 32]) {
         .expect("join key")
         .0;
     let state = scratch.join("state");
-    crate::macos_key::adopt_join_key(&join, &state, public).expect("adopt on this Mac");
+    let moved = std::sync::atomic::AtomicBool::new(false);
+    crate::macos_key::adopt_join_key(&join, &state, public, &moved).expect("adopt on this Mac");
     (state, public)
 }
 

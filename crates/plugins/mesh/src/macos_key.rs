@@ -39,6 +39,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
@@ -192,11 +193,27 @@ const JOIN_FILES: [&str; 3] = [KEY_FILE, LEGACY_PENDING, ROTATION_LOG];
 /// `join`, the key last, so a crash leaves the key in one of the two folders. `join` is
 /// removed once empty. A refusal of the join folder or its key leaves both folders unchanged.
 ///
+/// `moved` is set just before the key is linked into `state`, and never cleared here: from
+/// then on the key may be out of `join` whatever this returns, since the syncs and the removal
+/// of `join` that follow can still fail (#876). A caller that sees it set must give the key
+/// back with [`return_join_key`] before anything removes `state`.
+///
 /// # Errors
 /// One of the refusals above (`PermissionDenied`, `AlreadyExists` or `NotFound`), or a
 /// filesystem error.
-pub fn adopt_join_key(join: &Path, state: &Path, expected: [u8; 32]) -> io::Result<()> {
-    adopt_join_key_on(join, state, expected, crate::macos_machine::fingerprint())
+pub fn adopt_join_key(
+    join: &Path,
+    state: &Path,
+    expected: [u8; 32],
+    moved: &AtomicBool,
+) -> io::Result<()> {
+    adopt_join_key_on(
+        join,
+        state,
+        expected,
+        crate::macos_machine::fingerprint(),
+        moved,
+    )
 }
 
 /// [`adopt_join_key`] with this Mac's machine ID given; tests pass their own.
@@ -205,6 +222,7 @@ pub(crate) fn adopt_join_key_on(
     state: &Path,
     expected: [u8; 32],
     machine: Option<[u8; 32]>,
+    moved: &AtomicBool,
 ) -> io::Result<()> {
     let refused = |what: &'static str| io::Error::new(io::ErrorKind::PermissionDenied, what);
     check_directory(join).map_err(|_| refused("the join key folder is not private"))?;
@@ -251,11 +269,22 @@ pub(crate) fn adopt_join_key_on(
     // The key last: until it moves, the join still holds a complete key.
     present.sort_by_key(|name| *name == KEY_FILE);
     for name in present {
+        if name == KEY_FILE {
+            moved.store(true, Ordering::SeqCst);
+        }
         move_file(&join.join(name), &state.join(name))?;
     }
+    #[cfg(test)]
+    seams::adopt_fails_at(seams::AdoptStep::StateSync)?;
     File::open(state)?.sync_all()?;
+    #[cfg(test)]
+    seams::adopt_fails_at(seams::AdoptStep::JoinSync)?;
     File::open(join)?.sync_all()?;
+    #[cfg(test)]
+    seams::adopt_fails_at(seams::AdoptStep::RemoveJoin)?;
     fs::remove_dir(join)?;
+    #[cfg(test)]
+    seams::adopt_fails_at(seams::AdoptStep::ParentSync)?;
     if let Some(parent) = join.parent() {
         File::open(parent)?.sync_all()?;
     }
@@ -352,20 +381,49 @@ pub fn return_join_key(state: &Path, join: &Path, expected: [u8; 32]) -> io::Res
     }
 }
 
-/// Test seams for the steps no real folder fails on demand (#876): the look into the state
-/// folder that [`return_join_key`] makes fails as a filesystem error would.
+/// Test seams for the steps no real folder fails on demand (#876): a step of
+/// [`adopt_join_key_on`] after the key moved, and the look into the state folder that
+/// [`return_join_key`] makes. Each fails as a filesystem error would.
 #[cfg(test)]
 pub(crate) mod seams {
     use std::{cell::Cell, io};
 
+    /// A step of [`super::adopt_join_key_on`] after the key moved into the state folder.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum AdoptStep {
+        /// The sync of the state folder.
+        StateSync,
+        /// The sync of the emptied join folder.
+        JoinSync,
+        /// The removal of the emptied join folder.
+        RemoveJoin,
+        /// The sync of the join folder's parent.
+        ParentSync,
+    }
+
     thread_local! {
+        /// The step at which this thread's next adoptions fail, if any.
+        static ADOPT_FAILS_AT: Cell<Option<AdoptStep>> = const { Cell::new(None) };
         /// Whether this thread's looks into the state folder fail.
         static STATE_LOOK_FAILS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Make this thread's adoptions fail at `step` (or at no step, with `None`).
+    pub(crate) fn fail_adopt_at(step: Option<AdoptStep>) {
+        ADOPT_FAILS_AT.with(|cell| cell.set(step));
     }
 
     /// Make this thread's looks into the state folder fail, or work again.
     pub(crate) fn fail_state_looks(fail: bool) {
         STATE_LOOK_FAILS.with(|cell| cell.set(fail));
+    }
+
+    /// An error when this thread's adoptions fail at `step`.
+    pub(super) fn adopt_fails_at(step: AdoptStep) -> io::Result<()> {
+        if ADOPT_FAILS_AT.with(Cell::get) == Some(step) {
+            return Err(io::Error::other("the test stopped the adoption here"));
+        }
+        Ok(())
     }
 
     /// An error when this thread's looks into the state folder fail.
