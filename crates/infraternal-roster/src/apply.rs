@@ -378,6 +378,13 @@ fn has_admin_key(state: &RosterState, account: &crate::ids::AccountId) -> bool {
 /// (JD4 review P2-3, #801). Every path that accepts a host approval (the
 /// builder, the keeper, a verifier, the join-link checks) runs through
 /// [`check_header_and_approver`], so this one refusal covers them all.
+///
+/// A rotation replaces a `WireGuard` key; it never grants the first one
+/// (#951). A host admitted without a mesh key (a setup claim, whose proof
+/// peers cannot check) would otherwise sign its own way into the mesh with
+/// no admin or person at any step. Its first key comes only from an
+/// enrollment peers can verify: today an admin's or its person's
+/// `ReplaceMachineKey`. A rotation that keeps no mesh key is still allowed.
 fn check_host_scope(
     state: &RosterState,
     op: &Operation,
@@ -399,6 +406,11 @@ fn check_host_scope(
     if record.kind != MachineKind::Host {
         return Err(RosterError::Refused(
             "only a host's own key approves its key rotation; a device's key approves nothing",
+        ));
+    }
+    if record.wireguard_key.is_none() && rotation.wireguard_key.is_some() {
+        return Err(RosterError::Refused(
+            "a host's own rotation never gives it a first WireGuard key; an admin or its person enrols it",
         ));
     }
     Ok(())

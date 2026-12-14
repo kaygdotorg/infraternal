@@ -18,8 +18,8 @@ use infraternal_roster::object::{
 };
 use infraternal_roster::setup::{SetupSecret, commit};
 use infraternal_roster::{
-    MachineRecord, Offer, Operation, PolicyId, RequestId, RosterError, SetupClaimOp, SetupPolicy,
-    TagId, Verifier, propose, prove_possession,
+    Approver, HostKeyRotation, MachineRecord, Offer, Operation, PolicyId, RequestId, RosterError,
+    SetupClaimOp, SetupPolicy, TagId, Verifier, propose, propose_rotation, prove_possession,
 };
 
 /// A clock the test sets by hand; `None` means untrusted.
@@ -649,6 +649,90 @@ fn setup_claims_with_a_wireguard_key_are_refused_on_replay() {
         Err(RosterError::Refused(
             "setup claims cannot carry a WireGuard key"
         ))
+    ));
+    assert_eq!(peer.head(), head);
+}
+
+/// A host admitted without a `WireGuard` key never gives itself one by its
+/// own rotation (#951). Two changes, both with valid signatures from the
+/// claimed identity and the keeper: the keyless admission is applied, and
+/// the host's rotation to a fresh mesh key is refused by the builder, the
+/// keeper and every peer that replays it. No admin or person signed either
+/// change, and peers cannot check the join key's secret, so this would let a
+/// keeper holding a live policy put an identity it controls into the mesh.
+#[test]
+fn a_keyless_claimed_host_never_rotates_into_a_first_wireguard_key() {
+    let (fx, mut keeper, _dir) = keeper();
+    let clock = TestClock(Cell::new(Some(1_000)));
+    let (policy_id, secret) = issue_policy(&fx, &mut keeper, (500, 2_000), 2, vec![]);
+    let (mut record, identity) = machine(vec![]);
+    record.mesh_v4 = None;
+    record.wireguard_key = None;
+    let request_id = RequestId::random().unwrap();
+    let statement = claim_statement(&fx.deployment, &policy_id, &request_id, &record);
+    let claim = SetupClaim {
+        policy_id,
+        request_id,
+        record: record.clone(),
+        proof: RawSignature::from_sig(&identity.sign(contexts::CLAIM, &statement.0).unwrap()),
+    };
+    keeper.claim_setup_use(&claim, &secret, &clock).unwrap();
+    let mut peer = fx.verifier();
+    for bytes in keeper.changes_after(0).unwrap() {
+        assert_eq!(peer.offer(&bytes).unwrap(), Offer::Applied);
+    }
+    assert_eq!(
+        peer.view()
+            .machine(&record.installation_id)
+            .unwrap()
+            .wireguard_key,
+        None
+    );
+    let head = peer.head();
+
+    let (fresh, fresh_secret) = machine(vec![]);
+    assert!(fresh.wireguard_key.is_some());
+    let rotation = HostKeyRotation {
+        installation_id: record.installation_id,
+        identity_key: fresh.identity_key,
+        wireguard_key: fresh.wireguard_key,
+        accepted_at: 1_000,
+    };
+    let refusal = "a host's own rotation never gives it a first WireGuard key; an admin or its person enrols it";
+    assert!(matches!(
+        propose_rotation(&peer.view(), rotation.clone(), &identity, &fresh_secret),
+        Err(RosterError::Refused(message)) if message == refusal
+    ));
+
+    // The same change built by hand, as a keeper and the claimed identity
+    // acting together could publish it.
+    let op = Operation::RotateHostKey(rotation);
+    let approver = Approver::Host(record.installation_id);
+    let mut forged = Delta {
+        header: Header {
+            deployment: head.deployment,
+            generation: head.generation + 1,
+            parent: head.digest,
+            object_type: ObjectType::Delta,
+        },
+        subject_sig: Some(prove_possession(&fx.deployment, &op, &fresh_secret).unwrap()),
+        op,
+        approver: Some(approver),
+        keeper_id: fx.keeper.delegation_id,
+        approver_sig: None,
+        keeper_sig: None,
+    };
+    let digest = forged.digest();
+    forged.approver_sig = Some(RawSignature::from_sig(
+        &identity.sign(approver.context(), &digest.0).unwrap(),
+    ));
+    assert!(matches!(
+        keeper.order(&forged.to_bytes(), &common::SystemClock),
+        Err(KeeperError::Refused(RosterError::Refused(message))) if message == refusal
+    ));
+    assert!(matches!(
+        peer.offer(&common::order(forged, &fx.keeper)),
+        Err(RosterError::Refused(message)) if message == refusal
     ));
     assert_eq!(peer.head(), head);
 }
