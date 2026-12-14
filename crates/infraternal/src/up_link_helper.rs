@@ -719,7 +719,15 @@ impl Settle {
         // Only "nothing there" sends the check to the pending join: any other failure to look
         // is a refusal before anything changed (#801 L1), never read as the identity being
         // back already.
-        let present = self.identity_in(&from).map_err(unchanged)?;
+        // In tests a settle made with [`UndoStep::Lookup`] fails the look, as a transient I/O
+        // error would.
+        #[cfg(test)]
+        let looked = self
+            .undo_fails_at(UndoStep::Lookup)
+            .and_then(|()| Self::identity_in(&from));
+        #[cfg(not(test))]
+        let looked = Self::identity_in(&from);
+        let present = looked.map_err(unchanged)?;
         // The agent folders the undo resets or removes are checked where the identity is now,
         // before anything changes (#801 L1); a refusal is a failed undo, so the marker stays.
         join_dir::check_identity_at(if present { agent } else { &self.join.data })
@@ -746,14 +754,12 @@ impl Settle {
     }
 
     /// Whether something is at `identity`, the identity's place in the agent's folder, looked
-    /// at without following a link: `false` only when nothing is there. In tests a settle made
-    /// with [`UndoStep::Lookup`] fails here, as a transient I/O error would.
+    /// at without following a link: `false` only when nothing is there. It needs nothing from
+    /// the settle; [`Self::undo`] adds the test seam ([`UndoStep::Lookup`]) in front of it.
     ///
     /// # Errors
     /// The look failed for any reason other than nothing being there.
-    fn identity_in(&self, identity: &Path) -> io::Result<bool> {
-        #[cfg(test)]
-        self.undo_fails_at(UndoStep::Lookup)?;
+    fn identity_in(identity: &Path) -> io::Result<bool> {
         match std::fs::symlink_metadata(identity) {
             Ok(_) => Ok(true),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),

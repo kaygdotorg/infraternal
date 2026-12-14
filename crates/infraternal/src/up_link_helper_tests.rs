@@ -1676,7 +1676,11 @@ async fn a_failed_look_for_the_identity_holds_the_installer() {
     assert!(kept_for_next_up(&error), "{error}");
     assert_eq!(error.to_string(), "the test stopped the undo here");
     assert!(held, "the installer was not held");
-    assert!(!before.is_empty());
+    assert_ne!(
+        before,
+        Vec::new(),
+        "the identity was not in the agent's folder"
+    );
     assert_eq!(tree_of(&identity), before);
     assert!(marked(&join));
 }
