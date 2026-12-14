@@ -1327,7 +1327,7 @@ fn the_link_undo_never_follows_a_link_to_a_set_outside_the_identity() {
         let sets = identity.join(rejoin::SETS_DIRECTORY);
         let named = match way {
             "sets link" => {
-                symlink(&outside, &sets).unwrap();
+                symlink(outside.as_path(), &sets).unwrap();
                 sets.clone()
             }
             "set link" => {
