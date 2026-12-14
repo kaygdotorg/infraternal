@@ -119,6 +119,7 @@ async fn a_user_mode_join_keeps_the_key_on_a_thread_and_pins_before_the_first_st
             Ok(())
         },
         |&mut ()| Ok(()),
+        |&mut ()| panic!("the installer is held only after a refused undo"),
     )
     .unwrap();
     assert!(started);

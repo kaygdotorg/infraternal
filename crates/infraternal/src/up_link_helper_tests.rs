@@ -1450,7 +1450,7 @@ async fn a_refused_pending_identity_stops_the_settle_before_its_marker() {
         assert_eq!(tree_of(&outside), outside_before, "linked {linked}");
         assert!(std::fs::symlink_metadata(agent.join(IDENTITY_FOLDER)).is_err());
         assert_eq!(
-            infraternal_agent::browser_peers::stored_installation(&join).unwrap(),
+            infraternal_agent::node_identity::stored_installation(&join).unwrap(),
             Some(settle.installation())
         );
     }
@@ -2373,6 +2373,7 @@ async fn a_macs_failed_start_keeps_its_key_and_starts_over_only_on_request() {
             Err(io::Error::other("the service did not start"))
         },
         |&mut ()| Ok(()),
+        |&mut ()| panic!("the installer is held only after a refused undo"),
     );
     assert_eq!(result.unwrap_err().to_string(), "the service did not start");
     assert!(mesh_key_back_in_join(&root.0, &join));
@@ -2653,6 +2654,7 @@ async fn a_macs_failed_undo_makes_the_next_run_start_over() {
         &mut (),
         |&mut ()| Err(io::Error::other("the service did not start")),
         |&mut ()| Ok(()),
+        |&mut ()| panic!("the installer is held only after a refused undo"),
     );
     assert_eq!(result.unwrap_err().to_string(), "the service did not start");
     assert!(marked(&join));
@@ -2681,6 +2683,7 @@ async fn a_macs_undo_cut_off_after_the_move_back_is_finished_next_time() {
         &mut (),
         |&mut ()| Err(io::Error::other("the service did not start")),
         |&mut ()| Ok(()),
+        |&mut ()| panic!("the installer is held only after a refused undo"),
     )
     .unwrap_err();
     assert!(marked(&join));

@@ -2445,7 +2445,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                infraternal_agent::browser_peers::stored_installation(&agent).unwrap(),
+                infraternal_agent::node_identity::stored_installation(&agent).unwrap(),
                 Some(settle.installation()),
                 "{case}"
             );
