@@ -859,16 +859,25 @@ fn up_program(root: &Path, path_binary: &Path, own: Option<&Path>, owner: u32) -
 /// Once that holds, only `owner` can change what the path names, so running it by that path
 /// runs what was checked.
 ///
+/// The path setup was given (the selector, such as `/usr/local/bin/infraternal`) is checked
+/// first, before it is resolved: its own folders must pass the same rule
+/// ([`selector_proven`]). Otherwise an account that may write `/usr/local/bin` could point
+/// the link at any program of `owner`'s, which the walk of the image alone would pass (#901).
+///
 /// Rejected: checking the program's own file only, which a folder another account can write
 /// lets that account swap; and following the link at run time, which would run what the link
 /// names then, not what was proven.
 fn proven_program(root: &Path, program: &Path, owner: u32) -> Option<PathBuf> {
-    let root = std::fs::canonicalize(root).ok()?;
+    let canonical_root = std::fs::canonicalize(root).ok()?;
+    let top = super::pinned::open_root(&canonical_root, owner).ok()?;
+    if !selector_proven(&top, root, &canonical_root, program, owner) {
+        return None;
+    }
+    let root = canonical_root;
     let program = std::fs::canonicalize(program).ok()?;
     let relative = program.strip_prefix(&root).ok()?;
     let name = relative.file_name()?.to_str()?;
     let folders = relative.parent()?.to_str()?;
-    let top = super::pinned::open_root(&root, owner).ok()?;
     let folder = if folders.is_empty() {
         top
     } else {
@@ -879,6 +888,34 @@ fn proven_program(root: &Path, program: &Path, owner: u32) -> Option<PathBuf> {
         && found.st_uid == owner
         && found.st_mode & 0o022 == 0)
         .then_some(program)
+}
+
+/// Whether the folders that hold `selector`, the path setup was given, are all `owner`'s
+/// and not writable by group or others, walked from `top` (the open `root`) one at a time
+/// without following a link (`pinned::walk`). `selector` is under `root` as given, or under
+/// its real path `canonical_root`.
+///
+/// What a path names is decided by its folders: whoever may write the folder holding a link
+/// may point it anywhere. So the selector's own folders are held to the rule the resolved
+/// image's are, and a folder on the way that is a link fails too, rather than being
+/// resolved. A selector with no folder under the root has none to check (#901).
+fn selector_proven(
+    top: &super::pinned::Folder,
+    root: &Path,
+    canonical_root: &Path,
+    selector: &Path,
+    owner: u32,
+) -> bool {
+    let Ok(relative) = selector
+        .strip_prefix(root)
+        .or_else(|_| selector.strip_prefix(canonical_root))
+    else {
+        return false;
+    };
+    let Some(folders) = relative.parent().and_then(Path::to_str) else {
+        return false;
+    };
+    folders.is_empty() || matches!(super::pinned::walk(top, folders, owner), Ok(Some(_)))
 }
 
 /// The origin, state, wait-loop and copy tests (#901 own-device paper §10.2).

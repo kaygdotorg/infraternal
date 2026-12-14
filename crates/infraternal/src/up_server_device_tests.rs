@@ -1069,3 +1069,33 @@ fn setup_never_runs_its_own_program_when_another_account_can_change_it() {
         None
     );
 }
+
+/// The folders that hold `/usr/local/bin/infraternal` decide what it names, so one another
+/// account may write skips the device even when the link leads to a sound image of root's:
+/// that account could have pointed it there. The same image through sound folders runs
+/// (#901).
+#[test]
+fn setup_never_runs_a_published_link_from_a_folder_another_account_can_change() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = PrivateRoot::new();
+    let own = program_at(&root, "opt/own/infraternal", 0o755);
+    let image = program_at(&root, "usr/local/lib/infraternal/infraternal", 0o755);
+    let bin = root.folders("usr/local/bin");
+    std::os::unix::fs::symlink(&image, bin.join("infraternal")).unwrap();
+    assert_eq!(
+        program_under(&root, Some(own.as_path())),
+        Some(real(&image))
+    );
+    // `usr/local/bin` holds only the link, so only the selector's own check sees it; the two
+    // above it hold the image too.
+    for folder in ["usr/local/bin", "usr/local", "usr"] {
+        let path = root.0.join(folder);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(program_under(&root, Some(own.as_path())), None, "{folder}");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert_eq!(
+        program_under(&root, Some(own.as_path())),
+        Some(real(&image))
+    );
+}
