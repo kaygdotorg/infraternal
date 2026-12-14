@@ -124,7 +124,7 @@ fn install_states_follow_the_journal_and_the_service() {
 }
 
 /// A settle marker sends every state to `up`'s root recovery, even one that would otherwise
-/// read as joined, unhealthy or foreign (paper r8 §4.6, Astra r8 P1-2).
+/// read as joined, unhealthy or foreign (paper r8 §4.6, #901).
 #[test]
 fn a_settle_marker_always_goes_to_up() {
     let marked = Facts {
@@ -179,8 +179,7 @@ fn a_marked_root_with_an_installed_identity_runs_up() {
 }
 
 /// A journal that can't be read (here: open to other accounts' reads, so invalid) is its own
-/// state, never foreign; with the marker beside it, the marker wins and `up` runs (Astra r9
-/// P1-2).
+/// state, never foreign; with the marker beside it, the marker wins and `up` runs (#901).
 #[test]
 fn an_unreadable_journal_is_never_foreign_and_a_marker_still_wins() {
     let root = PrivateRoot::new();
@@ -204,7 +203,7 @@ type MakeJournal = fn(&std::path::Path);
 
 /// A journal path of the wrong kind is unreadable, never "no records": a directory, a
 /// symlink (even to a real file), and a file that isn't a private regular file, empty or not,
-/// beside an installed agent folder (Astra r10 P2-4). The folders are this test's own and
+/// beside an installed agent folder (#901). The folders are this test's own and
 /// closed to other accounts' writes, so with the journal check removed the agent folder would
 /// read as foreign: only the journal makes these unreadable.
 #[test]
@@ -232,7 +231,7 @@ fn a_journal_of_the_wrong_kind_is_unreadable_never_foreign() {
 }
 
 /// A name in the agent's base that holds a control character can't be printed as a command
-/// (orch on r13f): `up` names it, escaped, with no command (Astra r17). `server init` prints
+/// (orch on r13f): `up` names it, escaped, with no command (#901). `server init` prints
 /// nothing read from disk for it and hands over no commands: the facts are unreadable, and its
 /// line names only the server's address, so `up` is the one that shows the name, escaped.
 #[test]
@@ -519,7 +518,7 @@ fn an_installed_start_over_is_its_own_state_and_never_run_again() {
 }
 
 /// An install `up` refused to change ends as foreign, whose line says to run the commands `up`
-/// printed above, then `up --start-over`, as those commands say (Astra #901 r17 P2-9);
+/// printed above, then `up --start-over`, as those commands say (#901);
 /// nothing runs `up` again (r12 P2-5, D545). With the marker kept, the facts alone would only
 /// say "run up". The `--json` state is the same `foreign`.
 #[test]
@@ -581,7 +580,7 @@ fn a_join_without_an_active_service_is_unhealthy() {
         enters: 1,
         shown: Vec::new(),
     };
-    // Facts that can't be read after a join are unreadable, never joined (Astra r9 P1-2).
+    // Facts that can't be read after a join are unreadable, never joined (#901).
     let state = drive(
         &mut person,
         || Ok(Ended::Joined),
@@ -640,7 +639,7 @@ fn copy_says_device_and_names_the_next_command() {
             "{text}"
         );
     }
-    // A start-over names the address, as `up` takes it (Astra r7 P2-7).
+    // A start-over names the address, as `up` takes it (#901).
     let start_over = State::StartOver.text(address, "box");
     assert!(
         start_over.ends_with("To join it again as a new device, run sudo infraternal up https://example.org --start-over."),
@@ -652,7 +651,7 @@ fn copy_says_device_and_names_the_next_command() {
         let text = state.text(address, "box");
         assert!(!text.contains("Devices"), "{text}");
     }
-    // The trusted-terminal lines are part of the prompt before Enter (Astra r7 P2-3).
+    // The trusted-terminal lines are part of the prompt before Enter (#901).
     // `up` and `server init` print one shared text, slice a's (paper r10 §6.1).
     assert!(crate::up_link::TRUSTED_TERMINAL.contains("a terminal you trust"));
     let states = [

@@ -2684,7 +2684,7 @@ fn server_init_reads_an_installed_start_over_as_up_names_it() {
     assert!(line.ends_with(super::INSTALLED_STEPS_NEXT), "{line}");
 }
 
-/// Astra #901 r10/r12 P2-5, case a, through the production dispatch: `server init` hands a
+/// #901, case a, through the production dispatch: `server init` hands a
 /// marked root (this join's own identity left in an agent folder no journal owns) to `up`
 /// instead of calling it foreign; the real `up` recovers before its preflight and ends in
 /// start over; `server init` reads that as start over, and the marker stays, so a re-run does
@@ -2717,7 +2717,7 @@ fn server_init_and_up_take_a_marked_root_to_start_over() {
         None,
         "a re-run runs up again"
     );
-    // The second command needs proof the old service has stopped (Astra r13 P1).
+    // The second command needs proof the old service has stopped (#901).
     machine.service_stopped();
     TEST_SERVER_CHECK.set(Some(Err(Failure::Unreachable)));
     assert_eq!(
@@ -2735,7 +2735,7 @@ fn server_init_and_up_take_a_marked_root_to_start_over() {
     assert!(runs.contains("__up-system"), "{runs}");
 }
 
-/// Astra #901 r10 P2-5, case b, through the production dispatch: a committed install (written
+/// #901, case b, through the production dispatch: a committed install (written
 /// by the real installer) whose settle marker was left behind. `server init` hands it to
 /// `up`; the real `up` ends calmly with success, not the existing-install refusal; and
 /// `server init` then reads the device as joined.
@@ -2762,7 +2762,7 @@ fn server_init_and_up_take_a_committed_leftover_marker_to_joined() {
     assert_eq!(machine.sudo_runs(), "");
 }
 
-/// Astra #901 r12 P2-3, G2 side: a committed install is joined only to the server its
+/// #901, G2 side: a committed install is joined only to the server its
 /// enrollment names, read through `up`'s own reader. Another server's enrollment is
 /// `other_server` and no enrollment is unhealthy, never joined.
 #[test]
@@ -2770,7 +2770,7 @@ fn server_init_says_joined_only_for_the_enrolled_server() {
     let here = "https://server.example.org";
     let cases = [
         (Some(here), super::server_device::State::Joined),
-        // The roster's canonical form drops a trailing dot, on both sides (Astra r13).
+        // The roster's canonical form drops a trailing dot, on both sides (#901).
         (
             Some("https://Server.example.org.:443"),
             super::server_device::State::Joined,
@@ -2809,11 +2809,11 @@ fn printed_foreign_steps(root: &Path, server: &str) -> String {
     steps
 }
 
-/// Astra #901 r12 P2-5 and r13 P2, D545, through the production dispatch: a marked root whose
+/// #901, D545, through the production dispatch: a marked root whose
 /// agent folder this join didn't make goes from `server init` to `up`, whose root recovery
 /// refuses, moves nothing and prints its commands, even with `--start-over`; `server init`
 /// reads that as foreign, whose line says to run those commands, then `up --start-over`, as
-/// the commands `up` printed for it (run without the flag) say (Astra r17 P2-9). Run as
+/// the commands `up` printed for it (run without the flag) say (#901). Run as
 /// printed, they move the folder, whole, into a root-only kept folder, and `up --start-over`
 /// then goes on past the preflight. Only the `--start-over` run asks sudo, for the root helper.
 #[test]
@@ -3032,7 +3032,7 @@ fn server_init_moves_a_drop_in_and_leaves_a_shared_one() {
     );
 }
 
-/// Astra #901 r16 P1-3, D545: a drop-in for the agent's unit with no unit file beside it is
+/// #901, D545: a drop-in for the agent's unit with no unit file beside it is
 /// foreign on its own. `server init` prints `up`'s command for it, never "run up" alone (which
 /// would only refuse again); run as printed, it is kept and `up` goes on.
 #[test]

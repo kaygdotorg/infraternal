@@ -984,7 +984,7 @@ fn check_product_service(
 /// beside it (docs/design/server-own-device.md r6 §6.3). Such a server predates #892, which
 /// ships no migration, and this release supports only a fresh OS for it (§5). So the text
 /// points to the release steps, which save Secrets first, and names no command that moves or
-/// deletes data: a shortcut here would skip that step (Astra r5 P2-8).
+/// deletes data: a shortcut here would skip that step (#901).
 const ROOT_SERVER: &str = "This computer runs an older infraternal server as root. This version can't be installed beside it. Follow this version's release steps to save your data and set this computer up fresh.";
 
 /// The account a helper unit of the unprivileged system server runs as (D436, #892).
@@ -1892,7 +1892,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
     }
 
     /// The root-server refusal points to the release steps and hands no command that moves,
-    /// deletes or reinstalls anything (own-device paper r6 §6.3, Astra r5 P2-8).
+    /// deletes or reinstalls anything (own-device paper r6 §6.3, #901).
     #[test]
     fn the_root_server_refusal_names_no_destructive_command() {
         assert!(ROOT_SERVER.contains("release steps"));

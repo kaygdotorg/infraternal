@@ -103,11 +103,11 @@ pub(crate) enum State {
     /// The install once finished, but its service isn't active now or it holds no enrollment.
     Unhealthy,
     /// The install finished, but its enrollment names another server: never reported as
-    /// joined to this one (Astra #901 r12 P2-3).
+    /// joined to this one (#901).
     OtherServer,
     /// An infraternal agent install `up` didn't make (no journal records it): an agent folder,
     /// a unit or its link, or a drop-in for the agent's unit, found by `server init` or refused
-    /// by `up`. It may hold Secrets, so nothing here or in `up` moves it (Astra #901 r12 P2-5,
+    /// by `up`. It may hold Secrets, so nothing here or in `up` moves it (#901,
     /// D545). `up`'s own commands that move it into a root-only folder the person keeps
     /// (`install::state_and_manual_steps`) are printed on the lines before the text, so the two
     /// never disagree; the person runs them, then `up`.
@@ -115,7 +115,7 @@ pub(crate) enum State {
     /// [`Self::Foreign`] as `up` refused it for a join settle's marker (the agent folder this
     /// join didn't make, `Ended::ForeignAgent`). `up`'s recovery printed its commands for a
     /// rerun with `--start-over`: once they move the folder, the marker is all that is left,
-    /// which only `--start-over` goes on from (Astra #901 r17 P2-9). So the line names that
+    /// which only `--start-over` goes on from (#901). So the line names that
     /// flag too, and the `--json` state is the same `foreign`.
     ForeignSettle,
     /// An agent unit outside /etc/systemd/system (/run, /usr/lib or /lib): a package or
@@ -126,7 +126,7 @@ pub(crate) enum State {
     PackagedAgent,
     /// D's install records couldn't be read (a locked or invalid journal, an unreadable
     /// folder). Never read as foreign: `up`'s root helper reads them itself and says why
-    /// (paper r10 §4.6, Astra r9 P1-2).
+    /// (paper r10 §4.6, #901).
     Unreadable,
     /// Not attempted; see [`Skip`].
     Skipped(Skip),
@@ -245,7 +245,7 @@ pub(crate) struct Facts {
     /// The agent folder holds the device's identity, and its enrollment names this server.
     /// Read only for a committed install.
     pub(crate) enrolled: bool,
-    /// The committed install's enrollment names another server (Astra #901 r12 P2-3).
+    /// The committed install's enrollment names another server (#901).
     pub(crate) elsewhere: bool,
     /// `infraternal-agent.service` is active.
     pub(crate) active: bool,
@@ -259,7 +259,7 @@ pub(crate) struct Facts {
 ///
 /// The settle marker comes first: with it, an identity in the agent folder may be a cut-off
 /// install the root helper recovers, not a foreign agent, so every marked state goes to `up`
-/// (paper r8 §4.6 "settling", Astra r8 P1-2).
+/// (paper r8 §4.6 "settling", #901).
 pub(crate) const fn classify(facts: Facts) -> Option<State> {
     if facts.settling {
         return None;
@@ -315,7 +315,7 @@ pub(crate) fn read_facts_owned(
 ) -> io::Result<Facts> {
     // The marker is probed before the journal or any folder: with it, only the root helper's
     // recovery may judge the install, and a locked or invalid journal must not decide first
-    // (Astra r9 P1-2).
+    // (#901).
     if exists(&root.join(JOIN_DATA.trim_start_matches('/')).join(SETTLING))? {
         return Ok(Facts {
             settling: true,
@@ -324,7 +324,7 @@ pub(crate) fn read_facts_owned(
     }
     // The journal is validated before "no records" is believed: a directory, a symlink, or a
     // file that isn't root's private regular file is an error (unreadable), never an absent
-    // journal that would make the agent folder look foreign (Astra r10 P2-4). An empty valid
+    // journal that would make the agent folder look foreign (#901). An empty valid
     // journal is what a finished rollback leaves (`Journal::clear`): no records. The commands
     // for an install `up` didn't make come from the same read, so the two can't disagree.
     let (install, steps) = super::install::state_and_manual_steps(root, owner)?;
@@ -345,13 +345,13 @@ pub(crate) fn read_facts_owned(
     };
     let foreign = steps.is_some();
     // Which server the device joined comes from `up`'s own reader, so the two never disagree
-    // (Astra #901 r12 P2-3). It is read only for a committed install: before the commit no
+    // (#901). It is read only for a committed install: before the commit no
     // state depends on it, and an unsafe enrollment there is `up`'s to report. An enrollment
     // that can't be read makes the facts unreadable, never joined.
     let (enrolled, elsewhere) = if committed {
         match super::link_flow::enrolled_origin(root)? {
             // Both sides in the roster's canonical form, so a trailing dot or a case
-            // difference never reads as another server (Astra #901 r13).
+            // difference never reads as another server (#901).
             Some(enrolled)
                 if join_link::canonical_origin(&enrolled).ok().as_deref() == Some(origin) =>
             {
@@ -421,7 +421,7 @@ pub(crate) enum Ended {
     InstalledStartOver,
     /// `up` found an install it didn't make, changed nothing and printed the commands that
     /// move it aside (`LinkRefusal::ForeignAgentFolder`, `AgentInstalled` or
-    /// `UnknownAgentUnit`; Astra #901 r12 P2-5, D545).
+    /// `UnknownAgentUnit`; #901, D545).
     ForeignAgent,
     /// Any other end, with `up`'s own one-line message for the person.
     Other(String),
@@ -660,7 +660,7 @@ fn run_up(origin: &str, tty: &File) -> io::Result<Ended> {
 /// A system server install publishes that path, and it is what `sudo infraternal up` finds
 /// in the person's search path, so setup runs the program the printed commands name. `up`
 /// refuses, as `LocalExecutable`, a program any account but root could change (JL1-UP r13,
-/// Astra #901 r16 P1-2): a copy of `infraternal` in a home folder that ran `sudo ./infraternal
+/// #901): a copy of `infraternal` in a home folder that ran `sudo ./infraternal
 /// server init` would make every setup join fail before it starts.
 ///
 /// # Errors

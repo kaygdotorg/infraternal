@@ -1,5 +1,5 @@
 //! The real `infraternal up <origin> --json`, read the way `server init` reads its child
-//! (#901 G2, Astra r12 coverage note).
+//! (#901 G2).
 //!
 //! `server init` runs `up` as a child, gives it the terminal on stdin and stderr, and parses
 //! its whole standard output as one JSON result: `ok`, `message`, and `data.link` when a
