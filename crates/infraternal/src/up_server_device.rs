@@ -365,25 +365,14 @@ pub(crate) const fn classify(facts: Facts) -> Option<State> {
     None
 }
 
-/// Read [`Facts`] under the filesystem `root` (`/` in production) for the server at `origin`
-/// (canonical, as [`device_origin`] gives it); `active` asks the service manager. Run as
-/// root: the journal is root's.
+/// Read [`Facts`] alone under the filesystem `root` for the server at `origin`, with the
+/// journal's expected `owner`: the test's own account where tests install through the real
+/// installer under a private root. Setup itself reads the facts and their commands together
+/// (`read_facts_and_steps`), so it is for tests only.
 ///
 /// # Errors
 /// The journal, a folder or the enrollment could not be read.
-pub(crate) fn read_facts(
-    root: &Path,
-    origin: &str,
-    active: impl FnOnce() -> bool,
-) -> io::Result<Facts> {
-    read_facts_owned(root, 0, origin, active)
-}
-
-/// [`read_facts`] with the journal's expected `owner`: root (0) in production, the test's
-/// own account where tests install through the real installer under a private root.
-///
-/// # Errors
-/// The journal, a folder or the enrollment could not be read.
+#[cfg(test)]
 pub(crate) fn read_facts_owned(
     root: &Path,
     owner: u32,
@@ -393,9 +382,25 @@ pub(crate) fn read_facts_owned(
     read_facts_and_steps(root, owner, origin, active).map(|(facts, _)| facts)
 }
 
-/// [`read_facts_owned`], and `up`'s commands for an install it didn't make when the facts
-/// call it foreign: both from one read of the journal and one scan of the paths, so the
-/// commands printed are exactly what the foreign state was judged on (#901).
+/// One read of D: its [`Facts`], and `up`'s commands for an install it didn't make when the
+/// facts call it foreign (`read_facts_and_steps`), so whatever prints the commands prints
+/// the very ones the state was judged on.
+pub(crate) type Reading = io::Result<(Facts, Option<String>)>;
+
+/// A [`Reading`] as [`settle`] takes it, and its commands, if any.
+fn split(reading: Reading) -> (io::Result<Facts>, Option<String>) {
+    match reading {
+        Ok((facts, steps)) => (Ok(facts), steps),
+        Err(error) => (Err(error), None),
+    }
+}
+
+/// Read [`Facts`] under the filesystem `root` (`/` in production) for the server at `origin`
+/// (canonical, as [`device_origin`] gives it), with the journal's expected `owner` (root in
+/// production; `active` asks the service manager), and `up`'s commands for an install it
+/// didn't make when the facts call it foreign: both from one read of the journal and one
+/// scan of the paths, so the commands printed are exactly what the foreign state was judged
+/// on (#901).
 ///
 /// # Errors
 /// The journal, a folder or the enrollment could not be read, or `up` would only name what
@@ -405,7 +410,7 @@ fn read_facts_and_steps(
     owner: u32,
     origin: &str,
     active: impl FnOnce() -> bool,
-) -> io::Result<(Facts, Option<String>)> {
+) -> Reading {
     // The marker is probed before the journal or any folder: with it, only the root helper's
     // recovery may judge the install, and a locked or invalid journal must not decide first
     // (#901).
@@ -504,10 +509,7 @@ pub(crate) fn opening(
     origin: &str,
     active: impl FnOnce() -> bool,
 ) -> (Option<State>, Option<String>) {
-    let (facts, steps) = match read_facts_and_steps(root, owner, origin, active) {
-        Ok((facts, steps)) => (Ok(facts), steps),
-        Err(error) => (Err(error), None),
-    };
+    let (facts, steps) = split(read_facts_and_steps(root, owner, origin, active));
     let state = settle(&facts);
     let above = if state == Some(State::Foreign) {
         steps
@@ -621,12 +623,17 @@ pub(crate) trait Person {
 
 /// Wait for the person, run `up` once per Enter, and settle D's state (#901 own-device paper §4.6).
 ///
-/// `join` runs one `up`; `facts` reads D's state again after it. A request that ended
-/// without a join asks for Enter again; nothing here starts a request on its own.
+/// `join` runs one `up`; `facts` reads D's state again after it, with the commands for an
+/// install `up` didn't make ([`Reading`]). A request that ended without a join asks for
+/// Enter again; nothing here starts a request on its own.
+///
+/// Where the state's line points at commands, they are ones setup prints itself, here, from
+/// the read that judged the state: never output of `up`'s that setup only assumes was shown
+/// (#901).
 pub(crate) fn drive(
     person: &mut impl Person,
     mut join: impl FnMut() -> io::Result<Ended>,
-    mut facts: impl FnMut() -> io::Result<Facts>,
+    mut facts: impl FnMut() -> Reading,
 ) -> State {
     let mut prompt = "When setup asks for this computer, press Enter here.";
     loop {
@@ -635,7 +642,7 @@ pub(crate) fn drive(
         }
         match join() {
             Ok(Ended::Joined) => {
-                return match settle(&facts()) {
+                return match settle(&split(facts()).0) {
                     Some(State::Joined) => State::Joined,
                     Some(State::Unreadable) => State::Unreadable,
                     _ => State::Unhealthy,
@@ -657,17 +664,26 @@ pub(crate) fn drive(
             }
             Ok(Ended::StartOver) => return State::StartOver,
             Ok(Ended::InstalledStartOver) => return State::InstalledStartOver,
-            // `up` printed its commands on the terminal above, for a rerun with --start-over;
-            // the facts may only say "run up" (a kept marker), so the state is foreign, whose
-            // line says to run them first, then `up` with that flag.
+            // `up` refused over an install it didn't make; the facts may only say "run up" (a
+            // kept marker), so the state is foreign, whose line says to run the commands
+            // above, then `up` with --start-over. `set_up` reads what is there and prints
+            // those commands itself (`foreign_settle`).
             Ok(Ended::ForeignAgent) => return State::ForeignSettle,
             // An end this doesn't know is never a join, whatever the disk shows: the disk
             // may hold an earlier install, and only `up`'s own result says it finished now.
             // Every other settled state still reads from the disk (#901).
             Ok(Ended::Other(message)) => {
                 person.say(&message);
-                return match settle(&facts()) {
+                let (facts, steps) = split(facts());
+                return match settle(&facts) {
                     Some(State::Joined) | None => State::Pending,
+                    // The foreign line says to run the commands above: setup prints them
+                    // itself, from this same read. A foreign state is only ever judged with
+                    // commands, so none here is a read that disagrees with itself.
+                    Some(State::Foreign) => steps.map_or(State::Unreadable, |steps| {
+                        person.say(&steps);
+                        State::Foreign
+                    }),
                     Some(state) => state,
                 };
             }
@@ -766,27 +782,38 @@ pub(crate) fn set_up(public_origin: Option<&str>) -> State {
                 .map_err(|error| io::Error::from(error.kind()))?;
             run_up(&program, &origin, tty)
         },
-        || read_facts(root, &origin, service_active),
+        || read_facts_and_steps(root, 0, &origin, service_active),
     );
     if state == State::ForeignSettle {
         // `up` has ended and holds no lock, so the paths it judged can be read again.
-        return foreign_end(&super::install::unmade_now(
-            root,
-            0,
-            super::install::manual::Rerun::StartOver,
-        ));
+        return foreign_settle(
+            &mut person,
+            &super::install::unmade_now(root, 0, super::install::manual::Rerun::StartOver),
+        );
     }
     state
 }
 
+/// The end of a join `up` refused over an install it didn't make, from `finding`, one read
+/// of what is there now (`foreign_end`). When that read has commands, setup prints them
+/// to `person` itself, right above the line that says to run them: `up` may have only named
+/// what it found, or found something else, and its result doesn't say which, so the line
+/// never points at commands setup didn't print (#901).
+fn foreign_settle(person: &mut impl Person, finding: &io::Result<super::install::Unmade>) -> State {
+    if let Ok(super::install::Unmade::Commands(steps)) = finding {
+        person.say(steps);
+    }
+    foreign_end(finding)
+}
+
 /// The state for a join `up` refused over an install it didn't make, from `finding`, what
-/// is there now: [`State::ForeignSettle`] only when the commands `up` printed are there to
-/// run; [`State::ForeignNamed`] when `up` could only name it, so no commands were printed.
-/// A look that finds nothing to act on disagrees with `up`'s refusal (something changed in
-/// between), and one that can't be read says nothing sure: both are [`State::Unreadable`],
-/// whose line says to run `up` here, which finishes or says what's wrong, never a line that
-/// points at commands that may not be there (#901). `up`'s result carries no name-only flag,
-/// so this second look is how the two are told apart.
+/// is there now: [`State::ForeignSettle`] only when there are commands to run, which
+/// [`foreign_settle`] prints; [`State::ForeignNamed`] when `up` could only name it, so there
+/// are no commands. A look that finds nothing to act on disagrees with `up`'s refusal
+/// (something changed in between), and one that can't be read says nothing sure: both are
+/// [`State::Unreadable`], whose line says to run `up` here, which finishes or says what's
+/// wrong, never a line that points at commands that may not be there (#901). `up`'s result
+/// carries no name-only flag, so this second look is how the two are told apart (#1036).
 fn foreign_end(finding: &io::Result<super::install::Unmade>) -> State {
     match finding {
         Ok(super::install::Unmade::Commands(_)) => State::ForeignSettle,

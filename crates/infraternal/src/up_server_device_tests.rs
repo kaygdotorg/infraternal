@@ -525,7 +525,7 @@ fn an_unknown_end_is_never_joined_from_the_disk() {
     let state = drive(
         &mut person,
         || Ok(Ended::Other("m".to_owned())),
-        || Ok(joined),
+        || Ok((joined, None)),
     );
     assert_eq!(state, State::Pending);
     let mut person = Script {
@@ -536,10 +536,13 @@ fn an_unknown_end_is_never_joined_from_the_disk() {
         &mut person,
         || Ok(Ended::Other("m".to_owned())),
         || {
-            Ok(Facts {
-                active: false,
-                ..joined
-            })
+            Ok((
+                Facts {
+                    active: false,
+                    ..joined
+                },
+                None,
+            ))
         },
     );
     assert_eq!(state, State::Unhealthy);
@@ -576,7 +579,7 @@ fn no_request_starts_before_enter() {
     let state = drive(
         &mut person,
         || panic!("no up before Enter"),
-        || Ok(Facts::default()),
+        || Ok((Facts::default(), None)),
     );
     assert_eq!(state, State::Pending);
     assert_eq!(
@@ -604,7 +607,11 @@ fn an_expired_link_asks_for_enter_and_runs_up_again() {
         packaged: false,
         active: true,
     };
-    let state = drive(&mut person, || Ok(runs.pop().unwrap()), || Ok(joined));
+    let state = drive(
+        &mut person,
+        || Ok(runs.pop().unwrap()),
+        || Ok((joined, None)),
+    );
     assert_eq!(state, State::Joined);
     assert!(runs.is_empty(), "two Enters, two up runs");
     assert_eq!(
@@ -624,7 +631,7 @@ fn a_signed_link_says_the_approval_may_have_gone_through() {
     let state = drive(
         &mut person,
         || Ok(Ended::Link(LinkEndKind::CommitUnknown)),
-        || Ok(Facts::default()),
+        || Ok((Facts::default(), None)),
     );
     assert_eq!(state, State::Pending);
     assert_eq!(
@@ -650,7 +657,7 @@ fn a_start_over_is_reported_and_never_run() {
             runs += 1;
             Ok(Ended::StartOver)
         },
-        || Ok(Facts::default()),
+        || Ok((Facts::default(), None)),
     );
     assert_eq!(state, State::StartOver);
     assert_eq!(runs, 1);
@@ -679,7 +686,7 @@ fn an_installed_start_over_is_its_own_state_and_never_run_again() {
             runs += 1;
             Ok(Ended::InstalledStartOver)
         },
-        || Ok(Facts::default()),
+        || Ok((Facts::default(), None)),
     );
     assert_eq!(state, State::InstalledStartOver);
     assert_eq!(state.code(), "installed_start_over");
@@ -704,10 +711,13 @@ fn a_refused_agent_folder_is_foreign_and_never_moved_or_retried() {
             Ok(Ended::ForeignAgent)
         },
         || {
-            Ok(Facts {
-                settling: true,
-                ..Facts::default()
-            })
+            Ok((
+                Facts {
+                    settling: true,
+                    ..Facts::default()
+                },
+                None,
+            ))
         },
     );
     assert_eq!(state, State::ForeignSettle);
@@ -743,7 +753,7 @@ fn a_join_without_an_active_service_is_unhealthy() {
         packaged: false,
         active: false,
     };
-    let state = drive(&mut person, || Ok(Ended::Joined), || Ok(committed));
+    let state = drive(&mut person, || Ok(Ended::Joined), || Ok((committed, None)));
     assert_eq!(state, State::Unhealthy);
     let mut person = Script {
         enters: 1,
@@ -768,10 +778,91 @@ fn another_end_shows_ups_message_and_reads_the_state() {
     let state = drive(
         &mut person,
         || Ok(Ended::Other("Could not reach the server.".to_owned())),
-        || Ok(Facts::default()),
+        || Ok((Facts::default(), None)),
     );
     assert_eq!(state, State::Pending);
     assert_eq!(person.shown[1], "Could not reach the server.");
+}
+
+/// An end this doesn't know, over an install `up` didn't make, is foreign from the disk,
+/// and setup prints that read's commands itself, right after `up`'s message and above the
+/// line that says to run them: the line never points at commands setup didn't print. A
+/// foreign read without commands contradicts itself and is unreadable (#901).
+#[test]
+fn an_unknown_end_over_a_foreign_install_prints_the_commands_it_read() {
+    let foreign = Facts {
+        foreign: true,
+        ..Facts::default()
+    };
+    assert_eq!(classify(foreign), Some(State::Foreign));
+    let mut person = Script {
+        enters: 1,
+        shown: Vec::new(),
+    };
+    let state = drive(
+        &mut person,
+        || Ok(Ended::Other("m".to_owned())),
+        || Ok((foreign, Some("sudo mv a b".to_owned()))),
+    );
+    assert_eq!(state, State::Foreign);
+    assert_eq!(person.shown[1..], ["m", "sudo mv a b"]);
+    assert!(
+        State::Foreign
+            .text(Some(ORIGIN))
+            .contains("Run the commands above")
+    );
+    let mut person = Script {
+        enters: 1,
+        shown: Vec::new(),
+    };
+    let state = drive(
+        &mut person,
+        || Ok(Ended::Other("m".to_owned())),
+        || Ok((foreign, None)),
+    );
+    assert_eq!(state, State::Unreadable);
+    assert_eq!(person.shown[1..], ["m"]);
+}
+
+/// A join `up` refused over an install it didn't make, whatever its refusal named: when
+/// setup's own read afterwards finds commands, setup prints them, so "the commands above"
+/// are ones it showed (an actionable read after a name-only refusal included); a name-only
+/// read or one with nothing to act on prints nothing and never says "commands above" (#901).
+#[test]
+fn a_foreign_refusal_prints_the_commands_setup_read_itself() {
+    use super::super::install::{Unmade, manual::Rerun, unmade_now};
+    let owner = nix::unistd::geteuid().as_raw();
+    let root = PrivateRoot::new();
+    root.folders("var/lib/infraternal/agent/node-identity");
+    let finding = unmade_now(&root.0, owner, Rerun::StartOver);
+    let Ok(Unmade::Commands(steps)) = &finding else {
+        panic!("an agent folder up prints commands for: {finding:?}");
+    };
+    let mut person = Script {
+        enters: 0,
+        shown: Vec::new(),
+    };
+    assert_eq!(
+        super::foreign_settle(&mut person, &finding),
+        State::ForeignSettle
+    );
+    assert_eq!(person.shown, std::slice::from_ref(steps));
+    for quiet in [
+        Ok(Unmade::Named),
+        Ok(Unmade::Nothing),
+        Err(io::Error::other("unreadable")),
+    ] {
+        let mut person = Script {
+            enters: 0,
+            shown: Vec::new(),
+        };
+        let state = super::foreign_settle(&mut person, &quiet);
+        assert!(person.shown.is_empty(), "{quiet:?}");
+        assert!(
+            !state.text(Some(ORIGIN)).contains("commands above"),
+            "{quiet:?}"
+        );
+    }
 }
 
 /// JSON carries the state and a skip's reason, nothing else.
