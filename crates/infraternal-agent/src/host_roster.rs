@@ -599,17 +599,101 @@ pub fn unpin_link_join(home: &IdentityHome) -> io::Result<()> {
         ));
     }
     let (anchor, store) = paths(home)?;
-    match std::fs::remove_dir_all(&store) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
+    remove_store(&store)?;
     match std::fs::remove_file(&anchor) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
     rejoin::sync_folder(&home.data.join(IDENTITY_DIRECTORY))
+}
+
+/// Remove the stored roster folder `store` and everything in it (#801 L1), never leaving the
+/// device of the folder it is in: every folder in it is first looked at without following a
+/// link ([`same_device_tree`]), and one on another device (something mounted there) refuses
+/// the removal before anything is removed. Then [`std::fs::remove_dir_all`] removes it, which
+/// never follows a link inside it either. Nothing at `store` is not an error.
+///
+/// A mount made between the look and the removal needs root, which the lock and the
+/// root-only folders above the identity already trust.
+///
+/// # Errors
+/// A folder on another device, or a filesystem error.
+fn remove_store(store: &Path) -> io::Result<()> {
+    let parent = store.parent().unwrap_or(store);
+    let device = device_of(&std::fs::symlink_metadata(parent)?);
+    match same_device_tree(store, device) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    match std::fs::remove_dir_all(store) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Refuse when `path`, or any folder inside it, is a folder on another device than `device`;
+/// a link is never followed, and anything that is not a folder is not looked into.
+///
+/// # Errors
+/// A folder on another device (named), or a filesystem error.
+fn same_device_tree(path: &Path, device: u64) -> io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    if device_of(&metadata) != device {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is on another device (something is mounted there), so up removed nothing of the stored roster; report this before you run infraternal up again",
+                path.display()
+            ),
+        ));
+    }
+    for entry in std::fs::read_dir(path)? {
+        same_device_tree(&entry?.path(), device)?;
+    }
+    Ok(())
+}
+
+/// The device `metadata`'s file is on. In tests a folder named by [`seem_mounted`] reads as
+/// on another device, so a test can show the refusal without mounting anything (which needs
+/// root).
+fn device_of(metadata: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+    #[cfg(test)]
+    if SEEM_MOUNTED.with(|mounted| mounted.borrow().contains(&(metadata.dev(), metadata.ino()))) {
+        return !metadata.dev();
+    }
+    metadata.dev()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The folders (device, inode) [`device_of`] reports on another device in this test
+    /// thread.
+    static SEEM_MOUNTED: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Make the folder at `path` read as on another device in this test thread, as if something
+/// were mounted there.
+///
+/// # Panics
+/// Nothing is at `path`.
+#[cfg(test)]
+pub(crate) fn seem_mounted(path: &Path) {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = std::fs::symlink_metadata(path).expect("a folder to mark");
+    SEEM_MOUNTED.with(|mounted| mounted.borrow_mut().push((metadata.dev(), metadata.ino())));
+}
+
+/// Undo every [`seem_mounted`] in this test thread.
+#[cfg(test)]
+pub(crate) fn seem_unmounted() {
+    SEEM_MOUNTED.with(|mounted| mounted.borrow_mut().clear());
 }
 
 /// Pin a roster this host accepted through a join link (§7 step 6, or anchor-only recovery):

@@ -1240,6 +1240,42 @@ fn host_rotation_preflight_uses_the_roster_sync_envelope() {
     assert!(response.get("proposal").is_none());
 }
 
+/// Taking back a link pin never removes anything across a device (#801 L1): when the stored
+/// roster, or a folder inside it, is on another device (something mounted there; the test
+/// marks it so through `seem_mounted`), the undo is refused with the folder named, and the
+/// anchor, the stored roster folder and what the mounted folder holds all stay. With nothing
+/// mounted the same undo goes through.
+#[test]
+fn the_link_undo_never_removes_a_mounted_folder_in_the_stored_roster() {
+    let data = Scratch::new();
+    let home = home(&data);
+    let old = TestRoster::admitting(&home);
+    drop(admitted_host(&home, &old));
+    let (_, store) = paths(&home).unwrap();
+    let inside = store.join("mounted");
+    std::fs::create_dir(&inside).unwrap();
+    std::fs::write(inside.join("notes"), b"theirs").unwrap();
+    for folder in [&store, &inside] {
+        seem_mounted(folder);
+        let refused = unpin_link_join(&home).unwrap_err();
+        seem_unmounted();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "{} is on another device (something is mounted there), so up removed nothing of the stored roster; report this before you run infraternal up again",
+                folder.display()
+            )
+        );
+        assert!(holds_anchor(&home).unwrap(), "{}", folder.display());
+        assert!(store.is_dir(), "{}", folder.display());
+        assert_eq!(std::fs::read(inside.join("notes")).unwrap(), b"theirs");
+    }
+    unpin_link_join(&home).unwrap();
+    assert!(!holds_anchor(&home).unwrap());
+    assert!(std::fs::symlink_metadata(&store).is_err());
+}
+
 /// `up` link mode's disk reads and its one undo (#801 L1): the key file names its
 /// installation, an anchor shows on disk (and so does the re-joining state), and taking back a
 /// pin removes the roster and the anchor but keeps the key. A re-joining host is never unpinned
