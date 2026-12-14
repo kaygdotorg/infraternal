@@ -49,8 +49,8 @@ use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
-/// The journal's file name in the pending join folder. `Settle::finish` removes it with the
-/// folder once the install committed.
+/// The journal's file name in the pending join folder. `Settle::finish` removes it, as the
+/// file it read, once the install committed.
 pub(crate) const JOURNAL: &str = "mac-install";
 /// Where [`Writer::begin`] writes the header before renaming it to [`JOURNAL`].
 const STAGED: &str = ".mac-install.new";
@@ -197,20 +197,32 @@ pub(crate) fn read(join: &Path, owner: u32) -> io::Result<Option<Journal>> {
         }
         Err(error) => return Err(error),
     };
+    read_open(&path, file, owner).map(Some)
+}
+
+/// [`read`] of a journal already opened without following a link and without blocking
+/// (`file`, found at `path`, which only names it in errors): the same checks on the open
+/// file, then its contents. A caller that removes the journal after reading it opens it
+/// through the held pending join folder and removes the file it read (`Settle::finish`,
+/// `clear_mac_pending_join`).
+///
+/// # Errors
+/// As [`read`], for a journal that is there.
+pub(crate) fn read_open(path: &Path, file: File, owner: u32) -> io::Result<Journal> {
     let metadata = file.metadata()?;
     if !metadata.is_file()
         || metadata.uid() != owner
         || metadata.mode() & 0o077 != 0
         || metadata.nlink() != 1
     {
-        return Err(unreadable(&path));
+        return Err(unreadable(path));
     }
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
     if !u64::try_from(bytes.len()).is_ok_and(|length| length <= MAX_BYTES) {
-        return Err(unreadable(&path));
+        return Err(unreadable(path));
     }
-    parse(&bytes).map(Some).ok_or_else(|| unreadable(&path))
+    parse(&bytes).ok_or_else(|| unreadable(path))
 }
 
 /// Parse a journal's bytes; `None` when any complete line is malformed.

@@ -800,9 +800,9 @@ impl Settle {
             Ok(_) | Err(_) => MarkerProof::Unproven,
         };
         // A Mac's install journal sits beside the marker until now; the install it records
-        // committed, so it is this run's own and goes first, the marker last (#876).
+        // committed, so it goes first, the marker last (#876).
         #[cfg(target_os = "macos")]
-        mac_install::remove(&self.join.data)?;
+        remove_committed_journal(&self.join.data)?;
         clear_pending_join(&self.join.data, marker)
     }
 
@@ -1270,27 +1270,50 @@ pub(crate) fn left_lines(join: &Path, marker: MarkerProof, cleared: Cleared) -> 
 /// (`up::link_flow`'s recovery). An unfinished journal, or one that can't be read, is the only
 /// record of what a crashed install left, so it stays, and the folder with it. Then the
 /// marker goes when `marker` proved it and it is still that file, and the rest is as on
-/// Linux; the result is what [`clear_pending_join`] says is left.
+/// Linux; the result is what [`clear_pending_join`] says is left. The journal goes as the
+/// file that was read ([`remove_committed_journal`]).
 ///
 /// The caller holds the pending join's lock ([`lock_join`]).
 ///
 /// # Errors
-/// The folder is not a private folder of this account's, or a filesystem error.
+/// The folder is not a private folder of this account's, it changed while it was checked, or
+/// a filesystem error.
 #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
 pub(crate) fn clear_mac_pending_join(
     join: &Path,
     marker: MarkerProof,
 ) -> io::Result<(MarkerProof, Cleared)> {
-    if std::fs::symlink_metadata(join).is_err() {
-        return Ok((MarkerProof::Absent, Cleared::Nothing));
-    }
-    open_join_folder(join)?;
-    if let Ok(Some(journal)) = mac_install::read(join, nix::unistd::geteuid().as_raw())
-        && journal.committed()
-    {
-        mac_install::remove(join)?;
-    }
+    remove_committed_journal(join)?;
     clear_pending_join(join, marker)
+}
+
+/// Remove a Mac's install journal ([`mac_install`]) from the pending join `join` when it
+/// records a committed install, as the file that was read: it is opened through the folder
+/// held open ([`join_dir::JoinDir::open_file`]), read and checked as [`mac_install::read`]
+/// does, and removed only while that file is still at its name
+/// ([`join_dir::JoinDir::unlink_file`]), never as a folder (#876, #801 L1). A journal of an
+/// unfinished install, one that can't be read and anything else at its name stay, and the
+/// clear that follows names the folder that keeps them. Nothing is done when there is no
+/// pending join.
+///
+/// # Errors
+/// The pending join folder breaks a rule [`join_dir::JoinDir::open`] checks, or the removal
+/// fails.
+#[cfg(target_os = "macos")]
+fn remove_committed_journal(join: &Path) -> io::Result<()> {
+    let Some(dir) = join_dir::JoinDir::open(join)? else {
+        return Ok(());
+    };
+    let Ok(Some((file, id))) = dir.open_file(mac_install::JOURNAL) else {
+        return Ok(());
+    };
+    let owner = nix::unistd::geteuid().as_raw();
+    if mac_install::read_open(&join.join(mac_install::JOURNAL), file, owner)
+        .is_ok_and(|journal| journal.committed())
+    {
+        dir.unlink_file(mac_install::JOURNAL, id)?;
+    }
+    Ok(())
 }
 
 /// What a clear of the pending join left ([`clear_pending_join`], [`start_over`]).
