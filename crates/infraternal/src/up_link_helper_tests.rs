@@ -2802,13 +2802,14 @@ fn a_mac_without_a_marker_has_nothing_to_recover() {
 }
 
 /// Until a Mac's install commits, its pending join holds the settle marker and the install
-/// journal, nothing else, and finishing removes both.
+/// journal, nothing else, and finishing removes both. As in `up`, the journal records the
+/// commit before the finish: a finish keeps a journal that doesn't (#876).
 #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
 #[tokio::test]
 async fn a_macs_pending_join_holds_only_the_marker_and_journal_until_finish() {
     let root = Scratch::new();
     let (join, _, settle, agent) = settled_join(&root).await;
-    let _journal = mac_install::Writer::begin(&join, settle.offer, &[]).unwrap();
+    let mut journal = mac_install::Writer::begin(&join, settle.offer, &[]).unwrap();
     settle.apply(&agent).unwrap();
     let mut left: Vec<_> = std::fs::read_dir(&join)
         .unwrap()
@@ -2822,7 +2823,22 @@ async fn a_macs_pending_join_holds_only_the_marker_and_journal_until_finish() {
             std::ffi::OsString::from(SETTLING),
         ]
     );
-    settle.finish().unwrap();
+    // Before the commit, a finish removes the marker it wrote and keeps the journal, the
+    // only record of what the install made, and the folder with it.
+    let (marker, cleared) = settle.finish().unwrap();
+    assert!(matches!(marker, MarkerProof::Proven(_)), "{marker:?}");
+    assert_eq!(cleared, Cleared::KeptUnknown);
+    let left: Vec<_> = std::fs::read_dir(&join)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, vec![std::ffi::OsString::from(mac_install::JOURNAL)]);
+    // Once the journal records the commit, as `up` writes it before finishing, both go.
+    journal.committed().unwrap();
+    assert_eq!(
+        settle.finish().unwrap(),
+        (MarkerProof::Absent, Cleared::Removed)
+    );
     assert!(std::fs::symlink_metadata(&join).is_err());
 }
 
