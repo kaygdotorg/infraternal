@@ -592,3 +592,87 @@ fn head_at_names_each_verified_generation() {
         assert_eq!(reopened.head_at(head.generation), Some(head.digest));
     }
 }
+
+/// Where the checkpoint vector lives. It holds a native checkpoint of the tab roster vector's
+/// head, with its pin under the current rules (v2) and under the rules before #951 A4″ (v1).
+/// The TypeScript tests give both to the real WASM build: the v2 copy must open there and the
+/// v1 copy must be refused, so native code and the vendored WebAssembly never land apart
+/// (#951).
+const CHECKPOINT_VECTOR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../contracts/vectors/browser-roster/tab-roster-checkpoint-v2.json"
+);
+
+/// The checkpoint vector as native code computes it from the committed tab roster vector. The
+/// checkpoint encoding is deterministic, so this is the same JSON every run.
+fn checkpoint_vector() -> serde_json::Value {
+    let vector: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(VECTOR).unwrap()).unwrap();
+    let anchor = Anchor::from_bytes(&unb64(&vector["anchor"])).unwrap();
+    let genesis = unb64(&vector["genesis"]);
+    let changes: Vec<Vec<u8>> = vector["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(unb64)
+        .collect();
+    let refs: Vec<&[u8]> = changes.iter().map(Vec::as_slice).collect();
+    let roster = TabRoster::open(&anchor, None, Some(&genesis), &refs).unwrap();
+    let (checkpoint, pin) = roster.saved();
+    let v1 = infraternal_roster::Pin {
+        state_digest: infraternal_roster::Digest::of(
+            b"infraternal roster checkpoint digest v1",
+            &[&checkpoint],
+        ),
+        ..infraternal_roster::Pin::from_bytes(&pin).unwrap()
+    };
+    serde_json::json!({
+        "description": "A native checkpoint of tab-roster-v1.json's head (generation 3), with its pin under the roster rules v2 and v1 (#951 A4″). Written by crates/infraternal-browser-peer/tests/roster_pin.rs write_tab_checkpoint_vector.",
+        "anchor": b64(&roster.anchor().to_bytes()),
+        "generation": roster.generation(),
+        "checkpoint": b64(&checkpoint),
+        "pin_v2": b64(&pin),
+        "pin_v1": b64(&v1.to_bytes()),
+    })
+}
+
+/// Regenerate the checkpoint vector with
+/// `cargo test -p infraternal-browser-peer --test roster_pin -- --ignored write_tab_checkpoint_vector`.
+/// Rerun it only when the checkpoint rules change.
+#[test]
+#[ignore = "writes contracts/vectors/browser-roster/tab-roster-checkpoint-v2.json"]
+fn write_tab_checkpoint_vector() {
+    std::fs::write(
+        CHECKPOINT_VECTOR,
+        serde_json::to_string_pretty(&checkpoint_vector()).unwrap() + "\n",
+    )
+    .unwrap();
+}
+
+/// The committed checkpoint vector is what native code computes now, its v2 copy reopens
+/// natively at generation 3, and its v1 copy is refused as tampering.
+#[test]
+fn the_committed_checkpoint_vector_matches_native() {
+    let committed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(CHECKPOINT_VECTOR).unwrap()).unwrap();
+    assert_eq!(committed, checkpoint_vector());
+    let anchor = Anchor::from_bytes(&unb64(&committed["anchor"])).unwrap();
+    let checkpoint = unb64(&committed["checkpoint"]);
+    let open = |pin: &[u8]| {
+        TabRoster::open(
+            &anchor,
+            Some(SavedCopy {
+                anchor,
+                checkpoint: &checkpoint,
+                pin,
+            }),
+            None,
+            &[],
+        )
+    };
+    assert_eq!(open(&unb64(&committed["pin_v2"])).unwrap().generation(), 3);
+    assert_eq!(
+        open(&unb64(&committed["pin_v1"])).err(),
+        Some(PinError::Tampered(RosterError::PinMismatch))
+    );
+}

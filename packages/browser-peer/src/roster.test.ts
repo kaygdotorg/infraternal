@@ -29,16 +29,31 @@ interface Vector {
   host_b_identity: string;
 }
 
+/**
+ * A native checkpoint of the vector's head, pinned under the roster rules v2 and v1, written by
+ * crates/infraternal-browser-peer/tests/roster_pin.rs (#951 A4″).
+ */
+interface CheckpointVector {
+  anchor: string;
+  generation: number;
+  checkpoint: string;
+  pin_v2: string;
+  pin_v1: string;
+}
+
 /** Standard base64 to bytes. */
 const bytes = (text: string): Uint8Array => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
 
 /** The vector, read once before the tests. */
 let vector: Vector;
+/** The checkpoint vector, read once before the tests. */
+let checkpoints: CheckpointVector;
 
 beforeAll(async () => {
   const wasm = await Bun.file(new URL("../vendor/infraternal_browser_peer_bg.wasm", import.meta.url)).arrayBuffer();
   await initWasm({ module_or_path: wasm });
   vector = await Bun.file(new URL("../../../contracts/vectors/browser-roster/tab-roster-v1.json", import.meta.url)).json();
+  checkpoints = await Bun.file(new URL("../../../contracts/vectors/browser-roster/tab-roster-checkpoint-v2.json", import.meta.url)).json();
 });
 
 /** A server that serves `changes` after the asked generation, with genesis on the first page. */
@@ -79,6 +94,31 @@ describe("tab roster pin (#580 JPIN)", () => {
     expect(next.generation).toBe(3);
     first.release();
     next.release();
+  });
+
+  test("native and WASM agree on checkpoints: a v2 copy from native opens, a v1 copy is tampered (#951 A4″ P2)", async () => {
+    // The WASM build's own checkpoint of the same head is byte for byte the native one, under the same v2 pin.
+    const fresh = await verifyRoster({ anchor: bytes(vector.anchor), fetchPage: server(vector.changes) });
+    expect(fresh.saved.checkpoint).toEqual(bytes(checkpoints.checkpoint));
+    expect(fresh.saved.pin).toEqual(bytes(checkpoints.pin_v2));
+    fresh.release();
+    const saved = (pin: string) => ({
+      anchor: bytes(checkpoints.anchor),
+      checkpoint: bytes(checkpoints.checkpoint),
+      pin: bytes(pin),
+      generation: checkpoints.generation,
+    });
+    const opened = await verifyRoster({ anchor: bytes(checkpoints.anchor), saved: saved(checkpoints.pin_v2), fetchPage: server([], false) });
+    expect(opened.generation).toBe(3);
+    expect(opened.nodeIdentity(bytes(vector.host_b))).toEqual(bytes(vector.host_b_identity));
+    opened.release();
+    const error = await verifyRoster({ anchor: bytes(checkpoints.anchor), saved: saved(checkpoints.pin_v1), fetchPage: server([], false) }).catch((e) => e);
+    expect(error).toBeInstanceOf(RosterRefusedError);
+    expect((error as RosterRefusedError).kind).toBe("tampered");
+    // The v1 pin still names the head: as `seen`, a replay from genesis reaches it and verifies (#951).
+    const replayed = await verifyRoster({ anchor: bytes(vector.anchor), seen: bytes(checkpoints.pin_v1), fetchPage: server(vector.changes) });
+    expect(replayed.generation).toBe(3);
+    replayed.release();
   });
 
   test("forged: a change the admins did not sign is refused as tampering", async () => {
