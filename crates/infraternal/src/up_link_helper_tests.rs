@@ -616,9 +616,10 @@ async fn a_committed_install_only_loses_its_leftover_marker() {
 /// - a start-over finding a folder at the marker's name leaves it;
 /// - a finish keeps a marker its settle didn't write;
 /// - files at the identity folder's name that aren't an identity (no key the agent can read,
-///   no mesh) stay whole through a start-over, a file named like the key included, and once the next offer made its key there, the start-over after
-///   it removes the key, the mesh folder and a copy the agent was still writing, and keeps
-///   those files.
+///   no mesh) stay whole through a start-over, a file named like the key included, and once
+///   the next offer made its key there, the start-over after it removes the key, the mesh
+///   folder and the copies the agent was still writing, and keeps those files, names that
+///   only look like the agent's copies, and entries of another kind than the agent writes.
 #[cfg(feature = "plugin-mesh")]
 #[tokio::test]
 async fn files_up_did_not_make_survive_every_clear_of_the_pending_join() {
@@ -751,25 +752,50 @@ async fn files_up_did_not_make_survive_every_clear_of_the_pending_join() {
     assert!(identity.join("mesh").is_dir());
     drop(holder);
 
-    // The next join's start-over retires that identity (a copy of the agent's it was still
-    // writing included), and keeps the files beside it.
-    std::fs::write(identity.join("roster-anchor.1234.new"), b"half").unwrap();
-    std::fs::write(identity.join("notes.1234.new"), b"mine").unwrap();
+    // The next join's start-over retires that identity, with the copies the agent was still
+    // writing under the names it gives them, and keeps the files beside it: names that only
+    // look like the agent's copies, and entries of another kind than the agent writes at a
+    // name it uses (a folder of notes where it writes a file, a file where it keeps a link).
+    let uuid = "0123456789abcdef0123456789abcdef";
+    std::fs::write(identity.join(format!("roster-anchor.{uuid}.new")), b"half").unwrap();
+    std::fs::write(identity.join(format!("key.{uuid}.new")), b"half").unwrap();
+    std::os::unix::fs::symlink("set-1", identity.join("roster-current.4321.new")).unwrap();
+    let theirs = [
+        "notes.1234.new",
+        "key.personal.new",
+        "roster-anchor.backup.new",
+        "roster-anchor.1234.new",
+        "roster-current",
+    ];
+    for name in theirs {
+        std::fs::write(identity.join(name), b"mine").unwrap();
+    }
+    std::os::unix::fs::symlink("elsewhere", identity.join("roster-current.abc.new")).unwrap();
+    std::fs::create_dir(identity.join("rotation-pending")).unwrap();
+    std::fs::write(identity.join("rotation-pending").join("notes"), b"mine").unwrap();
     start_over(&join).unwrap();
     kept(&join);
     kept(&identity);
+    kept(&identity.join("rotation-pending"));
+    for name in theirs {
+        assert_eq!(
+            std::fs::read(identity.join(name)).unwrap(),
+            b"mine",
+            "{name}"
+        );
+    }
     let mut left: Vec<_> = std::fs::read_dir(&identity)
         .unwrap()
-        .map(|entry| entry.unwrap().file_name())
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     left.sort();
-    assert_eq!(
-        left,
-        vec![
-            std::ffi::OsString::from("notes"),
-            std::ffi::OsString::from("notes.1234.new")
-        ]
-    );
+    let mut expected: Vec<_> = theirs
+        .iter()
+        .chain(&["notes", "roster-current.abc.new", "rotation-pending"])
+        .map(|name| (*name).to_owned())
+        .collect();
+    expected.sort();
+    assert_eq!(left, expected);
     assert_eq!(
         infraternal_agent::browser_peers::stored_installation(&join).unwrap(),
         None
@@ -778,8 +804,10 @@ async fn files_up_did_not_make_survive_every_clear_of_the_pending_join() {
     // With nothing else there, the identity folder and the pending join go too. A mesh
     // folder alone shows it is an identity: a run can stop after it made the mesh key and
     // before the identity key.
-    std::fs::remove_file(identity.join("notes")).unwrap();
-    std::fs::remove_file(identity.join("notes.1234.new")).unwrap();
+    for name in theirs.iter().chain(&["notes", "roster-current.abc.new"]) {
+        std::fs::remove_file(identity.join(name)).unwrap();
+    }
+    std::fs::remove_dir_all(identity.join("rotation-pending")).unwrap();
     let holder = fresh_holder(&join, "build-01".to_owned(), false).unwrap();
     drop(holder);
     std::fs::remove_file(identity.join("key")).unwrap();

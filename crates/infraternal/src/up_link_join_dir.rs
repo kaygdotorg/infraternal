@@ -14,8 +14,11 @@
 //!   never remove a folder;
 //! - a link is never followed: a link at a name is unlinked itself, and a folder is emptied
 //!   through its own open handle, so nothing outside the pending join is reached;
-//! - only names `up` and the infraternal agent write are removed. Anything else stays where
-//!   it is, and the caller names it ([`super::left_lines`]).
+//! - only names `up` and the infraternal agent write are removed, and only when what is there
+//!   is the kind of entry the agent writes there ([`IDENTITY_ENTRIES`]): a file at a file's
+//!   name, a link at the roster pointer's, a folder at a folder's, and a half-written copy
+//!   only under the exact name the agent gives it. Anything else stays where it is, a folder
+//!   at a file's name with everything in it, and the caller names it ([`super::left_lines`]).
 //!
 //! A hard link to a file elsewhere loses only this name; the file itself stays.
 
@@ -28,7 +31,7 @@ use std::path::Path;
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
-use infraternal_agent::browser_peers::IDENTITY_ENTRIES;
+use infraternal_agent::browser_peers::{EntryKind, IDENTITY_ENTRIES};
 
 use super::{Cleared, IDENTITY_FOLDER, MarkerProof, RETIRED_PREFIX, SETTLING};
 
@@ -196,9 +199,11 @@ impl JoinDir {
     }
 
     /// Retire `identity` from the pending join: when it is proven ([`Self::identity`]),
-    /// remove each name the agent writes there ([`IDENTITY_ENTRIES`]), then the folder when
-    /// nothing else is in it. Anything else stays inside it. An unproven identity is left
-    /// whole.
+    /// remove each entry the agent writes there ([`agent_entry`]), then the folder when
+    /// nothing else is in it. Anything else stays inside it: other names, an entry of
+    /// another kind than the agent writes at its name, and a name that only looks like a
+    /// half-written copy. The agent's own folders (mesh, the roster store and its sets) go
+    /// whole, as the agent and the mesh crate remove them. An unproven identity is left whole.
     ///
     /// # Errors
     /// The folder is not the one that was checked, or a filesystem error.
@@ -209,13 +214,15 @@ impl JoinDir {
         let folder = open_dir(&self.dir, OsStr::new(IDENTITY_FOLDER), true)?;
         same(&folder, identity.id)?;
         for name in names(&folder)? {
-            if !agent_entry(&name) {
-                continue;
-            }
             match entry_at(&folder, &name)? {
-                None => {}
-                Some((_, FileType::Directory)) => remove_tree(&folder, &name)?,
-                Some(_) => rustix::fs::unlinkat(&folder, name.as_os_str(), AtFlags::empty())?,
+                Some((_, kind)) if agent_entry(&name, kind) => {
+                    if kind == FileType::Directory {
+                        remove_tree(&folder, &name)?;
+                    } else {
+                        rustix::fs::unlinkat(&folder, name.as_os_str(), AtFlags::empty())?;
+                    }
+                }
+                _ => {}
             }
         }
         folder.sync_all()?;
@@ -254,20 +261,22 @@ impl JoinDir {
     }
 }
 
-/// Whether `name` in an identity folder is the agent's: one of [`IDENTITY_ENTRIES`], or a
-/// copy of one the agent was still writing when it stopped, which it names
-/// `<entry>.<token>.new` before it renames it into place.
-fn agent_entry(name: &OsStr) -> bool {
-    let name = name.as_bytes();
-    IDENTITY_ENTRIES.iter().any(|entry| {
-        let entry = entry.as_bytes();
-        name == entry
-            || name
-                .strip_prefix(entry)
-                .and_then(|rest| rest.strip_prefix(b"."))
-                .and_then(|rest| rest.strip_suffix(b".new"))
-                .is_some_and(|token| !token.is_empty() && !token.contains(&b'/'))
-    })
+/// Whether the entry `name` of kind `kind` in an identity folder is the agent's: one of
+/// [`IDENTITY_ENTRIES`], or a copy of one the agent was still writing when it stopped under
+/// the exact name the agent gives that copy, and in both cases the kind of entry the agent
+/// writes there ([`infraternal_agent::browser_peers::IdentityEntry::kind_of`]). A folder
+/// where the agent writes a file, a file where it keeps a folder, and a name that only looks
+/// like a copy (`key.personal.new`) are someone else's.
+fn agent_entry(name: &OsStr, kind: FileType) -> bool {
+    let found = match kind {
+        FileType::RegularFile => EntryKind::File,
+        FileType::Symlink => EntryKind::Link,
+        FileType::Directory => EntryKind::Folder,
+        _ => return false,
+    };
+    IDENTITY_ENTRIES
+        .iter()
+        .any(|entry| entry.kind_of(name.as_bytes()) == Some(found))
 }
 
 /// Open the folder `name` in `dir`, close-on-exec; with `no_link`, refuse a link at `name`.

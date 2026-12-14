@@ -138,7 +138,7 @@ pub(super) fn finish_in(
     }
     // 2. One rename switches the pointer: the old set or the new one, never a mix.
     let previous = current_set(&identity)?;
-    let temporary = identity.join(format!("{CURRENT_LINK}.{}.new", std::process::id()));
+    let temporary = crate::browser_peers::pid_temporary(&identity.join(CURRENT_LINK));
     let _ = std::fs::remove_file(&temporary);
     std::os::unix::fs::symlink(&name, &temporary)?;
     std::fs::rename(&temporary, identity.join(CURRENT_LINK))?;

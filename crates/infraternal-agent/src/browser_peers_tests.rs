@@ -1309,3 +1309,53 @@ fn a_lone_terminal_frame_is_sent_from_its_own_buffer() {
     assert!(overflow.is_none());
     assert_eq!(message.as_ptr(), at, "the queued buffer is the message");
 }
+
+/// The names the agent's writers give their half-written copies are the ones
+/// [`IDENTITY_ENTRIES`] says, so `up --start-over` removes a copy the agent left and nothing
+/// that only looks like one (#801 L1).
+#[test]
+fn identity_entries_name_the_copies_the_writers_make() {
+    let entry = |name: &str| *IDENTITY_ENTRIES.iter().find(|e| e.name == name).unwrap();
+    let base = Path::new("/state/node-identity");
+    let copy = |path: PathBuf| path.file_name().unwrap().as_encoded_bytes().to_vec();
+    for name in [
+        IDENTITY_FILE,
+        ROTATION_PENDING_FILE,
+        crate::host_roster::ANCHOR_FILE,
+        crate::host_roster::GENESIS_DEPLOYMENT_FILE,
+    ] {
+        let made = copy(uuid_temporary(&base.join(name)));
+        assert_eq!(entry(name).kind_of(&made), Some(EntryKind::File), "{name}");
+    }
+    let pointer = entry(crate::host_roster::CURRENT_LINK);
+    let made = copy(pid_temporary(&base.join(pointer.name)));
+    assert_eq!(pointer.kind_of(&made), Some(EntryKind::Link));
+    assert_eq!(pointer.kind_of(b"roster-current"), Some(EntryKind::Link));
+    assert_eq!(
+        entry(MESH_DIRECTORY).kind_of(b"mesh"),
+        Some(EntryKind::Folder)
+    );
+    // Names that only look like a copy are a person's, never the agent's.
+    for (name, other) in [
+        (IDENTITY_FILE, &b"key.personal.new"[..]),
+        (crate::host_roster::ANCHOR_FILE, b"roster-anchor.backup.new"),
+        (crate::host_roster::ANCHOR_FILE, b"roster-anchor.1234.new"),
+        (IDENTITY_FILE, b"key.0123456789ABCDEF0123456789abcdef.new"),
+        (IDENTITY_FILE, b"key.0123456789abcdef0123456789abcde.new"),
+        (IDENTITY_FILE, b"key..new"),
+        (crate::host_roster::CURRENT_LINK, b"roster-current.abc.new"),
+        (crate::host_roster::CURRENT_LINK, b"roster-current.0123.new"),
+        (crate::host_roster::CURRENT_LINK, b"roster-current..new"),
+        (
+            crate::host_roster::REJOINING_FILE,
+            b"roster-rejoining.1234.new",
+        ),
+        (MESH_DIRECTORY, b"mesh.0123456789abcdef0123456789abcdef.new"),
+        (
+            IDENTITY_FILE,
+            b"key.0123456789abcdef0123456789abcdef.new.old",
+        ),
+    ] {
+        assert_eq!(entry(name).kind_of(other), None, "{}", other.escape_ascii());
+    }
+}

@@ -1012,26 +1012,155 @@ pub(crate) const MESH_DIRECTORY: &str = "mesh";
 /// File inside [`IDENTITY_DIRECTORY`] holding a prepared key rotation (`host_rotation`).
 pub(crate) const ROTATION_PENDING_FILE: &str = "rotation-pending";
 
+/// What kind of entry the infraternal agent writes at a name in [`IDENTITY_DIRECTORY`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    /// A regular file.
+    File,
+    /// A symbolic link (the roster pointer).
+    Link,
+    /// A folder the agent owns whole: it removes it whole itself (`host_roster`), or the
+    /// mesh crate retires it.
+    Folder,
+}
+
+/// How the agent names the copy of an entry it is still writing, before it renames (or hard
+/// links) the copy into place. A copy left behind by a stop in between has exactly this name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TempName {
+    /// The entry is never written through a copy.
+    None,
+    /// `<entry>.<32 lowercase hex digits>.new`: a random version 4 UUID in its simple form
+    /// ([`uuid_temporary`]).
+    Uuid,
+    /// `<entry>.<decimal process ID>.new` ([`pid_temporary`]).
+    Pid,
+}
+
+/// One name the infraternal agent writes inside [`IDENTITY_DIRECTORY`]: the name, the kind of
+/// entry at it, and how a half-written copy of it is named. `up --start-over` removes an entry
+/// only when both the name and the kind match ([`Self::kind_of`]) and keeps everything else
+/// (#801 L1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdentityEntry {
+    /// The entry's name, the constant the agent writes with.
+    pub name: &'static str,
+    /// What the agent puts at that name.
+    pub kind: EntryKind,
+    /// How the agent names a copy it is still writing.
+    pub temp: TempName,
+}
+
+impl IdentityEntry {
+    /// The kind of entry the agent writes at `name` when `name` is this entry or a copy of it
+    /// the agent was writing, else `None`. A copy is a regular file, except for the roster
+    /// pointer's, which is a link like the pointer itself. A name that only looks like a copy
+    /// (another token, an upper-case or short UUID, a process ID with a leading zero) is not
+    /// the agent's.
+    #[must_use]
+    pub fn kind_of(&self, name: &[u8]) -> Option<EntryKind> {
+        if name == self.name.as_bytes() {
+            return Some(self.kind);
+        }
+        let token = name
+            .strip_prefix(self.name.as_bytes())?
+            .strip_prefix(b".")?
+            .strip_suffix(b".new")?;
+        let copy = if self.kind == EntryKind::Link {
+            EntryKind::Link
+        } else {
+            EntryKind::File
+        };
+        match self.temp {
+            TempName::None => None,
+            TempName::Uuid => (token.len() == 32
+                && token
+                    .iter()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)))
+            .then_some(copy),
+            TempName::Pid => (!token.is_empty()
+                && token.len() <= 10
+                && token[0] != b'0'
+                && token.iter().all(u8::is_ascii_digit))
+            .then_some(copy),
+        }
+    }
+}
+
+/// The name of a fresh copy of `path` to write before renaming it into place:
+/// `<file name>.<simple UUID>.new` beside it ([`TempName::Uuid`]).
+pub(crate) fn uuid_temporary(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}.new", Uuid::new_v4().simple()));
+    path.with_file_name(name)
+}
+
+/// The name of this process's copy of `path`: `<file name>.<process ID>.new` beside it
+/// ([`TempName::Pid`]).
+pub(crate) fn pid_temporary(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}.new", std::process::id()));
+    path.with_file_name(name)
+}
+
 /// Every name the infraternal agent writes inside [`IDENTITY_DIRECTORY`]:
 /// - the identity key and the mesh folder;
 /// - the roster anchor, the pin store and the genesis deployment (`host_roster`);
 /// - the re-joining state, its roster sets and their pointer;
 /// - a prepared key rotation (`host_rotation`).
 ///
-/// Each entry is the constant the agent itself writes with, so a renamed file stays in the
-/// list. `up --start-over` removes these names from a pending join's identity folder and
-/// nothing else (#801 L1). A file the agent starts writing there belongs in this list; `up`
-/// keeps and names one that is missing, and never removes it.
-pub const IDENTITY_ENTRIES: [&str; 9] = [
-    IDENTITY_FILE,
-    MESH_DIRECTORY,
-    crate::host_roster::ANCHOR_FILE,
-    crate::host_roster::STORE_DIRECTORY,
-    crate::host_roster::GENESIS_DEPLOYMENT_FILE,
-    crate::host_roster::REJOINING_FILE,
-    crate::host_roster::SETS_DIRECTORY,
-    crate::host_roster::CURRENT_LINK,
-    ROTATION_PENDING_FILE,
+/// Each entry is the constant the agent itself writes with, its kind and its copy's name
+/// scheme ([`IdentityEntry`]); the writers build their copies' names with [`uuid_temporary`]
+/// and [`pid_temporary`], so a renamed file or a changed scheme stays in the list.
+/// `up --start-over` removes these entries from a pending join's identity folder and nothing
+/// else (#801 L1). A file the agent starts writing there belongs in this list; `up` keeps and
+/// names one that is missing, and never removes it.
+pub const IDENTITY_ENTRIES: [IdentityEntry; 9] = [
+    IdentityEntry {
+        name: IDENTITY_FILE,
+        kind: EntryKind::File,
+        temp: TempName::Uuid,
+    },
+    IdentityEntry {
+        name: MESH_DIRECTORY,
+        kind: EntryKind::Folder,
+        temp: TempName::None,
+    },
+    IdentityEntry {
+        name: crate::host_roster::ANCHOR_FILE,
+        kind: EntryKind::File,
+        temp: TempName::Uuid,
+    },
+    IdentityEntry {
+        name: crate::host_roster::STORE_DIRECTORY,
+        kind: EntryKind::Folder,
+        temp: TempName::None,
+    },
+    IdentityEntry {
+        name: crate::host_roster::GENESIS_DEPLOYMENT_FILE,
+        kind: EntryKind::File,
+        temp: TempName::Uuid,
+    },
+    IdentityEntry {
+        name: crate::host_roster::REJOINING_FILE,
+        kind: EntryKind::File,
+        temp: TempName::None,
+    },
+    IdentityEntry {
+        name: crate::host_roster::SETS_DIRECTORY,
+        kind: EntryKind::Folder,
+        temp: TempName::None,
+    },
+    IdentityEntry {
+        name: crate::host_roster::CURRENT_LINK,
+        kind: EntryKind::Link,
+        temp: TempName::Pid,
+    },
+    IdentityEntry {
+        name: ROTATION_PENDING_FILE,
+        kind: EntryKind::File,
+        temp: TempName::Uuid,
+    },
 ];
 
 /// The folder where this host's mesh node keeps its files, its `WireGuard` private key included.
@@ -1326,7 +1455,7 @@ pub(crate) fn write_identity_file(
         io::Write as _,
         os::unix::fs::OpenOptionsExt as _,
     };
-    let temporary = directory.join(format!("{name}.{}.new", Uuid::new_v4().simple()));
+    let temporary = uuid_temporary(&directory.join(name));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)

@@ -1066,7 +1066,7 @@ fn commit_to_deployment(path: &Path, deployment: &[u8; 32]) -> io::Result<()> {
         let folder = path
             .parent()
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        let temporary = path.with_extension(format!("{}.new", uuid::Uuid::new_v4().simple()));
+        let temporary = crate::browser_peers::uuid_temporary(path);
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1155,7 +1155,7 @@ fn write_anchor(path: &Path, anchor: &Anchor) -> io::Result<()> {
     let folder = path
         .parent()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let temporary = path.with_extension(format!("{}.new", uuid::Uuid::new_v4().simple()));
+    let temporary = crate::browser_peers::uuid_temporary(path);
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
