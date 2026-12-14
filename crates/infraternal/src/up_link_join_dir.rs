@@ -46,11 +46,13 @@
 //!   mounted inside) stops the clear with an error. A start-over checks every one of these
 //!   folders, all the way down, before it removes anything at all
 //!   ([`JoinDir::check_agent_folders`], before the mesh crate's retirement too), and
-//!   [`remove_tree`] checks again as it goes. A link at the identity's name, at one of these
-//!   folders' names, at a file the agent keeps in the identity or a set, anywhere in the mesh
-//!   folder, or on a roster set's path inside them refuses that check too, and so does a key
-//!   or the anchor that is not a plain file, as the mesh crate and the agent reach them by
-//!   path ([`check_entry`]). Recovery, the offer, the settle and its undo check the same
+//!   [`remove_tree`] checks again as it goes. A link at the identity's name, anywhere inside
+//!   these folders, or at a name the agent keeps a file or a folder under in the identity
+//!   refuses that check too, and so does one of those files on another device (a file
+//!   mounted over it) and a key or the anchor that is not a plain file, as the mesh crate,
+//!   the roster store and the agent open, write and remove them by path ([`check_entry`]).
+//!   [`remove_tree`] still never follows a link, for one made after the check. Recovery, the
+//!   offer, the settle and its undo check the same
 //!   where the identity is at that moment ([`check_identity_at`]) before they reset the mesh
 //!   folder or take back the pin, and the agent's own undo of the pin refuses a mounted
 //!   folder too (`host_roster::unpin_link_join`).
@@ -520,15 +522,16 @@ fn remove_tree(dir: &File, name: &OsStr) -> io::Result<()> {
 /// identity into. The same rules as [`JoinDir::check_agent_folders`] hold: the identity folder
 /// and every agent folder in it that can go whole (mesh, the roster store and its sets, every
 /// folder inside them) must be on `data`'s device, and each opens without following a link;
-/// the keys and the anchor must be plain files ([`check_entry`]). A link at the identity's
+/// no link is inside them, their files are on that device too, and the keys and the anchor
+/// must be plain files ([`check_entry`]). A link at the identity's
 /// name is refused: recovery and the undo reset the mesh folder and move the key by path,
 /// and through a link they would reach a key outside the identity. A file there is not looked
 /// into: whatever comes next refuses it on its own. `data` itself may be reached through a
 /// link: the rule is about what is inside the folder reached.
 ///
 /// # Errors
-/// A folder on another device, a link at the identity's name or where a folder was, a key
-/// or the anchor that is not a plain file, or a filesystem error.
+/// A folder or a file on another device, a link at the identity's name or inside the agent's
+/// folders, a key or the anchor that is not a plain file, or a filesystem error.
 pub(super) fn check_identity_at(data: &Path) -> io::Result<()> {
     let data = open_dir(rustix::fs::CWD, data.as_os_str(), false)?;
     match entry_at(&data, OsStr::new(IDENTITY_FOLDER))? {
@@ -576,8 +579,8 @@ const ANCHOR_FILE: &str = "roster-anchor";
 /// Mac, where the key is hard-linked back into the pending join by name.
 const MESH_KEY_FILES: [&str; 2] = ["mesh-private-key", "mesh-wireguard.key"];
 
-/// Where the walk is in the identity, for what [`check_entry`] refuses there: the links a
-/// path to a key or a roster goes through, and the key files themselves.
+/// Where the walk is in the identity, for what [`check_entry`] refuses there: the key files
+/// themselves, and which links and entries are the agent's.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Level {
     /// The identity folder: its key, its anchor and the agent's folders and files.
@@ -588,8 +591,9 @@ enum Level {
     Set,
     /// The mesh folder: files only, the mesh key among them, never a link.
     Mesh,
-    /// Anywhere else: a link here is on no path the agent or the mesh crate builds, and a
-    /// removal unlinks it itself ([`remove_tree`]).
+    /// Anywhere else inside the agent's folders: the roster store and what is below a set or
+    /// the mesh folder. The store's writer opens its files by path, so nothing here is a
+    /// link either.
     Other,
 }
 
@@ -624,30 +628,48 @@ impl Level {
     }
 }
 
-/// Check the entry `name` of kind `kind` found at `level` (#801 L1), before anything is
-/// changed: a key or the anchor that is not a plain file is refused ([`Level::holds_key`]),
-/// and so is a link where a path to a key or a roster goes through it: any link in the sets
-/// folder or the mesh folder, and in the identity folder or a set a link at a name the agent
-/// keeps a file or a folder under. The roster pointer, a link by design, is not one of those.
+/// Check the entry `name` found at `level` (#801 L1), which is the file `id` of kind `kind`,
+/// before anything is changed:
+/// - a key or the anchor that is not a plain file is refused ([`Level::holds_key`]);
+/// - in the identity folder, a name the agent keeps no file or folder under is not the
+///   agent's, and nothing reaches it: it is left alone, the roster pointer (a link by design)
+///   among them;
+/// - every other entry is one the agent, the mesh crate or the roster store opens, writes or
+///   removes by path, so a link there is refused (a path through it would reach a key or a
+///   roster outside the identity), and so is a file or anything else that is not a folder on
+///   another device than `device_here` (a file mounted over one of them). A folder's device
+///   is checked when it is walked ([`check_tree`]).
 ///
 /// # Errors
 /// The entry is refused.
-fn check_entry(level: Level, name: &OsStr, kind: FileType) -> io::Result<()> {
+fn check_entry(
+    level: Level,
+    name: &OsStr,
+    id: FileId,
+    kind: FileType,
+    device_here: u64,
+) -> io::Result<()> {
     if level.holds_key(name) && kind != FileType::RegularFile {
         return Err(not_a_file(name));
     }
-    if kind != FileType::Symlink {
+    let folder = agent_entry(name, FileType::Directory);
+    if level == Level::Identity && !folder && !agent_entry(name, FileType::RegularFile) {
         return Ok(());
     }
-    let folder = agent_entry(name, FileType::Directory);
-    match level {
-        Level::Sets => Err(linked(name)),
-        Level::Identity | Level::Set if folder => Err(linked(name)),
-        Level::Identity | Level::Set if agent_entry(name, FileType::RegularFile) => {
-            Err(not_a_file(name))
-        }
-        Level::Mesh => Err(not_a_file(name)),
-        Level::Identity | Level::Set | Level::Other => Ok(()),
+    if kind == FileType::Directory {
+        return Ok(());
+    }
+    if kind == FileType::Symlink {
+        return Err(if folder || level == Level::Sets {
+            linked(name)
+        } else {
+            not_a_file(name)
+        });
+    }
+    if entry_device(id) == device_here {
+        Ok(())
+    } else {
+        Err(mounted(name))
     }
 }
 
@@ -658,10 +680,10 @@ fn check_entry(level: Level, name: &OsStr, kind: FileType) -> io::Result<()> {
 /// A refused entry, a folder on another device, or a filesystem error.
 fn check_entries(folder: &File, device_here: u64, level: Level) -> io::Result<()> {
     for name in names(folder)? {
-        let Some((_, kind)) = entry_at(folder, &name)? else {
+        let Some((id, kind)) = entry_at(folder, &name)? else {
             continue;
         };
-        check_entry(level, &name, kind)?;
+        check_entry(level, &name, id, kind, device_here)?;
         if kind == FileType::Directory && level.walks_into(&name) {
             check_tree(folder, &name, device_here, level.inner(&name))?;
         }
@@ -685,8 +707,8 @@ fn check_tree(dir: &File, name: &OsStr, device_here: u64, level: Level) -> io::R
     check_entries(&folder, device_here, level)
 }
 
-/// The error for the agent folder `name` on another device than the folder it is in (the
-/// pending join, or the agent's folder recovery and the undo check).
+/// The error for the agent folder or file `name` on another device than the folder it is in
+/// (the pending join, or the agent's folder recovery and the undo check).
 fn mounted(name: &OsStr) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
@@ -738,15 +760,27 @@ fn device(folder: &File) -> io::Result<u64> {
     Ok(metadata.dev())
 }
 
+/// The device the entry `id` is on ([`entry_at`]), for the same-device rule on files
+/// ([`check_entry`]). In tests a file named by [`seem_mounted`] reads as on another device,
+/// as for [`device`].
+fn entry_device(id: FileId) -> u64 {
+    #[cfg(test)]
+    if SEEM_MOUNTED.with(|mounted| mounted.borrow().contains(&id)) {
+        return !id.dev;
+    }
+    id.dev
+}
+
 #[cfg(test)]
 thread_local! {
-    /// The folders [`device`] reports on another device in this test thread.
+    /// The folders and files [`device`] and [`entry_device`] report on another device in this
+    /// test thread.
     static SEEM_MOUNTED: std::cell::RefCell<Vec<FileId>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Make the folder at `path` read as on another device in this test thread, as if something
-/// were mounted there, until [`seem_unmounted`]. The folder is named by its device and inode,
-/// so it holds for that folder under any name.
+/// were mounted there, until [`seem_unmounted`]. The folder (or file) is named by its device
+/// and inode, so it holds for it under any name.
 ///
 /// # Panics
 /// Nothing is at `path`.

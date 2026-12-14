@@ -958,10 +958,9 @@ fn the_shared_file_unlink_removes_only_the_file_it_read() {
 }
 
 /// The agent's own folders go whole when a proven identity is retired (#801 L1), and that
-/// never reaches outside them: a link inside a folder in `mesh/`, or inside `roster/`, to a
-/// folder or a file elsewhere is unlinked itself, and what it points to stays, whole. (A
-/// link directly in `mesh/` is refused before any of this, as the mesh crate keeps only
-/// files there; `a_key_that_is_not_a_plain_file_stops_recovery_the_undo_and_a_start_over`.)
+/// never reaches outside them: a link inside `mesh/` or `roster/` to a folder or a file
+/// elsewhere is refused by the check before a start-over, and one made after that check is
+/// unlinked itself by the removal, and what it points to stays, whole.
 #[test]
 fn retiring_the_agent_folders_never_follows_a_link_out_of_them() {
     use super::join_dir::JoinDir;
@@ -990,9 +989,16 @@ fn retiring_the_agent_folders_never_follows_a_link_out_of_them() {
     // A mesh folder alone shows it is an identity.
     let found = dir.identity(|| false).unwrap().unwrap();
     assert!(found.proven);
-    // A link deeper in these folders is on no path a key or a roster takes, so the check
-    // before a start-over lets it through for the removal to unlink.
-    dir.check_agent_folders(found).unwrap();
+    // The check before a start-over refuses a link anywhere in these folders; the removal
+    // itself, for a link made after that check, unlinks it and never follows it.
+    let refused = dir.check_agent_folders(found).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{refused}");
+    assert!(
+        refused.to_string().ends_with(
+            "so up changed nothing in it; report this before you run infraternal up again"
+        ),
+        "{refused}"
+    );
     dir.retire_identity(found).unwrap();
     assert_eq!(dir.close().unwrap(), Cleared::Removed);
     assert!(std::fs::symlink_metadata(&join).is_err());
@@ -1521,6 +1527,72 @@ async fn a_key_that_is_not_a_plain_file_stops_recovery_the_undo_and_a_start_over
         assert_eq!(refused.to_string(), text, "start over, {case}");
         assert_eq!(tree_of(&join), pending_before, "start over, {case}");
         assert_eq!(tree_of(&outside), outside_before, "start over, {case}");
+    }
+}
+
+/// A file the agent, the mesh crate or the roster store opens by path (#801 L1), on another
+/// device (a file mounted over it; marked so through `join_dir`'s test seam): the identity
+/// key, the anchor, the mesh key or a file of the roster store; or a link to a copy outside
+/// in place of a roster store file. With the identity moved into the agent's folder,
+/// recovery and the undo refuse before anything changes, the undo as [`Unchanged`], and
+/// the marker stays. With nothing marked and the file back, the same undo takes the settle
+/// back.
+#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
+#[tokio::test]
+async fn a_mounted_file_or_a_link_in_the_store_stops_recovery_and_the_undo() {
+    use super::join_dir::{seem_mounted, seem_unmounted};
+    for (leaf, linked) in [
+        ("key", false),
+        ("roster-anchor", false),
+        ("mesh/mesh-private-key", false),
+        ("roster", false),
+        ("roster", true),
+    ] {
+        let case = format!("{leaf}, linked {linked}");
+        let root = Scratch::new();
+        let (join, _, settle, agent) = settled_join(&root).await;
+        settle.apply(&agent).unwrap();
+        let identity = agent.join(IDENTITY_FOLDER);
+        let mut at = identity.join(leaf);
+        if leaf == "roster" {
+            // The first file of the roster store the pin wrote.
+            at = std::fs::read_dir(&at)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.is_file())
+                .min()
+                .unwrap();
+        }
+        let name = at.file_name().unwrap().to_str().unwrap().to_owned();
+        let copy = root.0.join("copy");
+        let text = if linked {
+            std::fs::rename(&at, &copy).unwrap();
+            std::os::unix::fs::symlink(&copy, &at).unwrap();
+            format!(
+                "{name} is a link or not a plain file where up expects one of this device's own files, so up changed nothing in it; report this before you run infraternal up again"
+            )
+        } else {
+            seem_mounted(&at);
+            format!(
+                "{name} is on another device (something is mounted there), so up removed nothing in it; report this before you run infraternal up again"
+            )
+        };
+        let before = tree_of(&identity);
+        let recovery = recovered(&join, &agent, InstallState::Unfinished);
+        let undo = settle.undo(&agent);
+        seem_unmounted();
+        assert_eq!(recovery.unwrap_err().to_string(), text, "recovery, {case}");
+        let refused = undo.unwrap_err();
+        assert!(left_unchanged(&refused), "undo, {case}");
+        assert_eq!(refused.to_string(), text, "undo, {case}");
+        assert_eq!(tree_of(&identity), before, "{case}");
+        assert!(marked(&join), "{case}: the marker went");
+        if linked {
+            std::fs::remove_file(&at).unwrap();
+            std::fs::rename(&copy, &at).unwrap();
+        }
+        assert_eq!(settle.undo(&agent).unwrap(), Undone::Kept, "{case}");
+        assert!(!marked(&join), "{case}");
     }
 }
 
