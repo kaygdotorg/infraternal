@@ -287,6 +287,23 @@ fn giving_back_removes_only_an_emptied_state_folder() {
     assert_eq!(ensure_join_key(&join).expect("re-run").0, public);
 }
 
+/// Giving back with no key to give is an error, never `Ok`: a failed start that removed the
+/// adopted key leaves the state folder as it is, and the caller keeps holding the rollback.
+#[test]
+fn giving_back_a_key_that_is_gone_is_an_error() {
+    let scratch = scratch();
+    let (join, public) = join_with_key(&scratch);
+    let state = scratch.0.join("state");
+    adopt(&join, &state, public).expect("adopt");
+    fs::remove_file(state.join(KEY_FILE)).expect("the failed start removed the key");
+
+    let refused = return_join_key(&state, &join).expect_err("no key came back");
+
+    assert_eq!(refused.kind(), ErrorKind::NotFound);
+    assert!(!join.join(KEY_FILE).exists(), "no key appeared in the join");
+    assert!(state.exists(), "the state folder stays for the caller");
+}
+
 /// Giving back never replaces a key: a join that already holds one is refused.
 #[test]
 fn giving_back_never_replaces_a_join_key() {

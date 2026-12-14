@@ -270,8 +270,12 @@ pub(crate) fn adopt_join_key_on(
 /// and a system install's rollback removes only an empty base folder. Nothing is replaced: a `join` that already holds a key
 /// is refused.
 ///
+/// `Ok` means the key is back in `join` and `join` is synced; the caller may then let the
+/// rollback remove `state`. A key it cannot give back is an error, never `Ok`.
+///
 /// # Errors
-/// A folder is not private, `join` already holds a key, or a filesystem error.
+/// A folder is not private, `join` already holds a key, the key is in neither folder
+/// (`NotFound`), or a filesystem error.
 pub fn return_join_key(state: &Path, join: &Path) -> io::Result<()> {
     check_directory(state)?;
     match fs::DirBuilder::new().mode(0o700).create(join) {
@@ -294,6 +298,24 @@ pub fn return_join_key(state: &Path, join: &Path) -> io::Result<()> {
         move_file(&state.join(name), &join.join(name))?;
     }
     File::open(join)?.sync_all()?;
+    // Ok promises the key is back: a state folder that held none (the failed start removed
+    // it) has nothing to give back, so that is an error and the state folder stays as it is.
+    match fs::symlink_metadata(join.join(KEY_FILE)) {
+        Ok(metadata) if owned_private_file(&metadata) => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the key given back is not as the key writer left it",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the mesh state folder held no key to give back",
+            ));
+        }
+        Err(error) => return Err(error),
+    }
     // The machine record alone is what `adopt_join_key` wrote; it goes with the folder.
     let mut left = fs::read_dir(state)?
         .map(|entry| entry.map(|entry| entry.file_name()))
