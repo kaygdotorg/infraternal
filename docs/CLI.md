@@ -117,7 +117,7 @@ without root can still run the relay on a port above 1023. On Linux, nodes
 that cannot reach the relay's UDP socket can connect through
 `/remote/mesh-relay` on the server's existing public HTTPS origin.
 `infraternal server init --system` writes the persistent host-firewall rule
-for the relay port. A direct `infraternal server run` binds the socket but
+for the relay port. A direct `infraternal server` binds the socket but
 does not change firewall state.
 
 While first-owner setup is open, run `infraternal server setup-token` on the
@@ -125,8 +125,8 @@ server host. Use `sudo infraternal server setup-token` for a system service.
 Each request replaces the previous token. Restart clears any unspent token.
 Enter the token on the server's setup screen to create the owner's passkey.
 Clients can read the setup state and exact command through `POST /auth/status`
-with the JSON body `{}`. Before setup, a foreground server, a user service or a macOS launchd
-server shows a command that starts with `cd` to its data directory, because
+with the JSON body `{}`. Before setup, a foreground server or a user
+service shows a command that starts with `cd` to its data directory, because
 the CLI cannot find that directory by itself. An installed system service
 shows `sudo infraternal server setup-token`: the CLI reads its directory
 from the unit file, so the public page does not name it.
@@ -144,9 +144,8 @@ changes nothing, even with `--force`. `--system` also reuses the data folder
 an installed system server records under another name, as before. The
 server's data folder is
 `$XDG_STATE_HOME/infraternal` (else `~/.local/state/infraternal`) per user on
-Linux, `/var/lib/infraternal/server` system-wide on Linux (D436), owned by
-the server account, and `~/Library/Application Support/infraternal` or
-`/Library/Application Support/infraternal` on macOS.
+Linux, and `/var/lib/infraternal/server` system-wide on Linux (D436), owned by
+the server account. The server runs on Linux only.
 The shared base keeps its traversal permissions, and the infraternal agent
 keeps its paths and the existing system command link. An empty or relative
 `XDG_STATE_HOME` is ignored, as the XDG specification says. Without
@@ -217,16 +216,16 @@ a combined system server in `/var/lib/infraternal/server`. Ordinary
 `server init` still reconciles the service and firewall. Relocation leaves sockets in `/run`
 alone. The server's updater (#211) is meant to call the same move while
 the service is stopped; `server restart --binary` keeps the service running
-and never moves the folder. On macOS, `server init` does not install a
-launchd service yet, so there is no macOS server install to move; the move
-itself works there the same way.
+and never moves the folder. The server runs on Linux only, so macOS builds
+do not include `server` or `server init`.
 
 ## The system server on its own account (D436)
 
 On Linux, `sudo infraternal server init --system` installs the server to run
 as its own account, `infraternal-server`, without root. The data folder is
-always `/var/lib/infraternal/server`. A `--data` somewhere else, or a
-`--remote-ca-dir` outside the data folder, is refused. The accounts, folders,
+always `/var/lib/infraternal/server`. A `--data` somewhere else, a
+`--remote-ca-dir` outside the data folder, or a `--name` other than
+`infraternal-server` is refused. The accounts, folders,
 units and hardening are described in
 [deploying a server](operations/deploy.md#the-system-server-on-its-own-account-d436).
 
