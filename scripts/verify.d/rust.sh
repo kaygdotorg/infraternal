@@ -8,6 +8,10 @@ RUST_GATE_FAILED=0
 # row) would then see every 77 as SKIP (J276, #378 81610).
 RUST_GATE_SKIP_NEXT=no
 export -n RUST_GATE_SKIP_NEXT
+# Set by rust_run_gate_info for exactly one rust_run_gate call; plain and never
+# exported, for the same reason as RUST_GATE_SKIP_NEXT.
+RUST_GATE_INFO_NEXT=no
+export -n RUST_GATE_INFO_NEXT
 
 rust_run_gate() {
     local name="$1"
@@ -15,7 +19,9 @@ rust_run_gate() {
     local result
     local started=$SECONDS
     local skippable=$RUST_GATE_SKIP_NEXT
+    local info=$RUST_GATE_INFO_NEXT
     RUST_GATE_SKIP_NEXT=no
+    RUST_GATE_INFO_NEXT=no
 
     printf '\n==> %s\n' "$name"
     if "$@"; then
@@ -25,6 +31,9 @@ rust_run_gate() {
         # Exit 77 is SKIP only for rows started with rust_run_gate_skippable.
         if [[ $skippable == yes ]] && ((exit_code == 77)); then
             result="SKIP"
+        elif [[ $info == yes ]]; then
+            # Reported in the table, but the gate still passes (rust_run_gate_info).
+            result="INFO FAIL (${exit_code})"
         else
             result="FAIL (${exit_code})"
             RUST_GATE_FAILED=1
@@ -45,6 +54,16 @@ rust_run_gate() {
 # It goes through rust_run_gate, so anything that stubs that stubs this too.
 rust_run_gate_skippable() {
     RUST_GATE_SKIP_NEXT=yes
+    rust_run_gate "$@"
+}
+
+# Like rust_run_gate, but a failure is recorded as INFO FAIL (n) and does not fail the
+# gate. Only for a new row whose red is already known and whose fix is on its way: the
+# row shows its number on every run from day one, and becomes a plain rust_run_gate in
+# the same commit that lands the fix (or right after it). It goes through rust_run_gate,
+# so anything that stubs that stubs this too.
+rust_run_gate_info() {
+    RUST_GATE_INFO_NEXT=yes
     rust_run_gate "$@"
 }
 
@@ -76,6 +95,27 @@ verify_release_deployment() {
         (cd -- apps/tracer && bun test ./precompress.test.ts) &&
         python3 scripts/latency_proxy.py self-test --samples 3 --forwarding-only
 }
+
+# The web app exactly as a release builds it, with the Secrets vault module, and its
+# offline shell budget (#1025). The TypeScript gate's `bun run build` sets no
+# TRACER_SECRETS_WASM_DIR, so it measures a shell about 1.25 MB smaller than the one a
+# release ships, and the release dry run was the first to see the shell over its 8 MiB
+# budget. scripts/release/web-build is the release's own web step: it builds the module
+# with scripts/build-secrets-wasm, builds the app with it (the build refuses a shell over
+# apps/tracer/precache.ts SHELL_BUDGET_BYTES), and checks the module is in the result.
+# The last line reports the shell's size against the budget, so the margin is in every log.
+verify_release_web_budget() (
+    local scratch
+    scratch="$(mktemp -d "${TMPDIR:-/tmp}/w.XXXX")" || return
+    trap 'rm -rf -- "$scratch"' EXIT
+    scripts/release/web-build "$scratch/web" || return
+    # The budget comes from precache.ts itself, so the report can never quote a stale one.
+    (cd -- apps/tracer && bun -e '
+        import { SHELL_BUDGET_BYTES } from "./precache";
+        const { totalBytes } = await Bun.file(process.argv[1]).json();
+        console.log(`release offline shell: ${totalBytes} B of ${SHELL_BUDGET_BYTES} B (${SHELL_BUDGET_BYTES - totalBytes} B to spare)`);
+    ' "$scratch/web/precache.json")
+)
 
 # The standalone mesh harnesses have their own workspaces and lockfiles (#748).
 verify_nightly_fuzz() {
@@ -1131,6 +1171,9 @@ rust_lane_scripts_release() {
     rust_run_gate "release component publication" python3 scripts/release/test.py
     # The Worker signs with the shared composite signer as wasm (#823); build it first.
     rust_run_gate "release signer" bash -c 'scripts/build-release-signer-wasm >/dev/null && bun test scripts/release/worker.test.ts'
+    # Information only until the font trim (jprecache-b-r1) is on dev: today's release
+    # shell is over its budget, and the row must not hold every land until then (#1025).
+    rust_run_gate_info "release web build and offline shell budget" verify_release_web_budget
 }
 
 # Scripts lane, group 2: formatting, lints, policy ratchets and the kits' own tests.

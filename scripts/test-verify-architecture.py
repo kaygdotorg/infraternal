@@ -38,6 +38,7 @@ GATE_ROWS = [
     "shim feature sets", "cargo-deny", "server feature-gated tests compile", "gate architecture", "doc coverage ratchet",
     "shape lints off (D351)", "doc comments on diff", "fixed test waits", "no middle dots", "TypeScript gate",
     "first-anchor vectors", "write-proof signature vector", "server no-mesh clippy",
+    "release web build and offline shell budget",
 ]
 FINAL_ONLY_ROWS = [
     "privileged integration", "mesh carrier recovery", "probe release exclusion",
@@ -182,9 +183,35 @@ def cargo_preserves_runner():
     print("Cargo uses its configured native runner and the explicit target path PASS")
 
 
+def info_rows_report_without_failing():
+    """An information-only row shows its failure but never fails the gate (#1025).
+
+    rust_run_gate_info marks exactly one rust_run_gate call: the next plain row that fails
+    must still fail the gate, and a passing information row reads PASS like any other.
+    """
+    result = subprocess.run(
+        [
+            "bash", "-c",
+            'source "$1"; '
+            'rust_run_gate_info "info red" bash -c "exit 3"; echo "after-info=$RUST_GATE_FAILED"; '
+            'rust_run_gate_info "info green" true; '
+            'rust_run_gate "plain red" bash -c "exit 4"; echo "after-plain=$RUST_GATE_FAILED"; '
+            'printf "row=%s\\n" "${RUST_GATE_ROWS[@]}"',
+            "verify-architecture", str(ROOT / "scripts/verify.d/rust.sh"),
+        ],
+        cwd=ROOT, capture_output=True, text=True, check=True,
+    )
+    assert "after-info=0\n" in result.stdout, result.stdout
+    assert "after-plain=1\n" in result.stdout, result.stdout
+    rows = [line[4:] for line in result.stdout.splitlines() if line.startswith("row=")]
+    assert rows == ["info red|INFO FAIL (3)", "info green|PASS", "plain red|FAIL (4)"], rows
+    print("information-only rows report a failure without failing the gate PASS")
+
+
 def main():
     """Exercise dispatch without compiling or executing foreign artifacts."""
     verify_resolves_cargo()
+    info_rows_report_without_failing()
     verify_rows_start_with_clean_shell_options()
     cargo_target_dispatch()
     cargo_preserves_runner()
