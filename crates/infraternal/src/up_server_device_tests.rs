@@ -230,6 +230,55 @@ fn a_journal_of_the_wrong_kind_is_unreadable_never_foreign() {
     }
 }
 
+/// After `up` refused an install it didn't make, a finding `up` could only name, with no
+/// command, is its own state: its line never points at commands above, and its code differs
+/// from the foreign one. A finding with commands stays foreign, and one that can't be read is
+/// unreadable (#901).
+#[test]
+fn a_name_only_refusal_is_its_own_state_with_no_commands_above() {
+    use super::super::install::{Unmade, manual::Rerun, unmade_now};
+    let owner = nix::unistd::geteuid().as_raw();
+    // A name `up` can only show, escaped, with no command.
+    let root = PrivateRoot::new();
+    let base = root.folders("var/lib/infraternal");
+    std::fs::write(base.join("x\nsudo id #"), "").unwrap();
+    assert_eq!(
+        unmade_now(&root.0, owner, Rerun::StartOver).unwrap(),
+        Unmade::Named
+    );
+    assert_eq!(
+        super::foreign_end(&unmade_now(&root.0, owner, Rerun::StartOver)),
+        State::ForeignNamed
+    );
+    // An agent folder `up` prints its commands for.
+    let root = PrivateRoot::new();
+    root.folders("var/lib/infraternal/agent/node-identity");
+    assert!(matches!(
+        unmade_now(&root.0, owner, Rerun::StartOver).unwrap(),
+        Unmade::Commands(_)
+    ));
+    assert_eq!(
+        super::foreign_end(&unmade_now(&root.0, owner, Rerun::StartOver)),
+        State::ForeignSettle
+    );
+    assert_eq!(
+        super::foreign_end(&Ok(Unmade::Nothing)),
+        State::ForeignSettle
+    );
+    assert_eq!(
+        super::foreign_end(&Err(io::Error::other("unreadable"))),
+        State::Unreadable
+    );
+    assert_eq!(State::ForeignNamed.code(), "foreign_named");
+    assert_ne!(State::ForeignNamed.code(), State::ForeignSettle.code());
+    let text = State::ForeignNamed.text(Some(ORIGIN), "box");
+    assert!(!text.contains("commands above"), "{text}");
+    assert!(
+        text.ends_with(&format!("run sudo infraternal up {ORIGIN} --start-over.")),
+        "{text}"
+    );
+}
+
 /// A name in the agent's base that holds a control character can't be printed as a command
 /// (orch on r13f): `up` names it, escaped, with no command (#901). `server init` prints
 /// nothing read from disk for it and hands over no commands: the facts are unreadable, and its
@@ -746,6 +795,7 @@ fn copy_says_device_and_names_the_next_command() {
         State::OtherServer,
         State::Foreign,
         State::ForeignSettle,
+        State::ForeignNamed,
         State::PackagedAgent,
         State::Unreadable,
     ];
@@ -782,6 +832,7 @@ fn a_host_with_shell_characters_is_never_printed_in_a_command() {
         State::OtherServer,
         State::Foreign,
         State::ForeignSettle,
+        State::ForeignNamed,
         State::PackagedAgent,
         State::Unreadable,
     ];

@@ -162,6 +162,21 @@ pub(super) fn state_and_unmade(
     Ok((state, unmade))
 }
 
+/// [`Unmade`] under `root` as it is now, whatever the install's state: what a join settle's
+/// recovery judged when it refused an agent folder it didn't make (`server init` reads it
+/// after `up` ended that way, #901 G2), from a fresh read of the journal. `rerun` is how the
+/// commands, if any, say to run `up` again.
+///
+/// Nothing may hold the journal's lock meanwhile, as for [`state_and_unmade`]: `server init`
+/// calls it once its child `up` has ended.
+///
+/// # Errors
+/// The install journal or a path can't be read.
+pub(super) fn unmade_now(root: &Path, owner: u32, rerun: manual::Rerun) -> io::Result<Unmade> {
+    let records = journal::inspect(root, owner)?;
+    unmade_in(root, owner, &records, rerun)
+}
+
 /// [`Unmade`] under `root` for the journal's `records`, from one scan: a name-only finding
 /// is [`Unmade::Named`], never turned into text, and anything else gets `up`'s commands for
 /// exactly what that scan found ([`manual::manual_steps_found`]).

@@ -131,6 +131,12 @@ pub(crate) enum State {
     /// which only `--start-over` goes on from (#901). So the line names that
     /// flag too, and the `--json` state is the same `foreign`.
     ForeignSettle,
+    /// [`Self::ForeignSettle`] where `up` only named what it found and printed no command for
+    /// it (a shared drop-in, a folder on the way another account may change): there are no
+    /// commands above to run, so the line says so and asks the person to deal with it first
+    /// (#901). Told apart after `up` ends by one read of the same paths `up` judged
+    /// (`install::unmade_now`).
+    ForeignNamed,
     /// An agent unit outside /etc/systemd/system (/run, /usr/lib or /lib): a package or
     /// another tool owns it. Like `up`'s refusal for it, the text names it with no command:
     /// whether to remove it is the person's call (orch on r13c). Once it's gone, `server init`
@@ -156,6 +162,7 @@ impl State {
             Self::Unhealthy => "unhealthy",
             Self::OtherServer => "other_server",
             Self::Foreign | Self::ForeignSettle => "foreign",
+            Self::ForeignNamed => "foreign_named",
             Self::PackagedAgent => "packaged_agent",
             Self::Unreadable => "unreadable",
             Self::Skipped(_) => "skipped",
@@ -206,6 +213,10 @@ impl State {
             ),
             Self::ForeignSettle => format!(
                 "This computer has an infraternal agent install that this setup didn't make, so it wasn't added as a device and nothing was changed. Run the commands above, which keep its keys and any Secrets, then run sudo infraternal up {address} --start-over."
+            ),
+            // `up` printed a name and no command, so nothing here says "the commands above".
+            Self::ForeignNamed => format!(
+                "This computer has an infraternal agent install that this setup didn't make, so it wasn't added as a device and nothing was changed. infraternal up named it above and gave no command for it, since it may belong to other software. Once you've dealt with it, run sudo infraternal up {address} --start-over."
             ),
             // Another tool's install, so no command, as `up` says for it (orch on r13c).
             Self::PackagedAgent => "This computer already has an infraternal agent service that a package or another tool installed, so it wasn't added as a device. Setup didn't make it, so whether to stop or remove it is your call; setup won't touch it.".to_owned(),
@@ -710,7 +721,7 @@ pub(crate) fn set_up(public_origin: Option<&str>) -> State {
         "\nTo finish setup, run this in a second terminal on this computer:\n\n  sudo infraternal server setup-token\n\nthen open {origin} and enter the token.\n\n{TRUSTED_TERMINAL}"
     ));
     let child_tty = person.tty.try_clone();
-    drive(
+    let state = drive(
         &mut person,
         || {
             let tty = child_tty
@@ -719,7 +730,30 @@ pub(crate) fn set_up(public_origin: Option<&str>) -> State {
             run_up(&program, &origin, tty)
         },
         || read_facts(root, &origin, service_active),
-    )
+    );
+    if state == State::ForeignSettle {
+        // `up` has ended and holds no lock, so the paths it judged can be read again.
+        return foreign_end(&super::install::unmade_now(
+            root,
+            0,
+            super::install::manual::Rerun::StartOver,
+        ));
+    }
+    state
+}
+
+/// The state for a join `up` refused over an install it didn't make, from `finding`, what
+/// is there now: [`State::ForeignNamed`] when `up` could only name it, so no commands were
+/// printed; [`State::ForeignSettle`] otherwise; [`State::Unreadable`] when it can't be read,
+/// never a line that points at commands that may not be there (#901).
+fn foreign_end(finding: &io::Result<super::install::Unmade>) -> State {
+    match finding {
+        Ok(super::install::Unmade::Named) => State::ForeignNamed,
+        Ok(super::install::Unmade::Commands(_) | super::install::Unmade::Nothing) => {
+            State::ForeignSettle
+        }
+        Err(_) => State::Unreadable,
+    }
 }
 
 /// The name this computer offers as a device, as `up` sends it. It is the only text from the
