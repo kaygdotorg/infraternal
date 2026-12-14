@@ -230,6 +230,15 @@ always `/var/lib/infraternal/server`. A `--data` somewhere else, or a
 units and hardening are described in
 [deploying a server](operations/deploy.md#the-system-server-on-its-own-account-d436).
 
+Pass `--public-origin https://<server address>`: it is the address people
+open in their browser and that devices join. With it, `server init --system`
+ends by setting up the server's own computer as a device: it shows that
+computer's join link on the terminal and waits for you to approve it in the
+browser. Without it the server still installs, but the server's own computer
+is left out, and `server init` ends with "This computer was not set up as a
+device: the server has no public address." Run
+`sudo infraternal up <address>` on that computer later to add it.
+
 **Fresh installs only.** The command installs the server fresh. A data
 folder left by a server that ran as root is refused: move it aside first.
 Running the command again on an installed server keeps its data and rewrites
