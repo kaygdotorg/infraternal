@@ -1275,6 +1275,55 @@ fn a_mounted_pending_identity_gets_no_fresh_key() {
     }
 }
 
+/// The same check on a Mac (#876), whose offer makes its mesh key through its own arm
+/// (`macos_key::ensure_join_key`, with no device check of its own): with the identity folder
+/// or its empty mesh folder on another device, the offer is refused before either key is
+/// written, and with nothing marked the same offer makes the key under its Mac name.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+#[test]
+fn a_mounted_pending_identity_gets_no_fresh_key_on_a_mac() {
+    use super::join_dir::{seem_mounted, seem_unmounted};
+    use std::os::unix::fs::DirBuilderExt as _;
+    for name in [IDENTITY_FOLDER, MESH_FOLDER] {
+        let root = Scratch::new();
+        let join = root.0.join("join");
+        open_join_folder(&join).unwrap();
+        let identity = join.join(IDENTITY_FOLDER);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(identity.join(MESH_FOLDER))
+            .unwrap();
+        let mounted = if name == MESH_FOLDER {
+            identity.join(MESH_FOLDER)
+        } else {
+            identity.clone()
+        };
+        seem_mounted(&mounted);
+        let offered = fresh_holder(&join, "build-01".to_owned(), false);
+        seem_unmounted();
+        let Err(refused) = offered else {
+            panic!("{name}: the offer made its keys in a mounted folder");
+        };
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "{name} is on another device (something is mounted there), so up removed nothing in it; report this before you run infraternal up again"
+            )
+        );
+        assert_eq!(
+            tree_of(&identity),
+            [(std::path::PathBuf::from(MESH_FOLDER), None)],
+            "{name}"
+        );
+        fresh_holder(&join, "build-01".to_owned(), false).unwrap();
+        assert!(
+            identity.join(MESH_FOLDER).join(MAC_KEY_FILE).is_file(),
+            "{name}"
+        );
+    }
+}
+
 /// The removal itself keeps the same-device rule (#801 L1), for anything that changed after
 /// the check before it: retiring an identity whose roster store holds a folder on another
 /// device (marked so through the test seam) stops there, and what that folder holds stays.
