@@ -2559,6 +2559,119 @@ async fn a_mounted_agent_folder_stops_a_macs_recovery_before_anything_changes() 
     }
 }
 
+/// The words the identity check refuses a link at the identity folder with (#801 L1 r31).
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+const LINKED_IDENTITY: &str = "node-identity is a link where up expects this device's own folders, so up changed nothing in it; report this before you run infraternal up again";
+
+/// Put the identity folder in `data` out of the way to `outside` and leave a link to it at
+/// its name: what a link planted where the identity belongs looks like.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+fn link_identity(data: &Path, outside: &Path) {
+    std::fs::rename(data.join(IDENTITY_FOLDER), outside).unwrap();
+    std::os::unix::fs::symlink(outside, data.join(IDENTITY_FOLDER)).unwrap();
+}
+
+/// A Mac's recovery reaches the key through the identity folder: it brings the key back
+/// from the node's state folder into `node-identity/mesh` (`macos_key::return_join_key`)
+/// and takes back the pin through `node-identity` (#876, #801 L1). A link at
+/// `node-identity`, before or after the settle moved the identity into the agent's folder,
+/// is refused before either: the key stays in the state folder, what the link names is as
+/// it was, the half install was never asked to go, and the marker stays. With the identity
+/// put back, the same recovery takes the settle back.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+#[tokio::test]
+async fn a_linked_identity_stops_a_macs_recovery_before_the_key_moves() {
+    for moved in [false, true] {
+        let root = Scratch::new();
+        let (join, _, settle, agent) = settled_join(&root).await;
+        if moved {
+            settle.apply(&agent).unwrap();
+        } else {
+            settle.mark().unwrap();
+            host_roster::pin_link_join(&settle.join, &settle.accepted).unwrap();
+            settle.bind_mesh_key(&agent).unwrap();
+        }
+        let data = if moved { &agent } else { &join };
+        let outside = root.0.join("outside");
+        link_identity(data, &outside);
+        let state = mac_mesh_state(&root.0);
+        let (before, state_before) = (tree_of(&outside), tree_of(&state));
+        assert!(
+            key_in_state(&root.0),
+            "moved {moved}: the settle moved no key"
+        );
+        let (refused, removals) = recovered_mac(
+            &root.0,
+            &join,
+            &agent,
+            InstallState::Unfinished,
+            Some(settle.offer),
+        );
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            LINKED_IDENTITY,
+            "moved {moved}"
+        );
+        assert_eq!(removals, 0, "moved {moved}: the half install went");
+        assert_eq!(tree_of(&outside), before, "moved {moved}");
+        assert_eq!(
+            tree_of(&state),
+            state_before,
+            "moved {moved}: the key moved"
+        );
+        assert!(marked(&join), "moved {moved}: the marker went");
+        std::fs::remove_file(data.join(IDENTITY_FOLDER)).unwrap();
+        std::fs::rename(&outside, data.join(IDENTITY_FOLDER)).unwrap();
+        let (outcome, removals) = recovered_mac(
+            &root.0,
+            &join,
+            &agent,
+            InstallState::Unfinished,
+            Some(settle.offer),
+        );
+        assert_eq!(outcome.unwrap(), Recovered::Fresh, "moved {moved}");
+        assert_eq!(removals, 1, "moved {moved}");
+        assert!(!marked(&join));
+    }
+}
+
+/// A Mac's failed first start whose identity in the agent's folder became a link: the undo
+/// refuses before it changes anything (`Settle::undo`'s identity check), so the key is
+/// never brought back through the link (`return_mesh_key`), the installer is held
+/// (`activate_settled`'s hold, which both Mac installers wire to their rollback), and the
+/// error says the keys were kept for the next `up` (#876, #801 L1). The key stays in the
+/// node's state folder, what the link names is as it was, and the marker stays.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+#[tokio::test]
+async fn a_linked_identity_stops_a_macs_undo_and_holds_the_install() {
+    let root = Scratch::new();
+    let (join, _, settle, agent) = settled_join(&root).await;
+    let outside = root.0.join("outside");
+    let state = mac_mesh_state(&root.0);
+    let mut before = None;
+    let mut held = false;
+    let result = activate_settled(
+        Some(&settle),
+        &agent,
+        &mut (),
+        |&mut ()| {
+            link_identity(&agent, &outside);
+            before = Some((tree_of(&outside), tree_of(&state)));
+            Err(io::Error::other("the service did not start"))
+        },
+        |&mut ()| Ok(()),
+        |&mut ()| held = true,
+    );
+    let error = result.unwrap_err();
+    assert!(super::kept_for_next_up(&error), "{error}");
+    assert!(held, "the installer was not held");
+    let (outside_before, state_before) = before.unwrap();
+    assert_eq!(tree_of(&outside), outside_before);
+    assert_eq!(tree_of(&state), state_before, "the key moved");
+    assert!(key_in_state(&root.0));
+    assert!(marked(&join), "the marker went");
+}
+
 /// A Mac cut off after the first start, before the commit: what the start wrote stays in the
 /// state folder for the leftover removal, the key comes back, and the keys are kept (a Mac's
 /// utun closed with the start, so it never has to start over).
