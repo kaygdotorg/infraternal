@@ -870,9 +870,13 @@ pub(super) fn activate_settled<I>(
 /// Whatever stays is named ([`left_lines`]). Nothing is there to retire on a device that
 /// never started a join.
 ///
+/// The key read that proves the identity (`stored_installation`) and the mesh crate's
+/// retirement take paths, not the held folder: they rely on the join lock the caller holds
+/// and on the checked folders above the pending join (`join_dir`'s module docs).
+///
 /// # Errors
-/// The pending join breaks a rule [`open_join_folder`] checks, it changed while it was
-/// checked, a link of unproven ownership, or a filesystem error.
+/// The pending join breaks a rule [`open_join_folder`] checks, so does the folder it is in,
+/// it changed while it was checked, a link of unproven ownership, or a filesystem error.
 pub(super) fn start_over(join: &Path) -> io::Result<()> {
     let Some(dir) = join_dir::JoinDir::open(join)? else {
         return Ok(());

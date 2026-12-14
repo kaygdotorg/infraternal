@@ -1,13 +1,27 @@
 //! The pending join folder held open while `up` clears it (#801 L1).
 //!
-//! Every clear of the pending join removes only what it proved is its own. A proof and the
-//! removal that follows it must be about the same file: when they each looked the name up
-//! again, whatever was put at that name in between (a folder in place of the settle marker,
-//! say) would be what got removed. So the folder is opened once, without following a link,
-//! and every look and every removal after that goes through that open folder
-//! (`openat`, `fstatat`, `unlinkat`), never through its path again. Each removal first checks
-//! that the entry is still the file the proof was about (its device and inode,
-//! [`FileId`]), and refuses anything that was replaced since.
+//! Every clear of the pending join removes only what it proved is its own. So the folder is
+//! opened once, without following a link, inside the folder it is in, itself opened without
+//! following a link and checked to be root's (or, in tests, the running account's) with no
+//! write bit for group or others. Every look and every removal after that goes through that
+//! open folder (`openat`, `fstatat`, `unlinkat`), never through its path again, and each
+//! removal first checks that the entry at the name is still the file the proof was about
+//! (its device and inode, [`FileId`]).
+//!
+//! That check and the removal after it are two calls, not one: nothing here is an atomic
+//! "remove if still this file". What makes the gap safe is who can write in between:
+//! - the pending join is root's with no group or other bits ([`JoinDir::open`] refuses any
+//!   other), and the folders above it are root's and not writable by others (the install
+//!   makes `/var/lib/infraternal` so; the parent is checked here), so no other account can
+//!   rename, replace or add anything on the way;
+//! - every clear runs under the join lock (`lock_join`), so no other `up` changes it at the
+//!   same time.
+//!
+//! A few reads still go by path, under the same lock and ancestry: the settle marker's proof
+//! (`proven_settle_marker`), whose result is bound to the [`FileId`] it read, so a removal
+//! never takes another file than the one proven; the key file the agent reads
+//! (`stored_installation`); and the mesh crate's retirement (`Node::start_over`), which takes
+//! the mesh folder's path.
 //!
 //! Three rules hold for everything here:
 //! - a marker is removed only as a file, with `unlinkat` without `AT_REMOVEDIR`, which can
@@ -93,10 +107,12 @@ pub(super) struct Identity {
 impl JoinDir {
     /// Open the pending join folder `join`, or `None` when there is none. The folder must be
     /// a folder (never a link) of this account's with no group or other permission bits, as
-    /// `open_join_folder` makes it; one that breaks a rule is refused, never fixed.
+    /// `open_join_folder` makes it, in a folder (never a link either) of root's or this
+    /// account's that neither group nor others can write; one that breaks a rule is
+    /// refused, never fixed.
     ///
     /// # Errors
-    /// The folder breaks a rule, or a filesystem error.
+    /// Either folder breaks a rule, or a filesystem error.
     pub(super) fn open(join: &Path) -> io::Result<Option<Self>> {
         let (Some(parent_path), Some(name)) = (join.parent(), join.file_name()) else {
             return Err(io::Error::new(
@@ -104,7 +120,18 @@ impl JoinDir {
                 "the pending join folder has no name",
             ));
         };
-        let parent = open_dir(rustix::fs::CWD, parent_path.as_os_str(), false)?;
+        let parent = open_dir(rustix::fs::CWD, parent_path.as_os_str(), true)?;
+        let held = parent.metadata()?;
+        let owner = held.uid();
+        if (owner != 0 && owner != nix::unistd::geteuid().as_raw()) || held.mode() & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "another account can change {}, the folder the pending join is in. Nothing was removed; report this before you run infraternal up again",
+                    parent_path.display()
+                ),
+            ));
+        }
         let dir = match open_dir(&parent, name, true) {
             Ok(dir) => dir,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),

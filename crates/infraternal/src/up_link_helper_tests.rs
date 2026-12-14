@@ -816,6 +816,43 @@ async fn files_up_did_not_make_survive_every_clear_of_the_pending_join() {
     assert!(std::fs::symlink_metadata(&join).is_err());
 }
 
+/// The pending join is cleared only inside a folder no other account can change (#801 L1):
+/// one reached through a link, or one group or others can write, is refused by every clear
+/// before anything is removed, and the pending join stays as it was. In a folder of the
+/// account's own that only it can write, the same empty pending join goes.
+#[test]
+fn the_pending_join_is_cleared_only_in_a_folder_no_other_account_can_change() {
+    let root = Scratch::new();
+    let real = root.0.join("state");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let join = real.join("join");
+    open_join_folder(&join).unwrap();
+    let linked = root.0.join("linked");
+    std::os::unix::fs::symlink(&real, &linked).unwrap();
+    let through_link = linked.join("join");
+    assert!(start_over(&through_link).is_err());
+    assert!(clear_pending_join(&through_link, MarkerProof::Absent).is_err());
+    assert!(join.is_dir());
+    for mode in [0o775, 0o757] {
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(mode)).unwrap();
+        let refused = start_over(&join).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{mode:o}");
+        assert!(
+            refused.to_string().starts_with(&format!(
+                "another account can change {}, the folder the pending join is in.",
+                real.display()
+            )),
+            "{refused}"
+        );
+        assert!(clear_pending_join(&join, MarkerProof::Absent).is_err());
+        assert!(join.is_dir(), "{mode:o}");
+    }
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+    start_over(&join).unwrap();
+    assert!(std::fs::symlink_metadata(&join).is_err());
+}
+
 /// An undo that failed before it moved anything (#901), so the installer's
 /// rollback then took the agent's folder and the identity with it: the marker stays, and the
 /// next run is told to start over, never offered fresh keys while the record is live. Only

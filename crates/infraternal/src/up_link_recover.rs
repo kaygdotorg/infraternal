@@ -263,7 +263,11 @@ fn marker_contents(marker: &Path) -> io::Result<Vec<u8>> {
 }
 
 /// [`marker_contents`], and which file they were read from, so a removal after a proof
-/// removes that file and no other ([`clear_pending_join`]).
+/// removes that file and no other ([`clear_pending_join`]). The read goes by `marker`'s path;
+/// a path that led elsewhere would only make the proof about another file, whose [`FileId`]
+/// the removal through the held join folder then doesn't find, so it keeps the marker.
+///
+/// [`FileId`]: super::FileId
 ///
 /// # Errors
 /// The marker is not such a file, or a filesystem error.
