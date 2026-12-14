@@ -1732,9 +1732,9 @@ pub(crate) use recover_settle::proven_mac_settle_marker;
 pub(crate) use recover_settle::proven_settle_marker;
 #[cfg(target_os = "linux")]
 pub(super) use recover_settle::recover;
-#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
-pub(super) use recover_settle::recover_mac;
 pub(super) use recover_settle::{InstallState, Recovered, foreign_agent_folder};
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+pub(super) use recover_settle::{check_mac_identities, recover_mac};
 
 /// The settle, the key holder and recovery, each on a private scratch root.
 #[cfg(test)]

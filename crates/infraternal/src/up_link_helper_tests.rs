@@ -2483,6 +2483,81 @@ async fn a_macs_install_cut_off_after_the_move_recovers_the_same_keys() {
     assert_eq!(removals, 0);
 }
 
+/// A Mac's recovery checks the identity's agent folders before it changes anything (#876,
+/// #801 L1). The settle is cut off with an unfinished install, either before the identity
+/// moved (the key already in the node's state folder) or after it moved into the agent's
+/// folder. When a folder in the identity is on another device (the roster store, or a
+/// folder deep in it, marked so through `join_dir`'s test seam), the recovery is refused
+/// and nothing has changed:
+/// - the half install was never asked to go;
+/// - the identity's whole tree is as it was, the pin and the mounted folder's contents
+///   among it;
+/// - the state folder and its key are as they were;
+/// - the marker stays.
+/// With nothing marked, the same recovery takes the settle back.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+#[tokio::test]
+async fn a_mounted_agent_folder_stops_a_macs_recovery_before_anything_changes() {
+    use super::join_dir::{seem_mounted, seem_unmounted};
+    for moved in [false, true] {
+        let root = Scratch::new();
+        let (join, _, settle, agent) = settled_join(&root).await;
+        if moved {
+            settle.apply(&agent).unwrap();
+        } else {
+            settle.mark().unwrap();
+            host_roster::pin_link_join(&settle.join, &settle.accepted).unwrap();
+            settle.bind_mesh_key(&agent).unwrap();
+        }
+        let identity = (if moved { &agent } else { &join }).join(IDENTITY_FOLDER);
+        let nested = identity.join("roster").join("mounted");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("notes"), b"theirs").unwrap();
+        let state = mac_mesh_state(&root.0);
+        let (before, state_before) = (tree_of(&identity), tree_of(&state));
+        assert!(
+            key_in_state(&root.0),
+            "moved {moved}: the settle moved no key"
+        );
+        for (folder, name) in [
+            (identity.join("roster"), "roster"),
+            (nested.clone(), "mounted"),
+        ] {
+            seem_mounted(&folder);
+            let (refused, removals) = recovered_mac(
+                &root.0,
+                &join,
+                &agent,
+                InstallState::Unfinished,
+                Some(settle.offer),
+            );
+            seem_unmounted();
+            assert_eq!(
+                refused.unwrap_err().to_string(),
+                format!(
+                    "{name} is on another device (something is mounted there), so up removed nothing in it; report this before you run infraternal up again"
+                ),
+                "moved {moved}"
+            );
+            assert_eq!(removals, 0, "moved {moved}, {name}: the half install went");
+            assert_eq!(tree_of(&identity), before, "moved {moved}, {name}");
+            assert_eq!(tree_of(&state), state_before, "moved {moved}, {name}");
+            assert!(marked(&join), "moved {moved}, {name}: the marker went");
+        }
+        std::fs::remove_dir_all(&nested).unwrap();
+        let (outcome, removals) = recovered_mac(
+            &root.0,
+            &join,
+            &agent,
+            InstallState::Unfinished,
+            Some(settle.offer),
+        );
+        assert_eq!(outcome.unwrap(), Recovered::Fresh, "moved {moved}");
+        assert_eq!(removals, 1, "moved {moved}");
+        assert!(!marked(&join));
+    }
+}
+
 /// A Mac cut off after the first start, before the commit: what the start wrote stays in the
 /// state folder for the leftover removal, the key comes back, and the keys are kept (a Mac's
 /// utun closed with the start, so it never has to start over).

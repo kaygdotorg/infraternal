@@ -294,6 +294,9 @@ fn recover_mac_join(start_over: bool) -> Result<(Recovered, InstallState), Failu
             Err(error) => return Err(local(error)),
         }
     } else {
+        // With no marker, removing the install's leftovers is still a removal, so the
+        // identity's agent folders are checked first, as `recover_mac` does (#801 L1).
+        pipe::check_mac_identities(join, agent).map_err(local)?;
         match hold.journal() {
             Some(journal) if !journal.committed() => {
                 super::macos::remove_half_install(join, journal, false).map_err(local)?;

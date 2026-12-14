@@ -291,6 +291,30 @@ fn in_both(agent: &Path, join: &Path) -> io::Error {
     )
 }
 
+/// Check a Mac's identity folders before its recovery changes anything (#876, #801 L1). The
+/// identity can be in the agent's folder `agent` or in the pending join `join`. Every agent
+/// folder in it (mesh, the roster store and its sets, every folder inside them) must be on
+/// the same device as the folder that holds the identity, and none may be a link
+/// (`join_dir::check_identity_at`, which `recover` calls on Linux).
+///
+/// It runs first, before the key goes back, the identity moves, the pin is taken back, the
+/// unfinished install's leftovers are removed or a marker or journal goes. A folder mounted
+/// from elsewhere then stops recovery with everything as it was. A folder with no identity
+/// in it is not looked into.
+///
+/// # Errors
+/// A folder in an identity on another device, a link where a folder was, or a filesystem
+/// error.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+pub(crate) fn check_mac_identities(join: &Path, agent: &Path) -> io::Result<()> {
+    for data in [agent, join] {
+        if present(&data.join(IDENTITY_FOLDER))? {
+            super::join_dir::check_identity_at(data)?;
+        }
+    }
+    Ok(())
+}
+
 /// `recover` on a Mac (#876): the settle in the pending join `join`, the agent's folder
 /// `agent`, the node's state folder `state` (where a settle moved the join's key), the install
 /// in `install` as its journal says, that journal's offer digest `journal_offer`, and
@@ -311,8 +335,12 @@ fn in_both(agent: &Path, join: &Path) -> io::Error {
 /// ([`mac_identity_digest`]): this settle's own is [`Recovered::Orphaned`], anything else is
 /// [`ForeignAgentFolder`], and the key stays where it was in both cases.
 ///
+/// Before any of this, [`check_mac_identities`] checks the identity's agent folders where
+/// they are, so a folder mounted from another device changes nothing.
+///
 /// # Errors
-/// An identity in both folders, a foreign agent folder, a marker `up` did not write, a journal
+/// An agent folder in an identity on another device, an identity in both folders, a foreign
+/// agent folder, a marker `up` did not write, a journal
 /// of another join, a key that can't go back, a leftover that fails its checks, or a
 /// filesystem error. The marker then stays.
 #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
@@ -329,6 +357,7 @@ pub(crate) fn recover_mac(
         return Ok(Recovered::Nothing);
     }
     open_join_folder(join)?;
+    check_mac_identities(join, agent)?;
     if install == InstallState::Committed {
         // As on Linux (#801 L1): the marker goes only once it is shown to be this install's,
         // a committed journal goes with it, and anything else in the pending join stays and
