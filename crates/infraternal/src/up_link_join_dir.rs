@@ -49,8 +49,9 @@
 //!   [`remove_tree`] checks again as it goes. A link at the identity's name, anywhere inside
 //!   these folders, or at a name the agent keeps a file or a folder under in the identity
 //!   refuses that check too, and so does one of those files on another device (a file
-//!   mounted over it) and a key or the anchor that is not a plain file, as the mesh crate,
-//!   the roster store and the agent open, write and remove them by path ([`check_entry`]).
+//!   mounted over it), a key or the anchor that is not a plain file, and anything directly
+//!   in the mesh folder that is not a plain file, as the mesh crate, the roster store and the
+//!   agent open, write and remove them by path ([`check_entry`]).
 //!   [`remove_tree`] still never follows a link, for one made after the check. Recovery, the
 //!   offer, the settle and its undo check the same
 //!   where the identity is at that moment ([`check_identity_at`]) before they reset the mesh
@@ -575,10 +576,6 @@ const KEY_FILE: &str = "key";
 /// for it (`host_roster`), one of [`IDENTITY_ENTRIES`].
 const ANCHOR_FILE: &str = "roster-anchor";
 
-/// The mesh key's file in the mesh folder, by the mesh crate's own names: on Linux, and on a
-/// Mac, where the key is hard-linked back into the pending join by name.
-const MESH_KEY_FILES: [&str; 2] = ["mesh-private-key", "mesh-wireguard.key"];
-
 /// Where the walk is in the identity, for what [`check_entry`] refuses there: the key files
 /// themselves, and which links and entries are the agent's.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -589,11 +586,11 @@ enum Level {
     Sets,
     /// One set: its anchor and its stored roster folder are on the roster's path.
     Set,
-    /// The mesh folder: files only, the mesh key among them, never a link.
+    /// The mesh folder: plain files only, the mesh key among them (by its Linux name or
+    /// its Mac name), never a link or a folder.
     Mesh,
-    /// Anywhere else inside the agent's folders: the roster store and what is below a set or
-    /// the mesh folder. The store's writer opens its files by path, so nothing here is a
-    /// link either.
+    /// Anywhere else inside the agent's folders: the roster store and what is below a set.
+    /// The store's writer opens its files by path, so nothing here is a link either.
     Other,
 }
 
@@ -614,15 +611,18 @@ impl Level {
         self != Self::Identity || agent_entry(name, FileType::Directory)
     }
 
-    /// Whether `name` at this level is a key or the anchor, which must be a plain file when
-    /// it is there: the undo and recovery read, move and hard-link them by path, and the
-    /// agent and the mesh crate read them by path, so a link would reach a key outside the
-    /// identity and anything else is not one of them.
-    fn holds_key(self, name: &OsStr) -> bool {
+    /// Whether `name` at this level must be a plain file when it is there: the identity key
+    /// and the anchor, a set's anchor, and every entry directly in the mesh folder. The undo
+    /// and recovery read, move and hard-link the keys and the anchor by path, and the agent
+    /// reads them by path, so a link would reach a key outside the identity. The mesh crate
+    /// keeps only plain files in its folder, and its reset refuses anything else there as a
+    /// plain failure (`join_mesh_shape`); so the walk refuses it first, before anything
+    /// changes, and the undo's refusal holds the installer (#801 L1).
+    fn plain_file_only(self, name: &OsStr) -> bool {
         match self {
             Self::Identity => name == KEY_FILE || name == ANCHOR_FILE,
             Self::Set => name == ANCHOR_FILE,
-            Self::Mesh => MESH_KEY_FILES.iter().any(|key| name == *key),
+            Self::Mesh => true,
             Self::Sets | Self::Other => false,
         }
     }
@@ -630,7 +630,8 @@ impl Level {
 
 /// Check the entry `name` found at `level` (#801 L1), which is the file `id` of kind `kind`,
 /// before anything is changed:
-/// - a key or the anchor that is not a plain file is refused ([`Level::holds_key`]);
+/// - a key, the anchor or an entry in the mesh folder that is not a plain file is refused
+///   ([`Level::plain_file_only`]);
 /// - in the identity folder, a name the agent keeps no file or folder under is not the
 ///   agent's, and nothing reaches it: it is left alone, the roster pointer (a link by design)
 ///   among them;
@@ -649,7 +650,7 @@ fn check_entry(
     kind: FileType,
     device_here: u64,
 ) -> io::Result<()> {
-    if level.holds_key(name) && kind != FileType::RegularFile {
+    if level.plain_file_only(name) && kind != FileType::RegularFile {
         return Err(not_a_file(name));
     }
     let folder = agent_entry(name, FileType::Directory);

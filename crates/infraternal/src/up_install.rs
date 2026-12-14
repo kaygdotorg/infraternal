@@ -2337,17 +2337,19 @@ mod tests {
     }
 
     /// A failed first start whose join undo refuses (#801 L1), all the way through the
-    /// installer's drop, in two ways: the identity moved into the agent's folder holds a
-    /// folder that reads as on another device (the join's test seam), or its mesh key is
-    /// replaced by a link to a copy outside when the start fails. The undo refuses before it
+    /// installer's drop, in three ways: the identity moved into the agent's folder holds a
+    /// folder that reads as on another device (the join's test seam), its mesh key is
+    /// replaced by a link to a copy outside when the start fails, or a folder stands where
+    /// the mesh crate keeps a plain file (its public file). The undo refuses before it
     /// changes anything, `activate_settled` holds the installer, and its drop changes
-    /// nothing: what the "mounted" folder holds or the link and its copy, the installation
-    /// ID, the settle marker and the install's records all stay for the next `up`.
+    /// nothing: what the "mounted" folder holds, the link and its copy, or the folder and the
+    /// mesh key, the installation ID, the settle marker and the install's records all stay
+    /// for the next `up`.
     #[cfg(feature = "plugin-mesh")]
     #[test]
     fn a_refused_join_undo_holds_the_rollback_and_keeps_the_keys() {
         use crate::up_link_helper::{InstallState, tests as link};
-        for linked in [false, true] {
+        for case in ["mounted", "linked", "mesh folder"] {
             let owner = nix::unistd::geteuid().as_raw();
             let fixture = super::j218_review::Fixture::new();
             let manager = fixture.0.join("systemctl");
@@ -2376,19 +2378,29 @@ mod tests {
             let identity = agent.join("node-identity");
             let mounted = identity.join("roster").join("mounted");
             let key = identity.join("mesh").join("mesh-private-key");
+            let public = identity.join("mesh").join("mesh-public.json");
             let copy = fixture.0.join("copy-of-the-mesh-key");
             let result = crate::up_link_helper::activate_settled(
                 Some(&settle),
                 &agent,
                 &mut install,
                 |install| {
-                    if linked {
-                        fs::rename(&key, &copy).unwrap();
-                        std::os::unix::fs::symlink(&copy, &key).unwrap();
-                    } else {
-                        fs::create_dir(&mounted).unwrap();
-                        fs::write(mounted.join("notes"), b"theirs").unwrap();
-                        link::mark_mounted(&mounted);
+                    match case {
+                        "linked" => {
+                            fs::rename(&key, &copy).unwrap();
+                            std::os::unix::fs::symlink(&copy, &key).unwrap();
+                        }
+                        "mesh folder" => {
+                            if fs::symlink_metadata(&public).is_ok() {
+                                fs::remove_file(&public).unwrap();
+                            }
+                            fs::create_dir(&public).unwrap();
+                        }
+                        _ => {
+                            fs::create_dir(&mounted).unwrap();
+                            fs::write(mounted.join("notes"), b"theirs").unwrap();
+                            link::mark_mounted(&mounted);
+                        }
                     }
                     install.activate_copied_in(image.take().unwrap(), None)
                 },
@@ -2398,27 +2410,38 @@ mod tests {
             let error = result.unwrap_err();
             assert!(
                 crate::up_link_helper::kept_for_next_up(&error),
-                "linked {linked}: {error}"
+                "{case}: {error}"
             );
             drop(install);
             link::clear_mounted();
-            if linked {
-                assert!(fs::symlink_metadata(&key).unwrap().is_symlink());
-                assert_eq!(fs::read(&copy).unwrap().len(), 32);
-            } else {
-                assert_eq!(fs::read(mounted.join("notes")).unwrap(), b"theirs");
-                assert!(key.is_file());
+            match case {
+                "linked" => {
+                    assert!(fs::symlink_metadata(&key).unwrap().is_symlink());
+                    assert_eq!(fs::read(&copy).unwrap().len(), 32);
+                }
+                "mesh folder" => {
+                    assert_eq!(
+                        error.to_string(),
+                        "mesh-public.json is a link or not a plain file where up expects one of this device's own files, so up changed nothing in it; report this before you run infraternal up again"
+                    );
+                    assert!(public.is_dir());
+                    assert_eq!(fs::read(&key).unwrap().len(), 32);
+                }
+                _ => {
+                    assert_eq!(fs::read(mounted.join("notes")).unwrap(), b"theirs");
+                    assert!(key.is_file());
+                }
             }
             assert_eq!(
                 infraternal_agent::browser_peers::stored_installation(&agent).unwrap(),
                 Some(settle.installation()),
-                "linked {linked}"
+                "{case}"
             );
-            assert!(link::still_marked(&join), "linked {linked}");
+            assert!(link::still_marked(&join), "{case}");
             assert_eq!(
                 super::install_state(&fixture.0, owner).unwrap(),
                 InstallState::Unfinished,
-                "linked {linked}"
+                "{case}"
             );
         }
     }

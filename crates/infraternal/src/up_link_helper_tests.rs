@@ -1465,7 +1465,8 @@ fn take_away(at: &Path, copy: &Path, as_folder: bool, had: bool) {
 /// A key, the anchor or another file the agent keeps in the identity that is not a plain file
 /// (#801 L1): a link to a copy outside at the identity key, the anchor, a set's anchor, the
 /// genesis deployment file, the mesh key by its Linux or its Mac name, or another mesh file;
-/// or a folder where the identity key, a set's anchor or the Mac mesh key belongs. With the identity moved
+/// or a folder where the identity key, a set's anchor, the Mac mesh key or another mesh file
+/// belongs (the mesh crate keeps only plain files there). With the identity moved
 /// into the agent's folder, recovery and the undo refuse before anything changes, the undo as
 /// [`Unchanged`] (so a failed start holds the installer instead of its rollback taking the
 /// identity); back in the pending join, so does a start-over. The copy outside, the identity
@@ -1491,6 +1492,7 @@ async fn a_key_that_is_not_a_plain_file_stops_recovery_the_undo_and_a_start_over
         ("mesh/mesh-wireguard.key", false),
         ("mesh/mesh-wireguard.key", true),
         ("mesh/mesh-public.json", false),
+        ("mesh/mesh-public.json", true),
     ] {
         let case = format!("{leaf}, folder {as_folder}");
         let root = Scratch::new();
