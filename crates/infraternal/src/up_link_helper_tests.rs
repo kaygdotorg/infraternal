@@ -2858,6 +2858,38 @@ async fn a_macs_failed_undo_holds_the_install_and_keeps_the_keys() {
     assert_eq!(again.offer(), &offer);
 }
 
+/// A Mac's undo returns `Ok` only once the key is back beside the identity: a failed start
+/// that removed the adopted key leaves nothing to give back, so the undo fails, the moved
+/// flag stays set, and the installer is held instead of left to remove the state folder.
+#[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
+#[tokio::test]
+async fn a_macs_undo_that_cannot_give_the_key_back_holds_the_installer() {
+    let root = Scratch::new();
+    let (join, _offer, settle, agent) = settled_join(&root).await;
+    let key = mac_mesh_state(&root.0).join(MAC_KEY_FILE);
+    let mut held = false;
+    let result = activate_settled(
+        Some(&settle),
+        &agent,
+        &mut (),
+        |&mut ()| {
+            std::fs::remove_file(&key)?;
+            Err(io::Error::other("the service did not start"))
+        },
+        |&mut ()| Ok(()),
+        |&mut ()| held = true,
+    );
+    let error = result.unwrap_err();
+    assert!(super::kept_for_next_up(&error), "{error}");
+    assert!(held, "the installer was not held");
+    assert!(
+        settle.may_leave_keys_for_rollback(),
+        "the undo cleared the hold"
+    );
+    assert!(mac_mesh_state(&root.0).exists(), "the state folder went");
+    assert!(marked(&join));
+}
+
 /// A Mac join whose key went with the agent's and the state folder anyway (a rollback cut
 /// off by a crash, or one run by hand): the marker stays and the next run must start over.
 #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
