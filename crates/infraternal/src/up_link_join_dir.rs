@@ -71,7 +71,8 @@ impl FileId {
     /// The file `stat` describes.
     #[allow(
         clippy::unnecessary_cast,
-        reason = "the stat field widths differ between the supported Linux targets"
+        clippy::cast_sign_loss,
+        reason = "the stat field widths differ between the supported targets: macOS dev_t is i32, and std's MetadataExt::dev widens it the same way"
     )]
     fn of_stat(stat: &rustix::fs::Stat) -> Self {
         Self {
