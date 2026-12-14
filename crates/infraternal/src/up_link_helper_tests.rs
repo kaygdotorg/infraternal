@@ -891,6 +891,40 @@ fn the_shared_file_unlink_removes_only_the_file_it_read() {
     assert_eq!(std::fs::read(root.0.join("elsewhere")).unwrap(), b"entry");
 }
 
+/// The agent's own folders go whole when a proven identity is retired (#801 L1), and that
+/// never reaches outside them: a link inside `mesh/` or `roster/` to a folder or a file
+/// elsewhere is unlinked itself, and what it points to stays, whole.
+#[test]
+fn retiring_the_agent_folders_never_follows_a_link_out_of_them() {
+    use super::join_dir::JoinDir;
+    use std::os::unix::fs::symlink;
+    let root = Scratch::new();
+    let join = root.0.join("join");
+    open_join_folder(&join).unwrap();
+    let outside = root.0.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("notes"), b"mine").unwrap();
+    let identity = join.join(IDENTITY_FOLDER);
+    std::fs::create_dir_all(identity.join("mesh").join("state")).unwrap();
+    std::fs::create_dir(identity.join("roster")).unwrap();
+    symlink(&outside, identity.join("mesh").join("to-folder")).unwrap();
+    symlink(
+        outside.join("notes"),
+        identity.join("mesh").join("state").join("to-file"),
+    )
+    .unwrap();
+    symlink(&outside, identity.join("roster").join("to-folder")).unwrap();
+    let dir = JoinDir::open(&join).unwrap().unwrap();
+    // A mesh folder alone shows it is an identity.
+    let found = dir.identity(|| false).unwrap().unwrap();
+    assert!(found.proven);
+    dir.retire_identity(found).unwrap();
+    assert_eq!(dir.close().unwrap(), Cleared::Removed);
+    assert!(std::fs::symlink_metadata(&join).is_err());
+    assert_eq!(std::fs::read(outside.join("notes")).unwrap(), b"mine");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+}
+
 /// An undo that failed before it moved anything (#901), so the installer's
 /// rollback then took the agent's folder and the identity with it: the marker stays, and the
 /// next run is told to start over, never offered fresh keys while the record is live. Only

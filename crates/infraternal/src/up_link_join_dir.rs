@@ -34,6 +34,17 @@
 //!   only under the exact name the agent gives it. Anything else stays where it is, a folder
 //!   at a file's name with everything in it, and the caller names it ([`super::left_lines`]).
 //!
+//! The agent's own folders (mesh, the roster store and its sets) go whole, as the agent
+//! clears them itself; `up` lists nothing inside them. That holds only under these
+//! invariants ([`remove_tree`]):
+//! - the folder is recognized by its exact name and by its kind, a folder as `fstatat`
+//!   without following a link sees it: a link at that name is never a folder here;
+//! - inside it, nothing is followed: every entry is looked at without following a link, a
+//!   link is unlinked itself (never its target), and a folder is opened with `O_NOFOLLOW`
+//!   and emptied through its own handle;
+//! - the removal stays on the device it started on: a folder on another device (something
+//!   mounted inside) stops the clear with an error before anything in it is touched.
+//!
 //! A hard link to a file elsewhere loses only this name; the file itself stays.
 
 use std::ffi::{OsStr, OsString};
@@ -441,14 +452,24 @@ fn names(dir: &File) -> io::Result<Vec<OsString>> {
     Ok(names)
 }
 
-/// Remove the folder `name` in `dir` and everything in it, never following a link: it is
-/// opened without following one, emptied through its own handle (a link or a file in it is
-/// unlinked, a folder emptied the same way), then removed.
+/// Remove the folder `name` in `dir` and everything in it, never following a link and never
+/// leaving `dir`'s device (the module docs): it is opened without following one, refused when
+/// it is on another device than `dir`, emptied through its own handle (a link or a file in it
+/// is unlinked, a folder emptied the same way), then removed.
 ///
 /// # Errors
-/// A filesystem error.
+/// A folder on another device, or a filesystem error.
 fn remove_tree(dir: &File, name: &OsStr) -> io::Result<()> {
     let folder = open_dir(dir, name, true)?;
+    if folder.metadata()?.dev() != dir.metadata()?.dev() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} in the pending join folder is on another device (something is mounted there), so up removed nothing in it; report this before you run infraternal up again",
+                Path::new(name).display()
+            ),
+        ));
+    }
     for entry in names(&folder)? {
         match entry_at(&folder, &entry)? {
             None => {}
