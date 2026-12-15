@@ -3,7 +3,6 @@
 
 from pathlib import Path
 import ast
-import fnmatch
 import json
 import os
 import re
@@ -445,17 +444,39 @@ def ci_lanes_cover_gate():
         assert value.startswith("[") and value.endswith("]"), value
         return [item.strip().strip("'\"") for item in value[1:-1].split(",")]
 
+    def pattern_matches(pattern, ref):
+        """Match one Forgejo workflow pattern: case-sensitive, anchored, ** crosses
+        slashes and a single * or ? stays inside one path segment."""
+        parts = ["\\A"]
+        i = 0
+        while i < len(pattern):
+            char = pattern[i]
+            if char == "*":
+                if i + 1 < len(pattern) and pattern[i + 1] == "*":
+                    parts.append(".*")
+                    i += 2
+                    while i < len(pattern) and pattern[i] == "*":
+                        i += 1
+                    continue
+                parts.append("[^/]*")
+            elif char == "?":
+                parts.append("[^/]")
+            else:
+                parts.append(re.escape(char))
+            i += 1
+        parts.append("\\Z")
+        return re.match("".join(parts), ref) is not None
+
     def selected(patterns, ref):
-        """Match a branch ref with case-sensitive Forgejo filter semantics."""
+        """Apply the ordered include/exclude patterns with last-match-wins semantics."""
         chosen = False
         for pattern in patterns:
-            if pattern.startswith("!"):
-                if fnmatch.fnmatchcase(ref, pattern[1:]):
-                    return False
-            elif fnmatch.fnmatchcase(ref, pattern):
-                chosen = True
+            exclude = pattern.startswith("!")
+            if pattern_matches(pattern[1:] if exclude else pattern, ref):
+                chosen = not exclude
         return chosen
 
+    assert selected(["train/**"], "train/a/b") and not selected(["train/*"], "train/a/b")
     gate_patterns = branch_patterns(gate)
     branch_patterns_list = branch_patterns(branch)
     for ref in ("dev", "main", "train/t1", "train/a/b"):
