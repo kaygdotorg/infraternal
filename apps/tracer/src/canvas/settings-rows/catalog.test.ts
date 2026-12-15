@@ -123,7 +123,9 @@ test("⌘K has one row per group and one per setting, and a setting is findable 
   const groups = spots(SETTINGS_MAP).length, settings = spots(SETTINGS_MAP).reduce((n, s) => n + (s.group.settings?.length ?? 0) + (s.group.embedded?.length ?? 0), 0);
   expect(entries.length).toBe(groups + settings + 1);
   expect(entries.find((e) => e.label === "Invite someone")?.action).toBe("canvas:settings:people.everyone.invite");
-  expect(entries.find((e) => e.hint.includes("wireguard"))?.label).toBe("Connection keys");
+  expect(entries.find((e) => e.search?.includes("wireguard"))?.label).toBe("Connection keys");
+  // What finds a setting is never shown: the hint is where it lives and its value (#1092).
+  expect(entries.find((e) => e.label === "Connection keys")?.hint).not.toContain("wireguard");
   expect(entries.find((e) => e.action === "canvas:settings:mesh.keys")?.label).toBe("Mesh › Keys");
 });
 
@@ -184,7 +186,7 @@ test("Screen Sharing shows a note, never a switch, and Settings search never off
   // Search finds the window by its name, and offers no switch inside it, whatever the store says.
   const entries = entriesOf(visibleMap(true), (s) => defaultValue(s.spec), () => true);
   expect(entries.filter((e) => e.action.startsWith("canvas:settings:hosts.app-windows")).map((e) => e.label)).toEqual(["Devices › Screen Sharing"]);
-  expect(entries.some((e) => /screen sharing on or off/i.test(e.hint))).toBe(false);
+  expect(entries.some((e) => /screen sharing on or off/i.test(`${e.hint} ${e.search ?? ""}`))).toBe(false);
   // The product's rows store nothing for it either.
   const { createProductRows } = await import("./product-source");
   expect(createProductRows(() => true).backing?.("app-windows")).toBeUndefined();
