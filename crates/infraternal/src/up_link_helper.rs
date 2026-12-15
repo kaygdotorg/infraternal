@@ -1531,29 +1531,37 @@ const DATA_FOLDER_STAGING: &str = ".infraternal-up-data.pending";
 /// (`Install::directory`): staged privately beside it under [`DATA_FOLDER_STAGING`], given
 /// [`DATA_FOLDER_MODE`] and synced there, then published under its final name with the same
 /// no-replace rename the installer uses (`infraternal_shim::publish_install_directory`), and
-/// the parent synced. So, where the filesystem has that rename, the folder never exists under
-/// its name with any other mode: a run cut off at any point leaves either no folder or the
-/// right one, never a 0700 one the preflight's exact check would refuse on every retry
-/// (#1061). Owned by this account (root in
-/// production). Only the one folder: its parent (`/var/lib`) is the system's and never made
-/// here.
+/// the folder and its parent synced. So the folder never exists under its name with any other
+/// mode: a run cut off at any point leaves either no folder or the right one, never a 0700 one
+/// the preflight's exact check would refuse on every retry (#1061). Owned by this account
+/// (root in production). Only the one folder: its parent (`/var/lib`) is the system's and never
+/// made here.
 ///
-/// A folder already there, or one that appears before the publish, is never replaced: it is
-/// left as it is, and the join folder's own checks, the preflight and the installer judge it.
-/// An empty staging folder of this account's that an earlier, cut-off run left is removed
-/// first; anything else under that name is refused, never removed.
+/// Where the filesystem has no no-replace rename, nothing is made: the staging folder is
+/// removed and `up` stops with a plain refusal ([`publish_data_folder`]). Every filesystem
+/// `/var/lib` is expected on (ext4, xfs, btrfs, tmpfs) has the rename, and a clear refusal is
+/// better than a create-then-chmod that a cut could leave stuck. The installer's own fallback
+/// (`Install::publish_directory`) is a different case: it is journaled, so a cut there is
+/// rolled back.
+///
+/// A folder already there, or one that appears before the publish, is never replaced. Either
+/// way it must pass [`check_data_folder`] before the join folder is made in it; the
+/// preflight and the installer judge the rest. An empty staging folder of this account's that
+/// an earlier, cut-off run left is removed first; anything else under that name is refused,
+/// never removed.
 ///
 /// The installer's journal is not shared: the join runs before any install opens one, so the
 /// staging name, not a journal record, is what lets the next run clean up.
 ///
 /// # Errors
-/// A filesystem error, such as a missing parent, or something under the staging name that
-/// this run did not leave.
+/// A filesystem error, such as a missing parent; something under the staging name that this
+/// run did not leave; a data folder another account could change; or a filesystem without the
+/// no-replace rename.
 #[cfg(target_os = "linux")]
 fn make_data_folder(base: &Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
     match std::fs::symlink_metadata(base) {
-        Ok(_) => return Ok(()),
+        Ok(_) => return check_data_folder(base),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
@@ -1566,41 +1574,102 @@ fn make_data_folder(base: &Path) -> io::Result<()> {
     std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(DATA_FOLDER_MODE))?;
     std::fs::File::open(&staging)?.sync_all()?;
     #[cfg(test)]
-    stop_data_folder_before_publish()?;
-    publish_data_folder(&staging, base)?;
-    std::fs::File::open(parent)?.sync_all()
+    data_folder_seam_before_publish(base)?;
+    if publish_data_folder(&staging, base)? {
+        std::fs::File::open(base)?.sync_all()?;
+        std::fs::File::open(parent)?.sync_all()
+    } else {
+        // Another run made it first: judged like a folder that was already there.
+        check_data_folder(base)
+    }
 }
 
-/// Publish the staged data folder `staging` as `base` without replacing anything there. A
-/// `base` that appeared meanwhile wins: the staging folder is removed and `base` is left to
-/// the usual checks. Where the filesystem has no no-replace rename, `base` is made in place
-/// the way the installer's own fallback makes a folder (`Install::publish_directory`), and the
-/// staging folder removed.
+/// Publish the staged data folder `staging` as `base` without replacing anything there:
+/// `true` when it was published, `false` when a `base` appeared meanwhile (the staging folder
+/// is then removed and `base` left to the caller's check). Where the filesystem has no
+/// no-replace rename, the staging folder is removed and `up` stops: nothing is made under
+/// `base` (see [`make_data_folder`]).
 ///
 /// # Errors
-/// A filesystem error.
+/// A filesystem error, or a filesystem without the no-replace rename.
 #[cfg(target_os = "linux")]
-fn publish_data_folder(staging: &Path, base: &Path) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-    match infraternal_shim::publish_install_directory(staging, base) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => std::fs::remove_dir(staging),
-        Err(error)
-            if matches!(
-                error.raw_os_error(),
-                Some(nix::libc::ENOSYS | nix::libc::EINVAL | nix::libc::EOPNOTSUPP)
-            ) =>
-        {
+fn publish_data_folder(staging: &Path, base: &Path) -> io::Result<bool> {
+    match rename_no_replace(staging, base) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             std::fs::remove_dir(staging)?;
-            match std::fs::DirBuilder::new().mode(0o700).create(base) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-                Err(error) => return Err(error),
-            }
-            std::fs::set_permissions(base, std::fs::Permissions::from_mode(DATA_FOLDER_MODE))
+            Ok(false)
         }
+        Err(error) if no_replace_unsupported(&error) => refuse_unsupported(staging, base),
         Err(error) => Err(error),
     }
+}
+
+/// Whether `error` is the kernel saying it has no no-replace rename here: the errors the
+/// installer's publish reads the same way (`Install::publish_directory`).
+#[cfg(target_os = "linux")]
+fn no_replace_unsupported(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(nix::libc::ENOSYS | nix::libc::EINVAL | nix::libc::EOPNOTSUPP)
+    )
+}
+
+/// Remove the staging folder and refuse: this filesystem can't make `base` so that a cut
+/// never leaves it with the wrong mode (#1061).
+///
+/// # Errors
+/// Always: the refusal, or the error removing the staging folder.
+#[cfg(target_os = "linux")]
+fn refuse_unsupported(staging: &Path, base: &Path) -> io::Result<bool> {
+    std::fs::remove_dir(staging)?;
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "the filesystem that holds {} can't make that folder safely (it has no rename that never replaces), so up stops here and changes nothing",
+            base.display()
+        ),
+    ))
+}
+
+/// The installer's no-replace rename (`infraternal_shim::publish_install_directory`), or in
+/// tests the answer [`data_folder_seam`] asked for.
+///
+/// # Errors
+/// The kernel's error, `AlreadyExists` when `base` is there.
+#[cfg(target_os = "linux")]
+fn rename_no_replace(staging: &Path, base: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if DATA_FOLDER_SEAM.with(std::cell::Cell::get) == DataFolderSeam::Unsupported {
+        return Err(io::Error::from_raw_os_error(nix::libc::EOPNOTSUPP));
+    }
+    infraternal_shim::publish_install_directory(staging, base)
+}
+
+/// The rule for a data folder this run didn't make, the same as the one the join folder's
+/// parent is held to (`join_dir::JoinDir::open`): a folder, never a link, of root's or this
+/// account's, that neither group nor others can write.
+///
+/// # Errors
+/// The folder breaks the rule, or a filesystem error.
+#[cfg(target_os = "linux")]
+fn check_data_folder(base: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = std::fs::symlink_metadata(base)?;
+    let owner = metadata.uid();
+    if !metadata.file_type().is_dir()
+        || (owner != 0 && owner != nix::unistd::geteuid().as_raw())
+        || metadata.mode() & 0o022 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not a folder only root or this account can change, so up stops here and changes nothing",
+                base.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Remove what a cut-off [`make_data_folder`] left at `staging`: an empty folder of this
@@ -1631,30 +1700,49 @@ fn clear_data_folder_staging(staging: &Path) -> io::Result<()> {
     }
 }
 
+/// Test seam: what [`make_data_folder`] meets on this thread, in place of a kill, a filesystem
+/// without the no-replace rename, or another run that made the folder first.
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DataFolderSeam {
+    /// Nothing: the real path.
+    Off,
+    /// Stop after the staging folder is ready, just before the publish, as a kill there would.
+    StopBeforePublish,
+    /// The no-replace rename answers that it isn't supported.
+    Unsupported,
+    /// Just before the publish, another run makes the folder with this mode.
+    AppearsWithMode(u32),
+}
+
 #[cfg(all(test, target_os = "linux"))]
 std::thread_local! {
-    /// Test seam: stop [`make_data_folder`] after the staging folder is ready and before it is
-    /// published, as a kill there would.
-    static DATA_FOLDER_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This thread's [`DataFolderSeam`].
+    static DATA_FOLDER_SEAM: std::cell::Cell<DataFolderSeam> =
+        const { std::cell::Cell::new(DataFolderSeam::Off) };
 }
 
-/// Test seam: make this thread's next [`make_data_folder`] calls stop just before the publish
-/// (`true`), or run through (`false`).
+/// Test seam: set what this thread's next [`make_data_folder`] calls meet.
 #[cfg(all(test, target_os = "linux"))]
-pub(super) fn stop_data_folder_before_publish_set(stop: bool) {
-    DATA_FOLDER_STOP.with(|cell| cell.set(stop));
+pub(super) fn data_folder_seam(seam: DataFolderSeam) {
+    DATA_FOLDER_SEAM.with(|cell| cell.set(seam));
 }
 
-/// The stop [`stop_data_folder_before_publish_set`] asked for, as an error.
+/// Act out the seam that comes just before the publish: a stop, or another run's folder.
 #[cfg(all(test, target_os = "linux"))]
-fn stop_data_folder_before_publish() -> io::Result<()> {
-    if DATA_FOLDER_STOP.with(std::cell::Cell::get) {
-        return Err(io::Error::new(
+fn data_folder_seam_before_publish(base: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    match DATA_FOLDER_SEAM.with(std::cell::Cell::get) {
+        DataFolderSeam::StopBeforePublish => Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "stopped before the data folder was published",
-        ));
+        )),
+        DataFolderSeam::AppearsWithMode(mode) => {
+            std::fs::DirBuilder::new().mode(0o700).create(base)?;
+            std::fs::set_permissions(base, std::fs::Permissions::from_mode(mode))
+        }
+        DataFolderSeam::Off | DataFolderSeam::Unsupported => Ok(()),
     }
-    Ok(())
 }
 
 /// The pending join's identity home in `join`: its stored installation ID, or a fresh one.

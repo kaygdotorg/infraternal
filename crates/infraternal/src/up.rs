@@ -3982,6 +3982,7 @@ mod tests {
     /// refused and left as it is.
     #[test]
     fn a_first_join_cut_off_before_the_data_folder_is_published_recovers() {
+        use crate::up_link_helper::{DataFolderSeam, data_folder_seam};
         let temporary = TemporaryDirectory::new();
         fs::create_dir_all(temporary.0.join("var/lib")).unwrap();
         let base = temporary.0.join("var/lib/infraternal");
@@ -3989,9 +3990,9 @@ mod tests {
         let staging = temporary.0.join("var/lib/.infraternal-up-data.pending");
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
 
-        crate::up_link_helper::stop_data_folder_before_publish_set(true);
+        data_folder_seam(DataFolderSeam::StopBeforePublish);
         let stopped = crate::up_link_helper::open_join_folder(&join);
-        crate::up_link_helper::stop_data_folder_before_publish_set(false);
+        data_folder_seam(DataFolderSeam::Off);
         assert_eq!(stopped.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
         assert!(
             fs::symlink_metadata(&base).is_err(),
@@ -4023,6 +4024,85 @@ mod tests {
         assert!(refused.is_err());
         assert!(foreign.join("kept").exists());
         assert!(fs::symlink_metadata(other.0.join("var/lib/infraternal")).is_err());
+    }
+
+    /// On a filesystem without the no-replace rename (#1061 review), a first join makes
+    /// nothing: no data folder, no staging folder, and a plain refusal. With the rename back,
+    /// the next run makes the folder 0711.
+    #[test]
+    fn a_first_join_without_a_no_replace_rename_makes_nothing() {
+        use crate::up_link_helper::{DataFolderSeam, data_folder_seam};
+        let temporary = TemporaryDirectory::new();
+        fs::create_dir_all(temporary.0.join("var/lib")).unwrap();
+        let base = temporary.0.join("var/lib/infraternal");
+        let join = base.join("join");
+        data_folder_seam(DataFolderSeam::Unsupported);
+        let refused = crate::up_link_helper::open_join_folder(&join);
+        data_folder_seam(DataFolderSeam::Off);
+        let error = refused.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert!(
+            error.to_string().contains("can't make that folder safely"),
+            "{error}"
+        );
+        assert!(fs::symlink_metadata(&base).is_err(), "no data folder");
+        assert_eq!(
+            fs::read_dir(temporary.0.join("var/lib")).unwrap().count(),
+            0,
+            "no staging left"
+        );
+
+        crate::up_link_helper::open_join_folder(&join).unwrap();
+        assert_eq!(
+            fs::metadata(&base).unwrap().permissions().mode() & 0o7777,
+            0o711
+        );
+    }
+
+    /// A data folder another run made just before this one's publish (#1061 review) is never
+    /// replaced and is held to the same rule as one that was already there: one that others
+    /// can write is refused, and no join folder is made in it. One that passes is used.
+    #[test]
+    fn a_data_folder_that_appears_at_publish_is_checked_before_join() {
+        use crate::up_link_helper::{DataFolderSeam, data_folder_seam};
+        let staging = |root: &Path| root.join("var/lib/.infraternal-up-data.pending");
+        let temporary = TemporaryDirectory::new();
+        fs::create_dir_all(temporary.0.join("var/lib")).unwrap();
+        let base = temporary.0.join("var/lib/infraternal");
+        data_folder_seam(DataFolderSeam::AppearsWithMode(0o777));
+        let refused = crate::up_link_helper::open_join_folder(&base.join("join"));
+        data_folder_seam(DataFolderSeam::Off);
+        assert_eq!(
+            refused.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(
+            !base.join("join").exists(),
+            "no join folder in a folder others can write"
+        );
+        assert!(fs::symlink_metadata(staging(&temporary.0)).is_err());
+        assert_eq!(
+            fs::metadata(&base).unwrap().permissions().mode() & 0o7777,
+            0o777,
+            "never replaced"
+        );
+        // The same folder, already there on a later run, is refused by the same rule.
+        assert_eq!(
+            crate::up_link_helper::open_join_folder(&base.join("join"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        let other = TemporaryDirectory::new();
+        fs::create_dir_all(other.0.join("var/lib")).unwrap();
+        let base = other.0.join("var/lib/infraternal");
+        data_folder_seam(DataFolderSeam::AppearsWithMode(0o711));
+        let opened = crate::up_link_helper::open_join_folder(&base.join("join"));
+        data_folder_seam(DataFolderSeam::Off);
+        opened.unwrap();
+        assert!(base.join("join").is_dir());
+        assert!(fs::symlink_metadata(staging(&other.0)).is_err());
     }
 
     /// A fresh install exposes its CLI while keeping enrollment state private.
