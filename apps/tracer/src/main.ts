@@ -542,7 +542,7 @@ function renderAuth(
       void approveAfterSignIn(() => { void showDeviceApproval(kind, code, undefined, listed, owned); });
       return;
     }
-    if (firstSetup) void showOwnDeviceStep(welcomeName ?? "", instant === true);
+    if (firstSetup) void showDeviceConnectionsStep(welcomeName ?? "", instant === true);
     else void showTerminal(undefined, instant);
   }, setupTokenCommand, moveFrom);
   scheduleBackdrop();
@@ -695,6 +695,62 @@ function leaveOwnDeviceStep(): void {
   // The card's `stopped` hook gives up ownership and discards a pending link (see showOwnDeviceStep).
   stopOwnDeviceStep?.();
   stopOwnDeviceStep = undefined;
+  // The passkey step before it holds no link, but a ceremony it started must not go on to the next step either.
+  stopDeviceConnectionsStep?.();
+  stopDeviceConnectionsStep = undefined;
+}
+
+/** Ends the "Set up device connections" card that is showing, if any; set exactly while it is mounted. */
+let stopDeviceConnectionsStep: (() => void) | undefined;
+
+/**
+ * Setup's passkey step, "Set up device connections" (#1073, #1074): shown right after the genesis on every first-time
+ * setup, before "Add your server's computer". The server can add no device until an administrator's passkey sets up
+ * its device connections, and `server init` waits in the terminal to add the server's own computer, so the person
+ * confirms here first and then goes back to the terminal (the next card says so). A server whose device connections
+ * are already set up and unlocked, or that has none or can't say, skips the card: the next step and the terminal
+ * handle that case on their own. "Not now" ends setup with the welcome.
+ */
+async function showDeviceConnectionsStep(displayName: string, instant: boolean): Promise<void> {
+  authLight();
+  document.documentElement.removeAttribute("data-ui-font");
+  leaveOwnDeviceStep();
+  // Like the next step, this one belongs to the session that drew it: every wait checks it is still that one (#801).
+  const generation = sessionGeneration;
+  const current = (): boolean => generation === sessionGeneration;
+  const next = (): void => { if (current()) void showOwnDeviceStep(displayName, true); };
+  let modules: [typeof import("./device-connections-step.on-demand"), typeof import("./canvas/addhost/authority.on-demand"), typeof import("./canvas/addhost/authority-run.on-demand")] | undefined;
+  try {
+    const loaded = await Promise.all([
+      onDemand(() => import("./device-connections-step.on-demand")),
+      onDemand(() => import("./canvas/addhost/authority.on-demand")),
+      onDemand(() => import("./canvas/addhost/authority-run.on-demand")),
+    ] as const);
+    // Only a server that can say its device connections are locked needs the card. Not set up yet reads as locked.
+    if ((await loaded[1].authorityStatus()).locked !== false) modules = loaded;
+  } catch {
+    // No device connections on this server, or no answer: this card is an offer, not a gate. The terminal says what
+    // is missing if the person presses Enter too early.
+  }
+  if (!current()) return;
+  if (!modules) {
+    void showOwnDeviceStep(displayName, instant);
+    return;
+  }
+  const [step, ceremony, run] = modules;
+  stopDeviceConnectionsStep = step.mountDeviceConnectionsStep(app, {
+    // The same ceremony and failure words as the palette row, Settings and the add-device card (authority-run).
+    confirm: () => run.runUnlock({ unlockAuthority: ceremony.unlockAuthority } as import("./canvas/addhost/service").ProvisioningService),
+    done: () => {
+      stopDeviceConnectionsStep = undefined;
+      next();
+    },
+    finish: (instantWelcome) => {
+      stopDeviceConnectionsStep = undefined;
+      if (current()) showWelcome(displayName, instantWelcome);
+    },
+  });
+  scheduleBackdrop();
 }
 
 /**

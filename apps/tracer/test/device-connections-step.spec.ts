@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/**
+ * Setup's "Set up device connections" step (#1073, #1074, owner ruling 2026-12-15), on the preview build at iPhone
+ * size.
+ *
+ * Right after the first owner signs up, a server whose device connections are not set up yet asks for one passkey
+ * touch, then goes on to "Add your server's computer", which sends the person back to the waiting terminal to press
+ * Enter. The test double's CA answers the same status and passkey ceremony routes the real server does, and the
+ * virtual authenticator supports PRF, so the ceremony runs for real in the page.
+ *
+ * Screenshots go to the evidence folder (`INFRATERNAL_EVIDENCE_DIR`), under `device-connections-step/`.
+ */
+import { expect, test, type Page } from "playwright/test";
+import { tracerEvidencePath } from "./evidence-path";
+
+/** The card's title, which the terminal names too. */
+const TITLE = "Set up device connections";
+/** What the passkey touch is for. */
+const BODY = "Confirm with your passkey so this server can connect to your devices, starting with the computer it runs on.";
+/** The next card's title. */
+const OWN_DEVICE = "Add your server's computer";
+/** The next card's request: back to the terminal, press Enter, then bring the link. */
+const OWN_DEVICE_BODY = "Add the computer your server runs on as a device to open terminals on it. Go back to its terminal and press Enter, then open the link it shows or paste it here.";
+
+test.use({ viewport: { width: 393, height: 852 }, deviceScaleFactor: 3, hasTouch: true });
+
+/** Saves one screenshot of the page in the evidence folder. */
+async function shot(page: Page, name: string): Promise<void> {
+  await page.screenshot({ path: tracerEvidencePath("device-connections-step", `${name}.png`), animations: "disabled" });
+}
+
+/** The CA's state as the page's own status call reads it. */
+async function caStatus(page: Page): Promise<{ initialized?: boolean; locked?: boolean }> {
+  return await page.evaluate(async () => (await fetch("/remote/ca/status", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).json());
+}
+
+/**
+ * Runs a first-time setup on a fresh test double whose CA is `ca`, with a virtual PRF passkey, and presses "Open
+ * infraternal". The setup line may ask for "Continue" once more for the signer's passkey; it is pressed when offered.
+ */
+async function signUp(page: Page, ca: { locked: boolean; initialized: boolean }): Promise<void> {
+  const context = page.context();
+  await context.request.post("/__mock/reset");
+  await context.request.post("/__mock/ca", { data: ca });
+  const setup = await (await context.request.get("/__mock/setup-token")).json() as { setup_token: string };
+  const cdp = await context.newCDPSession(page);
+  await cdp.send("WebAuthn.enable");
+  await cdp.send("WebAuthn.addVirtualAuthenticator", { options: {
+    protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true,
+    hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true, hasPrf: true,
+  } });
+  await page.goto("/?mock=1");
+  await page.locator("#setup-token").fill(setup.setup_token);
+  await page.getByRole("button", { name: "Continue" }).click();
+  await page.locator("#setup-username").fill("connections_test");
+  await page.locator("#setup-display-name").fill("Connections test");
+  await page.getByRole("button", { name: "Continue" }).click();
+  await page.getByRole("button", { name: "Create passkey" }).click();
+  await expect(page.getByRole("heading", { name: "Save your recovery key" })).toBeVisible();
+  await page.locator(".auth-check").click();
+  await page.getByRole("button", { name: "Open infraternal" }).click();
+  const next = page.locator("#device-connections-later, #own-device-later");
+  await expect.poll(async () => {
+    if (await next.first().isVisible()) return true;
+    const again = page.getByRole("button", { name: "Continue", exact: true });
+    if (await again.isVisible() && await again.isEnabled()) await again.click();
+    return false;
+  }, { timeout: 60_000 }).toBe(true);
+}
+
+test("a fresh server asks for one passkey touch, then sends the person back to the terminal", async ({ page }) => {
+  await signUp(page, { locked: true, initialized: false });
+  await expect(page.getByRole("heading", { name: TITLE })).toBeVisible();
+  await expect(page.getByText(BODY)).toBeVisible();
+  const card = page.locator(".auth-card");
+  const words = (await card.innerText()).toLowerCase();
+  for (const word of ["host", "machine", "certificate", "agent", "\u00b7", "\u2014"]) expect(words).not.toContain(word);
+  // The card fits an iPhone screen with nothing to scroll sideways.
+  const box = await card.boundingBox();
+  expect(box!.x).toBeGreaterThanOrEqual(0);
+  expect(box!.x + box!.width).toBeLessThanOrEqual(393);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await shot(page, "01-set-up-device-connections-iphone");
+
+  await page.getByRole("button", { name: "Confirm with passkey" }).click();
+  await expect(page.getByRole("heading", { name: OWN_DEVICE })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByText(OWN_DEVICE_BODY)).toBeVisible();
+  expect(await caStatus(page)).toMatchObject({ initialized: true, locked: false });
+  await shot(page, "02-back-to-terminal-iphone");
+});
+
+test("a passkey that fails stays on the card with its reason, and trying again goes on", async ({ page }) => {
+  await signUp(page, { locked: true, initialized: false });
+  await expect(page.getByRole("heading", { name: TITLE })).toBeVisible();
+  await page.route("**/remote/ca/bootstrap/start", (route) => route.fulfill({ status: 403, json: {} }), { times: 1 });
+  const confirm = page.getByRole("button", { name: "Confirm with passkey" });
+  await confirm.click();
+  await expect(page.getByRole("alert")).toHaveText("Couldn't unlock device connections. Use an administrator passkey and try again.");
+  await expect(confirm).toBeEnabled();
+  await shot(page, "03-passkey-failed-iphone");
+  await confirm.click();
+  await expect(page.getByRole("heading", { name: OWN_DEVICE })).toBeVisible({ timeout: 30_000 });
+});
+
+test("Not now ends setup with the welcome and leaves device connections for later", async ({ page }) => {
+  await signUp(page, { locked: true, initialized: false });
+  await page.getByRole("button", { name: "Not now" }).click();
+  await expect(page.getByRole("heading", { name: "Welcome to infraternal" })).toBeVisible();
+  await expect(page.getByRole("textbox", { name: "Terminal input" }).first()).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByRole("heading", { name: OWN_DEVICE })).toHaveCount(0);
+  expect(await caStatus(page)).toMatchObject({ initialized: false, locked: true });
+});
+
+test("a server whose device connections are already unlocked goes straight to the server's computer", async ({ page }) => {
+  await signUp(page, { locked: false, initialized: true });
+  await expect(page.getByRole("heading", { name: OWN_DEVICE })).toBeVisible();
+  await expect(page.getByRole("heading", { name: TITLE })).toHaveCount(0);
+});

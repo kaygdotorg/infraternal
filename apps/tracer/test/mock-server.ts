@@ -383,9 +383,11 @@ let remoteHosts: unknown[] | undefined = MOCK_REMOTE_HOSTS;
 let heldHostLists: Array<() => void> | undefined;
 /** The mesh the double serves, once a spec asks for one (`POST /__mock/mesh {grants, state, rules}`); without it every mesh action is unknown. */
 let meshDouble: FakeMeshServer | undefined;
-/** Whether the host-connections CA reads as locked now (`MOCK_CA_LOCKED=1` at start, `POST /__mock/ca`, `POST /__mock/restart`). */
+/** Whether the device-connections CA reads as locked now (`MOCK_CA_LOCKED=1` at start, `POST /__mock/ca`, `POST /__mock/restart`). */
 let caLocked = process.env.MOCK_CA_LOCKED === "1";
-/** Whether the double answers `/remote/ca/status` at all: only once a spec or knob has said something about the lock (a server without host connections has no such route). */
+/** Whether the device-connections CA exists yet (`POST /__mock/ca {initialized}` sets it for the first-owner flow test). */
+let caInitialized = true;
+/** Whether the double answers `/remote/ca/status` at all: only once a spec or knob has said something about the lock (a server without device connections has no such route). */
 let caAnswers = caLocked;
 /** Gives one admitted host the exact keys a real server sends, whatever subset the caller wrote. */
 function realHostRow(row: unknown): unknown {
@@ -416,8 +418,14 @@ async function routeHttp(request: IncomingMessage, response: ServerResponse): Pr
     return sendJson(response, 200, { ok: true });
   }
   if (url.pathname === "/__perf") return perfSink(request, response);
-  // The host-connections CA (see the review knobs above): only its status is answered, and only once a lock is asked for.
-  if (url.pathname === "/__mock/ca" && request.method === "POST") { caAnswers = true; caLocked = ((await readJson(request)) ?? {}).locked === true; return sendJson(response, 200, { locked: caLocked }); }
+  // The device-connections CA (see the review knobs above): answered only once a lock is asked for or the setup flow is tested.
+  if (url.pathname === "/__mock/ca" && request.method === "POST") {
+    const body = (await readJson(request)) ?? {};
+    caAnswers = true;
+    caLocked = body.locked === true;
+    caInitialized = typeof body.initialized === "boolean" ? body.initialized : true;
+    return sendJson(response, 200, { locked: caLocked, initialized: caInitialized });
+  }
   // The private terminal path (#893): the page's preview module probes it, specs break one link of it (private-path-double.ts).
   if (url.pathname === "/__mock/private-path") {
     const answer = privatePathControl(request.method ?? "GET", request.method === "POST" ? await readJson(request) : undefined);
@@ -471,12 +479,37 @@ async function routeHttp(request: IncomingMessage, response: ServerResponse): Pr
     // The server's restart: the CA is locked again, every socket drops; a host stays online unless asked otherwise.
     caAnswers = true;
     caLocked = true;
+    caInitialized = true;
     if (options.offline === true) remoteHosts = (remoteHosts ?? appwinHosts()).map((row) => ({ ...(row as object), online: false }));
     for (const connection of connections) connection.socket.close(1012, "test-double server restarting");
     return sendJson(response, 200, { locked: caLocked });
   }
   if (caAnswers && url.pathname.startsWith("/remote/ca/")) {
-    return url.pathname === "/remote/ca/status" ? sendJson(response, 200, { available: true, initialized: true, locked: caLocked, clock_healthy: true, roots: [] }) : sendJson(response, 503, {});
+    if (url.pathname === "/remote/ca/status") {
+      return sendJson(response, 200, { available: true, initialized: caInitialized, locked: caLocked, clock_healthy: true, roots: [] });
+    }
+    if (request.method !== "POST" || !isAuthenticated(request) || !owner) return sendJson(response, 401, { error: "authorization failed" });
+    if (url.pathname === "/remote/ca/bootstrap/start") {
+      const rpId = request.headers.host?.split(":")[0] ?? HOST;
+      return sendJson(response, 200, {
+        ceremony: newToken(),
+        options: { publicKey: {
+          challenge: randomBytes(32).toString("base64url"),
+          rpId,
+          allowCredentials: [{ type: "public-key", id: owner.credentialId }],
+          timeout: 60_000,
+          userVerification: "required",
+          extensions: { prf: { eval: { first: owner.prfInput } } },
+        } },
+        ca: { member: owner.userId, generation: 1, salt: randomBytes(32).toString("base64url"), operation: caInitialized ? "unlock" : "setup" },
+      });
+    }
+    if (url.pathname === "/remote/ca/bootstrap/finish") {
+      caInitialized = true;
+      caLocked = false;
+      return sendJson(response, 200, { locked: false });
+    }
+    return sendJson(response, 503, {});
   }
   if (await appwinHttp(request, response, url.pathname, readJson, sendJson)) return;
   if (await handleBootstrapHttp(request, response, url.pathname, sameOrigin(request) || request.method === "GET" ? isAuthenticated(request) : false)) return;
@@ -1837,6 +1870,7 @@ function resetMockState(): void {
   meshDouble = undefined;
   resetPrivatePath();
   caLocked = process.env.MOCK_CA_LOCKED === "1";
+  caInitialized = true;
   caAnswers = caLocked;
   retiredSessions.clear();
   interruptedRetirements.clear();
