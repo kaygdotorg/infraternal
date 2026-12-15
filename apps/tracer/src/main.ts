@@ -700,6 +700,14 @@ function leaveOwnDeviceStep(): void {
   stopDeviceConnectionsStep = undefined;
 }
 
+/**
+ * How long setup waits for the server to say whether its device connections need the passkey (#1073). A stalled
+ * answer must not leave the person on a disabled card: past this the card says so and offers "Try again".
+ */
+const STATUS_WAIT_MS = 5_000;
+/** How long that answer may take before the card shows its "checking" view, so a quick answer never flashes it. */
+const CHECKING_SHOWN_MS = 400;
+
 /** Ends the "Set up device connections" card that is showing, if any; set exactly while it is mounted. */
 let stopDeviceConnectionsStep: (() => void) | undefined;
 
@@ -721,43 +729,87 @@ async function showDeviceConnectionsStep(displayName: string, instant: boolean):
   const next = (): void => { if (current()) void showOwnDeviceStep(displayName, true); };
   // Whether the server has no device connections yet, so a refusal says "set up" rather than "unlock".
   let settingUp = false;
-  let modules: [typeof import("./device-connections-step.on-demand"), typeof import("./canvas/addhost/authority.on-demand"), typeof import("./canvas/addhost/authority-run.on-demand")] | undefined;
+  let modules: [typeof import("./device-connections-step.on-demand"), typeof import("./canvas/addhost/authority.on-demand"), typeof import("./canvas/addhost/authority-run.on-demand"), typeof import("./canvas/addhost/service")];
   try {
-    const loaded = await Promise.all([
+    modules = await Promise.all([
       onDemand(() => import("./device-connections-step.on-demand")),
       onDemand(() => import("./canvas/addhost/authority.on-demand")),
       onDemand(() => import("./canvas/addhost/authority-run.on-demand")),
+      onDemand(() => import("./canvas/addhost/service")),
     ] as const);
-    // Only a server that can say its device connections are locked needs the card. Not set up yet reads as locked.
-    const status = await loaded[1].authorityStatus();
-    if (status.locked !== false) modules = loaded;
-    settingUp = !status.initialized;
   } catch {
-    // No device connections on this server, or no answer: this card is an offer, not a gate. The terminal says what
-    // is missing if the person presses Enter too early.
-  }
-  if (!current()) return;
-  if (!modules) {
-    void showOwnDeviceStep(displayName, instant);
+    // Without its code the card can't be drawn: it is an offer, not a gate. The terminal says what is missing if the
+    // person presses Enter too early.
+    if (current()) void showOwnDeviceStep(displayName, instant);
     return;
   }
-  const [step, ceremony, run] = modules;
-  stopDeviceConnectionsStep = step.mountDeviceConnectionsStep(app, {
+  if (!current()) return;
+  const [step, ceremony, run, service] = modules;
+  // The card's life: false once it went on, ended setup, or the page stopped it, so a late answer draws nothing.
+  let live = true;
+  // Each question to the server; only the newest one's answer may draw.
+  let attempt = 0;
+  let stopCard: (() => void) | undefined;
+  stopDeviceConnectionsStep = () => {
+    live = false;
+    stopCard?.();
+  };
+  const leave = (): void => {
+    live = false;
+    stopCard?.();
+    stopDeviceConnectionsStep = undefined;
+  };
+  const hooks: import("./device-connections-step.on-demand").DeviceConnectionsStepHooks = {
     // The same ceremony and failure words as the palette row, Settings and the add-device card (authority-run).
     confirm: async () => {
       const result = await run.runUnlock({ unlockAuthority: ceremony.unlockAuthority } as import("./canvas/addhost/service").ProvisioningService);
       return !result.ok && settingUp && result.message === ceremony.UNLOCK_REFUSED ? { ok: false, message: ceremony.SETUP_REFUSED } : result;
     },
     done: () => {
-      stopDeviceConnectionsStep = undefined;
+      leave();
       next();
     },
     finish: (instantWelcome) => {
-      stopDeviceConnectionsStep = undefined;
+      leave();
       if (current()) showWelcome(displayName, instantWelcome);
     },
-  });
-  scheduleBackdrop();
+    retry: () => {
+      mount({ kind: "checking" });
+      void check();
+    },
+  };
+  const mount = (view: import("./device-connections-step.on-demand").DeviceConnectionsView): void => {
+    stopCard?.();
+    stopCard = step.mountDeviceConnectionsStep(app, hooks, view);
+    scheduleBackdrop();
+  };
+  /**
+   * Asks the server whether its device connections need the passkey, waiting at most STATUS_WAIT_MS. A slow answer
+   * shows the card's "checking" view after CHECKING_SHOWN_MS, so a quick one never flashes it. Only a server that can
+   * say its device connections are locked needs the card (not set up yet reads as locked). One that says it has none
+   * (a `ServiceError`) skips it, as before; one that does not answer in time gets "Try again".
+   */
+  const check = async (): Promise<void> => {
+    const mine = ++attempt;
+    const slow = window.setTimeout(() => { if (live && mine === attempt && current()) mount({ kind: "checking" }); }, CHECKING_SHOWN_MS);
+    let answer: import("./canvas/addhost/service").AuthorityStatus | "none" | "no-answer";
+    try {
+      answer = await ceremony.authorityStatus(AbortSignal.timeout(STATUS_WAIT_MS));
+    } catch (error: unknown) {
+      answer = error instanceof service.ServiceError ? "none" : "no-answer";
+    }
+    window.clearTimeout(slow);
+    if (!live || mine !== attempt || !current()) return;
+    if (answer === "no-answer") mount({ kind: "no-answer" });
+    else if (answer === "none" || answer.locked === false) {
+      leave();
+      void showOwnDeviceStep(displayName, instant);
+    } else {
+      settingUp = !answer.initialized;
+      mount({ kind: "ready", initialized: answer.initialized });
+    }
+  };
+  await check();
 }
 
 /**

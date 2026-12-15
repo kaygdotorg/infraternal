@@ -106,6 +106,26 @@ test("a passkey that fails stays on the card with its reason, and trying again g
   await expect(page.getByRole("heading", { name: OWN_DEVICE })).toBeVisible({ timeout: 30_000 });
 });
 
+test("a server that does not answer in time shows checking, then Try again, which asks again and goes on", async ({ page }) => {
+  // The first status question never gets an answer; the page must not wait on it for ever.
+  let held = 0;
+  await page.route("**/remote/ca/status", () => { held += 1; }, { times: 1 });
+  await signUp(page, { locked: true, initialized: false });
+  const button = page.locator("#device-connections-confirm");
+  await expect(button).toHaveText("Checking device connections");
+  await expect(button).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Not now" })).toBeEnabled();
+  await shot(page, "04-checking-iphone");
+  await expect(page.getByRole("alert")).toHaveText("Couldn't check device connections. Check your connection and try again.", { timeout: 15_000 });
+  await expect(button).toHaveText("Try again");
+  expect(held).toBe(1);
+  await shot(page, "05-no-answer-iphone");
+  await button.click();
+  await expect(page.getByRole("button", { name: "Confirm with passkey" })).toBeEnabled({ timeout: 15_000 });
+  await expect(page.getByRole("heading", { name: TITLE })).toBeVisible();
+  await expect(page.getByRole("alert")).toBeHidden();
+});
+
 test("Not now ends setup with the welcome and leaves device connections for later", async ({ page }) => {
   await signUp(page, { locked: true, initialized: false });
   await page.getByRole("button", { name: "Not now" }).click();

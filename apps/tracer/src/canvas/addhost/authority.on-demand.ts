@@ -15,15 +15,19 @@ export const UNLOCK_REFUSED = "Couldn't unlock device connections. Use an admini
 export const SETUP_REFUSED = "Couldn't set up device connections. Use an administrator passkey and try again.";
 
 /** Sends a same-origin JSON POST to `/remote/ca/<path>` and maps HTTP failures to plain-language errors. */
-async function post<T>(path: string, body: unknown): Promise<T> {
-  const response = await fetch(`/remote/ca/${path}`, { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+async function post<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(`/remote/ca/${path}`, { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "content-type": "application/json" }, body: JSON.stringify(body), ...(signal ? { signal } : {}) });
   if (!response.ok) throw new ServiceError(response.status === 404 || response.status === 503 ? "Device connections are not configured on this server. Configure the remote component on the server, then try again." : UNLOCK_REFUSED);
   try { return await response.json() as T; } catch { throw new ServiceError("Device connections are not configured on this server. Set up the remote component first."); }
 }
 
-/** Read the CA's public lock and root status, refusing malformed or unavailable answers. */
-export async function authorityStatus(): Promise<AuthorityStatus> {
-  const status = await post<AuthorityStatus>("status", {});
+/**
+ * Read the CA's public lock and root status, refusing malformed or unavailable answers with a `ServiceError`. `signal`
+ * bounds the wait: a server that does not answer in time rejects with the signal's reason (not a `ServiceError`), so a
+ * caller can tell "no answer" from "no device connections here".
+ */
+export async function authorityStatus(signal?: AbortSignal): Promise<AuthorityStatus> {
+  const status = await post<AuthorityStatus>("status", {}, signal);
   if (status.available === false) throw new ServiceError("Device connections are not configured on this server. Configure the remote component on the server, then try again.");
   if (status.available !== undefined && typeof status.available !== "boolean") throw new ServiceError("Device connection status needs a server update. Try again.");
   if (typeof status.initialized !== "boolean" || (status.locked !== null && typeof status.locked !== "boolean")) throw new ServiceError("Device connections need a server update before setup is available.");

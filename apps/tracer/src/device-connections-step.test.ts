@@ -12,7 +12,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { DEVICE_CONNECTIONS_BODY, DEVICE_CONNECTIONS_CONFIRM, DEVICE_CONNECTIONS_TITLE, mountDeviceConnectionsStep, type DeviceConnectionsResult } from "./device-connections-step.on-demand";
+import { DEVICE_CONNECTIONS_BODY, DEVICE_CONNECTIONS_CHECKING, DEVICE_CONNECTIONS_CONFIRM, DEVICE_CONNECTIONS_NO_ANSWER, DEVICE_CONNECTIONS_RETRY, DEVICE_CONNECTIONS_TITLE, mountDeviceConnectionsStep, type DeviceConnectionsResult } from "./device-connections-step.on-demand";
 import { OWN_DEVICE_BODY } from "./own-device-step.on-demand";
 
 /** One element of the stand-in: the fields and calls the card uses. */
@@ -70,7 +70,7 @@ function heldCeremony(): { confirm: () => Promise<DeviceConnectionsResult>; end:
 }
 
 test("the card's words say device, name no keys, use no middle dot, and match the terminal's phrase", () => {
-  for (const text of [DEVICE_CONNECTIONS_TITLE, DEVICE_CONNECTIONS_BODY, DEVICE_CONNECTIONS_CONFIRM, OWN_DEVICE_BODY, "Not now"]) {
+  for (const text of [DEVICE_CONNECTIONS_TITLE, DEVICE_CONNECTIONS_BODY, DEVICE_CONNECTIONS_CONFIRM, DEVICE_CONNECTIONS_CHECKING, DEVICE_CONNECTIONS_NO_ANSWER, DEVICE_CONNECTIONS_RETRY, OWN_DEVICE_BODY, "Not now"]) {
     expect(text).not.toMatch(/\b(hosts?|machines?|certificates?|CA|keys?|agent)\b/i);
     expect(text).not.toContain("\u00b7");
     expect(text).not.toContain("\u2014");
@@ -88,7 +88,7 @@ test("a confirmed passkey goes on once, and a second press during the ceremony s
   const { host, byId } = fakeHost();
   const ceremony = heldCeremony();
   let done = 0;
-  mountDeviceConnectionsStep(host, { confirm: ceremony.confirm, done: () => { done += 1; }, finish: () => { throw new Error("not now was not pressed"); } });
+  mountDeviceConnectionsStep(host, { retry: () => undefined, confirm: ceremony.confirm, done: () => { done += 1; }, finish: () => { throw new Error("not now was not pressed"); } });
   expect(byId("device-connections-title").textContent).toBe(DEVICE_CONNECTIONS_TITLE);
   const confirm = byId("device-connections-confirm");
   expect(confirm.span?.textContent).toBe(DEVICE_CONNECTIONS_CONFIRM);
@@ -109,7 +109,7 @@ test("a failed passkey stays on the card with its reason, and the next press tri
   const { host, byId } = fakeHost();
   const ceremony = heldCeremony();
   let done = 0;
-  mountDeviceConnectionsStep(host, { confirm: ceremony.confirm, done: () => { done += 1; }, finish: () => undefined });
+  mountDeviceConnectionsStep(host, { retry: () => undefined, confirm: ceremony.confirm, done: () => { done += 1; }, finish: () => undefined });
   const confirm = byId("device-connections-confirm");
   const error = byId("device-connections-error");
   confirm.click();
@@ -129,7 +129,7 @@ test("a failed passkey stays on the card with its reason, and the next press tri
 test("Not now ends setup, instantly from the keyboard, and only once", () => {
   const { host, byId } = fakeHost();
   const finished: boolean[] = [];
-  mountDeviceConnectionsStep(host, { confirm: async () => ({ ok: true }), done: () => undefined, finish: (instant) => { finished.push(instant); } });
+  mountDeviceConnectionsStep(host, { retry: () => undefined, confirm: async () => ({ ok: true }), done: () => undefined, finish: (instant) => { finished.push(instant); } });
   const later = byId("device-connections-later");
   later.click(0);
   later.click(1);
@@ -140,7 +140,7 @@ test("a card the page stopped ignores a failure that ends afterwards", async () 
   const { host, byId } = fakeHost();
   const ceremony = heldCeremony();
   let done = 0;
-  const stop = mountDeviceConnectionsStep(host, { confirm: ceremony.confirm, done: () => { done += 1; }, finish: () => undefined });
+  const stop = mountDeviceConnectionsStep(host, { retry: () => undefined, confirm: ceremony.confirm, done: () => { done += 1; }, finish: () => undefined });
   byId("device-connections-confirm").click();
   stop();
   await ceremony.end({ ok: false, message: "late" });
@@ -155,10 +155,41 @@ test("a card the page stopped ignores a success that ends afterwards", async () 
   const { host, byId } = fakeHost();
   const ceremony = heldCeremony();
   let done = 0;
-  const stop = mountDeviceConnectionsStep(host, { confirm: ceremony.confirm, done: () => { done += 1; }, finish: () => undefined });
+  const stop = mountDeviceConnectionsStep(host, { retry: () => undefined, confirm: ceremony.confirm, done: () => { done += 1; }, finish: () => undefined });
   byId("device-connections-confirm").click();
   stop();
   await ceremony.end({ ok: true });
   expect(ceremony.started()).toBe(1);
   expect(done).toBe(0);
+});
+
+test("while the server's answer is slow, the card says it is checking, with the button off and Not now on", () => {
+  const { host, byId } = fakeHost();
+  let started = 0;
+  mountDeviceConnectionsStep(host, { retry: () => undefined, confirm: async () => { started += 1; return { ok: true }; }, done: () => undefined, finish: () => undefined }, { kind: "checking" });
+  const confirm = byId("device-connections-confirm");
+  expect(confirm.span?.textContent).toBe(DEVICE_CONNECTIONS_CHECKING);
+  expect(confirm.disabled).toBe(true);
+  expect(confirm.attributes.has("aria-busy")).toBe(true);
+  expect(byId("device-connections-later").disabled).toBe(false);
+  confirm.disabled = false;
+  confirm.click();
+  expect(started).toBe(0);
+});
+
+test("when the server did not answer, the card says so and Try again asks again instead of starting a passkey", () => {
+  const { host, byId } = fakeHost();
+  let started = 0;
+  let retried = 0;
+  mountDeviceConnectionsStep(host, { retry: () => { retried += 1; }, confirm: async () => { started += 1; return { ok: true }; }, done: () => undefined, finish: () => undefined }, { kind: "no-answer" });
+  const confirm = byId("device-connections-confirm");
+  const error = byId("device-connections-error");
+  expect(error.hidden).toBe(false);
+  expect(error.textContent).toBe(DEVICE_CONNECTIONS_NO_ANSWER);
+  expect(confirm.span?.textContent).toBe(DEVICE_CONNECTIONS_RETRY);
+  expect(confirm.disabled).toBe(false);
+  confirm.click();
+  confirm.click();
+  expect(retried).toBe(1);
+  expect(started).toBe(0);
 });
