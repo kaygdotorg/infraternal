@@ -414,12 +414,21 @@ impl<'a> Swap<'a> {
         (steps.sync)(self.lib, Point::Active)
     }
 
+    /// Whether [`Swap::replace`] changed anything in `lib` that [`Swap::undo`] must put back
+    /// and sync.
+    fn lib_changed(&self) -> bool {
+        self.aside.is_some() || self.kept_previous.is_some() || self.previous_moved || self.replaced
+    }
+
     /// Put back what [`Swap::replace`] moved: the old copy (or no copy), then the earlier
     /// `.previous`. Every step is tried; each one that fails is named in the list returned.
     ///
     /// The earlier `.previous` goes back only once the old copy is back at `infraternal`:
     /// until then `.previous` is the old copy's only name, and renaming over it would lose it.
     fn undo(&self) -> Vec<String> {
+        if !self.lib_changed() {
+            return Vec::new();
+        }
         let fd = self.lib.fd;
         let mut left = Vec::new();
         let mut copy_back = true;
@@ -578,9 +587,18 @@ impl<'a> LinkSwap<'a> {
         (steps.sync)(self.bin, Point::Link)
     }
 
+    /// Whether [`LinkSwap::place`] changed anything in `bin` that [`LinkSwap::undo`] must put
+    /// back and sync.
+    fn bin_changed(&self) -> bool {
+        self.kept.is_some() || self.temporary.is_some() || self.placed
+    }
+
     /// Put back what [`LinkSwap::place`] changed: the old link, or no link. Every step is
     /// tried; each one that fails is named in the list returned.
     fn undo(&self) -> Vec<String> {
+        if !self.bin_changed() {
+            return Vec::new();
+        }
         let fd = self.bin.fd;
         let mut left = Vec::new();
         if let Some(name) = &self.temporary
@@ -619,5 +637,104 @@ impl<'a> LinkSwap<'a> {
             let _ = unlinkat(self.bin.fd, kept.as_str(), UnlinkatFlags::NoRemoveDir);
             let _ = fsync(self.bin.fd);
         }
+    }
+}
+
+/// Unit tests for `cli_swap` undo and cleanup guarantees (#1077).
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "unit tests unwrap fixture setup and assertions"
+    )]
+    use super::*;
+    use std::io::Write as _;
+    use std::os::fd::AsFd as _;
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+
+    /// A `Swap` whose folder was never modified skips `fsync` in `undo`.
+    #[test]
+    fn swap_undo_skips_fsync_when_nothing_changed() {
+        let (sock, _peer) = UnixStream::pair().unwrap();
+        let lib = Held {
+            fd: sock.as_fd(),
+            path: Path::new("/untouched-lib"),
+        };
+        let swap = Swap::new(lib, Old::Missing);
+        assert!(
+            swap.undo().is_empty(),
+            "undo tried to fsync an untouched lib folder"
+        );
+    }
+
+    /// A `LinkSwap` whose folder was never modified skips `fsync` in `undo`.
+    #[test]
+    fn link_swap_undo_skips_fsync_when_nothing_changed() {
+        let (sock, _peer) = UnixStream::pair().unwrap();
+        let held = Held {
+            fd: sock.as_fd(),
+            path: Path::new("/untouched-bin"),
+        };
+        let target = Target {
+            lib: held,
+            bin: held,
+            link_name: OsStr::new("infraternal"),
+            link_to: Path::new("/usr/local/lib/infraternal/infraternal"),
+        };
+        let link_swap = LinkSwap::new(&target, Link::Missing);
+        assert!(
+            link_swap.undo().is_empty(),
+            "undo tried to fsync an untouched bin folder"
+        );
+    }
+
+    /// When `Swap::replace` fails before `LinkSwap::place` runs, `publish` returns
+    /// `Failure::Failed` instead of `Failure::Unrestored` from syncing the untouched `bin` fd.
+    #[test]
+    fn publish_does_not_fsync_untouched_bin_folder_on_swap_failure() {
+        let root = std::env::temp_dir().join(format!("cli-swap-{}", uuid::Uuid::new_v4().simple()));
+        let lib_path = root.join("lib");
+        std::fs::create_dir_all(&lib_path).unwrap();
+        let source_path = root.join("image");
+        let mut src = File::create(&source_path).unwrap();
+        src.write_all(b"release-image").unwrap();
+        let source = File::open(&source_path).unwrap();
+        let lib_dir = File::open(&lib_path).unwrap();
+        // A Unix socket fd rejects fsync with EINVAL, proving an untouched bin folder is never synced.
+        let (bin_sock, _peer) = UnixStream::pair().unwrap();
+        let target = Target {
+            lib: Held {
+                fd: lib_dir.as_fd(),
+                path: &lib_path,
+            },
+            bin: Held {
+                fd: bin_sock.as_fd(),
+                path: Path::new("/untouched-bin"),
+            },
+            link_name: OsStr::new("infraternal"),
+            link_to: &PathBuf::from("/usr/local/lib/infraternal/infraternal"),
+        };
+        let label = |_: &File| Ok(());
+        let labelled = |_: &File| Ok(true);
+        let fail_active = |folder: Held<'_>, at: Point| {
+            if at == Point::Active {
+                return Err(io::Error::from(io::ErrorKind::ReadOnlyFilesystem));
+            }
+            sync_folder(folder, at)
+        };
+        let steps = Steps {
+            label: &label,
+            labelled: &labelled,
+            sync: &fail_active,
+        };
+
+        let _lock = lock(target.lib).unwrap();
+        let err = publish(&source, &target, None, Link::Missing, &steps).unwrap_err();
+        assert!(
+            matches!(err, Failure::Failed(_)),
+            "expected Failure::Failed, got {err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
