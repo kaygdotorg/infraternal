@@ -2637,7 +2637,9 @@ fn quic_ping_deadline_scales_for_slow_links_and_caps_at_3s() {
 /// A refused-leaf recovery runs for a leaf no attempt has reached the server
 /// for, not again for the same leaf within `REFUSED_LEAF_RETRY`, and again
 /// once that interval has passed, so a device whose clock runs behind still
-/// recovers within one interval of the server's expiry (#1053).
+/// recovers within one interval of the server's expiry (#1053). The interval
+/// is checked against fixed times, 11 min 59 s and 12 min, not against the
+/// constant, so a changed interval fails here.
 #[test]
 fn a_refused_leaf_recovers_again_only_after_the_interval() {
     let start = tokio::time::Instant::now();
@@ -2650,12 +2652,12 @@ fn a_refused_leaf_recovers_again_only_after_the_interval() {
     assert!(!refused_leaf_due(
         Some(&tried),
         &[1; 32],
-        start + REFUSED_LEAF_RETRY - Duration::from_secs(1)
+        start + Duration::from_secs(719)
     ));
     assert!(refused_leaf_due(
         Some(&tried),
         &[1; 32],
-        start + REFUSED_LEAF_RETRY
+        start + Duration::from_mins(12)
     ));
     assert!(
         refused_leaf_due(Some(&tried), &[2; 32], start),
