@@ -38,6 +38,10 @@ pub mod applier;
 /// World-executable CLI copy and `/usr/local/bin/infraternal` link that follow server updates (#211).
 #[cfg(feature = "server")]
 pub mod cli_link;
+/// The locked, reversible publish of the CLI copy and its link that `server init` and server
+/// updates share (#1062).
+#[cfg(feature = "server")]
+pub mod cli_swap;
 /// The unprivileged server's requests to the root release helper, and its reads of root's
 /// release folder (D436, #892).
 #[cfg(feature = "server")]

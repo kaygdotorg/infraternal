@@ -778,6 +778,13 @@ fn commit_publishes_the_cli_link() {
     assert_eq!(fixture.send("commit", NEW), Ran::Answered(Verdict::Done));
     assert_eq!(std::fs::read(&paths.path_link).unwrap(), IMAGE_BYTES);
     assert_eq!(mode(&paths.active()), 0o755);
+    let inode = std::fs::symlink_metadata(paths.active()).unwrap().ino();
+    assert_eq!(fixture.send("commit", NEW), Ran::Answered(Verdict::Done));
+    assert_eq!(
+        std::fs::symlink_metadata(paths.active()).unwrap().ino(),
+        inode,
+        "a conforming identical CLI copy was changed"
+    );
 }
 
 /// How a seeding test's source folder carries its web build.
@@ -877,6 +884,21 @@ impl SeedFixture {
             cooldown: Box::new(|_| {}),
             step: Box::new(|_| Ok(())),
         }
+    }
+
+    /// Check the source folder as a system init does before its first change, with `web` as
+    /// the unpacked web build to fall back on.
+    fn check(&self, web: Option<PathBuf>) -> Result<SeedPlan, String> {
+        let source = SeedSource {
+            folder: self.source.clone(),
+            web,
+        };
+        check_seed(
+            &self.layout.base,
+            self.layout.root_uid,
+            &source,
+            &self.hooks(),
+        )
     }
 
     /// Seed from the source folder, with `web` as the unpacked web build to fall back on.
@@ -1007,6 +1029,88 @@ fn seed_refuses_a_writable_source_folder() {
     let error = fixture.seed(None).unwrap_err();
     assert!(error.contains("only root can change"), "{error}");
     assert!(fixture.entries().is_empty(), "{:?}", fixture.entries());
+}
+
+/// The check before a system init's first change passes a signed release and makes nothing,
+/// not even `releases/` (#1066).
+#[test]
+fn check_seed_passes_a_signed_release_and_changes_nothing() {
+    let fixture = SeedFixture::new();
+    fixture.fill(NEW, SourceWeb::Archive, &fixture.signer, None);
+    assert_eq!(fixture.check(None), Ok(SeedPlan::Seed));
+    let unpacked = SeedFixture::new();
+    unpacked.fill(NEW, SourceWeb::Unpacked, &unpacked.signer, None);
+    assert_eq!(
+        unpacked.check(Some(unpacked.source.join(web::FOLDER))),
+        Ok(SeedPlan::Seed)
+    );
+    assert!(!fixture.releases().exists());
+    assert!(!unpacked.releases().exists());
+}
+
+/// One failing signed-release case: the text the refusal names and how to spoil the source.
+type SeedCase = (&'static str, fn(&SeedFixture));
+
+/// A folder with `SHA256SUMS` that fails any check stops init before its first change: an
+/// unknown key, a missing signed file, a file or folder someone else can change, a listed web
+/// build that isn't there. Nothing is made (#1066).
+#[test]
+fn check_seed_stops_a_signed_release_that_fails_a_check() {
+    let cases: [SeedCase; 5] = [
+        ("failed verification", |fixture| {
+            fixture.fill(NEW, SourceWeb::None, &Throwaway::new(), None);
+        }),
+        ("but no SHA256SUMS.csig", |fixture| {
+            fixture.fill(NEW, SourceWeb::None, &fixture.signer, Some(SIGNATURE_FILE));
+        }),
+        ("but no VERSION", |fixture| {
+            fixture.fill(NEW, SourceWeb::None, &fixture.signer, Some(VERSION));
+        }),
+        ("only root can change", |fixture| {
+            fixture.fill(NEW, SourceWeb::None, &fixture.signer, None);
+            std::fs::set_permissions(fixture.source.join(IMAGE), Permissions::from_mode(0o777))
+                .unwrap();
+        }),
+        ("names a web build", |fixture| {
+            fixture.fill(NEW, SourceWeb::Unpacked, &fixture.signer, None);
+        }),
+    ];
+    for (expected, spoil) in cases {
+        let fixture = SeedFixture::new();
+        spoil(&fixture);
+        let error = fixture.check(None).unwrap_err();
+        assert!(error.contains(expected), "{expected}: {error}");
+        assert!(
+            !fixture.releases().exists(),
+            "{expected}: something was made"
+        );
+    }
+}
+
+/// Deleting `SHA256SUMS` from a signed release folder makes it an unsigned build: the check
+/// says so without reading or trusting anything in it, and the seed itself still refuses, so
+/// nothing is seeded or recorded from it (#1066).
+#[test]
+fn a_release_without_sha256sums_gets_nothing_seeded_or_trusted() {
+    let fixture = SeedFixture::new();
+    fixture.fill(NEW, SourceWeb::Archive, &fixture.signer, Some(SUMS));
+    assert_eq!(fixture.check(None), Ok(SeedPlan::Unsigned));
+    assert!(!fixture.releases().exists());
+
+    let error = fixture.seed(None).unwrap_err();
+    assert!(error.contains("not a signed release"), "{error}");
+    assert!(fixture.entries().is_empty(), "{:?}", fixture.entries());
+    assert_eq!(fixture.check(None), Ok(SeedPlan::Unsigned));
+}
+
+/// Once `installed.json` is there the check is skipped, whatever the folder now holds.
+#[test]
+fn check_seed_skips_an_installed_release_folder() {
+    let fixture = SeedFixture::new();
+    fixture.fill(NEW, SourceWeb::None, &fixture.signer, None);
+    assert_eq!(fixture.seed(None), Ok(Seeded::Installed(NEW.to_owned())));
+    std::fs::remove_file(fixture.source.join(SIGNATURE_FILE)).unwrap();
+    assert_eq!(fixture.check(None), Ok(SeedPlan::Already));
 }
 
 /// A seed killed after the rename (a `<v>` with no record) and one killed before it (a

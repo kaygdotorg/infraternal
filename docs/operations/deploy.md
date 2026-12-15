@@ -132,10 +132,10 @@ jobs: it binds the ports, installs verified releases and copies the HTTPS
 files. Everything on this page above, about `server restart --binary` and
 editing `ExecStart`, applies to per-user servers only.
 
-Give the server's public address with `--public-origin`:
+Give the server's HTTPS web address with `--public-origin`. Any domain name works, public or private (such as `https://ssh.home.example.org`), with an optional port. IP addresses are refused because browsers refuse passkeys on an IP address.
 
 ```sh
-sudo infraternal server init --system --public-origin https://infra.example.org
+sudo infraternal server init --system --public-origin https://ssh.home.example.org
 ```
 
 The public origin is the HTTPS address people open in their browser and that
@@ -146,10 +146,14 @@ link and QR code on the terminal and waits. Read the setup token with
 address in your browser, then open the link and approve the computer. It then
 appears in Devices like any other device.
 
-Without `--public-origin` the server still installs and `server init` still
-exits successfully, but the server's own computer is not set up as a device.
-`server init` says so at the end: "This computer was not set up as a device:
-the server has no public address." To add it later, run
+If you run `server init` interactively on a terminal without `--public-origin`,
+it prompts for the address and re-asks on an invalid answer (`--json`,
+`--dry-run`, and `--yes` never prompt). In a non-interactive run (or with
+`--yes`) without `--public-origin`, the server still installs and
+`server init` still exits successfully, but the server's own computer is not
+set up as a device. `server init` says so at the end ("This computer was not
+set up as a device: the server has no public address.") and prints a line
+naming `--public-origin`. To add it later, run
 `sudo infraternal up <address>` in a terminal on that computer.
 
 `server init --system` installs the server fresh. It does not convert a server
@@ -257,8 +261,11 @@ API, the server refuses and names that command. A server that someone has broken
 cannot move itself to an older release with known bugs, or to another channel.
 See the [command line reference](../CLI.md#the-system-server-on-its-own-account-d436).
 
-A development or unsigned build gets no helper: its updates stay off and say
-why.
+A development or unsigned build (no `SHA256SUMS` beside the program) gets no
+helper: init says "This build isn't signed, so automatic updates stay off." and
+carries on. A signed release that fails any check (a damaged download, a bad
+`SHA256SUMS.csig`, a file someone other than root can change) stops
+`server init --system` before it changes anything, and names what failed.
 
 ### A root server on the system folder
 

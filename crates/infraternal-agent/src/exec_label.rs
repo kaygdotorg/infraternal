@@ -50,18 +50,9 @@ const ROOT_INSTALL_BINARIES: &str = "/var/lib/infraternal/bin/";
 #[cfg(target_os = "linux")]
 pub fn executable_label(file: &File) -> io::Result<()> {
     use xattr::FileExt as _;
-    let current = match file.get_xattr(SELINUX_ATTRIBUTE) {
-        Ok(Some(current)) => current,
-        Ok(None) => return Ok(()),
-        Err(error) if error.raw_os_error() == Some(nix::libc::EOPNOTSUPP) => return Ok(()),
-        Err(error) => {
-            return Err(label_failure(&format!(
-                "cannot read its SELinux label: {error}"
-            )));
-        }
+    let Some((current, wanted)) = read_label(file)? else {
+        return Ok(());
     };
-    let wanted = with_type(&current, EXECUTABLE_TYPE)
-        .ok_or_else(|| label_failure("its SELinux label is unreadable"))?;
     if context(&current) == context(&wanted) {
         return Ok(());
     }
@@ -71,6 +62,49 @@ pub fn executable_label(file: &File) -> io::Result<()> {
         Ok(Some(applied)) if context(&applied) == context(&wanted) => Ok(()),
         _ => Err(label_failure("SELinux kept a non-executable label on it")),
     }
+}
+
+/// Whether `file` already carries the label [`executable_label`] would give it, so it can be
+/// left exactly as it is: no `SELinux` label at all (no `SELinux`, or a filesystem without
+/// labels), or one whose type is already the executable type. Nothing is written.
+///
+/// # Errors
+/// The label can't be read, or is unreadable.
+#[cfg(target_os = "linux")]
+pub fn has_executable_label(file: &File) -> io::Result<bool> {
+    Ok(read_label(file)?.is_none_or(|(current, wanted)| context(&current) == context(&wanted)))
+}
+
+/// The `SELinux` label `file` has and the executable label it should have, or `None` when
+/// the file has no label to set (no `SELinux`, or a filesystem without labels).
+///
+/// # Errors
+/// A [`label_failure`] when the label can't be read or isn't a label.
+#[cfg(target_os = "linux")]
+fn read_label(file: &File) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+    use xattr::FileExt as _;
+    let current = match file.get_xattr(SELINUX_ATTRIBUTE) {
+        Ok(Some(current)) => current,
+        Ok(None) => return Ok(None),
+        Err(error) if error.raw_os_error() == Some(nix::libc::EOPNOTSUPP) => return Ok(None),
+        Err(error) => {
+            return Err(label_failure(&format!(
+                "cannot read its SELinux label: {error}"
+            )));
+        }
+    };
+    let wanted = with_type(&current, EXECUTABLE_TYPE)
+        .ok_or_else(|| label_failure("its SELinux label is unreadable"))?;
+    Ok(Some((current, wanted)))
+}
+
+/// Other systems have no `SELinux` labels, so every file already has the label it needs.
+///
+/// # Errors
+/// Never returns an error on non-Linux targets; the fallible signature matches Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn has_executable_label(_file: &File) -> io::Result<bool> {
+    Ok(true)
 }
 
 /// An infraternal executable that could not be made executable for `SELinux`

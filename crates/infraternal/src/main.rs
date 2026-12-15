@@ -80,6 +80,9 @@ mod restart_image;
     any(feature = "remote", target_os = "linux")
 ))]
 mod server_control;
+/// Validation and prompting for `server init --public-origin` (#1053, Q12).
+#[cfg(feature = "plugin-server")]
+mod server_init_origin;
 /// Detects the login shell and builds safe PATH setup lines for Mac installs.
 #[cfg(any(target_os = "macos", test))]
 mod shell_path;
@@ -2217,6 +2220,14 @@ fn run_server_init(matches: &ArgMatches, json_output: bool) -> ExitCode {
         }
     };
     let dry_run = matches.get_flag("dry_run");
+    if matches.get_flag("system") && matches.get_flag("user") {
+        return report_failure(
+            "server init",
+            "Choose one service scope.",
+            "--system conflicts with --user".to_owned(),
+            json_output,
+        );
+    }
     let scope = if matches.get_flag("system") {
         install_paths::Scope::System
     } else {
@@ -2326,6 +2337,53 @@ fn run_server_init(matches: &ArgMatches, json_output: bool) -> ExitCode {
             }
         }
     }
+    let yes = matches.get_flag("yes");
+    let interactive_origin = server_init_origin::should_prompt(
+        io::stdin().is_terminal(),
+        io::stdout().is_terminal(),
+        json_output,
+        dry_run,
+        yes,
+    );
+    let style = infraternal_plugin_api::present::OutputStyle::detect(io::stdout().is_terminal());
+    let resolved_origin = {
+        let mut stdin = io::stdin().lock();
+        let mut stdout = io::stdout().lock();
+        server_init_origin::resolve(
+            args.public_origin.as_deref(),
+            interactive_origin,
+            style,
+            &mut stdin,
+            &mut stdout,
+        )
+    };
+    match resolved_origin {
+        Ok(origin) => args.public_origin = origin,
+        Err(server_init_origin::ResolveError::Cancelled) => {
+            return report_failure(
+                "server init",
+                "Server setup was cancelled.",
+                server_init_origin::EOF_CANCEL_REASON.to_owned(),
+                json_output,
+            );
+        }
+        Err(server_init_origin::ResolveError::Invalid(error)) => {
+            return report_failure(
+                "server init",
+                "The server's web address can't be used.",
+                error,
+                json_output,
+            );
+        }
+        Err(server_init_origin::ResolveError::Io(error)) => {
+            return report_failure(
+                "server init",
+                "The server's web address could not be read.",
+                error,
+                json_output,
+            );
+        }
+    }
     // An existing unit's non-standard folder moves to the D395 one (owner,
     // 2026-11-15: "change for existing installs too"); `--data` keeps any folder.
     let relocation = match plan_server_data_move(
@@ -2356,7 +2414,6 @@ fn run_server_init(matches: &ArgMatches, json_output: bool) -> ExitCode {
         relocation.relocate_path(&mut args.tls_key);
         relocation.relocate_path(&mut args.remote.remote_ca_dir);
     }
-    let yes = matches.get_flag("yes");
     if let Err(error) = confirm_server_setup(
         yes,
         dry_run,
@@ -2379,14 +2436,6 @@ fn run_server_init(matches: &ArgMatches, json_output: bool) -> ExitCode {
             "server init",
             "Server setup needs confirmation.",
             error,
-            json_output,
-        );
-    }
-    if matches.get_flag("system") && matches.get_flag("user") {
-        return report_failure(
-            "server init",
-            "Choose one service scope.",
-            "--system conflicts with --user".to_owned(),
             json_output,
         );
     }

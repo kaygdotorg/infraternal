@@ -48,6 +48,7 @@ use infraternal_plugin_api::authority::{Admission, RestartAudit, ServerAdmin, Su
 use infraternal_plugin_release::{
     apply::{self, Pending, Phase, PreparedPrevious, Releases, Resume, Switch, Undo},
     cli_link,
+    cli_swap::Steps,
     helper::{ANSWER_LIMIT, Helper},
     installed::Op,
     update::{self, Confirmed, Installer, TypingHold, Updater},
@@ -1721,6 +1722,15 @@ async fn cancel_manual_rollback_with_cli(data: PathBuf, artifact: &'static str) 
     .await;
 }
 
+/// The shared `cli_swap` steps for publishing the CLI copy during updates and rollbacks
+/// (#1062): the agent's executable labeller and its read-only label check.
+fn cli_steps() -> Steps<'static> {
+    Steps::new(
+        &infraternal_agent::exec_label::executable_label,
+        &infraternal_agent::exec_label::has_executable_label,
+    )
+}
+
 /// Publish the committed release's world-executable CLI copy and `/usr/local/bin/infraternal` link (#211).
 ///
 /// Runs inside the root server process right after `apply::commit` (or when a manual rollback is
@@ -1730,11 +1740,12 @@ async fn cancel_manual_rollback_with_cli(data: PathBuf, artifact: &'static str) 
 fn publish_cli_link(data: &Path, version: &str, artifact: &str) {
     let source = data.join("updates/releases").join(version).join(artifact);
     let paths = cli_link::CliPaths::system();
-    match cli_link::publish(
-        &source,
-        &paths,
-        infraternal_agent::exec_label::executable_label,
-    ) {
+    publish_cli_link_at(&source, &paths, version);
+}
+
+/// Publish `source` as the CLI copy at `paths`, logging the outcome with `version`.
+fn publish_cli_link_at(source: &Path, paths: &cli_link::CliPaths, version: &str) {
+    match cli_link::publish(source, paths, &cli_steps()) {
         Ok(outcome) => tracing::info!(
             version,
             path = %paths.active().display(),
@@ -1757,11 +1768,12 @@ fn publish_cli_link(data: &Path, version: &str, artifact: &str) {
 fn restore_cli_link(data: &Path, artifact: &str) {
     let fallback = data.join("updates/previous").join(artifact);
     let paths = cli_link::CliPaths::system();
-    match cli_link::restore(
-        &paths,
-        Some(&fallback),
-        infraternal_agent::exec_label::executable_label,
-    ) {
+    restore_cli_link_at(&paths, &fallback);
+}
+
+/// Restore the CLI copy at `paths` from its previous copy or the `fallback` image.
+fn restore_cli_link_at(paths: &cli_link::CliPaths, fallback: &Path) {
+    match cli_link::restore(paths, Some(fallback), &cli_steps()) {
         Ok(outcome) => tracing::info!(
             path = %paths.active().display(),
             link = %paths.path_link.display(),

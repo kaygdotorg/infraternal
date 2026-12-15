@@ -44,6 +44,24 @@ use std::{
 
 /// The command's name in results.
 const COMMAND: &str = "server update adopt";
+
+/// Publish the adopted release `image` as the CLI copy at `paths` through the shared
+/// `cli_swap` steps (#1062).
+fn publish_cli_copy(
+    image: &Path,
+    paths: &cli_link::CliPaths,
+) -> Result<(), cli_link::CliLinkError> {
+    cli_link::publish(
+        image,
+        paths,
+        &infraternal_plugin_release::cli_swap::Steps::new(
+            &infraternal_agent::exec_label::executable_label,
+            &infraternal_agent::exec_label::has_executable_label,
+        ),
+    )
+    .map(|_| ())
+}
+
 /// How long the restarted server has to answer with the release's version.
 const COME_BACK: Duration = Duration::from_mins(1);
 
@@ -382,12 +400,7 @@ async fn adopt_server(
             ),
         ));
     }
-    cli_link::publish(
-        &installed.image,
-        &cli_paths,
-        infraternal_agent::exec_label::executable_label,
-    )
-    .map_err(|error| {
+    publish_cli_copy(&installed.image, &cli_paths).map_err(|error| {
         Refusal::failed(
             format!(
                 "The server moved onto {}, but the CLI command on PATH could not be updated: {error}.",

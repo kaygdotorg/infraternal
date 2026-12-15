@@ -806,6 +806,40 @@ fn render_firewall_unit() -> Result<String, InstallError> {
     crate::host_firewall_unit::server_unit(program).ok_or(InstallError::Invalid)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    /// A scratch program a Linux test on this thread stands in for [`service_program`], so
+    /// `server init` can be driven against a scratch release folder (#1066).
+    static TEST_SERVICE_PROGRAM: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux", feature = "release"))]
+thread_local! {
+    /// A scratch base a Linux test on this thread substitutes for `/var/lib/infraternal` in
+    /// the release-folder preflight (#1066).
+    static TEST_SEED_BASE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    /// A scratch unit folder a Linux test on this thread substitutes for `/etc/systemd/system`
+    /// (#1062).
+    static TEST_UNIT_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The system unit folder `/etc/systemd/system`, or a Linux test's scratch folder.
+#[cfg(target_os = "linux")]
+fn system_unit_dir() -> PathBuf {
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(dir) = TEST_UNIT_DIR.with_borrow(Clone::clone) {
+        return dir;
+    }
+    PathBuf::from(units::UNIT_DIR)
+}
+
 /// The running binary: the program the server unit runs, and what a per-user install links
 /// on `PATH` (J719 P2).
 ///
@@ -818,6 +852,10 @@ fn render_firewall_unit() -> Result<String, InstallError> {
 /// itself would loop. On Linux `current_exe` is already the resolved
 /// `/proc/self/exe`, so units written before this keep their exact text.
 pub(super) fn service_program() -> std::io::Result<PathBuf> {
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(program) = TEST_SERVICE_PROGRAM.with_borrow(Clone::clone) {
+        return Ok(program);
+    }
     env::current_exe().and_then(fs::canonicalize)
 }
 
@@ -963,14 +1001,31 @@ fn link_note(user: bool, data: &Path) -> String {
     });
     let note = result
         .unwrap_or_else(|error| format!("Could not set up the `infraternal` command: {error}"));
+    // A system server's link names the published copy, never this binary (#1062).
+    let link_uses_copy = cfg!(all(feature = "release", machine_up, target_os = "linux")) && !user;
     match service_program() {
-        Ok(binary) if in_temporary_folder(&binary) => format!(
-            "{note} Note: the service and the link use {}, which is in the temporary folder; \
-             move the binary somewhere permanent and run init again from there.",
-            binary.display()
-        ),
-        _ => note,
+        Ok(binary) => temporary_note(note, &binary, link_uses_copy),
+        Err(_) => note,
     }
+}
+
+/// `note`, with a warning when `binary`, which the service runs, is in the temporary folder,
+/// where it may vanish. The link is named too unless it uses the published copy instead
+/// (`link_uses_copy`), which is not in the temporary folder.
+fn temporary_note(note: String, binary: &Path, link_uses_copy: bool) -> String {
+    if !in_temporary_folder(binary) {
+        return note;
+    }
+    let users = if link_uses_copy {
+        "the service uses"
+    } else {
+        "the service and the link use"
+    };
+    format!(
+        "{note} Note: {users} {}, which is in the temporary folder; move the binary somewhere \
+         permanent and run init again from there.",
+        binary.display()
+    )
 }
 
 /// Keep the existing command link on combined hosts where the infraternal agent uses it.
@@ -1259,12 +1314,14 @@ fn render_unit(
 /// 2. Refuse a different unit file that `server init` did not write, unless `--force`.
 /// 3. Look at the data folder without changing it: a root server's data or a folder of another
 ///    account is refused ([`units::folder_step`]); the server is installed fresh only.
-/// 4. Run the host firewall's checks.
+/// 4. Run the host firewall's checks, and on a first install check the release folder this
+///    build came in without changing anything (`check_this_build`, #1066): a signed release
+///    that fails any check stops here; a build without `SHA256SUMS` carries on unseeded.
 /// 5. Create the accounts, the base folder (root 0711) and the data folder (the server
 ///    account's, 0700).
 /// 6. On a first install, seed root's release folder from this build when it is a signed
-///    release ([`seed_from_this_build`]). That changes the plan, so the unit set is worked out
-///    again.
+///    release (`seed_from_this_build`); a seed that fails now stops init before any unit is
+///    written. That changes the plan, so the unit set is worked out again.
 /// 7. Publish the host firewall and `SELinux` labels.
 /// 8. Stop and disable the optional units the plan no longer has, write the changed units,
 ///    remove the stale ones, and reload systemd.
@@ -1290,21 +1347,28 @@ fn install_hardened(
             units::SERVER_NAME
         )));
     }
-    let set = unit_set(args, options, origin)?;
     if options.dry_run {
+        let set = unit_set(args, options, origin)?;
         let mut plan_text = hardened_dry_run(args, &set.rendered, &set.stale, &set.plan)?;
         if !set.plan.helper {
             plan_text.push_str(
                 "Would first copy this build into root's release folder if it is a signed \
-                 release; otherwise updates stay off.\n",
+                 release, stopping before any change if it fails a check; a build that isn't \
+                 signed leaves automatic updates off.\n",
             );
         }
         return Ok(plan_text + &link_plan(false, &args.data)?);
     }
 
-    // Every check that can refuse runs before the first change: the firewall plan and the
-    // system command's preflight in it (#1062) come before the base folder, the accounts,
-    // ownership and release seeding below.
+    // Every check that can refuse runs before the first change: the release folder's
+    // read-only preflight (#1066) and the firewall plan with the system command's preflight
+    // (#1062) come before the base folder, the accounts, ownership and release seeding below.
+    #[cfg(feature = "release")]
+    let seed_plan = match check_this_build(args)? {
+        crate::release_install::SeedPlan::Already => None,
+        plan => Some(plan),
+    };
+    let _ = unit_set(args, options, origin)?;
     let firewall = plan_firewall(args, options)?;
     let base = open_base(Path::new(units::BASE))?;
     let (folder, found) = inspect_server_folder(&base)?;
@@ -1361,14 +1425,19 @@ fn install_hardened(
     account(units::WEB_ACCOUNT)?;
     widen_base(&base)?;
     let mut notes = Vec::new();
-    if !set.plan.helper {
-        notes.push(seed_from_this_build(args));
+    #[cfg(feature = "release")]
+    if let Some(plan) = seed_plan {
+        notes.push(seed_from_this_build(args, plan)?);
     }
     own_server_folder(&base, step, folder, server)?;
     // Seeding changes the program, the web source and the helper.
     let set = unit_set(args, options, origin)?;
+    #[cfg(not(feature = "release"))]
+    if !set.plan.helper {
+        notes.push("Updates stay off: this build has no release support.".to_owned());
+    }
     let (plan, rendered, stale) = (&set.plan, &set.rendered, &set.stale);
-    let unit_dir = Path::new(units::UNIT_DIR);
+    let unit_dir = system_unit_dir();
     let writes = set
         .writes
         .iter()
@@ -1486,7 +1555,7 @@ fn unit_set(
 ) -> Result<UnitSet, InstallError> {
     let plan = hardened_plan(args, origin, &units::RootRecord::system())?;
     let rendered = units::render(&plan)?;
-    let unit_dir = Path::new(units::UNIT_DIR);
+    let unit_dir = system_unit_dir();
     let mut writes = Vec::new();
     for (index, unit) in rendered.iter().enumerate() {
         let existing = read_unit_file(&unit_dir.join(unit.name))?;
@@ -1515,38 +1584,84 @@ fn unit_set(
     })
 }
 
-/// Seed root's release folder from the release this build came in, on a first install (plan
-/// r3 F3): the folder of the running binary, and `--web-root` as its unpacked web build.
-/// Returns what happened, as a sentence for the operator; a dev or unsigned build is not
-/// seeded, and its updates stay off.
+/// The one line a system init prints when this build has no `SHA256SUMS` beside it (a dev or
+/// unsigned build): nothing is seeded, and updates stay off (#1066).
 #[cfg(all(target_os = "linux", feature = "release"))]
-fn seed_from_this_build(args: &ServerArgs) -> String {
-    use crate::release_install::{Hooks, Layout, SeedSource, Seeded, seed};
-    let program = match service_program() {
-        Ok(program) => program,
-        Err(error) => {
-            return format!("Updates stay off: the running binary cannot be found: {error}.");
-        }
-    };
-    let Some(folder) = program.parent().map(Path::to_path_buf) else {
-        return "Updates stay off: the running binary has no folder.".to_owned();
-    };
-    let source = SeedSource {
+const UNSIGNED_NOTE: &str = "This build isn't signed, so automatic updates stay off.";
+
+/// Where a first install seeds root's release folder from (plan r3 F3): the folder of the
+/// running binary, and `--web-root` as its unpacked web build.
+///
+/// # Errors
+/// The running binary can't be found, or has no folder.
+#[cfg(all(target_os = "linux", feature = "release"))]
+fn seed_source(args: &ServerArgs) -> Result<crate::release_install::SeedSource, InstallError> {
+    let program = service_program().map_err(InstallError::Io)?;
+    let folder = program.parent().map(Path::to_path_buf).ok_or_else(|| {
+        InstallError::Hardened(format!(
+            "{} has no folder to set up root's release folder from; server init stopped \
+             before changing anything.",
+            program.display()
+        ))
+    })?;
+    Ok(crate::release_install::SeedSource {
         folder,
         web: args.web_root.clone(),
-    };
-    match Layout::system().and_then(|layout| seed(&layout, &source, &Hooks::production())) {
-        Ok(Seeded::Installed(version) | Seeded::Already(version)) => {
-            format!("Root's release folder holds release {version}; updates are on.")
-        }
-        Err(reason) => format!("Updates stay off: {reason}."),
-    }
+    })
 }
 
-/// Without the release plugin there is no helper to seed for.
-#[cfg(all(target_os = "linux", not(feature = "release")))]
-fn seed_from_this_build(_args: &ServerArgs) -> String {
-    "Updates stay off: this build has no release support.".to_owned()
+/// Decide, before init changes anything, what it does with root's release folder (#1066):
+/// [`crate::release_install::check_seed`] on the folder this build came in. A signed release
+/// that fails any check stops init here; a build without `SHA256SUMS` carries on unseeded.
+///
+/// # Errors
+/// [`InstallError::Hardened`] naming what failed and saying nothing was changed.
+#[cfg(all(target_os = "linux", feature = "release"))]
+fn check_this_build(args: &ServerArgs) -> Result<crate::release_install::SeedPlan, InstallError> {
+    use crate::release_install::{Hooks, check_seed};
+    let source = seed_source(args)?;
+    #[cfg(test)]
+    let base = TEST_SEED_BASE
+        .with_borrow(Clone::clone)
+        .unwrap_or_else(|| PathBuf::from(units::BASE));
+    #[cfg(not(test))]
+    let base = PathBuf::from(units::BASE);
+    check_seed(&base, 0, &source, &Hooks::production()).map_err(|reason| {
+        InstallError::Hardened(format!(
+            "root's release folder can't be set up from {}: {reason}; server init stopped \
+             before changing anything.",
+            source.folder.display()
+        ))
+    })
+}
+
+/// Carry out what [`check_this_build`] decided (plan r3 F3, #1066): seed root's release folder
+/// from this build, or say in one line that an unsigned build leaves updates off. Returns the
+/// sentence for the operator.
+///
+/// # Errors
+/// [`InstallError::Hardened`] when the seed fails after the check passed: init stops before it
+/// writes any unit, so a server never runs without the release it was installed from.
+#[cfg(all(target_os = "linux", feature = "release"))]
+fn seed_from_this_build(
+    args: &ServerArgs,
+    plan: crate::release_install::SeedPlan,
+) -> Result<String, InstallError> {
+    use crate::release_install::{Hooks, Layout, SeedPlan, Seeded, seed};
+    if plan == SeedPlan::Unsigned {
+        return Ok(UNSIGNED_NOTE.to_owned());
+    }
+    let source = seed_source(args)?;
+    match Layout::system().and_then(|layout| seed(&layout, &source, &Hooks::production())) {
+        Ok(Seeded::Installed(version) | Seeded::Already(version)) => Ok(format!(
+            "Root's release folder holds release {version}; updates are on."
+        )),
+        Err(reason) => Err(InstallError::Hardened(format!(
+            "root's release folder could not be set up from {}: {reason}; server init stopped \
+             before writing any unit.",
+            source.folder.display()
+        ))),
+    }
 }
 
 /// Decide the unit set for `args` (see [`units::Plan`]).
@@ -1673,11 +1788,12 @@ fn hardened_dry_run(
             "  systemctl enable {FIREWALL_SERVICE}\n  systemctl restart {FIREWALL_SERVICE}\n"
         );
     }
+    let shown_units = system_unit_dir();
     for unit in rendered {
         let _ = write!(
             out,
             "Would write {}:\n{}\n",
-            Path::new(units::UNIT_DIR).join(unit.name).display(),
+            shown_units.join(unit.name).display(),
             unit.text
         );
     }
@@ -1685,7 +1801,7 @@ fn hardened_dry_run(
         let _ = writeln!(
             out,
             "Would stop, disable and remove {}",
-            Path::new(units::UNIT_DIR).join(name).display()
+            shown_units.join(name).display()
         );
     }
     let mut start = rendered
@@ -2068,6 +2184,169 @@ mod tests {
         assert!(
             ends_with_link_plan(&output),
             "a system firewall plan ends with the PATH link (D395, J755): {output}"
+        );
+    }
+
+    /// #1066: the real system-init entry runs the read-only release-folder preflight before
+    /// any change and stops on a signed release that fails a check.
+    #[cfg(all(target_os = "linux", feature = "release"))]
+    #[test]
+    fn system_init_stops_before_changes_when_the_build_fails_its_release_check() {
+        /// Restores the thread-local init overrides and removes the scratch folder.
+        struct Restore {
+            /// Scratch folder removed on drop.
+            root: PathBuf,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                super::TEST_SERVICE_PROGRAM.set(None);
+                super::TEST_SEED_BASE.set(None);
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+        let root = env::temp_dir().join(format!("init-seed-{}", uuid::Uuid::new_v4().simple()));
+        let release = root.join("release");
+        let base = root.join("base");
+        fs::create_dir_all(&release).unwrap();
+        let program = release.join("infraternal");
+        fs::write(&program, b"server image").unwrap();
+        fs::write(release.join("SHA256SUMS"), b"bad signed list\n").unwrap();
+        super::TEST_SERVICE_PROGRAM.set(Some(program));
+        super::TEST_SEED_BASE.set(Some(base));
+        let _restore = Restore { root: root.clone() };
+        let args = ServerArgs {
+            remote: super::super::remote_server::Options::default(),
+            listen: SocketAddr::from(([127, 0, 0, 1], 47361)),
+            data: PathBuf::from(units::SERVER_DATA),
+            public_origin: Some("https://localhost:47361".to_owned()),
+            passkey_domain: None,
+            web_root: None,
+            tls_cert: None,
+            tls_key: None,
+            behind_proxy: false,
+            trusted_proxies: Vec::new(),
+            host_firewall_listen_interface: None,
+            host_firewall_remote_interface: None,
+            host_firewall_remote_sources: Vec::new(),
+            host_firewall_accept_interfaces: Vec::new(),
+            host_firewall_allow: Vec::new(),
+            host_firewall_off: false,
+        };
+        let options = InstallArgs {
+            system: true,
+            user: false,
+            dry_run: false,
+            force: true,
+            name: units::SERVER_NAME.to_owned(),
+        };
+
+        let text = match install(&args, &options) {
+            Err(InstallError::Hardened(text)) => text,
+            other => panic!("expected the release-folder refusal, got {other:?}"),
+        };
+        assert!(
+            text.contains(&format!(
+                "root's release folder can't be set up from {}",
+                release.display()
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains("server init stopped before changing anything"),
+            "{text}"
+        );
+    }
+
+    /// #1062: a foreign unit file refuses a real system install before any account, base
+    /// widening or seed can change the host.
+    #[cfg(all(target_os = "linux", feature = "release"))]
+    #[test]
+    fn system_init_refuses_a_foreign_unit_before_any_change() {
+        /// Restores the thread-local init overrides and removes the scratch folder.
+        struct Restore {
+            /// Scratch folder removed on drop.
+            root: PathBuf,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                super::TEST_UNIT_DIR.set(None);
+                super::TEST_SERVICE_PROGRAM.set(None);
+                super::TEST_SEED_BASE.set(None);
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+        let root = env::temp_dir().join(format!("init-unit-{}", uuid::Uuid::new_v4().simple()));
+        let units = root.join("units");
+        let release = root.join("release");
+        let base = root.join("base");
+        fs::create_dir_all(&units).unwrap();
+        fs::create_dir_all(&release).unwrap();
+        let program = release.join("infraternal");
+        fs::write(&program, b"server image").unwrap();
+        let foreign = units.join(units::SERVER_SERVICE);
+        let foreign_text = "[Service]\nExecStart=/usr/bin/foreign server\n";
+        fs::write(&foreign, foreign_text).unwrap();
+        super::TEST_UNIT_DIR.set(Some(units.clone()));
+        super::TEST_SERVICE_PROGRAM.set(Some(program));
+        super::TEST_SEED_BASE.set(Some(base.clone()));
+        let _restore = Restore { root: root.clone() };
+        let args = ServerArgs {
+            remote: super::super::remote_server::Options::default(),
+            listen: SocketAddr::from(([127, 0, 0, 1], 47361)),
+            data: PathBuf::from(units::SERVER_DATA),
+            public_origin: Some("https://localhost:47361".to_owned()),
+            passkey_domain: None,
+            web_root: None,
+            tls_cert: None,
+            tls_key: None,
+            behind_proxy: false,
+            trusted_proxies: Vec::new(),
+            host_firewall_listen_interface: None,
+            host_firewall_remote_interface: None,
+            host_firewall_remote_sources: Vec::new(),
+            host_firewall_accept_interfaces: Vec::new(),
+            host_firewall_allow: Vec::new(),
+            host_firewall_off: false,
+        };
+        let options = InstallArgs {
+            system: true,
+            user: false,
+            dry_run: false,
+            force: false,
+            name: units::SERVER_NAME.to_owned(),
+        };
+
+        match install(&args, &options) {
+            Err(InstallError::ExistingUnit) => {}
+            other => panic!("expected the foreign unit refusal, got {other:?}"),
+        }
+        assert_eq!(fs::read_to_string(&foreign).unwrap(), foreign_text);
+        assert!(!base.exists(), "the seed base was changed");
+        assert_eq!(fs::read_dir(&units).unwrap().count(), 1);
+    }
+
+    /// The temporary-folder warning names the link only when the link uses this binary: a
+    /// system server's link names the published copy, so only the service is named (#1062).
+    #[test]
+    fn the_temporary_folder_note_names_the_link_only_when_it_uses_the_binary() {
+        let binary = fs::canonicalize(env::temp_dir())
+            .unwrap()
+            .join("unpacked/infraternal");
+        let system = temporary_note("Linked.".to_owned(), &binary, true);
+        assert!(system.contains("Note: the service uses "), "{system}");
+        assert!(!system.contains("link use"), "{system}");
+        let user = temporary_note("Linked.".to_owned(), &binary, false);
+        assert!(
+            user.contains("Note: the service and the link use "),
+            "{user}"
+        );
+        assert_eq!(
+            temporary_note(
+                "Linked.".to_owned(),
+                Path::new("/opt/infraternal/infraternal"),
+                true
+            ),
+            "Linked."
         );
     }
 

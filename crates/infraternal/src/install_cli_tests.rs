@@ -9,6 +9,7 @@
     reason = "unit tests unwrap fixture setup and assertions"
 )]
 use super::*;
+use infraternal_plugin_release::cli_swap::{Point, sync_folder};
 use std::{
     collections::BTreeSet,
     fs,
@@ -79,7 +80,15 @@ impl Machine {
 
     /// Publish the running binary with a link step that works.
     fn publish(&self) -> Result<PublishOutcome, InstallError> {
-        publish(&self.binary, &self.layout(), &no_label, &place_release_link)
+        publish(&self.binary, &self.layout(), &steps(&sync_folder))
+    }
+
+    /// The names in the link's folder, to see that no temporary link was left.
+    fn bin_names(&self) -> BTreeSet<String> {
+        fs::read_dir(self.link().parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
     }
 
     /// The names in the copy's folder, to see that no temporary file was left.
@@ -109,10 +118,28 @@ fn no_label(file: &File) -> io::Result<()> {
     file.metadata().map(drop)
 }
 
-/// A link step that fails, as one on a read-only `/usr/local/bin` would, after the copy was
-/// already replaced.
-fn failing_link(_: &Folder) -> io::Result<()> {
-    Err(io::Error::from(io::ErrorKind::ReadOnlyFilesystem))
+/// Scratch copies count as labelled, since scratch roots have no `SELinux` policy; like
+/// [`no_label`], it only checks the copy can still be read.
+fn labelled(file: &File) -> io::Result<bool> {
+    file.metadata().map(|_| true)
+}
+
+/// Scratch steps: no label, every copy already labelled, and `sync` after each step.
+fn steps(sync: &dyn Fn(Held<'_>, Point) -> io::Result<()>) -> Steps<'_> {
+    Steps {
+        label: &no_label,
+        labelled: &labelled,
+        sync,
+    }
+}
+
+/// A sync that fails in the link's folder, as one on a failing disk would, after the new
+/// link was already renamed over the old one; every other sync is the real one.
+fn failing_link_sync(folder: Held<'_>, at: Point) -> io::Result<()> {
+    if at == Point::Link {
+        return Err(io::Error::from(io::ErrorKind::ReadOnlyFilesystem));
+    }
+    sync_folder(folder, at)
 }
 
 /// The refusal text of `result`, which must be one.
@@ -189,6 +216,144 @@ fn an_identical_image_is_kept_and_no_previous_is_made() {
     assert!(!machine.previous().exists());
 }
 
+/// A copy with the same bytes that already is `0755` and labelled is never written to: no
+/// mode change and no label, so nothing about it would need undoing.
+#[test]
+fn a_conforming_identical_copy_is_never_relabelled() {
+    let machine = Machine::new(b"release one");
+    machine.publish().unwrap();
+    let image = fs::metadata(machine.active()).unwrap();
+    let labels = std::cell::Cell::new(0);
+    let label = |file: &File| {
+        labels.set(labels.get() + 1);
+        no_label(file)
+    };
+    let steps = Steps {
+        label: &label,
+        labelled: &labelled,
+        sync: &sync_folder,
+    };
+
+    assert_eq!(
+        publish(&machine.binary, &machine.layout(), &steps).unwrap(),
+        PublishOutcome::Unchanged
+    );
+    assert_eq!(labels.get(), 0, "the copy was relabelled");
+    let after = fs::metadata(machine.active()).unwrap();
+    assert_eq!(after.ino(), image.ino());
+    assert_eq!(
+        after.ctime_nsec(),
+        image.ctime_nsec(),
+        "the copy's inode was changed"
+    );
+    assert_eq!(after.ctime(), image.ctime(), "the copy's inode was changed");
+}
+
+/// A copy with the same bytes but the wrong mode or label is fixed through a fresh copy, not
+/// in place: it ends `0755` on a new inode, `.previous` stays as it was, and nothing
+/// temporary is left.
+#[test]
+fn an_identical_copy_with_the_wrong_mode_is_replaced_not_changed() {
+    let machine = Machine::new(b"release one");
+    machine.publish().unwrap();
+    machine.rewrite_binary(b"release two");
+    machine.publish().unwrap();
+    fs::set_permissions(machine.active(), fs::Permissions::from_mode(0o700)).unwrap();
+    let old = File::open(machine.active()).unwrap();
+    let image = old.metadata().unwrap();
+    assert_eq!(image.mode() & 0o7777, 0o700);
+
+    // The labelled stub reports true, so only the 0700 mode sends this identical copy
+    // through the staged swap.
+    assert_eq!(
+        publish(&machine.binary, &machine.layout(), &steps(&sync_folder)).unwrap(),
+        PublishOutcome::Unchanged
+    );
+    let after = fs::metadata(machine.active()).unwrap();
+    assert_ne!(after.ino(), image.ino(), "the copy was changed in place");
+    assert_eq!(after.mode() & 0o7777, 0o755);
+    assert_eq!(fs::read(machine.active()).unwrap(), b"release two");
+    let old_after = old.metadata().unwrap();
+    assert_eq!(old_after.ino(), image.ino());
+    assert_eq!(
+        old_after.mode() & 0o7777,
+        0o700,
+        "the old copy's mode was changed"
+    );
+    assert_eq!(fs::read(machine.previous()).unwrap(), b"release one");
+    assert_eq!(
+        machine.lib_names(),
+        BTreeSet::from(["infraternal".to_owned(), "infraternal.previous".to_owned()])
+    );
+}
+
+/// A copy with the same bytes and the right mode but without the executable label is
+/// replaced by a fresh labelled copy, never relabelled in place.
+#[test]
+fn an_identical_copy_without_the_label_is_replaced_not_relabelled() {
+    let machine = Machine::new(b"release one");
+    machine.publish().unwrap();
+    let image = fs::metadata(machine.active()).unwrap();
+    let unlabelled = |_: &File| -> io::Result<bool> { Ok(false) };
+    let steps = Steps {
+        label: &no_label,
+        labelled: &unlabelled,
+        sync: &sync_folder,
+    };
+
+    assert_eq!(
+        publish(&machine.binary, &machine.layout(), &steps).unwrap(),
+        PublishOutcome::Unchanged
+    );
+    assert_ne!(
+        fs::metadata(machine.active()).unwrap().ino(),
+        image.ino(),
+        "the copy was relabelled in place"
+    );
+    assert_eq!(
+        machine.lib_names(),
+        BTreeSet::from(["infraternal".to_owned()])
+    );
+}
+
+/// When the link step fails after an identical copy with the wrong mode was replaced, the
+/// very same old inode comes back, mode untouched, with its `.previous` and the old link.
+#[test]
+fn a_late_failure_leaves_an_identical_copy_exactly_as_it_was() {
+    let machine = Machine::new(b"release one");
+    machine.publish().unwrap();
+    machine.rewrite_binary(b"release two");
+    machine.publish().unwrap();
+    fs::set_permissions(machine.active(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_file(machine.link()).unwrap();
+    machine.link_to("/opt/infraternal/infraternal");
+    let image = fs::metadata(machine.active()).unwrap();
+
+    let text = refusal(publish(
+        &machine.binary,
+        &machine.layout(),
+        &steps(&failing_link_sync),
+    ));
+
+    assert!(text.contains("left the command as it was"), "{text}");
+    let after = fs::metadata(machine.active()).unwrap();
+    assert_eq!(after.ino(), image.ino(), "the old copy is not back");
+    assert_eq!(
+        after.mode() & 0o7777,
+        0o700,
+        "the old copy's mode was changed"
+    );
+    assert_eq!(fs::read(machine.previous()).unwrap(), b"release one");
+    assert_eq!(
+        fs::read_link(machine.link()).unwrap(),
+        Path::new("/opt/infraternal/infraternal")
+    );
+    assert_eq!(
+        machine.lib_names(),
+        BTreeSet::from(["infraternal".to_owned(), "infraternal.previous".to_owned()])
+    );
+}
+
 /// Init from a different binary replaces the copy and keeps the one it replaced as
 /// `infraternal.previous`, over any older one, and leaves no temporary file behind.
 #[test]
@@ -248,6 +413,215 @@ fn a_relative_link_to_the_copy_is_replaced_with_the_absolute_one() {
     );
 }
 
+/// Publishers take turns: while another one holds the lock on the copy's folder, publish
+/// waits before it reads or changes anything, and goes on once the lock is released.
+#[test]
+fn a_publish_waits_for_the_one_holding_the_folder_lock() {
+    let machine = Machine::new(b"release one");
+    machine.publish().unwrap();
+    machine.rewrite_binary(b"release two");
+    let folder = File::open(machine.lib()).unwrap();
+    rustix::fs::flock(&folder, rustix::fs::FlockOperation::LockExclusive).unwrap();
+
+    std::thread::scope(|scope| {
+        let publisher = scope.spawn(|| machine.publish());
+        // sleep: wait past the point where an unlocked publisher would already finish.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(
+            !publisher.is_finished(),
+            "publish did not wait for the lock"
+        );
+        assert_eq!(fs::read(machine.active()).unwrap(), b"release one");
+        drop(folder);
+        publisher.join().unwrap().unwrap();
+    });
+    assert_eq!(fs::read(machine.active()).unwrap(), b"release two");
+}
+
+/// A failure right after the earlier `.previous` got its kept second name leaves no second
+/// name behind: `.previous` and the copy are exactly as they were.
+#[test]
+fn a_failure_after_keeping_previous_leaves_no_second_name() {
+    let machine = Machine::new(b"release one");
+    machine.publish().unwrap();
+    machine.rewrite_binary(b"release two");
+    machine.publish().unwrap();
+    machine.rewrite_binary(b"release three");
+    let previous = fs::metadata(machine.previous()).unwrap();
+    let failing_kept_sync = |folder: Held<'_>, at: Point| {
+        if at == Point::Kept {
+            return Err(io::Error::from(io::ErrorKind::ReadOnlyFilesystem));
+        }
+        sync_folder(folder, at)
+    };
+
+    let text = refusal(publish(
+        &machine.binary,
+        &machine.layout(),
+        &steps(&failing_kept_sync),
+    ));
+
+    assert!(text.contains("left the command as it was"), "{text}");
+    assert_eq!(fs::read(machine.active()).unwrap(), b"release two");
+    let after = fs::metadata(machine.previous()).unwrap();
+    assert_eq!(after.ino(), previous.ino());
+    assert_eq!(after.nlink(), 1, "a second name of .previous is left");
+    assert_eq!(
+        machine.lib_names(),
+        BTreeSet::from(["infraternal".to_owned(), "infraternal.previous".to_owned()])
+    );
+}
+
+/// A failure at the Previous sync restores the old copy, the earlier `.previous` and the
+/// link, with no temporary name left.
+#[test]
+fn a_previous_sync_failure_restores_the_previous_and_copy() {
+    let machine = Machine::new(b"release one");
+    machine.publish().unwrap();
+    machine.rewrite_binary(b"release two");
+    machine.publish().unwrap();
+    machine.rewrite_binary(b"release three");
+    let link = fs::symlink_metadata(machine.link()).unwrap();
+    let image = fs::metadata(machine.active()).unwrap();
+    let previous = fs::metadata(machine.previous()).unwrap();
+    let names = machine.lib_names();
+    let failing = |folder: Held<'_>, at: Point| {
+        if at == Point::Previous {
+            return Err(io::Error::from(io::ErrorKind::ReadOnlyFilesystem));
+        }
+        sync_folder(folder, at)
+    };
+
+    let text = refusal(publish(
+        &machine.binary,
+        &machine.layout(),
+        &steps(&failing),
+    ));
+
+    assert!(text.contains("left the command as it was"), "{text}");
+    assert_eq!(fs::read(machine.active()).unwrap(), b"release two");
+    let active = fs::metadata(machine.active()).unwrap();
+    assert_eq!(active.ino(), image.ino());
+    assert_eq!(active.nlink(), 1);
+    assert_eq!(fs::read(machine.previous()).unwrap(), b"release one");
+    let old = fs::metadata(machine.previous()).unwrap();
+    assert_eq!(old.ino(), previous.ino());
+    assert_eq!(old.nlink(), 1, "the earlier .previous has a second name");
+    assert_eq!(
+        fs::symlink_metadata(machine.link()).unwrap().ino(),
+        link.ino()
+    );
+    assert_eq!(machine.lib_names(), names);
+}
+
+/// A failure at the Previous sync of an identical nonconforming copy leaves the old inode,
+/// its mode, the earlier `.previous`, the link and the folder names exactly as they were.
+#[test]
+fn a_previous_sync_failure_keeps_an_identical_copy_as_it_was() {
+    let machine = Machine::new(b"release one");
+    machine.publish().unwrap();
+    machine.rewrite_binary(b"release two");
+    machine.publish().unwrap();
+    fs::set_permissions(machine.active(), fs::Permissions::from_mode(0o700)).unwrap();
+    let link = fs::symlink_metadata(machine.link()).unwrap();
+    let image = fs::metadata(machine.active()).unwrap();
+    let previous = fs::metadata(machine.previous()).unwrap();
+    let names = machine.lib_names();
+    let failing = |folder: Held<'_>, at: Point| {
+        if at == Point::Previous {
+            return Err(io::Error::from(io::ErrorKind::ReadOnlyFilesystem));
+        }
+        sync_folder(folder, at)
+    };
+
+    let text = refusal(publish(
+        &machine.binary,
+        &machine.layout(),
+        &steps(&failing),
+    ));
+
+    assert!(text.contains("left the command as it was"), "{text}");
+    let active = fs::metadata(machine.active()).unwrap();
+    assert_eq!(active.ino(), image.ino());
+    assert_eq!(active.mode() & 0o7777, 0o700);
+    assert_eq!(active.nlink(), 1);
+    assert_eq!(fs::read(machine.active()).unwrap(), b"release two");
+    let old = fs::metadata(machine.previous()).unwrap();
+    assert_eq!(old.ino(), previous.ino());
+    assert_eq!(old.nlink(), 1);
+    assert_eq!(fs::read(machine.previous()).unwrap(), b"release one");
+    assert_eq!(
+        fs::symlink_metadata(machine.link()).unwrap().ino(),
+        link.ino()
+    );
+    assert_eq!(machine.lib_names(), names);
+}
+
+/// A failure at the Active sync puts the old copy and `.previous` back, leaving the old
+/// copy at infraternal with its earlier `.previous` and no temporary file.
+#[test]
+fn an_active_sync_failure_restores_the_previous_and_copy() {
+    let machine = Machine::new(b"release one");
+    machine.publish().unwrap();
+    machine.rewrite_binary(b"release two");
+    machine.publish().unwrap();
+    machine.rewrite_binary(b"release three");
+    let link = fs::symlink_metadata(machine.link()).unwrap();
+    let image = fs::metadata(machine.active()).unwrap();
+    let previous = fs::metadata(machine.previous()).unwrap();
+    let names = machine.lib_names();
+    let failing = |folder: Held<'_>, at: Point| {
+        if at == Point::Active {
+            return Err(io::Error::from(io::ErrorKind::ReadOnlyFilesystem));
+        }
+        sync_folder(folder, at)
+    };
+
+    let text = refusal(publish(
+        &machine.binary,
+        &machine.layout(),
+        &steps(&failing),
+    ));
+
+    assert!(text.contains("left the command as it was"), "{text}");
+    assert_eq!(fs::read(machine.active()).unwrap(), b"release two");
+    let active = fs::metadata(machine.active()).unwrap();
+    assert_eq!(active.ino(), image.ino());
+    assert_eq!(active.nlink(), 1);
+    assert_eq!(fs::read(machine.previous()).unwrap(), b"release one");
+    let old = fs::metadata(machine.previous()).unwrap();
+    assert_eq!(old.ino(), previous.ino());
+    assert_eq!(old.nlink(), 1);
+    assert_eq!(
+        fs::symlink_metadata(machine.link()).unwrap().ino(),
+        link.ino()
+    );
+    assert_eq!(machine.lib_names(), names);
+}
+
+/// A root link that only reads like the copy, with a trailing slash or a `.` component,
+/// can't be run, so publish replaces it with the exact absolute link.
+#[test]
+fn a_link_that_only_reads_like_the_copy_is_replaced() {
+    for target in [
+        "/usr/local/lib/infraternal/infraternal/",
+        "/usr/local/lib/infraternal/./infraternal",
+    ] {
+        let machine = Machine::new(b"release one");
+        machine.publish().unwrap();
+        fs::remove_file(machine.link()).unwrap();
+        machine.link_to(target);
+
+        machine.publish().unwrap();
+
+        assert_eq!(
+            fs::read_link(machine.link()).unwrap().as_os_str(),
+            ACTIVE,
+            "after a link to {target}"
+        );
+    }
+}
+
 /// A link another account owns is never left as it is, even when it names the exact copy:
 /// replaced when it points at one of our releases, refused when it points anywhere else.
 /// (Only root can make a link another account owns, so the owner is what differs here.)
@@ -259,10 +633,10 @@ fn a_link_another_account_owns_is_replaced_if_ours_and_refused_if_foreign() {
         let root = pinned::open_root(&machine.root, owner()).unwrap();
         pinned::walk(&root, BIN, owner()).unwrap().unwrap()
     };
-    assert_eq!(link_state(&bin, owner()).unwrap(), LinkState::Current);
+    assert_eq!(link_state(&bin, owner()).unwrap(), Link::Current);
     assert_eq!(
         link_state(&bin, owner().wrapping_add(1)).unwrap(),
-        LinkState::Ours
+        Link::Ours
     );
 
     fs::remove_file(machine.link()).unwrap();
@@ -390,9 +764,9 @@ fn a_folder_others_can_change_is_refused_before_anything_changes() {
     }
 }
 
-/// A link step that fails after the copy was replaced puts everything back: the earlier copy
-/// and `.previous` (the same files), the link as it was, and no temporary file. The publish
-/// fails, saying the command was left as it was.
+/// A failure after the new link was renamed over the old one (its folder's sync) puts
+/// everything back: the earlier copy and `.previous` (the same files), the old link, and no
+/// temporary file or link. The publish fails, saying the command was left as it was.
 #[test]
 fn a_late_link_failure_puts_back_the_copy_previous_and_link() {
     let machine = Machine::new(b"release one");
@@ -409,8 +783,7 @@ fn a_late_link_failure_puts_back_the_copy_previous_and_link() {
     let text = refusal(publish(
         &machine.binary,
         &machine.layout(),
-        &no_label,
-        &failing_link,
+        &steps(&failing_link_sync),
     ));
 
     assert!(text.contains("left the command as it was"), "{text}");
@@ -426,22 +799,72 @@ fn a_late_link_failure_puts_back_the_copy_previous_and_link() {
         Path::new("/opt/infraternal/infraternal")
     );
     assert_eq!(machine.lib_names(), names);
+    assert_eq!(
+        machine.bin_names(),
+        BTreeSet::from(["infraternal".to_owned()])
+    );
 }
 
-/// The same late failure on a fresh machine leaves no copy and no `.previous`.
+/// The same late failure on a fresh machine leaves no copy, no `.previous` and no link,
+/// not even a dangling one.
 #[test]
 fn a_late_link_failure_on_a_fresh_machine_leaves_no_copy() {
     let machine = Machine::new(b"release one");
     refusal(publish(
         &machine.binary,
         &machine.layout(),
-        &no_label,
-        &failing_link,
+        &steps(&failing_link_sync),
     ));
     assert!(fs::symlink_metadata(machine.active()).is_err());
     assert!(!machine.previous().exists());
     assert_eq!(machine.lib_names(), BTreeSet::new());
     assert!(fs::symlink_metadata(machine.link()).is_err());
+    assert_eq!(machine.bin_names(), BTreeSet::new());
+}
+
+/// When putting the old copy back fails too, the publish says so and names what is left,
+/// and the old copy keeps its only name, `infraternal.previous`: the earlier `.previous` is
+/// never renamed over it.
+#[test]
+fn a_failed_put_back_is_reported_and_keeps_the_old_copy() {
+    let machine = Machine::new(b"release one");
+    machine.publish().unwrap();
+    machine.rewrite_binary(b"release two");
+    machine.publish().unwrap();
+    fs::remove_file(machine.link()).unwrap();
+    std::os::unix::fs::symlink("/opt/infraternal/infraternal", machine.link()).unwrap();
+    machine.rewrite_binary(b"release three");
+    let active = machine.active();
+    // After the link's rename, something puts a folder full of files where the copy was, so
+    // the old copy can't be renamed back.
+    let blocked = |folder: Held<'_>, at: Point| {
+        if at == Point::Link {
+            fs::remove_file(&active).unwrap();
+            fs::create_dir(&active).unwrap();
+            fs::write(active.join("file"), b"").unwrap();
+        }
+        failing_link_sync(folder, at)
+    };
+
+    let text = refusal(publish(
+        &machine.binary,
+        &machine.layout(),
+        &steps(&blocked),
+    ));
+
+    assert!(
+        text.contains("putting back what was there failed too"),
+        "{text}"
+    );
+    assert!(!text.contains("left the command as it was"), "{text}");
+    assert_eq!(fs::read(machine.previous()).unwrap(), b"release two");
+    let kept = machine
+        .lib_names()
+        .into_iter()
+        .find(|name| name.starts_with(".infraternal.kept-"))
+        .unwrap();
+    assert_eq!(fs::read(machine.lib().join(&kept)).unwrap(), b"release one");
+    assert!(text.contains(&kept), "{text}");
 }
 
 /// The dry-run line names the copy and the link, and that a conflict stops the real run.
@@ -451,8 +874,8 @@ fn the_dry_run_names_the_copy_and_its_link() {
     assert_eq!(
         line,
         "Would link /usr/local/bin/infraternal to /usr/local/lib/infraternal/infraternal, a copy \
-         of /opt/infraternal/infraternal, stopping before any change if a folder on the way, the \
-         copy or the link is not root's alone\n"
+         of /opt/infraternal/infraternal, stopping before any change if a folder on the way or \
+         the copy is not root's alone, or the link there is not one of ours\n"
     );
 }
 
@@ -485,10 +908,11 @@ struct FirewallRun {
     result: Result<(), InstallError>,
 }
 
-/// Publish the copy (with `place_link`) and then a firewall into `machine`'s scratch root.
+/// Publish the copy (with `sync` after each step) and then a firewall into `machine`'s
+/// scratch root.
 fn publish_with_firewall(
     machine: &Machine,
-    place_link: &dyn Fn(&Folder) -> io::Result<()>,
+    sync: &dyn Fn(Held<'_>, Point) -> io::Result<()>,
 ) -> FirewallRun {
     let policy_path = machine.root.join("host-firewall-server.json");
     let unit_path = machine.root.join("infraternal-firewall.service");
@@ -504,7 +928,7 @@ fn publish_with_firewall(
     let active = machine.active();
     let copy_seen = std::cell::RefCell::new(Vec::new());
     let mut calls = Vec::new();
-    let result = publish_before(&machine.binary, &machine.layout(), place_link, || {
+    let result = publish_before(&machine.binary, &machine.layout(), &steps(sync), || {
         super::super::publish_firewall(
             &firewall,
             &targets,
@@ -531,7 +955,7 @@ fn publish_with_firewall(
 #[test]
 fn the_copy_is_published_before_the_firewall_changes() {
     let machine = Machine::new(b"release one");
-    let run = publish_with_firewall(&machine, &place_release_link);
+    let run = publish_with_firewall(&machine, &sync_folder);
     run.result.unwrap();
     assert_ne!(run.copy_seen, Vec::<bool>::new());
     assert!(
@@ -559,11 +983,11 @@ fn a_refused_or_failed_publish_writes_no_firewall_and_runs_no_systemctl() {
     for late in [false, true] {
         let machine = Machine::new(b"release one");
         let run = if late {
-            publish_with_firewall(&machine, &failing_link)
+            publish_with_firewall(&machine, &failing_link_sync)
         } else {
             fs::create_dir_all(machine.link().parent().unwrap()).unwrap();
             fs::write(machine.link(), b"someone else's program").unwrap();
-            publish_with_firewall(&machine, &place_release_link)
+            publish_with_firewall(&machine, &sync_folder)
         };
 
         let text = refusal(run.result);

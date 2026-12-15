@@ -275,6 +275,34 @@ fn preflight_accepts_the_release_cli_link_only() {
     }
 }
 
+/// A PATH link whose target only reads like a known image, with a trailing slash or a `.`
+/// component, can't be run, so the real preflight refuses it and the own-device step names
+/// it to move, even with the proven image in place.
+#[test]
+fn preflight_refuses_a_link_that_only_reads_like_a_known_image() {
+    let slashed = format!("{RELEASE_CLI_IMAGE}/");
+    let dotted =
+        RELEASE_CLI_IMAGE.replace("/infraternal/infraternal", "/infraternal/./infraternal");
+    let service = format!("{SERVICE_BINARY}/");
+    for target in [slashed.as_str(), dotted.as_str(), service.as_str()] {
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        place_release_image(&fixture.0);
+        let commands = fixture.0.join("usr/local/bin");
+        fs::create_dir_all(&commands).unwrap();
+        std::os::unix::fs::symlink(target, commands.join("infraternal")).unwrap();
+        let owner = nix::unistd::geteuid().as_raw();
+        assert!(
+            preflight(&fixture.0, owner).is_err(),
+            "link to {target} passed"
+        );
+        assert_eq!(
+            manual::foreign_paths(&fixture.0, owner, &journal::Snapshot::default()).unwrap(),
+            manual::Found::Move(vec!["usr/local/bin/infraternal".to_owned()]),
+            "link to {target}"
+        );
+    }
+}
+
 /// `up` installs beside the release helper's link without touching it, and keeps it out of
 /// its journal, so `up --uninstall` (which removes only journaled entries) leaves it.
 #[test]
@@ -365,8 +393,11 @@ fn the_command_init_publishes_is_kept_by_up_and_names_nothing() {
     cli::publish(
         &binary,
         &cli::Layout { root, owner },
-        &|_: &fs::File| Ok(()),
-        &cli::place_release_link,
+        &cli::Steps {
+            label: &|_: &fs::File| Ok(()),
+            labelled: &|_: &fs::File| Ok(true),
+            sync: &infraternal_plugin_release::cli_swap::sync_folder,
+        },
     )
     .unwrap();
 
