@@ -532,6 +532,7 @@ test("a link's secret lives at most 10 minutes on the page, and not past pagehid
   await expect.poll(async () => (await engineState(page)).signerFreed).toBe(1);
   // The loop was aborted: at most the read already in flight lands afterwards.
   const reads = seen.statusReads;
+  // sleep: proves a negative (no status read after the abort); no event marks that nothing came
   await page.waitForTimeout(500);
   expect(seen.statusReads).toBeLessThanOrEqual(reads + 1);
 
@@ -596,6 +597,7 @@ test("a session that ends under a link's review drops the link: signing in again
   // The old review ended with the session, timers and listeners too: the page going away later draws nothing over the
   // app (a review still watching would say the request ended).
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
+  // sleep: proves a negative (nothing drawn after pagehide); no event marks that nothing came
   await page.waitForTimeout(300);
   await expect(page.getByText(ENDED)).toHaveCount(0);
   await expect(page.getByRole("region", { name: "Console" })).toBeVisible();
@@ -660,6 +662,7 @@ test(`a session that ends while the approval screen loads draws nothing over sig
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await expect(page.getByRole("button", { name: "Continue with passkey" })).toBeVisible();
   load();
+  // sleep: proves a negative (the ended review stays quiet after the load); no event marks that nothing came
   await page.waitForTimeout(500);
   await expect(page.getByRole("button", { name: "Continue with passkey" })).toBeVisible();
   await expect(page.getByRole("heading", { name: TITLE })).toHaveCount(0);
