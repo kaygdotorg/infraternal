@@ -37,11 +37,13 @@ Sizes below are from a small single-owner server with a handful of hosts.
   `systemctl cat infraternal-server` (the name `server init --system` gives
   it; check `systemctl list-units 'infraternal*'` if yours differs). Note
   every flag: `--data`, `--remote-ca-dir`, `--public-origin`, `--listen`,
-  `--remote-listen` (an optional direct device port, often absent), `--relay-port`,
-  `--behind-proxy`, `--trusted-proxy`,
-  `--tls-*`, `--passkey-domain`, `--no-relay`, the `--host-firewall-*` rules
-  and `--web-root`. You will repeat them on the new machine with the new
-  machine's own addresses; keep `--passkey-domain` exactly as it was. Also
+  `--remote-listen` (an optional direct device port, often absent),
+  `--relay-port`, `--behind-proxy`, `--trusted-proxy`, `--tls-*`,
+  `--passkey-domain`, `--no-relay`, the `--host-firewall-*` rules and
+  `--web-root`. You will repeat them on the new machine with the new machine's
+  own addresses; keep `--passkey-domain` exactly as it was. The exception: if
+  OLD had `--behind-proxy`, `--trusted-proxy` or a `--listen` outside loopback,
+  note them but do not repeat them (D537, see section 4, step 5). Also
   note the account the unit runs as (`User=`, root when absent) and any
   `Environment=` line, for example `INFRATERNAL_MESH_PORT`: `systemctl cat`
   shows the drop-ins too, and none of this is in the data folder.
@@ -170,16 +172,18 @@ flags you noted. The examples are for a system install with
    ```
    Then check owners and modes on NEW (`ssh NEW "sudo ls -la $DST"`). Compare sizes with
    section 2, and compare `sha256sum` of `infraternal.sqlite` on both sides.
-5. **Write the service on NEW** with `infraternal server init --system`, from
-   the release folder, repeating OLD's flags with NEW's own addresses. Keep
-   `--public-origin` exactly as it was. Run it with `--dry-run` first and check
-   that it names `/var/lib/infraternal` as the data folder and plans to write
-   only the units, `host-firewall-server.json` and the `/usr/local/bin` link;
-   it leaves the copied state as it is. Then run it again without `--dry-run`
-   and with `--yes` (it asks for confirmation otherwise, and refuses without a
-   terminal). Before you run it, set up the TCP 443 pass-through on NEW (see
+5. **Write the service on NEW.** First, set up the TCP 443 pass-through on NEW
+   (see
    [Forward port 443 with systemd](../user/10-start/10-install.md#forward-port-443-with-systemd))
-   and get NEW's own certificate for the same name. Typically the flags are
+   and get NEW's own certificate for the same name. Then run
+   `infraternal server init --system` from the release folder, repeating OLD's
+   flags with NEW's own addresses. Keep `--public-origin` exactly as it was.
+   Run it with `--dry-run` first and check that it names `/var/lib/infraternal`
+   as the data folder and plans to write only the units,
+   `host-firewall-server.json` and the `/usr/local/bin` link; it leaves the
+   copied state as it is. Then run it again without `--dry-run` and with
+   `--yes` (it asks for confirmation otherwise, and refuses without a
+   terminal). Typically the flags are
    `--tls-cert`/`--tls-key` on the default `127.0.0.1:7443`, behind that
    pass-through, `--host-firewall-allow '*,*,tcp,443'` so NEW's default-drop
    host firewall admits port 443, and the other host firewall rules rewritten
