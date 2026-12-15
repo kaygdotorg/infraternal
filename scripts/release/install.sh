@@ -70,8 +70,6 @@ main() {
       st_reset='' st_bold='' st_label='' st_good='' st_wait='' st_link='' st_path=''
     fi
   }
-  # style_heading TEXT: the bold line a block is about.
-  style_heading() { printf '%s%s%s\n' "$st_bold" "$1" "$st_reset"; }
   # style_heading_link TEXT URL: a bold heading that ends with a URL inside the sentence
   # (Q6: it stays inline, underlined in the link color, an OSC 8 link where supported).
   # URL must already have passed valid_origin, so it holds no control bytes.
@@ -267,6 +265,7 @@ main() {
   umask 077
   staging="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-install.XXXXXX")"
   dest_tmp=""
+  # shellcheck disable=SC2329 # run by the EXIT trap below
   cleanup() {
     rm -rf -- "$staging"
     if [ -n "$dest_tmp" ]; then
