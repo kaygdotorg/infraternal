@@ -3,9 +3,10 @@
 //!
 //! A host that joins by link sends its offer, its raw identity key and `tag_machine` with its
 //! start request. The approver (the infraternal app, the CLI or the browser extension on one of
-//! the person's devices; never a web page, web never, kayg 2026-12-11 18:20) checks those
-//! against the secret in the link, which the server never sees, and answers with a signed
-//! proposal (or, for a host whose record is already live, an anchor). The host checks that answer, signs its possession proof and sends it back.
+//! the person's devices, or, for now, the web app signing with the admin key it holds from
+//! setup, D533) checks those against the secret in the link, which the server never sees, and
+//! answers with a signed proposal. The host checks that answer, signs its possession proof and
+//! sends it back.
 //! The server's jobs here are small and none of them is trusted:
 //!
 //! 1. **Store** the three start fields unchanged ([`LinkFields`]) and hand them back unchanged
@@ -15,19 +16,39 @@
 //!    [`Auth::link_wait`]) and serve the checkpoint at the answer's pin
 //!    ([`Auth::link_checkpoint`]).
 //! 3. **Order**: attach the host's `subject_sig` to the proposal and hand the change to the
-//!    keeper ([`Auth::link_subject`]). The keeper orders it only on the proposal's parent.
+//!    keeper ([`Auth::link_subject`]), once per answer however many times the host sends its
+//!    proof. The keeper orders it only on the proposal's parent, and only when it carries this
+//!    request's offer exactly (the server relays what the approver chose, so it checks that much
+//!    itself).
 //!    When the head has moved the proposal is stale: the approver verifies the newer head itself
 //!    and signs again, at most [`MAX_RESIGNS`] times per request.
-//! 4. **Approve** the request row once the keeper committed the change (or the approver sent an
-//!    anchor), so the host's existing redeem collects its certificate. A passkey tap alone no
-//!    longer approves a host: the legacy path is closed for hosts (§7 "Downgrade is closed").
+//! 4. **Approve** the request row once the keeper committed the change, so the host's existing
+//!    redeem collects its certificate. A passkey tap alone no longer approves a host: the legacy
+//!    path is closed for hosts (§7 "Downgrade is closed").
+//!
+//! **No anchor-only answer is relayed in L1.** An anchor (§7 "A record only a person can recover
+//! from") approves a request with no change ordered and nothing the host signs, so nothing ties
+//! it to the host that owns the live record: anyone who copied that record's offer could start a
+//! request, have it anchored and redeem a certificate for that host with an enrollment key of
+//! their own (#801). Until the host proves possession for the anchor too, the server ends such a
+//! request as refused ([`ANCHOR_REFUSED`]): nothing is approved, relayed or served, and the
+//! approver's place is freed. The device joins again as a new one through `up --start-over`
+//! ([`anchor_refused_text`]). The refusal is final: it is kept on the request row too
+//! (`link_refused`), written under the relay lock a tap admits a new relay under, so a tap after
+//! the relay is gone reads it again ([`Auth::link_bind`]). Every later step reads the row as
+//! well: no answer is relayed, no wait is served and no approval is made for a refused row,
+//! whatever a relay says.
 //!
 //! Relay state lives in memory only ([`LinkRelays`]): one entry per request a person has tapped
 //! to approve, at most [`MAX_LINK_RELAYS`] of them and at most [`MAX_RELAYS_PER_APPROVER`] for
 //! one person. An entry lives as long as its request, plus [`COMMITTED_GRACE`] once a change
 //! committed. When the host redeems, the entry keeps only its outcome, until the approver reads
-//! it or the grace ends, whichever comes first, and gives up its place to any new tap. An
-//! answer's bytes are let go once the request is decided. A restart forgets it all; the
+//! it or the grace ends, whichever comes first, and gives up its place to any new tap. A request
+//! that is over for its approver without a redeem (a refused anchor, or a change for a host the
+//! server already has a row for, which can never redeem, §9) is released: it holds no place of
+//! its approver's again, and gives up its place in a full table. An entry whose proof is with
+//! the keeper outlives its request by at most [`FINALIZE_GRACE`], so the outcome is recorded.
+//! An answer's bytes are let go once the request is decided. A restart forgets it all; the
 //! approver then sees the request as not yet approved and the person taps again. Nothing
 //! here adds lasting state: the start fields go with the approval row (at most 10 minutes), and
 //! the cached checkpoints are a handful of entries keyed by pin ([`CHECKPOINT_CACHE`]).
@@ -38,7 +59,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use infraternal_roster::{
-    CompositeKey, InstallMode, Pin,
+    CompositeKey, InstallMode, Operation, Pin,
     codec::Reader,
     join_link::{HostOffer, Proposal},
     object::{Header, ObjectType, RawSignature},
@@ -75,11 +96,107 @@ const COMMITTED_GRACE: i64 = 600;
 /// as too many requests until one ends.
 const MAX_LINK_RELAYS: usize = 64;
 
+/// How long past its request's end a relay whose proof is with the keeper is kept, so the
+/// keeper's outcome is still recorded (and a commit gets its grace) when the request ends
+/// during ordering. One keeper write takes well under a second; past this the relay goes.
+const FINALIZE_GRACE: i64 = 60;
+
+/// The reason an approver reads for an anchor-only answer, which the server refuses in L1
+/// (module docs).
+const ANCHOR_REFUSED: &str = "anchor_refused";
+
+/// What the approver shows for [`ANCHOR_REFUSED`], with the server's own address in the
+/// command: the way out that needs no anchor. The approver can't tell a device whose join was
+/// interrupted from one that is installed and enrolled, and no one command works on both, so
+/// the sentence names the one that leads to a working path on each. On an interrupted device
+/// `up <address> --start-over` retires the pending join and makes a new installation ID and new
+/// keys, so the device joins as a new one. On an installed device `up` refuses `--start-over`
+/// and prints, with the address, its own next step: uninstall, then `up` again, which makes
+/// the new ID and keys. Either way the old record, whose key is gone, is harmless (its cleanup
+/// is #1008). The web page shows this exact sentence.
+///
+/// The address stands in a command a person pastes into a root shell, so it goes in only as
+/// [`command_address`] gives it: a name bare, a bracketed IPv6 address in single quotes. Any
+/// other origin gets [`ANCHOR_REFUSED_NO_ADDRESS`], which names no command at all (#801).
+/// The web page follows the same rule, so the two sentences stay byte for byte the
+/// same.
+fn anchor_refused_text(origin: &str) -> String {
+    command_address(origin).map_or_else(
+        || ANCHOR_REFUSED_NO_ADDRESS.to_owned(),
+        |address| {
+            format!(
+                "This device is already in your roster, and it can't be trusted again from here. To join it again as a new device, run sudo infraternal up {address} --start-over on it."
+            )
+        },
+    )
+}
+
+/// [`anchor_refused_text`] for an origin [`command_address`] won't put in a command: the same
+/// way out, in words, with no address to copy.
+const ANCHOR_REFUSED_NO_ADDRESS: &str = "This device is already in your roster, and it can't be trusted again from here. To join it again as a new device, run infraternal up with this server's address and --start-over on it.";
+
+/// The server address `origin` as it may stand in a command a person copies into a root shell,
+/// or `None` when it may not. It must be `https://`, then a host, then an optional port of one
+/// to five digits, and nothing else. The host is either DNS labels (lowercase letters, digits
+/// and inner hyphens, 1 to 63 characters each, at most 253 in all) or a bracketed IPv6 literal
+/// (hex digits, colons and dots). So no shell syntax can pass: no `;`, `$`, backquote, `|`,
+/// `&`, `<`, `>`, quote, space or newline.
+///
+/// A bracketed address comes back in single quotes: shell pathname expansion reads the brackets
+/// as a pattern, and the command would fail or run with another word. The check allows no quote
+/// inside, so the quotes can't be broken out of. A name comes back unchanged, so the usual
+/// sentence names the server's origin byte for byte. The web page's `commandAddress` is the same
+/// rule; change both together.
+fn command_address(origin: &str) -> Option<String> {
+    let rest = origin.strip_prefix("https://")?;
+    let (bracketed, port) = if let Some(inside) = rest.strip_prefix('[') {
+        let (literal, port) = inside.split_once(']')?;
+        let literal_ok = !literal.is_empty()
+            && literal
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f' | b':' | b'.'));
+        if !literal_ok {
+            return None;
+        }
+        (true, port)
+    } else {
+        let end = rest.find(':').unwrap_or(rest.len());
+        let (host, port) = rest.split_at(end);
+        if host.is_empty() || host.len() > 253 || !host.split('.').all(dns_label) {
+            return None;
+        }
+        (false, port)
+    };
+    let port_ok = port.is_empty()
+        || port.strip_prefix(':').is_some_and(|digits| {
+            (1..=5).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
+        });
+    if !port_ok {
+        return None;
+    }
+    Some(if bracketed {
+        format!("'{origin}'")
+    } else {
+        origin.to_owned()
+    })
+}
+
+/// Whether `label` is one DNS label as [`command_address`] takes it: 1 to 63 lowercase letters,
+/// digits and hyphens, starting and ending with a letter or digit.
+fn dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    let edge = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    (1..=63).contains(&bytes.len())
+        && bytes.first().is_some_and(edge)
+        && bytes.last().is_some_and(edge)
+        && bytes.iter().all(|byte| edge(byte) || *byte == b'-')
+}
+
 /// Most relays one person holds at once, so one account tapping Approve on many requests (and
 /// never answering) cannot fill [`MAX_LINK_RELAYS`] and lock everyone else out for the
-/// requests' 10 minutes. Eight lets a person set up several devices together; a redeemed relay
-/// does not count against it, since it gives up its place to a new tap.
-const MAX_RELAYS_PER_APPROVER: usize = 8;
+/// requests' 10 minutes. Eight lets a person set up several devices together; a redeemed or
+/// released relay does not count against it, since its request is over.
+pub(super) const MAX_RELAYS_PER_APPROVER: usize = 8;
 
 /// Whether `fields`' offer parses (§5) and names the same host as the machine facts the
 /// server keeps: installation ID equal to the host ID, the same name, and the same mode and
@@ -101,7 +218,7 @@ pub(super) fn offer_matches(fields: &LinkFields, request: &JoinMachineRequest) -
 }
 
 /// The host's offer as the server stored it, with its full identity key put back, for the
-/// anchor-only check (§7, recovery step 2). `None` when the stored key is not the one the
+/// keeper's check that a proposal carries exactly this offer. `None` when the stored key is not the one the
 /// offer's hash names: no approver can open such an offer (§7 step 2.3), so it is never
 /// approved.
 fn stored_offer(offer: &[u8], identity_key: &[u8]) -> Option<HostOffer> {
@@ -126,7 +243,8 @@ enum Answer {
         pin: Vec<u8>,
         genesis_digest: Vec<u8>,
     },
-    /// The anchor alone, for a host whose record is already live (§7, recovery step 2).
+    /// The anchor alone, for a host whose record is already live (§7, recovery step 2). It is
+    /// decoded only to be refused (module docs): no relay ever holds one in L1.
     Anchor {
         tag_anchor: Vec<u8>,
         pin: Vec<u8>,
@@ -150,16 +268,18 @@ enum Stage {
     Approved,
     /// A proposal waits for the host's possession proof.
     WaitingHost,
+    /// The host's proof for the answer numbered here reached the server and its change is
+    /// with the keeper. Reserved before the keeper is asked, so a second proof for the same
+    /// answer never orders it again: it waits for this one's outcome
+    /// ([`Auth::link_subject`]). The approver reads `waiting_host` meanwhile.
+    Ordering(u32),
     /// The roster moved before the keeper could order the proposal. The approver verifies the new
     /// head and signs again.
     Stale,
     /// The keeper committed the change; the host collects it.
     Committed(Vec<u8>),
-    /// The approver sent an anchor; nothing is ordered.
-    Anchored,
-    /// The host redeemed its certificate after the stage named here (`"committed"` or
-    /// `"anchored"`). Only the outcome is kept, for the approver's next status read; the
-    /// change itself is let go.
+    /// The host redeemed its certificate after the stage named here (`"committed"`). Only the
+    /// outcome is kept, for the approver's next status read; the change itself is let go.
     Redeemed(&'static str),
     /// The request ended without a change. The code is what the approver shows.
     Ended(&'static str),
@@ -170,10 +290,9 @@ impl Stage {
     fn word(&self) -> &'static str {
         match *self {
             Self::Approved => "approved",
-            Self::WaitingHost => "waiting_host",
+            Self::WaitingHost | Self::Ordering(_) => "waiting_host",
             Self::Stale => "stale",
             Self::Committed(_) => "committed",
-            Self::Anchored => "anchored",
             Self::Redeemed(word) => word,
             Self::Ended(_) => "ended",
         }
@@ -192,8 +311,8 @@ pub(super) struct Relay {
     via: &'static str,
     /// The request's poll-token hash: the host's wake key.
     poll_hash: String,
-    /// The host's offer with its full identity key, as the server stored them. An anchor-only
-    /// answer is checked against it at the keeper's head (§7, recovery step 2).
+    /// The host's offer with its full identity key, as the server stored them. The keeper
+    /// orders a proposal only when it carries exactly this offer.
     offer: Arc<HostOffer>,
     /// When the relay may be dropped.
     expires: i64,
@@ -202,6 +321,35 @@ pub(super) struct Relay {
     /// The newest answer and its number; numbers start at 1.
     answer: Option<(u32, Answer)>,
     stage: Stage,
+    /// Set once the request is over for its approver without a redeem (a refused anchor, or a
+    /// committed change for a host the server already has a row for), and never cleared: a later
+    /// end of the same relay (its checkpoint evicted, say) must not count it against the
+    /// approver's cap again (#801).
+    released: bool,
+    /// Set with the commit when the change was the §9 re-join: an `AddMachine` for a host the
+    /// server already has a row for. The approver's page shows a device coming back only then.
+    /// Kept apart from [`Self::released`], which is only about the approver's places: any
+    /// commit for a host with a row frees its place, a key replacement too, but a key
+    /// replacement is no re-join.
+    rejoined: bool,
+    /// What the keeper made of each answer, by number, once a proof for it was ordered. Every
+    /// decided answer keeps its own, not only the latest, so a retried proof for any older
+    /// answer still reads what became of it (`stale`), never another answer's outcome
+    /// ([`reply_for`]). Each answer is ordered at most once and a request has at most
+    /// [`max_answers`] of them, so this holds at most that many entries.
+    outcomes: Vec<(u32, LinkSubjectReply)>,
+}
+
+impl Relay {
+    /// Whether the relay is still up at `now`: until its request ends, and a relay whose proof
+    /// is with the keeper ([`Stage::Ordering`]) up to [`FINALIZE_GRACE`] longer, so the keeper's
+    /// outcome is recorded and the host can still read it. The table keeps ([`LinkRelays::prune`])
+    /// and the host's poll token finds ([`Auth::link_request`]) exactly these relays.
+    fn live(&self, now: i64) -> bool {
+        self.expires > now
+            || (matches!(self.stage, Stage::Ordering(_))
+                && self.expires.saturating_add(FINALIZE_GRACE) > now)
+    }
 }
 
 /// Every live relay, keyed by the request's code hash.
@@ -209,28 +357,45 @@ pub(super) struct Relay {
 pub(super) struct LinkRelays(HashMap<String, Relay>);
 
 impl LinkRelays {
-    /// Drop relays whose request is over.
+    /// Drop relays whose request is over. A relay whose proof is with the keeper
+    /// ([`Stage::Ordering`]) stays up to [`FINALIZE_GRACE`] longer, so the keeper's outcome is
+    /// recorded: a commit gets its grace and the host collects it.
     fn prune(&mut self, now: i64) {
-        self.0.retain(|_, relay| relay.expires > now);
+        self.0.retain(|_, relay| relay.live(now));
     }
 
     /// Hold `relay` for the request `code_hash`, unless its approver already holds
     /// [`MAX_RELAYS_PER_APPROVER`] relays or the table holds [`MAX_LINK_RELAYS`]
     /// ([`Error::Throttled`] either way). Redeemed relays only wait for their approver's read,
-    /// so they are dropped first to make room and never refuse a tap. The caller prunes first,
-    /// so only live relays count.
+    /// so they are dropped first to make room and never refuse a tap. A released relay is over
+    /// for its approver too, so it counts against no approver's cap, whatever it became since,
+    /// and in a full table it gives up its place next, an ended one before one whose host may
+    /// still collect its commit: otherwise one person's released relays could fill the table and
+    /// lock everyone else out (#801). The caller prunes first, so only live relays count.
     fn admit(&mut self, code_hash: &str, relay: Relay) -> Result<()> {
         let unredeemed = |held: &Relay| !matches!(held.stage, Stage::Redeemed(_));
+        let open = |held: &Relay| !held.released && unredeemed(held);
         let mine = self
             .0
             .values()
-            .filter(|held| unredeemed(held) && held.approver == relay.approver)
+            .filter(|held| open(held) && held.approver == relay.approver)
             .count();
         if mine >= MAX_RELAYS_PER_APPROVER {
             return Err(Error::Throttled);
         }
         if self.0.len() >= MAX_LINK_RELAYS {
             self.0.retain(|_, held| unredeemed(held));
+        }
+        if self.0.len() >= MAX_LINK_RELAYS {
+            let evicted = self
+                .0
+                .iter()
+                .filter(|(_, held)| held.released)
+                .min_by_key(|(_, held)| matches!(held.stage, Stage::Committed(_)))
+                .map(|(code, _)| code.clone());
+            if let Some(code) = evicted {
+                self.0.remove(&code);
+            }
         }
         if self.0.len() >= MAX_LINK_RELAYS {
             return Err(Error::Throttled);
@@ -255,7 +420,6 @@ impl LinkRelays {
             }
             let word = match relay.stage {
                 Stage::Committed(_) => "committed",
-                Stage::Anchored => "anchored",
                 Stage::Redeemed(word) => word,
                 _ => return false,
             };
@@ -328,20 +492,146 @@ fn may_answer(relay: &Relay, user: &str, session_hash: &str) -> Result<()> {
     Ok(())
 }
 
+/// How long a second proof for an answer already with the keeper waits for that outcome.
+/// Ordering is one keeper write, well under a second; past this the proof is told to keep
+/// waiting on `link-wait` instead.
+const ORDERING_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What a host's proof reads about an answer that is not (or no longer) waiting for it: a
+/// committed change says committed, a stale answer stale, and anything else refused.
+fn subject_reply(stage: &Stage) -> LinkSubjectReply {
+    match stage {
+        Stage::Committed(_) | Stage::Redeemed("committed") => LinkSubjectReply::Committed,
+        Stage::Stale => LinkSubjectReply::Stale,
+        _ => LinkSubjectReply::Refused,
+    }
+}
+
+/// What a host's proof for the answer numbered `seq` reads once that answer is no longer
+/// waiting for it: the outcome recorded for that answer (each answer keeps its own after
+/// re-signs), else, for the relay's current answer, what its stage says. Every answer that was
+/// decided has its outcome recorded, by the keeper or by its checkpoint going stale. So a
+/// number with none that isn't the current answer was never sent, or its outcome has gone: it
+/// is refused, and never reads another answer's commit (#801). A commit is
+/// only ever read from its own record: a committed relay holds no current answer.
+fn reply_for(relay: &Relay, seq: u32) -> LinkSubjectReply {
+    if let Some((_, reply)) = relay.outcomes.iter().find(|(ordered, _)| *ordered == seq) {
+        return *reply;
+    }
+    if relay
+        .answer
+        .as_ref()
+        .is_some_and(|(current, _)| *current == seq)
+    {
+        subject_reply(&relay.stage)
+    } else {
+        LinkSubjectReply::Refused
+    }
+}
+
+/// Most answers one request has: the first plus [`MAX_RESIGNS`] re-signs. Bounds
+/// [`Relay::outcomes`].
+fn max_answers() -> usize {
+    usize::from(MAX_RESIGNS) + 1
+}
+
+/// Record the keeper's `reply` for the answer numbered `seq`. One answer is ordered once, so a
+/// number is never recorded twice; the oldest entry gives way past [`max_answers`], which only
+/// a broken caller could reach.
+fn record_outcome(relay: &mut Relay, seq: u32, reply: LinkSubjectReply) {
+    if relay.outcomes.len() >= max_answers() {
+        relay.outcomes.remove(0);
+    }
+    relay.outcomes.push((seq, reply));
+}
+
 /// The status the approver reads.
 fn status(relay: &Relay) -> Value {
     let mut value = json!({
         "state": relay.stage.word(),
         "resigns_left": (1 + MAX_RESIGNS).saturating_sub(relay.sent).min(MAX_RESIGNS),
     });
+    // A §9 re-join (an `AddMachine` for a host the server already has a row for) is a device
+    // coming back, which the approver's page shows as such ([`Auth::link_order_proof`]). A
+    // relay that ended later says `ended` and nothing more.
+    if relay.rejoined && matches!(relay.stage, Stage::Committed(_)) {
+        value["rejoined"] = json!(true);
+    }
     if let Stage::Ended(reason) = relay.stage {
         value["reason"] = json!(reason);
     }
     value
 }
 
+/// `value`, a status, with the way out for a refused anchor added as its `message`, naming the
+/// server at `origin` ([`anchor_refused_text`]). Every other status is left as it is.
+fn with_way_out(mut value: Value, origin: &str) -> Value {
+    if value["reason"] == ANCHOR_REFUSED {
+        value["message"] = json!(anchor_refused_text(origin));
+    }
+    value
+}
+
+/// Stop here once if a test set `slot`: say so, then wait until the test resumes. Lets a test
+/// land other work at exactly this point, with no timing assumption (#801).
+#[cfg(test)]
+async fn test_pause(slot: &tokio::sync::Mutex<Option<Arc<super::RecoveryPause>>>) {
+    let pause = slot.lock().await.take();
+    if let Some(pause) = pause {
+        pause.verified.notify_one();
+        pause.resume.notified().await;
+    }
+}
+
 #[allow(clippy::missing_errors_doc)]
 impl Auth {
+    /// Put the answer numbered `seq` of the request `code` on [`Stage::Ordering`], as a first
+    /// proof does before it asks the keeper, without asking it: a test can then send a second
+    /// proof while the first is still with the keeper, for as long as it needs.
+    #[cfg(test)]
+    pub(super) async fn link_hold_ordering_for_test(&self, code: &str, seq: u32) {
+        let mut relays = self.link_relays.lock().await;
+        relays.0.get_mut(&hash(code)).unwrap().stage = Stage::Ordering(seq);
+    }
+
+    /// Order the held answer numbered `seq` of the request `code` with the host's proof
+    /// `subject_sig`, as the first proof's own task does once the keeper answers, and record its
+    /// outcome as of `now`, the time that proof arrived. With
+    /// [`Self::link_hold_ordering_for_test`], a test decides when the keeper's answer comes.
+    #[cfg(test)]
+    pub(super) async fn link_finish_ordering_for_test(
+        &self,
+        code: &str,
+        seq: u32,
+        subject_sig: &str,
+        now: i64,
+    ) -> Result<LinkSubjectReply> {
+        let code_hash = hash(code);
+        let (poll_hash, proposal, offer) = {
+            let relays = self.link_relays.lock().await;
+            let relay = relays.0.get(&code_hash).ok_or(Error::Denied)?;
+            let Some((_, Answer::Proposal { proposal, .. })) = &relay.answer else {
+                return Err(Error::Invalid);
+            };
+            let proposal = Proposal::from_bytes(proposal).map_err(|_| Error::Invalid)?;
+            (relay.poll_hash.clone(), proposal, Arc::clone(&relay.offer))
+        };
+        let signature = decode_sized(subject_sig, SIGNATURE_BYTES, SIGNATURE_BYTES)?;
+        let mut boxed = Box::new([0; SIGNATURE_BYTES]);
+        boxed.copy_from_slice(&signature);
+        let adds = matches!(proposal.operation(), Operation::AddMachine(_));
+        let order = OrderedProof {
+            code_hash,
+            poll_hash,
+            seq,
+            proposal,
+            signature: RawSignature(boxed),
+            offer,
+            adds,
+        };
+        self.link_order_proof(order, now).await
+    }
+
     /// Bind a tapped person to a host join request instead of approving it (§7 "Downgrade is
     /// closed"). The passkey ceremony was verified for this session and this request; the
     /// person may now send answers for it. Refuses a request without join-link fields.
@@ -357,9 +647,9 @@ impl Auth {
         let mut tx = self.pool.begin().await?;
         super::require_live_session_tx(&mut tx, &hash(session_token), user, now).await?;
         let row = sqlx::query(
-            "SELECT token_hash,request_json,expires,link_offer,link_identity_key FROM approvals \
-             WHERE code_hash=? AND expires>? AND user_id IS NULL AND kind='join_machine' \
-             AND inspect_attempts>0",
+            "SELECT token_hash,request_json,expires,link_offer,link_identity_key \
+             FROM approvals WHERE code_hash=? AND expires>? AND user_id IS NULL \
+             AND kind='join_machine' AND inspect_attempts>0",
         )
         .bind(code_hash)
         .bind(now)
@@ -390,6 +680,8 @@ impl Auth {
             return Err(Error::Denied);
         }
         tx.commit().await?;
+        #[cfg(test)]
+        test_pause(&self.link_bind_pause).await;
         let mut relays = self.link_relays.lock().await;
         relays.prune(now);
         // Another person cannot take over a request someone is already approving. The same
@@ -411,6 +703,13 @@ impl Auth {
                 Err(Error::Denied)
             };
         }
+        // A request the server refused for good ([`Self::link_refuse`]) stays refused when its
+        // relay is gone: the new relay starts ended, so the tapping person reads the same
+        // refusal and nothing is relayed or served (#801). Read here, under the relay lock the
+        // refusal is written under, never from the row read above: a refusal that lands
+        // between that read and this lock, and whose relay a full table then evicts, would
+        // otherwise be revived as an approvable relay.
+        let refused = self.link_row_refused(code_hash).await?;
         relays.admit(
             code_hash,
             Relay {
@@ -423,9 +722,75 @@ impl Auth {
                 expires: row.get("expires"),
                 sent: 0,
                 answer: None,
-                stage: Stage::Approved,
+                stage: if refused {
+                    Stage::Ended(ANCHOR_REFUSED)
+                } else {
+                    Stage::Approved
+                },
+                // Over for its approver from the start, so it holds none of their places.
+                released: refused,
+                rejoined: false,
+                outcomes: Vec::new(),
             },
         )
+    }
+
+    /// Keep the anchor refusal of the request `code_hash` on its row, so it outlasts the
+    /// request's relay: the relay lives in memory, and a full table can evict it while the row
+    /// is still pending ([`Self::link_bind`] reads it back). Only a pending join row is marked;
+    /// the row's expiry removes the mark with it.
+    ///
+    /// The caller holds the relay lock: a tap admits a new relay under that lock after it
+    /// reads the mark, so it sees either the refusal or the relay this refusal ends.
+    async fn link_refuse(&self, code_hash: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE approvals SET link_refused=? WHERE code_hash=? AND user_id IS NULL \
+             AND kind='join_machine'",
+        )
+        .bind(ANCHOR_REFUSED)
+        .bind(code_hash)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Whether the row of the request `code_hash` keeps an anchor refusal
+    /// ([`Self::link_refuse`]). Read under the relay lock wherever a relay is admitted.
+    async fn link_row_refused(&self, code_hash: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM approvals WHERE code_hash=? AND link_refused=?)",
+        )
+        .bind(code_hash)
+        .bind(ANCHOR_REFUSED)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Put the relay of the request `code` back to [`Stage::Approved`], as a tap that missed
+    /// the refusal kept on the row would have admitted it, so a test can show that every later
+    /// step still reads the row's refusal.
+    #[cfg(test)]
+    pub(super) async fn link_revive_for_test(&self, code: &str) {
+        let mut relays = self.link_relays.lock().await;
+        let relay = relays.0.get_mut(&hash(code)).unwrap();
+        relay.stage = Stage::Approved;
+        relay.released = false;
+    }
+
+    /// Approve the request `code` as its relay's approver would once the roster committed the
+    /// change ([`Self::link_approve`]), so a test can show a refused row is never approved.
+    #[cfg(test)]
+    pub(super) async fn link_approve_for_test(&self, code: &str, now: i64) -> Result<()> {
+        let code_hash = hash(code);
+        let grant = LinkGrant::of(self.link_relays.lock().await.0.get(&code_hash).unwrap());
+        self.link_approve(&code_hash, &grant, now).await
+    }
+
+    /// Drop the relay of the request `code`, as a full table's eviction does, so a test can
+    /// show what outlasts it.
+    #[cfg(test)]
+    pub(super) async fn link_evict_for_test(&self, code: &str) {
+        self.link_relays.lock().await.0.remove(&hash(code));
     }
 
     /// Mark the relay of the join request whose poll token is `token` redeemed, once its host
@@ -436,13 +801,14 @@ impl Auth {
         self.link_relays.lock().await.redeem(&hash(token), now);
     }
 
-    /// Whether the request `code_hash` is still pending: live and not yet approved. A relay can
-    /// outlive its request row (the row is pruned or removed while the relay waits), and no
-    /// answer is relayed for a request the host could no longer redeem.
+    /// Whether the request `code_hash` is still pending: live, not yet approved and not refused
+    /// for good ([`Self::link_refuse`]). A relay can outlive its request row (the row is pruned
+    /// or removed while the relay waits), and no answer is relayed for a request the host could
+    /// no longer redeem, or that was refused whatever its relay says.
     async fn link_request_pending(&self, code_hash: &str, now: i64) -> Result<bool> {
         Ok(sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM approvals WHERE code_hash=? AND expires>? \
-             AND user_id IS NULL AND kind='join_machine')",
+             AND user_id IS NULL AND kind='join_machine' AND link_refused IS NULL)",
         )
         .bind(code_hash)
         .bind(now)
@@ -450,17 +816,16 @@ impl Auth {
         .await?)
     }
 
-    /// Take the approver's proposal or anchor and pass it to the waiting host (§7 step 3.4).
+    /// Take the approver's proposal and pass it to the waiting host (§7 step 3.4).
     ///
     /// The server checks only what it needs to relay safely: the sizes, that a proposal
-    /// carries `tag_approver` and an anchor `tag_anchor` (never both), that the proposal's
-    /// header builds on the pin, and that the pin is the keeper's head now. A pin that is not
-    /// the head makes the answer stale at once, and counts towards the re-sign limit. The host
-    /// checks every tag and signature itself.
+    /// carries `tag_approver` (an anchor's `tag_anchor` comes without one, never both), that the
+    /// proposal's header builds on the pin, and that the pin is the keeper's head now. A pin that
+    /// is not the head makes the answer stale at once, and counts towards the re-sign limit. The
+    /// host checks every tag and signature itself.
     ///
-    /// An anchor alone is approved here with no change ordered, so the server also checks the
-    /// claim it stands for: a live record equal to the host's offer on every offer field at
-    /// that head (§7, recovery step 2). Without one the answer is refused as invalid.
+    /// An anchor-only answer ends the request as refused ([`ANCHOR_REFUSED`], module docs):
+    /// nothing is approved or relayed, no keeper work is done, and the approver's place is freed.
     pub(super) async fn link_propose(
         &self,
         session_token: &str,
@@ -486,31 +851,52 @@ impl Auth {
         let keeper = self.join_keeper.get().ok_or(Error::RemoteUnavailable)?;
         // Who may answer, and when, is settled before any keeper work: a caller who did not
         // tap, or an answer for a request already decided, costs one map lookup, never the
-        // keeper's lock or a checkpoint encoding. An anchor alone is checked against the
-        // host's stored offer at the head, so its offer is taken here too.
-        let anchored = {
+        // keeper's lock or a checkpoint encoding.
+        {
             let mut relays = self.link_relays.lock().await;
             relays.prune(now);
-            let relay = relays.0.get(&code_hash).ok_or(Error::Denied)?;
+            let relay = relays.0.get_mut(&code_hash).ok_or(Error::Denied)?;
+            // A refused request answers every later answer from the person who tapped with
+            // the same refusal and way out, whether this relay refused it or a new tap found
+            // the refusal on the row ([`Self::link_bind`]).
+            if relay.stage == Stage::Ended(ANCHOR_REFUSED)
+                && relay.approver == session.user_id
+                && relay.session_hash == session_hash
+            {
+                return Ok(with_way_out(status(relay), &self.origin()));
+            }
             may_answer(relay, &session.user_id, &session_hash)?;
-            matches!(answer, Answer::Anchor { .. }).then(|| Arc::clone(&relay.offer))
-        };
+            if matches!(answer, Answer::Anchor { .. }) {
+                // Refused without possession (module docs): the request ends here, nothing is
+                // relayed or served, and the approver is done with it.
+                relay.answer = None;
+                relay.released = true;
+                relay.stage = Stage::Ended(ANCHOR_REFUSED);
+                let value = with_way_out(status(relay), &self.origin());
+                let poll_hash = relay.poll_hash.clone();
+                // Kept on the row before the lock goes: the relay is released now, so a full
+                // table may evict it as soon as the lock is free ([`Self::link_bind`]).
+                let kept = self.link_refuse(&code_hash).await;
+                drop(relays);
+                #[cfg(test)]
+                test_pause(&self.link_refuse_pause).await;
+                self.join_approval_changes.publish(&poll_hash, None);
+                self.join_approval_changes
+                    .publish(&approver_key(&code_hash), None);
+                return kept.map(|()| value);
+            }
+        }
         if !self.link_request_pending(&code_hash, now).await? {
             return Err(Error::Denied);
         }
         // Cache the checkpoint now, while the pin is the head, so the host can fetch it even
         // if the head moves before it asks.
-        let check = keeper.checkpoint_at(&pin, anchored).await?;
+        let check = keeper.checkpoint_at(&pin, None).await?;
         let mut relays = self.link_relays.lock().await;
         relays.prune(now);
         let relay = relays.0.get_mut(&code_hash).ok_or(Error::Denied)?;
         // Checked again: another answer may have moved the relay on while the keeper worked.
         may_answer(relay, &session.user_id, &session_hash)?;
-        // An anchor for a host with no live record equal to its offer is no answer at all:
-        // nothing is relayed, approved or counted (§7, recovery step 2).
-        if check == PinCheck::NotLive {
-            return Err(Error::Invalid);
-        }
         relay.sent += 1;
         if check == PinCheck::Moved {
             relay.stage = if relay.sent > MAX_RESIGNS {
@@ -525,34 +911,11 @@ impl Auth {
             return Ok(value);
         }
         let seq = relay.answer.as_ref().map_or(1, |(seq, _)| seq + 1);
-        let anchored = matches!(answer, Answer::Anchor { .. });
         relay.answer = Some((seq, answer));
-        relay.stage = if anchored {
-            Stage::Anchored
-        } else {
-            Stage::WaitingHost
-        };
+        relay.stage = Stage::WaitingHost;
         let value = status(relay);
         let poll_hash = relay.poll_hash.clone();
-        let grant = anchored.then(|| LinkGrant::of(relay));
         drop(relays);
-        if let Some(grant) = grant {
-            // Anchor only: the host's record is already live, so nothing is ordered. The
-            // request is approved now so the host can collect its certificate; the host still
-            // pins only after it checked `tag_anchor` and found its own record live (§7).
-            if let Err(error) = self.link_approve(&code_hash, &grant, now).await {
-                // The request went away meanwhile: the host must not see an anchor it can
-                // never redeem.
-                if let Some(relay) = self.link_relays.lock().await.0.get_mut(&code_hash) {
-                    relay.answer = None;
-                    relay.stage = Stage::Ended("expired");
-                }
-                self.join_approval_changes.publish(&poll_hash, None);
-                self.join_approval_changes
-                    .publish(&approver_key(&code_hash), None);
-                return Err(error);
-            }
-        }
         self.join_approval_changes.publish(&poll_hash, None);
         self.join_approval_changes
             .publish(&approver_key(&code_hash), None);
@@ -582,7 +945,7 @@ impl Auth {
         };
         if matches!(
             first["state"].as_str(),
-            Some("committed" | "anchored" | "ended" | "stale")
+            Some("committed" | "ended" | "stale")
         ) {
             return Ok(first);
         }
@@ -608,9 +971,12 @@ impl Auth {
         session_hash: &str,
         now: i64,
     ) -> Result<Value> {
-        let mut relays = self.link_relays.lock().await;
-        relays.prune(now);
-        relays.read_status(code_hash, user, session_hash)
+        let value = {
+            let mut relays = self.link_relays.lock().await;
+            relays.prune(now);
+            relays.read_status(code_hash, user, session_hash)?
+        };
+        Ok(with_way_out(value, &self.origin()))
     }
 
     /// The host's wait for the approver's answer, and after it signed, for the committed
@@ -643,10 +1009,16 @@ impl Auth {
 
     /// One read of what a waiting host should see now.
     async fn link_wait_read(&self, poll_hash: &str, after: u32, now: i64) -> Result<LinkWait> {
-        let code_hash = self.link_request(poll_hash, now).await?;
+        let (code_hash, refused) = self.link_request_and_refusal(poll_hash, now).await?;
+        // The refusal kept on the row ends the wait whatever the relay says: the relay that
+        // refused an anchor may have been evicted, and no relay that outlived it is served.
+        // The host stops as soon as the refusal is recorded instead of waiting out the request.
+        if refused {
+            return Ok(LinkWait::Ended);
+        }
         let mut relays = self.link_relays.lock().await;
         relays.prune(now);
-        // No relay yet: nobody has tapped Approve.
+        // No relay: nobody has tapped Approve yet.
         let Some(relay) = relays.0.get(&code_hash) else {
             return Ok(LinkWait::Pending);
         };
@@ -669,6 +1041,8 @@ impl Auth {
                     pin: B64.encode(pin),
                     genesis_digest: B64.encode(genesis_digest),
                 },
+                // Never held in L1 ([`Auth::link_propose`] refuses it); served as the wire says
+                // should one ever be.
                 Answer::Anchor {
                     tag_anchor,
                     pin,
@@ -686,26 +1060,37 @@ impl Auth {
 
     /// The code hash of the join-link request this poll token belongs to. A request that is
     /// pending, or approved and still live, answers; an untagged or unknown one is refused.
-    /// An expired request whose committed relay is still in its grace answers too: its code
-    /// hash comes from the relay.
+    /// An expired request whose relay is still up answers too, its code hash from the relay: a
+    /// committed one in its grace, and one whose proof is still with the keeper, up to
+    /// [`FINALIZE_GRACE`] past the end ([`Relay::live`]). So a host whose request ends while the
+    /// keeper orders its change keeps waiting and collects the commit, never a refusal (#801).
     async fn link_request(&self, poll_hash: &str, now: i64) -> Result<String> {
-        let code_hash: Option<String> = sqlx::query_scalar(
-            "SELECT code_hash FROM approvals WHERE token_hash=? AND expires>? \
+        self.link_request_and_refusal(poll_hash, now)
+            .await
+            .map(|(code_hash, _)| code_hash)
+    }
+
+    /// [`Self::link_request`], read in the same query with whether the request's row keeps an
+    /// anchor refusal ([`Self::link_refuse`]). A request found only through its relay reads as
+    /// not refused here: its relay says how it stands.
+    async fn link_request_and_refusal(&self, poll_hash: &str, now: i64) -> Result<(String, bool)> {
+        let row: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT code_hash,link_refused FROM approvals WHERE token_hash=? AND expires>? \
              AND kind='join_machine' AND link_offer IS NOT NULL",
         )
         .bind(poll_hash)
         .bind(now)
         .fetch_optional(&self.pool)
         .await?;
-        if let Some(code_hash) = code_hash {
-            return Ok(code_hash);
+        if let Some((code_hash, refused)) = row {
+            return Ok((code_hash, refused.as_deref() == Some(ANCHOR_REFUSED)));
         }
         let relays = self.link_relays.lock().await;
         relays
             .0
             .iter()
-            .find(|(_, relay)| relay.poll_hash == poll_hash && relay.expires > now)
-            .map(|(code_hash, _)| code_hash.clone())
+            .find(|(_, relay)| relay.poll_hash == poll_hash && relay.live(now))
+            .map(|(code_hash, _)| (code_hash.clone(), false))
             .ok_or(Error::Denied)
     }
 
@@ -715,7 +1100,7 @@ impl Auth {
     /// The server keeps the checkpoints of the last [`CHECKPOINT_CACHE`] heads it gave answers
     /// on. When the one asked for is gone, the roster has moved past it several times, so the
     /// answer could never be ordered: the answer goes stale (or the request ends, past the
-    /// re-sign limit, or for an anchor, which can't be sent again once approved) and the host
+    /// re-sign limit) and the host
     /// gets [`Error::LinkStale`], which tells it to keep waiting rather than stop.
     pub(crate) async fn link_checkpoint(
         &self,
@@ -746,16 +1131,22 @@ impl Auth {
         let mut relays = self.link_relays.lock().await;
         let relay = relays.0.get_mut(&code_hash).ok_or(Error::Denied)?;
         // Only the answer that is still current goes stale; one replaced meanwhile is left as
-        // it is, and the host reads the newer one from `link-wait`.
-        if is_current(relay) {
-            match relay.stage {
-                Stage::WaitingHost if relay.sent <= MAX_RESIGNS => relay.stage = Stage::Stale,
-                Stage::WaitingHost | Stage::Anchored => {
-                    relay.answer = None;
-                    relay.stage = Stage::Ended("roster_kept_changing");
-                }
-                _ => {}
-            }
+        // it is, and the host reads the newer one from `link-wait`. The answer's outcome is
+        // recorded as the keeper's would be, so a proof for it that comes after a re-sign
+        // committed reads `stale`, never that commit ([`reply_for`]).
+        if is_current(relay)
+            && let (Stage::WaitingHost, Some((seq, _))) = (&relay.stage, &relay.answer)
+        {
+            let seq = *seq;
+            let reply = if relay.sent <= MAX_RESIGNS {
+                relay.stage = Stage::Stale;
+                LinkSubjectReply::Stale
+            } else {
+                relay.answer = None;
+                relay.stage = Stage::Ended("roster_kept_changing");
+                LinkSubjectReply::Refused
+            };
+            record_outcome(relay, seq, reply);
         }
         let poll_hash = relay.poll_hash.clone();
         drop(relays);
@@ -766,8 +1157,18 @@ impl Auth {
     }
 
     /// Attach the host's possession proof to the proposal it answers and hand the change to
-    /// the keeper (§7 step 5). The keeper orders it only on the proposal's parent; a moved
-    /// head makes it stale, and the approver may sign again until the limit.
+    /// the keeper (§7 step 5). The keeper orders it only on the proposal's parent and only for
+    /// this request's offer ([`JoinKeys::order_link_change`]); a moved head makes it stale, and
+    /// the approver may sign again until the limit.
+    ///
+    /// One answer is ordered once. The first proof for it reserves it ([`Stage::Ordering`])
+    /// before the keeper is asked; a second proof for the same answer, sent while the first is
+    /// with the keeper, waits for that outcome and answers with it, so a committed change is
+    /// never reported stale or refused because of a retry (#801). The keeper's outcome is kept
+    /// by answer number ([`Relay::outcomes`]), so a retry that comes after the approver re-signed
+    /// still reads what became of its own answer.
+    ///
+    /// [`JoinKeys::order_link_change`]: super::join_keys::JoinKeys::order_link_change
     pub(crate) async fn link_subject(
         &self,
         token: &str,
@@ -779,40 +1180,90 @@ impl Auth {
         let mut boxed = Box::new([0; SIGNATURE_BYTES]);
         boxed.copy_from_slice(&signature);
         let signature = RawSignature(boxed);
-        let code_hash = self.link_request(&hash(token), now).await?;
-        let keeper = self.join_keeper.get().ok_or(Error::RemoteUnavailable)?;
-        // Take the proposal out under the lock, order it without holding the lock, and record
-        // the outcome only if the relay still holds that same answer.
-        let proposal = {
-            let relays = self.link_relays.lock().await;
-            let relay = relays.0.get(&code_hash).ok_or(Error::Denied)?;
-            match (&relay.stage, &relay.answer) {
+        let poll_hash = hash(token);
+        // Subscribed before the first read, so an outcome recorded right after it still wakes
+        // a proof that waits for it.
+        let mut changes = self.join_approval_changes.subscribe(&poll_hash);
+        let code_hash = self.link_request(&poll_hash, now).await?;
+        // Without a keeper nothing can be ordered, so nothing is reserved.
+        self.join_keeper.get().ok_or(Error::RemoteUnavailable)?;
+        // Take the proposal out and reserve it under the lock, order it without holding the
+        // lock, and record the outcome only if the relay still holds that reservation.
+        let (proposal, offer, adds) = {
+            let mut relays = self.link_relays.lock().await;
+            let relay = relays.0.get_mut(&code_hash).ok_or(Error::Denied)?;
+            let to_order = match (&relay.stage, &relay.answer) {
                 (Stage::WaitingHost, Some((current, Answer::Proposal { proposal, .. })))
                     if *current == seq =>
                 {
-                    proposal.clone()
+                    Some(Proposal::from_bytes(proposal).map_err(|_| Error::Invalid)?)
                 }
-                (Stage::Committed(_) | Stage::Redeemed("committed"), _) => {
-                    return Ok(LinkSubjectReply::Committed);
-                }
-                (Stage::Stale, _) => return Ok(LinkSubjectReply::Stale),
-                _ => return Ok(LinkSubjectReply::Refused),
-            }
+                (Stage::Ordering(current), _) if *current == seq => None,
+                _ => return Ok(reply_for(relay, seq)),
+            };
+            let Some(proposal) = to_order else {
+                drop(relays);
+                // Waiting holds one of the long-poll places every other wait shares; with none
+                // free the retry is told to keep waiting on `link-wait`, where the outcome comes.
+                let Ok(_waiting) = self.join_approval_waiters.try_acquire() else {
+                    return Ok(LinkSubjectReply::Stale);
+                };
+                return self
+                    .link_subject_outcome(&code_hash, seq, &mut changes)
+                    .await;
+            };
+            relay.stage = Stage::Ordering(seq);
+            // Read from the proposal before the keeper takes it: whether this change adds the
+            // host's record (§9 re-join when the server has its row) or replaces its key.
+            let adds = matches!(proposal.operation(), Operation::AddMachine(_));
+            (proposal, Arc::clone(&relay.offer), adds)
         };
-        let change = Proposal::from_bytes(&proposal)
-            .map_err(|_| Error::Invalid)?
-            .attach_possession(signature);
-        let outcome = keeper.order_link_change(change).await;
+        // Ordered and recorded in its own task: a caller that goes away (a closed connection
+        // drops this future) must never leave the answer reserved, or a change the keeper
+        // committed unrecorded.
+        let auth = self.clone();
+        let order = OrderedProof {
+            code_hash,
+            poll_hash,
+            seq,
+            proposal,
+            signature,
+            offer,
+            adds,
+        };
+        tokio::spawn(async move { auth.link_order_proof(order, now).await })
+            .await
+            .unwrap_or(Err(Error::RemoteUnavailable))
+    }
+
+    /// Order the reserved answer's change with the host's proof and record the outcome in the
+    /// relay, which still holds the reservation unless the request ended meanwhile.
+    async fn link_order_proof(&self, order: OrderedProof, now: i64) -> Result<LinkSubjectReply> {
+        let OrderedProof {
+            code_hash,
+            poll_hash,
+            seq,
+            proposal,
+            signature,
+            offer,
+            adds,
+        } = order;
+        let keeper = self.join_keeper.get().ok_or(Error::RemoteUnavailable)?;
+        let host = offer.installation_id.0;
+        let outcome = keeper.order_link_change(proposal, signature, offer).await;
+        // A host the server already has a row for can never redeem: the redeem issues a receipt
+        // only for a row its own approval made. The roster change stands on the host's own
+        // proof; the old enrollment is neither touched nor vouched for. So its request is over
+        // for the approver once it commits, whatever the change. Only an `AddMachine` for it is
+        // the §9 re-join (one that predates the roster, adding its record) the page shows as
+        // `rejoined`; a key replacement is not. A storage error reads as no row, which only
+        // keeps the approver's place until the grace and says nothing of a re-join.
+        let known = matches!(outcome, LinkOrder::Committed(_))
+            && self.host_row_exists(&host).await.unwrap_or(false);
         let mut relays = self.link_relays.lock().await;
         let relay = relays.0.get_mut(&code_hash).ok_or(Error::Denied)?;
-        if relay.stage != Stage::WaitingHost
-            || relay.answer.as_ref().map(|(current, _)| *current) != Some(seq)
-        {
-            return Ok(match relay.stage {
-                Stage::Committed(_) | Stage::Redeemed("committed") => LinkSubjectReply::Committed,
-                Stage::Stale => LinkSubjectReply::Stale,
-                _ => LinkSubjectReply::Refused,
-            });
+        if relay.stage != Stage::Ordering(seq) {
+            return Ok(reply_for(relay, seq));
         }
         let reply = match outcome {
             LinkOrder::Committed(change) => {
@@ -821,6 +1272,8 @@ impl Auth {
                 // request's lifetime (§7 step 6.2), so a committed relay answers that long from
                 // now. Set once: the relay is committed only once.
                 relay.expires = now + COMMITTED_GRACE;
+                relay.released = known;
+                relay.rejoined = known && adds;
                 LinkSubjectReply::Committed
             }
             LinkOrder::Stale if relay.sent <= MAX_RESIGNS => {
@@ -842,7 +1295,7 @@ impl Auth {
         if reply != LinkSubjectReply::Stale {
             relay.answer = None;
         }
-        let poll_hash = relay.poll_hash.clone();
+        record_outcome(relay, seq, reply);
         let grant = (reply == LinkSubjectReply::Committed).then(|| LinkGrant::of(relay));
         drop(relays);
         // The roster took the change whatever happens to the request row, so both sides are
@@ -857,20 +1310,65 @@ impl Auth {
         approved.map(|()| reply)
     }
 
+    /// The outcome of the answer numbered `seq` whose change another proof already took to the
+    /// keeper: read once that proof recorded it, waiting at most [`ORDERING_WAIT`]. A proof
+    /// still waiting then reads [`LinkSubjectReply::Stale`], which tells the host to keep
+    /// waiting on `link-wait` (where the commit arrives), never that its request is over.
+    async fn link_subject_outcome(
+        &self,
+        code_hash: &str,
+        seq: u32,
+        changes: &mut super::account_events::AccountSubscription,
+    ) -> Result<LinkSubjectReply> {
+        let settled = tokio::time::timeout(ORDERING_WAIT, async {
+            loop {
+                {
+                    let relays = self.link_relays.lock().await;
+                    let Some(relay) = relays.0.get(code_hash) else {
+                        return Err(Error::Denied);
+                    };
+                    if relay.stage != Stage::Ordering(seq) {
+                        return Ok(reply_for(relay, seq));
+                    }
+                }
+                if changes.changed().await.is_err() {
+                    return Ok(LinkSubjectReply::Stale);
+                }
+            }
+        })
+        .await;
+        settled.unwrap_or(Ok(LinkSubjectReply::Stale))
+    }
+
+    /// Whether the server holds any row for the host whose installation ID is `host`, live or
+    /// revoked. Its redeem can then never succeed: `ON CONFLICT DO NOTHING` keeps the older row,
+    /// and the receipt is issued only for the row this approval made. The ID is the requester's
+    /// choice, so this proves nothing about who asks, and is used for nothing that would: only
+    /// to stop holding the approver's place for a redeem that can't come.
+    async fn host_row_exists(&self, host: &[u8; 16]) -> Result<bool> {
+        Ok(
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM remote_hosts WHERE id=?)")
+                .bind(host.as_slice())
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
     /// Approve the request row for the person who tapped, with the audit record, once the
-    /// roster admitted the host (or the approver sent an anchor). The host's existing redeem
+    /// roster admitted the host. The host's existing redeem
     /// then collects its certificate. The roster is the authority here, not the tap: the row is
     /// approved even if it expired a moment ago, so a change that committed at the deadline
     /// is not lost (the redeem still needs a live row).
     ///
-    /// A row that is gone (pruned, removed with its person, or already approved) is an error,
-    /// [`Error::Denied`]: the host can never redeem it, and the caller must not report success.
+    /// A row that is gone (pruned, removed with its person, or already approved) or refused for
+    /// good ([`Self::link_refuse`]) is an error, [`Error::Denied`]: the host can never redeem it,
+    /// and the caller must not report success.
     async fn link_approve(&self, code_hash: &str, grant: &LinkGrant, now: i64) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let Some(row) = sqlx::query(
             "UPDATE approvals SET user_id=?,approved_session_hash=? \
              WHERE code_hash=? AND user_id IS NULL AND kind='join_machine' \
-             RETURNING token_hash,device,scopes,lifetime,request_json",
+             AND link_refused IS NULL RETURNING token_hash,device,scopes,lifetime,request_json",
         )
         .bind(&grant.approver)
         .bind(&grant.session_hash)
@@ -919,6 +1417,18 @@ impl LinkGrant {
             via: relay.via,
         }
     }
+}
+
+/// A host's proof whose answer is reserved for ordering ([`Auth::link_order_proof`]).
+struct OrderedProof {
+    code_hash: String,
+    poll_hash: String,
+    seq: u32,
+    proposal: Proposal,
+    signature: RawSignature,
+    offer: Arc<HostOffer>,
+    /// Whether the proposal adds the host's record (`AddMachine`) rather than replacing its key.
+    adds: bool,
 }
 
 /// Decode the approver's answer: a proposal with `tag_approver`, or `tag_anchor` alone, each

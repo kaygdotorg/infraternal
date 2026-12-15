@@ -119,17 +119,24 @@ pub fn set_credentials(source: CredentialSource) {
 static HANDED_SOCKET: OnceLock<std::net::UdpSocket> = OnceLock::new();
 
 /// Keep `socket`, the relay's UDP socket the server handed this node, for every relay role
-/// this process runs (D436, #892 plan r8).
+/// this process runs (D436, #892 plan r8). `port` is the relay port the server is configured
+/// with, passed beside the socket (`--relay-port`).
 ///
 /// The unprivileged server's embedded infraternal agent cannot bind the relay's low port;
 /// the service manager binds it and the server passes a copy. Call this once at start. Each
 /// relay role then wraps a fresh `try_clone()`, so the socket outlives every role change and
 /// infraternal agent restart, and with no role the kernel simply drops what arrives. The
 /// socket must already be close-on-exec, as any duplicate the shim makes is.
+///
+/// The socket must be bound exactly where the server's socket unit binds it, every IPv4
+/// address on `port` ([`check_relay_address`]). A kept socket satisfies the Relay role's port
+/// check ([`holds_relay_socket`]), so an unbound, loopback or other-port socket from a process
+/// started some other way must not (#801 L1 d). The roster's signed Relay role is
+/// still required on top.
 /// # Errors
-/// `InvalidInput` for a socket that is not a bound UDP socket, `AlreadyExists` when a socket
-/// was kept already.
-pub fn set_relay_socket(socket: std::os::fd::OwnedFd) -> io::Result<()> {
+/// `InvalidInput` for a socket that is not UDP or not bound to the relay's address,
+/// `AlreadyExists` when a socket was kept already.
+pub fn set_relay_socket(socket: std::os::fd::OwnedFd, port: u16) -> io::Result<()> {
     if socket2::SockRef::from(&socket).r#type()? != socket2::Type::DGRAM {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -137,10 +144,37 @@ pub fn set_relay_socket(socket: std::os::fd::OwnedFd) -> io::Result<()> {
         ));
     }
     let socket = std::net::UdpSocket::from(socket);
-    socket.local_addr()?;
+    check_relay_address(socket.local_addr()?, port)?;
     HANDED_SOCKET
         .set(socket)
         .map_err(|_| io::ErrorKind::AlreadyExists.into())
+}
+
+/// Whether `actual`, a handed relay socket's bound address, is the relay's: every IPv4 address
+/// on the configured `port`, the address the server's `relay-udp` socket unit binds and the
+/// server itself checks before it hands the socket on (`inherited_listeners::relay`).
+///
+/// An unbound socket reads as port 0, so it is refused like any other port; so is a socket
+/// bound to one address only (loopback included), which remote hosts could not all reach.
+/// # Errors
+/// `InvalidInput` naming the mismatch.
+fn check_relay_address(actual: SocketAddr, port: u16) -> io::Result<()> {
+    let expected = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port);
+    if port == 0 || actual != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the relay socket from the server is not bound to the relay's port on every address",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether this process holds a relay socket the server handed it ([`set_relay_socket`]).
+/// The host's Relay role check reads it: a socket the service manager already bound on the
+/// relay's port is as good as being allowed to bind that port (#801 L1 slice d).
+#[must_use]
+pub fn holds_relay_socket() -> bool {
+    HANDED_SOCKET.get().is_some()
 }
 
 /// The variable the server's unit sets when it is socket-activated, inherited by the embedded
@@ -2686,6 +2720,35 @@ fn refresh_path(state: &mut State, node: NodeId, paths_generation: u64) {
 fn spawn(future: impl std::future::Future<Output = ()> + Send + 'static) {
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
         runtime.spawn(future);
+    }
+}
+
+/// Only a socket bound where the relay's socket unit binds it is kept (#801 L1 d).
+#[cfg(test)]
+mod handed_socket_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::check_relay_address;
+    use std::net::SocketAddr;
+
+    /// The unit's address passes; an unbound socket, a loopback or single-address socket, an
+    /// IPv6 socket and another port are refused, as is a configured port of zero.
+    #[test]
+    fn only_the_relay_units_address_is_kept() {
+        let at = |text: &str| text.parse::<SocketAddr>().unwrap();
+        assert!(check_relay_address(at("0.0.0.0:3479"), 3479).is_ok());
+        for refused in [
+            "0.0.0.0:0",
+            "127.0.0.1:3479",
+            "192.0.2.7:3479",
+            "[::]:3479",
+            "0.0.0.0:3480",
+        ] {
+            assert!(
+                check_relay_address(at(refused), 3479).is_err(),
+                "{refused} was kept"
+            );
+        }
+        assert!(check_relay_address(at("0.0.0.0:0"), 0).is_err());
     }
 }
 

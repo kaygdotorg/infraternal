@@ -558,8 +558,22 @@ fn a_prefix_origin_does_not_shadow_a_configured_port() {
     assert_eq!(parsed.user_code, "AbCdEfGhIjKlMnOp");
 }
 
-/// Secrets and tags of the wrong length are refused, and a secret never
-/// shows in debug output.
+/// A link whose key decodes to 32 zero bytes is refused: that is a wiped secret, which anyone
+/// can compute tags under.
+#[test]
+fn a_link_with_an_all_zero_key_is_refused() {
+    let zero = format!(
+        "https://a.example/#join=AbCdEfGhIjKlMnOp&k={}",
+        "A".repeat(43)
+    );
+    assert_eq!(
+        parse_link(&zero, &["https://a.example"]).unwrap_err(),
+        LinkError::Shape("key is all zero")
+    );
+}
+
+/// Secrets and tags of the wrong length are refused, so is an all-zero
+/// (wiped) secret, and a secret never shows in debug output.
 #[test]
 fn lengths_are_exact_and_secrets_stay_hidden() {
     assert_eq!(
@@ -570,6 +584,14 @@ fn lengths_are_exact_and_secrets_stay_hidden() {
         JoinSecret::from_bytes(&[1; 33]).unwrap_err(),
         TagError::WrongLength
     );
+    // A wiped copy is never taken for a secret; one nonzero byte is enough to be one.
+    assert_eq!(
+        JoinSecret::from_bytes(&[0; 32]).unwrap_err(),
+        TagError::Wiped
+    );
+    let mut one = [0; 32];
+    one[31] = 1;
+    assert!(JoinSecret::from_bytes(&one).is_ok());
     let secret = JoinSecret::from_bytes(&[0xab; 32]).unwrap();
     assert_eq!(format!("{secret:?}"), "JoinSecret(..)");
     let digest = [0; 32];

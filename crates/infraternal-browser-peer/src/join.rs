@@ -1,10 +1,14 @@
-//! The web page's side of the join link: it checks a host's request and says what it is, and
-//! answers nothing (contract `contracts/join-link.md` §7, D498, #801).
+//! The web page's side of the join link: it checks a device's request and says what it is
+//! (contract `contracts/join-link.md` §7, D498, #801). This module answers nothing itself.
 //!
-//! The web never vouches for a host (web never, kayg 2026-12-11 18:20): it never adds one, never
-//! gives one new keys, and never answers a re-join with an anchor. Every answer comes from the
-//! infraternal app, the CLI or the browser extension on one of the person's devices. The page
-//! still opens the link so it can show the person what is asking, truthfully:
+//! Who answers. Until 2026-12-13 the web never vouched for a device (web never, kayg 2026-12-11
+//! 18:20). D533 (kayg, 2026-12-13) lifts that for **one action only**: the tab may approve a join
+//! link with the admin key it holds from setup, until the browser extension can hold an admin key
+//! and takes over. That answer is signed in the roster signer module
+//! (`crates/infraternal-browser-signer`, `RosterSigner::answer_join`), which checks the offer and
+//! the operation again on its own; nothing here makes a tag or signs. Every other roster change
+//! stays off the web. The page opens the link so it can show the person what is asking,
+//! truthfully:
 //!
 //! 1. [`JoinApproval::open`]: `tag_machine` over the raw offer, then the strict offer parse, then
 //!    the identity key (§7 step 2). Until it succeeds the page shows only "Checking…".
@@ -14,8 +18,8 @@
 //!
 //! The page parses the link (TypeScript, `apps/tracer/src/join-link.ts`) and hands the secret
 //! here as bytes. [`JoinApproval::open`] copies it in, zeroes the caller's array, and wipes its
-//! own copy before it returns: nothing after the check needs the secret, since the page sends no
-//! tag. Everything else is the shared core in `infraternal_roster::join_link`, so the page checks
+//! own copy before it returns: this module makes no tag. (The page keeps one copy for the signer
+//! until the person approves or leaves, and wipes it then.) Everything else is the shared core in `infraternal_roster::join_link`, so the page checks
 //! exactly the bytes the host, the server and the native approvers check.
 
 use infraternal_roster::InstallMode;
@@ -72,8 +76,8 @@ impl JoinApproval {
         &self.offer
     }
 
-    /// "Which operation" from the tab's own verified roster (§7). The page only names it; the
-    /// answer comes from one of the person's devices.
+    /// "Which operation" from the tab's own verified roster (§7). The page names it; the answer
+    /// is signed in the roster signer module (D533), which picks it again on its own.
     #[must_use]
     pub fn operation(&self, roster: &TabRoster) -> JoinOperation {
         join_link::which_operation(&roster.state(), &self.offer)
@@ -110,6 +114,7 @@ pub fn operation_name(operation: JoinOperation) -> &'static str {
 pub mod wasm {
     use super::{JoinApproval, JoinError, mode_name, operation_name};
     use crate::roster::wasm::RosterPin;
+    use crate::stack_wipe::scrubbed;
     use wasm_bindgen::prelude::*;
 
     /// Turn a [`JoinError`] into the `kind: detail` string the page classifies.
@@ -130,6 +135,9 @@ pub mod wasm {
     impl JoinRequest {
         /// Check the request; see [`JoinApproval::open`]. `secret` is zeroed in place.
         ///
+        /// The check runs inside [`scrubbed`], so the copies of the secret it leaves on the stack
+        /// (the parsed key, the tag's HMAC state) are wiped before this returns, on every path.
+        ///
         /// # Errors
         /// A `kind: detail` string.
         #[wasm_bindgen(constructor)]
@@ -139,9 +147,11 @@ pub mod wasm {
             identity_key: &[u8],
             tag_machine: &[u8],
         ) -> Result<Self, JsValue> {
-            JoinApproval::open(secret, offer, identity_key, tag_machine)
-                .map(Self)
-                .map_err(|e| to_js(&e))
+            scrubbed(|| {
+                JoinApproval::open(secret, offer, identity_key, tag_machine)
+                    .map(Self)
+                    .map_err(|e| to_js(&e))
+            })
         }
 
         /// The host's name, as it sent it (ASCII letters, digits, `.`, `_`, `-`).

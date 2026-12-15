@@ -906,8 +906,10 @@ async fn build_router_core(
             {
                 server_roster_id = Some(identity.installation);
             }
+            let relay = relay_child_socket(&config.inherited)?;
             let grants = crate::embedded::ChildGrants {
-                relay_socket: relay_child_socket(&config.inherited)?.map(Arc::new),
+                relay_port: relay.as_ref().map(|(_, port)| *port),
+                relay_socket: relay.map(|(socket, _)| Arc::new(socket)),
                 refuse_own_account: startup.refuse_own_account,
             };
             EmbeddedAgent::spawn_for_server(
@@ -960,7 +962,15 @@ async fn build_router_core(
     // #801, D436): now, after genesis installs the keeper, and after an agent restart.
     #[cfg(all(feature = "remote", target_os = "linux"))]
     if let Some(feed) = auth.roster_feed() {
-        tokio::spawn(crate::remote_runtime::sync_embedded_roster(&agent, feed));
+        // The server host's installation, when its identity folder was opened here: its
+        // follower then shares the host's roster turn with the mesh catch-up.
+        #[cfg(feature = "mesh")]
+        let host = server_roster_id.map(|id| infraternal_roster::InstallationId(id.into_bytes()));
+        #[cfg(not(feature = "mesh"))]
+        let host = None;
+        tokio::spawn(crate::remote_runtime::sync_embedded_roster(
+            &agent, feed, host,
+        ));
     }
     #[cfg(feature = "remote")]
     let auth_api_issuer = issuer.clone();

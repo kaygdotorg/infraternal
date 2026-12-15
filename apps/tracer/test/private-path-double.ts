@@ -78,10 +78,16 @@ interface PrivatePathConfig {
   anchor: "fixture" | "none" | "foreign";
   roster: "signed" | "forged";
   device: "pinned" | "impostor" | "swapped";
+  /**
+   * Whether the double also plays the server's own computer: `plays` lets the page fall back to the double's device
+   * for a window with no device of its own (preview only); `none` turns that off, as in production, so a spec proves
+   * the page itself chose the device (#901 G3).
+   */
+  ownDevice: "plays" | "none";
 }
 
 /** The working chain. */
-const WORKING: PrivatePathConfig = { anchor: "fixture", roster: "signed", device: "pinned" };
+const WORKING: PrivatePathConfig = { anchor: "fixture", roster: "signed", device: "pinned", ownDevice: "plays" };
 
 /** What the double serves now. */
 let config: PrivatePathConfig = { ...WORKING };
@@ -122,13 +128,13 @@ export function privatePathControl(method: string, body: Record<string, unknown>
   if (method === "POST") {
     const next = { ...config, ...(body ?? {}) } as PrivatePathConfig;
     const valid = ["fixture", "none", "foreign"].includes(next.anchor) && ["signed", "forged"].includes(next.roster)
-      && ["pinned", "impostor", "swapped"].includes(next.device);
+      && ["pinned", "impostor", "swapped"].includes(next.device) && ["plays", "none"].includes(next.ownDevice);
     if (!valid) return { status: 400, json: { error: "anchor, roster or device is not one the double knows" } };
     config = next;
   } else if (method !== "GET") {
     return { status: 405, json: { error: "GET or POST" } };
   }
-  return { status: 200, json: { device: PRIVATE_PATH_DEVICE, anchor: anchorCode(), links: config } };
+  return { status: 200, json: { device: PRIVATE_PATH_DEVICE, anchor: anchorCode(), own_device: config.ownDevice === "plays", links: config } };
 }
 
 /**

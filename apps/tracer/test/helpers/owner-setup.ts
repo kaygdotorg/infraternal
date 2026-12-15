@@ -8,6 +8,10 @@
  * so a spec can no longer wait for the shell straight after "Open infraternal". Every spec that drives the real
  * first-run path calls {@link openInfraternalAfterSetup} instead, so the flow lives in one place.
  *
+ * After the genesis, setup's last step asks for the server's computer's join link (#901 G4). These specs are not about
+ * that step, so the helper presses its "Not now", as a person who adds the computer later would.
+ * {@link reachOwnDeviceStep} stops there instead, for the specs that are.
+ *
  * Use it with the `Page` that has just ticked the recovery-key checkbox (`.auth-check`):
  *
  * ```ts
@@ -62,15 +66,42 @@ export function logSetupConsole(page: Page): void {
  * @param timeoutMs how long to wait for the app; defaults to {@link OWNER_SETUP_SHELL_MS}.
  */
 export async function openInfraternalAfterSetup(page: Page, timeoutMs: number = OWNER_SETUP_SHELL_MS): Promise<void> {
+  await waitPastSetup(page, timeoutMs, false);
+}
+
+/**
+ * Like {@link openInfraternalAfterSetup}, but stops on setup's last step, "Add your server's computer" (#901 G4),
+ * and resolves once its card shows.
+ */
+export async function reachOwnDeviceStep(page: Page, timeoutMs: number = OWNER_SETUP_SHELL_MS): Promise<void> {
+  await waitPastSetup(page, timeoutMs, true);
+}
+
+/**
+ * Presses "Not now" on setup's last step, "Add your server's computer" (#901 G4), once it shows. For specs that press
+ * "Open infraternal" themselves and are not about that step.
+ */
+export async function skipOwnDeviceStep(page: Page): Promise<void> {
+  await page.locator("#own-device-later").click();
+}
+
+/** Presses "Open infraternal" and follows the setup line; `stopAtStep` stops on the last step instead of the app. */
+async function waitPastSetup(page: Page, timeoutMs: number, stopAtStep: boolean): Promise<void> {
   logSetupConsole(page);
   await page.getByRole("button", { name: "Open infraternal" }).click();
   const shell = page.locator(".sh-root");
+  const step = page.locator("#own-device-later");
   const button = page.locator("#setup-next");
   const deadline = Date.now() + timeoutMs;
   let presses = 0;
   let gaveUp = false;
   while (Date.now() < deadline) {
-    if (await shell.isVisible()) return;
+    if (!stopAtStep && await shell.isVisible()) return;
+    if (await step.isVisible()) {
+      if (stopAtStep) return;
+      await step.click();
+      continue;
+    }
     // Every read here is bounded: a locator read waits for its element up to the test's whole timeout, and the card
     // (with `#setup-next`) leaves the page as setup finishes, before `.sh-root` shows. An unbounded read there would
     // wait out the test instead of looking for the shell again.
@@ -87,6 +118,6 @@ export async function openInfraternalAfterSetup(page: Page, timeoutMs: number = 
   }
   const line = await page.locator("#setup-line").textContent({ timeout: POLL_MS }).catch(() => null);
   const label = await button.textContent({ timeout: POLL_MS }).catch(() => null);
-  const why = gaveUp ? `the setup card offers "${SETUP_FINISH}"` : `the shell did not open within ${timeoutMs} ms of "Open infraternal"`;
+  const why = gaveUp ? `the setup card offers "${SETUP_FINISH}"` : `the ${stopAtStep ? "last step" : "shell"} did not open within ${timeoutMs} ms of "Open infraternal"`;
   throw new Error(`${why}; setup line ${JSON.stringify(line)}, button ${JSON.stringify(label)}, ${SETUP_CONTINUE} presses ${presses}`);
 }

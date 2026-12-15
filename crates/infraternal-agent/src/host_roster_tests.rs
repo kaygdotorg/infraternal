@@ -127,25 +127,24 @@ fn home(data: &Scratch) -> IdentityHome {
     }
 }
 
-/// Until hosts can take an anchor through the join link (#801 L1, #994), a host with no anchor
-/// admits every peer key: as a new process, after a restart with nothing on disk, and after the
-/// server's re-genesis drops the roster it held. Refusing them now would cut every host off from
-/// every other, because no host but the server's own can anchor yet. A verified roster still
-/// admits only the keys it lists, and the L1 land turns this test around.
+/// A host with no anchor admits no peer key (#801 L1 slice d): as a new process, after a
+/// restart with nothing on disk, and after the server's re-genesis drops the roster it held.
+/// A verified roster admits exactly the keys it lists. Until slice d an unanchored host admitted
+/// every key, which only ever helps a peer the roster never listed.
 #[test]
-fn an_unanchored_host_admits_every_peer_key_until_link_join() {
+fn an_unanchored_host_admits_no_peer_key() {
     let browser_peer_key = [0x5a; 32];
     let fresh = holder();
     assert!(matches!(*fresh.view.borrow(), Published::Unanchored));
-    assert!(admits_peer_in(&fresh, &browser_peer_key));
-    assert!(admits_peer_in(&fresh, &[0x11; 32]));
+    assert!(!admits_peer_in(&fresh, &browser_peer_key));
+    assert!(!admits_peer_in(&fresh, &[0x11; 32]));
 
     let data = Scratch::new();
     let home = home(&data);
     let restarted = held_from_disk(Some(&home));
     assert!(matches!(*restarted.view.borrow(), Published::Unanchored));
-    assert!(admits_peer_in(&restarted, &browser_peer_key));
-    assert!(admits_peer_in(&held_from_disk(None), &browser_peer_key));
+    assert!(!admits_peer_in(&restarted, &browser_peer_key));
+    assert!(!admits_peer_in(&held_from_disk(None), &browser_peer_key));
 
     let roster = TestRoster::admitting(&home);
     let held = admitted_host(&home, &roster);
@@ -153,8 +152,41 @@ fn an_unanchored_host_admits_every_peer_key_until_link_join() {
     assert!(!admits_peer_in(&held, &browser_peer_key));
     genesis_reset_in(&held, &home, b"{}").unwrap();
     assert!(matches!(*held.view.borrow(), Published::Unanchored));
-    assert!(admits_peer_in(&held, &browser_peer_key));
-    assert!(admits_peer_in(&held_from_disk(Some(&home)), &[0x11; 32]));
+    assert!(!admits_peer_in(&held, &[0x11; 32]));
+    assert!(!admits_peer_in(&held_from_disk(Some(&home)), &[0x11; 32]));
+}
+
+/// A host joined by link admits the other hosts the accepted roster lists, and no one before
+/// its pin or outside the roster (#801 L1 slice d).
+#[test]
+fn a_link_joined_host_admits_exactly_the_listed_peers() {
+    let data = Scratch::new();
+    let home = home(&data);
+    let mut deployment = TestRoster::admitting(&home);
+    let secret = infraternal_sig::SecretKey::generate().unwrap();
+    let op = Operation::AddMachine(MachineRecord {
+        installation_id: InstallationId([9; 16]),
+        owner: AccountId([7; 16]),
+        identity_key: CompositeKey::from_public(secret.public_key()),
+        wireguard_key: Some([0x22; 32]),
+        kind: MachineKind::Host,
+        mode: InstallMode::System,
+        execution_uid: None,
+        mesh_v4: Some([100, 80, 0, 3]),
+        mesh_v6: None,
+        tags: Vec::new(),
+    });
+    let proof = prove_possession(&deployment.deployment, &op, &secret).unwrap();
+    deployment.push(op, Some(proof));
+    let held = holder();
+    assert!(
+        !admits_peer_in(&held, &[0x22; 32]),
+        "admitted before the pin"
+    );
+    pin_link_join_in(&held, &home, &accepted_from(&home, &deployment)).unwrap();
+    assert!(admits_peer_in(&held, &[0x22; 32]));
+    assert!(admits_peer_in(&held, &[0x11; 32]));
+    assert!(!admits_peer_in(&held, &[0x5a; 32]));
 }
 
 /// A damaged anchor or an anchor floor above the stored generation closes peering at restart.
@@ -313,6 +345,10 @@ fn reconnect_sync_does_nothing_on_equal_heads_and_verifies_newer_ones() {
     server.push(op, Some(proof));
     let newest = server.changes.last().unwrap().clone();
 
+    // Until the change reaches it, an anchored host's peer gate refuses the new host: this is
+    // why the server offers every commit, not only the head at link time (#801 L1 slice d).
+    assert!(!admits_peer_in(&held, &[0x22; 32]));
+
     // Told about it with no change attached: the host asks for the changes after 1.
     let ask = answer(&sync_in(&held, &server.sync_input(None)).unwrap());
     assert_eq!(ask["after"], 1);
@@ -329,6 +365,7 @@ fn reconnect_sync_does_nothing_on_equal_heads_and_verifies_newer_ones() {
     let view = held.view.borrow().verified().cloned().unwrap();
     assert_eq!(view.generation(), 2);
     assert!(view.peer_by_wireguard(&[0x22; 32]).is_some());
+    assert!(admits_peer_in(&held, &[0x22; 32]));
     // Stored before it was published.
     assert_eq!(load(&home).unwrap().unwrap().head(), server.verifier.head());
 }

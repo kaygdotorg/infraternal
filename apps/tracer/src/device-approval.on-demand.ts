@@ -13,15 +13,21 @@
  * device up), and authenticates; each machine needs its own authenticate step. On the join screen Escape returns to the
  * app, and the browser's Back leaves the page; neither decides anything, so the request simply expires.
  *
- * A host is approved only through its join link (contracts/join-link.md §7, D498, #801). The link's secret proves the
- * request came from the host the person is looking at, so there is no code to match: the screen shows "Checking…" until
- * `tag_machine` passes, then what the person's own verified roster allows for the host.
+ * A device that runs the infraternal agent is approved only through its join link (contracts/join-link.md §7, D498,
+ * #801). The link's secret proves the request came from the device the person is looking at, so there is no code to
+ * match: the screen shows "Checking…" until `tag_machine` passes, then what the person's own verified roster allows for
+ * the device ("Add <name>", "New keys for <name>", "Reconnect <name>") or why it can't join.
  *
- * The web never vouches for a host (web never, kayg 2026-12-11 18:20). Adding a host, giving it new keys and letting a
- * host already in the roster trust it again are all answered from the infraternal app, the CLI or the browser extension
- * on one of the person's devices. So for a host the screen shows the request ("Add <host>", "New keys for <host>",
- * "Reconnect <host>") and says where to approve it, with no Approve control, and sends nothing; the host simply waits.
- * A host request without a join link has no Approve control either.
+ * The tab approves it (D533, kayg 2026-12-13: the tab approves join links with the admin key it holds from setup, until
+ * the browser extension can hold one). Approve is one fresh authenticate step (today a passkey tap, D504) that binds the
+ * person to the request and opens their signing key; the answer is signed in the roster signer WebAssembly and followed to the device's commit by
+ * `join-approve.ts`. A device request without a join link has no Approve control. User-facing words say "device",
+ * never "host" (D469).
+ *
+ * A join link only ever opens a device's request: a phone review under a link is the server's word alone and is
+ * refused before anything is drawn. The link's secret lives on this page at most 10 minutes and never past `pagehide`;
+ * a request that expires at any step (inspect, the passkey tap, or while waiting for the device) ends the screen and
+ * wipes it, instead of offering to try again.
  */
 import {
   AuthError,
@@ -36,10 +42,13 @@ import {
   type JoinLinkFields,
 } from "./auth";
 import type { ApprovalKind } from "./approval-link";
-import { JOIN_LINK_INCOMPLETE } from "./join-link";
+import { JOIN_LINK_INCOMPLETE, JOIN_LINK_LIFETIME_MS } from "./join-link";
 import { scopeLabel } from "./scope-labels";
-import { JoinEngineError, joinEngine, type JoinOperationName, type JoinRequestHandle, type JoinRoster } from "./join-engine";
+import { JoinEngineError, joinEngine, type JoinEngine, type JoinOperationName, type JoinRequestHandle, type JoinRoster } from "./join-engine";
+import { anchorRefusedText, approveJoinLink, commandAddress, linkTransport, type ApprovedOperation, type JoinApproveFailure } from "./join-approve";
+import { post } from "./auth";
 import { safeAuthMessage } from "./onboarding";
+import { endShowingApproval, holdApprovalScreen, releaseApprovalScreen } from "./approval-screen";
 import { loading, type Loading } from "../../../packages/ui/src/countup";
 import { createKeyValueList } from "../../../packages/ui/src/kv-list";
 import { springCheckbox } from "../../../packages/ui/src/tick";
@@ -50,10 +59,10 @@ export type Approved =
   /** A computer's CLI sign-in. */
   | { kind: "sign_in"; back?: () => void }
   /**
-   * A phone or tablet, by name. It is the only join this page approves: a host is approved from one of the person's
-   * devices, never here (web never, kayg 2026-12-11 18:20), so there is no "host approved" screen.
+   * A device, by name: a phone or tablet from its review, or a device whose join link this page approved (D533).
+   * `rejoined`: the link brought back a device the server already had, so the screen says it is back (#801 L1 slice c).
    */
-  | { kind: "join_machine"; device: string; back?: () => void };
+  | { kind: "join_machine"; device: string; rejoined?: boolean; back?: () => void };
 
 /** What the page does once the person has decided, or left without deciding. */
 export interface ApprovalHooks {
@@ -61,17 +70,44 @@ export interface ApprovalHooks {
   onApproved: (approved: Approved) => void;
   /** The person left without deciding (Escape). The request stays pending until it expires. */
   onCancel: () => void;
+  /**
+   * A join link's request is over before the device joined: it expired, was used, or the server let it go. When set,
+   * the screen calls this instead of drawing its own "ended" sentence, so the caller can ask for a fresh link where the
+   * person is (setup's last step, #901 G4). A refusal by the roster or the keeper still draws its own sentence.
+   */
+  onLinkEnded?: () => void;
+  /** When set, draws the success instead of {@link mountDeviceApprovalSuccess} (setup's last step has its own card). */
+  showSuccess?: (approved: Approved) => void;
+  /**
+   * True: every join screen that can't go on offers "Back to infraternal", which calls {@link onCancel}. Setup's last
+   * step sets it, so a link that doesn't check leads back to the step instead of a dead end. The Inbox's screens
+   * (`listed`) offer it anyway.
+   */
+  errorsGoBack?: boolean;
+}
+
+/** The way back an error screen offers: the Inbox's screens and callers that ask for it get one. */
+function errorBack(hooks: ApprovalHooks, listed = false): (() => void) | undefined {
+  return listed || hooks.errorsGoBack ? hooks.onCancel : undefined;
 }
 
 /** What a host's join link brought besides its user code. */
 export interface JoinLinkSecret {
   /** The link's 32-byte secret `s`. This screen zeroes it once it is used or dropped. */
   secret: Uint8Array;
+  /**
+   * When the page stops holding the secret (a `Date.now()` time). The page that parsed the link sets it at parse time, so
+   * the time before this screen loaded counts; without it the screen counts {@link JOIN_LINK_LIFETIME_MS} from its mount.
+   */
+  deadline?: number;
 }
+
+export { leaveDeviceApproval } from "./approval-screen";
 
 /**
  * Loads the request facts only after a signed-in browser session exists. `link` is set when the request came from a
- * host's join link (`#join=…&k=…`); its secret is zeroed on every path out of this screen.
+ * host's join link (`#join=…&k=…`); its secret is zeroed on every path out of this screen, and lives at most
+ * {@link JOIN_LINK_LIFETIME_MS} from this call (see {@link linkLife}).
  */
 export async function mountDeviceApproval(
   host: HTMLElement,
@@ -95,40 +131,188 @@ export async function mountDeviceApproval(
       : "This sign-in link is incomplete. Ask the person who started it to run infraternal sign-in again.");
     return;
   }
+  // A showing approval ends first, quietly: its secret is wiped and its timers stop before this one draws.
+  endShowingApproval();
+  if (link) {
+    if (link.secret.length !== 32 || link.secret.every((byte) => byte === 0)) {
+      // A wiped copy (all zero) is no secret at all: anyone can tag under it. A page that lost its secret (pagehide, a
+      // restore from the back-forward cache) must not reach the server with the code: the link has to be opened again.
+      link.secret.fill(0);
+      renderError(host, true, JOIN_LINK_INCOMPLETE, errorBack(hooks, listed));
+      return;
+    }
+    const deadline = link.deadline ?? Date.now() + JOIN_LINK_LIFETIME_MS;
+    if (Date.now() >= deadline) {
+      link.secret.fill(0);
+      endLink(host, hooks, listed);
+      return;
+    }
+  }
+  const life = link ? linkLife(link.deadline ?? Date.now() + JOIN_LINK_LIFETIME_MS) : undefined;
+  if (link && life) {
+    // Until the review takes the life over, its end wipes the secret where the page stands and, unless it was ended
+    // quietly for the next screen, says the request ended.
+    life.onEnd((quiet) => {
+      link.secret.fill(0);
+      if (!quiet) endLink(host, hooks, listed);
+    });
+  }
+  await mountApproval(host, kind, code, hooks, listed, link, life);
+}
 
+/** The lookup and the review, run again after a server cooldown; `life` is the link's, kept across retries. */
+async function mountApproval(
+  host: HTMLElement,
+  kind: ApprovalKind,
+  code: string,
+  hooks: ApprovalHooks,
+  listed: boolean,
+  link: JoinLinkSecret | undefined,
+  life: LinkLife | undefined,
+): Promise<void> {
+  const join = kind === "join_machine";
   const checking = renderChecking(host, join, link ? "Checking…" : undefined);
+  /** The link's life goes on only if the link review took it; every other way out ends it quietly. */
+  let handedOver = false;
   try {
     if (join) {
+      // The link's clock is read when the check answers, and before each retry (below): a frozen page runs no timer,
+      // so an answer that lands late, or a retry that wakes up late, must not carry the link on (#801).
       const review = await inspectDeviceApproval(code, "join_machine", listed);
-      if (review.mode === "device") {
-        link?.secret.fill(0);
+      if (life?.due()) return;
+      if (link && review.mode === "device") {
+        // A join link only ever opens a device's request, whose tag is checked before anything shows. A phone review is
+        // the server's word alone (nothing to check), so answering a link with one would show the server's name and
+        // account with Approve and skip the tag and the roster entirely. Refused before anything is drawn.
+        link.secret.fill(0);
+        renderError(host, true, JOIN_LINK_MISMATCH, errorBack(hooks, listed));
+      } else if (review.mode === "device") {
         renderDeviceReview(host, code, review, hooks, listed);
       } else if (!review.link) {
         // No join link on the request: only the code on the host's screen can approve it (§7 "Downgrade is closed").
         link?.secret.fill(0);
-        renderError(host, true, JOIN_LINK_REQUIRED, listed ? hooks.onCancel : undefined);
-      } else if (!link) {
+        renderError(host, true, JOIN_LINK_REQUIRED, errorBack(hooks, listed));
+      } else if (!link || !life) {
         // The request has a link, but this page was opened without its secret (a link cut short).
-        renderError(host, true, JOIN_LINK_INCOMPLETE);
+        renderError(host, true, JOIN_LINK_INCOMPLETE, errorBack(hooks, listed));
       } else {
-        await openLinkReview(host, review, review.link, link, hooks);
+        handedOver = await openLinkReview(host, code, review, review.link, link, hooks, life);
       }
     } else {
       const review = await inspectDeviceApproval(code, "sign_in");
       renderReview(host, code, review, hooks);
     }
   } catch (error: unknown) {
+    if (life?.due()) return;
     if (error instanceof AuthError && error.retryAt !== undefined) {
       checking.setAttribute("role", "timer");
       checking.removeAttribute("aria-live");
+      // The link's life runs on through the wait: its deadline still holds, and pagehide still wipes.
+      handedOver = true;
       countDownToRetry(checking, error.retryAt, () => {
-        void mountDeviceApproval(host, kind, code, undefined, hooks, listed, link);
+        if (!life?.due()) void mountApproval(host, kind, code, hooks, listed, link, life);
       });
       return;
     }
     link?.secret.fill(0);
-    renderError(host, join, safeAuthMessage(error), listed ? hooks.onCancel : undefined);
+    // 401 is a request that expired or was already used (`deviceApprovalError`); 403, one this session may not see.
+    // Under a host's link both end the request through the one end path, like the review and the tap (g4r3 P2-8).
+    if (link && isGone(error)) {
+      endLink(host, hooks, listed);
+      return;
+    }
+    if (join && hooks.onLinkEnded && error instanceof AuthError && error.status === 401) {
+      hooks.onLinkEnded();
+      return;
+    }
+    renderError(host, join, safeAuthMessage(error), errorBack(hooks, listed));
+  } finally {
+    if (!handedOver) {
+      link?.secret.fill(0);
+      life?.stop();
+    }
   }
+}
+
+/**
+ * How long this page keeps a join link's secret: the server ends a request 10 minutes after the device made it
+ * ({@link JOIN_NOT_EXPECTED}), so a link handed to this page can't be good for longer than that from here. One number,
+ * kept in `join-link.ts` beside the link's reader, which sets each link's deadline when it reads it.
+ */
+export { JOIN_LINK_LIFETIME_MS } from "./join-link";
+
+/**
+ * The bounded life of a join link's secret on this page (contracts/join-link.md §3: the secret lives only as long as the
+ * request). It ends once, at the first of: the deadline; `pagehide` (the page goes away or into the back-forward cache,
+ * so nothing it holds should outlive it); the page shown again, or made visible again, past the deadline (a timer does
+ * not run while the page is frozen or a phone sleeps); or {@link leaveDeviceApproval}, quietly, when another screen
+ * takes the page. The end runs the one handler set by {@link LinkLife.onEnd}, which wipes and, unless quiet, says the
+ * request ended; {@link LinkLife.stop} lets it go without ending, once the screen let the secret go another way.
+ */
+interface LinkLife {
+  /** True once the life ended. Every await that holds the secret checks it before drawing anything. */
+  readonly over: boolean;
+  /** When it ends at the latest (a `Date.now()` time); the approve loop checks it at every use of the secret. */
+  readonly deadline: number;
+  /**
+   * Check the deadline now, ending the life (loudly) if it passed, and say whether it is over. Called before each use of
+   * the secret, since a timer may not have run (a frozen page, a sleeping phone).
+   */
+  due(): boolean;
+  /** What ending does; `quiet` means another screen draws next. The latest handler wins: the holder changes. */
+  onEnd(end: (quiet: boolean) => void): void;
+  /** Stop watching without ending: the screen let the secret go another way. */
+  stop(): void;
+}
+
+/** A {@link LinkLife} that ends at `deadline` (a `Date.now()` time), registered as the page's showing approval. */
+function linkLife(deadline: number): LinkLife {
+  let over = false;
+  let watching = true;
+  let end: ((quiet: boolean) => void) | undefined;
+  const finish = (quiet: boolean): void => {
+    if (over || !watching) return;
+    over = true;
+    stop();
+    end?.(quiet);
+  };
+  const loud = (): void => finish(false);
+  const quietEnd = (): void => finish(true);
+  const recheck = (): void => {
+    if (Date.now() >= deadline) finish(false);
+  };
+  const visible = (): void => {
+    if (document.visibilityState === "visible") recheck();
+  };
+  const timer = setTimeout(loud, Math.max(0, deadline - Date.now()));
+  const stop = (): void => {
+    watching = false;
+    clearTimeout(timer);
+    window.removeEventListener("pagehide", loud);
+    window.removeEventListener("pageshow", recheck);
+    document.removeEventListener("visibilitychange", visible);
+    releaseApprovalScreen(quietEnd);
+  };
+  window.addEventListener("pagehide", loud);
+  window.addEventListener("pageshow", recheck);
+  document.addEventListener("visibilitychange", visible);
+  holdApprovalScreen(quietEnd);
+  return {
+    get over() { return over; },
+    deadline,
+    due() { recheck(); return over; },
+    onEnd(handler) { end = handler; },
+    stop() { if (!over) stop(); },
+  };
+}
+
+/** A link's request is over before the device joined: the caller's own screen, or the sentence, with the way back. */
+function endLink(host: HTMLElement, hooks: ApprovalHooks, listed = false): void {
+  if (hooks.onLinkEnded) {
+    hooks.onLinkEnded();
+    return;
+  }
+  renderError(host, true, approveFailureText("ended", ""), errorBack(hooks, listed));
 }
 
 /** The way back to the app, offered on screens the Inbox opened. */
@@ -146,7 +330,7 @@ export function mountDeviceApprovalSuccess(host: HTMLElement, approved: Approved
     </section>
   </section>`;
   host.querySelector<HTMLElement>(".auth-lede")!.textContent = phone
-    ? `${approved.device} connects by itself now.`
+    ? approved.rejoined ? `${approved.device} is back on your devices.` : `${approved.device} connects by itself now.`
     : "Return to the terminal. It will finish saving this device's credential.";
   host.querySelector<HTMLButtonElement>("#device-approval-back")?.addEventListener("click", () => approved.back?.());
 }
@@ -336,8 +520,39 @@ const JOIN_NO_ROSTER = "This browser doesn't have your roster yet, so it can't c
 const JOIN_ROSTER_FAILED = "Your roster didn't pass this browser's check, so it can't check this link.";
 /** This build can't check a join link. */
 const JOIN_UNAVAILABLE = "This browser can't check this link. Update the server, then open the link again.";
-/** Where a host's request is approved instead of this page (web never, kayg 2026-12-11 18:20). */
-export const JOIN_APPROVE_ON_A_DEVICE = "Approve it on one of your devices: in the infraternal app, the CLI or the browser extension.";
+/** The roster now allows another answer than the one shown (§7 "Which operation" moved under the person). */
+export const JOIN_CHANGED = "This request changed while you were approving it. Open the link again.";
+/** The person's key is not an admin key in the roster. */
+export const JOIN_NOT_ADMIN = "Only an admin can add devices.";
+/** The note under every join-link review: how to say no. */
+export const JOIN_NOT_EXPECTED = "Did you not expect this request? Close this page. The request ends after 10 minutes.";
+
+/**
+ * A device the roster already has asked to be trusted again from a link (#801 L1 slice c r3). The server refuses that,
+ * so the page never offers it, and says the server's own way out ({@link anchorRefusedText}), kept calm (D530), built
+ * only from this page's origin ({@link commandAddress}); the server's message is never shown (#801). An
+ * origin that couldn't stand in a command as it is gets the same advice with no command to copy. No button to Devices:
+ * removing there can't reach a device that has a roster record but no server row (#1008).
+ */
+export function joinAnchorRefused(origin: string = location.origin): string {
+  const address = commandAddress(origin);
+  return address ? anchorRefusedText(address) : JOIN_ANCHOR_REFUSED_NO_ADDRESS;
+}
+
+/** {@link joinAnchorRefused} for an origin that can't be put in a command. */
+export const JOIN_ANCHOR_REFUSED_NO_ADDRESS = "This device is already in your roster, and it can't be trusted again from here. To join it again as a new device, run infraternal up with this server's address and --start-over on it.";
+
+/**
+ * What the screen says when an approval stopped (`join-approve.ts`); `cancelled` says nothing.
+ */
+export function approveFailureText(reason: Exclude<JoinApproveFailure, "cancelled">, name: string): string {
+  switch (reason) {
+    case "anchor-refused": return joinAnchorRefused();
+    case "kept-changing": return "Your devices kept changing while you approved. Run infraternal up again on the device.";
+    case "ended": return "This request ended. Run infraternal up again on the device.";
+    case "refused": return `${name} wasn't added. Run infraternal up again on the device.`;
+  }
+}
 
 /** The sentence for each refusal of §7 "Which operation"; the page shows it with no Approve control. */
 function refusalText(operation: JoinOperationName, name: string): string {
@@ -345,8 +560,8 @@ function refusalText(operation: JoinOperationName, name: string): string {
     case "refuse:retired": return "This device was removed. Set it up again with a new installation.";
     case "refuse:keys-in-use": return "This device's keys are already in use. Set it up again with new keys.";
     case "refuse:remove-first": return `Remove ${name}, then set it up again.`;
-    case "refuse:host-limit": return "Your roster can't take more devices. Remove one, then try again.";
-    case "refuse:key-history-full": return "This roster has replaced too many host keys. Start a fresh roster to add more.";
+    case "refuse:host-limit": return "You can't add more devices. Remove one, then try again.";
+    case "refuse:key-history-full": return "Too many device keys have been replaced here to add more.";
     default: return JOIN_LINK_MISMATCH;
   }
 }
@@ -359,99 +574,260 @@ function engineText(error: unknown): string {
     case "no-roster": return JOIN_NO_ROSTER;
     case "roster": return JOIN_ROSTER_FAILED;
     case "unavailable": return JOIN_UNAVAILABLE;
+    case "changed": return JOIN_CHANGED;
+    case "not-admin": return JOIN_NOT_ADMIN;
+    case "ended": return approveFailureText("ended", "");
   }
 }
 
 /**
- * Check a host's join link and draw what the person's roster allows for it (§7 step 2). Nothing the host claims is
+ * Check a device's join link and draw what the person's roster allows for it (§7 step 2). Nothing the device claims is
  * shown before `tag_machine` passed; the facts shown afterwards come from the checked offer, not from the server's
- * review, and the two must agree.
+ * review, and the two must agree. The screen keeps one copy of the link's secret for the Approve tap (the engine zeroes
+ * the one it checked); that copy is zeroed on every path out of the screen. If the link's `life` ends while the checks run,
+ * nothing more is drawn. Resolves true when the Approve screen took the copy and the life over.
  */
 async function openLinkReview(
   host: HTMLElement,
+  code: string,
   review: JoinApprovalReview,
   fields: JoinLinkFields,
   link: JoinLinkSecret,
   hooks: ApprovalHooks,
-): Promise<void> {
+  life: LinkLife,
+): Promise<boolean> {
   const engine = joinEngine();
+  const kept = link.secret.slice();
+  life.onEnd((quiet) => {
+    kept.fill(0);
+    link.secret.fill(0);
+    if (!quiet) endLink(host, hooks);
+  });
   let request: JoinRequestHandle;
+  if (life.due()) return false;
   try {
-    request = await engine.open(link.secret, fields);
+    request = await engine.open(link.secret, fields, life.deadline);
   } catch (error: unknown) {
-    renderError(host, true, engineText(error));
-    return;
+    kept.fill(0);
+    // Past the deadline the life ends here, loudly, and says the request ended; nothing else is drawn.
+    if (!life.due()) renderError(host, true, engineText(error), errorBack(hooks));
+    return false;
   } finally {
     link.secret.fill(0);
   }
-  if (request.name !== review.hostname || request.mode !== review.mode) {
+  if (life.over || request.name !== review.hostname || request.mode !== review.mode) {
+    kept.fill(0);
     request.free();
-    renderError(host, true, JOIN_LINK_MISMATCH);
-    return;
+    if (!life.over) renderError(host, true, JOIN_LINK_MISMATCH, errorBack(hooks));
+    return false;
   }
   let roster: JoinRoster;
   try {
-    roster = await engine.roster();
+    roster = await engine.roster(undefined, life.deadline);
   } catch (error: unknown) {
+    kept.fill(0);
     request.free();
-    renderError(host, true, engineText(error));
-    return;
+    // The session ended or may not read the roster: the request is over, said through the one end path (g4r3 P2-8). A
+    // read that ran past the deadline ends it too, through the life's own loud end (#801).
+    if (!life.due()) {
+      if (isGone(error)) endLink(host, hooks);
+      else renderError(host, true, engineText(error), errorBack(hooks));
+    }
+    return false;
+  }
+  // The head is used only while the link lives, read from the clock, not only from its timer (#801).
+  if (life.due()) {
+    roster.release();
+    request.free();
+    kept.fill(0);
+    return false;
   }
   const operation = request.operation(roster);
   const facts = { name: request.name, mode: request.mode, uid: request.uid };
-  roster.release();
   request.free();
-  if (operation === "add" || operation === "replace" || operation === "anchor") renderApproveElsewhere(host, operation, facts, hooks);
-  else renderError(host, true, refusalText(operation, facts.name));
+  // The head is kept only when the page goes on to show it. On an anchor nothing this read verified is saved or cached:
+  // the refusal leaves this browser's checkpoint as it was (#801).
+  if (operation !== "anchor") {
+    try {
+      await roster.publish();
+    } catch (error: unknown) {
+      roster.release();
+      kept.fill(0);
+      if (!life.due()) renderError(host, true, engineText(error), errorBack(hooks));
+      return false;
+    }
+  }
+  roster.release();
+  // A slow save can outlast the link: read the clock again, not only the timer, before showing Approve (#801).
+  if (life.due()) {
+    kept.fill(0);
+    return false;
+  }
+  if (operation === "add" || operation === "replace") {
+    renderLinkApproval(host, { engine, code, fields, secret: kept, operation, request: facts, life }, hooks);
+    return true;
+  }
+  kept.fill(0);
+  // A device already live and equal in the roster can only be answered with an anchor, which the server refuses in L1
+  // (join-link-wire §5): nothing the device signs would tie the answer to it. So there is no Reconnect to offer, only
+  // the way out, said before any passkey tap and before anything is sent.
+  if (operation === "anchor") {
+    renderError(host, true, joinAnchorRefused(), errorBack(hooks));
+    return false;
+  }
+  renderError(host, true, refusalText(operation, facts.name), errorBack(hooks));
+  return false;
 }
 
-/** How the infraternal agent runs on the host, in the words of the facts list. */
+/** How the infraternal agent runs on the device, in the words of the facts list. */
 function runsAs(request: Pick<JoinRequestHandle, "mode" | "uid">): string {
   return request.mode === "system" ? "System service" : request.uid === undefined ? "User service" : `User service (uid ${request.uid})`;
 }
 
+/** What the Approve control answers: the request, its bytes, the screen's copy of the secret and what was shown. */
+interface LinkApproval {
+  engine: JoinEngine;
+  code: string;
+  fields: JoinLinkFields;
+  /** The screen's copy of the link's secret; zeroed when the screen goes. */
+  secret: Uint8Array;
+  /** What the person is shown and approves. Never `anchor`: the server refuses it, so the page offers none (slice c r3). */
+  operation: ApprovedOperation;
+  request: Pick<JoinRequestHandle, "name" | "mode" | "uid">;
+  /** The link's bounded life: its end aborts whatever runs, wipes the copy and says the request ended. */
+  life: LinkLife;
+}
+
 /**
- * "Add <name>", "New keys for <name>" or "Reconnect <name>": an answer this page never gives (web never, kayg 2026-12-11
- * 18:20). The screen shows what the host asked for and where to approve it, and offers no Approve control. The host
- * keeps waiting until the person approves it on one of their devices, or the request ends. The name is the host's own
- * claim, so it is only ever set as text.
+ * "Add <name>" or "New keys for <name>", with Approve (D533). Approve is one authenticate step (D504); the page
+ * then signs the answer, sends it and says "Waiting for <name>…" until the device has it (§7 step 3.5, G5). A tap the
+ * person cancels, or a passkey that can't approve, leaves the screen as it was so they can try again; anything after the
+ * answer went out ends on a sentence. The name is the device's own claim, so it is only ever set as text.
  */
-function renderApproveElsewhere(
-  host: HTMLElement,
-  operation: "add" | "replace" | "anchor",
-  request: Pick<JoinRequestHandle, "name" | "mode" | "uid">,
-  hooks: ApprovalHooks,
-): void {
+function renderLinkApproval(host: HTMLElement, approval: LinkApproval, hooks: ApprovalHooks): void {
   host.innerHTML = `<section class="auth-screen" aria-label="Add device approval">
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="device-approval-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
       <h1 id="device-approval-title" class="device-approval-title"></h1>
       <p class="auth-lede" id="device-approval-lede"></p>
       <div class="device-approval-kv" id="device-approval-facts"></div>
-      <p class="device-approval-note">${JOIN_APPROVE_ON_A_DEVICE}</p>
+      <p class="device-approval-note">${JOIN_NOT_EXPECTED}</p>
+      ${ACTION_BLOCK}
       ${BACK}
     </section>
   </section>`;
-  const { name } = request;
-  const [title, lede] = operation === "replace"
-    ? [`New keys for ${name}`, `${name} asked to use new keys. It waits until you approve.`]
-    : operation === "anchor"
-      ? [`Reconnect ${name}`, `${name} is already in your roster and asked to trust it again. It waits until you approve.`]
-      : [`Add ${name}`, `${name} asked to join. It waits until you approve.`];
+  const { name } = approval.request;
+  const [title, lede] = approval.operation === "replace"
+    ? [`New keys for ${name}`, `${name} asked to use new keys. It keeps its access.`]
+    : [`Add ${name}`, `${name} asked to join your devices.`];
   host.querySelector<HTMLElement>("#device-approval-title")!.textContent = title;
   host.querySelector<HTMLElement>("#device-approval-lede")!.textContent = lede;
   const facts = createKeyValueList("Device to approve");
-  facts.set([{ key: "Runs as", value: runsAs(request) }]);
+  facts.set([{ key: "Runs as", value: runsAs(approval.request) }]);
   host.querySelector<HTMLElement>("#device-approval-facts")!.append(facts.root);
-  const leave = (): void => {
+
+  const button = host.querySelector<HTMLButtonElement>("#device-approval-approve")!;
+  const error = host.querySelector<HTMLElement>("#device-approval-error")!;
+  const status = host.querySelector<HTMLElement>("#device-approval-status")!;
+  const back = host.querySelector<HTMLButtonElement>("#device-approval-back")!;
+  // This screen says what it waits for ("Waiting for <name>…", §7 step 3.5), so its status row opens (auth.css).
+  status.closest(".auth-note")?.setAttribute("data-status-shown", "");
+  const stop = new AbortController();
+  let approving = false;
+  let gone = false;
+  /** Free what the screen holds; the secret copy dies here on every path. */
+  const dispose = (): void => {
+    if (gone) return;
+    gone = true;
+    stop.abort();
+    approval.secret.fill(0);
+    approval.life.stop();
     document.removeEventListener("keydown", escape);
     facts.dispose();
+  };
+  /** The request is over before the device joined: wipe, then the caller's screen or the sentence. Runs once. */
+  const end = (): void => {
+    if (gone) return;
+    dispose();
+    endLink(host, hooks);
+  };
+  // The deadline, or the page going away, ends the screen even mid-approval (#801); another screen taking the
+  // page ends it quietly (#801).
+  approval.life.onEnd((quiet) => { if (quiet) dispose(); else end(); });
+  const leave = (): void => {
+    dispose();
     hooks.onCancel();
   };
   const escape = (event: KeyboardEvent): void => {
-    if (event.key === "Escape" && !event.defaultPrevented) leave();
+    if (event.key !== "Escape" || event.defaultPrevented || approving) return;
+    leave();
   };
   document.addEventListener("keydown", escape);
-  host.querySelector<HTMLButtonElement>("#device-approval-back")!.addEventListener("click", leave);
+  back.addEventListener("click", () => { if (!approving) leave(); });
+
+  button.addEventListener("click", () => {
+    if (approving || gone || approval.life.due()) return;
+    approving = true;
+    button.disabled = true;
+    back.disabled = true;
+    error.textContent = "";
+    status.textContent = "Waiting for you to authenticate…";
+    const waiting: Loading = loading(button.querySelector<HTMLElement>(".busy-count")!, 400);
+    void (async () => {
+      try {
+        const result = await approveJoinLink(approval.engine, linkTransport(post, isGone), {
+          code: approval.code,
+          // The screen's own copy: the loop reads it only at its synchronous signing calls and never keeps it across an
+          // await; this screen wipes it when it goes (dispose), and a tap the person cancels may be tried again with it.
+          secret: approval.secret,
+          fields: approval.fields,
+          operation: approval.operation,
+          origin: location.origin,
+          onSent: () => { status.textContent = `Waiting for ${name}…`; },
+          signal: stop.signal,
+          deadline: approval.life.deadline,
+        });
+        // Ended under the approval (deadline, pagehide, Escape): the screen already said so; nothing more to draw.
+        if (gone) return;
+        if (result.done) {
+          const approved: Approved = { kind: "join_machine", device: name, ...(result.rejoined ? { rejoined: true } : {}) };
+          dispose();
+          hooks.onApproved(approved);
+          if (hooks.showSuccess) hooks.showSuccess(approved); else mountDeviceApprovalSuccess(host, approved);
+        } else if (result.reason === "ended") {
+          end();
+        } else if (result.reason !== "cancelled") {
+          dispose();
+          renderError(host, true, approveFailureText(result.reason, name), errorBack(hooks));
+        }
+      } catch (failure: unknown) {
+        if (gone) return;
+        // 401 or 403 from the tap (device-approve-start, -finish, or the account's wraps): the request expired, was
+        // used, or this session may no longer approve it (`deviceApprovalError`). None can be tried again, so the secret
+        // goes now and the request is over, through the caller's ended state like every other end (#801).
+        if (failure instanceof AuthError && (failure.status === 401 || failure.status === 403)) {
+          end();
+          return;
+        }
+        if (failure instanceof JoinEngineError) {
+          dispose();
+          renderError(host, true, engineText(failure), errorBack(hooks));
+          return;
+        }
+        // The tap was cancelled or the passkey can't approve: nothing was sent, so the person may try again.
+        approving = false;
+        button.disabled = false;
+        back.disabled = false;
+        status.textContent = "";
+        error.textContent = safeAuthMessage(failure);
+      } finally {
+        waiting.done();
+      }
+    })();
+  });
 }
 
+/** A relay the server no longer holds for this session: the request is over. */
+function isGone(error: unknown): boolean {
+  return error instanceof AuthError && (error.status === 401 || error.status === 403);
+}

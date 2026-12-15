@@ -20,7 +20,7 @@
 import { afterEach, beforeEach, expect, jest, test } from "bun:test";
 import { installFakeIndexedDb } from "../test/fake-indexeddb";
 import {
-  addSecondPasskey, AuthError, failedAttempt, loginWithPasskey, logout, ownerGenesisSettled, post, registerOwner, RIGHT_AFTER_CREATE_LIMIT_MS,
+  addSecondPasskey, approveJoinLinkTap, AuthError, failedAttempt, loginWithPasskey, logout, ownerGenesisSettled, post, registerOwner, RIGHT_AFTER_CREATE_LIMIT_MS,
   rosterSignInSettled, setupTokenLife, UnreachableError, useSignerPublicKey,
 } from "./auth";
 import { openSignerSeed, rosterAnchorMissing, sealSignerSeed, signerOnOtherPasskey, signerPrfInput } from "./roster-signer";
@@ -1041,4 +1041,98 @@ test("a press that cannot reach the server makes nothing and says so; the next p
   expect(setupPressNote()).toBeUndefined();
   expect(allSeedsWiped()).toBe(true);
   await signOut();
+});
+
+/** A join request's user code, for the Approve tap. */
+const JOIN_CODE = "AbCdEfGhIjKlMnOp";
+
+/**
+ * The Approve tap of a join link (`approveJoinLinkTap`) against a fake server holding one signer wrap, with the clock
+ * under the test's hand: `jump` says at which `Date.now()` read after the passkey prompt the deadline has passed (1: the
+ * check right after the prompt; 2: the one before `device-approve-finish`). Returns what the tap threw and the seeds the
+ * page opened.
+ */
+async function tapPastDeadline(jump: 1 | 2): Promise<{ failure: unknown; opened: Uint8Array[] }> {
+  const realNow = Date.now;
+  const start = realNow();
+  const deadline = start + 60_000;
+  let prompted = false;
+  let reads = 0;
+  // Timers don't run on a frozen page; only the clock moves. Each read after the prompt counts.
+  Date.now = () => (prompted && ++reads >= jump ? deadline + 1 : start);
+  const { entry } = await signerWrap(new Uint8Array(64).fill(9));
+  Object.assign(answers, {
+    session: { user_id: USER, username: "u", display_name: "U", device: "Browser", fresh: 0 },
+    wraps: [{ kind: "passkey", key_id: KEY_ID, prf_input: VAULT_INPUT, wrap: {} }, entry],
+    "device-approve-start": { ceremony: "ceremony", options: { publicKey: { challenge: "AAAA" } } },
+    "device-approve-finish": { ok: true },
+  });
+  getPlan = [async (answer) => {
+    const credential = await answer();
+    prompted = true;
+    return credential;
+  }];
+  try {
+    const failure = await withFakes(() => approveJoinLinkTap(JOIN_CODE, undefined, deadline).catch((error: unknown) => error));
+    return { failure, opened: seeds.filter((seed) => seed.length === 64) };
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+test("a passkey prompt that resolves past the join link's deadline finishes nothing and opens no seed", async () => {
+  const { failure, opened } = await tapPastDeadline(1);
+  expect(failure).toMatchObject({ status: 401 });
+  expect(seen).toContain("device-approve-start");
+  expect(seen).not.toContain("device-approve-finish");
+  expect(opened).toHaveLength(0);
+});
+
+test("a deadline that passes while the seed opens sends no device-approve-finish, and the opened seed is zeroed", async () => {
+  const { failure, opened } = await tapPastDeadline(2);
+  expect(failure).toMatchObject({ status: 401 });
+  expect(seen).not.toContain("device-approve-finish");
+  expect(opened).toHaveLength(1);
+  expect(opened[0]!.every((byte) => byte === 0)).toBe(true);
+});
+
+/**
+ * Run the Approve tap with the clock jumping past the join link's deadline as soon as the fake server has answered
+ * `action`, the way a page frozen while that request was in flight wakes up late (#801). Resolves with
+ * what the tap threw.
+ */
+async function tapLateAfter(action: string): Promise<unknown> {
+  const realNow = Date.now;
+  const start = realNow();
+  const deadline = start + 60_000;
+  Date.now = () => (seen.includes(action) ? deadline + 1 : start);
+  const { entry } = await signerWrap(new Uint8Array(64).fill(9));
+  Object.assign(answers, {
+    session: { user_id: USER, username: "u", display_name: "U", device: "Browser", fresh: 0 },
+    wraps: [{ kind: "passkey", key_id: KEY_ID, prf_input: VAULT_INPUT, wrap: {} }, entry],
+    "device-approve-start": { ceremony: "ceremony", options: { publicKey: { challenge: "AAAA" } } },
+    "device-approve-finish": { ok: true },
+  });
+  try {
+    return await withFakes(() => approveJoinLinkTap(JOIN_CODE, undefined, deadline).catch((error: unknown) => error));
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+test("a session check that answers past the join link's deadline asks for no wraps and starts nothing", async () => {
+  const failure = await tapLateAfter("session");
+  expect(failure).toMatchObject({ status: 401 });
+  expect(seen).toContain("session");
+  expect(seen).not.toContain("wraps");
+  expect(seen).not.toContain("device-approve-start");
+  expect(prompts).toHaveLength(0);
+});
+
+test("a device-approve-start that answers past the join link's deadline opens no passkey prompt", async () => {
+  const failure = await tapLateAfter("device-approve-start");
+  expect(failure).toMatchObject({ status: 401 });
+  expect(seen).toContain("device-approve-start");
+  expect(prompts).toHaveLength(0);
+  expect(seen).not.toContain("device-approve-finish");
 });

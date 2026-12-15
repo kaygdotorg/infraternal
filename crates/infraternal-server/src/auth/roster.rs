@@ -311,7 +311,9 @@ mod tests {
             peer, calls,
         ));
         let agent = crate::embedded::EmbeddedAgent::from_test_socket(socket);
-        let sync = tokio::spawn(crate::remote_runtime::sync_embedded_roster(&agent, feed));
+        let sync = tokio::spawn(crate::remote_runtime::sync_embedded_roster(
+            &agent, feed, None,
+        ));
         let (action, _) = tokio::time::timeout(std::time::Duration::from_secs(5), seen.recv())
             .await
             .expect("the server host's agent was never offered the roster")
@@ -322,14 +324,15 @@ mod tests {
         host.abort();
     }
 
-    /// Installing the keeper wakes the local link, but the server host stays unanchored after the
-    /// setup genesis until hosts can take an anchor through the join link (#801 L1, #994): the
-    /// follower offers `roster.sync` and never `roster.genesis_admit`, and the setup finish's
-    /// direct admit offers nothing either. So its peer gate keeps admitting every host. The L1
-    /// land turns this test back into "offers its pin".
+    /// Installing the keeper wakes the local link, and the server host takes its anchor from the
+    /// setup genesis (#801 L1 slice d): an unanchored host that answers `roster.sync` with no
+    /// head is offered `roster.genesis_admit` with the generation-zero head and the exact signed
+    /// genesis, and the setup finish's direct admit offers the same. From #994 until slice d
+    /// neither offered anything, so the Relay role the genesis gives this host was never in
+    /// force: a role holds only on a verified roster.
     #[cfg(all(feature = "remote", target_os = "linux"))]
     #[tokio::test]
-    async fn the_server_host_stays_unanchored_after_setup_genesis_until_link_join() {
+    async fn the_server_host_anchors_on_the_setup_genesis() {
         use base64::engine::general_purpose::STANDARD;
         use infraternal_roster::keeper::Keeper;
         use infraternal_roster::{
@@ -375,25 +378,31 @@ mod tests {
             ),
         );
         let agent = crate::embedded::EmbeddedAgent::from_test_socket(socket);
-        let sync = tokio::spawn(crate::remote_runtime::sync_embedded_roster(&agent, feed));
+        let sync = tokio::spawn(crate::remote_runtime::sync_embedded_roster(
+            &agent, feed, None,
+        ));
         assert!(
             auth.join_keeper
                 .install(super::super::join_keys::JoinKeys::new(keeper))
         );
-        let (answered, _) = tokio::time::timeout(std::time::Duration::from_secs(5), seen.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(answered, "roster.sync");
-        assert!(
-            !crate::remote_runtime::admit_embedded_genesis(&agent.downgrade(), &feed_for_finish)
+        let mut next = async || {
+            tokio::time::timeout(std::time::Duration::from_secs(5), seen.recv())
                 .await
-        );
+                .expect("the server host was not offered its next call")
+                .unwrap()
+                .0
+        };
+        assert_eq!(next().await, "roster.sync");
+        assert_eq!(next().await, "roster.genesis_admit");
         sync.abort();
         let _ = sync.await;
-        while let Ok((answered, _)) = seen.try_recv() {
-            assert_ne!(answered, "roster.genesis_admit");
-        }
+        assert!(
+            crate::remote_runtime::admit_embedded_genesis(&agent.downgrade(), &feed_for_finish)
+                .await,
+            "the setup finish offered its host nothing"
+        );
+        // The follower may still have caught the host up with one more `roster.sync`.
+        while next().await != "roster.genesis_admit" {}
         drop(agent);
         host.abort();
     }

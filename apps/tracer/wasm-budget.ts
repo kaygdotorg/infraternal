@@ -58,7 +58,9 @@ export const WASM_BUDGETS: readonly WasmBudget[] = [
     // (browser-peer.on-demand.ts). With the first-anchor codec (FA2, #897) it measured 308,372 B gzip / 226,833 B
     // Brotli (897,787 B as written), up 4,293 / 3,402 B on dev's 304,079 / 223,431. That growth is over the +4 KB gzip /
     // +3 KB Brotli allowance FA2 was given; kayg accepted it on 2026-12-13 ("that's fine"). The row below still has
-    // 11,116 / 7,663 B of room, so it is unchanged.
+    // 11,116 / 7,663 B of room, so it is unchanged. With the join-link stack wipe and the wiped-secret refusal
+    // (#801 L1 b, l1-cut2, x86 build on hd01) it measures 313,327 / 229,698 B (910,487 B as written), up 479 / 146
+    // on dev's 312,848 / 229,552, leaving 6,161 / 4,798 B of room.
     label: "browser peer",
     path: /^infraternal_browser_peer_bg-[0-9a-z]{8}\.wasm$/,
     loads: "on demand",
@@ -79,17 +81,19 @@ export const WASM_BUDGETS: readonly WasmBudget[] = [
     optional: true,
   },
   {
-    // The roster signer (#801 U5, packages/browser-signer): fetched only inside an owner setup ceremony, when the
-    // server says a genesis is needed (roster-genesis.on-demand.ts), never at sign-in. Its own module apart from the
-    // browser peer (D-M4, provisional until D-M4's layout is final). The owner pre-approved this row at measured + 5%
-    // (2026-12-12), not the + 4 KiB of the rows above.
-    // Measured 138,487 B gzip / 93,851 B Brotli (453,684 B as written) on build-std (aarch64) in run jsetup3o
-    // (#801); the row is that + 5%, rounded up.
+    // The roster signer (#801 U5, packages/browser-signer): fetched only inside a passkey ceremony that signs the
+    // roster: owner setup, when the server says a genesis is needed (roster-genesis.on-demand.ts), and approving a
+    // device's join link (join-engine.ts, D533). Never at sign-in. Its own module apart from the browser peer (D-M4,
+    // provisional until D-M4's layout is final). The owner sets this row at measured + 5% (2026-12-12, again in
+    // D534), not the + 4 KiB of the rows above.
+    // Measured 182,929 B gzip / 127,780 B Brotli (625,474 B as written) on build-std (aarch64) at f40be670ab, with
+    // the join answer (#801 L1 b); the row is that + 5%, rounded up. Before it: 138,487 / 93,851 (453,684 B).
+    // At the l1-cut2 head (x86 build on hd01, the bytes vendored): 182,850 / 126,770 (628,180 B as written).
     label: "roster signer",
     path: /^infraternal_browser_signer_bg-[0-9a-z]{8}\.wasm$/,
     loads: "on demand",
-    gzip: 145412,
-    brotli: 98544,
+    gzip: 192076,
+    brotli: 134169,
   },
   {
     // Search (search-wire.ts): loaded by the search worker on the first search. Measured 88,745 B gzip /

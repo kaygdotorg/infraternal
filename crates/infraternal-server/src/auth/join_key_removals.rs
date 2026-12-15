@@ -46,7 +46,7 @@ impl JoinKeys {
     ) -> Result<T> {
         let keeper = self.keeper.clone();
         tokio::task::spawn_blocking(move || {
-            let mut keeper = keeper.lock().map_err(|_| Error::RemoteUnavailable)?;
+            let mut keeper = keeper.lock().map_err(|()| Error::RemoteUnavailable)?;
             op(&mut keeper).map_err(|_| Error::RemoteUnavailable)
         })
         .await

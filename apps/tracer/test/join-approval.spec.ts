@@ -8,6 +8,7 @@
 import { expect, test, type Page } from "playwright/test";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
+import { skipOwnDeviceStep } from "./helpers/owner-setup";
 
 const CODE = "AbCdEfGhIjKlMnOp";
 const FINGERPRINT = "SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AbCde";
@@ -162,6 +163,7 @@ async function signUpWithVirtualPasskey(page: Page): Promise<void> {
   await expect(page.getByRole("heading", { name: "Save your recovery key" })).toBeVisible();
   await page.locator(".auth-check").click();
   await page.getByRole("button", { name: "Open infraternal" }).click();
+  await skipOwnDeviceStep(page);
   await expect(page.getByText("TEST DOUBLE")).toBeVisible();
 
 }

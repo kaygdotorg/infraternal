@@ -103,11 +103,9 @@ pub(crate) fn registry_at(
     )
 }
 
-/// The mesh peer gate of an installed host: no `WireGuard` key is accepted while the host
-/// re-joins a roster (#801 L1); otherwise a key is accepted when this host holds no verified
-/// roster yet (an exception dated 2026-12-12, extended 2026-12-13 until hosts can take an
-/// anchor through the join link, #801 L1, #994), or when its verified roster lists the key for
-/// a live host. Each check is one map lookup on the view published last (no signature check,
+/// The mesh peer gate of an installed host: a `WireGuard` key is accepted only when this host's
+/// verified roster lists it for a live host; with no anchor yet, or while the host re-joins a
+/// roster, none is (#801 L1). Each check is one map lookup on the view published last (no signature check,
 /// no lock held across the node's apply), and roster publications also remove any installed
 /// peers that have lost admission. Linux and macOS hosts use this one gate (#876, D531).
 #[cfg(all(
@@ -237,9 +235,7 @@ pub(crate) fn registry_at_with_mesh_state(
         };
         // A host accepts only the peers its own verified roster lists (U5 S3, #801, D491). That
         // holds for the server's own host too (D436): it keeps a roster like any other host.
-        // Before it holds an anchor the gate admits everything: an exception dated 2026-12-12,
-        // extended 2026-12-13 (#994) until hosts can take an anchor through the join link
-        // (#801 L1); the L1 land removes it.
+        // Before it holds an anchor the gate admits no peer (#801 L1 slice d).
         #[cfg(feature = "remote")]
         let plugin = if gates_peers(mode) {
             protect_mesh_roles(
@@ -413,8 +409,8 @@ fn darwin_peer_gate(mode: ExecutionMode) -> Option<infraternal_plugin_mesh::peer
 /// With `peer_gate` (every remote Mac, #876, D531) the node accepts only the peers this host's
 /// verified roster lists, exactly as a Linux host does: the saved peers are filtered before the
 /// utun comes back, each chunk and complete revision is filtered, and each roster publication
-/// removes installed peers that lost admission. A Mac with no anchor admits every peer until hosts
-/// can take an anchor through the join link, like a Linux host (#801 L1, #994, D532).
+/// removes installed peers that lost admission. A Mac with no anchor admits no peer, like a
+/// Linux host (#801 L1 slice d, D532).
 #[cfg(all(feature = "mesh", target_os = "macos"))]
 fn darwin_mesh_plugin(
     state: Option<&std::path::Path>,

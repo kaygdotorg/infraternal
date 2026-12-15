@@ -11,23 +11,24 @@
 //! - `<data>/node-identity/roster/`: the [`HostPin`] store (checkpoint, change log, pin).
 //!
 //! Other code reads [`verified`] or follows [`watch`]; both change only after a newer generation
-//! is verified and stored. A host with no anchor yet has no verified roster (`None`). Exception
-//! dated 2026-12-12, extended 2026-12-13 (#994): such a host admits every mesh peer
-//! ([`Published::admits`]) until hosts can take an anchor through the join link (#801 L1). The
-//! setup genesis alone does not end it: no host but the server's own can anchor from it, so
-//! refusing unanchored peers now would cut every host off from every other. Until L1 the server
-//! does not offer its own host that genesis either (`remote_runtime.rs`,
-//! `SERVER_HOST_ANCHORS_AT_GENESIS`), so the server's host admits other hosts too. The L1 land
-//! removes this exception.
+//! is verified and stored. A host with no anchor yet has no verified roster (`None`) and admits
+//! no mesh peer ([`Published::admits`], #801 L1 slice d). Every host takes its anchor before
+//! it peers: the server's own host from the setup genesis (`remote_runtime.rs`,
+//! `SERVER_HOST_ANCHORS_AT_GENESIS`), every other host when `up` pins its link join before
+//! the first start. A host joined by link is admitted by the others as soon as its approval
+//! commits and the server offers them the new head. The open rule that admitted every peer
+//! before an anchor (2026-12-12 to L1, #994) is gone on Linux and macOS at once (#876, D532):
+//! with join links the only way in, it could only ever help a peer the roster never listed.
 //!
-//! Linux and macOS hosts run the same module and the same admission rule, the exception above
-//! included (#876, D531): the mesh peer gate that asks it (`plugins.rs`, `roster_peer_gate`) is
-//! wired into the Linux node and the Mac node alike. Only identity rotation under the roster
+//! Linux and macOS hosts run the same module and the same admission rule (#876, D531): the
+//! mesh peer gate that asks it (`plugins.rs`, `roster_peer_gate`) is wired into the Linux node
+//! and the Mac node alike. Only identity rotation under the roster
 //! (`host_rotation`) is Linux-only; its hooks below are compiled out on macOS.
 //!
 //! # Sync on reconnect (`roster.sync`)
 //!
-//! When the server links to this host it calls `roster.sync` with its head tuple and at most one
+//! When the server links to this host, and after every change its keeper commits while the host
+//! is linked (#801 L1 slice d), it calls `roster.sync` with its head tuple and at most one
 //! change (the control channel carries at most 32 KiB of JSON, and one change with its
 //! composite signatures is about 14 KB raw). [`sync`] compares heads first: with equal heads it
 //! answers at once, with no signature check and no disk access. Only when the host is behind
@@ -50,10 +51,10 @@
 //! The one exception is the server's own host (D436): the server's deliberate re-genesis
 //! clears its lock with [`genesis_reset`], accepted only on the socketpair the server started
 //! this infraternal agent on. After the keeper installs the new genesis, the same socket
-//! offers the generation-zero head and signed genesis to [`genesis_admit`] (switched off on the
-//! server side until #801 L1, #994). The host verifies its own record before pinning the roster
-//! and uses `roster.sync` for later changes. Every
-//! other host comes back by link re-pair.
+//! offers the generation-zero head and signed genesis to [`genesis_admit`] (off on the server
+//! side from #994 until #801 L1 slice d). The host verifies its own record before pinning the
+//! roster and uses `roster.sync` for later changes. Every other host comes back by link
+//! re-pair.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -88,9 +89,8 @@ struct Held {
 /// The verified roster and the admission policy in effect at the same instant.
 #[derive(Clone)]
 pub enum Published {
-    /// No anchor has been installed yet. Exception dated 2026-12-12, extended 2026-12-13 (#994):
-    /// it admits every mesh peer until a host can take an anchor through the join link (#801
-    /// L1); the L1 land removes it, on Linux and macOS at once (#876, D532).
+    /// No anchor has been installed yet: no mesh peer is admitted, on Linux and macOS alike
+    /// (#801 L1 slice d, #876).
     Unanchored,
     /// The holder verified and stored this roster.
     Verified(Arc<PinnedView>),
@@ -110,14 +110,13 @@ impl Published {
         }
     }
 
-    /// Read admission at this published position. [`Self::Unanchored`] admits every key until
-    /// hosts can take an anchor through the join link (exception dated 2026-12-12, extended
-    /// 2026-12-13, #994; removed by the #801 L1 land).
+    /// Read admission at this published position: only a key the verified roster lists for a
+    /// live host. Without a verified roster (no anchor yet, re-joining, or a roster that failed
+    /// to verify) nothing is admitted.
     pub(crate) fn admits(&self, key: &[u8; 32]) -> bool {
         match self {
-            Self::Unanchored => true,
             Self::Verified(view) => view.peer_by_wireguard(key).is_some(),
-            Self::Rejoining | Self::Closed => false,
+            Self::Unanchored | Self::Rejoining | Self::Closed => false,
         }
     }
 }
@@ -172,9 +171,9 @@ fn held_from_disk(home: Option<&IdentityHome>) -> Held {
     }
 }
 
-/// Whether this host's mesh node may keep a peer with `WireGuard` key `key`: never while it
-/// re-joins (#801 L1), else only a peer its verified roster lists, and every peer before it
-/// holds an anchor (U5 S3).
+/// Whether this host's mesh node may keep a peer with `WireGuard` key `key`: only a peer its
+/// verified roster lists (U5 S3); never before it holds an anchor or while it re-joins (#801
+/// L1).
 #[must_use]
 pub fn admits_peer(key: &[u8; 32]) -> bool {
     admits_peer_in(held(), key)

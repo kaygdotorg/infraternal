@@ -1,6 +1,6 @@
 /** The browser reviews a join request only in the exact shape the server promises, for the link form that opened it (#263). */
 import { afterEach, expect, test } from "bun:test";
-import { AuthError, JOIN_LINK_REQUIRED, approveDeviceApproval, inspectDeviceApproval } from "./auth";
+import { AuthError, JOIN_LINK_REQUIRED, JOIN_NO_SIGNER, approveDeviceApproval, approveJoinLinkTap, inspectDeviceApproval } from "./auth";
 import { shortFingerprint } from "./key-fingerprint";
 
 const FINGERPRINT = "SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AbCde";
@@ -18,6 +18,9 @@ function server(answer: unknown, status = 200): Array<{ url: string; body: unkno
 }
 
 const join = { kind: "join_machine", hostname: "build-01", mode: "system", key_fingerprint: FINGERPRINT };
+
+/** A deadline well ahead, for taps that aren't about the deadline. */
+const LATER = Date.now() + 60 * 60 * 1000;
 
 test("a join request is read as hostname, mode and key fingerprint, and the code goes in the body", async () => {
   const seen = server(join);
@@ -160,12 +163,104 @@ test("a host review without link fields says so, and malformed fields are no rev
   }
 });
 
-test("an untagged host's approval is refused with the scan sentence (#801)", async () => {
-  server({ error: "scan the code on the host's screen to approve", code: "join_link_required" }, 409);
+test("an untagged device's approval is refused with the scan sentence (#801)", async () => {
+  server({ error: "scan the code on the device's screen to approve", code: "join_link_required" }, 409);
   await expect(approveDeviceApproval(CODE, "join_machine")).rejects.toMatchObject({ message: JOIN_LINK_REQUIRED, status: 409 });
 });
 
-test("the page has no way to answer a host's join link: web never (kayg 2026-12-11 18:20, #801)", async () => {
+test("the page answers a join link only through the engine's signer (D533, #801 L1 b)", async () => {
+  // The tab approves with its admin key (D533), and the answer is signed only inside the roster signer WebAssembly:
+  // auth.ts has the Approve tap, never a call that sends a proposal or a tag it made itself.
   const auth = await import("./auth");
   for (const name of ["proposeJoinAnswer", "readJoinLinkStatus"]) expect(name in auth).toBe(false);
+  expect(typeof auth.approveJoinLinkTap).toBe("function");
+});
+
+test("the Approve tap refuses a malformed code before any request (#801 L1 b)", async () => {
+  const seen = server({});
+  await expect(approveJoinLinkTap("short", undefined, LATER)).rejects.toBeInstanceOf(AuthError);
+  await expect(approveJoinLinkTap("E".repeat(43), undefined, LATER)).rejects.toBeInstanceOf(AuthError);
+  expect(seen).toEqual([]);
+});
+
+test("the Approve tap opens nothing when no passkey holds the signing key (#801 L1 b)", async () => {
+  const answers: Record<string, unknown> = {
+    "/auth/session": { user_id: "11111111-1111-4111-8111-111111111111", username: "u", display_name: "U", device: "Browser", fresh: 0 },
+    "/auth/wraps": [{ kind: "passkey", key_id: "AQID", prf_input: "AAAA" }],
+  };
+  const seen: string[] = [];
+  globalThis.fetch = (async (url: string) => {
+    seen.push(url);
+    return new Response(JSON.stringify(answers[url] ?? {}), { status: 200, headers: { "Content-Type": "application/json" } });
+  }) as unknown as typeof fetch;
+  await expect(approveJoinLinkTap(CODE, undefined, LATER)).rejects.toMatchObject({ message: JOIN_NO_SIGNER });
+  // No ceremony started: the person is told before any passkey prompt.
+  expect(seen).toEqual(["/auth/session", "/auth/wraps"]);
+});
+
+
+test("an Approve tap whose session the server no longer accepts ends on that, not on \"no signer\"", async () => {
+  for (const status of [401, 403]) {
+    const seen: string[] = [];
+    globalThis.fetch = (async (url: string) => {
+      seen.push(url);
+      if (url === "/auth/session") {
+        return new Response(JSON.stringify({ user_id: "11111111-1111-4111-8111-111111111111", username: "u", display_name: "U", device: "Browser", fresh: 0 }),
+          { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response("{}", { status, headers: { "Content-Type": "application/json" } });
+    }) as unknown as typeof fetch;
+    const failure = await approveJoinLinkTap(CODE, undefined, LATER).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(AuthError);
+    expect((failure as AuthError).status).toBe(status);
+    expect((failure as AuthError).message).not.toBe(JOIN_NO_SIGNER);
+    expect(seen).toEqual(["/auth/session", "/auth/wraps"]);
+  }
+});
+
+test("approval calls never follow a redirect", async () => {
+  const redirects: Record<string, RequestRedirect | undefined> = {};
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    redirects[url] = init?.redirect;
+    return new Response(JSON.stringify({ ...join, link: null }), { status: 200, headers: { "Content-Type": "application/json" } });
+  }) as unknown as typeof fetch;
+  await inspectDeviceApproval(CODE, "join_machine");
+  await approveDeviceApproval(CODE, "join_machine").catch(() => undefined);
+  expect(redirects["/auth/device-inspect"]).toBe("error");
+  expect(redirects["/auth/device-approve-start"]).toBe("error");
+});
+
+test("an Approve tap past the join link's deadline sends nothing, and one that outlives it starts no ceremony", async () => {
+  // Already past: not even the session is asked.
+  const seen: string[] = [];
+  globalThis.fetch = (async (url: string) => {
+    seen.push(url);
+    return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+  }) as unknown as typeof fetch;
+  const past = await approveJoinLinkTap(CODE, undefined, Date.now() - 1).catch((error: unknown) => error);
+  expect(past).toMatchObject({ status: 401 });
+  expect(seen).toEqual([]);
+
+  // The deadline passes while the wraps are read (a frozen page, no timer): device-approve-start is never sent.
+  const realNow = Date.now;
+  let now = realNow();
+  const deadline = now + 1000;
+  Date.now = () => now;
+  try {
+    const asked: string[] = [];
+    globalThis.fetch = (async (url: string) => {
+      asked.push(url);
+      if (url === "/auth/session") {
+        return new Response(JSON.stringify({ user_id: "11111111-1111-4111-8111-111111111111", username: "u", display_name: "U", device: "Browser", fresh: 0 }),
+          { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      now = deadline + 1;
+      return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as unknown as typeof fetch;
+    const late = await approveJoinLinkTap(CODE, undefined, deadline).catch((error: unknown) => error);
+    expect(late).toMatchObject({ status: 401 });
+    expect(asked).toEqual(["/auth/session", "/auth/wraps"]);
+  } finally {
+    Date.now = realNow;
+  }
 });

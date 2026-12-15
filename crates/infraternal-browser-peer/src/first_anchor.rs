@@ -56,8 +56,16 @@ impl AnchorError {
 }
 
 /// The tab's own secret as a wiped-on-drop value. The page zeroes its copy.
+/// A secret that is all zero is a wiped copy, never a drawn one, and is
+/// refused like a short one (#801 L1 b).
 fn own_secret(bytes: &[u8]) -> Result<JoinSecret, AnchorError> {
-    JoinSecret::from_bytes(bytes).map_err(|_| AnchorError::Input("input: secret is not 32 bytes"))
+    JoinSecret::from_bytes(bytes).map_err(|error| {
+        AnchorError::Input(if error == join_link::TagError::Wiped {
+            "input: secret is all zero"
+        } else {
+            "input: secret is not 32 bytes"
+        })
+    })
 }
 
 /// The link for the tab to show (§3): `origin` is the tab's own

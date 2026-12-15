@@ -189,18 +189,21 @@ pub fn run_embedded(fd: i32, state: Option<std::path::PathBuf>) -> std::io::Resu
 
 /// Take the relay's UDP socket the server handed this process as `--relay-fd` (D436, #892
 /// plan r8) and give it to the mesh node, which runs every relay role on a clone of it.
+/// `port` is the relay port the server named beside it (`--relay-port`); the socket must be
+/// bound to it on every address, as the server's socket unit binds it (#801 L1 d).
 ///
 /// The inherited number is first made close-on-exec, so no shell or helper this process
 /// starts ever holds the relay's port; the node keeps its own close-on-exec duplicate as the
 /// master copy. Call it once, before [`run_embedded_with_mesh_state`].
 /// # Errors
-/// A standard or closed descriptor, or one that is not a bound UDP socket. The caller then
-/// runs without it: the relay stays off and says why, the infraternal agent still starts.
+/// A standard or closed descriptor, or one that is not a UDP socket bound to the relay's
+/// port. The caller then runs without it: the relay stays off and says why, the infraternal
+/// agent still starts.
 #[cfg(all(feature = "mesh", any(target_os = "linux", target_os = "macos")))]
-pub fn adopt_relay_socket(fd: i32) -> std::io::Result<()> {
+pub fn adopt_relay_socket(fd: i32, port: u16) -> std::io::Result<()> {
     infraternal_shim::protect_inherited_child_descriptor(fd)?;
     let socket = infraternal_shim::readiness::duplicate_inherited(fd)?;
-    infraternal_plugin_mesh::node_actions::set_relay_socket(socket)
+    infraternal_plugin_mesh::node_actions::set_relay_socket(socket, port)
 }
 
 /// Run the inherited-fd daemon with an independent mesh state path when the server owns it.

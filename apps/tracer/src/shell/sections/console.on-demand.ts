@@ -19,6 +19,7 @@ import { suffixRoute } from "../route";
 import { consoleTarget, isConsoleHostId, newTerminalItem, newTerminalTarget, terminalIdentity, terminalRoute, terminalTarget } from "./console-targets";
 import { consoleHosts, mountTerminal, type TerminalServices } from "./console-terminal";
 import { registerDesktopWindows } from "./desktop-windows";
+import { mountOwnDeviceChooser, ownDeviceTarget, type OwnDeviceServices } from "./own-device-chooser";
 import type { HostSetupHandoffs } from "./add-host.on-demand";
 
 /** Signed-in services shared with the existing product, scoped to the account. */
@@ -28,6 +29,8 @@ export interface ConsoleServices extends TerminalServices {
   readonly setupHandoffs?: HostSetupHandoffs;
   /** The account manages hosts, so a rootless host is offered "Allow full access" (#824). Absent: never offered. */
   readonly canManageHosts?: () => boolean;
+  /** Which device is the server's computer (§7.4). Absent: the Console offers no choice. */
+  readonly ownDevice?: OwnDeviceServices;
 }
 
 /** Registers the inventory, existing sessions, and the pending window used while a host opens a new shell. */
@@ -54,6 +57,15 @@ export function registerConsole(registry: WindowRegistry, services: ConsoleServi
     persist: false,
     mount: (context) => mountTerminalWindow(context, services),
   });
+  const own = services.ownDevice;
+  if (own) {
+    registry.register({
+      ...ownDeviceTarget,
+      title: "Where your server runs", icon: ICONS.link,
+      persist: false,
+      mount: (context) => mountOwnDeviceChooser(context, services, own),
+    });
+  }
   if (services.appWindows) registerDesktopWindows(registry, services.sessions, services.appWindows);
   const canManageHosts = services.canManageHosts;
   if (canManageHosts) registerHostAccess(registry, { sessions: services.sessions, canManageHosts });
@@ -90,7 +102,7 @@ interface ConsoleRow {
 }
 
 /** Shows every admitted terminal host, with its real sessions and only the actions it supports. */
-function mountInventory(context: ViewContext, { sessions, inventory, authority, canManageHosts }: ConsoleServices): MountedView {
+function mountInventory(context: ViewContext, { sessions, inventory, authority, canManageHosts, ownDevice }: ConsoleServices): MountedView {
   const notice = document.createElement("p");
   notice.setAttribute("role", "status");
   let rows = new Map<string, ConsoleRow>();
@@ -128,6 +140,12 @@ function mountInventory(context: ViewContext, { sessions, inventory, authority, 
       if (canManageHosts && canRaise(host, canManageHosts())) {
         add({ item: { id: `access:${host.id}`, title: "Allow full access", icon: ICON_KEY }, run: () => context.open(hostAccessTarget(host.id), "beside") });
       }
+      // The server's computer: the built-in row offers to pick its device, and the picked device offers another (§7.4).
+      if (ownDevice && host.id === "embedded") {
+        add({ item: { id: "own-device:choose", title: "Choose its device", detail: "If it's set up as a device, terminals open there", icon: ICONS.link }, run: () => context.open(ownDeviceTarget, "beside") });
+      } else if (ownDevice && host.id === ownDevice.get()) {
+        add({ item: { id: "own-device:change", title: "Choose another device", detail: `Opening ${ownDevice.name} opens this device`, icon: ICONS.link }, run: () => context.open(ownDeviceTarget, "beside") });
+      }
       for (const session of records) {
         const target = terminalTarget(host.id, session.id);
         add({
@@ -154,8 +172,8 @@ function mountInventory(context: ViewContext, { sessions, inventory, authority, 
 function mountTerminalWindow(context: ViewContext, services: ConsoleServices): MountedView {
   const pending = context.target.kind === "new-terminal";
   const target = pending ? undefined : terminalIdentity(context.target.ref);
-  const hostId = pending ? context.target.ref : target?.hostId;
-  if (!hostId || !isConsoleHostId(hostId)) {
+  const routed = pending ? context.target.ref : target?.hostId;
+  if (!routed || !isConsoleHostId(routed)) {
     context.body.textContent = "This terminal link is invalid. Open a session from Console.";
     return { dispose() {} };
   }
@@ -163,9 +181,21 @@ function mountTerminalWindow(context: ViewContext, services: ConsoleServices): M
   let visible = true;
   let attachment: ReturnType<typeof mountTerminal>;
   const setup = mountSetupStatus(context, services.setupHandoffs);
+  /**
+   * The device this window opens on. The built-in row's route (`embedded`, a window or link from before the server's
+   * computer was chosen as a device, §7.4) goes to the chosen device's ID while there is a choice: its row has then
+   * taken the built-in one's place. Read again at every try, so a choice cleared meanwhile falls back to the built-in
+   * row, and the window never binds to the built-in row while a choice waits for its device to be listed (#901 G3).
+   *
+   * An existing window's address keeps the built-in route: the shell remounts a window whose target changes, so
+   * rewriting it would bind the terminal twice. A reload and a split resolve it again the same way, and a new terminal's
+   * adopted session is addressed by the device it opened on (`adopt` below).
+   */
+  const resolveHost = (): string => routed === "embedded" ? services.ownDevice?.get() ?? routed : routed;
   /** A direct link may arrive before the live host list. Mount when its host becomes known. */
   const connect = (): void => {
     if (context.signal.aborted || attachment) return;
+    const hostId = resolveHost();
     const host = services.sessions.hosts().find((entry) => entry.id === hostId && !entry.state && !entry.device);
     if (!host) {
       context.body.textContent = "This device is unavailable. Check the device in Console, then try again.";

@@ -41,6 +41,7 @@ import type { ScreenCache } from "./screen-cache.on-demand";
 import { previewOwnDevice } from "../../mock-private-path.preview";
 import { reportShellExit } from "./exit-report";
 import { ConnectWatchdog } from "./connect-watchdog";
+import type { OwnDeviceChoice } from "./own-device-choice";
 
 /** The product's sessions service: terminal windows bound to real sessions, plus the host list the palette and sidebar read. */
 export interface LiveSessionsOptions {
@@ -67,6 +68,11 @@ export interface LiveSessionsOptions {
   isEndingSession?: (sessionId: string) => boolean;
   /** Reads saved retirement before an asynchronously loaded stream attaches. */
   getEndedSession?: (host: string, sessionId: string) => { status?: number } | undefined;
+  /**
+   * Where the person's pick of the device the server runs on is kept (`own-device-choice.ts`). Without it nothing is
+   * ever picked, and the server's name only reaches the built-in row.
+   */
+  ownDeviceChoice?: OwnDeviceChoice;
 }
 
 /** The live sessions service: the {@link SessionService} plus what the canvas needs to feed it hosts and devices. */
@@ -82,6 +88,13 @@ export interface LiveSessions extends SessionService {
   devices(): HostEntry[];
   /** Replaces remote admission while keeping locally enrolled hosts whose setup has not finished; returns removed identities. */
   replaceHosts(hosts: (HostEntry & { address?: string })[], keepWhileSettingUp?: readonly string[]): string[];
+  /** The installation ID of the device the person chose as the server's computer, or `undefined` (§7.4). */
+  ownDevice(): string | undefined;
+  /**
+   * Choose the listed device `id` as the server's computer, or clear the choice with `undefined`. An ID this page
+   * doesn't list, or a device that was retired, is refused and changes nothing; returns whether the choice changed.
+   */
+  chooseOwnDevice(id: string | undefined): boolean;
   dispose(): void;
 }
 
@@ -626,6 +639,27 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
     }
   }
 
+  /**
+   * The server's own computer once it is linked as an ordinary device (D512, #901 G3): the device the person chose for
+   * it (§7.4), found by its installation ID alone. Its infraternal agent opens terminals like any other device, so it
+   * takes the place of the built-in row that can't. A name never finds it: any device can call itself like the server,
+   * and a rename changes nothing (#901 G3). Nothing chosen, or the chosen device not listed: there is none.
+   *
+   * Only a device the Console would list counts: a pending one (still being set up) can't open terminals yet, and the
+   * Console leaves it out (`consoleHosts`), so hiding the built-in row for it would leave the server with no row at all
+   * (#901 G3). The choice is kept meanwhile; the device takes over once it is active.
+   */
+  const linkedOwnDevice = (): (HostEntry & { address?: string }) | undefined => {
+    const chosen = options.ownDeviceChoice?.get();
+    const entry = chosen ? remotes.get(chosen) : undefined;
+    return entry && !entry.state && !entry.device ? entry : undefined;
+  };
+  /** Drop the choice when its device left (removed, or retired and unreachable): the built-in row comes back. */
+  const dropOwnDeviceUnless = (kept: (id: string) => boolean): void => {
+    const chosen = options.ownDeviceChoice?.get();
+    if (chosen && !kept(chosen)) options.ownDeviceChoice?.set(undefined);
+  };
+
   return {
     bind(model, env): SessionBinding {
       const b = new Binding(model, env.changed, env.exited, env.showSessions, env.refused, env.connectionChanged, env.unreachable);
@@ -635,10 +669,16 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
     open(hostName, opts): WindowModel {
       // Explicit UUIDs and splits preserve affinity even when host labels are duplicated.
       const explicit = opts?.from?.hostId ?? (isCanonicalUuid(hostName) ? hostName : undefined);
+      // A window that has no device (no access) opens its splits and new windows with none either, before any name is
+      // looked up: a name alone never gives it one, the server's name included (#901 G3).
+      const refused = Boolean(opts?.from && !opts.from.hostId && opts.from.noAccess);
       const embeddedTarget = hostName === "embedded" || Boolean(opts?.from && !opts.from.hostId && !opts.from.noAccess && opts.from.host === host.name);
       const matches = [...remotes.values()].filter((entry) => entry.name === hostName);
-      const remote = explicit ? remotes.get(explicit) : !embeddedTarget && matches.length === 1 && hostName !== host.name ? matches[0] : undefined;
-      const local = !explicit && (embeddedTarget || hostName === host.name && matches.length === 0);
+      // The server's name, or a split of its built-in row, goes to the linked own computer when there is one (D512).
+      const linked = linkedOwnDevice();
+      const ownName = embeddedTarget || hostName === host.name;
+      const remote = refused ? undefined : explicit ? remotes.get(explicit) : ownName ? linked : matches.length === 1 ? matches[0] : undefined;
+      const local = !refused && !explicit && !linked && (embeddedTarget || hostName === host.name && matches.length === 0);
       return {
         id: `t-${randomUuid()}`, kind: "terminal", host: remote?.name ?? (local ? host.name : hostName),
         ...(remote ? { hostId: remote.id, ...(remote.user ? { user: remote.user } : {}), ...(remote.os ? { os: remote.os } : {}), ...(remote.address ? { address: remote.address } : {}) } : local ? { ...(host.user ? { user: host.user } : {}), ...(host.os ? { os: host.os } : {}) } : { noAccess: true }),
@@ -667,19 +707,40 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
       for (const entry of entries) remotes.set(entry.id, { ...entry });
       for (const [id, entry] of retained) remotes.set(id, entry);
       for (const id of wasOffline) if (remotes.has(id) && remotes.get(id)?.online !== false) deviceBack(id);
+      // This list is the server's whole inventory: a chosen device missing from it was removed.
+      dropOwnDeviceUnless((id) => remotes.has(id) && remotes.get(id)?.state !== "retired-unreachable");
       for (const listener of listeners) listener();
       return removed;
     },
-    forgetHost(id) { remotes.delete(id); for (const listener of listeners) listener(); },
+    forgetHost(id) {
+      remotes.delete(id);
+      dropOwnDeviceUnless((chosen) => chosen !== id);
+      for (const listener of listeners) listener();
+    },
+    ownDevice: () => options.ownDeviceChoice?.get(),
+    chooseOwnDevice(id) {
+      const choice = options.ownDeviceChoice;
+      if (!choice || choice.get() === id) return false;
+      if (id !== undefined) {
+        const entry = remotes.get(id);
+        if (!entry || entry.device || entry.state === "retired-unreachable") return false;
+      }
+      choice.set(id);
+      for (const listener of listeners) listener();
+      return true;
+    },
     devices(): HostEntry[] { return [...deviceHosts.values()]; },
     hosts(): HostEntry[] {
       // The server's own device can't serve private terminals yet (plan r2 §3): its terminals always wait "not yet",
-      // except in a preview build against the test double, which plays that device (`ownDevicePrivate`).
-      const embedded: HostEntry = { id: "embedded", name: host.name, ...(ownDevicePrivate ? {} : { privatePath: "not-yet" as const }), ...(host.user ? { user: host.user } : {}), ...(host.os ? { os: host.os } : {}) };
-      return [embedded, ...[...remotes.values()].map((entry) => {
+      // except in a preview build against the test double, which plays that device (`ownDevicePrivate`). Once that
+      // computer is linked as an ordinary device (D512), its row is the only one: a second "not yet" row would hide it.
+      const withPrivatePath = (entry: HostEntry): HostEntry => {
         const privatePath = privatePaths.get(entry.id);
         return privatePath ? { ...entry, privatePath } : entry;
-      })];
+      };
+      if (linkedOwnDevice()) return [...remotes.values()].map(withPrivatePath);
+      const embedded: HostEntry = { id: "embedded", name: host.name, ...(ownDevicePrivate ? {} : { privatePath: "not-yet" as const }), ...(host.user ? { user: host.user } : {}), ...(host.os ? { os: host.os } : {}) };
+      return [embedded, ...[...remotes.values()].map(withPrivatePath)];
     },
     onChange(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     activeClient: () => active?.client,

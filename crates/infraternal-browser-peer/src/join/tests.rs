@@ -76,10 +76,10 @@ fn open(offer: &HostOffer, s: &[u8; 32]) -> JoinApproval {
     approval
 }
 
-/// The page names every operation from its own roster and has nothing to answer with: a new
-/// host, a host with new keys and a host already live are all answered from one of the person's
-/// devices, never from the page (web never, kayg 2026-12-11 18:20). `JoinApproval` has no
-/// method that makes a tag or signs anything, so this checks the names the screen picks from.
+/// The page names every operation from its own roster, and this module has nothing to answer
+/// with: the tab's answer (D533) is signed only in the roster signer module, which checks the
+/// offer and the operation again. `JoinApproval` has no method that makes a tag or signs
+/// anything, so this checks the names the screen picks from.
 #[test]
 fn the_page_names_the_operation_and_answers_nothing() {
     let (offer, _) = host();
@@ -110,7 +110,7 @@ fn the_page_names_the_operation_and_answers_nothing() {
     assert_eq!(operation_name(approval.operation(&w.roster)), "anchor");
 }
 
-/// A wrong secret, a swapped offer or a short secret never opens.
+/// A wrong secret, a swapped offer, a short secret or a wiped (all-zero) one never opens.
 #[test]
 fn open_refuses_what_the_link_does_not_vouch_for() {
     let (offer, _) = host();
@@ -129,6 +129,12 @@ fn open_refuses_what_the_link_does_not_vouch_for() {
         Err(JoinError::Secret)
     ));
     assert_eq!(short, vec![0; 31]);
+    // A page copy that was already wiped never opens, even with a tag computed under zeros.
+    let mut wiped = vec![0; 32];
+    assert!(matches!(
+        JoinApproval::open(&mut wiped, &bytes, &offer.identity_key.0[..], &tag),
+        Err(JoinError::Secret)
+    ));
     let (swapped, _) = host();
     let mut s = [4; 32].to_vec();
     assert!(

@@ -206,6 +206,9 @@ export class JoinRequest {
     /**
      * Check the request; see [`JoinApproval::open`]. `secret` is zeroed in place.
      *
+     * The check runs inside [`scrubbed`], so the copies of the secret it leaves on the stack
+     * (the parsed key, the tag's HMAC state) are wiped before this returns, on every path.
+     *
      * # Errors
      * A `kind: detail` string.
      * @param {Uint8Array} secret

@@ -144,8 +144,7 @@ fn a_mac_installs_a_listed_peer_and_refuses_an_unlisted_one() {
 
 /// A gate that refuses every key (a re-joining host, or one whose roster could not be verified)
 /// leaves the Mac with no peer: none reaches the tunnel, the listed one included. An unanchored
-/// host gets the same refusal once hosts can anchor through the join link (#801 L1); until
-/// then its gate admits every key (#994, D532).
+/// host gets the same refusal (#801 L1 slice d, D532).
 #[test]
 fn a_gate_that_admits_nothing_installs_no_peer() {
     let directory = test_directory();

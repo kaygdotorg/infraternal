@@ -3,6 +3,7 @@ import { writeFile } from "node:fs/promises";
 import { expect as baseExpect, test, type Page, type TestInfo } from "playwright/test";
 import { KEY_SET } from "../src/perf-probe.on-demand";
 import { d375Row, FRAME_MS, latencyDisplay, PREDICTED_GLYPH_WORK_MS, RECONNECT_ALLOWANCE_MS, roundTripBoundMs } from "./latency-targets";
+import { skipOwnDeviceStep } from "./helpers/owner-setup";
 
 // A fresh proxied document loads assets before access is ready; its readiness wait is independent of speed budgets.
 const expect = baseExpect.configure({ timeout: 30_000 });
@@ -64,6 +65,7 @@ export async function terminalScenario(page: Page, testInfo: TestInfo, { perform
   expect(recoveryWords).toBe(24);
   await page.locator(".auth-check").click();
   await page.getByRole("button", { name: "Open infraternal" }).click();
+  await skipOwnDeviceStep(page);
   await expect(page.getByText("TEST DOUBLE")).toBeVisible();
   await expect.poll(() => page.evaluate(() => window.__tracerTestDouble?.isConnected() === true), { timeout: 30_000 }).toBe(true);
 

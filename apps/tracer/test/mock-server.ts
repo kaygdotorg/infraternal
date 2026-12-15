@@ -373,10 +373,14 @@ server.listen(PORT, HOST, () => {
  *   hosts offline for the moment before their agents are back.
  * - `/remote/ca/status` is `{available, initialized, locked, clock_healthy, roots}`; `POST /__mock/ca {locked}` sets it.
  * - `POST /__mock/remote-hosts {hosts}` replaces the list the specs want answered (and tells subscribers).
+ * - `POST /__mock/remote-hosts {hold: true}` keeps every `remote.host.list` call unanswered until `{hold: false}`, which
+ *   answers them with the list as it is then; neither changes the list. `GET /__mock/remote-hosts` says how many wait.
  */
 const MOCK_REMOTE_HOSTS: unknown[] | undefined = process.env.MOCK_REMOTE_HOSTS ? JSON.parse(process.env.MOCK_REMOTE_HOSTS) as unknown[] : undefined;
 /** The list `remote.host.list` answers with, as set by `MOCK_REMOTE_HOSTS` or `POST /__mock/remote-hosts`; undefined falls back to the app-window double's hosts. */
 let remoteHosts: unknown[] | undefined = MOCK_REMOTE_HOSTS;
+/** Answers for the `remote.host.list` calls held back while a spec holds the list (`{hold: true}`); undefined when not held. */
+let heldHostLists: Array<() => void> | undefined;
 /** The mesh the double serves, once a spec asks for one (`POST /__mock/mesh {grants, state, rules}`); without it every mesh action is unknown. */
 let meshDouble: FakeMeshServer | undefined;
 /** Whether the host-connections CA reads as locked now (`MOCK_CA_LOCKED=1` at start, `POST /__mock/ca`, `POST /__mock/restart`). */
@@ -425,8 +429,20 @@ async function routeHttp(request: IncomingMessage, response: ServerResponse): Pr
     const answer = privatePathLease(await readJson(request));
     return sendJson(response, answer.status, answer.json);
   }
+  if (url.pathname === "/__mock/remote-hosts" && request.method === "GET") return sendJson(response, 200, { held: heldHostLists?.length ?? 0 });
   if (url.pathname === "/__mock/remote-hosts" && request.method === "POST") {
-    remoteHosts = ((await readJson(request)) ?? {}).hosts as unknown[] | undefined;
+    const body = (await readJson(request)) ?? {};
+    if (body.hold === true) {
+      heldHostLists ??= [];
+      return sendJson(response, 200, { held: heldHostLists.length });
+    }
+    if (body.hold === false) {
+      const held = heldHostLists ?? [];
+      heldHostLists = undefined;
+      for (const answer of held) answer();
+      return sendJson(response, 200, { held: 0 });
+    }
+    remoteHosts = body.hosts as unknown[] | undefined;
     publishRemoteHosts();
     return sendJson(response, 200, hostListReply());
   }
@@ -1237,7 +1253,10 @@ function handleControlFrame(connection: Connection, frame: WireFrame): void {
       return;
     case "Call": {
       if (connection.welcomed && frame.callId > 0 && frame.actionId === "remote.host.list") {
-        sendFrame(connection.socket, 0, { type: "Result", callId: frame.callId, ok: true, json: new TextEncoder().encode(JSON.stringify(hostListReply())) });
+        const socket = connection.socket;
+        const answer = (): void => sendFrame(socket, 0, { type: "Result", callId: frame.callId, ok: true, json: new TextEncoder().encode(JSON.stringify(hostListReply())) });
+        if (heldHostLists) heldHostLists.push(answer);
+        else answer();
         return;
       }
       if (connection.welcomed && frame.callId > 0 && appwinEnabled && (frame.actionId.startsWith("desktop.") || frame.actionId === "remote.host.facts")) {
@@ -1814,6 +1833,7 @@ function resetMockState(): void {
   liveSessionIds.clear();
   sessionInventoryAvailable = true;
   remoteHosts = MOCK_REMOTE_HOSTS;
+  heldHostLists = undefined;
   meshDouble = undefined;
   resetPrivatePath();
   caLocked = process.env.MOCK_CA_LOCKED === "1";

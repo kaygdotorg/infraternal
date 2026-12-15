@@ -462,11 +462,16 @@ impl RemoteLink {
         // A retired host's reconnect is a delivery capability for one cleanup,
         // never a terminal/plugin/native-stream capability, even if misrouted.
         // That cleanup is the login revocation and, for a removal, the
-        // uninstall request that follows its receipt (#409).
+        // uninstall request that follows its receipt (#409). Between the two,
+        // a removal offers the roster (#965): `roster.sync` carries only
+        // keeper-signed changes the host verifies from its own anchor, so it
+        // grants nothing, and without it a host whose uninstall gate waits for
+        // its own signed removal would refuse the request.
         let cleanup_frame = match frame {
             Frame::Hello { .. } | Frame::Ping { .. } | Frame::Pong { .. } => true,
             Frame::Call { action_id, .. } => {
                 *action_id == "terminal.login.revoke"
+                    || *action_id == "roster.sync"
                     || *action_id == infraternal_plugin_remote::UNINSTALL.id
             }
             _ => false,

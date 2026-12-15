@@ -1,6 +1,7 @@
 //! Browser approval and machine admission for the hosts:join API scope (D336, D370, D449).
 
 use std::{
+    collections::HashMap,
     net::IpAddr,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
@@ -14,8 +15,8 @@ use axum::{
 };
 use infraternal_plugin_api::{is_join_key_id, storage::begin_immediate};
 use infraternal_roster::{
-    AccountId, AdminId, Approver, Delta, InstallMode, MachineKind, MachineRecord, Operation,
-    PolicyId, RequestId, RosterError, SetupPolicy, TagId,
+    AccountId, AdminId, Approver, Delta, InstallMode, InstallationId, MachineKind, MachineRecord,
+    Operation, PolicyId, RequestId, RosterError, SetupPolicy, TagId,
     codec::Reader,
     join_link::HostOffer,
     keeper::{Keeper, KeeperError, Receipt, SetupClaim, SetupProjectionReceipt, TrustedClock},
@@ -44,11 +45,79 @@ mod removals;
 /// with every host that fetches it.
 type CachedCheckpoint = (infraternal_roster::Pin, Arc<Vec<u8>>);
 
+/// The keeper behind its one lock, announcing every commit that moves its head (#801 L1 d).
+///
+/// Every Linux host keeps a roster it verified itself (a macOS host has no host roster yet,
+/// see the agent's `host_roster` module), and only the server can tell it the chain
+/// moved: hosts never ask. So each change the keeper commits (a join-link approval, a
+/// removal, a rotation, a setup claim) must wake the followers that offer `roster.sync`
+/// to the hosts, or a host would keep refusing a peer the roster already lists until it
+/// linked again. Waking from the lock itself, instead of from each place that orders a
+/// change, means a new kind of change cannot forget to.
+pub(super) struct HeldKeeper {
+    /// The keeper itself. Rusqlite and its durable writes run off the async executor.
+    keeper: Mutex<Keeper>,
+    /// Woken when a guard is dropped on a head other than the one it was taken on. Set once,
+    /// when the keeper enters its [`KeeperSlot`]; before that there is no one to wake.
+    moved: OnceLock<Arc<tokio::sync::watch::Sender<()>>>,
+}
+
+impl HeldKeeper {
+    /// Take the keeper's lock. The `Err` carries nothing: every caller treats a poisoned
+    /// keeper as unavailable.
+    pub(super) fn lock(&self) -> std::result::Result<KeeperGuard<'_>, ()> {
+        let keeper = self.keeper.lock().map_err(|_| ())?;
+        let before = keeper.head();
+        Ok(KeeperGuard {
+            keeper,
+            before,
+            moved: self.moved.get(),
+        })
+    }
+}
+
+/// The keeper while its lock is held. Dropping it wakes the slot's followers when the head
+/// moved meanwhile. Comparing heads costs one copy of a 72-byte tuple; a read never wakes
+/// anyone.
+pub(super) struct KeeperGuard<'a> {
+    /// The lock itself.
+    keeper: std::sync::MutexGuard<'a, Keeper>,
+    /// The head when the lock was taken.
+    before: infraternal_roster::HeadTuple,
+    /// Whom to wake, once the keeper is in its slot.
+    moved: Option<&'a Arc<tokio::sync::watch::Sender<()>>>,
+}
+
+impl std::ops::Deref for KeeperGuard<'_> {
+    type Target = Keeper;
+    fn deref(&self) -> &Keeper {
+        &self.keeper
+    }
+}
+
+impl std::ops::DerefMut for KeeperGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Keeper {
+        &mut self.keeper
+    }
+}
+
+impl Drop for KeeperGuard<'_> {
+    fn drop(&mut self) {
+        // Woken while the lock is still held, so a follower that wakes reads this head or a
+        // later one, never the one before.
+        if let Some(moved) = self.moved
+            && self.keeper.head() != self.before
+        {
+            moved.send_replace(());
+        }
+    }
+}
+
 /// A single writer, opened only when this deployment has a provisioned roster keeper.
 #[derive(Clone)]
 pub(super) struct JoinKeys {
-    /// Rusqlite and the keeper's durable writes run off the async executor.
-    keeper: Arc<Mutex<Keeper>>,
+    /// The keeper and its commit announcement.
+    keeper: Arc<HeldKeeper>,
     /// Never start unbounded blocking work or queue it behind the API database writer.
     work: Arc<Semaphore>,
     /// The roster runtime must attach presence before ephemeral keys are enabled.
@@ -222,11 +291,26 @@ impl JoinKeys {
     /// Own the single keeper connection and bound the number of in-flight writer jobs.
     pub(super) fn new(keeper: Keeper) -> Self {
         Self {
-            keeper: Arc::new(Mutex::new(keeper)),
+            keeper: Arc::new(HeldKeeper {
+                keeper: Mutex::new(keeper),
+                moved: OnceLock::new(),
+            }),
             work: Arc::new(Semaphore::new(PENDING_KEEPER_REQUESTS)),
             presence: Arc::default(),
             checkpoints: Arc::default(),
         }
+    }
+
+    /// Poison the keeper's lock, as a panic while holding it would (tests: a keeper that can
+    /// no longer be read). Only the mesh catch-up tests use it, so it builds with `mesh`.
+    #[cfg(all(test, feature = "mesh"))]
+    pub(super) fn poison(&self) {
+        let held = Arc::clone(&self.keeper);
+        let _ = std::thread::spawn(move || {
+            let _keeper = held.keeper.lock();
+            panic!("the keeper lock is poisoned on purpose");
+        })
+        .join();
     }
 
     /// One page of the signed chain for a browser catching up (#580): genesis when `after` is
@@ -238,7 +322,7 @@ impl JoinKeys {
     ) -> Result<(Option<Vec<u8>>, Vec<Vec<u8>>)> {
         let keeper = self.keeper.clone();
         tokio::task::spawn_blocking(move || {
-            let keeper = keeper.lock().map_err(|_| Error::RemoteUnavailable)?;
+            let keeper = keeper.lock().map_err(|()| Error::RemoteUnavailable)?;
             let genesis = match after {
                 None => Some(keeper.genesis().map_err(|_| Error::RemoteUnavailable)?),
                 Some(_) => None,
@@ -261,7 +345,7 @@ impl JoinKeys {
     ) -> Result<Receipt> {
         let keeper = self.keeper.clone();
         tokio::task::spawn_blocking(move || {
-            let mut keeper = keeper.lock().map_err(|_| Error::RemoteUnavailable)?;
+            let mut keeper = keeper.lock().map_err(|()| Error::RemoteUnavailable)?;
             if keeper
                 .view()
                 .admin(&admin)
@@ -306,9 +390,53 @@ pub(super) enum LinkOrder {
 }
 
 impl JoinKeys {
-    /// Order one join-link change (D498 §7 step 5.2). The keeper checks its approver and
-    /// possession proof by its usual rules; a moved head is [`LinkOrder::Stale`].
-    pub(super) async fn order_link_change(&self, change: Delta) -> LinkOrder {
+    /// Order one join-link change (D498 §7 step 5.2): `proposal`, the approver's signed
+    /// proposal for the request whose host offered `offer`, with the host's possession proof
+    /// `subject_sig` attached here.
+    ///
+    /// The server relays a proposal the approver chose, so before ordering it checks, under the
+    /// keeper's lock and at the head the change would build on, that the proposal carries
+    /// exactly this request's offer ([`join_link::check_proposal_for_offer`], the host's own
+    /// step 4.4 check). Without it an approver who also holds a poll token could commit another
+    /// host's change on this request, and this request's row would be approved for it
+    /// (#801). A proposal for any other host is [`LinkOrder::Refused`]. The keeper then
+    /// checks the approver and the possession proof by its usual rules; a moved head is
+    /// [`LinkOrder::Stale`].
+    ///
+    /// [`join_link::check_proposal_for_offer`]: infraternal_roster::join_link::check_proposal_for_offer
+    pub(super) async fn order_link_change(
+        &self,
+        proposal: infraternal_roster::join_link::Proposal,
+        subject_sig: RawSignature,
+        offer: Arc<HostOffer>,
+    ) -> LinkOrder {
+        self.order_with(move |keeper| {
+            let view = keeper.view();
+            // A moved head is stale before it is anything else: the proposal's rules are only
+            // checked on the state it builds on.
+            if proposal.delta().header.parent != view.head() {
+                return Err(LinkOrder::Stale);
+            }
+            infraternal_roster::join_link::check_proposal_for_offer(&view, &proposal, &offer)
+                .map_err(|_| LinkOrder::Refused)?;
+            Ok(proposal.attach_possession(subject_sig))
+        })
+        .await
+    }
+
+    /// Order a whole change with no offer to check, for test fixtures that set up the roster
+    /// (a host to anchor, a removal, new keys) through the same keeper.
+    #[cfg(test)]
+    pub(super) async fn order_fixture_change(&self, change: Delta) -> LinkOrder {
+        self.order_with(move |_| Ok(change)).await
+    }
+
+    /// Take the work permit and the keeper's lock, let `prepare` check what it must and build
+    /// the change (or answer at once), and order it if its parent is still the head.
+    async fn order_with(
+        &self,
+        prepare: impl FnOnce(&Keeper) -> std::result::Result<Delta, LinkOrder> + Send + 'static,
+    ) -> LinkOrder {
         let keeper = self.keeper.clone();
         let Ok(_work) = self.work.clone().try_acquire_owned() else {
             return LinkOrder::Refused;
@@ -316,6 +444,10 @@ impl JoinKeys {
         tokio::task::spawn_blocking(move || {
             let Ok(mut keeper) = keeper.lock() else {
                 return LinkOrder::Refused;
+            };
+            let change = match prepare(&keeper) {
+                Ok(change) => change,
+                Err(answer) => return answer,
             };
             if change.header.parent != keeper.view().head() {
                 return LinkOrder::Stale;
@@ -355,7 +487,7 @@ impl JoinKeys {
         let checkpoints = Arc::clone(&self.checkpoints);
         let wanted = *pin;
         tokio::task::spawn_blocking(move || {
-            let keeper = keeper.lock().map_err(|_| Error::RemoteUnavailable)?;
+            let keeper = keeper.lock().map_err(|()| Error::RemoteUnavailable)?;
             let head = keeper.head();
             if head.deployment != wanted.deployment
                 || head.generation != wanted.generation
@@ -418,7 +550,7 @@ impl JoinKeys {
             || Error::Anchor(infraternal_sign_in::anchor_request::AnchorRefusal::Unavailable);
         let keeper = self.keeper.clone();
         tokio::task::spawn_blocking(move || {
-            let keeper = keeper.lock().map_err(|_| unavailable())?;
+            let keeper = keeper.lock().map_err(|()| unavailable())?;
             let genesis_digest = keeper.head_at(0).ok().flatten().ok_or_else(unavailable)?;
             Ok(AnchorHeads {
                 deployment: keeper.head().deployment,
@@ -687,12 +819,24 @@ pub(crate) struct KeeperSlot {
     dir: OnceLock<PathBuf>,
     /// The open keeper.
     keys: OnceLock<JoinKeys>,
-    /// Wakes the embedded host's roster sync when a keeper is installed.
-    #[cfg(target_os = "linux")]
-    installed: tokio::sync::watch::Sender<()>,
-    /// Newest rotation ordered by this process, used to fence peer configuration.
-    #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
-    rotation_generation: std::sync::atomic::AtomicU64,
+    /// Wakes the hosts' roster followers when a keeper is installed and after every commit
+    /// that moves its head ([`HeldKeeper`]). See [`RosterFeed::changes`].
+    moved: Arc<tokio::sync::watch::Sender<()>>,
+    /// One roster turn per host, so the server never runs two `roster.sync` exchanges with the
+    /// same host at once (see [`RosterFeed::host_turn`]). Entries whose turn nobody holds or
+    /// waits for are dropped on the next lookup.
+    turns: Mutex<HashMap<InstallationId, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    /// The head each removed host's own removal produced, once found ([`Self::removal_head`]).
+    /// A removal never changes and the keeper is set once, so an entry never goes stale. It
+    /// holds at most [`REMOVAL_HEADS`] hosts (ENGINEERING P1).
+    removals: Mutex<RemovalHeads>,
+    /// How many times the keeper's changes were walked to find a removal (tests).
+    #[cfg(test)]
+    removal_walks: std::sync::atomic::AtomicUsize,
+    /// How long each [`RosterFeed::change_after`] waits before it reads, if set (tests: a
+    /// keeper too slow for the catch-up bound).
+    #[cfg(test)]
+    change_read_delay: Mutex<Option<std::time::Duration>>,
 }
 
 impl KeeperSlot {
@@ -709,22 +853,85 @@ impl KeeperSlot {
     /// Install the keeper the genesis ceremony just created. Returns `false` when one is
     /// already installed; the caller then must not have created a second.
     pub(super) fn install(&self, keys: JoinKeys) -> bool {
-        // `inspect` keeps one shape on every target: off Linux there is no roster sync to
-        // wake, and an early return followed by a bare `true` would read as a needless bool.
-        self.keys
-            .set(keys)
-            .inspect(|()| {
-                #[cfg(target_os = "linux")]
-                self.installed.send_replace(());
-            })
-            .is_ok()
+        let installed = self.adopt(keys);
+        if installed {
+            self.moved.send_replace(());
+        }
+        installed
+    }
+
+    /// Put `keys` in the slot, wired to wake this slot's followers on each commit. `false`
+    /// when the slot already holds a keeper; `keys` is then dropped unwired.
+    fn adopt(&self, keys: JoinKeys) -> bool {
+        // A keeper enters exactly one slot, so its announcement is still unset here.
+        let _ = keys.keeper.moved.set(Arc::clone(&self.moved));
+        self.keys.set(keys).is_ok()
+    }
+
+    /// The head `host`'s own removal produced, from [`Self::removals`] or, the first time, by
+    /// walking `keeper`'s changes from the newest down ([`removal_head`]) under the keeper lock
+    /// the caller holds. Only a found head is kept. A walk that finds nothing is rare (the
+    /// removal is no longer stored, or a read failed), and a failed read should be retried.
+    fn removal_head(
+        &self,
+        keeper: &Keeper,
+        host: InstallationId,
+    ) -> Option<infraternal_roster::HeadTuple> {
+        let mut removals = self
+            .removals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(head) = removals.get(host) {
+            return Some(head);
+        }
+        #[cfg(test)]
+        self.removal_walks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let head = removal_head(keeper, host)?;
+        removals.insert(host, head);
+        Some(head)
+    }
+
+    /// Hold at most `limit` removal heads from now on (tests: reach the bound with a few hosts).
+    #[cfg(test)]
+    pub(super) fn limit_removal_heads(&self, limit: usize) {
+        self.removals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .limit = limit;
+    }
+
+    /// How many removal heads are kept right now (tests).
+    #[cfg(test)]
+    pub(super) fn removal_heads_kept(&self) -> usize {
+        self.removals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .heads
+            .len()
+    }
+
+    /// Make every later [`RosterFeed::change_after`] wait `delay` before it reads (tests).
+    #[cfg(test)]
+    pub(super) fn slow_change_reads(&self, delay: std::time::Duration) {
+        *self
+            .change_read_delay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(delay);
+    }
+
+    /// How many times a removal was looked up by walking the keeper's changes (tests).
+    #[cfg(test)]
+    pub(super) fn removal_walks(&self) -> usize {
+        self.removal_walks
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// A slot that names `directory` and holds its keeper when the folder already has one.
     pub(super) async fn opened(directory: PathBuf) -> Arc<Self> {
         let slot = Self::default();
         if let Some(keys) = JoinKeys::open(directory.clone()).await {
-            let _ = slot.keys.set(keys);
+            slot.adopt(keys);
         }
         let _ = slot.dir.set(directory);
         Arc::new(slot)
@@ -743,7 +950,7 @@ impl KeeperSlot {
     #[cfg(test)]
     pub(super) fn holding(keys: JoinKeys) -> Arc<Self> {
         let slot = Self::default();
-        let _ = slot.keys.set(keys);
+        slot.adopt(keys);
         Arc::new(slot)
     }
 }
@@ -761,10 +968,95 @@ pub(crate) struct RosterFeed {
 }
 
 impl RosterFeed {
-    /// Wake when genesis installs the keeper in this process.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn installations(&self) -> tokio::sync::watch::Receiver<()> {
-        self.slot.installed.subscribe()
+    /// Wake when the chain hosts should follow has moved: genesis installed the keeper in this
+    /// process, or the keeper committed a change (#801 L1 d). Many commits in a burst wake a
+    /// follower once; it then reads the newest head. A follower subscribes before its first
+    /// sync, so a commit during that sync still wakes it afterwards.
+    pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.slot.moved.subscribe()
+    }
+
+    /// Wait for `host`'s roster turn and hold it until the guard drops (#801 L1 d).
+    ///
+    /// A host's infraternal agent answers one `roster.sync` at a time and refuses a second one
+    /// while the first runs. Without a turn, a mesh configuration's catch-up and the host's
+    /// commit follower could collide, and the refused one would leave the host a change behind,
+    /// a revocation included, until the next commit. Every exchange with one host (its
+    /// follower, the mesh catch-up, a rotation) takes this turn first; different hosts never
+    /// wait for each other.
+    pub(crate) async fn host_turn(&self, host: InstallationId) -> tokio::sync::OwnedMutexGuard<()> {
+        let turn = {
+            let mut turns = self
+                .slot
+                .turns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            turns.retain(|_, turn| turn.strong_count() > 0);
+            if let Some(turn) = turns.get(&host).and_then(std::sync::Weak::upgrade) {
+                turn
+            } else {
+                let turn = Arc::new(tokio::sync::Mutex::new(()));
+                turns.insert(host, Arc::downgrade(&turn));
+                turn
+            }
+        };
+        turn.lock_owned().await
+    }
+
+    /// Where `host` stands in the keeper's roster, read with the head in one keeper read
+    /// (#801 L1 d), or `None` when this deployment has no keeper yet.
+    ///
+    /// One read matters: with membership and head read apart, a host removed between the two
+    /// reads, followed by a join, would be offered a head past its removal and could fetch the
+    /// new machine's keys and addresses.
+    ///
+    /// A keeper that exists but cannot be read (its lock was poisoned by a panic, or the
+    /// blocking read failed) is [`Standing::Unreadable`], never `None`: callers treat "no
+    /// keeper" as a legacy deployment and let mesh work through, which must not happen for a
+    /// host that may have been removed.
+    pub(crate) async fn standing(&self, host: InstallationId) -> Option<Standing> {
+        self.slot.get()?;
+        let slot = Arc::clone(&self.slot);
+        let read = tokio::task::spawn_blocking(move || {
+            // The slot is set once and never cleared, so the keeper checked above is here.
+            let Some(Ok(keeper)) = slot.get().map(|keys| keys.keeper.lock()) else {
+                return Standing::Unreadable;
+            };
+            let view = keeper.view();
+            if view.machine(&host).is_some() {
+                Standing::Member(keeper.head())
+            } else if view.is_retired(&host) {
+                Standing::Removed(slot.removal_head(&keeper, host))
+            } else {
+                Standing::Unlisted
+            }
+        })
+        .await;
+        Some(read.unwrap_or(Standing::Unreadable))
+    }
+
+    /// The head `host` may be caught up to, or `None` when it may be offered nothing.
+    ///
+    /// - A live machine is offered the keeper's head.
+    /// - A removed machine is offered the head its own removal produced, and never one past
+    ///   it (#801 L1 d, with #965). That commit is how a removed host learns it was removed
+    ///   and uninstalls itself (D522), whether it was linked when the removal was signed or
+    ///   comes back later on the cleanup link. Everything up to it the host could already read
+    ///   while it was a member; nothing the keeper commits after the removal reaches it.
+    /// - A host the roster never listed, or whose removal is no longer in the keeper's
+    ///   changes, is offered nothing. Fails closed.
+    ///
+    /// Read through [`Self::standing`], so the head and the host's place in the roster come
+    /// from the same keeper read.
+    pub(crate) async fn head_for_host(
+        &self,
+        host: InstallationId,
+    ) -> Option<infraternal_roster::HeadTuple> {
+        match self.standing(host).await? {
+            Standing::Member(head) => Some(head),
+            Standing::Removed(head) => head,
+            Standing::Unlisted | Standing::Unreadable => None,
+        }
     }
 
     /// The generation-zero pin and signed genesis for first admission over the local socket.
@@ -793,6 +1085,18 @@ impl RosterFeed {
 
     /// The one change right after `generation`, or `None` at the head or on a read failure.
     pub(crate) async fn change_after(&self, generation: u64) -> Option<Vec<u8>> {
+        #[cfg(test)]
+        {
+            let delay = *self
+                .slot
+                .change_read_delay
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(delay) = delay {
+                // sleep: a keeper slower than the catch-up bound, on the paused test clock.
+                tokio::time::sleep(delay).await;
+            }
+        }
         let keeper = self.slot.get()?.keeper.clone();
         tokio::task::spawn_blocking(move || {
             let keeper = keeper.lock().ok()?;
@@ -804,30 +1108,119 @@ impl RosterFeed {
     }
 }
 
+/// Most removed hosts whose removal head [`KeeperSlot`] keeps. A removed host is looked up on
+/// each commit while its follower lives and again when its cleanup link connects, so the hosts
+/// worth keeping are the few removed recently; 256 heads are about 30 KB. A host past the
+/// bound is found again by walking the keeper's changes, which is correct, only slower.
+const REMOVAL_HEADS: usize = 256;
+
+/// The removal heads [`KeeperSlot::removal_head`] found, oldest first, at most `limit` of them.
+/// When full, the head found longest ago is dropped: a removal still being delivered is looked
+/// up again soon and comes back on its next walk.
+struct RemovalHeads {
+    /// Each kept host's removal head.
+    heads: HashMap<InstallationId, infraternal_roster::HeadTuple>,
+    /// The kept hosts in the order their heads were found, oldest first.
+    order: std::collections::VecDeque<InstallationId>,
+    /// How many heads are kept at most: [`REMOVAL_HEADS`], smaller in tests.
+    limit: usize,
+}
+
+impl Default for RemovalHeads {
+    fn default() -> Self {
+        Self {
+            heads: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            limit: REMOVAL_HEADS,
+        }
+    }
+}
+
+impl RemovalHeads {
+    /// The kept removal head of `host`, if it is still kept.
+    fn get(&self, host: InstallationId) -> Option<infraternal_roster::HeadTuple> {
+        self.heads.get(&host).copied()
+    }
+
+    /// Keep `head` for `host`, dropping the oldest kept heads to stay within the limit.
+    fn insert(&mut self, host: InstallationId, head: infraternal_roster::HeadTuple) {
+        if self.heads.insert(host, head).is_some() {
+            return;
+        }
+        self.order.push_back(host);
+        while self.order.len() > self.limit {
+            if let Some(oldest) = self.order.pop_front() {
+                self.heads.remove(&oldest);
+            }
+        }
+    }
+}
+
+/// Where one host stands in the keeper's roster, with the head it may read, all from one keeper
+/// read ([`RosterFeed::standing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Standing {
+    /// A live machine, at the keeper's head.
+    Member(infraternal_roster::HeadTuple),
+    /// A removed machine, with the head its own removal produced (`None` when that change is
+    /// no longer stored). It may read the chain up to its removal and nothing after; it takes
+    /// no mesh configuration.
+    Removed(Option<infraternal_roster::HeadTuple>),
+    /// A host the roster never listed: a legacy host the transport may still admit. It is
+    /// offered nothing of the chain.
+    Unlisted,
+    /// The keeper exists but could not be read, so where the host stands is unknown. It is
+    /// offered nothing and takes no mesh configuration until a read succeeds (fails closed).
+    Unreadable,
+}
+
+/// The head right after the change that removed `host`, read from the keeper's changes from
+/// the newest down. `None` when no stored change removes it or the changes cannot be read.
+fn removal_head(keeper: &Keeper, host: InstallationId) -> Option<infraternal_roster::HeadTuple> {
+    for generation in (1..=keeper.head().generation).rev() {
+        let bytes = keeper
+            .changes_page(generation - 1, 1)
+            .ok()?
+            .into_iter()
+            .next()?;
+        // A stored change the server cannot decode removes no one it can name: keep looking.
+        let Ok(delta) = Delta::from_bytes(&bytes) else {
+            continue;
+        };
+        let removes = match &delta.op {
+            Operation::RemoveMachine(id) => *id == host,
+            Operation::RemoveOfflineSetupMachine(removal) => removal.installation_id == host,
+            _ => false,
+        };
+        if removes {
+            return Some(infraternal_roster::HeadTuple {
+                deployment: delta.header.deployment,
+                generation: delta.header.generation,
+                digest: delta.digest(),
+            });
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+impl RosterFeed {
+    /// A feed over `slot` alone, with no `Auth` around it (tests).
+    pub(crate) fn over(slot: Arc<KeeperSlot>) -> Self {
+        Self { slot }
+    }
+}
+
+#[cfg(test)]
+impl JoinKeys {
+    /// Run `work` on the keeper under its lock, exactly as a commit path does (tests).
+    pub(super) fn with_keeper<T>(&self, work: impl FnOnce(&mut Keeper) -> T) -> T {
+        work(&mut self.keeper.lock().unwrap())
+    }
+}
+
 #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
 impl RosterFeed {
-    /// The latest rotation this process ordered, or zero until the first one.
-    pub(crate) fn rotation_generation(&self) -> u64 {
-        self.slot
-            .rotation_generation
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Whether this installation is listed by the keeper, used to recognize a legacy peer.
-    pub(crate) async fn contains_host(&self, host: infraternal_roster::InstallationId) -> bool {
-        let Some(keys) = self.slot.get() else {
-            return false;
-        };
-        let keeper = keys.keeper.clone();
-        tokio::task::spawn_blocking(move || {
-            keeper
-                .lock()
-                .map_or(true, |keeper| keeper.view().machine(&host).is_some())
-        })
-        .await
-        .unwrap_or(true)
-    }
-
     /// Read the current head and eligibility together under the keeper lock.
     pub(crate) async fn rotation_window(
         &self,
@@ -860,7 +1253,6 @@ impl RosterFeed {
         let keys = self.slot.get()?;
         let permit = keys.work.clone().try_acquire_owned().ok()?;
         let keeper = keys.keeper.clone();
-        let slot = self.slot.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let delta = Delta::from_bytes(&proposal).ok()?;
@@ -871,9 +1263,7 @@ impl RosterFeed {
                 return None;
             }
             let mut keeper = keeper.lock().ok()?;
-            let receipt = keeper.order(&proposal, &Clock::system()).ok()?;
-            slot.rotation_generation
-                .fetch_max(receipt.generation, std::sync::atomic::Ordering::Release);
+            keeper.order(&proposal, &Clock::system()).ok()?;
             Some(keeper.head())
         })
         .await
@@ -1251,7 +1641,7 @@ impl Auth {
         let deployment = key.pin.deployment;
         let secret = SetupSecret::from_bytes(key.into_secret());
         let (receipt, now) = tokio::task::spawn_blocking(move || {
-            let mut keeper = keeper.lock().map_err(|_| ClaimRefusal::Unavailable)?;
+            let mut keeper = keeper.lock().map_err(|()| ClaimRefusal::Unavailable)?;
             if keeper.head().deployment.0 != deployment {
                 return Err(ClaimRefusal::Denied);
             }

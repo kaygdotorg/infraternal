@@ -28,6 +28,7 @@ fn capable(built_in: BTreeSet<HostRole>) -> HostFacts {
         relay_off: false,
         system_install: true,
         low_ports: true,
+        relay_socket: false,
         persistent_free: Some(MIN_FREE_BYTES * 4),
     }
 }
@@ -235,6 +236,40 @@ fn relay_check() {
         ..in_mesh
     };
     assert_eq!(check_relay(&facts, &outside), Some(Reason::NotInMesh));
+}
+
+/// The server's own host runs its infraternal agent unprivileged (D436): not root and with no
+/// right to bind 443. The relay socket the server hands it stands in for the port, so the
+/// Relay role the setup genesis gives that host can apply; everything else still counts
+/// (#801 L1 slice d).
+#[test]
+fn a_handed_relay_socket_stands_in_for_the_port() {
+    let in_mesh = plain_record();
+    let server_host = HostFacts {
+        system_install: false,
+        low_ports: false,
+        relay_socket: true,
+        ..capable(all_roles())
+    };
+    assert_eq!(check_relay(&server_host, &in_mesh), None);
+    let without = HostFacts {
+        relay_socket: false,
+        ..server_host.clone()
+    };
+    assert_eq!(check_relay(&without, &in_mesh), Some(Reason::UserInstall));
+    let off = HostFacts {
+        relay_off: true,
+        ..server_host.clone()
+    };
+    assert_eq!(check_relay(&off, &in_mesh), Some(Reason::LocalPolicy));
+    let outside = MachineRecord {
+        wireguard_key: None,
+        ..in_mesh
+    };
+    assert_eq!(check_relay(&server_host, &outside), Some(Reason::NotInMesh));
+    // The socket is for the relay alone: the other roles on 443 still need the port.
+    assert_eq!(check_publish(&server_host), Some(Reason::UserInstall));
+    assert_eq!(check_ui(&server_host), Some(Reason::UserInstall));
 }
 
 /// secrets: built in, persistent storage, the free space floor.

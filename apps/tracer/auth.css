@@ -271,6 +271,10 @@
 .device-approval-title { overflow-wrap: anywhere; }
 /* The way back on a screen the Inbox opened: one quiet action, centred under what came before. */
 #device-approval-back { display: block; margin: 0 auto; }
+/* Setup's last step (#901 G4): "Not now" is the quiet way on, centred under "Add it" like the approval's way back, with
+   the touch target's height; the expired notice keeps the field's label off its box. */
+#own-device-later { display: block; margin: 0.5rem auto 0; min-width: 2.75rem; min-height: 2.75rem; }
+#own-device-notice { margin: 0 0 1.25rem; }
 /* The facts list is the shared key/value list; the card gives it the same gap the other blocks have. */
 .device-approval-kv { margin: 0 0 0.5rem; }
 /* On the join screen the note follows the tick directly, so it needs the gap the other blocks give it. */

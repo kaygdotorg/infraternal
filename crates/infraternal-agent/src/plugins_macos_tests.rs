@@ -8,9 +8,8 @@ use super::{ExecutionMode, darwin_mesh_plugin, darwin_peer_gate};
 use infraternal_plugin_mesh::policy::model::PublicKey;
 
 /// A remote Mac's mesh node checks every peer against the host roster and follows its changes.
-/// This test process holds no anchor, so, as on Linux until the join link lands (#801 L1, #994,
-/// D532), the gate admits every key. A gate that admitted nothing here would mean the Mac had
-/// left the shared rule.
+/// This test process holds no anchor, so, as on Linux (#801 L1 slice d, D532), the gate admits
+/// no key. A gate that admitted a key here would mean the Mac had left the shared rule.
 #[tokio::test]
 async fn a_remote_mac_mesh_node_gates_on_the_host_roster() {
     let gate = darwin_peer_gate(ExecutionMode::Remote);
@@ -19,8 +18,8 @@ async fn a_remote_mac_mesh_node_gates_on_the_host_roster() {
 
     let gate = plugin.peer_gate().expect("the node holds the roster gate");
     assert!(
-        gate.admits(&PublicKey([2; 32])),
-        "an unanchored Mac admits every key until link join"
+        !gate.admits(&PublicKey([2; 32])),
+        "an unanchored Mac admits no key"
     );
     assert!(plugin.follows_peer_admission());
 }

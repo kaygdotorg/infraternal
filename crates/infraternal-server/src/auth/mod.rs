@@ -32,6 +32,8 @@ pub(crate) use devices::ApprovedMachineJoin;
 pub(crate) use devices::check_join_machine_sample;
 #[cfg(feature = "remote")]
 pub(crate) use join_keys::RosterFeed;
+#[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
+pub(crate) use join_keys::Standing;
 #[cfg(feature = "remote")]
 pub(crate) use roster_genesis::{CollectFuture, Collected, GenesisInventory};
 /// Browser extension enrollment and session-scoped profile revocation.
@@ -134,6 +136,10 @@ mod migration_data_tests;
 /// Timestamp ordering and strict upgrade-history regression tests [D347].
 #[cfg(test)]
 mod migration_timestamp_tests;
+/// Hosts are offered every keeper commit, not only their head at link time
+/// (#801 L1 slice d).
+#[cfg(all(test, feature = "remote", target_os = "linux"))]
+pub(crate) mod roster_follow_tests;
 /// The guard that keeps old-address sessions out of every query on `sessions` (D478, #784).
 #[cfg(test)]
 mod session_query_guard_tests;
@@ -514,6 +520,14 @@ pub struct Auth {
     setup_consumed: Arc<watch::Sender<()>>,
     #[cfg(test)]
     recovery_pause: Arc<Mutex<Option<Arc<RecoveryPause>>>>,
+    /// Where a join-link tap stops once it read its request row and before it takes the relay
+    /// lock, so a test can land an anchor refusal in between (#801).
+    #[cfg(all(test, feature = "remote"))]
+    link_bind_pause: Arc<Mutex<Option<Arc<RecoveryPause>>>>,
+    /// Where an anchor refusal stops once its relay lock is free, so a test can tap the
+    /// request at the first moment a full table could evict its relay (#801).
+    #[cfg(all(test, feature = "remote"))]
+    link_refuse_pause: Arc<Mutex<Option<Arc<RecoveryPause>>>>,
     #[cfg(test)]
     authority_reads: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     /// How many times a session read took the writer (a slide or the
@@ -797,6 +811,10 @@ impl Auth {
             setup_consumed: Arc::new(setup_consumed),
             #[cfg(test)]
             recovery_pause: Arc::default(),
+            #[cfg(all(test, feature = "remote"))]
+            link_bind_pause: Arc::default(),
+            #[cfg(all(test, feature = "remote"))]
+            link_refuse_pause: Arc::default(),
             #[cfg(test)]
             authority_reads: Arc::default(),
             #[cfg(test)]
@@ -952,7 +970,8 @@ async fn open_session_database(pool: &SqlitePool) -> Result<Option<infraternal_d
     Ok(Some(db))
 }
 
-// Tests pause at the actual verification/write boundary without timing assumptions.
+// Tests pause at the actual verification/write boundary without timing assumptions. A
+// join-link tap pauses with the same pair once it read its request row.
 #[cfg(test)]
 #[derive(Default)]
 struct RecoveryPause {

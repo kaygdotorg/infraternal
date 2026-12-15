@@ -92,7 +92,10 @@ test("a pending setup opens the app only after the page saved its signer and the
   test.setTimeout(60_000);
   const answers = await walkPendingSetup(page);
 
-  await expect(page.locator("#welcome-title")).toHaveText("Welcome to infraternal", { timeout: 30_000 });
+  // Setup's last step (#901 G4) comes first, once the setup finished; "Not now" goes on to the welcome.
+  await expect(page.locator("#own-device-later")).toBeVisible({ timeout: 30_000 });
+  await page.locator("#own-device-later").click();
+  await expect(page.locator("#welcome-title")).toHaveText("Welcome to infraternal");
   expect(answers.map(({ action }) => action)).toEqual(["registration-finish", "roster-genesis-start"]);
   expect(answers[0]!.body).toMatchObject({ ok: true, setup_pending: true, setup_expires_in: 1800 });
   expect(answers[1]!.body).toEqual({ state: "exists" });
