@@ -8,9 +8,13 @@
 //! leg-B ciphertext. The host's verified certificate then passes the same
 //! durable ledger admission as a TCP/TLS link, and the link runs as one.
 //!
-//! The recovery ALPN is not accepted here: certificate recovery uses the
-//! server's own port only. An enrolled device uses `/remote/device` and its
-//! separate authority ledger and link registry (#580).
+//! When the listeners run the expired-certificate recovery service, a peer
+//! that offers the certificate-free recovery ALPN on `/remote/agent` reaches
+//! that same service, with its proof, rate limits and frame caps, exactly as on
+//! the TCP/TLS listener, so a device without a direct listener can recover
+//! (D237 Q17e, #1053). Recovery never reaches host admission. An enrolled
+//! device uses `/remote/device` and its separate authority ledger and link
+//! registry (#580); that route never serves recovery.
 
 use crate::{
     enrollment::EnrollmentStore,
@@ -408,9 +412,30 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     // The acceptor current now, as on the TCP listener: a rotated leaf
     // applies from the next handshake (#559). Before the listeners start
     // there is no leaf to serve, so nothing can be admitted.
-    let tls = require_acceptor(api.hosts.current_acceptor())?;
+    let (tls, recovery) = match kind {
+        AdmissionKind::Host => require_acceptor(api.hosts.current_acceptor_with_recovery())?,
+        AdmissionKind::Device => (require_acceptor(api.hosts.current_acceptor())?, None),
+    };
     let carrier = WebSocketCarrier::new(socket).into_carrier();
-    let (connection, certificate) = match remote_tls::accept_over_explained(carrier, &tls).await {
+    let accepted = if let Some(service) = recovery {
+        match remote_tls::accept_over_recovery_aware(carrier, &tls).await {
+            Ok(remote_tls::AcceptedOver::Recovery(connection)) => {
+                // The recovery service bounds what it reads itself: two frames of at most
+                // 32 KiB, five seconds each, twenty in all, as on the TCP/TLS listener.
+                // The source and handshake slots stay held until it is done.
+                lift.lift();
+                service.serve(connection.channel, address).await;
+                return Ok(());
+            }
+            Ok(remote_tls::AcceptedOver::Host(connection, certificate)) => {
+                Ok((connection, certificate))
+            }
+            Err(refused) => Err(refused),
+        }
+    } else {
+        remote_tls::accept_over_explained(carrier, &tls).await
+    };
+    let (connection, certificate) = match accepted {
         Ok(accepted) => accepted,
         Err((error, refusal)) => {
             let refused = Refused::Handshake(refusal.reason);
