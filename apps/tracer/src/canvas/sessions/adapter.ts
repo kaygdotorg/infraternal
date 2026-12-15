@@ -94,11 +94,6 @@ export interface HostEntry {
   /** Pending denial stays visible; expired cleanup credentials can never deliver it. */
   state?: "pending" | "retired-unreachable";
   /**
-   * `false` when the host is connected but its enrollment has no direct address for the server, so it links over HTTPS only and can never
-   * open app windows until it is added again (#146, D349). Absent when it has the address, is offline, or did not say.
-   */
-  direct?: false;
-  /**
    * A phone or tablet (#580). It takes part in the mesh and can be removed, but it never runs the infraternal agent, so it is never a place
    * for a terminal. The service keeps such entries out of {@link SessionService.hosts}; only {@link SessionService.devices} lists them.
    */

@@ -28,7 +28,6 @@ function page(value: Record<string, unknown>): { hosts: AdmittedHost[]; next: st
     if (r.mode !== undefined && r.mode !== null && r.mode !== "rootless" && r.mode !== "rootful") return;
     for (const key of ["added_at", "last_seen"]) if (r[key] !== undefined && r[key] !== null && (typeof r[key] !== "number" || !Number.isSafeInteger(r[key]) || (r[key] as number) < 0)) return;
     if (r.state !== undefined && r.state !== "pending" && r.state !== "retired-unreachable") return;
-    if (r.direct !== undefined && r.direct !== false) return;
     if (r.device !== undefined && r.device !== true) return;
     if (r.server_agent !== undefined && r.server_agent !== true) return;
     const osPlatform = typeof r.os === "string" ? hostPlatformFromOs(r.os) : undefined;
@@ -37,7 +36,6 @@ function page(value: Record<string, unknown>): { hosts: AdmittedHost[]; next: st
       ...(r.device === true ? { device: true as const } : {}),
       ...(r.server_agent === true ? { serverAgent: true as const } : {}),
       ...(r.state ? { state: r.state as "pending" | "retired-unreachable" } : {}),
-      ...(r.direct === false ? { direct: false as const } : {}),
       ...(r.mode === "rootless" || r.mode === "rootful" ? { mode: r.mode } : {}),
       ...(typeof r.added_at === "number" && r.added_at > 0 ? { addedAt: r.added_at } : {}),
       ...(typeof r.last_seen === "number" && r.last_seen > 0 ? { lastSeen: r.last_seen } : {}),
