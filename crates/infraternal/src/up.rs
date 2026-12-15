@@ -2353,8 +2353,8 @@ fn running_image() -> io::Result<fs::Metadata> {
 /// runs only when the one before it worked:
 /// 1. a new folder only the person can open, under their home, with a name nobody chose
 ///    before (`mktemp -d`), so the copy never replaces anything already there;
-/// 2. the documented installer, saved to a file there; `curl -f` fails on any error, where
-///    `curl | sh` would hand `sh` nothing, which exits 0 and lets the next command run;
+/// 2. the installer saved to a file; `curl -qfsSL --proto '=https' --proto-redir '=https'`
+///    fails on errors and non-HTTPS redirects, where `curl | sh` hands `sh` nothing (exit 0);
 /// 3. a check that the installer isn't empty: an answer of 200 with no body saves an empty
 ///    file, which `sh` runs as nothing and exits 0;
 /// 4. the installer, which checks the signed channel and the payload's checksum and fails
@@ -2371,7 +2371,7 @@ fn running_image() -> io::Result<fs::Metadata> {
 #[cfg(target_os = "linux")]
 pub(in crate::up) const FRESH_COPY_COMMANDS: [&str; 5] = [
     r#"fresh=$(mktemp -d "$HOME/infraternal.XXXXXX")"#,
-    r#"curl -fsSL https://infraternal.com/install.sh -o "$fresh/install.sh""#,
+    r#"curl -qfsSL --proto '=https' --proto-redir '=https' https://infraternal.com/install.sh -o "$fresh/install.sh""#,
     r#"test -s "$fresh/install.sh""#,
     r#"sh "$fresh/install.sh" --output "$fresh/infraternal""#,
     r#"test -f "$fresh/infraternal" && test ! -L "$fresh/infraternal" && test -x "$fresh/infraternal""#,
