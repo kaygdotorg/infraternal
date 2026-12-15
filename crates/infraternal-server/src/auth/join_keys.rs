@@ -550,7 +550,7 @@ impl JoinKeys {
             || Error::Anchor(infraternal_sign_in::anchor_request::AnchorRefusal::Unavailable);
         let keeper = self.keeper.clone();
         tokio::task::spawn_blocking(move || {
-            let keeper = keeper.lock().map_err(|_| unavailable())?;
+            let keeper = keeper.lock().map_err(|()| unavailable())?;
             let genesis_digest = keeper.head_at(0).ok().flatten().ok_or_else(unavailable)?;
             Ok(AnchorHeads {
                 deployment: keeper.head().deployment,
