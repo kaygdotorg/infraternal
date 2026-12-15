@@ -90,8 +90,13 @@ export type ResolvedRelease =
       version: string;
       baseUrl: string;
       binaryUrl: string;
+      /** The web app archive the server serves; the installer puts it beside the program. */
+      webUrl: string;
+      versionUrl: string;
       sumsUrl: string;
       signatureUrl: string;
+      /** The composite signature over SHA256SUMS, which `server init` checks before it uses the release. */
+      compositeSignatureUrl: string;
       binarySha256: string;
     }
   | {
@@ -590,8 +595,11 @@ export async function resolveChannelRelease(options: ResolveChannelOptions): Pro
       version,
       baseUrl,
       binaryUrl: `${baseUrl}/${SERVER_IMAGE_NAME}`,
+      webUrl: `${baseUrl}/infraternal-web.tar`,
+      versionUrl: `${baseUrl}/VERSION`,
       sumsUrl: `${baseUrl}/SHA256SUMS`,
       signatureUrl: `${baseUrl}/SHA256SUMS.sig`,
+      compositeSignatureUrl: `${baseUrl}/SHA256SUMS.csig`,
       binarySha256: sums.get(SERVER_IMAGE_NAME)!,
     };
   } catch (error) {

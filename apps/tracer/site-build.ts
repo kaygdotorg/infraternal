@@ -111,7 +111,8 @@ ${command(installCommandFor(DEFAULT_SITE_ORIGIN, "stable"))}
 }
 
 /**
- * The download row of `/install`: the server image `infraternal`, with its checksum and signature next to it (D223, D184).
+ * The download row of `/install`: the server image `infraternal` with the other five files of its release, all from the
+ * same release folder: the web app, VERSION, SHA256SUMS and both its signatures (D223, D184, #1055).
  * Only the server image is offered. The `infraternal-<arch>-musl` files in a release are the add-host payloads: they have no
  * `server` command, and the server installs them on each machine you add, so nobody downloads or runs them by hand.
  * The server image is built for x86-64 Linux only (docs/operations/release.md).
@@ -122,6 +123,18 @@ ${command(installCommandFor(DEFAULT_SITE_ORIGIN, "stable"))}
 function downloads(): string {
   return `<ul class="downloads" data-install-downloads><li><span><strong>Server, Linux x86-64</strong><br><span data-install-version>${SERVER_IMAGE_NAME}</span></span><span class="link-row" data-install-links>Checking signed release\u2026</span></li></ul>`;
 }
+
+/**
+ * The by-hand check on the install page (#1055): all six release files present, the signed list verified against the
+ * published keys, the program, web app and VERSION checked against it with no file skipped (no `--ignore-missing`), and the
+ * composite signature held to its fixed length, the same checks `scripts/release/install.sh` makes before it installs.
+ */
+export const MANUAL_CHECK = [
+  "ls infraternal infraternal-web.tar VERSION SHA256SUMS SHA256SUMS.sig SHA256SUMS.csig",
+  "ssh-keygen -Y verify -f allowed_signers -I release@infraternal.com -n infraternal-release -s SHA256SUMS.sig < SHA256SUMS",
+  "grep -E '  (VERSION|infraternal|infraternal-web\\.tar)$' SHA256SUMS | sha256sum --check",
+  'test "$(wc -c < SHA256SUMS.csig)" -eq 3373',
+].join("\n");
 
 /**
  * The `server init` command the install page shows: the one `scripts/release/install.sh` prints for the default folder, with
@@ -153,8 +166,8 @@ function install(): string {
 <p>Or download the server files by hand:</p>
 ${downloads()}
 <p class="install-status" data-install-status aria-live="polite"></p>
-<p>Every file has a checksum and a signature next to it. Download <a href="/allowed_signers">allowed_signers</a> and check them before you run anything.</p>
-${command("ssh-keygen -Y verify -f allowed_signers -I release@infraternal.com -n infraternal-release -s SHA256SUMS.sig < SHA256SUMS\nsha256sum --check --ignore-missing SHA256SUMS")}
+<p>Download all six files above and <a href="/allowed_signers">allowed_signers</a> into one folder, and check them there before you run anything. The first line stops if a file is missing; each of the three checksums must say <code>OK</code>. <code>server init</code> checks <code>SHA256SUMS.csig</code> itself; here you can only check its length.</p>
+${command(MANUAL_CHECK)}
 <h2>2. Set up the server</h2>
 <p>The installer puts the signed release in <code>/opt/infraternal</code>, a folder only root can change, and prints the command that sets up the server, the same as below. Replace each <code>&lt;…&gt;</code> with your own value, and add <code>--dry-run</code> first to see the plan.</p>
 ${command(SERVER_INIT_COMMAND)}

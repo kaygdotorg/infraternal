@@ -24,8 +24,14 @@ import {
 /** Contents of `release/allowed_signers`, injected at build time by `site-build.ts`. */
 declare const __INFRATERNAL_ALLOWED_SIGNERS__: string;
 
-/** Renders the verified download links (binary, checksums, signature) into `container` without raw HTML injection. */
-function renderVerifiedLinks(container: HTMLElement, binaryUrl: string, sumsUrl: string, signatureUrl: string): void {
+/** The verified release, as {@link resolveChannelRelease} returns it. */
+type VerifiedRelease = Extract<Awaited<ReturnType<typeof resolveChannelRelease>>, { state: "verified" }>;
+
+/**
+ * Renders the six files of the verified release into `container` without raw HTML injection, each labelled with its file
+ * name, all from the same release folder, so a by-hand install puts together exactly the set the installer would (#1055).
+ */
+function renderVerifiedLinks(container: HTMLElement, release: VerifiedRelease): void {
   const link = (href: string, label: string): HTMLAnchorElement => {
     const anchor = document.createElement("a");
     anchor.href = href;
@@ -33,9 +39,12 @@ function renderVerifiedLinks(container: HTMLElement, binaryUrl: string, sumsUrl:
     return anchor;
   };
   container.replaceChildren(
-    link(binaryUrl, "Download"),
-    link(sumsUrl, "Checksums"),
-    link(signatureUrl, "Signature"),
+    link(release.binaryUrl, SERVER_IMAGE_NAME),
+    link(release.webUrl, "infraternal-web.tar"),
+    link(release.versionUrl, "VERSION"),
+    link(release.sumsUrl, "SHA256SUMS"),
+    link(release.signatureUrl, "SHA256SUMS.sig"),
+    link(release.compositeSignatureUrl, "SHA256SUMS.csig"),
   );
 }
 
@@ -118,7 +127,7 @@ export async function enhanceInstallPage(
 
     if (result.state === "verified") {
       if (versionEl) versionEl.textContent = `${SERVER_IMAGE_NAME} ${result.version}`;
-      if (linksEl) renderVerifiedLinks(linksEl, result.binaryUrl, result.sumsUrl, result.signatureUrl);
+      if (linksEl) renderVerifiedLinks(linksEl, result);
       if (statusEl) {
         delete statusEl.dataset.state;
         const prefix = channel === "edge"

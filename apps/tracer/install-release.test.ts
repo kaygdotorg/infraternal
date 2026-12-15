@@ -183,6 +183,10 @@ test("resolves and verifies a signed stable channel pointer", async () => {
   expect(resolved.binaryUrl).toBe("https://infraternal.com/releases/1.2.3/infraternal");
   expect(resolved.sumsUrl).toBe("https://infraternal.com/releases/1.2.3/SHA256SUMS");
   expect(resolved.signatureUrl).toBe("https://infraternal.com/releases/1.2.3/SHA256SUMS.sig");
+  // All six files of a by-hand install come from the same release folder (#1055).
+  expect(resolved.webUrl).toBe("https://infraternal.com/releases/1.2.3/infraternal-web.tar");
+  expect(resolved.versionUrl).toBe("https://infraternal.com/releases/1.2.3/VERSION");
+  expect(resolved.compositeSignatureUrl).toBe("https://infraternal.com/releases/1.2.3/SHA256SUMS.csig");
   expect(requested).not.toContain("/releases/channels/edge.json");
 });
 

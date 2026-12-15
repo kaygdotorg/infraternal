@@ -8,7 +8,7 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildSite, SERVER_INIT_COMMAND, writeFlatRedirects } from "./site-build";
+import { buildSite, MANUAL_CHECK, SERVER_INIT_COMMAND, writeFlatRedirects } from "./site-build";
 import { escapeHtml } from "./site-chrome";
 
 test("old flat /docs/<page>/ addresses redirect to /docs/user/, and audience folders stay real pages", async () => {
@@ -103,6 +103,8 @@ test("the install page shows the server init command the installer prints (#1055
     await buildSite({ out: site });
     const html = await readFile(join(site, "install", "index.html"), "utf8");
     expect(html).toContain(escapeHtml(SERVER_INIT_COMMAND));
+    expect(html).toContain(escapeHtml(MANUAL_CHECK));
+    expect(html).not.toContain("--ignore-missing");
     expect(html).not.toContain("chmod +x infraternal");
     expect(html).toContain("sudo infraternal server setup-token");
     // The same options, in the same order, as the line install.sh prints.
@@ -113,6 +115,38 @@ test("the install page shows the server init command the installer prints (#1055
     expect(options(SERVER_INIT_COMMAND)).toEqual(options(printed![1]!));
     expect(SERVER_INIT_COMMAND).toContain("--host-firewall-allow '*,*,tcp,22'");
   } finally { await rm(out, { recursive: true, force: true }); }
+});
+
+test("the by-hand check on the install page passes a whole signed release and stops on a missing, changed or cut-off file", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "manual-check-"));
+  try {
+    const sh = (command: string, cwd = dir) => Bun.spawnSync(["sh", "-ec", command], { cwd, stdout: "pipe", stderr: "pipe" });
+    // A release folder like the site links: six files, the list signed with a key the allowed_signers file names.
+    const files: Record<string, string | Buffer> = {
+      infraternal: "program",
+      "infraternal-web.tar": "web app",
+      VERSION: "1.4.0\n",
+      "SHA256SUMS.csig": Buffer.alloc(3373, 1),
+    };
+    for (const [name, body] of Object.entries(files)) await Bun.write(join(dir, name), body);
+    expect(sh("sha256sum VERSION infraternal infraternal-web.tar > SHA256SUMS").exitCode).toBe(0);
+    expect(sh("ssh-keygen -q -t ed25519 -N '' -f key && ssh-keygen -q -Y sign -f key -n infraternal-release SHA256SUMS").exitCode).toBe(0);
+    expect(sh(`printf 'release@infraternal.com %s\\n' "$(cut -d' ' -f1-2 key.pub)" > allowed_signers`).exitCode).toBe(0);
+    const passed = sh(MANUAL_CHECK);
+    expect(passed.exitCode).toBe(0);
+    expect(passed.stdout.toString()).toContain("VERSION: OK\ninfraternal: OK\ninfraternal-web.tar: OK\n");
+
+    const fails = async (change: string) => {
+      const copy = join(dir, "copy");
+      expect(sh(`rm -rf copy && mkdir copy && cp infraternal infraternal-web.tar VERSION SHA256SUMS SHA256SUMS.sig SHA256SUMS.csig allowed_signers copy/ && cd copy && ${change}`).exitCode).toBe(0);
+      expect(sh(MANUAL_CHECK, copy).exitCode).not.toBe(0);
+    };
+    await fails("rm infraternal-web.tar");
+    await fails("rm SHA256SUMS.csig");
+    await fails("printf changed > infraternal-web.tar");
+    await fails("printf changed >> SHA256SUMS");
+    await fails("head -c 3372 SHA256SUMS.csig > short && mv short SHA256SUMS.csig");
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 test("the install page resolves releases dynamically without hardcoded versions, placeholder links, or pushing edge", async () => {
