@@ -42,7 +42,9 @@ export function measure(page: Page): Promise<Measures> {
     put("section name", first(".sh-block-app .bm-head .bm-name"), "x", side);
     const current = first(".sh-block-app .bm-sec.sh-current > .bm-head");
     put("current head", current, text);
-    const leaf = first(".sh-block-app .bm-leaf");
+    // A top-level row, as the mockup's: since a device's sessions are its children in the tree (11a10b4fb8), the first leaf on
+    // screen can be a session, indented one step (branched.ts sets data-depth only on a nested leaf).
+    const leaf = first(".sh-block-app .bm-leaf:not([data-depth])");
     put("row", leaf, `x right h pad gap ${text}`, side);
     put("row mark", leaf && first(".bm-line-mark", leaf), "x w h", side);
     const on = first(".sh-block-app .bm-leaf[aria-current]");

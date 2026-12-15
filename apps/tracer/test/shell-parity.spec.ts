@@ -171,8 +171,17 @@ for (const width of [1100, 1440]) {
       await expect.poll(async () => (await topBand(page)).h1, hash).not.toBe("");
       expect.soft((await topBand(page)).place, hash).toBe("");
     }
+    // The Console list is read, so it has its heading (d834325d2a: "there is no console heading here?"); a terminal is worked
+    // in and has none (D424).
     await open(page, width, "#/console");
-    expect((await topBand(page)).h1).toBe("");
+    await expect.poll(async () => (await topBand(page)).h1).toBe("Console");
+    await page.locator(".sh-content:visible .ui-grouped-row", { hasText: "shell" }).first().click();
+    const terminal = page.locator(".ui-window:visible:has(.terminal-host)").first();
+    await expect(terminal).toBeVisible();
+    expect(await terminal.evaluate((card) => {
+      const heading = card.querySelector<HTMLElement>(".sh-h1");
+      return heading && heading.getBoundingClientRect().height > 2 && Number(getComputedStyle(heading).opacity) > 0.9 ? heading.textContent : "";
+    })).toBe("");
   });
 }
 
@@ -289,6 +298,9 @@ test("the browser's bars have the page's colour", async ({ page }) => {
 
 test("a maximised window covers the app and Escape brings it back", async ({ page }) => {
   await open(page, 1440, "#/mesh");
+  // The only window has no Maximise (09c2fe33b2), so a node opens a second one beside the list first.
+  await page.locator(".ui-grouped-row").first().click();
+  await expect(page.locator(".sh-column > .ui-window:visible")).toHaveCount(2);
   await page.locator(".sh-column > .ui-window:visible").first().getByRole("button", { name: "Maximise" }).click();
   // The pointer's maximise glides; the window is measured at its rest.
   await expect.poll(() => page.locator(".ui-window[data-maximised]").boundingBox()).toEqual({ x: 0, y: 0, width: 1440, height: 900 });
@@ -378,7 +390,14 @@ for (const width of [390, 1440]) {
     const pill = page.locator(".ui-window-pill:visible").first();
     const label = await pill.getAttribute("aria-label");
     const words = (await topBand(page)).pill;
-    for (const [top, want] of [[120, "Appearance"], [400, "Colour"], [99_999, ""]] as const) {
+    // The page's heading stands in the pill from the first scroll until the first section's heading reaches the header. Since
+    // 190e7e21ff that section (Presets) leads the page, about 98 px down, so the page's heading is read half way to it, not at 120.
+    const firstSection = await body.evaluate((el) => {
+      const group = el.querySelector<HTMLElement>(".ui-kv-group, .ui-ts-title");
+      return group ? group.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop : 0;
+    });
+    expect(firstSection).toBeGreaterThan(40);
+    for (const [top, want] of [[Math.round(firstSection / 2), "Appearance"], [400, "Colour"], [99_999, ""]] as const) {
       await scrollTo(top);
       await expect.poll(async () => (await topBand(page)).place, String(top)).toContain(want);
       // The words are on screen once: the heading they came from is not drawn, but stays in the page.
@@ -395,10 +414,9 @@ for (const width of [390, 1440]) {
     await pill.click();
     await expect(page.getByRole("menuitem").first()).toBeVisible();
     await page.keyboard.press("Escape");
-    // The header hands its wheel on to the page.
-    const gone = await body.evaluate((el) => Number.parseFloat(getComputedStyle(el).getPropertyValue("--ui-edge-top")) - Number.parseFloat(getComputedStyle(el).getPropertyValue("--ui-edge-top-run")));
+    // The header hands its wheel on to the page. (The band's covered part no longer ends at the header: since #839 the whole band is
+    // its ramp and ends 8 px under the pill's words, which shell-edge-band.spec.ts holds.)
     const header = (await page.locator(".ui-window-head:visible").first().boundingBox())!;
-    expect(Math.abs((await body.boundingBox())!.y + gone - header.y - header.height)).toBeLessThanOrEqual(1);
     // Owner, 2026-12-04: no fade over the content, only the blur.
     await expect(body).toHaveCSS("mask-image", "none");
     await scrollTo(400);
