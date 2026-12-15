@@ -237,13 +237,17 @@ flags you noted. The examples are for a system install with
 ## 6. Things that do not follow on their own
 
 - **The direct leg-B endpoint (optional).** Without `--remote-listen`, devices
-  connect through the public origin's web port and nothing changes here. When
-  OLD had `--remote-listen`, hosts saved its address (for example
-  `10.0.0.5:7443`). After the move that address is dead, and hosts keep using
-  the HTTPS link on the public address, which works. To give them a direct path
-  again, re-add the host or reinstall its infraternal agent. Behind cloud NAT,
-  pass `--remote-listen 0.0.0.0:<port>` on NEW, so devices are told the public
-  origin's host with that port.
+  connect through the public origin's web port, move onto the mesh by
+  themselves, and nothing changes here. When OLD had `--remote-listen`, devices
+  saved its address (for example `10.0.0.5:7443`). After the move that address
+  is dead, and those devices keep using the HTTPS link on the public address,
+  which works. They do not move onto the mesh by themselves: only a device
+  saved without a direct address does that, so these stay on the web port.
+  Re-add each such device or reinstall its infraternal agent. It then saves
+  NEW's direct address, or none when NEW has no `--remote-listen` and it moves
+  onto the mesh through the web port. Behind cloud NAT, pass
+  `--remote-listen 0.0.0.0:<port>` on NEW, so devices are told the public
+  origin's domain with that port.
 - **The relay** runs beside the server on the UDP port `--relay-port` names
   (443 when the flag is absent; none with `--no-relay`). On NEW that port must
   be reachable from outside, for example a UDP forward on your router or
