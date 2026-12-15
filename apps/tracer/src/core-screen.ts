@@ -189,7 +189,12 @@ const SVG = {
   paste: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="5" width="12" height="15" rx="2.5"/><path d="M9.5 5V4.5A1.5 1.5 0 0 1 11 3h2a1.5 1.5 0 0 1 1.5 1.5V5"/></svg>',
 };
 
-/** The markup of the core screen: top bar with the capsule and pills, sidebar, palette with its scrim, key tray and terminal stage. */
+/**
+ * The markup of the core screen: top bar with the capsule and pills, sidebar, palette with its scrim, key tray and terminal stage.
+ * The palette's placeholder is the dialog's own name and stays short: the field is 16 px on a phone (smaller text makes iOS zoom
+ * in), so it holds about 23 characters at 320 px, and a longer hint was cut off mid-word (#1091). The field's label says in full
+ * what can be found.
+ */
 const SCREEN = `
   <section class="terminal-screen" id="terminal-screen" aria-label="Console">
     <div class="backdrop" aria-hidden="true"></div>
@@ -220,7 +225,7 @@ const SCREEN = `
     </aside>
     <div class="palette-scrim" id="scrim" hidden></div>
     <section class="palette ui-overlay-surface" id="palette" data-overlay-size="large" role="dialog" aria-label="Go to anything" aria-modal="true" hidden>
-      <div class="palette-input">${SVG.search}<input id="palette-input" role="searchbox" aria-controls="palette-results" aria-label="Search hosts, sessions, actions and settings" placeholder="Go to a host, a session or an action" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></div>
+      <div class="palette-input">${SVG.search}<input id="palette-input" role="searchbox" aria-controls="palette-results" aria-label="Search devices, sessions, actions and settings" placeholder="Go to anything" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></div>
       <div class="palette-results" id="palette-results" role="listbox" aria-label="Search results"></div>
       <p class="palette-foot"><kbd>↑</kbd><kbd>↓</kbd> to navigate <kbd>↵</kbd> to select <kbd>esc</kbd> to close</p>
     </section>

@@ -9,6 +9,7 @@
 import { readFileSync } from "node:fs";
 import { expect, test, type Page } from "playwright/test";
 import { audit, measure, type Measures } from "./shell-measure";
+import { tracerEvidencePath } from "./evidence-path";
 
 /** The mockup's numbers, by width and page. */
 const MOCKUP = JSON.parse(readFileSync(new URL("./fixtures/shell-parity.json", import.meta.url), "utf8")) as Record<string, Record<string, Measures>>;
@@ -316,6 +317,37 @@ test("the phone's sidebar is a slide-over: the page moves aside and leaves a str
   await expect.poll(() => page.locator(".sh-main").evaluate((el) => Math.round(el.getBoundingClientRect().left))).toBe(0);
   await context.close();
 });
+
+for (const width of [320, 390, 430]) {
+  test(`the search's placeholder is whole on a phone at ${width} (#1091)`, async ({ browser }) => {
+    const context = await browser.newContext({ hasTouch: true, isMobile: browser.browserType().name() === "chromium" });
+    const page = await context.newPage();
+    await open(page, width, "#/mesh");
+    await page.locator(".sh-search-button").click();
+    const input = page.locator("#palette-input");
+    await expect(input).toBeVisible();
+    // The screenshot shows the open palette with its rows, not the frame it grows in from.
+    await expect(page.locator("#palette .result").first()).toBeVisible();
+    await page.locator("#palette").evaluate((palette) => Promise.all(palette.getAnimations().map((motion) => motion.finished)));
+    // A field does not report its placeholder's width, so a span with the placeholder's own font and spacing is measured
+    // against the room the field gives its text (its content box).
+    const fit = await input.evaluate((field: HTMLInputElement) => {
+      const style = getComputedStyle(field, "::placeholder");
+      const probe = document.createElement("span");
+      probe.textContent = field.placeholder;
+      Object.assign(probe.style, { position: "fixed", whiteSpace: "pre", font: style.font, letterSpacing: style.letterSpacing, visibility: "hidden" });
+      document.body.append(probe);
+      const text = probe.getBoundingClientRect().width;
+      probe.remove();
+      const own = getComputedStyle(field);
+      const room = field.clientWidth - parseFloat(own.paddingLeft) - parseFloat(own.paddingRight);
+      return { text, room, placeholder: field.placeholder };
+    });
+    await page.screenshot({ path: tracerEvidencePath(`p1091-palette-${width}.png`) });
+    expect(fit.text, `"${fit.placeholder}" is ${fit.text.toFixed(1)} px in a ${fit.room.toFixed(1)} px field`).toBeLessThanOrEqual(fit.room);
+    await context.close();
+  });
+}
 
 for (const width of [390, 1440]) {
   test(`scrolling puts the heading in the pill's place at ${width}, and only the top brings the pill back (D432)`, async ({ browser }) => {
