@@ -963,6 +963,7 @@ impl RemoteHosts {
         };
         let peer = link.peer_address();
         let caps = link.peer_capabilities();
+        let native = link.quic_connection();
         self.prove_paths(&mut link)?;
         let (activated, activation) = tokio::sync::oneshot::channel();
         link.activation(activated)?;
@@ -996,6 +997,9 @@ impl RemoteHosts {
         // The host follows the promoted certificate and its renewals from here,
         // not the retired connection's expiry.
         host.authority = authority;
+        // The promoted link is the one the device holds now, so a late TCP
+        // link must find it, not the connection it replaced (#1086).
+        host.native = native;
         // A promotion is a new link to the same actor: its roster follower offers the head
         // again, as after any relink.
         host.changed.send_replace(generation);
