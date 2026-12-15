@@ -451,7 +451,21 @@ pub async fn dial_recovery(
     name: &str,
     config: &ClientConfig,
 ) -> io::Result<RecoveryConnection> {
-    let stream = connect_tls(Carrier::Tcp(dial_socket(address).await?), name, config).await?;
+    dial_recovery_over(Carrier::Tcp(dial_socket(address).await?), name, config).await
+}
+
+/// [`dial_recovery`] over an already open carrier, such as the web port's
+/// `/remote/agent` WebSocket, for a device that has no direct listener to
+/// dial (#1053). The checks are the same: server name, roots, ALPN and the
+/// server's leaf.
+/// # Errors
+/// Refuses server name, root, ALPN, handshake, deadline or carrier failures.
+pub async fn dial_recovery_over(
+    carrier: Carrier,
+    name: &str,
+    config: &ClientConfig,
+) -> io::Result<RecoveryConnection> {
+    let stream = connect_tls(carrier, name, config).await?;
     if stream.get_ref().1.alpn_protocol() != Some(RECOVERY_PROTOCOL) {
         return Err(denied());
     }
@@ -773,16 +787,63 @@ pub async fn accept_over_explained(
     socket: Carrier,
     config: &ServerConfig,
 ) -> Result<(Connection, PresentedCertificate), (io::Error, Refusal)> {
+    admitted_explained(handshake_explained(socket, config).await?)
+}
+
+/// What [`accept_over_recovery_aware`] accepted on a carrier.
+pub enum AcceptedOver {
+    /// An ordinary mutual-TLS link, with the certificate the peer presented.
+    Host(Connection, PresentedCertificate),
+    /// The certificate-free recovery ALPN. Only the recovery exchange may read it.
+    Recovery(RecoveryConnection),
+}
+
+/// [`accept_over_explained`] that also accepts the recovery ALPN, as
+/// [`accept_recovery_aware`] does on the TCP listener, so a device with no
+/// direct listener can recover an expired certificate through the web port
+/// (#1053). A recovery peer must send no certificate; a recovery peer with one
+/// is refused like any peer without the ordinary ALPN.
+/// # Errors
+/// As [`accept_over_explained`], with the [`Refusal`] beside the error.
+pub async fn accept_over_recovery_aware(
+    socket: Carrier,
+    config: &ServerConfig,
+) -> Result<AcceptedOver, (io::Error, Refusal)> {
+    let stream = handshake_explained(socket, config).await?;
+    let session = stream.get_ref().1;
+    if session.alpn_protocol() == Some(RECOVERY_PROTOCOL) && session.peer_certificates().is_none() {
+        return Ok(AcceptedOver::Recovery(RecoveryConnection {
+            channel: channel(stream),
+            server_leaf: None,
+        }));
+    }
+    admitted_explained(stream)
+        .map(|(connection, certificate)| AcceptedOver::Host(connection, certificate))
+}
+
+/// Run the server handshake over `socket` and, when it fails, say which
+/// certificate the peer presented and why it was refused.
+async fn handshake_explained(
+    socket: Carrier,
+    config: &ServerConfig,
+) -> Result<Stream, (io::Error, Refusal)> {
     let (handshake, refusal) = REFUSED_LEAF
         .scope(RefCell::new(None), async {
             let handshake = accept_tls(socket, config).await;
             (handshake, REFUSED_LEAF.with(RefCell::take))
         })
         .await;
-    let stream = handshake.map_err(|error| {
+    handshake.map_err(|error| {
         let refusal = refusal.unwrap_or_else(|| refused_handshake(&error));
         (handshake_failure(error), refusal)
-    })?;
+    })
+}
+
+/// Require the ordinary ALPN and a client certificate on a finished
+/// handshake, keeping the certificate for the refusal log.
+fn admitted_explained(
+    stream: Stream,
+) -> Result<(Connection, PresentedCertificate), (io::Error, Refusal)> {
     let certificate = peer_leaf(&stream)
         .ok()
         .as_deref()

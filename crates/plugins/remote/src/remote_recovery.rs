@@ -138,6 +138,21 @@ pub fn csr_digest(csr_der: &[u8]) -> [u8; 32] {
     openssl::sha::sha256(csr_der)
 }
 
+/// Where a recovery exchange reaches the server.
+pub enum RecoveryRoute {
+    /// The server's direct TCP/TLS listener.
+    Direct(std::net::SocketAddr),
+    /// An already open carrier, such as the web port's `/remote/agent`
+    /// WebSocket, which every device can reach (#1053).
+    Over(remote_tls::Carrier),
+}
+
+impl From<std::net::SocketAddr> for RecoveryRoute {
+    fn from(address: std::net::SocketAddr) -> Self {
+        Self::Direct(address)
+    }
+}
+
 /// Run the versioned recovery exchange over the certificate-free recovery ALPN.
 /// The returned leaf remains untrusted until its caller verifies and durably publishes it.
 /// The server's leaf must pass `floor` (#559) before any request is written, so
@@ -146,7 +161,7 @@ pub fn csr_digest(csr_der: &[u8]) -> [u8; 32] {
 /// Refuses malformed identity metadata, unknown roots, denied recovery, oversized frames,
 /// a server leaf older than `floor`, and transport or TLS failures.
 pub async fn exchange(
-    address: std::net::SocketAddr,
+    route: impl Into<RecoveryRoute>,
     server_name: &str,
     identity: &remote_tls::Identity,
     roots: &[openssl::x509::X509],
@@ -157,7 +172,14 @@ pub async fn exchange(
     }
     let proof = prepare_proof(identity)?;
     let config = remote_tls::recovery_client_config(roots)?;
-    let connection = remote_tls::dial_recovery(address, server_name, &config).await?;
+    let connection = match route.into() {
+        RecoveryRoute::Direct(address) => {
+            remote_tls::dial_recovery(address, server_name, &config).await?
+        }
+        RecoveryRoute::Over(carrier) => {
+            remote_tls::dial_recovery_over(carrier, server_name, &config).await?
+        }
+    };
     // The floor reads DER; the same refusal as a missing leaf if it cannot be encoded.
     let leaf = connection.server_leaf.as_ref().ok_or_else(denied)?;
     floor.admit(&leaf.to_der().map_err(|_| denied())?)?;
