@@ -10,6 +10,7 @@
  * - a good release lands complete, root's (here: the test account's) and closed to writes, and the init line follows;
  * - a bad signature, a bad sum, an unsigned or edited channel pointer, another channel, or a release below the floor
  *   is refused with nothing installed;
+ * - root repeats every check on its own downloads and never reads what the person's run downloaded;
  * - an install folder another account could change is refused before anything is downloaded;
  * - a device that is not Linux x86-64 is refused with the one supported platform named;
  * - pipes, `NO_COLOR`, `TERM=dumb` and a non-UTF-8 locale get plain ASCII, and a capable terminal gets the marks;
@@ -58,7 +59,7 @@ async function signer(dir: string): Promise<{ allowedSignersLine: string; sign(p
  * The installer with the test substitutions. `rootUid` is the account that counts as root: the test's own runs the root
  * step directly; 0 keeps production's rule, under which the test's own folders belong to "another account".
  */
-async function standIn(path: string, allowedSignersLine: string, rootUid: number = process.getuid!()): Promise<string> {
+async function standIn(path: string, allowedSignersLine: string, rootUid: number = process.getuid!(), edits: [string, string][] = []): Promise<string> {
   const raw = await readFile(INSTALL_SCRIPT, "utf8");
   const script = raw
     .replace('os="$(uname -s)"', "os=Linux")
@@ -66,7 +67,12 @@ async function standIn(path: string, allowedSignersLine: string, rootUid: number
     .replace("root_uid=0 root_gid=0", `root_uid=${rootUid} root_gid=${rootUid === 0 ? 0 : process.getgid!()}`)
     .replace(/cat <<'EOF' > "\$staging\/allowed_signers"[\s\S]*?\nEOF/, `cat <<'EOF' > "$staging/allowed_signers"\n${allowedSignersLine}\nEOF`);
   for (const changed of ["os=Linux", "arch=x86_64", `root_uid=${rootUid} `, allowedSignersLine]) expect(script).toContain(changed);
-  await writeFile(path, script, { mode: 0o755 });
+  let edited = script;
+  for (const [from, to] of edits) {
+    expect(edited.split(from).length).toBe(2);
+    edited = edited.replace(from, to);
+  }
+  await writeFile(path, edited, { mode: 0o755 });
   return path;
 }
 
@@ -123,6 +129,7 @@ async function releaseServer(dir: string) {
   let files = new Map<string, string | Buffer>();
   const requested: string[] = [];
   let redirectPointer = false;
+  let onRequest: (pathname: string) => void = () => {};
   const make = async (version: string, channel: "stable" | "edge"): Promise<Map<string, string | Buffer>> => {
     const versionText = `${version}\n`;
     const program = `#!/bin/sh\necho infraternal ${version}\n`;
@@ -152,6 +159,7 @@ async function releaseServer(dir: string) {
     fetch(req) {
       const pathname = new URL(req.url).pathname;
       requested.push(pathname);
+      onRequest(pathname);
       const headers = new Headers();
       const signature = pointerSignatures.get(pathname);
       if (signature) headers.set("X-Infraternal-Channel-Signature", signature);
@@ -173,6 +181,7 @@ async function releaseServer(dir: string) {
     get files() { return files; },
     set files(value) { files = value; },
     set redirect(value: boolean) { redirectPointer = value; },
+    set onRequest(value: (pathname: string) => void) { onRequest = value; },
     stop: () => server.stop(true),
   };
 }
@@ -329,6 +338,60 @@ test("a bad signature or sum, or an untrusted pointer, is refused with nothing i
       const edge = await run(script, ["--channel", "edge", "--dir", target], release.origin);
       expect(edge.code).toBe(0);
       expect(await readFile(join(target, "VERSION"), "utf8")).toBe("edge-20261129T050000Z\n");
+    } finally {
+      release.stop();
+    }
+  });
+});
+
+test("root trusts nothing the person's run downloaded, and checks its own downloads (#1055)", async () => {
+  await scratch(async (dir) => {
+    const release = await releaseServer(dir);
+    try {
+      const target = join(dir, "opt", "infraternal");
+      const good = await standIn(join(dir, "install.sh"), release.key.allowedSignersLine);
+      release.files = await release.make("1.4.0", "stable");
+      expect((await run(good, ["--dir", target], release.origin)).code).toBe(0);
+
+      // The release changes between the person's check and root's downloads: the person's run sees a good 1.4.1, root
+      // gets a program that does not match the signed list, refuses it, and the installed 1.4.0 stays as it was.
+      const genuine = await release.make("1.4.1", "stable");
+      release.files = genuine;
+      let pointerReads = 0;
+      release.onRequest = (pathname) => {
+        if (pathname === "/releases/channels/stable.json" && ++pointerReads === 2) {
+          const swapped = new Map(genuine);
+          swapped.set("/releases/1.4.1/infraternal", "#!/bin/sh\necho swapped\n");
+          release.files = swapped;
+        }
+      };
+      const refused = await run(good, ["--dir", target], release.origin);
+      expect(pointerReads).toBe(2);
+      expect(refused.code).not.toBe(0);
+      expect(refused.stderr).toContain("The program's checksum does not match the signed list");
+      expect(await readFile(join(target, "VERSION"), "utf8")).toBe("1.4.0\n");
+      expect(await readFile(join(target, "infraternal"), "utf8")).toBe("#!/bin/sh\necho infraternal 1.4.0\n");
+      release.onRequest = () => {};
+
+      // Everything the person's run downloaded is replaced with a forged release right before root starts. Root never
+      // reads it: the installed files are the genuine 1.4.1 from the release origin.
+      release.files = genuine;
+      const forge = [
+        'for f in "$staging"/*; do printf forged > "$f"; done',
+        'printf "%s\\n" "0000000000000000000000000000000000000000000000000000000000000000  infraternal" > "$staging/SHA256SUMS"',
+        'printf forged > "$staging/infraternal"',
+        `printf ran > '${join(dir, "forge-ran")}'`,
+      ].join("; ");
+      const tampering = await standIn(join(dir, "tamper.sh"), release.key.allowedSignersLine, process.getuid!(), [[": person-checks-done", forge]]);
+      const result = await run(tampering, ["--dir", target], release.origin);
+      expect(result.stderr).toBe("Using release origin: " + release.origin + "\n-> Downloading infraternal 1.4.1 for Linux x86-64...\n");
+      expect(result.code).toBe(0);
+      expect(await readFile(join(dir, "forge-ran"), "utf8")).toBe("ran");
+      for (const name of RELEASE_FILES) {
+        expect(await readFile(join(target, name))).toEqual(Buffer.from(genuine.get(`/releases/1.4.1/${name}`)!));
+      }
+      // Root's private staging sits beside the install folder and is gone afterwards.
+      expect((await readdir(join(dir, "opt"))).sort()).toEqual(["infraternal"]);
     } finally {
       release.stop();
     }

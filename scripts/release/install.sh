@@ -11,8 +11,16 @@
 # /opt/infraternal unless --dir says otherwise, and prints the `server init`
 # line to run next (#1055, owner ruling Q14.1 a). `server init` seeds root's
 # release folder from that folder, so updates work and the web app is served.
-# It asks for root (sudo) only for the step that writes the folder. It never
-# puts anything on PATH: `server init` publishes the system command itself.
+# It never puts anything on PATH: `server init` publishes the system command
+# itself.
+#
+# Root does the server install itself, from this same program text: the run as
+# the person checks the folder and the channel pointer (to fail fast, before
+# sudo asks for a password), then hands the text to `sudo /bin/sh -c` with
+# `--root-install`. Root then downloads every file into its own private staging
+# folder beside the install folder and runs the whole verification there,
+# against the keys embedded below. Root never reads a file the person can
+# change, so it never trusts the person's checks.
 #
 # Usage:
 #   curl -fsSL https://infraternal.com/install.sh | sh
@@ -23,6 +31,10 @@
 # the mesh but opens no shells there (D354); the web install wizard never passes it (#799).
 # Treat the whole stream as one command. The final closing parenthesis must be the last byte.
 (
+# The program is kept as text, so the root step can run exactly this text. A fixed system
+# PATH is set first, so no tool from the caller's PATH runs; main narrows it again.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin
+installer_program="$(cat <<'INSTALLER'
 main() {
   set -eu
   # The person's locale decides whether Unicode marks are safe; read it before LC_ALL=C below.
@@ -36,6 +48,21 @@ main() {
 
   channel="stable"
   dir=""
+  # `--root-install ST_ON SE_ON TRUECOLOR CI CHANNEL DIR ORIGIN`: the root step of a server
+  # install (see the header). sudo drops the person's environment, so the person's run
+  # passes its styling decisions and the values root needs; root checks every one again.
+  root_install=0 fail_status=1
+  if [ "${1:-}" = --root-install ]; then
+    [ "$#" -eq 8 ] || exit 2
+    root_install=1 st_on="$2" se_on="$3" st_true="$4" CI="$5" channel="$6" dir="$7" root_origin="$8"
+    shift 8
+    for flag in "$st_on" "$se_on" "$st_true"; do
+      case "$flag" in 0|1) ;; *) exit 2 ;; esac
+    done
+    # Root's own failures say so themselves; this status tells the person's run not to
+    # print a second line about it.
+    fail_status=3
+  fi
   server=""
   join=0
   root=0
@@ -54,10 +81,26 @@ main() {
     [ -t "$1" ] && [ -n "${TERM:-}" ] && [ "$TERM" != dumb ] && [ -z "${NO_COLOR:-}" ] && [ "$st_utf8" = 1 ]
   }
   style_init() {
-    st_on=0 st_true=0 st_links=0 se_on=0
-    case "$style_locale" in *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) st_utf8=1 ;; *) st_utf8=0 ;; esac
-    if style_stream 2; then
-      se_on=1
+    st_links=0
+    if [ "$root_install" = 0 ]; then
+      st_on=0 st_true=0 se_on=0
+      case "$style_locale" in *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) st_utf8=1 ;; *) st_utf8=0 ;; esac
+      style_stream 2 && se_on=1
+      if style_stream 1; then
+        st_on=1
+        if [ -z "${CI:-}" ]; then
+          case "${COLORTERM:-}" in truecolor|24bit) st_true=1 ;; esac
+          # OSC 8 has no capability query: the same conservative list as the CLI, and never
+          # inside a multiplexer, where support depends on its configuration.
+          case "${TERM_PROGRAM:-}" in Hyper|iTerm.app|terminology|WezTerm|vscode|Ghostty) st_links=1 ;; esac
+          case "$TERM" in xterm-kitty|xterm-ghostty|xterm-wezterm) st_links=1 ;; esac
+          case "${VTE_VERSION:-}" in ''|*[!0-9]*) ;; *) [ "$VTE_VERSION" -ge 5000 ] && st_links=1 ;; esac
+          [ -n "${WT_SESSION:-}${DOMTERM:-}${KONSOLE_VERSION:-}" ] && st_links=1
+          [ -n "${TMUX:-}${STY:-}${ZELLIJ:-}" ] && st_links=0
+        fi
+      fi
+    fi
+    if [ "$se_on" = 1 ]; then
       se_reset="$(printf '\033[0m')" se_bold="$(printf '\033[1m')"
       if [ -z "${CI:-}" ] && { [ "${COLORTERM:-}" = truecolor ] || [ "${COLORTERM:-}" = 24bit ]; }; then
         se_fail="$(printf '\033[38;2;218;54;54m')" se_wait="$(printf '\033[38;2;137;116;34m')"
@@ -66,19 +109,6 @@ main() {
       fi
     else
       se_reset='' se_bold='' se_fail='' se_wait=''
-    fi
-    if style_stream 1; then
-      st_on=1
-      if [ -z "${CI:-}" ]; then
-        case "${COLORTERM:-}" in truecolor|24bit) st_true=1 ;; esac
-        # OSC 8 has no capability query: the same conservative list as the CLI, and never
-        # inside a multiplexer, where support depends on its configuration.
-        case "${TERM_PROGRAM:-}" in Hyper|iTerm.app|terminology|WezTerm|vscode|Ghostty) st_links=1 ;; esac
-        case "$TERM" in xterm-kitty|xterm-ghostty|xterm-wezterm) st_links=1 ;; esac
-        case "${VTE_VERSION:-}" in ''|*[!0-9]*) ;; *) [ "$VTE_VERSION" -ge 5000 ] && st_links=1 ;; esac
-        [ -n "${WT_SESSION:-}${DOMTERM:-}${KONSOLE_VERSION:-}" ] && st_links=1
-        [ -n "${TMUX:-}${STY:-}${ZELLIJ:-}" ] && st_links=0
-      fi
     fi
     if [ "$st_on" = 1 ]; then
       st_reset="$(printf '\033[0m')" st_bold="$(printf '\033[1m')"
@@ -162,7 +192,7 @@ main() {
       printf '\n' >&2
       say_next 2 "$2"
     fi
-    exit "${3:-1}"
+    exit "${3:-$fail_status}"
   }
   # progress_start TEXT / progress_stop: the one progress line for long work, on stderr only.
   # When both streams are styled terminals outside CI it waits 300 ms, then cycles `→ TEXT.`,
@@ -197,6 +227,7 @@ main() {
 
   default_origin="https://infraternal.com"
   origin="${INFRATERNAL_RELEASE_ORIGIN:-$default_origin}"
+  [ "$root_install" = 0 ] || origin="$root_origin"
 
   usage() {
     printf 'usage: install.sh [--channel stable|edge] [--dir ABSOLUTE_PATH | --join HTTPS_ORIGIN [--root]]\n' >&2
@@ -364,7 +395,7 @@ main() {
   case "$origin" in
     http://127.0.0.1:*) curl_proto="=http" ;;
   esac
-  if [ "$origin" != "$default_origin" ]; then
+  if [ "$origin" != "$default_origin" ] && [ "$root_install" = 0 ]; then
     printf 'Using release origin: %s\n' "$origin" >&2
   fi
 
@@ -416,16 +447,44 @@ main() {
     hash_tool=sha256sum
   fi
   umask 077
-  staging="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-install.XXXXXX")"
+  staging='' created_parents='' published=0
   # shellcheck disable=SC2329 # run by the EXIT trap below
   cleanup() {
     progress_stop
-    rm -rf -- "$staging"
+    [ -z "$staging" ] || rm -rf -- "$staging"
+    if [ "$published" = 0 ]; then
+      for c_created in $created_parents; do rmdir -- "$c_created" 2>/dev/null || :; done
+    fi
   }
   trap cleanup 0
   trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
+  if [ "$root_install" = 1 ]; then
+    [ "$(id -u)" = "$root_uid" ] ||
+      fail "The root step of the installer must run as root" "Run the installer without --root-install"
+    # The folders above the install folder that do not exist yet, root's and open to
+    # reading, the way /opt is. The install folder itself appears only when it is published.
+    # A failed install removes them again, deepest first (see cleanup).
+    for c_missing in $dir_missing; do
+      [ "$c_missing" != "$dir" ] || continue
+      if ! { mkdir -m 0755 -- "$c_missing" && chown -- "$root_uid:$root_gid" "$c_missing"; }; then
+        fail "Could not create $c_missing" "Run the installer again, or pass --dir with another folder"
+      fi
+      created_parents="$c_missing $created_parents"
+    done
+    # Root's private staging: made by root, mode 0700, beside the install folder so the
+    # finished release moves into place by rename, and never under TMPDIR, which the
+    # person controls. Every downloaded file lands in `release/` inside it.
+    c_parent="${dir%/*}"
+    staging="$(mktemp -d "${c_parent:-/}/.infraternal-stage.XXXXXX")" ||
+      fail "Could not make a private work folder beside $dir" "Run the installer again"
+    release_dir="$staging/release"
+    mkdir -- "$release_dir"
+  else
+    staging="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-install.XXXXXX")"
+    release_dir="$staging"
+  fi
 
   # Embedded release signing public keys from release/allowed_signers (D184, D224).
   cat <<'EOF' > "$staging/allowed_signers"
@@ -573,14 +632,77 @@ do not trust this release source"
     fail "The release is older than the minimum this installer supports" "Nothing was installed. Run the installer again later"
   fi
 
+  # A server install continues as root. The person's run has checked the folder and the
+  # signed pointer only to fail fast, before sudo asks for a password; root trusts none of
+  # it and repeats every check on its own downloads (see the header).
+  if [ "$join" -eq 0 ] && [ "$root_install" = 0 ]; then
+    # (The person's checks are done; nothing they downloaded reaches root.)
+    : person-checks-done
+    root_status=0
+    if [ "$(id -u)" = "$root_uid" ]; then
+      as_root=''
+      /bin/sh -c "$installer_program
+main \"\$@\"" sh --root-install "$st_on" "$se_on" "$st_true" "${CI:+1}" "$channel" "$dir" "$origin" || root_status=$?
+    else
+      as_root='sudo '
+      require_tools sudo
+      say_next 2 "Installing into $dir needs root; sudo may ask for your password"
+      sudo -- /bin/sh -c "$installer_program
+main \"\$@\"" sh --root-install "$st_on" "$se_on" "$st_true" "${CI:+1}" "$channel" "$dir" "$origin" || root_status=$?
+    fi
+    case "$root_status" in
+      0) ;;
+      3) exit 1 ;;
+      *) fail "Could not install into $dir as root" \
+           "Run the installer again in a terminal where sudo can ask for your password, or as root" ;;
+    esac
+  # The next step: the `server init` line with every option a working server needs
+  # today. The values only the person knows stay as <placeholders>; a pasted placeholder
+  # is a shell syntax error, never a wrong setting. Why each option is there:
+  #   --system             the unprivileged system service (D436), seeded from $dir
+  #   --public-origin      the HTTPS address browsers and devices use (#1053)
+  #   --tls-cert/--tls-key the server refuses to start without TLS or a trusted proxy
+  #   --remote-listen      without it devices cannot join (/remote/join answers 503)
+  #   --host-firewall-allow  sudo drops SSH_CONNECTION, so init cannot see the SSH
+  #                        session and refuses without an explicit TCP rule for sshd
+  # No --listen: port 443 belongs to the edge (D537) and the server never binds it. The
+  # server keeps its default local listener, 127.0.0.1:7443, and still ends TLS itself; a
+  # reverse proxy in front passes TCP 443 through to it by name, without decrypting.
+  # The SSH port comes from this session when there is one; sshd's usual 22 otherwise.
+  ssh_port="$(printf '%s\n' "${SSH_CONNECTION:-}" | awk 'NR == 1 && NF == 4 && $4 ~ /^[0-9]+$/ && $4 + 0 > 0 && $4 + 0 < 65536 { p = $4 + 0 } END { print (p ? p : 22) }')"
+  init_line="${as_root}$dir/infraternal server init --system \\
+  --public-origin https://<domain> \\
+  --tls-cert <certificate.pem> --tls-key <key.pem> \\
+  --remote-listen <address>:<port> \\
+  --host-firewall-allow '*,*,tcp,$ssh_port'"
+
+  printf '\n'
+  style_pair 9 Program "$dir/infraternal" path
+  style_pair 9 'Web app' "$dir/infraternal-web.tar" path
+  style_pair 9 Signed "SHA256SUMS with SHA256SUMS.sig and SHA256SUMS.csig"
+  printf '\n'
+  say_next 1 "Set up the server with this command. Replace each <...> with your own value,
+and add --dry-run first to see the plan:"
+  printf '\n'
+  printf '%s\n' "$init_line" | while IFS= read -r init_part; do
+    printf '    %s%s%s\n' "$st_bold" "$init_part" "$st_reset"
+  done
+  printf '\n'
+  say_next 1 "The server listens on 127.0.0.1:7443. A reverse proxy in front must pass TCP
+port 443 through to it by name, without decrypting"
+  say_next 1 "--host-firewall-allow keeps sshd's port $ssh_port open; change $ssh_port if sshd
+listens on another port"
+    exit 0
+  fi
+
   # 3. Fetch signed metadata and verify the OpenSSH signature.
   base="$origin/releases/$version"
-  fetch_bounded "$base/SHA256SUMS" "$staging/SHA256SUMS" 65536
-  fetch_bounded "$base/SHA256SUMS.sig" "$staging/SHA256SUMS.sig" 1024
-  fetch_bounded "$base/VERSION" "$staging/VERSION" 128
+  fetch_bounded "$base/SHA256SUMS" "$release_dir/SHA256SUMS" 65536
+  fetch_bounded "$base/SHA256SUMS.sig" "$release_dir/SHA256SUMS.sig" 1024
+  fetch_bounded "$base/VERSION" "$release_dir/VERSION" 128
 
   if ! ssh-keygen -Y verify -f "$staging/allowed_signers" -I release@infraternal.com \
-      -n infraternal-release -s "$staging/SHA256SUMS.sig" < "$staging/SHA256SUMS" >/dev/null 2>&1; then
+      -n infraternal-release -s "$release_dir/SHA256SUMS.sig" < "$release_dir/SHA256SUMS" >/dev/null 2>&1; then
     fail "The release signature could not be verified" \
       "Nothing was installed. Run the installer again later; if it keeps failing,
 do not trust this release source"
@@ -598,7 +720,7 @@ do not trust this release source"
       if (!seen["VERSION"] || !seen[payload] || (web != "" && !seen[web])) exit 1
       print digest["VERSION"] " " digest[payload] " " (web != "" ? digest[web] : "-")
     }
-  ' "$staging/SHA256SUMS")" || {
+  ' "$release_dir/SHA256SUMS")" || {
     fail "This release has no signed download for this platform" "Nothing was installed. Run the installer again later"
   }
 
@@ -619,10 +741,10 @@ do not trust this release source"
   }
 
   # 5. Verify signed VERSION digest and exact match against the pointer version.
-  if ! check_digest "$version_sha" "$staging/VERSION"; then
+  if ! check_digest "$version_sha" "$release_dir/VERSION"; then
     fail "The signed VERSION file's checksum does not match" "Nothing was installed. Run the installer again later"
   fi
-  if ! printf '%s\n' "$version" | cmp -s - "$staging/VERSION"; then
+  if ! printf '%s\n' "$version" | cmp -s - "$release_dir/VERSION"; then
     fail "The signed VERSION does not match the release pointer" "Nothing was installed. Run the installer again later"
   fi
 
@@ -717,89 +839,40 @@ do not trust this release source"
     exit
   fi
 
-  # 6. Download the rest of the release: the program, the web app archive and the composite
-  # signature. ssh-keygen checked the signed list above; each file must match its signed
-  # digest. The composite signature (SHA256SUMS.csig) covers the same list; a shell cannot
-  # check it, so the program checks it when `server init` seeds root's release folder from
-  # the install folder (release_install.rs), and refuses to seed a release it does not pass.
+  # 6. Root only, from here on: download the rest of the release into root's staging and
+  # check it against the signed list checked above, all in files only root can change.
+  # The composite signature (SHA256SUMS.csig) covers the same list; a shell cannot check
+  # it, so the program checks it when `server init` seeds root's release folder from the
+  # install folder (release_install.rs), and refuses to seed a release it does not pass.
   progress_start "Downloading infraternal $version for Linux x86-64"
-  fetch_bounded "$base/SHA256SUMS.csig" "$staging/SHA256SUMS.csig" 3373
-  fetch_bounded "$base/infraternal" "$staging/infraternal" 134217728
-  fetch_bounded "$base/infraternal-web.tar" "$staging/infraternal-web.tar" 67108864
+  fetch_bounded "$base/SHA256SUMS.csig" "$release_dir/SHA256SUMS.csig" 3373
+  fetch_bounded "$base/infraternal" "$release_dir/infraternal" 134217728
+  fetch_bounded "$base/infraternal-web.tar" "$release_dir/infraternal-web.tar" 67108864
   progress_stop
-  [ -s "$staging/SHA256SUMS.csig" ] ||
+  [ -s "$release_dir/SHA256SUMS.csig" ] ||
     fail "The release has an empty composite signature" "Nothing was installed. Run the installer again later"
-  check_digest "$binary_sha" "$staging/infraternal" ||
+  check_digest "$binary_sha" "$release_dir/infraternal" ||
     fail "The program's checksum does not match the signed list" "Nothing was installed. Run the installer again later"
-  check_digest "$web_sha" "$staging/infraternal-web.tar" ||
+  check_digest "$web_sha" "$release_dir/infraternal-web.tar" ||
     fail "The web app's checksum does not match the signed list" "Nothing was installed. Run the installer again later"
   say_done "Verified infraternal $version ($channel) for Linux x86-64"
 
-  # 7. Install into the folder, as root. root_step is the only code that runs as root. It is
-  # fixed text; every value reaches it as an argument (paths and hex digests, nothing
-  # secret): DIR STAGE OWNER COUNT, COUNT folders to create, then NAME DIGEST pairs. It
-  # creates the missing folders (mkdir fails if one appeared meanwhile), copies each file
-  # from the staging folder into a private work folder inside DIR, checks each root copy
-  # against the digest checked above, so a file changed after that check is refused, makes
-  # it root's and closed to writes by others, and renames it into DIR. Each rename is
-  # atomic; the program comes last. Exit 3: a file changed; 4: a folder could not be made.
-  # shellcheck disable=SC2016 # expanded by the root shell, not here
-  root_step='
-    set -eu
-    PATH=/usr/bin:/bin:/usr/sbin:/sbin
-    umask 022
-    dir=$1 stage=$2 owner=$3 count=$4
-    shift 4
-    while [ "$count" -gt 0 ]; do
-      mkdir -m 0755 -- "$1" || exit 4
-      chown -- "$owner" "$1"
-      shift
-      count=$((count - 1))
+  # 7. Publish. Every file is root's and closed to writes by others; only the program runs.
+  for name in SHA256SUMS SHA256SUMS.sig SHA256SUMS.csig VERSION infraternal-web.tar infraternal; do
+    chown -- "$root_uid:$root_gid" "$release_dir/$name"
+    chmod 0644 -- "$release_dir/$name"
+  done
+  chmod 0755 -- "$release_dir/infraternal"
+  chmod 0755 -- "$release_dir"
+  chown -- "$root_uid:$root_gid" "$release_dir"
+  if [ -e "$dir" ] || [ -L "$dir" ]; then
+    for name in SHA256SUMS SHA256SUMS.sig SHA256SUMS.csig VERSION infraternal-web.tar infraternal; do
+      mv -f -- "$release_dir/$name" "$dir/$name"
     done
-    work=$(mktemp -d "$dir/.install.XXXXXX")
-    trap "rm -rf -- \"\$work\"" 0
-    names=
-    while [ "$#" -ge 2 ]; do
-      cp -- "$stage/$1" "$work/$1"
-      sum=$(sha256sum < "$work/$1")
-      [ "${sum%% *}" = "$2" ] || exit 3
-      chmod 0644 -- "$work/$1"
-      chown -- "$owner" "$work/$1"
-      names="$names $1"
-      shift 2
-    done
-    chmod 0755 -- "$work/infraternal"
-    for name in $names; do mv -f -- "$work/$name" "$dir/$name"; done
-  '
-  # The signatures are not in the signed list; their digests here only make sure root
-  # installs the same bytes this check downloaded.
-  sig_sha="$(sha256sum < "$staging/SHA256SUMS.sig")" csig_sha="$(sha256sum < "$staging/SHA256SUMS.csig")"
-  sums_sha="$(sha256sum < "$staging/SHA256SUMS")"
-  missing_count=0
-  for _ in $dir_missing; do missing_count=$((missing_count + 1)); done
-  # shellcheck disable=SC2086 # dir_missing holds checked plain paths, one per word
-  set -- "$dir" "$staging" "$root_uid:$root_gid" "$missing_count" $dir_missing \
-    SHA256SUMS "${sums_sha%% *}" SHA256SUMS.sig "${sig_sha%% *}" SHA256SUMS.csig "${csig_sha%% *}" \
-    VERSION "$version_sha" infraternal-web.tar "$web_sha" infraternal "$binary_sha"
-  root_status=0
-  if [ "$(id -u)" = "$root_uid" ]; then
-    as_root=''
-    /bin/sh -c "$root_step" sh "$@" || root_status=$?
   else
-    as_root='sudo '
-    require_tools sudo
-    say_next 2 "Installing into $dir needs root; sudo may ask for your password"
-    sudo -- /bin/sh -c "$root_step" sh "$@" || root_status=$?
+    mv -- "$release_dir" "$dir"
   fi
-  case "$root_status" in
-    0) ;;
-    3) fail "A downloaded file changed after it was checked, so it was not installed" \
-         "Run the installer again; if it keeps failing, check this device for other programs
-changing files in ${TMPDIR:-/tmp}" ;;
-    4) fail "Could not create $dir" "Run the installer again, or pass --dir with another folder" ;;
-    *) fail "Could not install into $dir as root" \
-         "Run the installer again in a terminal where sudo can ask for your password, or as root" ;;
-  esac
+  published=1
   # Check what landed: the folder and everything in it must now be root's and closed.
   check_install_dir
   [ -z "$dir_missing" ] || fail "$dir was not created" "Run the installer again"
@@ -807,45 +880,10 @@ changing files in ${TMPDIR:-/tmp}" ;;
     [ -f "$dir/$name" ] && [ ! -L "$dir/$name" ] ||
       fail "$dir/$name is missing after the install" "Run the installer again"
   done
-
-  # 8. The next step: the `server init` line with every option a working server needs
-  # today. The values only the person knows stay as <placeholders>; a pasted placeholder
-  # is a shell syntax error, never a wrong setting. Why each option is there:
-  #   --system             the unprivileged system service (D436), seeded from $dir
-  #   --public-origin      the HTTPS address browsers and devices use (#1053)
-  # No --listen: port 443 belongs to the edge (D537) and the server never binds it. The
-  # server keeps its default local listener, 127.0.0.1:7443, and still ends TLS itself; a
-  # reverse proxy in front passes TCP 443 through to it by name, without decrypting.
-  #   --tls-cert/--tls-key the server refuses to start without TLS or a trusted proxy
-  #   --remote-listen      without it devices cannot join (/remote/join answers 503)
-  #   --host-firewall-allow  sudo drops SSH_CONNECTION, so init cannot see the SSH
-  #                        session and refuses without an explicit TCP rule for sshd
-  # The SSH port comes from this session when there is one; sshd's usual 22 otherwise.
-  ssh_port="$(printf '%s\n' "${SSH_CONNECTION:-}" | awk 'NR == 1 && NF == 4 && $4 ~ /^[0-9]+$/ && $4 + 0 > 0 && $4 + 0 < 65536 { p = $4 + 0 } END { print (p ? p : 22) }')"
-  init_line="${as_root}$dir/infraternal server init --system \\
-  --public-origin https://<domain> \\
-  --tls-cert <certificate.pem> --tls-key <key.pem> \\
-  --remote-listen <address>:<port> \\
-  --host-firewall-allow '*,*,tcp,$ssh_port'"
-
   printf '\n'
   say_done "Installed infraternal $version in $dir"
-  printf '\n'
-  style_pair 9 Program "$dir/infraternal" path
-  style_pair 9 'Web app' "$dir/infraternal-web.tar" path
-  style_pair 9 Signed "SHA256SUMS with SHA256SUMS.sig and SHA256SUMS.csig"
-  printf '\n'
-  say_next 1 "Set up the server with this command. Replace each <...> with your own value,
-and add --dry-run first to see the plan:"
-  printf '\n'
-  printf '%s\n' "$init_line" | while IFS= read -r init_part; do
-    printf '    %s%s%s\n' "$st_bold" "$init_part" "$st_reset"
-  done
-  printf '\n'
-  say_next 1 "The server listens on 127.0.0.1:7443. A reverse proxy in front must pass TCP
-port 443 through to it by name, without decrypting"
-  say_next 1 "--host-firewall-allow keeps sshd's port $ssh_port open; change $ssh_port if sshd
-listens on another port"
 }
-
+INSTALLER
+)"
+eval "$installer_program"
 main "$@")
