@@ -231,7 +231,10 @@ test("a good release lands whole in a closed folder, and the server init line fo
       expect(result.stdout).not.toMatch(STYLED);
       expect(result.stdout).toContain(`Verified infraternal 1.4.0 (stable) for Linux x86-64\n`);
       expect(result.stdout).toContain(`Installed infraternal 1.4.0 in ${target}\n`);
-      expect(result.stdout).toContain(`  Program    ${target}/infraternal\n`);
+      expect(result.stdout).toContain(`  Program      ${target}/infraternal\n`);
+      // It says which signatures it checked itself and which one server init checks.
+      expect(result.stdout).toContain("  Checked      SHA256SUMS.sig, then each file against SHA256SUMS\n");
+      expect(result.stdout).toContain("  Init checks  SHA256SUMS.csig, before it uses this release\n");
       expect(result.stdout).toContain("-> Set up the server with this command.");
       // The init line runs the installed program; the account that is root needs no sudo; the SSH port is this session's.
       expect(result.stdout).toContain(
@@ -303,6 +306,11 @@ test("a bad signature or sum, or an untrusted pointer, is refused with nothing i
       await stable();
       release.files.delete("/releases/1.4.0/SHA256SUMS.csig");
       await refused([], "Could not download");
+
+      // A cut-off composite signature: held to its one fixed length, nothing installed.
+      await stable();
+      release.files.set("/releases/1.4.0/SHA256SUMS.csig", Buffer.alloc(3372, "csig"));
+      await refused([], "composite signature (SHA256SUMS.csig) is 3372 bytes, not 3373");
 
       // An empty stable channel never falls back to edge.
       release.files = await release.make("edge-20261129T050000Z", "edge");

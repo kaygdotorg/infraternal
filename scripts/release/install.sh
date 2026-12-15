@@ -739,9 +739,10 @@ main \"\$@\"" sh --root-install "$st_on" "$se_on" "$st_true" "${CI:+1}" "$channe
   --host-firewall-allow '*,*,tcp,$ssh_port'"
 
   printf '\n'
-  style_pair 9 Program "$dir/infraternal" path
-  style_pair 9 'Web app' "$dir/infraternal-web.tar" path
-  style_pair 9 Signed "SHA256SUMS with SHA256SUMS.sig and SHA256SUMS.csig"
+  style_pair 11 Program "$dir/infraternal" path
+  style_pair 11 'Web app' "$dir/infraternal-web.tar" path
+  style_pair 11 Checked "SHA256SUMS.sig, then each file against SHA256SUMS"
+  style_pair 11 'Init checks' "SHA256SUMS.csig, before it uses this release"
   printf '\n'
   say_next 1 "Set up the server with this command. Replace each <...> with your own value,
 and add --dry-run first to see the plan:"
@@ -906,13 +907,16 @@ do not trust this release source"
   # The composite signature (SHA256SUMS.csig) covers the same list; a shell cannot check
   # it, so the program checks it when `server init` seeds root's release folder from the
   # install folder (release_install.rs), and refuses to seed a release it does not pass.
+  # Here it is held to its one fixed length, so a cut-off download never gets that far.
   progress_start "Downloading infraternal $version for Linux x86-64"
   fetch_bounded "$base/SHA256SUMS.csig" "$release_dir/SHA256SUMS.csig" 3373
   fetch_bounded "$base/infraternal" "$release_dir/infraternal" 134217728
   fetch_bounded "$base/infraternal-web.tar" "$release_dir/infraternal-web.tar" 67108864
   progress_stop
-  [ -s "$release_dir/SHA256SUMS.csig" ] ||
-    fail "The release has an empty composite signature" "Nothing was installed. Run the installer again later"
+  csig_bytes="$(wc -c < "$release_dir/SHA256SUMS.csig" | tr -d ' ')"
+  [ "$csig_bytes" = 3373 ] ||
+    fail "The release's composite signature (SHA256SUMS.csig) is $csig_bytes bytes, not 3373" \
+      "Nothing was installed. Run the installer again later"
   check_digest "$binary_sha" "$release_dir/infraternal" ||
     fail "The program's checksum does not match the signed list" "Nothing was installed. Run the installer again later"
   check_digest "$web_sha" "$release_dir/infraternal-web.tar" ||
