@@ -2633,3 +2633,56 @@ fn quic_ping_deadline_scales_for_slow_links_and_caps_at_3s() {
         Duration::from_secs(3)
     );
 }
+
+/// A refused-leaf recovery runs for a leaf no attempt has reached the server
+/// for, not again for the same leaf within `REFUSED_LEAF_RETRY`, and again
+/// once that interval has passed, so a device whose clock runs behind still
+/// recovers within one interval of the server's expiry (#1053).
+#[test]
+fn a_refused_leaf_recovers_again_only_after_the_interval() {
+    let start = tokio::time::Instant::now();
+    let tried = RefusedLeaf {
+        fingerprint: vec![1; 32],
+        at: start,
+    };
+    assert!(refused_leaf_due(None, &[1; 32], start));
+    assert!(!refused_leaf_due(Some(&tried), &[1; 32], start));
+    assert!(!refused_leaf_due(
+        Some(&tried),
+        &[1; 32],
+        start + REFUSED_LEAF_RETRY - Duration::from_secs(1)
+    ));
+    assert!(refused_leaf_due(
+        Some(&tried),
+        &[1; 32],
+        start + REFUSED_LEAF_RETRY
+    ));
+    assert!(
+        refused_leaf_due(Some(&tried), &[2; 32], start),
+        "a new leaf gets its own attempt"
+    );
+}
+
+/// Only a recovery that reached the web port's recovery exchange spends the
+/// leaf's attempt (#1053): a recovered leaf or the server's denial does; a
+/// `PermissionDenied` from the outer HTTPS certificate (a captive portal, say)
+/// does not, and neither does a network error inside the exchange.
+#[test]
+fn only_a_recovery_that_reached_the_service_spends_the_attempt() {
+    let failure = |kind: io::ErrorKind, reached| {
+        Err(crate::remote_client::RecoveryFailure {
+            error: kind.into(),
+            reached,
+        })
+    };
+    assert!(counts_as_tried(&Ok(())));
+    assert!(counts_as_tried(&failure(
+        io::ErrorKind::PermissionDenied,
+        true
+    )));
+    assert!(
+        !counts_as_tried(&failure(io::ErrorKind::PermissionDenied, false)),
+        "an outer HTTPS refusal never reached the recovery service"
+    );
+    assert!(!counts_as_tried(&failure(io::ErrorKind::BrokenPipe, true)));
+}

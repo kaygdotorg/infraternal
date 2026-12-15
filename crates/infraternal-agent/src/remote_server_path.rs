@@ -1291,7 +1291,7 @@ async fn run_https(
     let mut net_rx = network_changes.subscribe();
     let mut backoff = Duration::from_millis(200);
     let notes = https_link_notes();
-    // The leaf whose refusal-driven recovery last reached the server.
+    // The leaf whose refusal-driven recovery last reached the server, and when.
     let mut refused_leaf = None;
     loop {
         let started = tokio::time::Instant::now();
@@ -1340,7 +1340,24 @@ fn host_clock_expired(renewal: &crate::remote_renewal::RenewalIdentity) -> bool 
     })
 }
 
-/// Try recovery once for a leaf the server may already call expired, after a
+/// How long the web-port link loop waits before it tries a refused-leaf
+/// recovery again for the same leaf. The server says "not yet" until its own
+/// clock passes the leaf's end, so one attempt per leaf is not enough for a
+/// device whose clock runs behind; one every twelve minutes costs at most two
+/// signed requests per interval against the host's budget of twelve a minute,
+/// and recovers within one interval of the server's expiry (#1053).
+const REFUSED_LEAF_RETRY: Duration = Duration::from_secs(12 * 60);
+
+/// The leaf whose refused-leaf recovery last reached the server's recovery
+/// service, and when.
+struct RefusedLeaf {
+    /// SHA-256 of the leaf's certificate.
+    fingerprint: Vec<u8>,
+    /// When that recovery ran.
+    at: tokio::time::Instant,
+}
+
+/// Try recovery for a leaf the server may already call expired, after a
 /// web-port link attempt failed or ended.
 ///
 /// The check before each dial ([`host_clock_expired`]) trusts this device's
@@ -1349,14 +1366,16 @@ fn host_clock_expired(renewal: &crate::remote_renewal::RenewalIdentity) -> bool 
 /// the server refuses it, and on the web port that refusal is only a failed or
 /// ended link: it never reaches the recovery that follows a refused direct
 /// dial (#1053). So when this device gives its leaf less than a day, recover
-/// once for that leaf. `tried` holds the fingerprint of the last leaf whose
-/// recovery reached the server, so a link that fails for any other reason
-/// costs at most one recovery exchange per leaf; one that never reached the
-/// server (no network) may run again. Only a retirement answer is an error.
+/// for that leaf, at most once per [`REFUSED_LEAF_RETRY`]. `tried` holds the
+/// last leaf whose recovery reached the server's recovery service (see
+/// [`counts_as_tried`]), so a link that fails for any other reason costs at
+/// most one recovery exchange per leaf and interval; one that never reached
+/// the service (no network, a captive portal's certificate) may run again at
+/// the loop's pace. Only a retirement answer is an error.
 async fn recover_refused_leaf(
     identity: &RemoteIdentity,
     renewal: Option<&crate::remote_renewal::RenewalIdentity>,
-    tried: &mut Option<Vec<u8>>,
+    tried: &mut Option<RefusedLeaf>,
 ) -> io::Result<()> {
     let Some(renewal) = renewal else {
         return Ok(());
@@ -1373,16 +1392,45 @@ async fn recover_refused_leaf(
     else {
         return Ok(());
     };
-    if tried.as_deref() == Some(&*fingerprint) {
+    let now = tokio::time::Instant::now();
+    if !refused_leaf_due(tried.as_ref(), &fingerprint, now) {
         return Ok(());
     }
-    match super::recover_certificate(identity, renewal).await {
-        Err(error) if is_retired(&error) => Err(error),
-        Err(error) if error.kind() != io::ErrorKind::PermissionDenied => Ok(()),
-        _ => {
-            *tried = Some(fingerprint.to_vec());
-            Ok(())
-        }
+    let result = super::recover_tracked(identity, renewal).await;
+    if counts_as_tried(&result) {
+        *tried = Some(RefusedLeaf {
+            fingerprint: fingerprint.to_vec(),
+            at: now,
+        });
+    }
+    match result {
+        Err(failure) if is_retired(&failure.error) => Err(failure.error),
+        _ => Ok(()),
+    }
+}
+
+/// Whether a refused-leaf recovery may run for the leaf `fingerprint` at
+/// `now`: no earlier attempt for this leaf reached the server, or the last one
+/// did at least [`REFUSED_LEAF_RETRY`] ago.
+fn refused_leaf_due(
+    tried: Option<&RefusedLeaf>,
+    fingerprint: &[u8],
+    now: tokio::time::Instant,
+) -> bool {
+    tried.is_none_or(|tried| {
+        tried.fingerprint != fingerprint
+            || now.saturating_duration_since(tried.at) >= REFUSED_LEAF_RETRY
+    })
+}
+
+/// Whether a refused-leaf recovery's result spends this leaf's attempt for
+/// the interval: a recovered leaf, or a denial from inside the web port's
+/// recovery exchange. A failure before the exchange (the public HTTPS
+/// certificate, the dial, the upgrade) or a network error inside it does not.
+fn counts_as_tried(result: &Result<(), super::RecoveryFailure>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(failure) => failure.reached && failure.error.kind() == io::ErrorKind::PermissionDenied,
     }
 }
 

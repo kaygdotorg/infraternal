@@ -855,29 +855,63 @@ pub async fn recover_certificate(
     identity: &RemoteIdentity,
     renewal: &crate::remote_renewal::RenewalIdentity,
 ) -> io::Result<()> {
+    recover_tracked(identity, renewal)
+        .await
+        .map_err(|failure| failure.error)
+}
+
+/// A failed [`recover_certificate`], and whether it got as far as the web
+/// port's recovery handshake.
+pub(crate) struct RecoveryFailure {
+    /// What [`recover_certificate`] returns.
+    pub(crate) error: io::Error,
+    /// True once the web port's `/remote/agent` WebSocket opened, so the error
+    /// came from the recovery exchange inside it (the server's denial, or the
+    /// inner handshake). False when the outer HTTPS dial, its certificate
+    /// check or the upgrade failed first: then a `PermissionDenied` is the
+    /// public HTTPS certificate (a captive portal, say), not the server's
+    /// answer. A direct-route failure is never counted as reached.
+    pub(crate) reached: bool,
+}
+
+/// [`recover_certificate`], also saying how far a failure got, for the
+/// web-port link loop's refused-leaf recovery (#1053).
+pub(crate) async fn recover_tracked(
+    identity: &RemoteIdentity,
+    renewal: &crate::remote_renewal::RenewalIdentity,
+) -> Result<(), RecoveryFailure> {
+    let unreached = |error| RecoveryFailure {
+        error,
+        reached: false,
+    };
     let mut failure = io::Error::from(io::ErrorKind::NotConnected);
     if let Some(endpoint) = identity.endpoint {
         match renewal.recover(endpoint, &identity.server_name).await {
             Ok(()) => return Ok(()),
-            Err(error) if is_retired(&error) => return Err(error),
+            Err(error) if is_retired(&error) => return Err(unreached(error)),
             Err(error) => failure = error,
         }
     }
     let Some(origin) = identity.public_origin.as_deref() else {
-        return Err(failure);
+        return Err(unreached(failure));
     };
     let carrier = crate::remote_websocket::recovery_carrier(
         origin,
         identity.https_root.as_ref(),
         identity.https_system_roots,
     )
-    .await?;
+    .await
+    .map_err(unreached)?;
     renewal
         .recover(
             infraternal_plugin_remote::remote_recovery::RecoveryRoute::Over(carrier),
             &identity.server_name,
         )
         .await
+        .map_err(|error| RecoveryFailure {
+            error,
+            reached: true,
+        })
 }
 
 /// The supervisor's regressions that need the real enrolled infraternal agent
