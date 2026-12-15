@@ -276,10 +276,10 @@ fn is_lib_temporary(name: &OsStr) -> bool {
 
 /// Remove temporary files left in `lib` by a crashed publish, under [`lock`].
 ///
-/// Only non-directory entries whose name begins with one of [`LIB_TEMP_PREFIXES`] (followed by
-/// a suffix) are unlinked, relative to `lib.fd` without re-walking any path. Every other entry
-/// is left untouched. Cleanup is best-effort so an entry that cannot be removed never blocks a
-/// publish.
+/// Only regular files whose name begins with one of [`LIB_TEMP_PREFIXES`] (followed by a
+/// suffix) are unlinked, relative to `lib.fd` without re-walking any path. Directories,
+/// symlinks, and every other entry are left untouched. Cleanup is best-effort so an entry that
+/// cannot be removed never blocks a publish.
 fn sweep_lib(lib: Held<'_>) {
     use std::os::unix::ffi::OsStrExt as _;
     let Ok(dir_fd) = nix::fcntl::openat(
@@ -303,6 +303,12 @@ fn sweep_lib(lib: Held<'_>) {
     drop(listing);
     let mut removed = false;
     for name in &stale {
+        let Ok(stat) = fstatat(lib.fd, name.as_os_str(), AtFlags::AT_SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        if stat.st_mode & nix::libc::S_IFMT != nix::libc::S_IFREG {
+            continue;
+        }
         if unlinkat(lib.fd, name.as_os_str(), UnlinkatFlags::NoRemoveDir).is_ok() {
             removed = true;
         }

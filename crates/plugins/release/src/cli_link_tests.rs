@@ -784,6 +784,13 @@ fn publish_sweeps_only_our_own_crash_temporaries_in_lib_dir() {
     for name in kept {
         std::fs::write(f.paths.lib_dir.join(name), b"bystander").unwrap();
     }
+    let dir_bystander = f.paths.lib_dir.join(".infraternal.new-dir");
+    std::fs::create_dir(&dir_bystander).unwrap();
+    std::fs::write(dir_bystander.join("inside"), b"keep").unwrap();
+    let outside = f.root.join("outside.txt");
+    std::fs::write(&outside, b"outside-target").unwrap();
+    let link_bystander = f.paths.lib_dir.join(".infraternal.old-link");
+    std::os::unix::fs::symlink(&outside, &link_bystander).unwrap();
 
     publish(&img_b, &f.paths, &steps()).unwrap();
 
@@ -800,6 +807,24 @@ fn publish_sweeps_only_our_own_crash_temporaries_in_lib_dir() {
             "unrelated entry {name} was modified or removed"
         );
     }
+    assert!(
+        dir_bystander.is_dir(),
+        "directory with temp prefix was removed"
+    );
+    assert_eq!(
+        std::fs::read(dir_bystander.join("inside")).unwrap(),
+        b"keep"
+    );
+    assert_eq!(
+        std::fs::read_link(&link_bystander).unwrap(),
+        outside,
+        "symlink with temp prefix was removed or changed"
+    );
+    assert_eq!(
+        std::fs::read(&outside).unwrap(),
+        b"outside-target",
+        "symlink target outside lib_dir was modified"
+    );
 }
 
 /// When `active_copy` refuses a foreign entry at `infraternal`, `publish` neither creates a
