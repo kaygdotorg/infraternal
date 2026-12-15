@@ -2079,7 +2079,9 @@ async fn silent_recovery_handshakes_spend_the_source_budget() {
 /// A recovery peer never proved a key, so after its handshake the read budget
 /// is raised by `RECOVERY_READ_BUDGET`, not lifted (#1053): WebSocket pings
 /// count against it, and a ping flood ends the socket once it is spent. Every
-/// ping answered would mean the budget was lifted.
+/// ping answered would mean the budget was lifted; fewer than 32 KiB of pings
+/// answered would mean it was never raised past the handshake's 16 KiB. The
+/// bounds are fixed numbers, not read from the constants under test.
 #[tokio::test]
 async fn a_recovery_peer_ping_flood_ends_at_its_read_budget() {
     use futures_util::{SinkExt, StreamExt};
@@ -2118,14 +2120,21 @@ async fn a_recovery_peer_ping_flood_ends_at_its_read_budget() {
             }
         }
     }
+    /// More than the handshake's own read budget allows, so the budget must
+    /// have been raised for the exchange.
+    const RAISED_AT_LEAST: usize = 32 * 1024;
+    /// A margin over the 88 KiB the handshake and recovery budgets allow.
+    const RAISED_AT_MOST: usize = 96 * 1024;
     assert!(
         pongs < PINGS,
         "every ping was answered: the budget was lifted"
     );
     assert!(
-        pongs * 131
-            <= crate::remote_agent_http::PROOF_READ_BUDGET
-                + crate::remote_agent_http::RECOVERY_READ_BUDGET,
+        pongs * 131 > RAISED_AT_LEAST,
+        "answered only {pongs} pings: the read budget was not raised for recovery"
+    );
+    assert!(
+        pongs * 131 <= RAISED_AT_MOST,
         "answered {pongs} pings, past the recovery read budget"
     );
 }
