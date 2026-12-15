@@ -406,9 +406,10 @@ async fn a_link_port_on_a_terminal_stream_is_refused() {
     let _ = supervisor.await;
 }
 
-/// The web port gets the direct dial's head start only when the mesh can be
-/// dialled now: with no destination, or while the mesh waits out a failure,
-/// it starts at once.
+/// The web port gets the direct dial's head start (200 ms) only when the mesh
+/// can be dialled now: with no destination, or while the mesh waits out a
+/// failure, it starts at once. The bound is a literal here, so a changed head
+/// start fails this test instead of moving with it.
 #[tokio::test(start_paused = true)]
 async fn the_web_port_waits_for_the_mesh_only_when_it_can_be_dialled() {
     use super::super::mesh_move::{MeshRetry, web_head_start};
@@ -417,7 +418,7 @@ async fn the_web_port_waits_for_the_mesh_only_when_it_can_be_dialled() {
     assert_eq!(web_head_start(None, &retry), Duration::ZERO);
     assert_eq!(
         web_head_start(Some(destination), &retry),
-        super::super::https_race::HEAD_START
+        Duration::from_millis(200)
     );
     retry.dialing(destination);
     retry.failed();
@@ -428,12 +429,12 @@ async fn the_web_port_waits_for_the_mesh_only_when_it_can_be_dialled() {
     );
 }
 
-/// A failed mesh dial ends the web port's head start at once (paused clock:
-/// no time passes), and without one the head start runs to its end.
+/// A failed mesh dial ends the web port's 200 ms head start at once (paused
+/// clock: no time passes), and without one the head start runs to its end.
 #[tokio::test(start_paused = true)]
 async fn a_failed_mesh_dial_ends_the_web_ports_head_start() {
     use super::super::mesh_move::web_start;
-    let head_start = super::super::https_race::HEAD_START;
+    let head_start = Duration::from_millis(200);
     let failed = tokio::sync::Notify::new();
     let started = tokio::time::Instant::now();
     failed.notify_one();
