@@ -143,7 +143,7 @@ export const SERVER_INIT_COMMAND = [
 function install(): string {
   return `<div class="plain" data-install-page data-site-origin="${DEFAULT_SITE_ORIGIN}" data-install-script="/docs/install-links.js">
 <h1>Install Infraternal</h1>
-<p class="lede">Install the server on a Linux x86-64 host, or build a customised command to join a Linux or macOS host.</p>
+<p class="lede">Install the server on a Linux x86-64 device, or build a customised command to join a Linux or macOS device.</p>
 <div class="note" data-install-notice hidden></div>
 <h2>1. Build your command</h2>
 <p>Choose what you are setting up. The installer reads the signed release, checks its signature and checksum, and runs safely in <code>zsh</code>, <code>bash</code>, and <code>sh</code>.</p>
@@ -163,7 +163,7 @@ ${command(SERVER_INIT_COMMAND)}
 <p>Then <code>sudo infraternal server setup-token</code> prints the one-time setup code you use to create the first account.</p>
 <h2>3. Open the app</h2>
 <p>There is nothing to install on your devices: open your server's address in a browser. On an iPhone, choose Share, then Add to Home Screen.</p>
-<p>Then add your first host.</p><p class="link-row"><a href="/docs/user/start/">Get started</a><a href="/docs/admin/">Admin guide</a></p>
+<p>Then add your first device.</p><p class="link-row"><a href="/docs/user/start/">Get started</a><a href="/docs/admin/">Admin guide</a></p>
 </div>
 `;
 }
