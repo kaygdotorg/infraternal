@@ -2,6 +2,7 @@
 import { expect, test } from "playwright/test";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
+import { skipOwnDeviceStep } from "./helpers/owner-setup";
 
 test("device approval link reviews the exact laptop and scopes before approval", async ({ page }) => {
   let codeInAddressAtStatus: string | null = null;
@@ -201,6 +202,7 @@ test("a fresh virtual passkey tap approves the reviewed device request", async (
   expect(await page.locator("#recovery-words li").count()).toBe(24);
   await page.locator(".auth-check").click();
   await page.getByRole("button", { name: "Open infraternal" }).click();
+  await skipOwnDeviceStep(page);
   await expect(page.getByText("TEST DOUBLE")).toBeVisible();
 
   const requests: string[] = [];

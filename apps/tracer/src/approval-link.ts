@@ -11,17 +11,19 @@
  *
  * The caller replaces the URL with `cleaned` before it issues any request; a link that cannot be cleared is refused.
  */
+import type { OwnedJoinLink } from "./approval-screen";
+import { joinFragmentKind } from "./join-link";
 
 export type ApprovalKind = "sign_in" | "join_machine";
 
 /** An error still names the kind of link it came from, so the failure screen speaks about the right thing. */
 export type ApprovalLink =
   /**
-   * `listed` marks `code` as an entry of the waiting list rather than a user code. `secret` is a host's join-link
-   * secret (`#join=<code>&k=<key>`, contracts/join-link.md §3), read by `join-link.ts`, never by this module; whoever
-   * drops the link zeroes it.
+   * `listed` marks `code` as an entry of the waiting list rather than a user code. `owned` is set for a host's join
+   * link (`#join=<code>&k=<key>`, contracts/join-link.md §3, read by `join-link.ts`, never by this module): it holds
+   * the secret until the approval screen takes it, and `code` must never be approved without it (#801).
    */
-  | { code: string; kind: ApprovalKind; listed?: true; secret?: Uint8Array }
+  | { code: string; kind: ApprovalKind; listed?: true; owned?: OwnedJoinLink }
   | { error: string; kind: ApprovalKind }
   | undefined;
 
@@ -38,7 +40,11 @@ const MORE_THAN_ONE_JOIN = "This link has more than one code. Run infraternal up
 /** Read the approval link in `location`, if any, and say what the address must be changed to. */
 export function readApprovalLink(location: Pick<URL, "pathname" | "search" | "hash">): ApprovalLinkRead {
   const query = new URLSearchParams(location.search);
-  const fragment = new URLSearchParams(location.hash.startsWith("#") ? location.hash.slice(1) : location.hash);
+  // The fragment is read here only when the one classifier calls it exactly the older form (#801). Anything
+  // else is a host link's business (`takeStrictJoinFragment`) or no approval at all, and stays out of this reader, so
+  // `#?join=<code>&extra=x` can't come in as a phone link through a form decoder's leniency.
+  const legacy = joinFragmentKind(location.hash) === "legacy";
+  const fragment = new URLSearchParams(legacy ? location.hash.slice(1) : "");
   const signIn = query.getAll("device_code");
   const join = fragment.getAll("join");
   const waiting = fragment.getAll("waiting");
@@ -48,7 +54,7 @@ export function readApprovalLink(location: Pick<URL, "pathname" | "search" | "ha
   fragment.delete("join");
   fragment.delete("waiting");
   const search = query.size > 0 ? `?${query}` : "";
-  const hash = fragment.size > 0 ? `#${fragment}` : "";
+  const hash = legacy ? (fragment.size > 0 ? `#${fragment}` : "") : location.hash;
   const cleaned = `${location.pathname}${search}${hash}`;
 
   if (waiting.length > 0) {

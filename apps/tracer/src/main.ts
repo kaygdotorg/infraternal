@@ -1,7 +1,8 @@
 /** Starts auth and the terminal, keeping the terminal bundle off the unauthenticated path. */
 import { AuthError, serverUnreachable, checkStatus, checkSession, countDownToRetry, recoveryAuth, isApprovalName, type AuthSession, type AuthStatus } from "./auth";
 import { readApprovalLink, type ApprovalKind, type ApprovalLink } from "./approval-link";
-import { takeJoinLink } from "./join-link";
+import { leaveDeviceApproval, ownJoinLink, type OwnedJoinLink } from "./approval-screen";
+import { JOIN_LINK_LIFETIME_MS, JOIN_LINK_REOPEN, discardJoinFragment, takeStrictJoinFragment } from "./join-link";
 import { registerSignOut } from "./sign-out";
 import { registerOfflineShell } from "./offline-cache";
 import { offlineReason, offlineSentence } from "../../../packages/ui/src/offline-reason";
@@ -42,6 +43,11 @@ const ACTION_APPROVAL_LINK = /^#(?:action-approval|people-request)=([A-Za-z0-9_-
 const PROXY_GRANT_LINK = /^#proxy-grant=[A-Za-z0-9_-]{43}$/;
 window.addEventListener("hashchange", () => {
   if (ACTION_APPROVAL_LINK.test(location.hash) || PROXY_GRANT_LINK.test(location.hash)) location.reload();
+  // A join link that arrives while setup's last step is showing is that step's to take. Anywhere else nothing reads
+  // one after load, so it is taken out of the address bar at once, its secret zeroed, rather than left in the bar, its
+  // history and any screenshot (#801). This listener runs before the step's own, so it must not take one
+  // the step is about to read.
+  else if (!stopOwnDeviceStep) discardJoinFragment(location, history);
 });
 /** A tapped push notification's id (#770), read before sign-in and followed once the shell is up. */
 let pendingPushTap = takePushLink();
@@ -397,12 +403,13 @@ async function showAuthState(status: AuthStatus, fontsReady?: Promise<void>): Pr
   // During a move, on the new address: the old origin, so a sign-in card offers the old passkey (D478).
   const moveFrom = move?.state === "open" && move.here === "primary" ? move.previous ?? undefined : undefined;
   if (deviceApprovalLink && "code" in deviceApprovalLink) {
-    const { code, kind } = deviceApprovalLink;
-    const { listed } = deviceApprovalLink;
+    // A host link's code travels with its owner, never alone: whatever ends the link while this waits (the deadline, the
+    // page put away, a session reset) ends it for the showing below too (#801).
+    const { code, kind, listed, owned } = deviceApprovalLink;
     if (!isApprovalName(code, listed)) {
       endStartupWait();
       await fontsReady;
-      await showDeviceApproval(kind, code, undefined, listed);
+      await showDeviceApproval(kind, code, undefined, listed, owned);
       return;
     }
     const session = status.setupRequired ? undefined : await (probe ?? checkSession());
@@ -411,8 +418,8 @@ async function showAuthState(status: AuthStatus, fontsReady?: Promise<void>): Pr
     if (session) {
       activeUserId = session.user_id;
       // The passkey for the new address comes before the approval too (D478 M2), and the approval follows it.
-      if (await requireMovePasskey(session, () => { void showDeviceApproval(kind, code, undefined, listed); })) return;
-      await showDeviceApproval(kind, code, undefined, listed);
+      if (await requireMovePasskey(session, () => { void showDeviceApproval(kind, code, undefined, listed, owned); })) return;
+      await showDeviceApproval(kind, code, undefined, listed, owned);
     } else {
       renderAuth(status.setupRequired, "", status.setupTokenCommand, moveFrom);
     }
@@ -531,11 +538,11 @@ function renderAuth(
     peerSessions.forget(userId);
     activeUserId = userId;
     if (deviceApprovalLink && "code" in deviceApprovalLink) {
-      const { kind, code, listed } = deviceApprovalLink;
-      void approveAfterSignIn(() => { void showDeviceApproval(kind, code, undefined, listed); });
+      const { kind, code, listed, owned } = deviceApprovalLink;
+      void approveAfterSignIn(() => { void showDeviceApproval(kind, code, undefined, listed, owned); });
       return;
     }
-    if (firstSetup) showWelcome(welcomeName ?? "", instant);
+    if (firstSetup) void showOwnDeviceStep(welcomeName ?? "", instant === true);
     else void showTerminal(undefined, instant);
   }, setupTokenCommand, moveFrom);
   scheduleBackdrop();
@@ -559,22 +566,42 @@ async function approveAfterSignIn(open: () => void): Promise<void> {
 }
 
 /**
- * Shows the request and requires a separate, user-initiated fresh passkey tap to approve it. A host's join-link secret
- * is handed to the screen once and dropped from the page's link, so a second showing never reuses it.
+ * Shows the request and requires a separate, user-initiated fresh passkey tap to approve it.
+ *
+ * A host's join link comes as `owned`, its code and secret together (`approval-screen.ts`). The page forgets the link
+ * here, so a later showing (a session that ended and signed in again) has nothing to reopen. The secret stays with its
+ * owner through the wait for the screen's code and is taken only in the same task as the mount: a link that ended
+ * meanwhile (deadline, page put away, session reset) draws no approval, because its code without its secret would reach
+ * the server as a phone's request (#801). A showing whose session ended during that wait
+ * draws nothing: sign-in owns the page.
  */
-async function showDeviceApproval(kind: ApprovalKind, code?: string, error?: string, listed?: boolean): Promise<void> {
+async function showDeviceApproval(kind: ApprovalKind, code?: string, error?: string, listed?: boolean, owned?: OwnedJoinLink): Promise<void> {
   authLight();
   document.documentElement.removeAttribute("data-ui-font");
+  const generation = sessionGeneration;
+  if (owned && deviceApprovalLink && "code" in deviceApprovalLink && deviceApprovalLink.owned === owned) deviceApprovalLink = undefined;
   let link: import("./device-approval.on-demand").JoinLinkSecret | undefined;
-  if (deviceApprovalLink && "code" in deviceApprovalLink && deviceApprovalLink.secret) {
-    const { secret } = deviceApprovalLink;
-    deviceApprovalLink = { code: deviceApprovalLink.code, kind: deviceApprovalLink.kind };
-    if (activeUserId) link = { secret };
-    else secret.fill(0);
-  }
   try {
-    const { mountDeviceApproval } = await onDemand(() => import("./device-approval.on-demand"));
-    await mountDeviceApproval(app, kind, code ?? null, error, {
+    const screen = await onDemand(() => import("./device-approval.on-demand"));
+    if (generation !== sessionGeneration) {
+      owned?.take()?.secret.fill(0);
+      return;
+    }
+    if (owned) {
+      const taken = owned.take();
+      if (!taken) {
+        // Never the code alone: the request is shown as over, or nothing when sign-in took the page.
+        if (owned.ended === "session") return;
+        const ended = owned.ended === "pagehide" ? JOIN_LINK_REOPEN : screen.approveFailureText("ended", "");
+        await screen.mountDeviceApproval(app, kind, null, ended, { onApproved: () => undefined, onCancel: () => undefined });
+        scheduleBackdrop();
+        return;
+      }
+      // Without a session the secret is wiped here; the screen refuses a wiped secret before any request.
+      if (!activeUserId) taken.secret.fill(0);
+      link = taken;
+    }
+    await screen.mountDeviceApproval(app, kind, owned?.code ?? code ?? null, error, {
       onApproved: (approved) => { deviceApprovalComplete = approved; },
       // Leaving a pending request is not a decision: it stays unapproved until it expires, and the person lands in the app.
       onCancel: () => {
@@ -585,6 +612,7 @@ async function showDeviceApproval(kind: ApprovalKind, code?: string, error?: str
     }, listed, link);
   } catch {
     link?.secret.fill(0);
+    owned?.take()?.secret.fill(0);
     renderUnavailable("Could not load device sign-in. Check your connection and reopen the link.");
     return;
   }
@@ -611,20 +639,33 @@ async function showDeviceApprovalSuccess(): Promise<void> {
  */
 function consumeDeviceApprovalLink(): ApprovalLink {
   // A host's join link carries its secret as `k` (contracts/join-link.md §3). It is parsed exactly, the secret kept only
-  // as bytes, and the address replaced, all before any request. A phone's `#join=<code>` has no `k` and keeps the
-  // older reading below.
-  if (/(^#|&)k=/i.test(location.hash)) {
-    let joinLink: ReturnType<typeof takeJoinLink>;
-    try {
-      joinLink = takeJoinLink(location, history);
-    } catch {
-      return { error: "Couldn't clear this link from the address bar. Close this page and open the link again.", kind: "join_machine" };
-    }
-    if (!joinLink || "error" in joinLink) return { error: joinLink?.error ?? "", kind: "join_machine" };
-    const { secret } = joinLink;
-    // Leaving the page drops the secret: a sign-in that had to navigate away starts from the host again.
-    addEventListener("pagehide", () => secret.fill(0), { once: true });
-    return { code: joinLink.userCode, kind: "join_machine", secret };
+  // as bytes, and the address replaced, all before any request. Only the exact older phone and waiting-list fragments
+  // (`#join=<code>`, `#waiting=<entry>`) go to the older reader below; anything else that names an approval, encoded,
+  // `?`-prefixed or not, is read strictly here and refused when it isn't an exact host link (#801).
+  // The address is cleared on every strict path, by the same function setup's last step uses.
+  const joinLink = takeStrictJoinFragment(location, history);
+  if (joinLink) {
+    if ("error" in joinLink) return { error: joinLink.error, kind: "join_machine" };
+    const owned = ownJoinLink(joinLink.userCode, joinLink.secret, Date.now() + JOIN_LINK_LIFETIME_MS);
+    const link = { code: owned.code, kind: "join_machine" as const, owned };
+    // The secret lives from this read, not from the approval screen (#801), and only its owner holds
+    // it (#801). Putting the page away, or the deadline, zeroes it and drops the whole pending link, code and
+    // all, in the same task: a page restored from the back-forward cache then has nothing to reopen and says to open
+    // the link again. A session that ends drops it with no sentence: sign-in owns the page.
+    owned.onEnd((why) => {
+      if (deviceApprovalLink !== link) return;
+      if (why === "session") {
+        deviceApprovalLink = undefined;
+        return;
+      }
+      deviceApprovalLink = { error: JOIN_LINK_REOPEN, kind: "join_machine" };
+      window.addEventListener("pageshow", (event) => {
+        if (event.persisted && deviceApprovalLink && "error" in deviceApprovalLink && deviceApprovalLink.error === JOIN_LINK_REOPEN) {
+          void showDeviceApproval("join_machine", undefined, JOIN_LINK_REOPEN);
+        }
+      }, { once: true });
+    });
+    return link;
   }
   const { link, cleaned } = readApprovalLink(location);
   if (cleaned === undefined) return link;
@@ -634,6 +675,117 @@ function consumeDeviceApprovalLink(): ApprovalLink {
     return { error: "Couldn't clear this link from the address bar. Close this page and open the link again.", kind: link?.kind ?? "sign_in" };
   }
   return link;
+}
+
+/**
+ * Stops the "Add your server's computer" card that is showing, if any: empties its field, forgets its deadline and
+ * removes its window listeners, all at once. Set exactly while the card is mounted and listening (the card's `stopped`
+ * hook clears it on every way out), which also makes it the mark of who owns a join link that arrives by hashchange:
+ * the card while it is set, nobody (so it is discarded) otherwise.
+ */
+let stopOwnDeviceStep: (() => void) | undefined;
+
+/**
+ * Ends setup's last step synchronously, for `endSession` (#801). After this no pasted link stays in a
+ * detached field, no `hashchange` or `pagehide` listener of the old card can start an approval over sign-in, and no
+ * join link waits in the address bar for an event nobody will take. A
+ * step still loading, or an approval it started, notices the new session generation and draws nothing.
+ */
+function leaveOwnDeviceStep(): void {
+  // The card's `stopped` hook gives up ownership and discards a pending link (see showOwnDeviceStep).
+  stopOwnDeviceStep?.();
+  stopOwnDeviceStep = undefined;
+}
+
+/**
+ * Setup's last step, "Add your server's computer" (#901 G4, D512): shown after the genesis on every first-time setup,
+ * before the welcome. It asks the server nothing; a link the person pastes or opens goes to the join-link approval
+ * screen, whose ended and success states come back here. "Not now", or going on after the device joined, shows the
+ * welcome. `notice` says why the card is drawn again.
+ */
+async function showOwnDeviceStep(displayName: string, instant: boolean, notice?: import("./own-device-step.on-demand").OwnDeviceNotice): Promise<void> {
+  authLight();
+  document.documentElement.removeAttribute("data-ui-font");
+  leaveOwnDeviceStep();
+  // The step and everything it starts belong to the session that drew it (#801). Each wait below, and each
+  // callback, checks the session is still that one before it draws, so a step chunk or approval screen that arrives
+  // after sign-out or an account change never shows over sign-in.
+  const generation = sessionGeneration;
+  const current = (): boolean => generation === sessionGeneration;
+  const welcome = (instantWelcome: boolean): void => {
+    if (!current()) return;
+    leaveOwnDeviceStep();
+    showWelcome(displayName, instantWelcome);
+  };
+  let step: typeof import("./own-device-step.on-demand");
+  try {
+    step = await onDemand(() => import("./own-device-step.on-demand"));
+  } catch {
+    // The step is an offer, not a gate: without it the person still lands in the app and can approve the link later.
+    if (current()) showWelcome(displayName, instant);
+    return;
+  }
+  if (!current()) return;
+  const again = (againNotice?: import("./own-device-step.on-demand").OwnDeviceNotice): void => {
+    if (current()) void showOwnDeviceStep(displayName, true, againNotice);
+  };
+  const stop = step.mountOwnDeviceStep(app, {
+    finish: welcome,
+    // However the card stops, from inside (a hand-over, "Not now", the dead end for an address that can't be cleared)
+    // or from the page, it no longer owns join links that arrive by hashchange, so the page's own listener discards
+    // them again (#801). A link already in the address whose hashchange hasn't fired yet was the card's to
+    // take; with the card gone its event would find no owner, so it is taken out now, in the same task (g4r5 P2-3).
+    stopped: () => {
+      if (stopOwnDeviceStep === stop) stopOwnDeviceStep = undefined;
+      discardJoinFragment(location, history);
+    },
+    approve: (link) => {
+      stopOwnDeviceStep = undefined;
+      if (!current()) {
+        link.secret.fill(0);
+        return;
+      }
+      void (async () => {
+        // The link is owned from here (approval-screen.ts) as on load: its life began when the step read it, and
+        // putting the page away, the deadline or an ended session zeroes it while the approval screen's code loads
+        // (#801). The screen takes it in the same task as its mount. Past the deadline or put away, the step
+        // asks for a fresh link. A session that ended draws nothing, since sign-in owns the page then.
+        const owned = ownJoinLink(link.code, link.secret, link.deadline);
+        try {
+          const { mountDeviceApproval } = await onDemand(() => import("./device-approval.on-demand"));
+          const taken = owned.take();
+          if (!taken) {
+            if (owned.ended !== "session") again("expired");
+            return;
+          }
+          if (!current()) {
+            taken.secret.fill(0);
+            return;
+          }
+          await mountDeviceApproval(app, "join_machine", link.code, undefined, {
+            onApproved: () => undefined,
+            // Back or Escape on the approval screen returns to this step; the request stays until it expires.
+            onCancel: () => again(),
+            onLinkEnded: () => again("expired"),
+            errorsGoBack: true,
+            showSuccess: (approved) => {
+              if (!current()) return;
+              // A device that was already enrolled and came back ("rejoined", #801 slice c) is a success too, with the
+              // approval screen's own words for it.
+              if (approved.kind === "join_machine") step.mountOwnDeviceAdded(app, approved.device, welcome, approved.rejoined === true);
+              else welcome(true);
+            },
+          }, false, taken);
+        } catch {
+          owned.take()?.secret.fill(0);
+          link.secret.fill(0);
+          if (owned.ended !== "session") again();
+        }
+      })();
+    },
+  }, notice);
+  stopOwnDeviceStep = stop;
+  scheduleBackdrop();
 }
 
 function showWelcome(displayName: string, instant = false): void {
@@ -1049,6 +1201,11 @@ const peerSessions = sessionNotifications((account, before) => {
  */
 function endSession(message = ""): void {
   sessionGeneration++; forgetAccountWork(activeUserId);
+  // A join-link approval belongs to the session that opened it: it ends with its secret wiped, and a host link not yet
+  // shown is dropped, so signing in again never reopens its code without the secret (#801).
+  leaveDeviceApproval();
+  leaveOwnDeviceStep();
+  if (deviceApprovalLink && "code" in deviceApprovalLink && deviceApprovalLink.owned) deviceApprovalLink = undefined;
   welcomeEffect?.destroy();
   welcomeEffect = undefined;
   window.clearTimeout(welcomeTimer);

@@ -388,6 +388,79 @@ export async function approveDeviceApproval(code: string, kind: ApprovalReview["
   }
 }
 
+/** What the page says when the passkey tapped holds no copy of the person's signing key, or isn't one of theirs. */
+export const JOIN_NO_SIGNER = "This passkey can't approve devices. Use the passkey you set up infraternal with.";
+
+/**
+ * The Approve tap for a device's join link (contracts/join-link.md §7 step 3, D533): one passkey tap that both binds
+ * this person to request `code` (`device-approve-*`, as any approval) and answers the passkey's roster signer input
+ * (`prf.evalByCredential`, `roster-signer.ts`). Approving a device is one of the ceremonies that may open the seed
+ * (D504); a routine sign-in never asks for this input.
+ *
+ * The seed is opened before the finish is posted, so a passkey that holds no wrap binds nothing and the person can
+ * tap again with another. The proof posted carries no PRF output ({@link credentialProof} strips it). Resolves with the
+ * 64-byte seed; the caller makes its signer from it and wipes it at once.
+ *
+ * @throws {AuthError} with {@link JOIN_NO_SIGNER} when the passkey tapped has no signer wrap or gave no output, or the
+ *   approval errors of {@link approveDeviceApproval}.
+ */
+export async function approveJoinLinkTap(code: string, signal: AbortSignal | undefined, deadline: number): Promise<Uint8Array> {
+  if (!isApprovalName(code, false)) throw invalidDeviceApprovalLink("join_machine");
+  let prf: Uint8Array | undefined;
+  let seed: Uint8Array | undefined;
+  // The join link's deadline (a `Date.now()` time), checked before each request, before the passkey prompt and after it:
+  // a prompt or a request that outlived it (a frozen page runs no timer) starts and finishes nothing. Past it, the request is
+  // over, said as the server says an expired one (401) (#801).
+  const due = (): void => {
+    if (Date.now() >= deadline) throw new AuthError("This join link's time ran out.", 401);
+  };
+  try {
+    due();
+    const session = await checkSession();
+    if (!session) throw new AuthError("Sign in again, then open the link again.", 401);
+    const userId = canonicalUuid(session.user_id, "session user id");
+    due();
+    // Only passkeys that hold a wrap can open the seed; each is asked with its own wrap's input.
+    const plan = (await signerPlan(userId, (await serverWraps(signal)) ?? [])).filter((entry) => entry.sealed);
+    due();
+    if (plan.length === 0) throw new AuthError(JOIN_NO_SIGNER);
+    const start = await post<AuthStart>("device-approve-start", approvalName(code, false), {}, signal);
+    due();
+    const publicKey = requestOptions(start.options.publicKey);
+    const extensions = publicKey.extensions as (AuthenticationExtensionsClientInputs & { prf?: Record<string, unknown> }) | undefined;
+    const evalByCredential = Object.fromEntries(plan.map((entry) => [entry.keyId, { first: toArrayBuffer(entry.input) }]));
+    const assertion = await navigator.credentials.get({
+      publicKey: { ...publicKey, extensions: { ...extensions, prf: { ...extensions?.prf, evalByCredential } } as AuthenticationExtensionsClientInputs },
+      ...(signal ? { signal } : {}),
+    });
+    if (!(assertion instanceof PublicKeyCredential)) throw new AuthError("Passkey approval was cancelled.");
+    due();
+    const keyId = base64url(copyBytes(assertion.rawId, "rawId"));
+    const entry = plan.find((candidate) => candidate.keyId === keyId);
+    prf = prfFrom(assertion);
+    if (!entry?.sealed || !prf) throw new AuthError(JOIN_NO_SIGNER);
+    try {
+      seed = await openSignerSeed(prf, entry.sealed, userId, keyId);
+    } catch {
+      throw new AuthError(JOIN_NO_SIGNER);
+    }
+    due();
+    await post("device-approve-finish", {
+      ...approvalName(code, false),
+      ceremony: requiredString(start.ceremony, "approval ceremony"),
+      proof: credentialProof(assertion),
+    }, {}, signal);
+    const opened = seed;
+    seed = undefined;
+    return opened;
+  } catch (error: unknown) {
+    throw deviceApprovalError(error, "join_machine");
+  } finally {
+    prf?.fill(0);
+    seed?.fill(0);
+  }
+}
+
 /** What a page shows for a host request that came without a join link, in place of any Approve control (§7). */
 export const JOIN_LINK_REQUIRED = "Scan the code on the device's screen to approve.";
 
@@ -1394,12 +1467,17 @@ interface OwnerSetup {
   fromServer?: boolean;
 }
 
-/** The account's wraps as the server holds them now, or `undefined` when it could not say. Needs a session. */
-async function serverWraps(): Promise<StoredWrap[] | undefined> {
+/**
+ * The account's wraps as the server holds them now, or `undefined` when it could not say. Needs a session: a session the
+ * server no longer accepts (401) or a caller it refuses (403) is not "could not say", so those reject with their
+ * {@link AuthError}, and the caller ends on them instead of reading an empty plan (#801).
+ */
+async function serverWraps(signal?: AbortSignal): Promise<StoredWrap[] | undefined> {
   try {
-    const stored = await post<unknown>("wraps", {});
+    const stored = await post<unknown>("wraps", {}, {}, signal);
     return Array.isArray(stored) ? stored as StoredWrap[] : undefined;
-  } catch {
+  } catch (error: unknown) {
+    if (error instanceof AuthError && (error.status === 401 || error.status === 403)) throw error;
     return undefined;
   }
 }
@@ -1783,6 +1861,15 @@ function takeEarlyAuth(action: string, body: unknown, headers: Readonly<Record<s
   return early;
 }
 
+/**
+ * The approval calls, which never follow a redirect (#801): the auth API answers on this origin and has no
+ * reason to send one, and a redirect would carry the request's code and the approval's ceremony somewhere the page did
+ * not choose. A redirect fails the call as unreachable instead.
+ */
+const NO_REDIRECT_ACTIONS: ReadonlySet<string> = new Set([
+  "device-inspect", "device-approve-start", "device-approve-finish", "link-propose", "link-status", "roster", "wraps",
+]);
+
 /** Sends a same-origin JSON POST to `/auth/<action>`, reusing an early startup fetch when available. */
 export async function post<Result = unknown>(action: string, body: unknown, headers: Readonly<Record<string, string>> = {}, signal?: AbortSignal): Promise<Result> {
   let response: Response;
@@ -1793,6 +1880,7 @@ export async function post<Result = unknown>(action: string, body: unknown, head
       cache: "no-store",
       headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify(body),
+      ...(NO_REDIRECT_ACTIONS.has(action) ? { redirect: "error" as const } : {}),
       ...(signal ? { signal } : {}),
     }));
   } catch {

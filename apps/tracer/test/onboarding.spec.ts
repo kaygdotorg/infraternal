@@ -234,6 +234,9 @@ test("setup, recovery acknowledgement, welcome and returning sign-in match the b
   await page.locator(".auth-check").click();
   await expect(page.getByRole("button", { name: "Open infraternal" })).toBeEnabled();
   await page.getByRole("button", { name: "Open infraternal" }).click();
+  // Setup's last step asks for the server's computer's join link (#901 G4); this spec adds it later.
+  await expect(page.getByRole("heading", { name: "Add your server's computer" })).toBeVisible();
+  await page.getByRole("button", { name: "Not now" }).click();
   await expect(page.locator("#welcome-title")).toHaveText("Welcome to infraternal");
 
   const welcomeCenters = await captureState(page, testInfo, "welcome", screenshots, ".welcome-copy");

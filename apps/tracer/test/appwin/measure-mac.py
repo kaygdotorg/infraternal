@@ -597,7 +597,7 @@ try:
  cdp.send('WebAuthn.enable');cdp.send('WebAuthn.addVirtualAuthenticator',{'options':{'protocol':'ctap2','ctap2Version':'ctap2_1','transport':'internal','hasResidentKey':True,'hasUserVerification':True,'isUserVerified':True,'automaticPresenceSimulation':True,'hasPrf':True}})
  page.goto(args['origin']+'/?bg=none')
  page.locator('#setup-token').fill(args.pop('token'));page.get_by_role('button',name='Continue',exact=True).click()
- page.locator('#setup-username').fill('window_measurement');page.locator('#setup-display-name').fill('App window measurement');page.get_by_role('button',name='Continue',exact=True).click();page.get_by_role('button',name='Create passkey').click();page.get_by_role('heading',name='Save your recovery key').wait_for();page.locator('.auth-check').click();page.get_by_role('button',name='Open infraternal').click();page.locator('.cl-viewport').wait_for()
+ page.locator('#setup-username').fill('window_measurement');page.locator('#setup-display-name').fill('App window measurement');page.get_by_role('button',name='Continue',exact=True).click();page.get_by_role('button',name='Create passkey').click();page.get_by_role('heading',name='Save your recovery key').wait_for();page.locator('.auth-check').click();page.get_by_role('button',name='Open infraternal').click();page.locator('#own-device-later').click();page.locator('.cl-viewport').wait_for()
  unlock=page.get_by_label('Hosts settings').get_by_role('button',name='Unlock',exact=True,include_hidden=True)
  unlock.wait_for(state='attached')
  for i in range(100):

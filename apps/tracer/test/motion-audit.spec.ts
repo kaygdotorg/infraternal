@@ -559,6 +559,10 @@ OffscreenCanvas.prototype.getContext = function(type, ...args) {
   console.log(`MOTION_AUDIT keyboard-download ${JSON.stringify(keyboardDownload)}`);
 
   await page.locator("#setup-next").focus();
+  await page.keyboard.press("Enter");
+  // Setup's last step (#901 G4): "Not now" from the keyboard goes on to the welcome, which the sample measures.
+  await expect(page.locator("#own-device-later")).toBeVisible();
+  await page.locator("#own-device-later").focus();
   await page.evaluate(() => { window.__motionAudit.label = "keyboard-finish-setup"; window.__motionAudit.startSample(); });
   await page.keyboard.press("Enter");
   await expect(page.locator("#welcome-title")).toHaveText("Welcome to infraternal");
@@ -861,8 +865,11 @@ OffscreenCanvas.prototype.getContext = function(type, ...args) {
   await expect(page.locator("#recovery-words")).toBeVisible();
   await page.locator("label.auth-check").click();
   await expect(page.getByRole("button", { name: "Open infraternal" })).toBeEnabled();
-  await page.evaluate(() => { window.__motionAudit.label = "pointer-welcome"; window.__motionAudit.startSample(); });
   await page.getByRole("button", { name: "Open infraternal" }).click();
+  // Setup's last step (#901 G4): "Not now" with the pointer goes on to the welcome, which the sample measures.
+  await expect(page.locator("#own-device-later")).toBeVisible();
+  await page.evaluate(() => { window.__motionAudit.label = "pointer-welcome"; window.__motionAudit.startSample(); });
+  await page.locator("#own-device-later").click();
   await expect(page.locator("#welcome-title")).toHaveText("Welcome to infraternal");
   await page.waitForTimeout(1_200);
   const pointerWelcome = await sampleAndEvents(page, "pointer-welcome");

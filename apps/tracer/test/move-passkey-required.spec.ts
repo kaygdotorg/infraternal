@@ -6,6 +6,7 @@
  * in first. The card offers one action and nothing that postpones it. The real end-to-end run is `real/move-address.spec.ts`.
  */
 import { expect, test, type Page } from "playwright/test";
+import { skipOwnDeviceStep } from "./helpers/owner-setup";
 
 /** The signed-in person of the fixture session. */
 const OWNER = "11111111-1111-4111-8111-111111111111";
@@ -91,6 +92,7 @@ test("signing in from a device approval link makes the new-address passkey first
   await expect(page.getByRole("heading", { name: "Save your recovery key" })).toBeVisible();
   await page.locator(".auth-check").click();
   await page.getByRole("button", { name: "Open infraternal" }).click();
+  await skipOwnDeviceStep(page);
   await expect(page.getByText("TEST DOUBLE")).toBeVisible();
 
   // Signed out; from here the server is mid-move and this person has no passkey for the new address yet.

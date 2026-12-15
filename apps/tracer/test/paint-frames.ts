@@ -10,6 +10,7 @@
  * do not depend on the display rate, so they are valid at 60 Hz and unthrottled alike.
  */
 import { expect, type Page } from "playwright/test";
+import { skipOwnDeviceStep } from "./helpers/owner-setup";
 
 /** What the in-page recorder collects; see the file comment. */
 export interface Recording {
@@ -111,6 +112,7 @@ export async function signIn(page: Page, predict: boolean): Promise<void> {
   await expect(page.getByRole("heading", { name: "Save your recovery key" })).toBeVisible();
   await page.locator(".auth-check").click();
   await page.getByRole("button", { name: "Open infraternal" }).click();
+  await skipOwnDeviceStep(page);
   await expect.poll(() => page.evaluate(() => window.__tracerTestDouble?.isConnected() === true), { timeout: 30_000 }).toBe(true);
   await context.clearCookies();
   await page.evaluate(() => localStorage.clear());

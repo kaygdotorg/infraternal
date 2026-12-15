@@ -22,7 +22,24 @@ test("the CLI sign-in link keeps working from the query string", () => {
 test("unrelated query and fragment parts survive the cleaning", () => {
   const read = at("/app?mock=1&device_code=AbCdEfGhIjKlMnOp#keep=1");
   expect(read.cleaned).toBe("/app?mock=1#keep=1");
-  expect(at("/app?mock=1#join=AbCdEfGhIjKlMnOp&keep=1").cleaned).toBe("/app?mock=1#keep=1");
+});
+
+test("this reader takes only the exact older fragment; anything else naming an approval is left to the strict path", () => {
+  // Extra parts, a `?` a form decoder would strip, encoded names: none of these is a phone link. The page hands each
+  // to `takeStrictJoinFragment`, which refuses and clears it; this reader must not read a code out of it first.
+  for (const path of [
+    "/app?mock=1#join=AbCdEfGhIjKlMnOp&keep=1",
+    "/#?join=abcdefghijklmnop&extra=x",
+    "/#?waiting=EEEE",
+    "/#%6aoin=AbCdEfGhIjKlMnOp",
+    "/#waiting=EEEE&keep=1",
+  ]) {
+    const read = at(path);
+    expect(read.link).toBeUndefined();
+    expect(read.cleaned).toBeUndefined();
+  }
+  // The sign-in code in the query is still read, and a fragment the reader doesn't own is kept as it was.
+  expect(at("/app?device_code=AbCdEfGhIjKlMnOp#?join=abcdefghijklmnop").cleaned).toBe("/app#?join=abcdefghijklmnop");
 });
 
 test("a code in the query is never taken for a join code, and a fragment is never taken for a sign-in code", () => {
@@ -50,9 +67,9 @@ test("two codes of any kind are refused and still cleared", () => {
 });
 
 test("a waiting-list entry is read from the fragment, marked as listed, and cleared", () => {
-  const read = at("/?mock=1#waiting=EEEE&keep=1");
+  const read = at("/?mock=1#waiting=EEEE");
   expect(read.link).toEqual({ code: "EEEE", kind: "join_machine", listed: true });
-  expect(read.cleaned).toBe("/?mock=1#keep=1");
+  expect(read.cleaned).toBe("/?mock=1");
 });
 
 test("an entry mixed with any other approval link is refused and still cleared", () => {
