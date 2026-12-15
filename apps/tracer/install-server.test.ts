@@ -1,0 +1,472 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/**
+ * End-to-end tests for the server path of `scripts/release/install.sh` (#1055, owner ruling Q14.1 a; #211, D184, D224).
+ *
+ * The installer downloads the whole signed release (program, web app archive, signed list and both signatures) into a
+ * folder only root can change, and prints the `server init` line to run next. These tests serve a release signed by a
+ * throwaway key from a loopback HTTP server and run the real script with three test-only substitutions: the platform
+ * (so any build host runs the Linux path), the trusted keys, and the account that counts as root (the test's own, so
+ * the root step runs without sudo). They check that:
+ * - a good release lands complete, root's (here: the test account's) and closed to writes, and the init line follows;
+ * - a bad signature, a bad sum, an unsigned or edited channel pointer, another channel, or a release below the floor
+ *   is refused with nothing installed;
+ * - an install folder another account could change is refused before anything is downloaded;
+ * - pipes, `NO_COLOR`, `TERM=dumb` and a non-UTF-8 locale get plain ASCII, and a capable terminal gets the marks;
+ * - every option in the printed init line is one `server init` accepts in the code.
+ */
+import { expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+/** Repository root resolved from `apps/tracer/`. */
+const REPO_ROOT = resolve(import.meta.dirname, "../..");
+
+/** Path to the shipping POSIX installer script. */
+const INSTALL_SCRIPT = resolve(REPO_ROOT, "scripts/release/install.sh");
+
+/** Where `server init`'s options are declared (the action's input schema). */
+const SERVER_CLI = resolve(REPO_ROOT, "crates/infraternal-server/src/cli.rs");
+
+/** The files a complete installed release holds, the set `server init` seeds root's release folder from. */
+const RELEASE_FILES = ["SHA256SUMS", "SHA256SUMS.csig", "SHA256SUMS.sig", "VERSION", "infraternal", "infraternal-web.tar"];
+
+/** Lowercase SHA-256 hex digest of `data`. */
+const sha256 = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
+
+/** What one installer run printed. */
+type Run = { code: number; stdout: string; stderr: string };
+
+/** Signs files with a fresh Ed25519 key, the stand-in for the release key. */
+async function signer(dir: string): Promise<{ allowedSignersLine: string; sign(path: string, namespace?: string): Promise<string> }> {
+  const keyPath = join(dir, `key-${randomBytes(4).toString("hex")}`);
+  execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", keyPath], { stdio: "pipe" });
+  const pub = (await readFile(`${keyPath}.pub`, "utf8")).trim().split(/\s+/);
+  return {
+    allowedSignersLine: `release@infraternal.com namespaces="infraternal-release" ${pub[0]} ${pub[1]} fixture-key`,
+    async sign(path, namespace = "infraternal-release") {
+      execFileSync("ssh-keygen", ["-q", "-Y", "sign", "-f", keyPath, "-n", namespace, path], { stdio: "pipe" });
+      return readFile(`${path}.sig`, "utf8");
+    },
+  };
+}
+
+/**
+ * The installer with the test substitutions. `rootUid` is the account that counts as root: the test's own runs the root
+ * step directly; 0 keeps production's rule, under which the test's own folders belong to "another account".
+ */
+async function standIn(path: string, allowedSignersLine: string, rootUid: number = process.getuid!()): Promise<string> {
+  const raw = await readFile(INSTALL_SCRIPT, "utf8");
+  const script = raw
+    .replace('os="$(uname -s)"', "os=Linux")
+    .replace('arch="$(uname -m)"', "arch=x86_64")
+    .replace("root_uid=0 root_gid=0", `root_uid=${rootUid} root_gid=${rootUid === 0 ? 0 : process.getgid!()}`)
+    .replace(/cat <<'EOF' > "\$staging\/allowed_signers"[\s\S]*?\nEOF/, `cat <<'EOF' > "$staging/allowed_signers"\n${allowedSignersLine}\nEOF`);
+  for (const changed of ["os=Linux", "arch=x86_64", `root_uid=${rootUid} `, allowedSignersLine]) expect(script).toContain(changed);
+  await writeFile(path, script, { mode: 0o755 });
+  return path;
+}
+
+/** The environment of a run: a fixed, plain one unless the case overrides it. */
+function runEnv(origin: string, extra: Record<string, string | undefined> = {}): Record<string, string> {
+  const env: Record<string, string | undefined> = {
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    TMPDIR: process.env.TMPDIR,
+    LANG: "C.UTF-8",
+    TERM: "xterm-256color",
+    INFRATERNAL_RELEASE_ORIGIN: origin,
+    ...extra,
+  };
+  return Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined));
+}
+
+/** Runs `script` with `args`, its output on pipes. */
+async function run(script: string, args: string[], origin: string, extra: Record<string, string | undefined> = {}): Promise<Run> {
+  const proc = Bun.spawn(["sh", script, ...args], { env: runEnv(origin, extra), stdout: "pipe", stderr: "pipe" });
+  const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+  return { code, stdout, stderr };
+}
+
+/** Runs `script` on a pseudo-terminal (both streams), returning everything it printed there. */
+async function runOnTerminal(script: string, args: string[], origin: string, extra: Record<string, string | undefined> = {}): Promise<Run> {
+  const helper = [
+    "import os, pty, sys",
+    "pid, fd = pty.fork()",
+    "if pid == 0:",
+    "    os.execvp(sys.argv[1], sys.argv[1:])",
+    "chunks = []",
+    "while True:",
+    "    try:",
+    "        data = os.read(fd, 65536)",
+    "    except OSError:",
+    "        break",
+    "    if not data:",
+    "        break",
+    "    chunks.append(data)",
+    "_, status = os.waitpid(pid, 0)",
+    "sys.stdout.buffer.write(b''.join(chunks))",
+    "sys.exit(os.waitstatus_to_exitcode(status))",
+  ].join("\n");
+  const proc = Bun.spawn(["python3", "-I", "-c", helper, "sh", script, ...args], { env: runEnv(origin, extra), stdout: "pipe", stderr: "pipe" });
+  const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+  return { code, stdout, stderr };
+}
+
+/** Builds and serves signed releases; `files` maps a request path to its body and may be edited between runs. */
+async function releaseServer(dir: string) {
+  const key = await signer(dir);
+  const pointerSignatures = new Map<string, string>();
+  let files = new Map<string, string | Buffer>();
+  const requested: string[] = [];
+  let redirectPointer = false;
+  const make = async (version: string, channel: "stable" | "edge"): Promise<Map<string, string | Buffer>> => {
+    const versionText = `${version}\n`;
+    const program = `#!/bin/sh\necho infraternal ${version}\n`;
+    const web = `web app ${version}\n`;
+    const sums = `${sha256(versionText)}  VERSION\n${sha256(program)}  infraternal\n${sha256(web)}  infraternal-web.tar\n`;
+    const sumsPath = join(dir, `${version}.SHA256SUMS`);
+    await writeFile(sumsPath, sums);
+    const sig = await key.sign(sumsPath);
+    const pointerPath = join(dir, `${version}.${channel}.pointer`);
+    await writeFile(pointerPath, `${channel}\n${version}\n`);
+    const pointerSig = await key.sign(pointerPath, "infraternal-channel");
+    const channelPath = `/releases/channels/${channel}.json`;
+    pointerSignatures.set(channelPath, pointerSig.trim().split("\n").slice(1, -1).join(""));
+    return new Map<string, string | Buffer>([
+      [channelPath, JSON.stringify({ version, channel })],
+      [`/releases/${version}/SHA256SUMS`, sums],
+      [`/releases/${version}/SHA256SUMS.sig`, sig],
+      [`/releases/${version}/SHA256SUMS.csig`, randomBytes(3373)],
+      [`/releases/${version}/VERSION`, versionText],
+      [`/releases/${version}/infraternal`, program],
+      [`/releases/${version}/infraternal-web.tar`, web],
+    ]);
+  };
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      const pathname = new URL(req.url).pathname;
+      requested.push(pathname);
+      const headers = new Headers();
+      const signature = pointerSignatures.get(pathname);
+      if (signature) headers.set("X-Infraternal-Channel-Signature", signature);
+      if (redirectPointer && pathname === "/releases/channels/stable.json") {
+        headers.set("Location", "/redirected-pointer");
+        return new Response(null, { status: 307, headers });
+      }
+      const body = files.get(pathname);
+      if (body === undefined) return new Response("not found", { status: 404 });
+      return new Response(typeof body === "string" ? body : new Uint8Array(body), { status: 200, headers });
+    },
+  });
+  return {
+    key,
+    make,
+    pointerSignatures,
+    requested,
+    origin: `http://127.0.0.1:${server.port}`,
+    get files() { return files; },
+    set files(value) { files = value; },
+    set redirect(value: boolean) { redirectPointer = value; },
+    stop: () => server.stop(true),
+  };
+}
+
+/** A fresh scratch folder for one test, removed afterwards. */
+async function scratch<T>(body: (dir: string) => Promise<T>): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), "install-server-"));
+  try {
+    return await body(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+/** True when `path` does not exist. */
+const absent = async (path: string): Promise<boolean> => lstat(path).then(() => false, () => true);
+
+/** Marks and escapes that only a styled terminal may get. */
+const STYLED = /[✓✗●…→]|\x1b\[/u;
+
+test("a good release lands whole in a closed folder, and the server init line follows", async () => {
+  await scratch(async (dir) => {
+    const release = await releaseServer(dir);
+    try {
+      const script = await standIn(join(dir, "install.sh"), release.key.allowedSignersLine);
+      release.files = await release.make("1.4.0", "stable");
+      const target = join(dir, "opt", "infraternal");
+      const result = await run(script, ["--dir", target], release.origin, { SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 2222" });
+      expect(result.stderr).not.toMatch(STYLED);
+      expect(result.code).toBe(0);
+      // Exactly the release files, root's (here the test account's) and closed to writes; only the program runs.
+      expect((await readdir(target)).sort()).toEqual([...RELEASE_FILES].sort());
+      for (const folder of [join(dir, "opt"), target]) expect((await stat(folder)).mode & 0o7777).toBe(0o755);
+      for (const name of RELEASE_FILES) {
+        const info = await lstat(join(target, name));
+        expect(info.isFile()).toBe(true);
+        expect(info.uid).toBe(process.getuid!());
+        expect(info.mode & 0o777).toBe(name === "infraternal" ? 0o755 : 0o644);
+        expect(await readFile(join(target, name))).toEqual(Buffer.from(release.files.get(`/releases/1.4.0/${name}`)!));
+      }
+      // Pipes get plain words: no marks, no color, `->` for a next action.
+      expect(result.stdout).not.toMatch(STYLED);
+      expect(result.stdout).toContain(`Verified infraternal 1.4.0 (stable) for Linux x86-64\n`);
+      expect(result.stdout).toContain(`Installed infraternal 1.4.0 in ${target}\n`);
+      expect(result.stdout).toContain(`  Program    ${target}/infraternal\n`);
+      expect(result.stdout).toContain("-> Set up the server with this command.");
+      // The init line runs the installed program; the account that is root needs no sudo; the SSH port is this session's.
+      expect(result.stdout).toContain(
+        [
+          `    ${target}/infraternal server init --system \\`,
+          "      --public-origin https://<domain> \\",
+          "      --listen '[::]:443' \\",
+          "      --tls-cert <certificate.pem> --tls-key <key.pem> \\",
+          "      --remote-listen <address>:<port> \\",
+          "      --host-firewall-allow '*,*,tcp,2222'",
+        ].join("\n"),
+      );
+      expect(result.stdout).not.toContain("sudo ");
+      // The installer never publishes a command on PATH: server init does (#1062).
+      expect(await readFile(INSTALL_SCRIPT, "utf8")).not.toContain("/usr/local/bin");
+
+      // Running it again over the installed folder updates it in place and leaves no work folder behind.
+      release.files = await release.make("1.4.1", "stable");
+      const again = await run(script, ["--dir", target], release.origin);
+      expect(again.code).toBe(0);
+      expect(again.stdout).toContain("--host-firewall-allow '*,*,tcp,22'");
+      expect((await readdir(target)).sort()).toEqual([...RELEASE_FILES].sort());
+      expect(await readFile(join(target, "VERSION"), "utf8")).toBe("1.4.1\n");
+    } finally {
+      release.stop();
+    }
+  });
+});
+
+test("a bad signature or sum, or an untrusted pointer, is refused with nothing installed", async () => {
+  await scratch(async (dir) => {
+    const release = await releaseServer(dir);
+    try {
+      const script = await standIn(join(dir, "install.sh"), release.key.allowedSignersLine);
+      const target = join(dir, "opt", "infraternal");
+      const refused = async (args: string[], words: string): Promise<Run> => {
+        const result = await run(script, [...args, "--dir", target], release.origin);
+        expect(result.code).not.toBe(0);
+        expect(result.stderr).toContain(words);
+        expect(result.stderr).toContain("\n\n-> ");
+        expect(result.stderr).not.toMatch(STYLED);
+        expect(await absent(join(dir, "opt"))).toBe(true);
+        return result;
+      };
+      const stable = async () => (release.files = await release.make("1.4.0", "stable"));
+
+      // A signed list from another key.
+      await stable();
+      const other = await signer(dir);
+      const sumsPath = join(dir, "other.SHA256SUMS");
+      await writeFile(sumsPath, release.files.get("/releases/1.4.0/SHA256SUMS")!);
+      release.files.set("/releases/1.4.0/SHA256SUMS.sig", await other.sign(sumsPath));
+      await refused([], "The release signature could not be verified");
+
+      // A file that does not match its signed digest.
+      for (const [name, words] of [["infraternal", "The program's checksum"], ["infraternal-web.tar", "The web app's checksum"], ["VERSION", "VERSION file's checksum"]]) {
+        await stable();
+        release.files.set(`/releases/1.4.0/${name}`, "tampered\n");
+        await refused([], words!);
+      }
+
+      // A release whose signed list has no web app is not a whole release.
+      await stable();
+      const noWeb = String(release.files.get("/releases/1.4.0/SHA256SUMS")).split("\n").filter((line) => !line.endsWith("infraternal-web.tar")).join("\n");
+      const noWebPath = join(dir, "no-web.SHA256SUMS");
+      await writeFile(noWebPath, noWeb);
+      release.files.set("/releases/1.4.0/SHA256SUMS", noWeb);
+      release.files.set("/releases/1.4.0/SHA256SUMS.sig", await release.key.sign(noWebPath));
+      await refused([], "no signed download for this platform");
+
+      // No composite signature: the download itself fails.
+      await stable();
+      release.files.delete("/releases/1.4.0/SHA256SUMS.csig");
+      await refused([], "Could not download");
+
+      // An empty stable channel never falls back to edge.
+      release.files = await release.make("edge-20261129T050000Z", "edge");
+      release.requested.length = 0;
+      await refused([], "There is no stable release yet");
+      expect(release.requested).toEqual(["/releases/channels/stable.json"]);
+
+      // A stable pointer naming an edge build.
+      release.files.set("/releases/channels/stable.json", JSON.stringify({ version: "edge-20261129T050000Z", channel: "stable" }));
+      await refused([], "belongs to another channel");
+
+      // An unsigned or edited pointer, and a redirect that drops the signature.
+      await stable();
+      const good = release.pointerSignatures.get("/releases/channels/stable.json")!;
+      for (const signature of [undefined, `A${good.slice(1)}`]) {
+        if (signature) release.pointerSignatures.set("/releases/channels/stable.json", signature);
+        else release.pointerSignatures.delete("/releases/channels/stable.json");
+        release.requested.length = 0;
+        await refused([], "The channel pointer signature could not be verified");
+        expect(release.requested).toEqual(["/releases/channels/stable.json"]);
+      }
+      release.pointerSignatures.set("/releases/channels/stable.json", good);
+      release.files.set("/redirected-pointer", release.files.get("/releases/channels/stable.json")!);
+      release.redirect = true;
+      await refused([], "The channel pointer signature could not be verified");
+      release.redirect = false;
+
+      // A complete, correctly signed old release is still below the floor.
+      for (const [version, channel] of [["0.0.9", "stable"], ["edge-20261128T235959Z", "edge"]] as const) {
+        release.files = await release.make(version, channel);
+        await refused(["--channel", channel], "older than the minimum");
+      }
+
+      // The edge channel is opt-in and works.
+      release.files = await release.make("edge-20261129T050000Z", "edge");
+      const edge = await run(script, ["--channel", "edge", "--dir", target], release.origin);
+      expect(edge.code).toBe(0);
+      expect(await readFile(join(target, "VERSION"), "utf8")).toBe("edge-20261129T050000Z\n");
+    } finally {
+      release.stop();
+    }
+  });
+});
+
+test("a folder another account could change is refused before anything is downloaded", async () => {
+  await scratch(async (dir) => {
+    const release = await releaseServer(dir);
+    try {
+      release.files = await release.make("1.4.0", "stable");
+      const script = await standIn(join(dir, "install.sh"), release.key.allowedSignersLine);
+      const refused = async (path: string, words: string, which = script, next = "-> Pass --dir with"): Promise<void> => {
+        release.requested.length = 0;
+        const result = await run(which, ["--dir", path], release.origin);
+        expect(result.code).not.toBe(0);
+        expect(result.stderr).toContain(words);
+        expect(result.stderr).toContain(next);
+        expect(release.requested).toEqual([]);
+      };
+
+      // Production's rule: a folder a normal account owns, as an unpacked download in a home folder would be (#1055 B1).
+      const production = await standIn(join(dir, "production.sh"), release.key.allowedSignersLine, 0);
+      if (process.getuid!() !== 0) {
+        await refused(join(dir, "opt", "infraternal"), "can be changed by an account other than root", production);
+        expect(await absent(join(dir, "opt"))).toBe(true);
+      }
+
+      // A group-writable install folder, and a folder above it that others can write without the sticky bit.
+      const open = join(dir, "open");
+      await mkdir(open, { mode: 0o755 });
+      await chmod(open, 0o775);
+      await refused(open, `${open} can be changed by an account other than root`);
+      await chmod(open, 0o777);
+      await refused(join(open, "infraternal"), `${open} can be changed by an account other than root`);
+      await chmod(open, 0o1777);
+      await refused(open, `${open} can be changed by an account other than root`);
+
+      // A link on the way, and a writable file already inside.
+      const real = join(dir, "real");
+      await mkdir(real, { mode: 0o755 });
+      await symlink(real, join(dir, "link"));
+      await refused(join(dir, "link", "infraternal"), "is not a folder (it is a symbolic link)");
+      await writeFile(join(real, "planted"), "x", { mode: 0o666 });
+      await chmod(join(real, "planted"), 0o666);
+      await refused(real, `${join(real, "planted")} in the install folder can be changed`, script, `-> Move it out of ${real}`);
+
+      // Not an absolute path of plain names.
+      for (const bad of ["relative/infraternal", "/opt/../tmp/infraternal", "/opt/infraternal/", "/", "/opt/in fraternal", "/opt/.hidden"]) {
+        release.requested.length = 0;
+        const result = await run(script, ["--dir", bad], release.origin);
+        expect(result.code).not.toBe(0);
+        expect(result.stderr).toContain("The install folder must be an absolute path of plain names");
+        expect(release.requested).toEqual([]);
+      }
+    } finally {
+      release.stop();
+    }
+  });
+});
+
+test("a capable terminal gets the marks; NO_COLOR, TERM=dumb and a plain locale get ASCII", async () => {
+  await scratch(async (dir) => {
+    const release = await releaseServer(dir);
+    try {
+      const script = await standIn(join(dir, "install.sh"), release.key.allowedSignersLine);
+      release.files = await release.make("1.4.0", "stable");
+      const target = join(dir, "opt", "infraternal");
+      const evidence = process.env.INSTALL_EVIDENCE_DIR;
+      const save = async (name: string, text: string) => {
+        if (evidence) await writeFile(join(evidence, name), text);
+      };
+
+      const styled = await runOnTerminal(script, ["--dir", target], release.origin, { CI: undefined, NO_COLOR: undefined });
+      expect(styled.code).toBe(0);
+      expect(styled.stdout).toContain("✓");
+      expect(styled.stdout).toContain("→");
+      expect(styled.stdout).toContain("\x1b[1m");
+      expect(styled.stdout).not.toContain("->");
+      await save("terminal-utf8.txt", styled.stdout);
+
+      for (const [name, extra] of [
+        ["no-color", { NO_COLOR: "1" }],
+        ["term-dumb", { TERM: "dumb" }],
+        // LC_ALL, because the terminal helper's Python would coerce a bare C LANG to C.UTF-8 for its child (PEP 538).
+        ["locale-c", { LC_ALL: "C" }],
+      ] as const) {
+        const plain = await runOnTerminal(script, ["--dir", target], release.origin, { CI: undefined, ...extra });
+        expect(plain.code).toBe(0);
+        expect(plain.stdout).not.toMatch(STYLED);
+        expect(plain.stdout).toContain("-> Set up the server with this command.");
+        expect(plain.stdout).toContain("-> Downloading infraternal 1.4.0 for Linux x86-64...");
+        await save(`terminal-${name}.txt`, plain.stdout);
+      }
+
+      // A failure: `✗` and `→` on a terminal, the bare words and `->` without one.
+      const bad = await standIn(join(dir, "bad.sh"), release.key.allowedSignersLine, 0);
+      if (process.getuid!() !== 0) {
+        const failed = await runOnTerminal(bad, ["--dir", target], release.origin, { CI: undefined });
+        expect(failed.code).not.toBe(0);
+        expect(failed.stdout).toContain("✗");
+        expect(failed.stdout).toMatch(/→(\x1b\[0m)? Pass --dir with/);
+        await save("terminal-utf8-refused.txt", failed.stdout);
+        const plainFailed = await runOnTerminal(bad, ["--dir", target], release.origin, { CI: undefined, NO_COLOR: "1" });
+        expect(plainFailed.stdout).not.toMatch(STYLED);
+        expect(plainFailed.stdout).toContain("-> Pass --dir with");
+        await save("terminal-no-color-refused.txt", plainFailed.stdout);
+      }
+      const piped = await run(script, ["--dir", target], release.origin);
+      await save("pipe.txt", `stdout:\n${piped.stdout}\nstderr:\n${piped.stderr}`);
+    } finally {
+      release.stop();
+    }
+  });
+});
+
+test("every option in the printed server init line is one server init accepts", async () => {
+  const script = await readFile(INSTALL_SCRIPT, "utf8");
+  const line = script.match(/init_line="\$\{as_root\}\$dir\/infraternal server init([\s\S]*?)'"\n/);
+  expect(line).not.toBeNull();
+  const printed = [...line![1]!.matchAll(/--([a-z][a-z-]*)/g)].map((match) => match[1]!);
+  const hints = [...script.matchAll(/say_next 1 "([^"]*)"/g)].flatMap((match) => [...match[1]!.matchAll(/--([a-z][a-z-]*)/g)].map((m) => m[1]!));
+
+  // The init action takes the shared server fields plus its own; each is `--name` with `-` for `_`.
+  const cli = await readFile(SERVER_CLI, "utf8");
+  const fields = (name: string): string[] => {
+    const start = cli.indexOf(`fn ${name}()`);
+    expect(start).toBeGreaterThan(-1);
+    const body = cli.slice(start, cli.indexOf("\n}\n", start));
+    return [...body.matchAll(/\(\s*"([a-z_]+)"\.to_owned\(\),\s*JsonSchema::/g)].map((match) => match[1]!.replaceAll("_", "-"));
+  };
+  const accepted = new Set([...fields("server_input_fields"), ...fields("server_init_action")]);
+  for (const option of [...printed, ...hints]) {
+    expect(accepted.has(option)).toBe(true);
+  }
+  // What a reachable, joinable system server needs today (#1055 B2 to B5, B7).
+  expect(printed).toEqual(["system", "public-origin", "listen", "tls-cert", "tls-key", "remote-listen", "host-firewall-allow"]);
+  expect(hints).toEqual(expect.arrayContaining(["dry-run", "behind-proxy", "trusted-proxy", "tls-cert", "tls-key", "listen", "host-firewall-allow"]));
+  // The firewall rule has the four fields the code parses: INTERFACE,SOURCE,tcp|udp,PORT.
+  expect(line![1]).toMatch(/--host-firewall-allow '\*,\*,tcp,\$ssh_port$/);
+});
