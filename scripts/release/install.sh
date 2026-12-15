@@ -585,7 +585,7 @@ main() {
         *) fail "Joining this Linux device needs x86_64 or aarch64, not $arch" \
              "Run the installer on an x86-64 or aarch64 Linux device" ;;
       esac
-      require_tools id sha256sum
+      require_tools id sha256sum stat
       [ "$(id -u)" != 0 ] || { printf 'Run this command as your Linux account without sudo.\n' >&2; exit 1; }
       valid_origin "$server" 0 || { printf 'Use an HTTPS server address without a path.\n' >&2; exit 2; }
       server="${server%/}"
@@ -816,15 +816,79 @@ then run the installer again"
   else
     if [ "$join" -eq 1 ] && [ "$os" = Linux ]; then
       # up's trusted_image walks every folder from / down through pinned::walk_owned, and
-      # pinned::checked_owned refuses a folder with group or other write bits (st_mode & 0o022).
-      # /tmp is mode 1777 even with the sticky bit, so a program under /tmp would be refused.
-      # Use a private 0700 folder under HOME, the same shape as up's own fresh-copy folder: on a
-      # normal account its ancestors are root- or person-owned and not group/other writable.
+      # pinned::checked_owned refuses a folder with group or other write bits (st_mode & 0o022)
+      # or an owner other than root or this account. /tmp is mode 1777 even with the sticky bit,
+      # so a program under /tmp would be refused. Resolve HOME and walk every folder up to /
+      # before making the private folder or downloading anything, so neither a TOCTOU swap in a
+      # shared parent nor a late refusal from up can happen. Linux-only branch: GNU stat -c is
+      # never reached by macOS.
       [ -n "${HOME:-}" ] && [ -d "$HOME" ] && [ -w "$HOME" ] ||
         fail "Joining a Linux device needs a writable home folder for its private work folder" \
           "Run the installer as your account with HOME set to your home folder"
-      staging="$(mktemp -d "$HOME/infraternal.XXXXXX")" ||
-        fail "Could not make a private work folder in $HOME" "Run the installer again"
+      home_nl='
+'
+      case "$HOME" in
+        *"$home_nl"*)
+          fail "HOME contains a line break, so the installer cannot use it safely" \
+            "Set HOME to a plain folder path and run the installer again"
+          ;;
+      esac
+      home_real="$(cd -P -- "$HOME" 2>/dev/null && pwd -P && printf x)" ||
+        fail "Could not resolve your home folder: $HOME" \
+          "Run the installer as your account with HOME set to your home folder"
+      home_real="${home_real%?}"
+      home_real="${home_real%"$home_nl"}"
+      case "$home_real" in
+        /*) ;;
+        *)
+          fail "Could not resolve your home folder to an absolute path: $HOME" \
+            "Run the installer as your account with HOME set to your home folder"
+          ;;
+      esac
+      case "$home_real" in
+        *"$home_nl"*)
+          fail "Your resolved home folder contains a line break, so the installer cannot use it safely" \
+            "Set HOME to a plain folder path and run the installer again"
+          ;;
+      esac
+      my_uid="$(id -u)" ||
+        fail "Could not read your account id" "Run the installer again"
+      walk="$home_real"
+      while :; do
+        w_info="$(stat -c '%u %a %F' -- "$walk" 2>/dev/null)" ||
+          fail "Could not inspect $walk before downloading" "Run the installer again"
+        w_uid="${w_info%% *}"
+        w_rest="${w_info#* }"
+        w_mode="${w_rest%% *}"
+        w_type="${w_rest#* }"
+        case "$w_uid" in
+          ''|*[!0-9]*)
+            fail "Could not inspect $walk before downloading" "Run the installer again"
+            ;;
+        esac
+        case "$w_mode" in
+          ''|*[!0-7]*)
+            fail "Could not inspect $walk before downloading" "Run the installer again"
+            ;;
+        esac
+        if [ "$w_type" != "directory" ]; then
+          fail "$walk is not a folder, so the installer stops before it downloads anything" \
+            "Set HOME to a private folder you own and run the installer again"
+        fi
+        if [ "$w_uid" != 0 ] && [ "$w_uid" != "$my_uid" ]; then
+          fail "$walk is owned by another account, so the installer stops before it downloads anything" \
+            "Set HOME under folders owned by root or your account and run the installer again"
+        fi
+        if [ $(( 0$w_mode & 022 )) -ne 0 ]; then
+          fail "Another account can change $walk (mode $w_mode), so the installer stops before it downloads anything" \
+            "Remove group and other write permissions on $walk (chmod go-w $walk) and run the installer again"
+        fi
+        [ "$walk" = / ] && break
+        walk="${walk%/*}"
+        [ -n "$walk" ] || walk=/
+      done
+      staging="$(mktemp -d "$home_real/infraternal.XXXXXX")" ||
+        fail "Could not make a private work folder in $home_real" "Run the installer again"
     else
       # The person's preflight and the Mac join write only under /tmp when it is a writable sticky
       # folder root owns (the same check as the script text capture), never under the inherited

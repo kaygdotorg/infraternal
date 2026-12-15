@@ -12,8 +12,8 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { APPLE_TEAM_PLACEHOLDER, publishedInstaller } from "./site-build";
 
@@ -179,6 +179,16 @@ async function runMacJoin(script: string, signingTeam: string, extraArgs: readon
 }
 
 /**
+ * Creates a private 0700 scratch folder under the real user home so its ancestry up to `/` passes
+ * the same root/self ownership and no-group/other-write rule as `up`'s `trusted_image`.
+ */
+async function makeSafeHomeRoot(prefix: string): Promise<string> {
+  const root = await mkdtemp(join(homedir(), `.${prefix}`));
+  await chmod(root, 0o700);
+  return root;
+}
+
+/**
  * Runs the Linux join of `script` on any build host against a signed loopback release. The signed
  * payload is a shell script that records its argument count, argv, uid and path in `record`, then
  * exits with `exitCode`; options can break the signature, signed sum, payload bytes or composite
@@ -187,7 +197,7 @@ async function runMacJoin(script: string, signingTeam: string, extraArgs: readon
 async function runLinuxJoin(
   script: string,
   options: {
-    arch?: "x86_64" | "aarch64";
+    arch?: string;
     channel?: "stable" | "edge";
     home: string;
     record: string;
@@ -196,14 +206,17 @@ async function runLinuxJoin(
     badSum?: boolean;
     badPayload?: boolean;
     badCsig?: boolean;
+    server?: string;
+    extraArgs?: string[];
+    edits?: [string, string][];
   },
 ): Promise<{ code: number; stdout: string; stderr: string; requested: string[] }> {
   const dir = await mkdtemp(join(tmpdir(), "install-linux-"));
   try {
     const fixture = await createFixture(dir);
-    const version = "1.4.0";
-    const arch = options.arch ?? "x86_64";
     const channel = options.channel ?? "stable";
+    const version = channel === "edge" ? "edge-20261215T000000Z" : "1.4.0";
+    const arch = options.arch ?? "x86_64";
     const payloadName = arch === "aarch64" ? "infraternal-aarch64-musl" : "infraternal-x86_64-musl";
     const payload = [
       "#!/bin/sh",
@@ -229,7 +242,7 @@ async function runLinuxJoin(
     const pointerPath = join(dir, "pointer");
     await writeFile(pointerPath, `${channel}\n${version}\n`);
     const pointerSignature = (await fixture.sign(pointerPath, "infraternal-channel")).trim().split("\n").slice(1, -1).join("");
-    const standIn = script
+    let standIn = script
       .replace('os="$(uname -s)"', "os=Linux")
       .replace('arch="$(uname -m)"', `arch=${arch}`)
       .replace(
@@ -237,6 +250,10 @@ async function runLinuxJoin(
         `printf '%s\\n' '${fixture.allowedSignersLine}' > "$staging/allowed_signers"`,
       );
     expect(standIn).toContain(fixture.allowedSignersLine);
+    for (const [from, to] of options.edits ?? []) {
+      expect(standIn.split(from).length).toBe(2);
+      standIn = standIn.replace(from, to);
+    }
     const scriptPath = join(dir, "install.sh");
     await writeFile(scriptPath, standIn, { mode: 0o755 });
     const base = `/releases/${version}`;
@@ -263,7 +280,15 @@ async function runLinuxJoin(
       },
     });
     try {
-      const proc = Bun.spawn(["sh", scriptPath, "--join", "https://server.example"], {
+      const args = [
+        "sh",
+        scriptPath,
+        ...(options.channel ? ["--channel", options.channel] : []),
+        "--join",
+        options.server ?? "https://server.example",
+        ...(options.extraArgs ?? []),
+      ];
+      const proc = Bun.spawn(args, {
         env: { ...process.env, HOME: options.home, INFRATERNAL_RELEASE_ORIGIN: `http://127.0.0.1:${server.port}` },
         stdout: "pipe",
         stderr: "pipe",
@@ -284,10 +309,11 @@ async function runLinuxJoin(
 
 test("a Linux --join verifies the signed release and runs up as the person, then removes its folder (#1055)", async () => {
   const script = await readFile(INSTALL_SCRIPT, "utf8");
-  const root = await mkdtemp(join(tmpdir(), "linux-join-"));
+  const root = await makeSafeHomeRoot("linux-join-");
   try {
     const home = join(root, "home");
     await mkdir(home, { mode: 0o700 });
+    await chmod(home, 0o700);
     for (const arch of ["x86_64", "aarch64"] as const) {
       const record = join(root, `record-${arch}`);
       const result = await runLinuxJoin(script, { arch, home, record });
@@ -314,10 +340,11 @@ test("a Linux --join verifies the signed release and runs up as the person, then
 
 test("a Linux --join refuses a bad signature, sum, payload or composite signature before up runs (#1055)", async () => {
   const script = await readFile(INSTALL_SCRIPT, "utf8");
-  const root = await mkdtemp(join(tmpdir(), "linux-join-bad-"));
+  const root = await makeSafeHomeRoot("linux-join-bad-");
   try {
     const home = join(root, "home");
     await mkdir(home, { mode: 0o700 });
+    await chmod(home, 0o700);
     const cases = [
       { name: "signature", options: { badSignature: true }, words: "The release signature could not be verified" },
       { name: "sum", options: { badSum: true }, words: "The program's checksum does not match the signed list" },
@@ -339,15 +366,99 @@ test("a Linux --join refuses a bad signature, sum, payload or composite signatur
 
 test("a Linux --join removes its private folder when up fails (#1055)", async () => {
   const script = await readFile(INSTALL_SCRIPT, "utf8");
-  const root = await mkdtemp(join(tmpdir(), "linux-join-fail-"));
+  const root = await makeSafeHomeRoot("linux-join-fail-");
   try {
     const home = join(root, "home");
     await mkdir(home, { mode: 0o700 });
+    await chmod(home, 0o700);
     const record = join(root, "record");
     const result = await runLinuxJoin(script, { home, record, exitCode: 7 });
     expect(result.code).toBe(7);
     expect(await readFile(record, "utf8")).toContain("arg:up\n");
     expect(await readdir(home)).toEqual([]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a Linux --join validates HOME and its ancestors before downloading, and accepts a symlinked HOME (#1055)", async () => {
+  const script = await readFile(INSTALL_SCRIPT, "utf8");
+  const root = await makeSafeHomeRoot("linux-join-home-");
+  try {
+    // 0775 HOME itself is refused before any HTTP request and stays empty.
+    const wideHome = join(root, "wide-home");
+    await mkdir(wideHome, { mode: 0o775 });
+    await chmod(wideHome, 0o775);
+    const wideRes = await runLinuxJoin(script, { home: wideHome, record: join(root, "rec-wide") });
+    expect(wideRes.code).not.toBe(0);
+    expect(wideRes.stderr).toContain(wideHome);
+    expect(wideRes.stderr).toContain("775");
+    expect(wideRes.requested).toEqual([]);
+    expect(await readdir(wideHome)).toEqual([]);
+
+    // 0775 ancestor of a 0700 HOME is refused before any HTTP request and names the ancestor.
+    const wideParent = join(root, "wide-parent");
+    const nestedHome = join(wideParent, "home");
+    await mkdir(wideParent, { mode: 0o775 });
+    await chmod(wideParent, 0o775);
+    await mkdir(nestedHome, { mode: 0o700 });
+    await chmod(nestedHome, 0o700);
+    const ancRes = await runLinuxJoin(script, { home: nestedHome, record: join(root, "rec-anc") });
+    expect(ancRes.code).not.toBe(0);
+    expect(ancRes.stderr).toContain(wideParent);
+    expect(ancRes.stderr).toContain("775");
+    expect(ancRes.requested).toEqual([]);
+    expect(await readdir(nestedHome)).toEqual([]);
+
+    // A HOME owned by another account (faked via a stat stub on PATH) is refused before any download.
+    const otherHome = join(root, "other-owner");
+    await mkdir(otherHome, { mode: 0o700 });
+    await chmod(otherHome, 0o700);
+    const bin = join(root, "bin");
+    await mkdir(bin, { mode: 0o755 });
+    await writeFile(
+      join(bin, "stat"),
+      [
+        "#!/bin/sh",
+        'target=""',
+        'for arg do target="$arg"; done',
+        `if [ "$target" = '${otherHome}' ]; then printf '65534 700 directory\\n'; exit 0; fi`,
+        'exec /usr/bin/stat "$@"',
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const statEdits: [string, string][] = [
+      [
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin",
+        `PATH='${bin}':/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin`,
+      ],
+      ["  PATH=/usr/bin:/bin:/usr/sbin:/sbin\n", `  PATH='${bin}':/usr/bin:/bin:/usr/sbin:/sbin\n`],
+    ];
+    const ownerRes = await runLinuxJoin(script, {
+      home: otherHome,
+      record: join(root, "rec-owner"),
+      edits: statEdits,
+    });
+    expect(ownerRes.code).not.toBe(0);
+    expect(ownerRes.stderr).toContain(otherHome);
+    expect(ownerRes.stderr).toContain("owned by another account");
+    expect(ownerRes.requested).toEqual([]);
+    expect(await readdir(otherHome)).toEqual([]);
+
+    // A symlinked HOME that resolves to a good 0700 folder is accepted and uses the canonical path.
+    const realHome = join(root, "real-home");
+    await mkdir(realHome, { mode: 0o700 });
+    await chmod(realHome, 0o700);
+    const linkHome = join(root, "link-home");
+    await symlink(realHome, linkHome);
+    const linkRec = join(root, "rec-link");
+    const linkRes = await runLinuxJoin(script, { home: linkHome, record: linkRec });
+    expect(linkRes.code).toBe(0);
+    const lines = (await readFile(linkRec, "utf8")).trimEnd().split("\n");
+    const executable = lines[4]!.replace(/^path:/, "");
+    expect(executable.startsWith(`${realHome}/infraternal.`)).toBe(true);
+    expect(await readdir(realHome)).toEqual([]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
