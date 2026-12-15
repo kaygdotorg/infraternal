@@ -252,10 +252,9 @@ only the units that changed.
 **Required flags and listen default.** `--listen` defaults to `127.0.0.1:7443`
 (loopback only). Set up a TCP port 443 pass-through in front of it before you
 run `server init` and open TCP port 443 in the host firewall; see
-[Install the server](user/10-start/10-install.md#2-set-up-the-server). Without either
-standalone TLS (`--tls-cert <cert> --tls-key <key>`) or a trusted reverse proxy
-(`--behind-proxy --trusted-proxy <ip-or-cidr>`, both required together),
-`server init` exits 0 and the service restarts in a loop with
+[Install the server](user/10-start/10-install.md#2-set-up-the-server). Pass
+`--tls-cert <cert> --tls-key <key>` so the server ends TLS itself; without
+them, `server init` exits 0 and the service restarts in a loop with
 `invalid server configuration`. Pass `--public-origin https://<name>` (without
 it, setting up the server's own device is skipped) and `--remote-listen <address>:<port>` (required
 so devices can join and connect; without it, enrollment returns
@@ -274,6 +273,11 @@ sudo infraternal server init --system \
   --host-firewall-allow '*,*,tcp,22' \
   --host-firewall-allow '*,*,tcp,443'
 ```
+
+**Not for this release (D537).** `--behind-proxy` with `--trusted-proxy` (a
+proxy in front ends TLS) and a `--listen` address outside loopback are not
+install shapes for this release: every service ends its own TLS, and the
+server never binds port 443 itself.
 
 **Rolling back an update.** On this server only root rolls back an update
 that was already accepted:

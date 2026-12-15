@@ -205,8 +205,8 @@ changes. Without capabilities it can only read links and addresses.
 
 ### Required flags and listen address
 
-A working system install passes the server's public origin, TLS or reverse-proxy
-flags, remote device listener, and explicit SSH and port 443 firewall rules:
+A working system install passes the server's public origin, its TLS certificate
+and key, remote device listener, and explicit SSH and port 443 firewall rules:
 
 ```sh
 sudo infraternal server init --system \
@@ -220,15 +220,10 @@ sudo infraternal server init --system \
 - **Listen address (`--listen`):** defaults to `127.0.0.1:7443` (loopback only).
   Set up a TCP port 443 pass-through in front of it before you run `server init`;
   see [Install the server](../user/10-start/10-install.md#2-set-up-the-server).
-- **HTTPS (`--tls-cert` and `--tls-key`, or `--behind-proxy` and `--trusted-proxy`):**
-  without either standalone TLS files or a trusted reverse proxy, `server init`
-  exits 0 and the service restarts in a loop with `invalid server configuration`.
-  Choose one shape:
-  - **Direct TLS:** pass `--tls-cert <cert> --tls-key <key>` (with `--listen <address>:<port>`
-    if you want the server to listen outside loopback).
-  - **Behind a reverse proxy:** keep `--listen 127.0.0.1:7443` (or your
-    proxy-facing address) and pass `--behind-proxy --trusted-proxy <ip-or-cidr>`
-    (both flags are required together).
+- **HTTPS (`--tls-cert` and `--tls-key`):** the server ends TLS itself on
+  `127.0.0.1:7443`, behind the TCP pass-through on port 443. Without the
+  certificate and key, `server init` exits 0 and the service restarts in a loop
+  with `invalid server configuration`.
 - **Public origin (`--public-origin`):** required for the server's own computer
   to be set up as a device; without it, that step is skipped.
 - **Remote device listener (`--remote-listen`):** required so devices, including
@@ -240,6 +235,11 @@ sudo infraternal server init --system \
   `--host-firewall-allow '*,*,tcp,22'` (or your `sshd` port) on a system
   install, even over SSH, because `sudo` with `env_reset` drops `SSH_CONNECTION`
   (#1057).
+
+**Not for this release (D537).** `--behind-proxy` with `--trusted-proxy` (a
+proxy in front ends TLS) and a `--listen` address outside loopback are not
+install shapes for this release: every service ends its own TLS, and the server
+never binds port 443 itself.
 
 ### Ports come from systemd
 
