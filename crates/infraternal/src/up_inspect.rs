@@ -1347,15 +1347,15 @@ pub(super) fn installed_services_except(
         };
         for entry in entries {
             let entry = entry?;
-            let path = entry.path();
-            let owned = if path == super::set_aside::ManagedUnit::Agent.path(root) {
+            let candidate = entry.path();
+            let is_ours = if candidate == super::set_aside::ManagedUnit::Agent.path(root) {
                 recovery.owns_unit(root, owner, super::set_aside::ManagedUnit::Agent)
-            } else if path == super::set_aside::ManagedUnit::Firewall.path(root) {
+            } else if candidate == super::set_aside::ManagedUnit::Firewall.path(root) {
                 recovery.owns_unit(root, owner, super::set_aside::ManagedUnit::Firewall)
             } else {
-                recovery.owns(&path)
+                recovery.owns(&candidate)
             };
-            if owned || retiring.contains(&path) {
+            if is_ours || retiring.contains(&candidate) {
                 continue;
             }
             if entry.file_name() == SERVICE_NAME {

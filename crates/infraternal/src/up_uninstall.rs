@@ -100,14 +100,14 @@ pub(super) fn review_at(root: &Path, owner: u32, caller: u32) -> io::Result<Revi
     }
     let host = host(root, owner, &state)?;
     for entry in &state.created {
-        let owned = if entry.path == root.join(UNIT) {
+        let is_ours = if entry.path == root.join(UNIT) {
             super::set_aside::owns_unit(&entry.path, owner, super::set_aside::ManagedUnit::Agent)
         } else if entry.path == root.join(FIREWALL_UNIT) {
             super::set_aside::owns_unit(&entry.path, owner, super::set_aside::ManagedUnit::Firewall)
         } else {
             state.recorded_inode(&entry.path)
         };
-        if owned && entry.path != root.join(SERVICE_DATA.trim_start_matches('/')) {
+        if is_ours && entry.path != root.join(SERVICE_DATA.trim_start_matches('/')) {
             paths.push(entry.path.clone());
         }
     }

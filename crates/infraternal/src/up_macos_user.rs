@@ -1928,8 +1928,8 @@ impl Install {
 
     /// Remove this run's paths newest first, leaving replacements in place.
     fn rollback_paths(&mut self) -> bool {
-        let created = std::mem::take(&mut self.created);
-        created.into_iter().rev().fold(true, |removed, created| {
+        let entries = std::mem::take(&mut self.created);
+        entries.into_iter().rev().fold(true, |removed, created| {
             let path = created.path;
             let result = match fs::symlink_metadata(&path) {
                 Ok(metadata) if (metadata.dev(), metadata.ino()) != created.identity => {
