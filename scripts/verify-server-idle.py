@@ -27,6 +27,7 @@ with socket.socket() as sock:
 env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime))
 p = subprocess.Popen([str(args.binary.resolve()), 'server', '--listen', f'127.0.0.1:{port}',
     '--data', str(state / 'data'), '--public-origin', 'https://auth.example.test',
+    '--remote-ca-dir', str((state / 'ca').resolve()),
     '--behind-proxy', '--trusted-proxy', '127.0.0.1'], env=env,
     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 try:

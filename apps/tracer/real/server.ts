@@ -558,7 +558,9 @@ export async function startRealServer(options: {
   const interrupt = (): never => process.exit(130);
   /** Exit with the conventional termination status after the exit guard cleans up. */
   const terminate = (): never => process.exit(143);
-  const args = ["server", "--listen", `127.0.0.1:${port}`, "--data", state, "--public-origin", origin, "--behind-proxy", "--trusted-proxy", "127.0.0.1", "--web-root", `${state}/web`, ...(remoteListen ? ["--remote-listen", remoteListen, "--remote-ca-dir", `${state}/ca`] : [])];
+  // Every server serves devices and keeps a CA (Q15), so the fixture always names its own CA
+  // folder inside its state; the default would be the person's real one (D436, #1053).
+  const args = ["server", "--listen", `127.0.0.1:${port}`, "--data", state, "--public-origin", origin, "--behind-proxy", "--trusted-proxy", "127.0.0.1", "--web-root", `${state}/web`, "--remote-ca-dir", `${state}/ca`, ...(remoteListen ? ["--remote-listen", remoteListen] : [])];
   /** Launch one owned generation; stopped units stay tracked until their shims are disposed. */
   const launch = (): ChildProcess => {
     // A stopped transient unit may await garbage collection after its launcher

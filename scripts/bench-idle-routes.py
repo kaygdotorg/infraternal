@@ -289,6 +289,7 @@ async def run(args):
                         '-p', f'BindPaths={runtime}:/run', f'--setenv=ZDOTDIR={profile}',
                         str(args.binary.resolve()), 'server', '--listen', f'127.0.0.1:{port}',
                         '--data', str(root / 'data'), '--public-origin', 'https://localhost',
+                        '--remote-ca-dir', str(root / 'ca'),
                         '--behind-proxy', '--trusted-proxy', '127.0.0.1'], check=True)
         for _ in range(600):
             if (root / 'data/setup-token.sock').exists():

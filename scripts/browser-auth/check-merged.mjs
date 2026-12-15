@@ -111,7 +111,9 @@ var child = spawn(binary, [
   "--trusted-proxy",
   "127.0.0.1",
   "--web-root",
-  `${state}/web`
+  `${state}/web`,
+  "--remote-ca-dir",
+  resolve(root, state, "ca")
 ], {
   cwd: root,
   detached: true,

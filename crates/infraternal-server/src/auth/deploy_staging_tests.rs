@@ -567,8 +567,10 @@ async fn local_browser_fixture() -> (UnlockFixture, LocalRuntime, Unit, SocketAd
             "--behind-proxy",
             "--trusted-proxy",
             "127.0.0.1",
-            "--data",
+            "--remote-ca-dir",
         ])
+        .arg(f.root.join("ca"))
+        .arg("--data")
         .arg(f.root.join("db"))
         .env("XDG_DATA_HOME", f.root.join("xdg-data"))
         .env("XDG_RUNTIME_DIR", &runtime)

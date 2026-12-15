@@ -550,6 +550,8 @@ class ServerProcessFixture:
             "--behind-proxy",
             "--trusted-proxy",
             "127.0.0.1/32",
+            "--remote-ca-dir",
+            str((self.state_root / "ca").resolve()),
         ]
         command = [
             unshare,
