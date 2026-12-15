@@ -147,8 +147,9 @@ address in your browser, then open the link and approve the computer. It then
 appears in Devices like any other device.
 
 If you run `server init` interactively on a terminal without `--public-origin`,
-it prompts for the address and re-asks on an invalid answer. In a
-non-interactive run without `--public-origin`, the server still installs and
+it prompts for the address and re-asks on an invalid answer (`--json`,
+`--dry-run`, and `--yes` never prompt). In a non-interactive run (or with
+`--yes`) without `--public-origin`, the server still installs and
 `server init` still exits successfully, but the server's own computer is not
 set up as a device. `server init` says so at the end ("This computer was not
 set up as a device: the server has no public address.") and prints a line
