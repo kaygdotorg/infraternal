@@ -226,6 +226,8 @@ export interface JoinApprovalReview {
    * closed"). Never set for `device`.
    */
   link?: JoinLinkFields | null;
+  /** True only when the signed-in approver is the server owner: only they see the agent-on-your-server choice (#901). */
+  owner?: true;
 }
 
 /**
@@ -294,7 +296,7 @@ export async function inspectDeviceApproval(code: string, expected: "join_machin
 /** The implementation of the two overloads above: one inspection, checked against the kind the link expects. */
 export async function inspectDeviceApproval(code: string, expected: ApprovalReview["kind"] = "sign_in", listed = false): Promise<ApprovalReview> {
   if (!isApprovalName(code, listed)) throw invalidDeviceApprovalLink(expected);
-  let review: { kind?: unknown; device?: unknown; scopes?: unknown; lifetime_seconds?: unknown; hostname?: unknown; mode?: unknown; key_fingerprint?: unknown; account?: unknown; link?: unknown };
+  let review: { kind?: unknown; device?: unknown; scopes?: unknown; lifetime_seconds?: unknown; hostname?: unknown; mode?: unknown; key_fingerprint?: unknown; account?: unknown; link?: unknown; owner?: unknown };
   try {
     review = await post("device-inspect", approvalName(code, listed));
   } catch (error: unknown) {
@@ -306,13 +308,14 @@ export async function inspectDeviceApproval(code: string, expected: ApprovalRevi
       && (review.mode === "system" || review.mode === "user" || review.mode === "device")
       && (!listed || review.mode === "device")
       && typeof review.key_fingerprint === "string"
-      && FINGERPRINT.test(review.key_fingerprint)) {
+      && FINGERPRINT.test(review.key_fingerprint)
+      && (review.owner === undefined || typeof review.owner === "boolean")) {
       const facts = { kind: "join_machine", hostname: review.hostname, mode: review.mode, keyFingerprint: review.key_fingerprint } as const;
       if (facts.mode !== "device") {
         // A host is approved only through its join link, so its review carries the link's start fields or says it
         // has none. Fields that are present but malformed are no review at all.
         const link = joinLinkFields(review.link);
-        if (link !== undefined) return { ...facts, link };
+        if (link !== undefined) return { ...facts, ...(review.owner === true ? { owner: true as const } : {}), link };
       } else if (isShownName(review.account)) {
         // A phone brings nothing to check who it is (Q-U5DEV (b), contracts/join-link.md §10): its review is its name
         // and the account it joins, and a review without the account is no review.

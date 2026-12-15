@@ -166,7 +166,7 @@ export interface JoinApproveRequest {
    * every send, so a timer that never ran (a frozen page, a sleeping phone) can't stretch it (#801).
    */
   deadline: number;
-  /** Record the committed host as the agent on your server (setup step only, #901). */
+  /** Record the committed host as the agent on your server (setup step or the owner's join approval choice, #901). */
   ownDevice?: boolean;
 }
 

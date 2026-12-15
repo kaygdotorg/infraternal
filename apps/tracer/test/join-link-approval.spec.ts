@@ -69,6 +69,8 @@ interface EngineState {
   published: number;
   freed: number;
   unlocked: string[];
+  /** Whether each Approve tap asked the server to record the host as the agent on your server (#901). */
+  ownDeviceFlags: boolean[];
   answered: Array<{ secret: number[]; operation: string; origin: string }>;
   signerFreed: number;
 }
@@ -78,7 +80,7 @@ async function installEngine(page: Page, config: EngineConfig = {}): Promise<voi
   await page.addInitScript((config: EngineConfig) => {
     const state = {
       opened: [] as number[][], secret: undefined as Uint8Array | undefined, rosterReads: 0, released: 0, published: 0, freed: 0,
-      unlocked: [] as string[], answered: [] as Array<{ secret: number[]; operation: string; origin: string }>, signerFreed: 0,
+      unlocked: [] as string[], ownDeviceFlags: [] as boolean[], answered: [] as Array<{ secret: number[]; operation: string; origin: string }>, signerFreed: 0,
     };
     Object.defineProperty(window, "__joinDoubleState", { configurable: true, get: () => ({ ...state, secretNow: state.secret ? [...state.secret] : [] }) });
     (window as unknown as { __tracerJoinEngineDouble: unknown }).__tracerJoinEngineDouble = {
@@ -119,13 +121,15 @@ async function installEngine(page: Page, config: EngineConfig = {}): Promise<voi
           release: () => { state.released += 1; },
         };
       },
-      async unlock(code: string) {
+      async unlock(code: string, _signal?: AbortSignal, _deadline?: number, ownDevice?: boolean) {
         state.unlocked.push(code);
+        state.ownDeviceFlags.push(ownDevice === true);
         if (config.unlockFailure === "cancel") throw new Error("Passkey approval was cancelled.");
         if (config.unlockFailure) throw { failure: config.unlockFailure };
         if (config.unlockPosts) {
           for (const action of ["device-approve-start", "device-approve-finish"]) {
-            const response = await fetch(`/auth/${action}`, { method: "POST", body: JSON.stringify({ code }), headers: { "content-type": "application/json" } });
+            const finish = action === "device-approve-finish";
+            const response = await fetch(`/auth/${action}`, { method: "POST", body: JSON.stringify({ code, ...(finish && ownDevice ? { own_device: true } : {}) }), headers: { "content-type": "application/json" } });
             if (!response.ok) throw { status: response.status, message: "This request expired or was already used." };
           }
         }
@@ -1016,3 +1020,36 @@ for (const profile of [
     });
   }
 }
+
+
+test("the agent-on-your-server choice shows only to the owner on a new-device join and sends own_device: true", async ({ page }) => {
+  await installEngine(page, { unlockPosts: true });
+  await mockServer(page, { review: { owner: true } });
+  await page.goto("about:blank");
+  await page.goto(LINK);
+  await expect(page.getByRole("heading", { name: TITLE })).toBeVisible();
+  const choice = page.getByRole("checkbox", { name: "This is the agent on your server" });
+  await expect(choice).toBeVisible();
+  await expect(choice).not.toBeChecked();
+  await page.getByText("This is the agent on your server").click();
+  await expect(choice).toBeChecked();
+  await APPROVE(page).click();
+  await expect(page.getByRole("heading", { name: "Device approved" })).toBeVisible();
+  expect((await engineState(page)).ownDeviceFlags).toEqual([true]);
+});
+
+test("a non-owner and a key replacement offer no agent-on-your-server choice", async ({ page }) => {
+  await installEngine(page);
+  await mockServer(page, { review: { owner: false } });
+  await page.goto("about:blank");
+  await page.goto(LINK);
+  await expect(page.getByRole("heading", { name: TITLE })).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: "This is the agent on your server" })).toHaveCount(0);
+
+  await installEngine(page, { operations: ["replace"] });
+  await mockServer(page, { review: { owner: true } });
+  await page.goto("about:blank");
+  await page.goto(LINK);
+  await expect(page.getByRole("heading", { name: "New keys for build-01" })).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: "This is the agent on your server" })).toHaveCount(0);
+});
