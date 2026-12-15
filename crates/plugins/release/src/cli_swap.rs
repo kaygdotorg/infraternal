@@ -474,16 +474,15 @@ impl<'a> Swap<'a> {
                         error,
                     );
                 }
+            } else if let Err(error) = renameat(fd, kept.as_str(), fd, PREVIOUS_NAME) {
+                note(
+                    &mut left,
+                    "putting the earlier infraternal.previous back",
+                    error,
+                );
             } else {
-                if let Err(error) = renameat(fd, kept.as_str(), fd, PREVIOUS_NAME) {
-                    note(
-                        &mut left,
-                        "putting the earlier infraternal.previous back",
-                        error,
-                    );
-                }
                 // A rename onto another name of the same file does nothing; the kept name
-                // goes either way once `.previous` names that file again.
+                // goes once the rename succeeded and `.previous` names that file again.
                 let _ = unlinkat(fd, kept.as_str(), UnlinkatFlags::NoRemoveDir);
             }
         }
