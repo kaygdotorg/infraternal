@@ -1927,7 +1927,9 @@ pub(crate) fn device_source(source: IpAddr) -> IpAddr {
 /// port: the IPv4 address (an office behind one NAT address is one source, and
 /// a /24 would lump neighbours together), or the IPv6 /48. Any VPS gets a /64
 /// or more, so keying on the /64 would let one cheap allocation take every
-/// recovery slot (#1053).
+/// recovery slot (#1053). Only the web port's remote routes use it, so it
+/// exists only with the `remote` feature.
+#[cfg(feature = "remote")]
 pub(crate) fn recovery_network(source: IpAddr) -> IpAddr {
     match device_source(source) {
         v4 @ IpAddr::V4(_) => v4,
