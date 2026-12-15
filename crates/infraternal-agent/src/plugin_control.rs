@@ -2383,7 +2383,7 @@ mod tests {
             br#"{"port":0}"#,
             br#"{"port":65536}"#,
             br#"{"port":41641,"address":"10.0.0.1"}"#,
-            br#"{}"#,
+            br"{}",
             b"not json",
         ];
         for input in refused {
