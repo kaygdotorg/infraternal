@@ -406,6 +406,30 @@ fn a_relative_link_to_the_copy_is_replaced_with_the_absolute_one() {
     );
 }
 
+/// Publishers take turns: while another one holds the lock on the copy's folder, publish
+/// waits before it reads or changes anything, and goes on once the lock is released.
+#[test]
+fn a_publish_waits_for_the_one_holding_the_folder_lock() {
+    let machine = Machine::new(b"release one");
+    machine.publish().unwrap();
+    machine.rewrite_binary(b"release two");
+    let folder = File::open(machine.lib()).unwrap();
+    rustix::fs::flock(&folder, rustix::fs::FlockOperation::LockExclusive).unwrap();
+
+    std::thread::scope(|scope| {
+        let publisher = scope.spawn(|| machine.publish());
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(
+            !publisher.is_finished(),
+            "publish did not wait for the lock"
+        );
+        assert_eq!(fs::read(machine.active()).unwrap(), b"release one");
+        drop(folder);
+        publisher.join().unwrap().unwrap();
+    });
+    assert_eq!(fs::read(machine.active()).unwrap(), b"release two");
+}
+
 /// A root link that only reads like the copy, with a trailing slash or a `.` component,
 /// can't be run, so publish replaces it with the exact absolute link.
 #[test]

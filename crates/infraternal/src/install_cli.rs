@@ -30,6 +30,8 @@
 //!   `O_EXCL`, the one it replaces is kept as `infraternal.previous`, and the link is made beside
 //!   its final name and renamed into place. A step that fails after the copy was replaced puts the
 //!   earlier copy, `infraternal.previous` and the link back as they were, and the install stops.
+//!   Publishes take turns: each holds an exclusive lock on `/usr/local/lib/infraternal` from
+//!   before it reads what is there until it is done, so one never undoes another's change.
 //!
 //! A system install publishes before either host firewall step (saving the policy or, with
 //! `--host-firewall-off`, clearing the server role) and before any unit ([`publish_before`]), so
@@ -318,6 +320,14 @@ fn publish_steps(
         .map_err(|error| Conflict::from_walk(&error, "make /usr/local/lib/infraternal"))?;
     let bin = pinned::walk_making(&root, BIN, owner)
         .map_err(|error| Conflict::from_walk(&error, "make /usr/local/bin"))?;
+    // One publisher at a time: an exclusive lock on the copy's folder itself, held through the
+    // descriptor this publish walks with and released when it closes. A second init waits here,
+    // before it reads anything, so it never undoes or replaces a change the first one made.
+    rustix::fs::flock(&lib.fd, rustix::fs::FlockOperation::LockExclusive).map_err(|error| {
+        Conflict::Failed(format!(
+            "could not lock /usr/local/lib/infraternal for this publish: {error}"
+        ))
+    })?;
     let existing = image_state(&lib, owner)?;
     let link = link_state(&bin, owner)?;
     let failed = |step: &str, error: &dyn std::fmt::Display| {
