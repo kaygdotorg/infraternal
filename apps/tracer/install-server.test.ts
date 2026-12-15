@@ -769,6 +769,37 @@ test("run as root directly, the installer never uses the inherited TMPDIR and re
   });
 });
 
+test("the person's run cleans only its private staging, even if the folder becomes a link (#1055)", async () => {
+  await scratch(async (dir) => {
+    const release = await releaseServer(dir);
+    try {
+      const keep = join(dir, "keep");
+      await mkdir(keep, { mode: 0o755 });
+      await writeFile(join(keep, "keep"), "mine\n", { mode: 0o644 });
+      const inherited = join(dir, "inherited-tmp");
+      await mkdir(inherited, { mode: 0o700 });
+      const record = join(dir, "staging-path");
+      const personFirst: [string, string] = [ROOT_DISPATCH, "  if false; then"];
+      const swapped: [string, string] = [
+        ": person-checks-done",
+        `printf '%s\\n' "$staging" > '${record}'; rm -rf -- "$staging"; ln -s '${keep}' "$staging"; : person-checks-done`,
+      ];
+      const script = await standIn(join(dir, "swapped.sh"), release.key.allowedSignersLine, process.getuid!(), [personFirst, swapped]);
+      release.files = await release.make("1.4.0", "stable");
+      const result = await run(script, ["--dir", join(dir, "opt", "infraternal")], release.origin, { TMPDIR: inherited });
+      expect(result.code).toBe(0);
+      expect(await readFile(join(keep, "keep"), "utf8")).toBe("mine\n");
+      expect(await readdir(inherited)).toEqual([]);
+      const staged = (await readFile(record, "utf8")).trim();
+      expect(staged.startsWith("/tmp/infraternal-install.")).toBe(true);
+      expect((await lstat(staged)).isSymbolicLink()).toBe(true);
+      await rm(staged, { force: true });
+    } finally {
+      release.stop();
+    }
+  });
+});
+
 test("no file of the installer is made under the inherited TMPDIR when it runs as root (#1055)", async () => {
   // strace shows every file the installer and its children open; without it there is nothing to watch.
   const strace = ["/usr/bin/strace", "/bin/strace"].find((path) => existsSync(path));

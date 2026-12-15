@@ -12,7 +12,7 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { APPLE_TEAM_PLACEHOLDER, publishedInstaller } from "./site-build";
@@ -99,7 +99,7 @@ const TEAM = "STANDIN123";
  * notarized by `signingTeam`. The stand-in `codesign` accepts a requirement that names that team or names no team, as Apple's does
  * for any Developer ID certificate. Returns what the installer printed and which release paths it asked for.
  */
-async function runMacJoin(script: string, signingTeam: string, extraArgs: readonly string[] = []): Promise<{ code: number; stdout: string; stderr: string; requested: string[] }> {
+async function runMacJoin(script: string, signingTeam: string, extraArgs: readonly string[] = [], edits: readonly [string, string][] = []): Promise<{ code: number; stdout: string; stderr: string; requested: string[] }> {
   const dir = await mkdtemp(join(tmpdir(), "install-mac-"));
   try {
     const fixture = await createFixture(dir);
@@ -127,7 +127,7 @@ async function runMacJoin(script: string, signingTeam: string, extraArgs: readon
     const ditto = await tool("ditto", `mkdir -p "$4/infraternal-macos-arm64-${version}-fixture"`);
     const spctl = await tool("spctl", "exit 0");
 
-    const standIn = script
+    let standIn = script
       .replace('os="$(uname -s)"', "os=Darwin")
       .replace('arch="$(uname -m)"', "arch=arm64")
       .replace("require_tools id shasum /usr/bin/ditto /usr/bin/codesign /usr/sbin/spctl", "require_tools id")
@@ -140,6 +140,10 @@ async function runMacJoin(script: string, signingTeam: string, extraArgs: readon
         `printf '%s\\n' '${fixture.allowedSignersLine}' > "$staging/allowed_signers"`,
       );
     expect(standIn).toContain(fixture.allowedSignersLine);
+    for (const [from, to] of edits) {
+      expect(standIn.split(from).length).toBe(2);
+      standIn = standIn.replace(from, () => to);
+    }
     const scriptPath = join(dir, "install.sh");
     await writeFile(scriptPath, standIn, { mode: 0o755 });
 
@@ -209,6 +213,30 @@ test("--root adds the Mac as a mesh-only system service, and only a Mac join tak
   const server = await runInstall(INSTALL_SCRIPT, ["--root"], "http://127.0.0.1:9");
   expect(server.code).toBe(2);
   expect(server.stderr).toContain("usage: install.sh");
+});
+
+test("a Mac join cleans only its private staging, even if the folder becomes a link (#1055)", async () => {
+  const published = publishedInstaller(await readFile(INSTALL_SCRIPT, "utf8"), TEAM);
+  const root = await mkdtemp(join(tmpdir(), "mac-keep-"));
+  try {
+    const keep = join(root, "keep");
+    await mkdir(keep, { mode: 0o755 });
+    await writeFile(join(keep, "keep"), "mine\n", { mode: 0o644 });
+    const record = join(root, "staging-path");
+    const swapped: [string, string] = [
+      `  if [ "$join" -eq 1 ]; then\n    join_mac\n    exit\n  fi`,
+      `  if [ "$join" -eq 1 ]; then\n    join_mac || :\n    printf '%s\\n' "$staging" > '${record}'\n    rm -rf -- "$staging"\n    ln -s '${keep}' "$staging"\n    exit 0\n  fi`,
+    ];
+    const result = await runMacJoin(published, TEAM, [], [swapped]);
+    expect(result.code).toBe(0);
+    expect(await readFile(join(keep, "keep"), "utf8")).toBe("mine\n");
+    const staged = (await readFile(record, "utf8")).trim();
+    expect(staged.startsWith("/tmp/infraternal-install.")).toBe(true);
+    expect((await lstat(staged)).isSymbolicLink()).toBe(true);
+    await rm(staged, { force: true });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("an installer without an Apple team refuses a Mac join before it downloads anything", async () => {

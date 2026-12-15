@@ -322,7 +322,7 @@ main() {
         "Install $tool with your package manager, then run the installer again"
     done
   }
-  require_tools awk cat cmp curl fold mktemp rm sed ssh-keygen tr uname wc
+  require_tools awk cat cmp curl find fold mktemp rm sed ssh-keygen tr uname wc
 
   # The account trusted besides uid 0 to own the install folder and everything above it, and
   # the owner root's step gives the files. Tests point both at their own account, so the
@@ -465,6 +465,31 @@ main() {
       rm -rf -- "$c_part" 2>/dev/null || return 1
     done
     rm -f -- "$1/$stage_marker" && rmdir -- "$1"
+  }
+
+  # remove_private_dir DIR: remove a non-root private work folder under /tmp without following a
+  # link at DIR. DIR must be a real 0700 folder owned by this account; then step into it with
+  # cd -P and require pwd -P to be the canonical /tmp path before touching entries, so a swapped
+  # symlink can never make the globs walk someone else's folder. Returns false and removes
+  # nothing when DIR is not our folder.
+  remove_private_dir() {
+    case "$1" in
+      /tmp/infraternal-install.??????) ;;
+      *) return 1 ;;
+    esac
+    c_state="$(path_state "$1")" || return 1
+    path_fields "$c_state"
+    [ "$c_type" = directory ] && [ "$c_uid" = "$(id -u)" ] && [ "$(( 0$c_mode & 077 ))" = 0 ] || return 1
+    c_real_tmp="$(cd -P -- /tmp 2>/dev/null && pwd -P)" || return 1
+    (
+      cd -P -- "$1" 2>/dev/null || exit 1
+      [ "$(pwd -P)" = "$c_real_tmp/${1##*/}" ] || exit 1
+      for c_part in * .[!.]* ..?*; do
+        [ -e "$c_part" ] || [ -L "$c_part" ] || continue
+        rm -rf -- "$c_part" 2>/dev/null || exit 1
+      done
+    ) || return 1
+    rmdir -- "$1" 2>/dev/null
   }
 
   # Only a bare host and optional port may reach curl, the CLI or terminal output.
@@ -640,8 +665,12 @@ listens on another port"
     if [ "$switching" = 1 ] && [ ! -e "$dir" ] && [ ! -L "$dir" ] && [ -d "$staging/old" ]; then
       mv -- "$staging/old" "$dir" || :
     fi
-    [ -z "$staging" ] || remove_stage "$staging" ||
-      say_next 2 "Could not remove $staging; the next install removes it"
+    if [ "$root_install" = 1 ]; then
+      [ -z "$staging" ] || remove_stage "$staging" ||
+        say_next 2 "Could not remove $staging; the next install removes it"
+    else
+      [ -z "$staging" ] || remove_private_dir "$staging" || say_next 2 "Could not remove $staging"
+    fi
     [ "$locked" = 0 ] || rmdir -- "$lock" 2>/dev/null || :
     if [ "$published" = 0 ]; then
       for c_created in $created_parents; do rmdir -- "$c_created" 2>/dev/null || :; done
@@ -719,7 +748,15 @@ then run the installer again"
     release_dir="$staging/release"
     mkdir -- "$release_dir"
   else
-    staging="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-install.XXXXXX")"
+    # The person's preflight and the Mac join write only under /tmp when it is a writable sticky
+    # folder root owns (the same check as the script text capture), never under the inherited
+    # TMPDIR, where another account could replace the staging folder with a link.
+    [ -w /tmp/ ] && [ "$(find /tmp/ -prune -type d -user 0 -perm -1000)" = /tmp/ ] || {
+      fail "The installer needs /tmp to be a sticky folder owned by root." \
+        "Run the installer on a system with a root-owned sticky /tmp"
+    }
+    staging="$(mktemp -d /tmp/infraternal-install.XXXXXX)" ||
+      fail "Could not make a private work folder under /tmp" "Run the installer again"
     release_dir="$staging"
   fi
 
