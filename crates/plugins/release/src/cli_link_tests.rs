@@ -801,3 +801,28 @@ fn publish_sweeps_only_our_own_crash_temporaries_in_lib_dir() {
         );
     }
 }
+
+/// When `active_copy` refuses a foreign entry at `infraternal`, `publish` neither creates a
+/// missing `PATH` link folder nor widens an existing `0700` `lib_dir` (#1079).
+#[test]
+fn publish_does_not_create_path_link_dir_before_active_copy_refuses() {
+    let f = Fixture::new();
+    let img = f.image("v1", b"release-v1-binary");
+    std::fs::create_dir_all(&f.paths.lib_dir).unwrap();
+    std::fs::set_permissions(&f.paths.lib_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(&img, f.paths.active()).unwrap();
+    let bin_dir = f.paths.path_link.parent().unwrap();
+    assert!(!bin_dir.exists());
+
+    let err = publish(&img, &f.paths, &steps()).unwrap_err();
+    assert!(matches!(err, CliLinkError::UnsafeImage { .. }), "{err}");
+    assert!(
+        !bin_dir.exists(),
+        "PATH link folder was created before active_copy refused"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&f.paths.lib_dir).unwrap().mode() & 0o777,
+        0o700,
+        "lib_dir permissions were changed before active_copy refused"
+    );
+}
