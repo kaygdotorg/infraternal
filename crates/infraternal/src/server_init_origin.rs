@@ -5,19 +5,78 @@
 //! refuse passkeys on an IP address.
 
 use std::io::{BufRead, Write};
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 /// Refusal message when an operator enters an IP address instead of a domain name.
 ///
 /// Kept to one sentence explaining why, per owner ruling Q12 (#1053).
 pub(crate) const IP_ADDRESS_REASON: &str = "Use a domain name instead of an IP address, because browsers refuse passkeys on an IP address.";
 
+/// Refusal message when an operator enters `localhost` or a name under `.localhost`.
+///
+/// Kept to one sentence explaining why, per round-2 ruling (#1053).
+pub(crate) const LOCALHOST_REASON: &str =
+    "Use a domain name other than localhost, because other devices can't reach this name.";
+
+/// True when `value` is `<ipv6>%<zone>` (raw `%eth0` or percent-encoded `%25eth0`).
+fn is_ipv6_with_zone(value: &str) -> bool {
+    let Some((addr, zone)) = value.split_once('%') else {
+        return false;
+    };
+    !zone.is_empty() && addr.parse::<Ipv6Addr>().is_ok()
+}
+
+/// True when `input` is a bare IP address, bare `ip:port`, or an `https://` origin whose
+/// host is an unbracketed IPv6 literal or an IPv6 literal with a zone ID (`%...`).
+fn looks_like_ip_literal(input: &str) -> bool {
+    if input.parse::<SocketAddr>().is_ok() {
+        return true;
+    }
+    let bare = input
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(input);
+    if bare.parse::<IpAddr>().is_ok() || is_ipv6_with_zone(bare) {
+        return true;
+    }
+    let authority = if let Some((prefix, rest)) = input.split_at_checked(8)
+        && prefix.eq_ignore_ascii_case("https://")
+    {
+        rest.strip_suffix('/').unwrap_or(rest)
+    } else {
+        input
+    };
+    if let Some(bracketed) = authority.strip_prefix('[')
+        && let Some((inside, after)) = bracketed.split_once(']')
+    {
+        let port_ok = after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+        return port_ok && is_ipv6_with_zone(inside);
+    }
+    authority.parse::<Ipv6Addr>().is_ok() || is_ipv6_with_zone(authority)
+}
+
+/// True when the authority portion after `://` contains `@` (including empty user info like
+/// `https://@example.org`, which `url::Url::parse` silently strips).
+fn has_authority_at_sign(input: &str) -> bool {
+    let Some((_, rest)) = input.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority.contains('@')
+}
+
 /// Validate and canonicalize a `--public-origin` value for `server init` (#1053, Q12).
 ///
-/// Accepts any domain name (public or private) over `https://` with an optional port, using
-/// [`infraternal_roster::join_link::canonical_origin`] for scheme, host, port, and bare-origin
-/// rules. Refuses IPv4 and IPv6 addresses (bracketed or unbracketed), non-`https` schemes,
-/// paths, queries, fragments, user info, and empty hosts.
+/// Accepts any domain name (public or private, except `localhost` and `*.localhost`) over
+/// `https://` with an optional non-zero port, using
+/// [`infraternal_roster::join_link::canonical_origin`] and
+/// [`infraternal_roster::join_link::is_canonical_origin`] as one source of truth. Refuses IPv4
+/// and IPv6 addresses (bracketed, unbracketed, bare `ip:port`, or with zone IDs), `localhost`
+/// names, non-`https` schemes, paths, queries, fragments, user info (including empty `@`), and
+/// empty hosts.
 ///
 /// # Errors
 ///
@@ -29,40 +88,55 @@ pub(crate) fn validate(input: &str) -> Result<String, String> {
             "Enter the server's https address, such as https://ssh.home.example.org.".to_owned(),
         );
     }
-    let bare = trimmed
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(trimmed);
-    if bare.parse::<IpAddr>().is_ok() {
+    if has_authority_at_sign(trimmed) {
+        return Err(
+            "The address must not include user info (remove everything up to @).".to_owned(),
+        );
+    }
+    if looks_like_ip_literal(trimmed) {
         return Err(IP_ADDRESS_REASON.to_owned());
     }
-    // Check unbracketed IPv6 after `https://` before URL parsing, because URL syntax requires
-    // brackets around IPv6 literals and would otherwise fail with a generic parse error.
-    if let Some((prefix, rest)) = trimmed.split_at_checked(8)
-        && prefix.eq_ignore_ascii_case("https://")
-    {
-        let host_part = rest.strip_suffix('/').unwrap_or(rest);
-        if host_part.parse::<Ipv6Addr>().is_ok() {
-            return Err(IP_ADDRESS_REASON.to_owned());
-        }
-    }
     let canonical = infraternal_roster::join_link::canonical_origin(trimmed).map_err(|error| {
-        format!(
-            "Invalid server address ({error}); use an https address such as https://ssh.home.example.org."
-        )
-    })?;
-    let parsed = url::Url::parse(&canonical).map_err(|_| {
-        "Invalid server address; use an https address such as https://ssh.home.example.org."
-            .to_owned()
-    })?;
-    match parsed.host() {
-        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => Err(IP_ADDRESS_REASON.to_owned()),
-        Some(url::Host::Domain(_)) => Ok(canonical),
-        None => Err(
-            "The server address must include a domain name, such as https://ssh.home.example.org."
+        match error {
+            infraternal_roster::join_link::LinkError::Origin("scheme is not https") => {
+                "The address must start with https://.".to_owned()
+            }
+            infraternal_roster::join_link::LinkError::Origin("carries user info") => {
+                "The address must not include user info (remove everything up to @).".to_owned()
+            }
+            infraternal_roster::join_link::LinkError::Origin(
+                "carries a path, query or fragment",
+            ) => "The address must not include a path, query, or fragment; use only https://name[:port]."
                 .to_owned(),
-        ),
+            infraternal_roster::join_link::LinkError::Origin("empty host" | "no host") => {
+                "The address must include a domain name, such as https://ssh.home.example.org."
+                    .to_owned()
+            }
+            _ => "Use an https address such as https://ssh.home.example.org.".to_owned(),
+        }
+    })?;
+    let parsed = url::Url::parse(&canonical)
+        .map_err(|_| "Use an https address such as https://ssh.home.example.org.".to_owned())?;
+    let domain = match parsed.host() {
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => return Err(IP_ADDRESS_REASON.to_owned()),
+        Some(url::Host::Domain(domain)) => domain,
+        None => {
+            return Err(
+                "The address must include a domain name, such as https://ssh.home.example.org."
+                    .to_owned(),
+            );
+        }
+    };
+    if domain == "localhost" || domain.ends_with(".localhost") {
+        return Err(LOCALHOST_REASON.to_owned());
     }
+    if !infraternal_roster::join_link::is_canonical_origin(&canonical) {
+        return Err(
+            "Use a valid domain name and non-zero port, such as https://ssh.home.example.org."
+                .to_owned(),
+        );
+    }
+    Ok(canonical)
 }
 
 /// Resolve `--public-origin` for `server init`, prompting interactively when absent (#1053, Q12).
@@ -117,7 +191,7 @@ pub(crate) fn resolve(
 mod tests {
     //! Unit tests for `server init --public-origin` validation (#1053, Q12).
 
-    use super::{IP_ADDRESS_REASON, resolve, validate};
+    use super::{IP_ADDRESS_REASON, LOCALHOST_REASON, resolve, validate};
     use std::io::Cursor;
 
     /// Public and private domain names with optional ports are accepted and canonicalized.
@@ -187,6 +261,71 @@ mod tests {
             "https://",
             "https://:8443",
             "https://.",
+        ] {
+            assert!(validate(input).is_err(), "expected refusal for {input:?}");
+        }
+    }
+
+    /// Non-canonical domain shapes and port 0 are refused via `is_canonical_origin`.
+    #[test]
+    fn refuses_non_canonical_domains_and_port_zero() {
+        for input in [
+            "https://.example.org",
+            "https://a..b.example",
+            "https://foo!bar.example",
+            "https://foo_bar.example",
+            "https://ssh.home.example.org:0",
+        ] {
+            assert!(validate(input).is_err(), "expected refusal for {input:?}");
+        }
+    }
+
+    /// `localhost` and `*.localhost` are refused because other devices cannot reach them.
+    #[test]
+    fn refuses_localhost_and_subdomains() {
+        for input in [
+            "https://localhost",
+            "https://localhost:8443",
+            "https://LOCALHOST.",
+            "https://app.localhost",
+            "https://a.b.localhost:8443",
+        ] {
+            let error = validate(input).unwrap_err();
+            assert_eq!(error, LOCALHOST_REASON, "input: {input}");
+            assert!(
+                error.contains("other devices can't reach this name"),
+                "input: {input}, error: {error}"
+            );
+        }
+        assert_eq!(
+            validate("https://mylocalhost.example.org").unwrap(),
+            "https://mylocalhost.example.org"
+        );
+    }
+
+    /// IPv6 zone IDs and bare `ip:port` inputs receive the IP-address refusal sentence.
+    #[test]
+    fn refuses_ipv6_zone_ids_and_bare_ip_ports() {
+        for input in [
+            "https://[fe80::1%25eth0]",
+            "https://[fe80::1%25eth0]:8443",
+            "https://fe80::1%eth0",
+            "fe80::1%eth0",
+            "[fe80::1%eth0]:8443",
+            "192.0.2.1:8443",
+            "[::1]:8443",
+        ] {
+            let error = validate(input).unwrap_err();
+            assert_eq!(error, IP_ADDRESS_REASON, "input: {input}");
+        }
+    }
+
+    /// Empty userinfo (`https://@host`) is refused instead of silently stripped.
+    #[test]
+    fn refuses_empty_userinfo() {
+        for input in [
+            "https://@ssh.home.example.org",
+            "https://:@ssh.home.example.org",
         ] {
             assert!(validate(input).is_err(), "expected refusal for {input:?}");
         }
