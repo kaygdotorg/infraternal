@@ -37,6 +37,10 @@ async function settle(page: Page, hash: string): Promise<void> {
   await expect(page.locator(".sh-root .sh-column > .ui-window:visible").first()).toBeVisible({ timeout: 15_000 });
   if (hash.startsWith("#/mesh")) await expect(page.locator(".sh-root .ui-grouped-row:visible, .sh-root .ui-kv-row:visible").first()).toBeVisible();
   if (hash === "#/settings/themes") await expect(page.locator(".sh-root .ui-theme").first()).toBeVisible();
+  // The Console list is drawn once from the devices and again, a moment later, with their sessions: its section is replaced
+  // then, and a node read across that moment is gone (getComputedStyle of a detached node is ""). The session row is the
+  // second drawing's, so nothing is read before the list is whole.
+  if (hash === "#/console") await expect(page.locator(".sh-content:visible .ui-grouped-row", { hasText: "shell" }).first()).toBeVisible();
   await page.evaluate(() => document.fonts.ready.then(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))));
 }
 
