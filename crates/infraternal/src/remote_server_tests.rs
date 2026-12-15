@@ -9,21 +9,23 @@ fn parsed(arguments: &[&str]) -> super::super::ServerArgs {
     crate::server_args(crate::cli::command_tree::selected(&matches).matches).unwrap()
 }
 
-/// Keep the remote listener explicit and require its CA override to have a listener.
+/// The direct listener is optional; the CA folder override works without it, because every
+/// server serves devices through the web port (Q15, #1053).
 #[test]
-fn remote_activation_is_explicit_and_ca_override_requires_listener() {
+fn remote_listener_is_optional_and_ca_override_needs_no_listener() {
     let args = parsed(&["infraternal", "server", "--listen", "127.0.0.1:4701"]);
     assert!(args.remote.remote_listen.is_none());
     assert!(args.remote.remote_ca_dir.is_none());
-    assert!(
-        crate::cli::command_tree::build(&crate::cli::actions::registry().unwrap())
-            .try_get_matches_from([
-                "infraternal",
-                "server",
-                "--remote-ca-dir",
-                "/unused/private/ca"
-            ])
-            .is_err()
+    let args = parsed(&[
+        "infraternal",
+        "server",
+        "--remote-ca-dir",
+        "/unused/private/ca",
+    ]);
+    assert!(args.remote.remote_listen.is_none());
+    assert_eq!(
+        args.remote.remote_ca_dir,
+        Some(PathBuf::from("/unused/private/ca"))
     );
     let args = parsed(&[
         "infraternal",
@@ -253,8 +255,8 @@ fn relay_firewall_rule_matches_its_ipv4_listener() {
     );
 }
 
-/// Wherever a server serves hosts, its host runs a relay on UDP 443 unless told not to
-/// (owner, 2026-12-09, D416); without `--remote-listen` there is no CA for it, so no relay.
+/// Every server serves devices, so its host runs a relay on UDP 443 unless told not to
+/// (owner, 2026-12-09, D416), with or without `--remote-listen` (Q15, #1053).
 #[test]
 fn the_relay_is_on_by_default_and_no_relay_turns_it_off() {
     let remote = ["infraternal", "server", "--remote-listen", "0.0.0.0:7444"];
@@ -283,7 +285,9 @@ fn the_relay_is_on_by_default_and_no_relay_turns_it_off() {
     let moved = parsed(&[remote.as_slice(), &["--relay-port", "3478"]].concat());
     assert_eq!(moved.remote.relay_port_in_effect(), Some(3478));
     let local = parsed(&["infraternal", "server", "--listen", "127.0.0.1:4701"]);
-    assert_eq!(local.remote.relay_port_in_effect(), None);
+    assert_eq!(local.remote.relay_port_in_effect(), Some(443));
+    let local_moved = parsed(&["infraternal", "server", "--relay-port", "3478"]);
+    assert_eq!(local_moved.remote.relay_port_in_effect(), Some(3478));
 }
 
 /// Contradicting or impossible relay flags are refused before the server starts.

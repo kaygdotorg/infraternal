@@ -1994,7 +1994,7 @@ mod tests {
                 source: source.clone(),
                 endpoint: EnrollmentEndpoint {
                     ca_der: material.issuer().to_der().unwrap(),
-                    endpoint: "127.0.0.1:1".parse().unwrap(),
+                    endpoint: Some("127.0.0.1:1".parse().unwrap()),
                     server_name: "remote.example.test".into(),
                 },
             },

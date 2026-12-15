@@ -568,7 +568,7 @@ async fn fixture_at_with_options(
             source: signer.clone(),
             endpoint: crate::remote_http::EnrollmentEndpoint {
                 ca_der: root.to_der().unwrap(),
-                endpoint,
+                endpoint: Some(endpoint),
                 server_name: "localhost".into(),
             },
         },

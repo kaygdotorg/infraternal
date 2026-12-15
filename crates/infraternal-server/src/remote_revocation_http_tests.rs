@@ -92,7 +92,7 @@ async fn revocation_fixture() -> (Router, EnrollmentStore, SqlitePool, Uuid, Str
     ));
     let endpoint = EnrollmentEndpoint {
         ca_der: material.issuer().to_der().unwrap(),
-        endpoint: "127.0.0.1:7443".parse().unwrap(),
+        endpoint: Some("127.0.0.1:7443".parse().unwrap()),
         server_name: "localhost".into(),
     };
     let removal = crate::remote_removal::Removal::new(

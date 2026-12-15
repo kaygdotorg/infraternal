@@ -2023,9 +2023,6 @@ fn server_args(matches: &ArgMatches) -> Result<ServerArgs, String> {
         .ok()
         .flatten()
         .map(PathBuf::from);
-    if remote_ca_dir.is_some() && remote_listen.is_none() {
-        return Err("--remote-ca-dir requires --remote-listen".to_owned());
-    }
     let relay_port = matches
         .try_get_one::<String>("relay_port")
         .ok()
@@ -2038,9 +2035,6 @@ fn server_args(matches: &ArgMatches) -> Result<ServerArgs, String> {
                 .ok_or_else(|| "relay port is invalid".to_owned())
         })
         .transpose()?;
-    if relay_port.is_some() && remote_listen.is_none() {
-        return Err("--relay-port requires --remote-listen".to_owned());
-    }
     let no_relay = matches.try_get_one::<bool>("no_relay").ok().flatten() == Some(&true);
     if no_relay && relay_port.is_some() {
         return Err("--relay-port and --no-relay cannot be used together".to_owned());
@@ -2159,16 +2153,18 @@ fn host_firewall_policy(args: &ServerArgs) -> Result<Policy, String> {
         protocol: Protocol::Tcp,
         sources: proxy_sources,
     }];
+    // Empty unless `--remote-listen` is set: the check above refuses remote sources without it.
+    let remote_sources = args
+        .host_firewall_remote_sources
+        .iter()
+        .map(|source| {
+            source
+                .parse()
+                .map_err(|_| "remote host firewall source is invalid".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     if let Some(address) = args.remote.remote_listen {
-        let sources = args
-            .host_firewall_remote_sources
-            .iter()
-            .map(|source| {
-                source
-                    .parse()
-                    .map_err(|_| "remote host firewall source is invalid".to_owned())
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let sources = remote_sources.clone();
         listeners.push(Listener {
             interface: args.host_firewall_remote_interface.clone(),
             address,
@@ -2179,18 +2175,20 @@ fn host_firewall_policy(args: &ServerArgs) -> Result<Policy, String> {
             interface: args.host_firewall_remote_interface.clone(),
             address,
             protocol: Protocol::Udp,
-            sources: sources.clone(),
+            sources,
         });
-        // The server host's relay answers the same hosts on its own UDP port (D402, D416).
-        if let Some(port) = args.remote.relay_port_in_effect() {
-            listeners.push(Listener {
-                interface: args.host_firewall_remote_interface.clone(),
-                // RelayPaths binds IPv4 0.0.0.0, even when the remote TLS listener is IPv6.
-                address: SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), port),
-                protocol: Protocol::Udp,
-                sources,
-            });
-        }
+    }
+    // The server host's relay answers devices on its own UDP port (D402, D416), on every
+    // server: devices need no `--remote-listen` (Q15, #1053). The web port's TCP rule above
+    // is the only other opening a default server needs.
+    if let Some(port) = args.remote.relay_port_in_effect() {
+        listeners.push(Listener {
+            interface: args.host_firewall_remote_interface.clone(),
+            // RelayPaths binds IPv4 0.0.0.0, even when the remote TLS listener is IPv6.
+            address: SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), port),
+            protocol: Protocol::Udp,
+            sources: remote_sources,
+        });
     }
     let policy = Policy {
         admin_rules,
@@ -2964,7 +2962,8 @@ fn run_server_foreground(
 ) -> ExitCode {
     let options = std::mem::take(&mut args.remote);
     let action_id = options.action_id();
-    let remote_requested = options.remote_listen.is_some();
+    // Every server with the remote plugin serves devices (Q15), so its failures are remote ones.
+    let remote_requested = cfg!(feature = "remote") || options.remote_listen.is_some();
     #[cfg(feature = "release")]
     let release_web = serve_release_web(&mut args);
     let mut config = match server_config(args) {

@@ -50,7 +50,7 @@ fn fixture() -> (Directory, RemoteStartup, ServerConfig) {
         &identity.key.private_key_to_pem_pkcs8().unwrap(),
     );
     let startup = RemoteStartup {
-        listen: "127.0.0.1:7443".parse().unwrap(),
+        listen: Some("127.0.0.1:7443".parse().unwrap()),
         ca_dir: Some(directory.0.clone()),
     };
     let config = ServerConfig {
@@ -107,9 +107,9 @@ fn wrong_issuer_key_name_or_unpinned_https_refuses_startup() {
     config.behind_proxy = true;
     assert!(startup.cold_start(&config).is_err());
     config.behind_proxy = false;
-    startup.listen = "0.0.0.0:7443".parse().unwrap();
+    startup.listen = Some("0.0.0.0:7443".parse().unwrap());
     assert!(startup.cold_start(&config).is_err());
-    startup.listen = "127.0.0.1:7443".parse().unwrap();
+    startup.listen = Some("127.0.0.1:7443".parse().unwrap());
     let (other, material) = crate::remote_runtime::tests::server_material();
     write(
         &directory.0.join("server.key"),

@@ -942,7 +942,7 @@ async fn local_uninstall_retires_an_up_install_without_a_browser_remove() {
         std::sync::Arc::new(RetirementLockedCa),
         crate::remote_http::EnrollmentEndpoint {
             ca_der: Vec::new(),
-            endpoint: "127.0.0.1:4443".parse().unwrap(),
+            endpoint: Some("127.0.0.1:4443".parse().unwrap()),
             server_name: "localhost".into(),
         },
     );

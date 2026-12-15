@@ -19,10 +19,16 @@ use std::{
     sync::Arc,
 };
 
-/// Explicit remote listener activation; no CA generation or secret unlock flags.
+/// Starts the server's device connections: the CA trust, enrollment and the device link.
+///
+/// Every server runs them. Devices link through the web port by default
+/// (`wss://<public origin>/remote/agent`, owner ruling Q15 option C, #1053), so no second
+/// public port is needed. No CA generation or secret unlock flags.
 pub struct RemoteStartup {
-    /// Advertised dial-out destination, shared by QUIC and TCP/TLS.
-    pub listen: SocketAddr,
+    /// The optional direct listener (`--remote-listen`), shared by QUIC and TCP/TLS: an extra
+    /// fast path that invitations name first, with the web port as the fallback. `None` means
+    /// devices use only the web port.
+    pub listen: Option<SocketAddr>,
     /// Retained public issuer directory. `None` uses `<data>/ca` for the unprivileged system
     /// server (D436, #892) and the standard XDG data path otherwise.
     pub ca_dir: Option<PathBuf>,
@@ -35,7 +41,10 @@ impl RemoteStartup {
     /// Refuses missing/unsafe trust files, mismatched leaf/key, invalid chain/name
     /// or unsupported reverse-proxy trust configuration without regenerating CA.
     pub fn cold_start(&self, config: &ServerConfig) -> Result<RemoteService, ServerError> {
-        if self.listen.ip().is_unspecified() || self.listen.port() == 0 {
+        if self
+            .listen
+            .is_some_and(|listen| listen.ip().is_unspecified() || listen.port() == 0)
+        {
             return Err(ServerError::InvalidConfiguration);
         }
         crate::runtime::validate_config(config)?;
@@ -105,7 +114,7 @@ impl RemoteStartup {
         administration.bootstrap = Some(crate::ca_bootstrap::BootstrapConfig {
             directory: ca_dir,
             name: name.to_owned(),
-            address: self.listen,
+            address: listener_address(self.listen),
             deferred: false,
         });
         Ok(RemoteService {
@@ -158,7 +167,7 @@ impl RemoteStartup {
         administration.bootstrap = Some(crate::ca_bootstrap::BootstrapConfig {
             directory: ca_dir,
             name: name.to_owned(),
-            address: self.listen,
+            address: listener_address(self.listen),
             deferred: true,
         });
         Ok(RemoteService {
@@ -235,6 +244,21 @@ impl RemoteStartup {
             clock_health: Arc::new(crate::clock_health::ClockHealth::default()),
         })
     }
+}
+
+/// Where the device-link listener binds when the operator named none: loopback, any free port.
+///
+/// The HTTPS device link (`/remote/agent`) runs its inner device TLS with this listener's
+/// acceptor, so the leaf rotation, the device leases and the server host's relay all live with
+/// it. Binding it on loopback keeps that one code path for every server while opening no public
+/// port: devices never learn this address, because invitations advertise only `--remote-listen`.
+pub(crate) const INTERNAL_LISTENER: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+
+/// The address the device-link listener binds: the operator's `--remote-listen`, or
+/// [`INTERNAL_LISTENER`] when there is none.
+pub(crate) fn listener_address(listen: Option<SocketAddr>) -> SocketAddr {
+    listen.unwrap_or(INTERNAL_LISTENER)
 }
 
 /// Load and cross-check the operator's `--tls-cert` and `--tls-key`, when configured.

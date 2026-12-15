@@ -1,4 +1,9 @@
-//! Activates normal CLI remote listeners from retained public trust, never from an argv signing key or implicit CA generation [168], #78.
+//! Starts the server's device connections from retained public trust, never from an argv signing key or implicit CA generation [168], #78.
+//!
+//! Every server with the remote plugin runs them: the CA trust, enrollment, the web port's
+//! device link (`/remote/agent`) and the relay on its host. `--remote-listen` only adds an
+//! optional direct listener as a faster path; devices never need it (owner ruling Q15 option C,
+//! #1053).
 
 use clap::Args;
 use std::{net::SocketAddr, path::PathBuf};
@@ -6,20 +11,16 @@ use std::{net::SocketAddr, path::PathBuf};
 /// Server command-line options for remote serving: leg B and the relay role (D402).
 #[derive(Debug, Default, Args)]
 pub(crate) struct Options {
-    /// Advertised server IP and port for dial-out QUIC and TCP/TLS hosts.
+    /// Optional direct listener for devices, QUIC and TCP/TLS, as an extra fast path. Without
+    /// it devices link through the web port's `/remote/agent` (Q15, #1053).
     #[arg(long, global = true)]
     #[cfg_attr(feature = "remote", arg(long_help = infraternal_plugin_remote::SERVE.help()))]
     pub remote_listen: Option<SocketAddr>,
     /// Private directory containing retained public issuer.pem (XDG default).
-    #[arg(long, global = true, requires = "remote_listen")]
+    #[arg(long, global = true)]
     pub remote_ca_dir: Option<PathBuf>,
     /// UDP port for the relay on the server's host instead of the default 443 (D402, D416).
-    #[arg(
-        long,
-        global = true,
-        requires = "remote_listen",
-        conflicts_with = "no_relay"
-    )]
+    #[arg(long, global = true, conflicts_with = "no_relay")]
     pub relay_port: Option<u16>,
     /// Turn off the relay that runs on the server's host by default (D416, 2026-12-09).
     #[arg(long, global = true)]
@@ -38,28 +39,30 @@ pub(crate) const DEFAULT_RELAY_PORT: u16 = 443;
 impl Options {
     /// The UDP port the server host's relay runs on, or `None` when it is off.
     ///
-    /// Wherever a server serves enrolled hosts (`--remote-listen`), its host runs a relay by
-    /// default (owner, 2026-12-09, D416). `--no-relay` turns it off; `--relay-port` moves it.
-    /// Without `--remote-listen` there is no deployment CA to issue the relay leaf, so no relay.
+    /// Every server serves devices, so its host runs a relay by default (owner, 2026-12-09,
+    /// D416), with or without `--remote-listen` (Q15, #1053). `--no-relay` turns it off;
+    /// `--relay-port` moves it.
     pub(crate) fn relay_port_in_effect(&self) -> Option<u16> {
-        if self.no_relay || self.remote_listen.is_none() {
+        if self.no_relay {
             return None;
         }
         Some(self.relay_port.unwrap_or(DEFAULT_RELAY_PORT))
     }
 
-    /// Use the plugin action identifier for configured remote serving.
+    /// The action a failed server start is reported against: remote serving whenever the
+    /// build serves devices (every server with the remote plugin, Q15), plain serving otherwise.
     pub(crate) fn action_id(&self) -> &'static str {
-        if self.remote_listen.is_none() {
-            return "server.serve";
-        }
         #[cfg(feature = "remote")]
         {
             infraternal_plugin_remote::SERVE.id
         }
         #[cfg(not(feature = "remote"))]
         {
-            "remote.server.serve"
+            if self.remote_listen.is_none() {
+                "server.serve"
+            } else {
+                "remote.server.serve"
+            }
         }
     }
 }
@@ -118,22 +121,16 @@ pub(crate) async fn serve(
         if infraternal_server::update_apply::startup(&config.data_dir).is_err() {
             return Err(infraternal_server::ServerError::UpdateTrial);
         }
-        let remote = options
-            .remote_listen
-            .map(|listen| {
-                infraternal_server::RemoteStartup {
-                    listen,
-                    ca_dir: options.remote_ca_dir,
-                }
-                .cold_start(&config)
-            })
-            .transpose()?;
-        let warm = if let (Ok(inherited), Some(authority)) = (
-            inherited,
-            remote
-                .as_ref()
-                .and_then(|remote| remote.ca_administration.as_ref()),
-        ) {
+        // Device connections start on every server; `--remote-listen` only adds the direct
+        // listener (Q15, #1053).
+        let remote = infraternal_server::RemoteStartup {
+            listen: options.remote_listen,
+            ca_dir: options.remote_ca_dir,
+        }
+        .cold_start(&config)?;
+        let warm = if let (Ok(inherited), Some(authority)) =
+            (inherited, remote.ca_administration.as_ref())
+        {
             inherited.install(&authority.memory_source()).is_ok()
         } else {
             false
@@ -146,9 +143,8 @@ pub(crate) async fn serve(
             "server_ca_startup"
         );
 
-        let source = remote
-            .as_ref()
-            .map(|remote| remote.enrollment.source.clone());
+        // The restart and update paths take the CA source as optional; here it always exists.
+        let source = Some(remote.enrollment.source.clone());
         // Updates must keep the CA if it is unlocked at switch time, whether it came
         // through the handoff or a passkey unlocked it later (D217, #211 S4).
         #[cfg(feature = "release")]
@@ -159,21 +155,14 @@ pub(crate) async fn serve(
                     .is_some_and(|locked| !*locked.borrow())
             }));
         }
-        let clock_health = remote.as_ref().map_or_else(
-            || std::sync::Arc::new(infraternal_server::clock_health::ClockHealth::default()),
-            |remote| remote.clock_health.clone(),
+        let control = crate::restart::Control::start_with_clock(
+            &config.data_dir,
+            remote.clock_health.clone(),
         );
-        let control = crate::restart::Control::start_with_clock(&config.data_dir, clock_health);
         // The auto-update's switches mirror Mesh state from this folder (#211 S4, #489).
         #[cfg(feature = "release")]
         let data_dir = config.data_dir.clone();
-        let serving = async move {
-            if let Some(remote) = remote {
-                infraternal_server::serve_with_remote(config, remote).await
-            } else {
-                infraternal_server::serve(config).await
-            }
-        };
+        let serving = infraternal_server::serve_with_remote(config, remote);
         let mut control = match control {
             Ok(control) => control,
             Err(error) => {

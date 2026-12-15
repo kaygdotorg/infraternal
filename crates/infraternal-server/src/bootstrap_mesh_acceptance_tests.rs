@@ -289,7 +289,7 @@ async fn mesh_acceptance_real_addhost() {
     .unwrap();
     let endpoint = EnrollmentEndpoint {
         ca_der: material.issuer().to_der().unwrap(),
-        endpoint: listeners.local_addr().unwrap(),
+        endpoint: Some(listeners.local_addr().unwrap()),
         server_name: "addhost-breakit2.test".into(),
     };
     let auth = Auth::new(

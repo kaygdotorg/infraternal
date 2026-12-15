@@ -58,7 +58,7 @@ async fn join_refusal_logs_a_safe_reason() {
         Arc::new(Signer(material.clone())),
         EnrollmentEndpoint {
             ca_der: material.issuer().to_der().unwrap(),
-            endpoint: "127.0.0.1:4443".parse().unwrap(),
+            endpoint: Some("127.0.0.1:4443".parse().unwrap()),
             server_name: "localhost".into(),
         },
     );
@@ -117,7 +117,7 @@ async fn pre_auth_join_refusal_warn_logs_are_rate_limited() {
         Arc::new(Signer(material.clone())),
         EnrollmentEndpoint {
             ca_der: material.issuer().to_der().unwrap(),
-            endpoint: "127.0.0.1:4443".parse().unwrap(),
+            endpoint: Some("127.0.0.1:4443".parse().unwrap()),
             server_name: "localhost".into(),
         },
     );
@@ -184,7 +184,7 @@ async fn locked_ca_join_refusal_logs_warn_and_returns_reason_header() {
         locked,
         EnrollmentEndpoint {
             ca_der: material.issuer().to_der().unwrap(),
-            endpoint: "127.0.0.1:4443".parse().unwrap(),
+            endpoint: Some("127.0.0.1:4443".parse().unwrap()),
             server_name: "localhost".into(),
         },
     );
@@ -251,7 +251,7 @@ async fn join_certificate_backdates_not_before_for_clock_skew() {
         Arc::new(Signer(material.clone())),
         EnrollmentEndpoint {
             ca_der: material.issuer().to_der().unwrap(),
-            endpoint: "127.0.0.1:4443".parse().unwrap(),
+            endpoint: Some("127.0.0.1:4443".parse().unwrap()),
             server_name: "localhost".into(),
         },
     );
@@ -477,7 +477,7 @@ async fn enrollment_http_is_bound_single_use_and_preserves_token_while_locked() 
     ));
     let endpoint = EnrollmentEndpoint {
         ca_der: material.issuer().to_der().unwrap(),
-        endpoint: "127.0.0.1:7443".parse().unwrap(),
+        endpoint: Some("127.0.0.1:7443".parse().unwrap()),
         server_name: "localhost".into(),
     };
     let app = router(auth, pool.clone(), source.clone(), endpoint);
@@ -588,7 +588,7 @@ async fn machine_invitation_spends_capability_after_key_mismatch() {
     ));
     let endpoint = EnrollmentEndpoint {
         ca_der: material.issuer().to_der().unwrap(),
-        endpoint: "127.0.0.1:4443".parse().unwrap(),
+        endpoint: Some("127.0.0.1:4443".parse().unwrap()),
         server_name: "localhost".into(),
     };
     let app = router(auth, pool.clone(), source.clone(), endpoint);
@@ -651,7 +651,7 @@ async fn machine_invitation_redeems_with_the_approved_public_key() {
     ));
     let endpoint = EnrollmentEndpoint {
         ca_der: material.issuer().to_der().unwrap(),
-        endpoint: "127.0.0.1:4443".parse().unwrap(),
+        endpoint: Some("127.0.0.1:4443".parse().unwrap()),
         server_name: "localhost".into(),
     };
     let app = router(auth, pool.clone(), source.clone(), endpoint);
@@ -723,7 +723,7 @@ async fn device_code_machine_join_returns_the_same_key_bound_receipt_on_retry() 
     ));
     let endpoint = EnrollmentEndpoint {
         ca_der: material.issuer().to_der().unwrap(),
-        endpoint: "127.0.0.1:4443".parse().unwrap(),
+        endpoint: Some("127.0.0.1:4443".parse().unwrap()),
         server_name: "localhost".into(),
     };
     let issuer = InvitationIssuer::new(
@@ -961,7 +961,7 @@ async fn invitation_publication_rechecks_session_after_host_creation() {
     let source = Arc::new(crate::ca::tests::source(true));
     let endpoint = EnrollmentEndpoint {
         ca_der: Vec::new(),
-        endpoint: "127.0.0.1:7443".parse().unwrap(),
+        endpoint: Some("127.0.0.1:7443".parse().unwrap()),
         server_name: "localhost".into(),
     };
     let app = router(auth, pool.clone(), source, endpoint);
@@ -1018,7 +1018,7 @@ async fn enrollment_api_at_1000_hosts() {
     let material = crate::ca::tests::test_material();
     let endpoint = EnrollmentEndpoint {
         ca_der: material.issuer().to_der().unwrap(),
-        endpoint: "127.0.0.1:7443".parse().unwrap(),
+        endpoint: Some("127.0.0.1:7443".parse().unwrap()),
         server_name: "localhost".into(),
     };
     let app = router(auth, pool, Arc::new(Signer(material)), endpoint);
@@ -1103,7 +1103,7 @@ async fn concurrent_invitations_beside_other_writers_all_succeed() {
         Arc::new(Signer(material.clone())),
         EnrollmentEndpoint {
             ca_der: material.issuer().to_der().unwrap(),
-            endpoint: "127.0.0.1:4443".parse().unwrap(),
+            endpoint: Some("127.0.0.1:4443".parse().unwrap()),
             server_name: "localhost".into(),
         },
     );
@@ -1214,7 +1214,7 @@ async fn a_key_that_expires_while_waiting_for_the_writer_is_not_renewed() {
             source: Arc::new(crate::ca::tests::source(true)),
             endpoint: EnrollmentEndpoint {
                 ca_der: Vec::new(),
-                endpoint: "127.0.0.1:7443".parse().unwrap(),
+                endpoint: Some("127.0.0.1:7443".parse().unwrap()),
                 server_name: "localhost".into(),
             },
         },
@@ -1279,7 +1279,7 @@ async fn device_code_machine_join_cannot_name_an_existing_host() {
     ));
     let endpoint = EnrollmentEndpoint {
         ca_der: material.issuer().to_der().unwrap(),
-        endpoint: "127.0.0.1:4443".parse().unwrap(),
+        endpoint: Some("127.0.0.1:4443".parse().unwrap()),
         server_name: "localhost".into(),
     };
     let issuer = InvitationIssuer::new(
@@ -1520,7 +1520,7 @@ async fn a_promoted_device_approved_host_refuses_a_later_approval_but_rejoins_by
     ));
     let endpoint = EnrollmentEndpoint {
         ca_der: material.issuer().to_der().unwrap(),
-        endpoint: "127.0.0.1:4443".parse().unwrap(),
+        endpoint: Some("127.0.0.1:4443".parse().unwrap()),
         server_name: "localhost".into(),
     };
     let issuer = InvitationIssuer::new(
@@ -1674,7 +1674,7 @@ async fn device_app_with_ca(
     ));
     let endpoint = EnrollmentEndpoint {
         ca_der: material.issuer().to_der().unwrap(),
-        endpoint: "127.0.0.1:4443".parse().unwrap(),
+        endpoint: Some("127.0.0.1:4443".parse().unwrap()),
         server_name: "localhost".into(),
     };
     let issuer = InvitationIssuer::new(

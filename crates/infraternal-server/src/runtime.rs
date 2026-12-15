@@ -585,10 +585,15 @@ async fn remote_router(
     // claimed here, before either kind of start, so a missing or wrong socket
     // stops the server now even when the listener has to wait for first-run
     // bootstrap. That listener (no identity yet) gets them through the CA
-    // authority; the normal listener below takes them otherwise.
-    let mut adopted = match remote.as_ref() {
-        Some(remote) => inherited
-            .remote(remote.enrollment.endpoint.endpoint)
+    // authority; the normal listener below takes them otherwise. A server
+    // without `--remote-listen` has no such sockets: its listener binds
+    // loopback only (`INTERNAL_LISTENER`, Q15, #1053).
+    let mut adopted = match remote
+        .as_ref()
+        .and_then(|remote| remote.enrollment.endpoint.endpoint)
+    {
+        Some(listen) => inherited
+            .remote(listen)
             .map_err(ServerError::SocketActivation)?,
         None => None,
     };
@@ -629,8 +634,11 @@ async fn remote_router(
         let identity = remote
             .identity
             .ok_or_else(|| crate::TlsPart::HostCertificate.error(crate::TlsFault::NotConfigured))?;
+        // Without `--remote-listen` the listener still runs, on loopback: the web port's
+        // `/remote/agent` link runs its inner device TLS with this listener's acceptor, and
+        // the leaf rotation and the host's relay live with it (Q15, #1053).
         let mut listeners = crate::remote_runtime::RemoteListeners::start_with_recovery(
-            remote.enrollment.endpoint.endpoint,
+            crate::remote_startup::listener_address(remote.enrollment.endpoint.endpoint),
             &identity,
             &remote.roots,
             enrollment_store.clone(),
@@ -666,8 +674,13 @@ async fn remote_router(
     } else {
         None
     };
-    if let (Some(service), Some(listeners)) = (&mut enrollment, &listeners) {
-        service.endpoint.endpoint = listeners.local_addr().map_err(ServerError::Listener)?;
+    // Invitations name the address actually bound (a configured port 0 resolves here).
+    // A server without `--remote-listen` advertises no direct address at all: its
+    // listener is loopback only, and devices link through the public origin (Q15).
+    if let (Some(service), Some(listeners)) = (&mut enrollment, &listeners)
+        && service.endpoint.endpoint.is_some()
+    {
+        service.endpoint.endpoint = Some(listeners.local_addr().map_err(ServerError::Listener)?);
     }
     let issuer = enrollment.clone().map(|service| {
         crate::remote_http::InvitationIssuer::new(
@@ -837,9 +850,11 @@ async fn build_router_core(
     #[cfg(feature = "remote")]
     let observed_server_ip = remote
         .as_ref()
-        .map_or(std::net::Ipv4Addr::UNSPECIFIED.into(), |remote| {
-            remote.enrollment.endpoint.endpoint.ip()
-        });
+        .and_then(|remote| remote.enrollment.endpoint.endpoint)
+        .map_or(
+            std::net::Ipv4Addr::UNSPECIFIED.into(),
+            std::net::SocketAddr::ip,
+        );
     #[cfg(not(feature = "remote"))]
     let observed_server_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
     #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]

@@ -131,7 +131,7 @@ async fn independent_review_configured_server_mounts_ca_unlock_routes() {
             source,
             endpoint: crate::remote_http::EnrollmentEndpoint {
                 ca_der: issuer.to_der().unwrap(),
-                endpoint: "127.0.0.1:0".parse().unwrap(),
+                endpoint: Some("127.0.0.1:0".parse().unwrap()),
                 server_name: "localhost".into(),
             },
         },
