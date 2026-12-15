@@ -454,28 +454,36 @@ test("an install switches the whole folder under a lock, and survives being stop
     try {
       const line = release.key.allowedSignersLine;
       const script = await standIn(join(dir, "install.sh"), line);
-      const target = join(dir, "opt", "infraternal");
+      const opt = join(dir, "opt");
+      const target = join(opt, "infraternal");
       const lock = `${target}.lock`;
-      const previous = `${target}.previous`;
       const installed = async (version: string): Promise<void> => {
         expect((await readdir(target)).sort()).toEqual([...RELEASE_FILES].sort());
         for (const name of RELEASE_FILES) {
           expect(await readFile(join(target, name))).toEqual(Buffer.from(release.files.get(`/releases/${version}/${name}`)!));
         }
       };
+      /** The one staging folder a stopped run left beside the install folder. */
+      const leftStage = async (): Promise<string> => {
+        const stages = (await readdir(opt)).filter((name) => name.startsWith(".infraternal.stage."));
+        expect(stages.length).toBe(1);
+        return join(opt, stages[0]!);
+      };
       /** Serves `version` as the stable release; making it again also signs the pointer for it. */
       const serve = async (version: string) => (release.files = await release.make(version, "stable"));
       await serve("1.4.0");
       expect((await run(script, ["--dir", target], release.origin)).code).toBe(0);
 
-      // Killed outright between the two renames: no trap runs. The old release waits as .previous, the lock stays.
+      // Killed outright between the two renames: no trap runs. The old release waits as old/ in the run's own marked
+      // staging, and the lock stays.
       await serve("1.4.1");
       const killed = await standIn(join(dir, "killed.sh"), line, process.getuid!(), [[": between-switch-renames", "kill -KILL $$"]]);
       const stopped = await run(killed, ["--dir", target], release.origin);
       expect(stopped.code).toBe(1);
       expect(stopped.stderr).toContain(`Could not install into ${target} as root`);
       expect(await absent(target)).toBe(true);
-      expect(await readFile(join(previous, "VERSION"), "utf8")).toBe("1.4.0\n");
+      const stage = await leftStage();
+      expect(await readFile(join(stage, "old", "VERSION"), "utf8")).toBe("1.4.0\n");
       expect((await lstat(lock)).isDirectory()).toBe(true);
 
       // The next run refuses while the lock is there, says how to clear it, and changes nothing.
@@ -483,7 +491,7 @@ test("an install switches the whole folder under a lock, and survives being stop
       expect(blocked.code).toBe(1);
       expect(blocked.stderr).toContain(`Another install into ${target} is running, or one was stopped before it finished\n\n-> If no installer is running, remove ${lock} (sudo rmdir ${lock}),\n   then run the installer again\n`);
       expect(await absent(target)).toBe(true);
-      expect(await readFile(join(previous, "VERSION"), "utf8")).toBe("1.4.0\n");
+      expect(await readFile(join(stage, "old", "VERSION"), "utf8")).toBe("1.4.0\n");
 
       // Once the lock is cleared, the next run puts the old release back first, says so, then installs.
       await rm(lock, { recursive: true });
@@ -491,7 +499,7 @@ test("an install switches the whole folder under a lock, and survives being stop
       expect(recovered.code).toBe(0);
       expect(recovered.stderr).toContain(`-> Restored ${target}, which an install stopped while it switched releases\n`);
       await installed("1.4.1");
-      expect((await readdir(join(dir, "opt"))).sort()).toEqual(["infraternal"]);
+      expect((await readdir(opt)).sort()).toEqual(["infraternal"]);
 
       // An error between the renames: the trap puts the old release back and removes the lock and the staging.
       await serve("1.4.0");
@@ -502,72 +510,92 @@ test("an install switches the whole folder under a lock, and survives being stop
       expect(failed.stderr).toContain(`Could not install into ${target} as root`);
       await serve("1.4.1");
       await installed("1.4.1");
-      expect((await readdir(join(dir, "opt"))).sort()).toEqual(["infraternal"]);
+      expect((await readdir(opt)).sort()).toEqual(["infraternal"]);
 
-      // Killed after the switch, before removing the old release: the next run drops the leftover and installs.
-      await mkdir(previous, { mode: 0o755 });
-      for (const name of RELEASE_FILES) await writeFile(join(previous, name), "old\n", { mode: 0o644 });
+      // Killed after the switch, before the trap cleared the staging: the new release is in place, the old one waits in
+      // the marked staging, and the next run (once the lock is cleared) removes it and installs.
       await serve("1.4.0");
-      const leftover = await run(script, ["--dir", target], release.origin);
-      expect(leftover.code).toBe(0);
+      const killedAfter = await standIn(join(dir, "killed-after.sh"), line, process.getuid!(), [["  switching=0 published=1\n", "  switching=0 published=1\n  kill -KILL $$\n"]]);
+      expect((await run(killedAfter, ["--dir", target], release.origin)).code).toBe(1);
       await installed("1.4.0");
-      expect((await readdir(join(dir, "opt"))).sort()).toEqual(["infraternal"]);
+      expect(await readFile(join(await leftStage(), "old", "VERSION"), "utf8")).toBe("1.4.1\n");
+      await rm(lock, { recursive: true });
+      await serve("1.4.1");
+      expect((await run(script, ["--dir", target], release.origin)).code).toBe(0);
+      await installed("1.4.1");
+      expect((await readdir(opt)).sort()).toEqual(["infraternal"]);
 
       // Another install holding the lock: refused, nothing changed.
       await mkdir(lock, { mode: 0o700 });
-      await serve("1.4.1");
+      await serve("1.4.0");
       const busy = await run(script, ["--dir", target], release.origin);
       expect(busy.code).toBe(1);
       expect(busy.stderr).toContain(`Another install into ${target} is running`);
-      await serve("1.4.0");
-      await installed("1.4.0");
+      await serve("1.4.1");
+      await installed("1.4.1");
       await rm(lock, { recursive: true });
 
-      // A leftover old release is checked as a folder before its files: a link to a release folder elsewhere, or a
-      // folder another account can write, is refused and neither moved nor removed.
-      const elsewhere = join(dir, "elsewhere");
-      await mkdir(elsewhere, { mode: 0o755 });
-      for (const name of RELEASE_FILES) await writeFile(join(elsewhere, name), "elsewhere\n", { mode: 0o644 });
-      await symlink(elsewhere, previous);
-      const throughLink = await run(script, ["--dir", target], release.origin);
-      expect(throughLink.code).toBe(1);
-      expect(throughLink.stderr).toContain(`${previous} is not a folder (it is a symbolic link)`);
-      expect((await readdir(elsewhere)).sort()).toEqual([...RELEASE_FILES].sort());
-      expect((await lstat(previous)).isSymbolicLink()).toBe(true);
-      await installed("1.4.0");
-      await rm(previous);
+      // A folder beside the install folder named like an old release is never taken. --dir /opt/infraternal.previous
+      // is an install of its own, and a legacy .previous holding only VERSION may be anyone's: it stays exactly as it
+      // was, through a successful install and through a failed download.
+      const previous = `${target}.previous`;
       await mkdir(previous, { mode: 0o755 });
-      for (const name of RELEASE_FILES) await writeFile(join(previous, name), "old\n", { mode: 0o644 });
-      await chmod(previous, 0o775);
-      const openPrevious = await run(script, ["--dir", target], release.origin);
-      expect(openPrevious.code).toBe(1);
-      expect(openPrevious.stderr).toContain(`${previous} can be changed by an account other than root`);
+      await writeFile(join(previous, "VERSION"), "1.0.0\n", { mode: 0o644 });
+      await serve("1.4.2");
+      expect((await run(script, ["--dir", target], release.origin)).code).toBe(0);
+      await installed("1.4.2");
+      expect(await readdir(previous)).toEqual(["VERSION"]);
+      expect(await readFile(join(previous, "VERSION"), "utf8")).toBe("1.0.0\n");
+      const bad = await release.make("1.4.2", "stable");
+      bad.set("/releases/1.4.2/infraternal", "#!/bin/sh\necho changed\n");
+      release.files = bad;
+      expect((await run(script, ["--dir", target], release.origin)).code).toBe(1);
+      expect(await readdir(previous)).toEqual(["VERSION"]);
+      expect(await readFile(join(previous, "VERSION"), "utf8")).toBe("1.0.0\n");
+      // The same for a complete folder under that name: it may be another install's release.
+      for (const name of RELEASE_FILES) await writeFile(join(previous, name), "theirs\n", { mode: 0o644 });
+      await serve("1.4.3");
+      expect((await run(script, ["--dir", target], release.origin)).code).toBe(0);
+      await installed("1.4.3");
       expect((await readdir(previous)).sort()).toEqual([...RELEASE_FILES].sort());
-      await installed("1.4.0");
+      for (const name of RELEASE_FILES) expect(await readFile(join(previous, name), "utf8")).toBe("theirs\n");
+      // And a stopped switch with that folder beside it puts back the installer's own old release, not that one.
+      await serve("1.4.4");
+      expect((await run(killed, ["--dir", target], release.origin)).code).toBe(1);
+      await rm(lock, { recursive: true });
+      const restoredOwn = await run(script, ["--dir", target], release.origin);
+      expect(restoredOwn.code).toBe(0);
+      expect(restoredOwn.stderr).toContain(`-> Restored ${target}`);
+      await installed("1.4.4");
+      for (const name of RELEASE_FILES) expect(await readFile(join(previous, name), "utf8")).toBe("theirs\n");
+      // The name is a legal --dir: an install into it updates that folder as its own release and leaves the target alone.
+      await serve("1.4.5");
+      const ownPrevious = await run(script, ["--dir", previous], release.origin);
+      expect(ownPrevious.code).toBe(0);
+      expect(await readFile(join(previous, "VERSION"), "utf8")).toBe("1.4.5\n");
+      expect(await readFile(join(target, "VERSION"), "utf8")).toBe("1.4.4\n");
       await rm(previous, { recursive: true });
 
-      // An old release whose removal stopped half way: with the current release in place it is taken away with the
-      // staging; with nothing in place it cannot be put back, and the refusal says how to clear it.
-      await mkdir(previous, { mode: 0o755 });
-      await writeFile(join(previous, "infraternal"), "old\n", { mode: 0o644 });
-      await serve("1.4.1");
-      const partialLeft = await run(script, ["--dir", target], release.origin);
-      expect(partialLeft.code).toBe(0);
-      await installed("1.4.1");
-      expect((await readdir(join(dir, "opt"))).sort()).toEqual(["infraternal"]);
-      await rename(target, previous);
-      await rm(join(previous, "SHA256SUMS.csig"));
+      // An old release that is no longer whole, with nothing in place: there is nothing to put back, so the install
+      // refuses, keeps the staging as it is and says how to clear it.
+      await serve("1.4.6");
+      expect((await run(killed, ["--dir", target], release.origin)).code).toBe(1);
+      await rm(lock, { recursive: true });
+      const torn = await leftStage();
+      await rm(join(torn, "old", "SHA256SUMS.csig"));
       const nothingBack = await run(script, ["--dir", target], release.origin);
       expect(nothingBack.code).toBe(1);
-      expect(nothingBack.stderr).toContain(`${previous} holds part of an old release and ${target} is missing, so there is nothing to put back\n`);
-      expect(nothingBack.stderr).toContain(`-> Remove ${previous} (sudo rm -r ${previous}), then run the installer again\n`);
-      expect((await readdir(previous)).length).toBe(5);
-      await rm(previous, { recursive: true });
+      expect(nothingBack.stderr).toContain(`${target} is missing and the release an install was switching from, in ${torn}/old, is not whole\n`);
+      expect(nothingBack.stderr).toContain(`-> Look at ${torn}, then remove it (sudo rm -r ${torn}) and run the installer again\n`);
+      expect((await readdir(join(torn, "old"))).length).toBe(5);
+      await rm(torn, { recursive: true });
+      expect((await run(script, ["--dir", target], release.origin)).code).toBe(0);
+      await installed("1.4.6");
     } finally {
       release.stop();
     }
   });
-});
+}, 30_000);
 
 test("only staging this installer made is cleared; other folders with a similar name survive success and failure (#1055)", async () => {
   await scratch(async (dir) => {

@@ -632,13 +632,13 @@ listens on another port"
   fi
   umask 077
   staging='' created_parents='' published=0 locked=0 switching=0
-  lock="$dir.lock" previous="$dir.previous"
+  lock="$dir.lock"
   # shellcheck disable=SC2329 # run by the EXIT trap below
   cleanup() {
     progress_stop
     # Stopped between the two renames of the switch: put the old release back.
-    if [ "$switching" = 1 ] && [ ! -e "$dir" ] && [ ! -L "$dir" ] && [ -d "$previous" ]; then
-      mv -- "$previous" "$dir" || :
+    if [ "$switching" = 1 ] && [ ! -e "$dir" ] && [ ! -L "$dir" ] && [ -d "$staging/old" ]; then
+      mv -- "$staging/old" "$dir" || :
     fi
     [ -z "$staging" ] || remove_stage "$staging" ||
       say_next 2 "Could not remove $staging; the next install removes it"
@@ -699,25 +699,21 @@ then run the installer again"
         *) continue ;;
       esac
       is_stage "$c_stale" || continue
+      # A run killed between the two renames of the switch left the old release in its
+      # staging as old/ and no $dir: put it back before clearing that staging. The old
+      # release only ever sits inside the installer's own marked staging, so no folder
+      # beside $dir (such as $dir.previous, which can be another install) is ever taken.
+      if [ ! -e "$dir" ] && [ ! -L "$dir" ] && { [ -e "$c_stale/old" ] || [ -L "$c_stale/old" ]; }; then
+        check_release_folder "$c_stale/old" part
+        if [ "$c_complete" != 1 ]; then
+          fail "$dir is missing and the release an install was switching from, in $c_stale/old, is not whole" \
+            "Look at $c_stale, then remove it (sudo rm -r $c_stale) and run the installer again"
+        fi
+        mv -- "$c_stale/old" "$dir"
+        say_next 2 "Restored $dir, which an install stopped while it switched releases"
+      fi
       remove_stage "$c_stale" || say_next 2 "Could not remove $c_stale; the next install tries again"
     done
-    # A run killed between the two renames of the switch left the old release as
-    # $previous and no $dir: put it back first. A run killed after the switch, before the
-    # old release was moved away, left both: the old one goes with this run's staging. Only
-    # a release folder this installer wrote is moved, and one with files missing (what a
-    # removal stopped half way leaves) only when the current release is in place.
-    if [ -e "$previous" ] || [ -L "$previous" ]; then
-      check_release_folder "$previous" part
-      if [ -e "$dir" ] || [ -L "$dir" ]; then
-        mv -- "$previous" "$staging/old"
-      elif [ "$c_complete" = 1 ]; then
-        mv -- "$previous" "$dir"
-        say_next 2 "Restored $dir, which an install stopped while it switched releases"
-      else
-        fail "$previous holds part of an old release and $dir is missing, so there is nothing to put back" \
-          "Remove $previous (sudo rm -r $previous), then run the installer again"
-      fi
-    fi
     # The folder again, under the lock: this is the state root acts on.
     check_install_dir
     release_dir="$staging/release"
@@ -1058,23 +1054,18 @@ do not trust this release source"
   chmod 0755 -- "$release_dir"
   chown -- "$root_uid:$root_gid" "$release_dir"
   # The switch: the whole verified folder replaces the old one in two renames, under the
-  # lock, so a reader sees the old release or the new one, never a mix. If anything stops
-  # the run between them, the trap renames the old release back; a run killed outright
-  # leaves it as $previous, which the next run restores before anything else.
-  [ ! -e "$previous" ] && [ ! -L "$previous" ] || fail "$previous is in the way" "Run the installer again"
+  # lock, so a reader sees the old release or the new one, never a mix. The old release
+  # moves into this run's marked staging as old/, which the trap removes with the staging.
+  # If anything stops the run between the renames, the trap renames it back; a run killed
+  # outright leaves it in that staging, where the next run finds it and puts it back.
   if [ -e "$dir" ] || [ -L "$dir" ]; then
     switching=1
-    mv -- "$dir" "$previous"
+    mv -- "$dir" "$staging/old"
   fi
   # (The only moment $dir is missing.)
   : between-switch-renames
   mv -- "$release_dir" "$dir"
   switching=0 published=1
-  # The old release goes with the staging, which the trap removes; a removal stopped half
-  # way then leaves only marked staging, never a partial old release.
-  if [ -e "$previous" ] || [ -L "$previous" ]; then
-    mv -- "$previous" "$staging/old" || say_next 2 "Could not remove $previous; the next install removes it"
-  fi
   # Check what landed: the folder and everything in it must now be root's and closed.
   check_install_dir
   [ -z "$dir_missing" ] || fail "$dir was not created" "Run the installer again"
