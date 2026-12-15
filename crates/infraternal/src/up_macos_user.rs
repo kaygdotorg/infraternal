@@ -1892,10 +1892,10 @@ impl Install {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
-    /// Whether the LaunchAgent plist at `self.paths.launch_agent` still matches `expected`
+    /// Whether the `LaunchAgent` plist at `self.paths.launch_agent` still matches `expected`
     /// `(dev, ino)` and holds the exact bytes, owner, mode and link count this run wrote (#1075).
     /// Linux systemd units use the shared ownership proof in `up_install.rs` and
-    /// `up_set_aside.rs` (Linux-only); this LaunchAgent plist enforces the same bytes, owner,
+    /// `up_set_aside.rs` (Linux-only); this `LaunchAgent` plist enforces the same bytes, owner,
     /// mode, link-count and identity rule here.
     fn own_launch_agent_plist(&self, expected: (u64, u64)) -> bool {
         use std::io::Read as _;
