@@ -1276,12 +1276,14 @@ fn render_unit(
 /// 2. Refuse a different unit file that `server init` did not write, unless `--force`.
 /// 3. Look at the data folder without changing it: a root server's data or a folder of another
 ///    account is refused ([`units::folder_step`]); the server is installed fresh only.
-/// 4. Run the host firewall's checks.
+/// 4. Run the host firewall's checks, and on a first install check the release folder this
+///    build came in without changing anything (`check_this_build`, #1066): a signed release
+///    that fails any check stops here; a build without `SHA256SUMS` carries on unseeded.
 /// 5. Create the accounts, the base folder (root 0711) and the data folder (the server
 ///    account's, 0700).
 /// 6. On a first install, seed root's release folder from this build when it is a signed
-///    release ([`seed_from_this_build`]). That changes the plan, so the unit set is worked out
-///    again.
+///    release (`seed_from_this_build`); a seed that fails now stops init before any unit is
+///    written. That changes the plan, so the unit set is worked out again.
 /// 7. Publish the host firewall and `SELinux` labels.
 /// 8. Stop and disable the optional units the plan no longer has, write the changed units,
 ///    remove the stale ones, and reload systemd.
@@ -1313,7 +1315,8 @@ fn install_hardened(
         if !set.plan.helper {
             plan_text.push_str(
                 "Would first copy this build into root's release folder if it is a signed \
-                 release; otherwise updates stay off.\n",
+                 release, stopping before any change if it fails a check; a build that isn't \
+                 signed leaves automatic updates off.\n",
             );
         }
         return Ok(plan_text + &link_plan(false, &args.data)?);
@@ -1323,6 +1326,13 @@ fn install_hardened(
     // system command's preflight in it (#1062) come before the base folder, the accounts,
     // ownership and release seeding below.
     let firewall = plan_firewall(args, options)?;
+    // Root's release folder too: a signed release that fails a check stops here (#1066).
+    #[cfg(feature = "release")]
+    let seed_plan = if set.plan.helper {
+        None
+    } else {
+        Some(check_this_build(args)?)
+    };
     let base = open_base(Path::new(units::BASE))?;
     let (folder, found) = inspect_server_folder(&base)?;
     let known = nix::unistd::User::from_name(units::SERVER_ACCOUNT)
@@ -1378,8 +1388,13 @@ fn install_hardened(
     account(units::WEB_ACCOUNT)?;
     widen_base(&base)?;
     let mut notes = Vec::new();
+    #[cfg(feature = "release")]
+    if let Some(plan) = seed_plan {
+        notes.push(seed_from_this_build(args, plan)?);
+    }
+    #[cfg(not(feature = "release"))]
     if !set.plan.helper {
-        notes.push(seed_from_this_build(args));
+        notes.push("Updates stay off: this build has no release support.".to_owned());
     }
     own_server_folder(&base, step, folder, server)?;
     // Seeding changes the program, the web source and the helper.
@@ -1532,38 +1547,80 @@ fn unit_set(
     })
 }
 
-/// Seed root's release folder from the release this build came in, on a first install (plan
-/// r3 F3): the folder of the running binary, and `--web-root` as its unpacked web build.
-/// Returns what happened, as a sentence for the operator; a dev or unsigned build is not
-/// seeded, and its updates stay off.
+/// The one line a system init prints when this build has no `SHA256SUMS` beside it (a dev or
+/// unsigned build): nothing is seeded, and updates stay off (#1066).
 #[cfg(all(target_os = "linux", feature = "release"))]
-fn seed_from_this_build(args: &ServerArgs) -> String {
-    use crate::release_install::{Hooks, Layout, SeedSource, Seeded, seed};
-    let program = match service_program() {
-        Ok(program) => program,
-        Err(error) => {
-            return format!("Updates stay off: the running binary cannot be found: {error}.");
-        }
-    };
-    let Some(folder) = program.parent().map(Path::to_path_buf) else {
-        return "Updates stay off: the running binary has no folder.".to_owned();
-    };
-    let source = SeedSource {
+const UNSIGNED_NOTE: &str = "This build isn't signed, so automatic updates stay off.";
+
+/// Where a first install seeds root's release folder from (plan r3 F3): the folder of the
+/// running binary, and `--web-root` as its unpacked web build.
+///
+/// # Errors
+/// The running binary can't be found, or has no folder.
+#[cfg(all(target_os = "linux", feature = "release"))]
+fn seed_source(args: &ServerArgs) -> Result<crate::release_install::SeedSource, InstallError> {
+    let program = service_program().map_err(InstallError::Io)?;
+    let folder = program.parent().map(Path::to_path_buf).ok_or_else(|| {
+        InstallError::Hardened(format!(
+            "{} has no folder to set up root's release folder from; server init stopped \
+             before changing anything.",
+            program.display()
+        ))
+    })?;
+    Ok(crate::release_install::SeedSource {
         folder,
         web: args.web_root.clone(),
-    };
-    match Layout::system().and_then(|layout| seed(&layout, &source, &Hooks::production())) {
-        Ok(Seeded::Installed(version) | Seeded::Already(version)) => {
-            format!("Root's release folder holds release {version}; updates are on.")
-        }
-        Err(reason) => format!("Updates stay off: {reason}."),
-    }
+    })
 }
 
-/// Without the release plugin there is no helper to seed for.
-#[cfg(all(target_os = "linux", not(feature = "release")))]
-fn seed_from_this_build(_args: &ServerArgs) -> String {
-    "Updates stay off: this build has no release support.".to_owned()
+/// Decide, before init changes anything, what it does with root's release folder (#1066):
+/// [`crate::release_install::check_seed`] on the folder this build came in. A signed release
+/// that fails any check stops init here; a build without `SHA256SUMS` carries on unseeded.
+///
+/// # Errors
+/// [`InstallError::Hardened`] naming what failed and saying nothing was changed.
+#[cfg(all(target_os = "linux", feature = "release"))]
+fn check_this_build(args: &ServerArgs) -> Result<crate::release_install::SeedPlan, InstallError> {
+    use crate::release_install::{Hooks, Layout, check_seed};
+    let source = seed_source(args)?;
+    Layout::system()
+        .and_then(|layout| check_seed(&layout, &source, &Hooks::production()))
+        .map_err(|reason| {
+            InstallError::Hardened(format!(
+                "root's release folder can't be set up from {}: {reason}; server init stopped \
+                 before changing anything.",
+                source.folder.display()
+            ))
+        })
+}
+
+/// Carry out what [`check_this_build`] decided (plan r3 F3, #1066): seed root's release folder
+/// from this build, or say in one line that an unsigned build leaves updates off. Returns the
+/// sentence for the operator.
+///
+/// # Errors
+/// [`InstallError::Hardened`] when the seed fails after the check passed: init stops before it
+/// writes any unit, so a server never runs without the release it was installed from.
+#[cfg(all(target_os = "linux", feature = "release"))]
+fn seed_from_this_build(
+    args: &ServerArgs,
+    plan: crate::release_install::SeedPlan,
+) -> Result<String, InstallError> {
+    use crate::release_install::{Hooks, Layout, SeedPlan, Seeded, seed};
+    if plan == SeedPlan::Unsigned {
+        return Ok(UNSIGNED_NOTE.to_owned());
+    }
+    let source = seed_source(args)?;
+    match Layout::system().and_then(|layout| seed(&layout, &source, &Hooks::production())) {
+        Ok(Seeded::Installed(version) | Seeded::Already(version)) => Ok(format!(
+            "Root's release folder holds release {version}; updates are on."
+        )),
+        Err(reason) => Err(InstallError::Hardened(format!(
+            "root's release folder could not be set up from {}: {reason}; server init stopped \
+             before writing any unit.",
+            source.folder.display()
+        ))),
+    }
 }
 
 /// Decide the unit set for `args` (see [`units::Plan`]).

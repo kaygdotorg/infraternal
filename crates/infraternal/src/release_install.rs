@@ -770,6 +770,111 @@ pub(crate) enum Seeded {
     Installed(String),
 }
 
+/// What a system `server init` will do with root's release folder, decided by [`check_seed`]
+/// before init changes anything (#1066).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SeedPlan {
+    /// `installed.json` is already there: [`seed`] only reads it.
+    Already,
+    /// The folder is a signed release that passed every check: [`seed`] installs it.
+    Seed,
+    /// The folder has no `SHA256SUMS`: a dev or unsigned build. Nothing is seeded or trusted
+    /// from it, and updates stay off.
+    Unsigned,
+}
+
+/// Decide, changing nothing, whether [`seed`] can set up root's release folder from `source`
+/// (#1066): the checks [`seed`] makes, run on the files where they are.
+///
+/// `installed.json` already there skips every check ([`SeedPlan::Already`]). A folder without
+/// `SHA256SUMS` is a dev or unsigned build ([`SeedPlan::Unsigned`]): nothing in it is read or
+/// trusted. Any folder with `SHA256SUMS` must be a release folder only root can change, hold
+/// every signed file as a regular file only root can change, verify with `hooks.verify`
+/// (the image, and the web archive when there is one, against the same version), and have
+/// the web build the signed list names. Each failure is an error: the caller stops before its
+/// first change. [`seed`] repeats every check on its own copy, so a change after this check
+/// fails there.
+///
+/// # Errors
+/// A plain sentence naming what failed.
+pub(crate) fn check_seed(
+    layout: &Layout,
+    source: &SeedSource,
+    hooks: &Hooks,
+) -> Result<SeedPlan, String> {
+    let record = layout.base.join(RELEASES_DIR).join(INSTALLED_FILE);
+    if std::fs::symlink_metadata(&record).is_ok() {
+        return Ok(SeedPlan::Already);
+    }
+    match std::fs::symlink_metadata(source.folder.join(SUMS)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SeedPlan::Unsigned),
+        Err(error) => {
+            return Err(format!(
+                "could not look for {SUMS} in {}: {error}",
+                source.folder.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let folder =
+        crate::trusted_program::trusted_folder(&source.folder, layout.root_uid).map_err(|_| {
+            format!(
+                "{} is not a release folder only root can change",
+                source.folder.display()
+            )
+        })?;
+    let from = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(&folder)
+        .map_err(|error| format!("could not open {}: {error}", folder.display()))?;
+    // The same files and size caps [`seed`] copies.
+    let open = |name: &str| -> Result<Option<File>, String> {
+        let cap = ALLOWLIST
+            .iter()
+            .find(|(listed, _)| *listed == name)
+            .map_or(0, |(_, cap)| *cap);
+        open_root_file(&from, name, cap, layout.root_uid)
+    };
+    let required = |name: &str| -> Result<File, String> {
+        open(name)?.ok_or_else(|| format!("the signed release has {SUMS} but no {name}"))
+    };
+    let read = |name: &str| -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        required(name)?
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("could not read {name}: {error}"))?;
+        Ok(bytes)
+    };
+    let sums = read(SUMS)?;
+    let signature = read(SIGNATURE_FILE)?;
+    let version_file = required(VERSION)?;
+    let version = (hooks.verify)(&version_file, &required(IMAGE)?, IMAGE, &sums, &signature)
+        .map_err(|error| format!("the release failed verification: {error}"))?;
+    if let Some(archive) = open(web::ARCHIVE)? {
+        let signed = (hooks.verify)(&version_file, &archive, web::ARCHIVE, &sums, &signature)
+            .map_err(|error| format!("the web build failed verification: {error}"))?;
+        if signed != version {
+            return Err("the web build was checked against a different version".to_owned());
+        }
+    } else if web::listed(&sums) {
+        let Some(web) = &source.web else {
+            return Err(
+                "the signed list names a web build, but neither its archive nor an unpacked \
+                 copy was found"
+                    .to_owned(),
+            );
+        };
+        crate::trusted_program::trusted_folder(web, layout.root_uid).map_err(|_| {
+            format!(
+                "the web folder {} is not one only root can change",
+                web.display()
+            )
+        })?;
+    }
+    Ok(SeedPlan::Seed)
+}
+
 /// The most bytes [`seed`] copies out of an unpacked web build. A real build is a few MB.
 const MAX_WEB_COPY: u64 = 256 * 1024 * 1024;
 
@@ -981,17 +1086,15 @@ fn seed_into(
     Ok(version)
 }
 
-/// Copy `name` (at most `cap` bytes) from root's release folder `from` into the work folder
-/// `into` as a new private file. The source must be a regular file owned by `root_uid` that
-/// nobody else can write; unlike the server's `staged/`, a second link is fine, because root's
-/// own updater keeps a hard link of the previous image. Returns `false` when `name` is absent.
-fn copy_root_file(
+/// Open `name` in root's release folder `from` without following a link, when it is there: a
+/// regular file owned by `root_uid` that nobody else can write, at most `cap` bytes. A second
+/// link is fine, because root's own updater keeps a hard link of the previous image.
+fn open_root_file(
     from: &File,
-    into: &File,
     name: &str,
     cap: u64,
     root_uid: u32,
-) -> Result<bool, String> {
+) -> Result<Option<File>, String> {
     let source = match open_at(
         from,
         name,
@@ -999,7 +1102,7 @@ fn copy_root_file(
         0,
     ) {
         Ok(source) => source,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("could not open {name} safely: {error}")),
     };
     let metadata = source
@@ -1013,6 +1116,23 @@ fn copy_root_file(
     if metadata.len() > cap {
         return Err(format!("{name} is too large"));
     }
+    Ok(Some(source))
+}
+
+/// Copy `name` (at most `cap` bytes) from root's release folder `from` into the work folder
+/// `into` as a new private file. The source must be a regular file owned by `root_uid` that
+/// nobody else can write; unlike the server's `staged/`, a second link is fine, because root's
+/// own updater keeps a hard link of the previous image. Returns `false` when `name` is absent.
+fn copy_root_file(
+    from: &File,
+    into: &File,
+    name: &str,
+    cap: u64,
+    root_uid: u32,
+) -> Result<bool, String> {
+    let Some(source) = open_root_file(from, name, cap, root_uid)? else {
+        return Ok(false);
+    };
     let copy = (|| -> io::Result<u64> {
         let mut target = open_at(
             into,

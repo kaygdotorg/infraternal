@@ -257,8 +257,11 @@ API, the server refuses and names that command. A server that someone has broken
 cannot move itself to an older release with known bugs, or to another channel.
 See the [command line reference](../CLI.md#the-system-server-on-its-own-account-d436).
 
-A development or unsigned build gets no helper: its updates stay off and say
-why.
+A development or unsigned build (no `SHA256SUMS` beside the program) gets no
+helper: init says "This build isn't signed, so automatic updates stay off." and
+carries on. A signed release that fails any check (a damaged download, a bad
+`SHA256SUMS.csig`, a file someone other than root can change) stops
+`server init --system` before it changes anything, and names what failed.
 
 ### A root server on the system folder
 
