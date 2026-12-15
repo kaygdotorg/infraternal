@@ -687,6 +687,108 @@ fn release_image_trusted(root: &Path, owner: u32) -> bool {
         && image.st_mode & 0o022 == 0
 }
 
+/// Whether the host firewall unit under `root` is the system server's own (#1063): the unit
+/// `server init` writes, running `__host-firewall-apply` from the proven [`RELEASE_CLI_IMAGE`].
+///
+/// All of these must hold, checked by [`server_firewall_unit_file`] and then
+/// [`release_image_trusted`] at the time of the call:
+/// - no `infraternal-firewall.service.d` drop-in in any folder of the system unit search path
+///   ([`UNIT_SEARCH_PATH`]), since a drop-in can change what the unit runs;
+/// - `etc/systemd/system/infraternal-firewall.service` opened without following a link, a
+///   regular file `owner` (root) owns that group and others can't write;
+/// - its bytes exactly what [`crate::host_firewall_unit::server_unit`] renders for
+///   [`RELEASE_CLI_IMAGE`], the renderer `server init` uses, so the marker, the one command and
+///   its one argument are all checked at once;
+/// - that image proven as [`known_path_link`] proves it.
+///
+/// Both the service scan (`inspect`) and the firewall step ([`Install::install_host_firewall`])
+/// ask this, so one rule decides. Such a unit already loads the agent's policy too, so `up`
+/// leaves it as it is and keeps it out of its journal: rollback and `up --uninstall` never
+/// touch it. Anything else is not the server's and keeps today's refusals.
+///
+/// # Errors
+/// The unit or a drop-in folder can't be inspected or read.
+#[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+pub(super) fn server_firewall_unit(root: &Path, owner: u32) -> io::Result<bool> {
+    if !server_firewall_unit_file(root, owner)? {
+        return Ok(false);
+    }
+    Ok(release_image_trusted(root, owner))
+}
+
+/// Every folder the system service manager loads units and their drop-ins from, highest
+/// priority first: the control and transient folders, the three generator folders, the
+/// administrator's and runtime folders, the local and vendor unit folders (#1063).
+///
+/// A drop-in for the server's firewall unit in any of them can change what it runs, so
+/// [`server_firewall_unit_file`] looks in all of them, not only the folders a set aside lists.
+#[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+const UNIT_SEARCH_PATH: [&str; 13] = [
+    "etc/systemd/system.control",
+    "run/systemd/system.control",
+    "run/systemd/transient",
+    "run/systemd/generator.early",
+    "etc/systemd/system",
+    "etc/systemd/system.attached",
+    "run/systemd/system",
+    "run/systemd/system.attached",
+    "run/systemd/generator",
+    "usr/local/lib/systemd/system",
+    "usr/lib/systemd/system",
+    "lib/systemd/system",
+    "run/systemd/generator.late",
+];
+
+/// The file half of [`server_firewall_unit`]: no drop-in for the unit, and the unit file
+/// itself, read no-follow, `owner`'s, not writable by group or others, byte-identical to the
+/// server's rendered unit. Each check returns on its own line so a test can pin each one.
+#[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+fn server_firewall_unit_file(root: &Path, owner: u32) -> io::Result<bool> {
+    use std::io::Read as _;
+    let drop_in = format!("{HOST_FIREWALL_SERVICE}.d");
+    for folder in UNIT_SEARCH_PATH {
+        if existing(&root.join(folder).join(&drop_in))?.is_some() {
+            return Ok(false);
+        }
+    }
+    let path = root.join("etc/systemd/system").join(HOST_FIREWALL_SERVICE);
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(nix::libc::ELOOP) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Ok(false);
+    }
+    if metadata.uid() != owner {
+        return Ok(false);
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Ok(false);
+    }
+    let expected =
+        crate::host_firewall_unit::server_unit(super::RELEASE_CLI_IMAGE).unwrap_or_default();
+    let mut bytes = Vec::new();
+    file.take(expected.len() as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes == expected.as_bytes())
+}
+
+/// The server's host firewall unit, `up`'s scan and its firewall step (#1063).
+#[cfg(all(test, any(feature = "plugin-mesh", feature = "plugin-server")))]
+#[path = "up_firewall_unit_tests.rs"]
+mod firewall_unit_tests;
+
 /// For `up`'s tests: place a server's published CLI image at [`RELEASE_CLI_IMAGE`] under the
 /// scratch `root`, with `root` and every folder on the way not writable by group or others,
 /// as [`release_image_trusted`] requires.
@@ -1118,6 +1220,10 @@ pub(super) struct Install {
     /// Policy and unit publication is idempotent within one activation transaction.
     #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
     host_firewall_installed: bool,
+    /// The firewall step found the system server's own unit and kept it ([`server_firewall_unit`],
+    /// #1063): what the service manager runs for it is then proven against that unit.
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    server_firewall_kept: bool,
 }
 
 impl Install {
@@ -1166,6 +1272,8 @@ impl Install {
             host_firewall_policy: None,
             #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
             host_firewall_installed: false,
+            #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+            server_firewall_kept: false,
         };
         install.rollback()?;
         if unfinished {
@@ -1201,6 +1309,17 @@ impl Install {
             .map_err(|_| refused("The agent host firewall policy is invalid."))?;
         self.host_firewall_policy = Some(policy);
         Ok(self)
+    }
+
+    /// Which firewall unit the manager's answer must match before the restart: the server's own
+    /// unit when `up` kept it ([`server_firewall_unit`]), else `up`'s.
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    fn firewall_proof_unit(&self) -> effective_unit::Unit {
+        if self.server_firewall_kept {
+            effective_unit::Unit::ServerFirewall
+        } else {
+            effective_unit::Unit::Firewall
+        }
     }
 
     /// Save the agent policy and install the early boot unit, taking over only the known hand unit.
@@ -1269,6 +1388,12 @@ impl Install {
         let Some(existing_metadata) = existing(destination)? else {
             return self.new_file(destination, unit, 0o644);
         };
+        // The system server's own unit already loads the agent's policy: kept as it is and
+        // never journaled, so neither a rollback nor an uninstall touches it (#1063).
+        if server_firewall_unit(&self.root, self.owner)? {
+            self.server_firewall_kept = true;
+            return Ok(());
+        }
         if !existing_metadata.is_file()
             || existing_metadata.uid() != self.owner
             || existing_metadata.mode() & 0o022 != 0
@@ -1724,7 +1849,7 @@ impl Install {
             effective_unit::verify_io(&busctl, effective_unit::Unit::Agent { with_pre: true })?;
             #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
             if self.host_firewall_installed {
-                effective_unit::verify_io(&busctl, effective_unit::Unit::Firewall)?;
+                effective_unit::verify_io(&busctl, self.firewall_proof_unit())?;
             }
         }
         self.check_interruption()?;
@@ -1738,12 +1863,17 @@ impl Install {
         self.check_interruption()?;
         #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
         if self.host_firewall_installed {
-            self.start_step(
-                &["enable", HOST_FIREWALL_SERVICE],
-                None,
-                HOST_FIREWALL_SERVICE,
-            )?;
-            self.check_interruption()?;
+            // The server's own unit is already enabled through the network-pre link that
+            // `install_host_firewall` checked, and `enable` reloads the manager: it would come
+            // between the proof above and the restart below, so the kept unit skips it (#1063).
+            if !self.server_firewall_kept {
+                self.start_step(
+                    &["enable", HOST_FIREWALL_SERVICE],
+                    None,
+                    HOST_FIREWALL_SERVICE,
+                )?;
+                self.check_interruption()?;
+            }
             self.start_step(
                 &["restart", HOST_FIREWALL_SERVICE],
                 None,

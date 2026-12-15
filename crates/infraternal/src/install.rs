@@ -70,6 +70,12 @@ pub enum InstallError {
 #[path = "install_units.rs"]
 pub(crate) mod units;
 
+/// The system command on `PATH`: a copy in the release layout that `up` keeps (#1062, D532).
+/// It holds its folders with `up`'s no-follow walk, so it needs a build `up` is in.
+#[cfg(all(feature = "release", machine_up, target_os = "linux"))]
+#[path = "install_cli.rs"]
+pub(crate) mod cli;
+
 /// Install the unit and enable it, or print the exact operations in dry-run mode.
 pub fn install(args: &ServerArgs, options: &InstallArgs) -> Result<String, InstallError> {
     validate_name(&options.name)?;
@@ -296,11 +302,15 @@ enum FirewallPlan {
 fn plan_firewall(args: &ServerArgs, options: &InstallArgs) -> Result<FirewallPlan, InstallError> {
     #[cfg(target_os = "linux")]
     if options.system {
-        return Ok(if args.host_firewall_off {
-            FirewallPlan::ClearServerRole
-        } else {
-            FirewallPlan::Install(make_firewall_install(args)?)
-        });
+        // Either firewall step publishes the system command first (`cli::publish_before`), and
+        // root runs that copy, so anything that would stop or taint it refuses here, before
+        // the install changes anything (#1062, #1063).
+        #[cfg(all(feature = "release", machine_up))]
+        cli::preflight(&cli::Layout::system())?;
+        if args.host_firewall_off {
+            return Ok(FirewallPlan::ClearServerRole);
+        }
+        return Ok(FirewallPlan::Install(make_firewall_install(args)?));
     }
     let _ = (args, options);
     Ok(FirewallPlan::Untouched)
@@ -374,9 +384,37 @@ fn apply_planned_selinux(_plan: Option<&()>) -> Result<(), InstallError> {
     Ok(())
 }
 
+/// Whether carrying out `plan` must first publish the system command: both system firewall
+/// steps do, the one that saves the policy and the one that clears the server role, so a
+/// system install never goes on past its firewall step with a command it couldn't publish
+/// (#1062, #1063).
+#[cfg(all(feature = "release", machine_up, target_os = "linux"))]
+fn command_first(plan: &FirewallPlan) -> bool {
+    matches!(
+        plan,
+        FirewallPlan::Install(_) | FirewallPlan::ClearServerRole
+    )
+}
+
 /// Carry out a [`FirewallPlan`]; returns the removal report when the server role was cleared.
+///
+/// A system plan first publishes the system command ([`command_first`]); a refused or failed
+/// publish stops here, before the firewall and every unit.
 #[cfg_attr(not(target_os = "linux"), allow(clippy::unnecessary_wraps))]
 fn publish_planned_firewall(
+    plan: &FirewallPlan,
+    systemctl: &Path,
+) -> Result<Option<String>, InstallError> {
+    #[cfg(all(feature = "release", machine_up, target_os = "linux"))]
+    if command_first(plan) {
+        return cli::publish_system_before(|| carry_out_firewall(plan, systemctl));
+    }
+    carry_out_firewall(plan, systemctl)
+}
+
+/// The firewall half of [`publish_planned_firewall`], once the system command is in place.
+#[cfg_attr(not(target_os = "linux"), allow(clippy::unnecessary_wraps))]
+fn carry_out_firewall(
     plan: &FirewallPlan,
     systemctl: &Path,
 ) -> Result<Option<String>, InstallError> {
@@ -751,21 +789,30 @@ fn sshd_admin_path(
 }
 
 /// Render the boot unit that applies the saved infraternal host policy before networking.
+///
+/// The text comes from the one renderer `up` also uses to recognise this unit
+/// ([`crate::host_firewall_unit::server_unit`]). With the release layout the unit runs the
+/// system command's copy (`/usr/local/lib/infraternal/infraternal`), which `up` can prove and
+/// server updates keep current; it is never the binary init was started from, which may be an
+/// unpacked release `up` knows nothing about (#1063). A build without the release layout has no
+/// such copy and runs itself.
 #[cfg(target_os = "linux")]
 fn render_firewall_unit() -> Result<String, InstallError> {
-    let binary = env::current_exe().map_err(InstallError::Io)?;
-    let executable = quote_systemd(binary.as_os_str())?;
-    Ok(format!(
-        "{}\n[Unit]\nDescription=infraternal host input firewall\nDefaultDependencies=no\nAfter=local-fs.target\nBefore=network-pre.target\nWants=network-pre.target\n\n[Service]\nType=oneshot\nExecStart={executable} __host-firewall-apply\nRemainAfterExit=yes\n\n[Install]\nWantedBy=network-pre.target\n",
-        host_firewall::HOST_FIREWALL_UNIT_MARKER
-    ))
+    #[cfg(all(feature = "release", machine_up))]
+    let program = infraternal_plugin_release::cli_link::CliPaths::system().active();
+    #[cfg(not(all(feature = "release", machine_up)))]
+    let program = env::current_exe().map_err(InstallError::Io)?;
+    let program = program.to_str().ok_or(InstallError::Invalid)?;
+    crate::host_firewall_unit::server_unit(program).ok_or(InstallError::Invalid)
 }
 
-/// The program the unit runs and the PATH link points at: one path for both (J719 P2).
+/// The running binary: the program the server unit runs, and what a per-user install links
+/// on `PATH` (J719 P2).
 ///
-/// The link must name exactly what the service runs, so it can never be left
-/// pointing at a binary the service no longer uses. `server init` does not
-/// copy itself into an install folder, so that program is the running binary.
+/// The server unit runs it where it is. A Linux system install publishes a copy of it as the
+/// command on `PATH` and the host firewall's boot unit runs that copy (`cli`, #1062, #1063);
+/// every other install links its `PATH` command straight to this path, so the link can never
+/// be left pointing at a binary the service no longer uses.
 /// It is canonicalised so neither the unit nor the link records a symlink:
 /// on macOS the running path may be the PATH link itself, and a link to
 /// itself would loop. On Linux `current_exe` is already the resolved
@@ -777,11 +824,11 @@ pub(super) fn service_program() -> std::io::Result<PathBuf> {
 /// Check that the binary a root-run service will start is one only root can change (#146).
 ///
 /// `server init --system` (and root installing a per-user service for
-/// itself) writes units that root runs: the server, the boot-time firewall
-/// loader and the data-move hooks, and it links `/usr/local/bin/infraternal`.
-/// All of them name [`service_program`], the running binary itself, because
-/// `server init` does not copy it anywhere. So that file and every folder
-/// above it must be ones only root can change. Otherwise the account that
+/// itself) writes units that root runs: the server and the data-move hooks
+/// name [`service_program`], the running binary itself, and a Linux system
+/// install copies that same file as the command on `PATH`, which the boot-time
+/// firewall loader runs (`cli`). So that file and every folder above it must
+/// be ones only root can change. Otherwise the account that
 /// owns, for example, a release unpacked in its home folder could replace
 /// the file and run its own code as root at the next restart or boot (J1087).
 /// The rule is the shared [`crate::trusted_program::trusted_program`] check
@@ -871,9 +918,14 @@ fn link_target(
 }
 
 /// The dry-run line saying where the PATH link would go.
+///
+/// A Linux system install always publishes its copy (`cli::plan`), so that line comes before
+/// the combined host's shared link, which only other installs keep.
 fn link_plan(user: bool, data: &Path) -> Result<String, InstallError> {
     let (scope, environment, binary) = link_target(user)?;
     Ok(match super::install_paths::path_link(scope, &environment) {
+        #[cfg(all(feature = "release", machine_up, target_os = "linux"))]
+        Ok(Some(_)) if matches!(scope, super::install_paths::Scope::System) => cli::plan(&binary),
         Ok(Some(link)) if keep_combined_link(user, data, &link) => {
             format!("Would keep the shared command at {}\n", link.display())
         }
@@ -887,8 +939,19 @@ fn link_plan(user: bool, data: &Path) -> Result<String, InstallError> {
 }
 
 /// Publish the PATH link and describe the result in one sentence for the install output.
+///
+/// A system install on Linux already published the release layout's copy and its link before
+/// its firewall step (`cli::publish_before`, #1062), and stopped if it couldn't, so this only
+/// reports it. A combined host keeps its shared link; every other scope links straight to the
+/// running binary here.
 fn link_note(user: bool, data: &Path) -> String {
     let result = link_target(user).and_then(|(scope, environment, binary)| {
+        // A system server's command is the release layout's copy, the one `up` keeps; a
+        // link straight to this binary read as an install `up` didn't make (#1062).
+        #[cfg(all(feature = "release", machine_up, target_os = "linux"))]
+        if matches!(scope, super::install_paths::Scope::System) {
+            return Ok(cli::report(&binary));
+        }
         if let Ok(Some(link)) = super::install_paths::path_link(scope, &environment)
             && keep_combined_link(user, data, &link)
         {
@@ -1239,6 +1302,10 @@ fn install_hardened(
         return Ok(plan_text + &link_plan(false, &args.data)?);
     }
 
+    // Every check that can refuse runs before the first change: the firewall plan and the
+    // system command's preflight in it (#1062) come before the base folder, the accounts,
+    // ownership and release seeding below.
+    let firewall = plan_firewall(args, options)?;
     let base = open_base(Path::new(units::BASE))?;
     let (folder, found) = inspect_server_folder(&base)?;
     let known = nix::unistd::User::from_name(units::SERVER_ACCOUNT)
@@ -1268,7 +1335,6 @@ fn install_hardened(
         }
         units::FolderStep::Create | units::FolderStep::Adopt | units::FolderStep::Keep => {}
     }
-    let firewall = plan_firewall(args, options)?;
     // Executables live only in root's release folder now, so that folder is labeled, never
     // the server's data folder: labeling `<data>/updates` would create it as root, inside a
     // folder the server must own.
@@ -1364,7 +1430,8 @@ fn install_hardened(
     }
     start.push(units::SERVER_SERVICE);
     run_systemctl(&systemctl, &start)?;
-    // Last, so a failed install never leaves a link to a service that is not there.
+    // Both firewall steps already published the command's copy and its link, and the install
+    // stopped if they couldn't (#1062, #1063); this only reports them.
     eprintln!("{}", link_note(false, &args.data));
     let server_changed = writes
         .iter()

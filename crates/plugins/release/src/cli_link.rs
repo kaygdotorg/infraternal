@@ -312,9 +312,26 @@ where
     Ok(RestoreOutcome::NoPrevious)
 }
 
+/// Whether a link at `link` whose raw target is `target` points at an infraternal release,
+/// one [`check_link`] would re-point rather than refuse (`Current` or `Ours`).
+///
+/// For a caller that reads the link itself relative to a folder it holds open (`server init`
+/// on Linux, #1062): `link` is where the link really is, so a relative `target` is taken from
+/// its folder, and the same full-path rule as [`check_link`] decides.
+#[must_use]
+pub fn is_release_target(link: &Path, target: &Path, paths: &CliPaths) -> bool {
+    normalize_link_target(link, target.to_owned())
+        .is_some_and(|resolved| points_at_ours(&resolved, paths))
+}
+
 /// Resolve symlink `link` lexically to an absolute path, matching `install_paths::link_target`.
 fn resolve_link_target(link: &Path) -> Option<PathBuf> {
-    let target = std::fs::read_link(link).ok()?;
+    normalize_link_target(link, std::fs::read_link(link).ok()?)
+}
+
+/// The absolute path the raw `target` of a link at `link` names, with `.` and `..` resolved
+/// lexically: a relative target is taken from the link's own folder, as the kernel does.
+fn normalize_link_target(link: &Path, target: PathBuf) -> Option<PathBuf> {
     let joined = if target.is_absolute() {
         target
     } else {
