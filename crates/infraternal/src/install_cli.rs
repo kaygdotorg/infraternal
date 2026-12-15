@@ -120,10 +120,9 @@ impl Conflict {
         let active = active_path();
         let why = match self {
             Self::Folder(path) => format!(
-                "{} is a link, or an account other than root can change it, and server init \
-                 would put the `infraternal` command that root runs at {} below it",
-                path.display(),
-                active.display()
+                "{} is a link, or an account other than root can change it, and the `infraternal` \
+                 command that root runs would be published below it",
+                path.display()
             ),
             Self::Image(why) | Self::Link(why) => why.clone(),
             Self::Failed(why) | Self::Unrestored(why) => format!(
@@ -805,7 +804,8 @@ pub(crate) fn report(binary: &Path) -> String {
 pub(crate) fn plan(binary: &Path) -> String {
     format!(
         "Would link {SYSTEM_PATH_LINK} to {}, a copy of {}, stopping before any change if a \
-         folder on the way, the copy or the link is not root's alone\n",
+         folder on the way or the copy is not root's alone, or the link there is not one of \
+         ours\n",
         active_path().display(),
         binary.display()
     )

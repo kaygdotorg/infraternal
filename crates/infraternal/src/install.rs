@@ -963,14 +963,31 @@ fn link_note(user: bool, data: &Path) -> String {
     });
     let note = result
         .unwrap_or_else(|error| format!("Could not set up the `infraternal` command: {error}"));
+    // A system server's link names the published copy, never this binary (#1062).
+    let link_uses_copy = cfg!(all(feature = "release", machine_up, target_os = "linux")) && !user;
     match service_program() {
-        Ok(binary) if in_temporary_folder(&binary) => format!(
-            "{note} Note: the service and the link use {}, which is in the temporary folder; \
-             move the binary somewhere permanent and run init again from there.",
-            binary.display()
-        ),
-        _ => note,
+        Ok(binary) => temporary_note(note, &binary, link_uses_copy),
+        Err(_) => note,
     }
+}
+
+/// `note`, with a warning when `binary`, which the service runs, is in the temporary folder,
+/// where it may vanish. The link is named too unless it uses the published copy instead
+/// (`link_uses_copy`), which is not in the temporary folder.
+fn temporary_note(note: String, binary: &Path, link_uses_copy: bool) -> String {
+    if !in_temporary_folder(binary) {
+        return note;
+    }
+    let users = if link_uses_copy {
+        "the service uses"
+    } else {
+        "the service and the link use"
+    };
+    format!(
+        "{note} Note: {users} {}, which is in the temporary folder; move the binary somewhere \
+         permanent and run init again from there.",
+        binary.display()
+    )
 }
 
 /// Keep the existing command link on combined hosts where the infraternal agent uses it.
@@ -2068,6 +2085,31 @@ mod tests {
         assert!(
             ends_with_link_plan(&output),
             "a system firewall plan ends with the PATH link (D395, J755): {output}"
+        );
+    }
+
+    /// The temporary-folder warning names the link only when the link uses this binary: a
+    /// system server's link names the published copy, so only the service is named (#1062).
+    #[test]
+    fn the_temporary_folder_note_names_the_link_only_when_it_uses_the_binary() {
+        let binary = fs::canonicalize(env::temp_dir())
+            .unwrap()
+            .join("unpacked/infraternal");
+        let system = temporary_note("Linked.".to_owned(), &binary, true);
+        assert!(system.contains("Note: the service uses "), "{system}");
+        assert!(!system.contains("link use"), "{system}");
+        let user = temporary_note("Linked.".to_owned(), &binary, false);
+        assert!(
+            user.contains("Note: the service and the link use "),
+            "{user}"
+        );
+        assert_eq!(
+            temporary_note(
+                "Linked.".to_owned(),
+                Path::new("/opt/infraternal/infraternal"),
+                true
+            ),
+            "Linked."
         );
     }
 

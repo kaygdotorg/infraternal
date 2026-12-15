@@ -739,8 +739,8 @@ fn the_dry_run_names_the_copy_and_its_link() {
     assert_eq!(
         line,
         "Would link /usr/local/bin/infraternal to /usr/local/lib/infraternal/infraternal, a copy \
-         of /opt/infraternal/infraternal, stopping before any change if a folder on the way, the \
-         copy or the link is not root's alone\n"
+         of /opt/infraternal/infraternal, stopping before any change if a folder on the way or \
+         the copy is not root's alone, or the link there is not one of ours\n"
     );
 }
 
