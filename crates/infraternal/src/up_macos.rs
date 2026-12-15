@@ -705,7 +705,12 @@ impl Install {
             let result = if metadata.is_dir() && entry.recursive {
                 fs::remove_dir_all(&entry.path)
             } else if metadata.is_dir() {
-                fs::remove_dir(&entry.path)
+                // A created folder may hold a foreign file rollback left in place; a non-empty
+                // folder is expected and must not be emptied by deleting the foreign file.
+                match fs::remove_dir(&entry.path) {
+                    Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+                    result => result,
+                }
             } else {
                 fs::remove_file(&entry.path)
             };

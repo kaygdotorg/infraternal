@@ -1956,7 +1956,12 @@ impl Install {
                     {
                         fs::remove_dir_all(&path)
                     } else {
-                        fs::remove_dir(&path)
+                        // A created folder may hold a foreign file rollback left in place; keep
+                        // the non-empty folder rather than deleting the foreign file.
+                        match fs::remove_dir(&path) {
+                            Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => Ok(()),
+                            result => result,
+                        }
                     }
                 }
                 Ok(_) => fs::remove_file(&path),

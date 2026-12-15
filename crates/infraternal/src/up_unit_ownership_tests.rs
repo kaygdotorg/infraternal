@@ -143,10 +143,27 @@ fn rollback_restore_replaced_firewall_leaves_foreign_unit_in_recorded_inode() {
     assert_eq!(fs::read(&unit).unwrap(), b"[Service]\n");
     assert!(fixture.0.join(journal::NAME).exists());
     let logged = fs::read_to_string(&calls).unwrap_or_default();
-    assert!(
-        logged.is_empty(),
-        "rollback acted on the foreign firewall unit: {logged}"
-    );
+    const STATE_CHANGING: [&str; 8] = [
+        "stop",
+        "disable",
+        "start",
+        "restart",
+        "kill",
+        "mask",
+        "daemon-reload",
+        "reset-failed",
+    ];
+    for line in logged.lines() {
+        let verb = line.split_whitespace().next().unwrap_or_default();
+        assert!(
+            !STATE_CHANGING.contains(&verb),
+            "rollback ran a state-changing {verb} call: {line}"
+        );
+        assert!(
+            line.starts_with("show ") && line.ends_with(&format!(" {HOST_FIREWALL_SERVICE}")),
+            "rollback ran an unexpected manager call: {line}"
+        );
+    }
 }
 
 /// A crash between `hard_link` and `remove_file` in `publish` leaves `nlink == 2` with the

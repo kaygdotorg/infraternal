@@ -2122,7 +2122,12 @@ impl Install {
             let result = if created.enrollment {
                 fs::remove_dir_all(&created.path)
             } else if metadata.is_dir() {
-                fs::remove_dir(&created.path)
+                // A created folder may still hold a foreign file rollback left in place. Keep
+                // the non-empty folder; never delete the foreign file to make it empty.
+                match fs::remove_dir(&created.path) {
+                    Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+                    result => result,
+                }
             } else {
                 fs::remove_file(&created.path)
             };
