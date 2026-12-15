@@ -678,6 +678,13 @@ then run the installer again"
     # holding the marker as a plain root file); anything else with a similar name is left.
     for c_stale in "$stage_prefix"*; do
       [ "$c_stale" != "$staging" ] || continue
+      # Only this folder's own names: the prefix and the six letters or digits mktemp put
+      # in place of XXXXXX. A folder named like this one plus more (the staging of an
+      # install into $dir.stage.something, under its own lock) is not ours to touch.
+      case "${c_stale#"$stage_prefix"}" in
+        [A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]) ;;
+        *) continue ;;
+      esac
       is_stage "$c_stale" || continue
       rm -rf -- "$c_stale"
     done

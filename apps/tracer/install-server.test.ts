@@ -618,6 +618,22 @@ test("only staging this installer made is cleared; other folders with a similar 
       expect(failed.stderr).toContain("The program's checksum does not match the signed list");
       expect((await readdir(opt)).sort()).toEqual(survivors);
       expect(await readFile(join(target, "VERSION"), "utf8")).toBe("1.4.1\n");
+
+      // Another install folder whose name starts with this one's: opt/infraternal.stage.bar has its own lock and its
+      // own staging, .infraternal.stage.bar.stage.XXXXXX, marked as the installer's. An install into opt/infraternal
+      // must not take that for its own leftover, even while the other install holds its lock.
+      release.files = await release.make("1.4.3", "stable");
+      const otherLock = join(opt, "infraternal.stage.bar.lock");
+      await mkdir(otherLock, { mode: 0o700 });
+      const otherStage = join(opt, ".infraternal.stage.bar.stage.Ab12Cd");
+      await mkdir(join(otherStage, "release"), { recursive: true, mode: 0o700 });
+      await chmod(otherStage, 0o700);
+      await writeFile(join(otherStage, "infraternal-install-stage"), "", { mode: 0o600 });
+      await writeFile(join(otherStage, "release", "VERSION"), "9.9.9\n");
+      expect((await run(script, ["--dir", target], release.origin)).code).toBe(0);
+      expect(await readFile(join(otherStage, "release", "VERSION"), "utf8")).toBe("9.9.9\n");
+      expect((await lstat(otherLock)).isDirectory()).toBe(true);
+      expect(await readFile(join(target, "VERSION"), "utf8")).toBe("1.4.3\n");
     } finally {
       release.stop();
     }
