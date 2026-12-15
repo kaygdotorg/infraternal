@@ -850,10 +850,7 @@ async fn build_router_core(
     let observed_server_ip = remote
         .as_ref()
         .and_then(|remote| remote.enrollment.endpoint.endpoint)
-        .map_or(
-            std::net::Ipv4Addr::UNSPECIFIED.into(),
-            std::net::SocketAddr::ip,
-        );
+        .map_or(std::net::Ipv4Addr::UNSPECIFIED.into(), |addr| addr.ip());
     #[cfg(not(feature = "remote"))]
     let observed_server_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
     #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
