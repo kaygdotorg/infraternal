@@ -538,7 +538,7 @@ fn a_child_up_result_is_read_by_its_codes() {
 #[test]
 fn a_contradictory_up_result_is_an_unknown_end() {
     let contradictory = super::CONTRADICTORY_END.to_owned();
-    let both: [(bool, &[u8]); 5] = [
+    let both: [(bool, &[u8]); 7] = [
         (true, br#"{"ok":true,"data":{"link":"start_over"}}"#),
         (false, br#"{"ok":true,"data":{"link":"expired"}}"#),
         (
@@ -548,6 +548,14 @@ fn a_contradictory_up_result_is_an_unknown_end() {
         (
             true,
             br#"{"ok":true,"data":{"device_connections":"not_ready"}}"#,
+        ),
+        (
+            true,
+            br#"{"ok":true,"data":{"device_connections":"something_else"}}"#,
+        ),
+        (
+            false,
+            br#"{"ok":true,"data":{"device_connections":"something_else"}}"#,
         ),
         (
             false,
@@ -724,6 +732,34 @@ fn a_server_not_ready_asks_for_the_browser_step_and_waits_for_enter() {
     );
     assert_eq!(state, State::Joined);
     assert!(runs.is_empty(), "two Enters, two up runs");
+    assert_eq!(
+        person.shown,
+        [
+            "When setup asks for this computer, press Enter here.",
+            "Your server isn't ready to add devices yet. In the browser, finish \"Set up device connections\", then press Enter here.",
+        ]
+    );
+}
+
+/// Closing the terminal after the not-ready prompt leaves the device pending without
+/// running `up` a second time (#1073).
+#[test]
+fn eof_after_server_not_ready_returns_pending() {
+    let mut person = Script {
+        enters: 1,
+        shown: Vec::new(),
+    };
+    let mut runs = 0;
+    let state = drive(
+        &mut person,
+        || {
+            runs += 1;
+            Ok(Ended::ServerNotReady)
+        },
+        || Ok((Facts::default(), None)),
+    );
+    assert_eq!(state, State::Pending);
+    assert_eq!(runs, 1);
     assert_eq!(
         person.shown,
         [

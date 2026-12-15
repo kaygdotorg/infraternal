@@ -598,20 +598,19 @@ pub(crate) fn read_end(success: bool, stdout: &[u8]) -> Ended {
     let link = result
         .as_ref()
         .and_then(|value| value["data"]["link"].as_str());
-    let not_ready = result
+    let device_connections = result
         .as_ref()
-        .and_then(|value| value["data"]["device_connections"].as_str())
-        == Some("not_ready");
-    if link.is_some() && not_ready {
+        .and_then(|value| value["data"]["device_connections"].as_str());
+    if link.is_some() && device_connections.is_some() {
         return Ended::Other(CONTRADICTORY_END.to_owned());
     }
-    if (link.is_some() || not_ready) && (success || ok == Some(true)) {
+    if (link.is_some() || device_connections.is_some()) && (success || ok == Some(true)) {
         return Ended::Other(CONTRADICTORY_END.to_owned());
     }
     if success && ok == Some(true) {
         return Ended::Joined;
     }
-    if not_ready {
+    if device_connections == Some("not_ready") {
         return Ended::ServerNotReady;
     }
     let ends = [
