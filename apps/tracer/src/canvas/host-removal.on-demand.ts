@@ -8,7 +8,7 @@
  */
 import { ICON_INFO } from "../../../../packages/ui/src/icons";
 import { mountConfirmTip } from "../../../../packages/ui/src/tooltip";
-import { ActionApprovalCancelled, finishActionApproval, readHostApprovalReceipt, recoveryAuth as auth, refuseActionApproval, reviewActionApproval, startActionApproval, type AuthStart } from "../auth";
+import { ActionApprovalCancelled, finishActionApproval, readHostApprovalReceipt, recoveryAuth as auth, refuseActionApproval, reviewActionApproval, SERVER_AGENT_REMOVAL, startActionApproval, type AuthStart } from "../auth";
 import { confirmHostForget, confirmHostRemoval, REMOVE_DEVICE_LABEL } from "./host-removal-confirm";
 import type { CoreScreen } from "../core-screen";
 import type { RemovalOutcome } from "./context";
@@ -20,8 +20,6 @@ interface RemovalStart { review: string; action: { host_id: string; host: string
  * could not uninstall itself. Device-approved `up_install` responses carry their own next steps.
  */
 interface Result { state: string; host_id: string; host_cleanup: string; message: string; manual?: string | null; up_install?: boolean }
-/** The server's plain reason when someone tries to remove the infraternal agent on your server (#901). */
-export const SERVER_AGENT_REMOVAL = "This is the infraternal agent on your server, so it can't be removed.";
 /** Retain the response status so only an expired admin window triggers a passkey request. */
 class RemovalError extends Error {
   /** A safe user-facing reason and the protocol status, never the response body. */

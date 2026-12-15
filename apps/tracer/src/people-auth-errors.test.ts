@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Exercise the typed People responses before they reach a card or join page. */
 import { expect, test } from "bun:test";
-import { changePeople, previewInvite } from "./auth";
+import { changePeople, post, previewInvite, SERVER_AGENT_REMOVAL } from "./auth";
 
 test("People refusals distinguish the server code even on the same HTTP status", async () => {
   const fetchBefore = globalThis.fetch;
@@ -34,6 +34,23 @@ test("a reserved name reaches the People window with its own message", async () 
       { kind: "people.invite", username: "root", role: "member" }).then(() => "accepted", (error: Error) => error.message);
     expect(asked).toEqual(["/auth/login-start"]);
     expect(message).toContain("reserved");
+  } finally {
+    globalThis.fetch = fetchBefore;
+  }
+});
+
+test("an open removal approval for the infraternal agent on your server answers its tap with the plain reason (#901)", async () => {
+  const fetchBefore = globalThis.fetch;
+  const failure = async (body: object, status: number) => {
+    globalThis.fetch = Object.assign(() => Promise.resolve(Response.json(body, { status })), { preconnect: fetchBefore.preconnect });
+    return await post("action-approve-finish", { token: "t", ceremony: "c", proof: {} }).then(() => undefined, (error: unknown) => error);
+  };
+  try {
+    expect(await failure({ error: SERVER_AGENT_REMOVAL, code: "server_agent" }, 409))
+      .toMatchObject({ status: 409, code: "server_agent", message: SERVER_AGENT_REMOVAL });
+    // Any other 409 keeps the generic answer: the sentence is only for the server's own code.
+    expect(await failure({ error: "conflict" }, 409))
+      .toMatchObject({ status: 409, message: "Couldn't complete sign-in. Check your passkey or reload the page." });
   } finally {
     globalThis.fetch = fetchBefore;
   }

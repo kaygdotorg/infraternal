@@ -94,7 +94,7 @@ const PEOPLE_ERROR_MESSAGES = {
 /** Carries safe guidance, HTTP status, and a deadline or People code when available. */
 export class AuthError extends Error {
   /** Capture the safe error details supplied by the auth adapter. */
-  constructor(message: string, readonly status?: number, readonly retryAt?: number, readonly code?: keyof typeof PEOPLE_ERROR_MESSAGES) {
+  constructor(message: string, readonly status?: number, readonly retryAt?: number, readonly code?: keyof typeof PEOPLE_ERROR_MESSAGES | "server_agent") {
     super(message);
     this.name = "AuthError";
   }
@@ -1874,6 +1874,13 @@ const NO_REDIRECT_ACTIONS: ReadonlySet<string> = new Set([
   "device-inspect", "device-approve-start", "device-approve-finish", "link-propose", "link-status", "roster", "wraps",
 ]);
 
+/**
+ * The server's plain reason when someone tries to remove or forget the infraternal agent on your server (#901). A
+ * removal approval that was already open when the device was marked answers its passkey tap with this, not a sign-in
+ * error; the device list's removal steps say the same sentence.
+ */
+export const SERVER_AGENT_REMOVAL = "This is the infraternal agent on your server, so it can't be removed.";
+
 /** Sends a same-origin JSON POST to `/auth/<action>`, reusing an early startup fetch when available. */
 export async function post<Result = unknown>(action: string, body: unknown, headers: Readonly<Record<string, string>> = {}, signal?: AbortSignal): Promise<Result> {
   let response: Response;
@@ -1898,6 +1905,10 @@ export async function post<Result = unknown>(action: string, body: unknown, head
         const code = answer.code as keyof typeof PEOPLE_ERROR_MESSAGES;
         throw new AuthError(PEOPLE_ERROR_MESSAGES[code], response.status, undefined, code);
       }
+    }
+    if (action === "action-approve-finish" && response.status === 409) {
+      const answer = await response.json().catch(() => undefined) as { code?: unknown } | undefined;
+      if (answer?.code === "server_agent") throw new AuthError(SERVER_AGENT_REMOVAL, 409, undefined, "server_agent");
     }
     const message = response.status >= 500 ? "Server error while completing sign-in. Wait a moment and try again."
       : response.status === 429 ? "Too many attempts. Wait a minute and try again."
