@@ -2373,6 +2373,24 @@ mod tests {
             destination.borrow_and_update().is_none(),
             "a withdrawn mesh address withdraws the destination"
         );
+
+        // The other order's first half: a proposed address before any announcement is no
+        // destination either, never the address at port 0.
+        let mut plugins = PluginRegistry::default();
+        plugins
+            .register(Box::new(ProposedPath {
+                destination: Some("10.254.0.1".parse().unwrap()),
+                link: ServerLink::default(),
+            }))
+            .unwrap();
+        let unannounced = Registry::new(plugins);
+        let mut destination = unannounced.destination.0.watch.subscribe();
+        unannounced.initialize_paths().await.unwrap();
+        assert_eq!(
+            *destination.borrow_and_update(),
+            None,
+            "an address alone is no destination"
+        );
     }
     /// Only a well-formed announcement of a real port is kept (#1086).
     #[cfg(feature = "remote")]
