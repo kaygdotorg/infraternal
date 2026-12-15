@@ -117,10 +117,16 @@ fn no_label(file: &File) -> io::Result<()> {
     file.metadata().map(drop)
 }
 
-/// Scratch steps: no label, and `sync` after each step.
+/// Scratch copies count as labelled: scratch roots have no `SELinux` policy.
+fn labelled(_: &File) -> io::Result<bool> {
+    Ok(true)
+}
+
+/// Scratch steps: no label, every copy already labelled, and `sync` after each step.
 fn steps(sync: &dyn Fn(&Folder, Point) -> io::Result<()>) -> Steps<'_> {
     Steps {
         label: &no_label,
+        labelled: &labelled,
         sync,
     }
 }
@@ -206,6 +212,139 @@ fn an_identical_image_is_kept_and_no_previous_is_made() {
         "the exact root link is left alone"
     );
     assert!(!machine.previous().exists());
+}
+
+/// A copy with the same bytes that already is `0755` and labelled is never written to: no
+/// mode change and no label, so nothing about it would need undoing.
+#[test]
+fn a_conforming_identical_copy_is_never_relabelled() {
+    let machine = Machine::new(b"release one");
+    machine.publish().unwrap();
+    let image = fs::metadata(machine.active()).unwrap();
+    let labels = std::cell::Cell::new(0);
+    let label = |file: &File| {
+        labels.set(labels.get() + 1);
+        no_label(file)
+    };
+    let steps = Steps {
+        label: &label,
+        labelled: &labelled,
+        sync: &sync_folder,
+    };
+
+    assert_eq!(
+        publish(&machine.binary, &machine.layout(), &steps).unwrap(),
+        PublishOutcome::Unchanged
+    );
+    assert_eq!(labels.get(), 0, "the copy was relabelled");
+    let after = fs::metadata(machine.active()).unwrap();
+    assert_eq!(after.ino(), image.ino());
+    assert_eq!(
+        after.ctime_nsec(),
+        image.ctime_nsec(),
+        "the copy's inode was changed"
+    );
+    assert_eq!(after.ctime(), image.ctime(), "the copy's inode was changed");
+}
+
+/// A copy with the same bytes but the wrong mode or label is fixed through a fresh copy, not
+/// in place: it ends `0755` on a new inode, `.previous` stays as it was, and nothing
+/// temporary is left.
+#[test]
+fn an_identical_copy_with_the_wrong_mode_is_replaced_not_changed() {
+    let machine = Machine::new(b"release one");
+    machine.publish().unwrap();
+    machine.rewrite_binary(b"release two");
+    machine.publish().unwrap();
+    fs::set_permissions(machine.active(), fs::Permissions::from_mode(0o700)).unwrap();
+    let image = fs::metadata(machine.active()).unwrap();
+    let unlabelled = |_: &File| -> io::Result<bool> { Ok(false) };
+    let steps = Steps {
+        label: &no_label,
+        labelled: &unlabelled,
+        sync: &sync_folder,
+    };
+
+    assert_eq!(
+        publish(&machine.binary, &machine.layout(), &steps).unwrap(),
+        PublishOutcome::Unchanged
+    );
+    let after = fs::metadata(machine.active()).unwrap();
+    assert_ne!(after.ino(), image.ino(), "the copy was changed in place");
+    assert_eq!(after.mode() & 0o7777, 0o755);
+    assert_eq!(fs::read(machine.active()).unwrap(), b"release two");
+    assert_eq!(fs::read(machine.previous()).unwrap(), b"release one");
+    assert_eq!(
+        machine.lib_names(),
+        BTreeSet::from(["infraternal".to_owned(), "infraternal.previous".to_owned()])
+    );
+}
+
+/// A copy with the same bytes and the right mode but without the executable label is
+/// replaced by a fresh labelled copy, never relabelled in place.
+#[test]
+fn an_identical_copy_without_the_label_is_replaced_not_relabelled() {
+    let machine = Machine::new(b"release one");
+    machine.publish().unwrap();
+    let image = fs::metadata(machine.active()).unwrap();
+    let unlabelled = |_: &File| -> io::Result<bool> { Ok(false) };
+    let steps = Steps {
+        label: &no_label,
+        labelled: &unlabelled,
+        sync: &sync_folder,
+    };
+
+    assert_eq!(
+        publish(&machine.binary, &machine.layout(), &steps).unwrap(),
+        PublishOutcome::Unchanged
+    );
+    assert_ne!(
+        fs::metadata(machine.active()).unwrap().ino(),
+        image.ino(),
+        "the copy was relabelled in place"
+    );
+    assert_eq!(
+        machine.lib_names(),
+        BTreeSet::from(["infraternal".to_owned()])
+    );
+}
+
+/// When the link step fails after an identical copy with the wrong mode was replaced, the
+/// very same old inode comes back, mode untouched, with its `.previous` and the old link.
+#[test]
+fn a_late_failure_leaves_an_identical_copy_exactly_as_it_was() {
+    let machine = Machine::new(b"release one");
+    machine.publish().unwrap();
+    machine.rewrite_binary(b"release two");
+    machine.publish().unwrap();
+    fs::set_permissions(machine.active(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_file(machine.link()).unwrap();
+    machine.link_to("/opt/infraternal/infraternal");
+    let image = fs::metadata(machine.active()).unwrap();
+
+    let text = refusal(publish(
+        &machine.binary,
+        &machine.layout(),
+        &steps(&failing_link_sync),
+    ));
+
+    assert!(text.contains("left the command as it was"), "{text}");
+    let after = fs::metadata(machine.active()).unwrap();
+    assert_eq!(after.ino(), image.ino(), "the old copy is not back");
+    assert_eq!(
+        after.mode() & 0o7777,
+        0o700,
+        "the old copy's mode was changed"
+    );
+    assert_eq!(fs::read(machine.previous()).unwrap(), b"release one");
+    assert_eq!(
+        fs::read_link(machine.link()).unwrap(),
+        Path::new("/opt/infraternal/infraternal")
+    );
+    assert_eq!(
+        machine.lib_names(),
+        BTreeSet::from(["infraternal".to_owned(), "infraternal.previous".to_owned()])
+    );
 }
 
 /// Init from a different binary replaces the copy and keeps the one it replaced as

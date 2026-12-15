@@ -237,6 +237,8 @@ fn check(layout: &Layout<'_>) -> Result<(), Conflict> {
 pub(crate) struct Steps<'a> {
     /// Gives a staged copy the executable label.
     pub(crate) label: &'a dyn Fn(&File) -> io::Result<()>,
+    /// Whether a copy already carries that label; nothing is written.
+    pub(crate) labelled: &'a dyn Fn(&File) -> io::Result<bool>,
     /// Makes one step in a folder durable; called once after each rename, at `Point`.
     pub(crate) sync: &'a dyn Fn(&Folder, Point) -> io::Result<()>,
 }
@@ -246,6 +248,7 @@ impl Steps<'static> {
     pub(crate) fn system() -> Self {
         Self {
             label: &infraternal_agent::exec_label::executable_label,
+            labelled: &infraternal_agent::exec_label::has_executable_label,
             sync: &sync_folder,
         }
     }
@@ -323,19 +326,28 @@ fn publish_steps(
     let wanted = infraternal_plugin_release::apply::digest(&source)
         .map_err(|error| failed("read the running binary", &error))?;
     let mut link_swap = LinkSwap::new(&bin, link);
+    let mut old = if existing.is_some() {
+        Old::Previous
+    } else {
+        Old::Missing
+    };
     if let Some(stat) = existing {
         let current = open_image(&lib, stat).map_err(|error| failed("open the copy", &error))?;
         if infraternal_plugin_release::apply::digest(&current).ok() == Some(wanted) {
-            // The same bytes: keep the copy and its `.previous`, only make sure others can run
-            // it (it is root's and nobody else can write it, so this widens nothing).
-            fchmod(&current, Mode::from_bits_truncate(0o755))
-                .map_err(|error| failed("set the copy's mode", &error))?;
-            (steps.label)(&current).map_err(|error| failed("label the copy", &error))?;
-            if let Err(error) = link_swap.place(steps) {
-                return Err(undone("link the command", &error, &link_swap.undo()));
+            // The same bytes. A copy that already is `0755` and labelled stays exactly as it is,
+            // `.previous` too. Any other copy is never changed in place, where a failure later
+            // could not undo it: a fresh copy replaces it through the same reversible swap,
+            // and the old one only stands aside until the publish is done.
+            let labelled = (steps.labelled)(&current)
+                .map_err(|error| failed("read the copy's label", &error))?;
+            if stat.st_mode & 0o7777 == 0o755 && labelled {
+                if let Err(error) = link_swap.place(steps) {
+                    return Err(undone("link the command", &error, &link_swap.undo()));
+                }
+                link_swap.finish();
+                return Ok(PublishOutcome::Unchanged);
             }
-            link_swap.finish();
-            return Ok(PublishOutcome::Unchanged);
+            old = Old::Aside;
         }
     }
 
@@ -344,7 +356,7 @@ fn publish_steps(
         staged.discard();
         failed("copy the running binary", &error)
     })?;
-    let mut swap = Swap::new(&lib, existing.is_some());
+    let mut swap = Swap::new(&lib, old);
     let replaced = swap
         .replace(&staged.name, steps)
         .and_then(|()| link_swap.place(steps));
@@ -352,8 +364,11 @@ fn publish_steps(
         Ok(()) => {
             swap.finish();
             link_swap.finish();
-            Ok(PublishOutcome::Updated {
-                previous_saved: existing.is_some(),
+            Ok(match old {
+                Old::Aside => PublishOutcome::Unchanged,
+                Old::Missing | Old::Previous => PublishOutcome::Updated {
+                    previous_saved: old == Old::Previous,
+                },
             })
         }
         Err(error) => {
@@ -463,13 +478,27 @@ fn stage(
     output.sync_all()
 }
 
+/// Where the copy already in place goes while a new one replaces it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Old {
+    /// There is no copy yet.
+    Missing,
+    /// It becomes `infraternal.previous`, the copy a rollback goes back to.
+    Previous,
+    /// It has the same bytes as the new one, so it only stands aside under a temporary name
+    /// until the publish is done, and `.previous` stays as it is.
+    Aside,
+}
+
 /// The copy's folder while the new copy replaces the old one: what moved, so a later failure
 /// can put it back.
 struct Swap<'a> {
     /// The copy's folder, held open.
     lib: &'a Folder,
-    /// Whether there was a copy to keep as `infraternal.previous`.
-    had_image: bool,
+    /// Where the copy already in place goes.
+    old: Old,
+    /// The old copy's temporary name while it stands aside ([`Old::Aside`]).
+    aside: Option<String>,
     /// The earlier `infraternal.previous`, kept under this name until the publish is done.
     kept_previous: Option<String>,
     /// Whether the old copy now sits at `infraternal.previous`.
@@ -480,22 +509,30 @@ struct Swap<'a> {
 
 impl<'a> Swap<'a> {
     /// Nothing moved yet.
-    fn new(lib: &'a Folder, had_image: bool) -> Self {
+    fn new(lib: &'a Folder, old: Old) -> Self {
         Self {
             lib,
-            had_image,
+            old,
+            aside: None,
             kept_previous: None,
             previous_moved: false,
             replaced: false,
         }
     }
 
-    /// Keep the earlier `.previous` aside, link the old copy as `.previous`, then rename the
-    /// staged file `staged` over the copy, syncing the folder after each step. Each step is
-    /// recorded as it succeeds.
+    /// Keep the earlier `.previous` aside, link the old copy as `.previous` (or, for
+    /// [`Old::Aside`], only under a temporary second name), then rename the staged file
+    /// `staged` over the copy, syncing the folder after each step. Each step is recorded as it
+    /// succeeds.
     fn replace(&mut self, staged: &str, steps: &Steps<'_>) -> io::Result<()> {
         let fd = &self.lib.fd;
-        if self.had_image {
+        if self.old == Old::Aside {
+            let aside = temporary("old");
+            linkat(fd, ACTIVE_NAME, fd, aside.as_str(), AtFlags::empty())?;
+            self.aside = Some(aside);
+            (steps.sync)(self.lib, Point::Previous)?;
+        }
+        if self.old == Old::Previous {
             if pinned::stat_at(self.lib, PREVIOUS_NAME)?.is_some() {
                 let kept = temporary("kept");
                 linkat(fd, PREVIOUS_NAME, fd, kept.as_str(), AtFlags::empty())?;
@@ -524,7 +561,18 @@ impl<'a> Swap<'a> {
         let fd = &self.lib.fd;
         let mut left = Vec::new();
         let mut copy_back = true;
-        if self.replaced && !self.had_image {
+        if let Some(aside) = &self.aside {
+            // The old copy stood aside under a second name; it goes back over the new one,
+            // or its second name goes if the new one never got there.
+            let restored = if self.replaced {
+                renameat(fd, aside.as_str(), fd, ACTIVE_NAME)
+            } else {
+                unlinkat(fd, aside.as_str(), UnlinkatFlags::NoRemoveDir)
+            };
+            if let Err(error) = restored {
+                note(&mut left, "putting the old copy back", error);
+            }
+        } else if self.replaced && self.old == Old::Missing {
             if let Err(error) = unlinkat(fd, ACTIVE_NAME, UnlinkatFlags::NoRemoveDir) {
                 note(&mut left, "removing the new copy", error);
             }
@@ -568,8 +616,13 @@ impl<'a> Swap<'a> {
         left
     }
 
-    /// The publish is done: drop the earlier `.previous`, which the old copy replaced.
+    /// The publish is done: drop the earlier `.previous`, which the old copy replaced, or the
+    /// old copy's second name when it only stood aside.
     fn finish(&self) {
+        if let Some(aside) = &self.aside {
+            let _ = unlinkat(&self.lib.fd, aside.as_str(), UnlinkatFlags::NoRemoveDir);
+            let _ = fsync(&self.lib.fd);
+        }
         if let Some(kept) = &self.kept_previous {
             let _ = unlinkat(&self.lib.fd, kept.as_str(), UnlinkatFlags::NoRemoveDir);
             let _ = fsync(&self.lib.fd);
