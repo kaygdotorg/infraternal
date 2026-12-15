@@ -675,20 +675,35 @@ listens on another port"
   # shellcheck disable=SC2329 # run by the EXIT trap below
   cleanup() {
     progress_stop
-    # Stopped between the two renames of the switch: put the old release back.
-    if [ "$switching" = 1 ] && [ ! -e "$dir" ] && [ ! -L "$dir" ] && [ -d "$staging/old" ]; then
-      mv -- "$staging/old" "$dir" || :
+    c_unresolved=0
+    # Stopped between the two renames of the switch: put the old release back. If that move
+    # fails, or the target is no longer free for it, the switch is unresolved: keep the marked
+    # staging with old/ inside so the next run can restore it instead of deleting the only copy.
+    if [ "$switching" = 1 ]; then
+      if [ -e "$staging/old" ] || [ -L "$staging/old" ]; then
+        if [ ! -e "$dir" ] && [ ! -L "$dir" ] && mv -- "$staging/old" "$dir"; then
+          switching=0
+        else
+          c_unresolved=1
+        fi
+      elif [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+        c_unresolved=1
+      fi
     fi
-    if [ "$root_install" = 1 ]; then
+    if [ "$c_unresolved" = 1 ]; then
+      say_next 2 "Could not put the old release back in $dir; it is kept in $staging/old"
+      say_next 2 "Run the installer again to restore it, or remove $staging (sudo rm -r $staging)"
+    elif [ "$root_install" = 1 ]; then
       [ -z "$staging" ] || remove_stage "$staging" ||
         say_next 2 "Could not remove $staging; the next install removes it"
     else
       [ -z "$staging" ] || remove_private_dir "$staging" || say_next 2 "Could not remove $staging"
     fi
-    if [ "$published" = 0 ]; then
+    if [ "$published" = 0 ] && [ "$c_unresolved" = 0 ]; then
       for c_created in $created_parents; do rmdir -- "$c_created" 2>/dev/null || :; done
     fi
     [ "$locked" = 0 ] || rmdir -- "$lock" 2>/dev/null || :
+    if [ "$c_unresolved" = 1 ]; then exit 1; fi
   }
   trap cleanup 0
   trap 'exit 129' HUP

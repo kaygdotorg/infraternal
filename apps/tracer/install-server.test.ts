@@ -676,6 +676,48 @@ test("an install refuses a folder that appeared while it was downloading, and ke
   });
 });
 
+test("a failed rollback keeps the marked staging with old, and the next run restores it (#1055)", async () => {
+  await scratch(async (dir) => {
+    const release = await releaseServer(dir);
+    try {
+      const line = release.key.allowedSignersLine;
+      const opt = join(dir, "opt");
+      const target = join(opt, "infraternal");
+      const script = await standIn(join(dir, "install.sh"), line);
+      release.files = await release.make("1.4.0", "stable");
+      expect((await run(script, ["--dir", target], release.origin)).code).toBe(0);
+      // Both moves fail after the old release moved to staging/old: the publish and the put-back.
+      const stuck = await standIn(join(dir, "stuck.sh"), line, process.getuid!(), [
+        [": between-switch-renames", ": between-switch-renames\n  mv() { return 1; }"],
+      ]);
+      release.files = await release.make("1.4.1", "stable");
+      const failed = await run(stuck, ["--dir", target], release.origin);
+      expect(failed.code).not.toBe(0);
+      const stages = (await readdir(opt)).filter((name) => name.startsWith(".infraternal.stage."));
+      expect(stages.length).toBe(1);
+      const kept = join(opt, stages[0]!);
+      expect(await readFile(join(kept, "old", "VERSION"), "utf8")).toBe("1.4.0\n");
+      expect(await readdir(kept)).toContain("infraternal-install-stage");
+      expect(failed.stderr).toContain(`Could not put the old release back in ${target}; it is kept in ${kept}/old\n`);
+      expect(failed.stderr).toContain(`Run the installer again to restore it, or remove ${kept} (sudo rm -r ${kept})\n`);
+      expect(await absent(target)).toBe(true);
+      expect(await absent(join(dir, "global-install.lock"))).toBe(true);
+
+      // Retry: the staged old release is restored before the next download fails, so it stays installed.
+      const bad = await release.make("1.4.1", "stable");
+      bad.set("/releases/1.4.1/infraternal", "#!/bin/sh\necho changed\n");
+      release.files = bad;
+      const retry = await run(script, ["--dir", target], release.origin);
+      expect(retry.code).toBe(1);
+      expect(retry.stderr).toContain(`-> Restored ${target}, which an install stopped while it switched releases\n`);
+      expect(await readFile(join(target, "VERSION"), "utf8")).toBe("1.4.0\n");
+      expect((await readdir(opt)).sort()).toEqual(["infraternal"]);
+    } finally {
+      release.stop();
+    }
+  });
+});
+
 test("only staging this installer made is cleared; other folders with a similar name survive success and failure (#1055)", async () => {
   await scratch(async (dir) => {
     const release = await releaseServer(dir);
