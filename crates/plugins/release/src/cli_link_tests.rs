@@ -756,3 +756,48 @@ fn an_update_waits_for_a_shared_lock_holder() {
         b"release-v2-binary"
     );
 }
+
+/// A publish sweeps crash-left temporary files with our exact prefixes in `lib_dir` and leaves
+/// every other file or directory untouched (#1077).
+#[test]
+fn publish_sweeps_only_our_own_crash_temporaries_in_lib_dir() {
+    let f = Fixture::new();
+    let img_a = f.image("v1", b"release-v1-binary");
+    let img_b = f.image("v2", b"release-v2-binary");
+    publish(&img_a, &f.paths, &steps()).unwrap();
+
+    let swept = [
+        ".infraternal.new-0123456789abcdef",
+        ".infraternal.old-0123456789abcdef",
+        ".infraternal.kept-0123456789abcdef",
+        ".infraternal.previous-0123456789abcdef",
+    ];
+    for name in swept {
+        std::fs::write(f.paths.lib_dir.join(name), b"leftover").unwrap();
+    }
+    let kept = [
+        ".infraternal.other-0123456789abcdef",
+        ".infraternal.new",
+        ".infraternal.new-",
+        "unrelated.tmp",
+    ];
+    for name in kept {
+        std::fs::write(f.paths.lib_dir.join(name), b"bystander").unwrap();
+    }
+
+    publish(&img_b, &f.paths, &steps()).unwrap();
+
+    for name in swept {
+        assert!(
+            !f.paths.lib_dir.join(name).exists(),
+            "crash temporary {name} was not swept"
+        );
+    }
+    for name in kept {
+        assert_eq!(
+            std::fs::read(f.paths.lib_dir.join(name)).unwrap(),
+            b"bystander",
+            "unrelated entry {name} was modified or removed"
+        );
+    }
+}

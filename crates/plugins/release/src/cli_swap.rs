@@ -182,6 +182,7 @@ pub fn publish(
     };
     let wanted =
         crate::apply::digest(source).map_err(|error| failed("read the new image", &error))?;
+    sweep_lib(target.lib);
     let mut link_swap = LinkSwap::new(target, link);
     let mut old = if existing.is_some() {
         Old::Previous
@@ -253,6 +254,61 @@ fn undone(step: &str, error: &io::Error, left: &[String]) -> Failure {
             "could not {step}: {error}, and putting back what was there failed too: {}",
             left.join("; ")
         ))
+    }
+}
+
+/// Prefixes of temporary files this module creates in `lib` and may sweep after a crash.
+const LIB_TEMP_PREFIXES: [&str; 4] = [
+    ".infraternal.new-",
+    ".infraternal.old-",
+    ".infraternal.kept-",
+    ".infraternal.previous-",
+];
+
+/// Whether `name` is one of this module's own temporary file names in `lib`.
+fn is_lib_temporary(name: &OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let bytes = name.as_bytes();
+    LIB_TEMP_PREFIXES
+        .iter()
+        .any(|prefix| bytes.starts_with(prefix.as_bytes()) && bytes.len() > prefix.len())
+}
+
+/// Remove temporary files left in `lib` by a crashed publish, under [`lock`].
+///
+/// Only non-directory entries whose name begins with one of [`LIB_TEMP_PREFIXES`] (followed by
+/// a suffix) are unlinked, relative to `lib.fd` without re-walking any path. Every other entry
+/// is left untouched. Cleanup is best-effort so an entry that cannot be removed never blocks a
+/// publish.
+fn sweep_lib(lib: Held<'_>) {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(dir_fd) = nix::fcntl::openat(
+        lib.fd,
+        ".",
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return;
+    };
+    let Ok(mut listing) = nix::dir::Dir::from_fd(dir_fd) else {
+        return;
+    };
+    let mut stale = Vec::new();
+    for entry in listing.iter().flatten() {
+        let name = OsStr::from_bytes(entry.file_name().to_bytes());
+        if is_lib_temporary(name) {
+            stale.push(name.to_owned());
+        }
+    }
+    drop(listing);
+    let mut removed = false;
+    for name in &stale {
+        if unlinkat(lib.fd, name.as_os_str(), UnlinkatFlags::NoRemoveDir).is_ok() {
+            removed = true;
+        }
+    }
+    if removed {
+        let _ = fsync(lib.fd);
     }
 }
 
