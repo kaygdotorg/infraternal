@@ -80,6 +80,12 @@ test("a fresh server asks for one passkey touch, then sends the person back to t
   expect(box!.x).toBeGreaterThanOrEqual(0);
   expect(box!.x + box!.width).toBeLessThanOrEqual(393);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  // "Not now" is centred under the primary button, as on the next card, with a full 44 px touch target.
+  const confirmBox = (await page.locator("#device-connections-confirm").boundingBox())!;
+  const laterBox = (await page.locator("#device-connections-later").boundingBox())!;
+  expect(Math.abs((laterBox.x + laterBox.width / 2) - (confirmBox.x + confirmBox.width / 2))).toBeLessThanOrEqual(1);
+  expect(laterBox.height).toBeGreaterThanOrEqual(44);
+  expect(laterBox.y).toBeGreaterThanOrEqual(confirmBox.y + confirmBox.height + 8 - 0.5);
   await shot(page, "01-set-up-device-connections-iphone");
 
   await page.getByRole("button", { name: "Confirm with passkey" }).click();
