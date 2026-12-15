@@ -205,12 +205,15 @@ thread_local! {
 }
 
 /// Inspect [`CliPaths::path_link`] as [`check_link`] does, treating a symlink owned by `owner`
-/// as this process's own. Production passes the effective UID; tests that stand in for another
-/// account pass its uid.
+/// as this process's own. Production always passes the effective UID via [`check_link`]; crate
+/// tests stand in for another account via `TEST_LINK_OWNER`.
 ///
 /// # Errors
 /// The same refusals as [`check_link`].
-pub fn check_link_owned_by(paths: &CliPaths, owner: u32) -> Result<LinkStatus, CliLinkError> {
+pub(crate) fn check_link_owned_by(
+    paths: &CliPaths,
+    owner: u32,
+) -> Result<LinkStatus, CliLinkError> {
     let active = paths.active();
     match std::fs::symlink_metadata(&paths.path_link) {
         Ok(meta) if meta.file_type().is_symlink() => {
