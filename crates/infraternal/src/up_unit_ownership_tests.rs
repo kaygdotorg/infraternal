@@ -348,7 +348,9 @@ fn rollback_reports_errors_for_unremovable_own_files_and_folders() {
     crate::test_executable::write(&manager, "#!/bin/sh\nexit 0\n", 0o700);
     let mut install = Install::begin(&fixture.0, owner, &manager).unwrap();
     let folder = fixture.0.join("var/lib/infraternal/bin");
-    let own_file = folder.join("own-recorded-file");
+    // The journal accepts ownership records only for installation destinations, so use the
+    // binary path this folder is recorded to hold as our own file.
+    let own_file = folder.join("infraternal");
     fs::write(&own_file, b"ours").unwrap();
     let metadata = fs::symlink_metadata(&own_file).unwrap();
     install.record(own_file.clone(), &metadata, false).unwrap();
