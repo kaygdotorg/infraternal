@@ -66,7 +66,124 @@ export class TabGenesis {
 if (Symbol.dispose) TabGenesis.prototype[Symbol.dispose] = TabGenesis.prototype.free;
 
 /**
+ * The answer of [`TabSigner::answer_join`], as `/auth/link-propose` takes it.
+ */
+export class TabJoinAnswer {
+    static __wrap(ptr) {
+        const obj = Object.create(TabJoinAnswer.prototype);
+        obj.__wbg_ptr = ptr;
+        TabJoinAnswerFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        TabJoinAnswerFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_tabjoinanswer_free(ptr, 0);
+    }
+    /**
+     * The genesis digest from the anchor.
+     * @returns {Uint8Array}
+     */
+    genesis_digest() {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            wasm.tabjoinanswer_genesis_digest(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var v1 = getArrayU8FromWasm0(r0, r1).slice();
+            wasm.__wbindgen_export3(r0, r1 * 1, 1);
+            return v1;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * `add`, `replace` or `anchor`.
+     * @returns {string}
+     */
+    operation() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            wasm.tabjoinanswer_operation(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            deferred1_0 = r0;
+            deferred1_1 = r1;
+            return getStringFromWasm0(r0, r1);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export3(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * The pin the answer was made on.
+     * @returns {Uint8Array}
+     */
+    pin() {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            wasm.tabjoinanswer_pin(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var v1 = getArrayU8FromWasm0(r0, r1).slice();
+            wasm.__wbindgen_export3(r0, r1 * 1, 1);
+            return v1;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * The proposal bytes, or `undefined` for anchor only.
+     * @returns {Uint8Array | undefined}
+     */
+    proposal() {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            wasm.tabjoinanswer_proposal(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            let v1;
+            if (r0 !== 0) {
+                v1 = getArrayU8FromWasm0(r0, r1).slice();
+                wasm.__wbindgen_export3(r0, r1 * 1, 1);
+            }
+            return v1;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * `tag_approver` with a proposal, `tag_anchor` without one.
+     * @returns {Uint8Array}
+     */
+    tag() {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            wasm.tabjoinanswer_tag(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var v1 = getArrayU8FromWasm0(r0, r1).slice();
+            wasm.__wbindgen_export3(r0, r1 * 1, 1);
+            return v1;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+}
+if (Symbol.dispose) TabJoinAnswer.prototype[Symbol.dispose] = TabJoinAnswer.prototype.free;
+
+/**
  * The tab's roster signer; see [`RosterSigner`].
+ *
+ * The key is boxed so that making a signer returns a pointer: a key returned by value would
+ * be copied through the binding's own frames, above the region [`scrubbed`] wipes.
  */
 export class TabSigner {
     __destroy_into_raw() {
@@ -80,11 +197,84 @@ export class TabSigner {
         wasm.__wbg_tabsigner_free(ptr, 0);
     }
     /**
+     * Answer a device's join link; see [`RosterSigner::answer_join`].
+     *
+     * - `secret` is the link's 32-byte `s`, taken as an owned buffer so the copy in this
+     *   module's memory is wiped on every path. The caller zeroes its own array.
+     * - `offer`, `identity_key` and `tag_machine` are the server's bytes for the request.
+     * - `anchor`, `checkpoint` and `pin` are the tab's verified head (`RosterPin`).
+     * - `origin` is the page's own `location.origin`.
+     * - `operation` is what the person approved: `add`, `replace` or `anchor`.
+     *
+     * The secret's parsed copy and the signing both stay inside [`scrubbed`], on every path.
+     *
+     * # Errors
+     * A `kind: detail` string; the kinds are [`JoinAnswerError::kind`] and `secret`.
+     * @param {Uint8Array | number[]} secret
+     * @param {Uint8Array | number[]} offer
+     * @param {Uint8Array | number[]} identity_key
+     * @param {Uint8Array | number[]} tag_machine
+     * @param {Uint8Array | number[]} anchor
+     * @param {Uint8Array | number[]} checkpoint
+     * @param {Uint8Array | number[]} pin
+     * @param {string} origin
+     * @param {string} operation
+     * @returns {TabJoinAnswer}
+     */
+    answer_join(secret, offer, identity_key, tag_machine, anchor, checkpoint, pin, origin, operation) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5, ptr6, len6, ptr7, len7, ptr8, len8;
+            try {
+                ptr0 = passArray8ToWasm0(secret, wasm.__wbindgen_export4);
+                len0 = WASM_VECTOR_LEN;
+                ptr1 = passArray8ToWasm0(offer, wasm.__wbindgen_export4);
+                len1 = WASM_VECTOR_LEN;
+                ptr2 = passArray8ToWasm0(identity_key, wasm.__wbindgen_export4);
+                len2 = WASM_VECTOR_LEN;
+                ptr3 = passArray8ToWasm0(tag_machine, wasm.__wbindgen_export4);
+                len3 = WASM_VECTOR_LEN;
+                ptr4 = passArray8ToWasm0(anchor, wasm.__wbindgen_export4);
+                len4 = WASM_VECTOR_LEN;
+                ptr5 = passArray8ToWasm0(checkpoint, wasm.__wbindgen_export4);
+                len5 = WASM_VECTOR_LEN;
+                ptr6 = passArray8ToWasm0(pin, wasm.__wbindgen_export4);
+                len6 = WASM_VECTOR_LEN;
+                ptr7 = passStringToWasm0(origin, wasm.__wbindgen_export4, wasm.__wbindgen_export5);
+                len7 = WASM_VECTOR_LEN;
+                ptr8 = passStringToWasm0(operation, wasm.__wbindgen_export4, wasm.__wbindgen_export5);
+                len8 = WASM_VECTOR_LEN;
+            } catch (e) {
+                if (ptr8) { wasm.__wbindgen_export3(ptr8, len8 * 1, 1); }
+                if (ptr7) { wasm.__wbindgen_export3(ptr7, len7 * 1, 1); }
+                if (ptr6) { wasm.__wbindgen_export3(ptr6, len6 * 1, 1); }
+                if (ptr5) { wasm.__wbindgen_export3(ptr5, len5 * 1, 1); }
+                if (ptr4) { wasm.__wbindgen_export3(ptr4, len4 * 1, 1); }
+                if (ptr3) { wasm.__wbindgen_export3(ptr3, len3 * 1, 1); }
+                if (ptr2) { wasm.__wbindgen_export3(ptr2, len2 * 1, 1); }
+                if (ptr1) { wasm.__wbindgen_export3(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_export3(ptr0, len0 * 1, 1); }
+                throw e;
+            }
+            wasm.tabsigner_answer_join(retptr, this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5, ptr6, len6, ptr7, len7, ptr8, len8);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            if (r2) {
+                throw takeFromExternrefTable0(r1);
+            }
+            return TabJoinAnswer.__wrap(r0);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
      * The signer for an unwrapped 64-byte seed.
      *
      * The binding copies the JavaScript bytes into this module's memory; taking them as an
      * owned buffer lets that copy be wiped here, on every path, instead of being freed with
-     * the seed still in it.
+     * the seed still in it. The key is expanded and boxed inside [`scrubbed`], so the copies
+     * that expansion leaves on the stack are wiped before this returns.
      *
      * # Errors
      * The seed is not 64 bytes.
@@ -128,6 +318,8 @@ export class TabSigner {
     }
     /**
      * Sign a genesis offer as an admin of the 16-byte `account`.
+     *
+     * Signing copies the seed into an admin key of its own, so it runs inside [`scrubbed`].
      *
      * # Errors
      * The refusal, as text.
@@ -195,6 +387,9 @@ function __wbg_get_imports() {
 const TabGenesisFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_tabgenesis_free(ptr, 1));
+const TabJoinAnswerFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_tabjoinanswer_free(ptr, 1));
 const TabSignerFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_tabsigner_free(ptr, 1));
@@ -247,9 +442,46 @@ function passArray8ToWasm0(arg, malloc) {
     return ptr;
 }
 
+function passStringToWasm0(arg, malloc, realloc) {
+    if (realloc === undefined) {
+        const buf = cachedTextEncoder.encode(arg);
+        const ptr = malloc(buf.length, 1) >>> 0;
+        getUint8ArrayMemory0().subarray(ptr, ptr + buf.length).set(buf);
+        WASM_VECTOR_LEN = buf.length;
+        return ptr;
+    }
+
+    let len = arg.length;
+    let ptr = malloc(len, 1) >>> 0;
+
+    const mem = getUint8ArrayMemory0();
+
+    let offset = 0;
+
+    for (; offset < len; offset++) {
+        const code = arg.charCodeAt(offset);
+        if (code > 0x7F) break;
+        mem[ptr + offset] = code;
+    }
+    if (offset !== len) {
+        if (offset !== 0) {
+            arg = arg.slice(offset);
+        }
+        ptr = realloc(ptr, len, len = offset + arg.length * 3, 1) >>> 0;
+        const view = getUint8ArrayMemory0().subarray(ptr + offset, ptr + len);
+        const ret = cachedTextEncoder.encodeInto(arg, view);
+
+        offset += ret.written;
+        ptr = realloc(ptr, len, offset, 1) >>> 0;
+    }
+
+    WASM_VECTOR_LEN = offset;
+    return ptr;
+}
+
 function takeFromExternrefTable0(idx) {
     const value = wasm.__wbindgen_externrefs.get(idx);
-    wasm.__wbindgen_export5(idx);
+    wasm.__wbindgen_export6(idx);
     return value;
 }
 
@@ -265,6 +497,19 @@ function decodeText(bytes) {
         numBytesDecoded = bytes.length;
     }
     return cachedTextDecoder.decode(bytes);
+}
+
+const cachedTextEncoder = new TextEncoder();
+
+if (!('encodeInto' in cachedTextEncoder)) {
+    cachedTextEncoder.encodeInto = function (arg, view) {
+        const buf = cachedTextEncoder.encode(arg);
+        view.set(buf);
+        return {
+            read: arg.length,
+            written: buf.length
+        };
+    };
 }
 
 let WASM_VECTOR_LEN = 0;
