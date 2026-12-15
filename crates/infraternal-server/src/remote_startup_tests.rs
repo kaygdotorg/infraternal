@@ -151,6 +151,8 @@ fn the_advertised_endpoint_follows_the_configured_listener() {
     );
 }
 
+/// Startup refuses a foreign origin name, an unpinned proxy, a direct listener on port 0, and
+/// a mismatched key, certificate or issuer.
 #[test]
 fn wrong_issuer_key_name_or_unpinned_https_refuses_startup() {
     let (directory, mut startup, mut config) = fixture();

@@ -987,6 +987,7 @@ async fn device_code_machine_join_returns_the_same_key_bound_receipt_on_retry() 
     );
 }
 
+/// A session revoked between the HTTP session check and the invitation write publishes nothing.
 #[tokio::test]
 async fn invitation_publication_rechecks_session_after_host_creation() {
     let (_, pool, _) = crate::enrollment::authority::tests::enrolled().await;
@@ -1050,6 +1051,7 @@ fn process_cost() -> (u64, u64) {
     )
 }
 
+/// Measures the enrollment API's HTTP adapter and SQLite signing at 1000 hosts (run by hand).
 #[tokio::test]
 #[ignore = "explicit real HTTP-adapter/SQLite signing measurement at 1000 hosts; not transport or whole-daemon evidence"]
 async fn enrollment_api_at_1000_hosts() {

@@ -1967,6 +1967,8 @@ mod tests {
         let (store, pool, prior) = crate::enrollment::authority::tests::enrolled().await;
         fixture_with_store(unlocked, store, pool, prior).await
     }
+    /// The remote bootstrap fixture over an existing enrollment `store`, its `pool` and the
+    /// `prior` host, with the CA source locked or `unlocked`.
     async fn fixture_with_store(
         unlocked: bool,
         store: crate::enrollment::EnrollmentStore,
