@@ -854,8 +854,8 @@ impl Auth {
     /// is refused while the certificate authority is locked, for a lock that
     /// came between the start and the tap (#799). The ceremony is spent either way; the approval is
     /// not, so the same link can be approved again after an unlock. When `own_device` is set on a
-    /// host join, only the server owner may approve it and the committed host becomes the agent on
-    /// this server (#901).
+    /// host join, only the server owner may approve it and the committed host becomes the
+    /// infraternal agent on this server (#901).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn device_approve_finish_with<'a>(
         &self,
