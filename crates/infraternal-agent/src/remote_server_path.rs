@@ -1346,7 +1346,7 @@ fn host_clock_expired(renewal: &crate::remote_renewal::RenewalIdentity) -> bool 
 /// device whose clock runs behind; one every twelve minutes costs at most two
 /// signed requests per interval against the host's budget of twelve a minute,
 /// and recovers within one interval of the server's expiry (#1053).
-const REFUSED_LEAF_RETRY: Duration = Duration::from_secs(12 * 60);
+const REFUSED_LEAF_RETRY: Duration = Duration::from_mins(12);
 
 /// The leaf whose refused-leaf recovery last reached the server's recovery
 /// service, and when.
