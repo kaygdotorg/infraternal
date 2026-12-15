@@ -202,6 +202,19 @@ test("a skipped agent-on-your-server mark is reported on the successful join res
   expect(result).toEqual({ done: true, operation: "add", serverAgentSkipped: true });
 });
 
+test("asked for the mark, a commit without server_agent_marked is reported as skipped, not as marked", async () => {
+  const run = (status: object, ownDevice: boolean) => {
+    const w = world({ proposes: [{ state: "waiting_host" }], statuses: [status] });
+    return approveJoinLink(w.engine, w.transport, {
+      code: CODE, secret: new Uint8Array(SECRET), fields: FIELDS, operation: "add", origin: "https://infra.example",
+      onSent: () => {}, signal: new AbortController().signal, deadline: Date.now() + 60_000, ownDevice,
+    });
+  };
+  expect(await run({ state: "committed" }, true)).toEqual({ done: true, operation: "add", serverAgentSkipped: true });
+  expect(await run({ state: "committed", server_agent_marked: true }, true)).toEqual({ done: true, operation: "add" });
+  expect(await run({ state: "committed" }, false)).toEqual({ done: true, operation: "add" });
+});
+
 test("a moved roster is answered again on a newer verified head, at most MAX_RESIGNS times", async () => {
   const stale = { state: "stale", resigns_left: 3 };
   const w = world({ proposes: [stale, stale, stale, { state: "waiting_host" }], statuses: [{ state: "committed" }] });

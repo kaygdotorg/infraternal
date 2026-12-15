@@ -334,8 +334,9 @@ pub(super) struct Relay {
     /// commit for a host with a row frees its place, a key replacement too, but a key
     /// replacement is no re-join.
     rejoined: bool,
-    /// For an owner's own-device add, whether the server agent mark was written on commit (#901).
-    /// `None` means the approval did not ask for the mark.
+    /// For an approval that asked for the server agent mark, whether the mark was written with
+    /// the commit (#901). `None` means the approval did not ask, or its outcome is not recorded
+    /// yet; while it is not, the approver's status does not show the commit ([`status`]).
     server_agent_marked: Option<bool>,
     /// What the keeper made of each answer, by number, once a proof for it was ordered. Every
     /// decided answer keeps its own, not only the latest, so a retried proof for any older
@@ -444,7 +445,8 @@ impl LinkRelays {
             return Err(Error::Denied);
         }
         let value = status(relay);
-        if matches!(relay.stage, Stage::Redeemed(_)) {
+        // A redeemed relay whose mark outcome is not recorded yet has not told its outcome.
+        if matches!(relay.stage, Stage::Redeemed(_)) && commit_settled(relay) {
             self.0.remove(code_hash);
         }
         Ok(value)
@@ -550,10 +552,26 @@ fn record_outcome(relay: &mut Relay, seq: u32, reply: LinkSubjectReply) {
     relay.outcomes.push((seq, reply));
 }
 
+/// Whether the approver may see this relay's commit. An approval that asked for the server
+/// agent mark shows its commit only together with the mark's outcome, so a status never says
+/// `committed` without `server_agent_marked` and the page never mistakes a missing field for a
+/// written mark (#901).
+fn commit_settled(relay: &Relay) -> bool {
+    !relay.own_device || relay.server_agent_marked.is_some()
+}
+
 /// The status the approver reads.
 fn status(relay: &Relay) -> Value {
+    let committed = matches!(relay.stage, Stage::Committed(_) | Stage::Redeemed(_));
+    // Between the keeper's commit and the approval write the mark's outcome is unknown: the
+    // approver keeps reading `waiting_host` until both are recorded.
+    let word = if committed && !commit_settled(relay) {
+        Stage::WaitingHost.word()
+    } else {
+        relay.stage.word()
+    };
     let mut value = json!({
-        "state": relay.stage.word(),
+        "state": word,
         "resigns_left": (1 + MAX_RESIGNS).saturating_sub(relay.sent).min(MAX_RESIGNS),
     });
     // A §9 re-join (an `AddMachine` for a host the server already has a row for) is a device
@@ -563,7 +581,7 @@ fn status(relay: &Relay) -> Value {
         value["rejoined"] = json!(true);
     }
     if let Some(marked) = relay.server_agent_marked
-        && matches!(relay.stage, Stage::Committed(_))
+        && committed
     {
         value["server_agent_marked"] = json!(marked);
     }
@@ -1324,16 +1342,21 @@ impl Auth {
         record_outcome(relay, seq, reply);
         let grant = (reply == LinkSubjectReply::Committed).then(|| LinkGrant::of(relay));
         drop(relays);
+        let asked_mark = grant.as_ref().is_some_and(|grant| grant.own_device);
+        #[cfg(test)]
+        test_pause(&self.link_approve_pause).await;
         // The roster took the change whatever happens to the request row, so both sides are
         // woken before an approval that failed is reported.
         let approved = match grant {
             Some(grant) => self.link_approve(&code_hash, &grant, host, adds, now).await,
             None => Ok(None),
         };
-        if let Ok(Some(marked)) = &approved {
+        // An approval that asked for the mark always records its outcome, `false` for a key
+        // replacement, a skipped row or a failed write, so the held commit shows ([`status`]).
+        if asked_mark {
             let mut relays = self.link_relays.lock().await;
             if let Some(relay) = relays.0.get_mut(&code_hash) {
-                relay.server_agent_marked = Some(*marked);
+                relay.server_agent_marked = Some(matches!(approved, Ok(Some(true))));
             }
         }
         self.join_approval_changes.publish(&poll_hash, None);

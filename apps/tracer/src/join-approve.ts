@@ -316,7 +316,9 @@ export async function approveJoinLink(engine: JoinEngine, transport: LinkTranspo
           stillLive(request);
           // A commit for a device the server already had a row for (§9) says so with `rejoined`; the success view then
           // says the device is back. Its absence (a fresh device) is the ordinary success (#801 L1 slice c r3c).
-          const skipped = request.ownDevice === true && status.server_agent_marked === false;
+          // Asked for the mark, anything but an explicit `true` means it was not written: the server
+          // always reports the outcome with the commit, so a missing field is never read as a written mark (#901).
+          const skipped = request.ownDevice === true && status.server_agent_marked !== true;
           return {
             done: true,
             operation: request.operation,

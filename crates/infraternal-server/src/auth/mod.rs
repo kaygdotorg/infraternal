@@ -533,6 +533,10 @@ pub struct Auth {
     /// request at the first moment a full table could evict its relay (#801).
     #[cfg(all(test, feature = "remote"))]
     link_refuse_pause: Arc<Mutex<Option<Arc<RecoveryPause>>>>,
+    /// Where a committed join link stops before its approval write, so a test can read the
+    /// approver's status while the server agent mark's outcome is still unknown (#901).
+    #[cfg(all(test, feature = "remote"))]
+    link_approve_pause: Arc<Mutex<Option<Arc<RecoveryPause>>>>,
     #[cfg(test)]
     authority_reads: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     /// How many times a session read took the writer (a slide or the
@@ -820,6 +824,8 @@ impl Auth {
             link_bind_pause: Arc::default(),
             #[cfg(all(test, feature = "remote"))]
             link_refuse_pause: Arc::default(),
+            #[cfg(all(test, feature = "remote"))]
+            link_approve_pause: Arc::default(),
             #[cfg(test)]
             authority_reads: Arc::default(),
             #[cfg(test)]

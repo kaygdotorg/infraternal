@@ -2262,6 +2262,14 @@ async fn own_device_on_key_replacement_leaves_the_server_agent_mark() {
         Some(old_mark),
         "a ReplaceMachineKey commit changed the server agent mark"
     );
+    // The owner asked for the mark and it was not written, so the status says so with `false`.
+    let status = f
+        .auth
+        .link_status(&f.session, &code, NOW, None)
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "committed");
+    assert_eq!(status["server_agent_marked"], false);
 }
 
 /// The host join review reports whether the signed-in session is the server owner, which the
@@ -2337,4 +2345,48 @@ async fn skipped_server_agent_mark_is_reported_in_status() {
         .unwrap();
     assert_eq!(status["state"], "committed");
     assert_eq!(status["server_agent_marked"], false);
+}
+
+/// While a committed join that asked for the server agent mark is still writing its approval,
+/// the approver reads `waiting_host`, never `committed` without the mark's outcome; once the
+/// write is done the commit and `server_agent_marked` show together (#901).
+#[tokio::test]
+async fn committed_status_waits_for_the_server_agent_mark() {
+    let (mut f, approver) = keeper_fixture().await;
+    let host = Host::new("srv-01");
+    let (poll, code) = start(&f, &host, true).await;
+    tap_with_own_device(&mut f, &code, true).await.unwrap();
+    f.auth
+        .link_propose(&f.session, add_answer(&approver, &host, &code), NOW)
+        .await
+        .unwrap();
+    let pause = std::sync::Arc::new(crate::auth::RecoveryPause::default());
+    *f.auth.link_approve_pause.lock().await = Some(pause.clone());
+    let signature = subject_sig(&host, &approver);
+    // The host's proof and the approver's read run side by side: the read lands while the
+    // proof is held before its approval write, then lets it go on.
+    let (proved, held) = tokio::join!(f.auth.link_subject(&poll, 1, &signature, NOW), async {
+        pause.verified.notified().await;
+        let held = f.auth.link_status(&f.session, &code, NOW, None).await;
+        let marked = server_agent_host_id(&f.auth).await;
+        pause.resume.notify_one();
+        (held, marked)
+    });
+    let (held, marked) = held;
+    let held = held.unwrap();
+    assert_eq!(held["state"], "waiting_host");
+    assert!(held.get("server_agent_marked").is_none());
+    assert_eq!(marked, None);
+    assert_eq!(proved.unwrap(), LinkSubjectReply::Committed);
+    let status = f
+        .auth
+        .link_status(&f.session, &code, NOW, None)
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "committed");
+    assert_eq!(status["server_agent_marked"], true);
+    assert_eq!(
+        server_agent_host_id(&f.auth).await,
+        Some(host.id.as_bytes().to_vec())
+    );
 }
