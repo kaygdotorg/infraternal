@@ -43,6 +43,9 @@ const RELEASE_FILES = ["SHA256SUMS", "SHA256SUMS.csig", "SHA256SUMS.sig", "VERSI
 /** Lowercase SHA-256 hex digest of `data`. */
 const sha256 = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
 
+/** The line that sends a run that already is root straight to the root step (scripts/release/install.sh). */
+const ROOT_DISPATCH = '  if [ "$join" -eq 0 ] && [ "$root_install" = 0 ] && [ "$(id -u)" = "$root_uid" ]; then';
+
 /** What one installer run printed. */
 type Run = { code: number; stdout: string; stderr: string };
 
@@ -550,7 +553,10 @@ test("root trusts nothing the person's run downloaded, and checks its own downlo
     const release = await releaseServer(dir);
     try {
       const target = join(dir, "opt", "infraternal");
-      const good = await standIn(join(dir, "install.sh"), release.key.allowedSignersLine);
+      // The test account counts as root, so a run goes straight to the root step; this edit keeps the person's
+      // quick checks in front of it, as a run through sudo has them.
+      const personFirst: [string, string] = [ROOT_DISPATCH, "  if false; then"];
+      const good = await standIn(join(dir, "install.sh"), release.key.allowedSignersLine, process.getuid!(), [personFirst]);
       release.files = await release.make("1.4.0", "stable");
       expect((await run(good, ["--dir", target], release.origin)).code).toBe(0);
 
@@ -583,7 +589,7 @@ test("root trusts nothing the person's run downloaded, and checks its own downlo
         'printf forged > "$staging/infraternal"',
         `printf ran > '${join(dir, "forge-ran")}'`,
       ].join("; ");
-      const tampering = await standIn(join(dir, "tamper.sh"), release.key.allowedSignersLine, process.getuid!(), [[": person-checks-done", forge]]);
+      const tampering = await standIn(join(dir, "tamper.sh"), release.key.allowedSignersLine, process.getuid!(), [personFirst, [": person-checks-done", forge]]);
       const result = await run(tampering, ["--dir", target], release.origin);
       expect(result.stderr).toBe("Using release origin: " + release.origin + "\n-> Downloading infraternal 1.4.1 for Linux x86-64...\n");
       expect(result.code).toBe(0);
@@ -593,6 +599,29 @@ test("root trusts nothing the person's run downloaded, and checks its own downlo
       }
       // Root's private staging sits beside the install folder and is gone afterwards.
       expect((await readdir(join(dir, "opt"))).sort()).toEqual(["infraternal"]);
+    } finally {
+      release.stop();
+    }
+  });
+});
+
+test("run as root directly, the installer never uses the inherited TMPDIR and reads the pointer once (#1055)", async () => {
+  await scratch(async (dir) => {
+    const release = await releaseServer(dir);
+    try {
+      const target = join(dir, "opt", "infraternal");
+      // Run as root directly: no quick checks as the person, so nothing is fetched into the inherited TMPDIR (which
+      // another account may control) and the pointer is read once, by the root step. A TMPDIR that cannot be used
+      // at all proves it is never touched.
+      const direct = await standIn(join(dir, "direct.sh"), release.key.allowedSignersLine);
+      release.files = await release.make("1.4.2", "stable");
+      release.requested.length = 0;
+      const unusable = join(dir, "not-a-folder");
+      await writeFile(unusable, "");
+      const asRoot = await run(direct, ["--dir", target], release.origin, { TMPDIR: unusable });
+      expect(asRoot.code).toBe(0);
+      expect(release.requested.filter((path) => path === "/releases/channels/stable.json")).toEqual(["/releases/channels/stable.json"]);
+      expect(await readFile(join(target, "VERSION"), "utf8")).toBe("1.4.2\n");
     } finally {
       release.stop();
     }

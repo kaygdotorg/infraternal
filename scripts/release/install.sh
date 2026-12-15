@@ -21,6 +21,8 @@
 # folder beside the install folder and runs the whole verification there,
 # against the keys embedded below. Root never reads a file the person can
 # change, so it never trusts the person's checks.
+# Run as root to begin with, it skips the person's checks and starts at the
+# root step, so it never writes under the TMPDIR it inherited.
 #
 # Usage:
 #   curl -fsSL https://infraternal.com/install.sh | sh
@@ -509,6 +511,78 @@ main() {
     web_payload=infraternal-web.tar
     hash_tool=sha256sum
   fi
+  # install_as_root: run the root step (the same program text with --root-install), as
+  # this process when it already is root, else through sudo; then print the next steps
+  # and exit. Root's own failures exit 3 after saying why, so they end here quietly.
+  install_as_root() {
+    root_status=0
+    if [ "$(id -u)" = "$root_uid" ]; then
+      as_root=''
+      /bin/sh -c "$installer_program
+main \"\$@\"" sh --root-install "$st_on" "$se_on" "$color_true" "$color_light" "${CI:+1}" "$channel" "$dir" "$origin" || root_status=$?
+    else
+      as_root='sudo '
+      require_tools sudo
+      say_next 2 "Installing into $dir needs root; sudo may ask for your password"
+      sudo -- /bin/sh -c "$installer_program
+main \"\$@\"" sh --root-install "$st_on" "$se_on" "$color_true" "$color_light" "${CI:+1}" "$channel" "$dir" "$origin" || root_status=$?
+    fi
+    case "$root_status" in
+      0) ;;
+      3) exit 1 ;;
+      *) fail "Could not install into $dir as root" \
+           "Run the installer again in a terminal where sudo can ask for your password, or as root" ;;
+    esac
+  # The next step: the `server init` line with every option a working server needs
+  # today. The values only the person knows stay as <placeholders>; a pasted placeholder
+  # is a shell syntax error, never a wrong setting. Why each option is there:
+  #   --system             the unprivileged system service (D436), seeded from $dir
+  #   --public-origin      the HTTPS address browsers and devices use (#1053)
+  #   --tls-cert/--tls-key the server refuses to start without TLS or a trusted proxy
+  #   --remote-listen      without it devices cannot join (/remote/join answers 503)
+  #   --host-firewall-allow  sudo drops SSH_CONNECTION, so init cannot see the SSH
+  #                        session and refuses without an explicit TCP rule for sshd
+  # No --listen: port 443 belongs to the edge (D537) and the server never binds it. The
+  # server keeps its default local listener, 127.0.0.1:7443, and still ends TLS itself; a
+  # reverse proxy in front passes TCP 443 through to it by name, without decrypting.
+  # The SSH port comes from this session when there is one; sshd's usual 22 otherwise.
+  ssh_port="$(printf '%s\n' "${SSH_CONNECTION:-}" | awk 'NR == 1 && NF == 4 && $4 ~ /^[0-9]+$/ && $4 + 0 > 0 && $4 + 0 < 65536 { p = $4 + 0 } END { print (p ? p : 22) }')"
+  init_line="${as_root}$dir/infraternal server init --system \\
+  --public-origin https://<domain> \\
+  --tls-cert <certificate.pem> --tls-key <key.pem> \\
+  --remote-listen <address>:<port> \\
+  --host-firewall-allow '*,*,tcp,$ssh_port' \\
+  --host-firewall-allow '*,*,tcp,443'"
+
+  printf '\n'
+  style_pair 11 Program "$dir/infraternal" path
+  style_pair 11 'Web app' "$dir/infraternal-web.tar" path
+  style_pair 11 Checked "SHA256SUMS.sig, then each file against SHA256SUMS"
+  style_pair 11 'Init checks' "SHA256SUMS.csig, before it uses this release"
+  printf '\n'
+  say_next 1 "Set up the server with this command. Replace each <...> with your own value,
+and add --dry-run first to see the plan:"
+  printf '\n'
+  printf '%s\n' "$init_line" | while IFS= read -r init_part; do
+    printf '    %s%s%s\n' "$st_bold" "$init_part" "$st_reset"
+  done
+  printf '\n'
+  say_next 1 "The server listens on 127.0.0.1:7443. A reverse proxy in front must pass TCP
+port 443 through to it by name, without decrypting; the second --host-firewall-allow
+opens port 443 for it"
+  say_next 1 "--host-firewall-allow keeps sshd's port $ssh_port open; change $ssh_port if sshd
+listens on another port"
+    exit 0
+  }
+
+  # Already root: go straight to the root step. The person's quick checks would download
+  # the channel pointer into a folder under TMPDIR, which root inherits and another account
+  # may control; root writing there could follow a link someone put in its place. As root
+  # there is no password to ask for, so there is nothing to fail fast before, and the root
+  # step does every check itself in its own staging.
+  if [ "$join" -eq 0 ] && [ "$root_install" = 0 ] && [ "$(id -u)" = "$root_uid" ]; then
+    install_as_root
+  fi
   umask 077
   staging='' created_parents='' published=0 locked=0 switching=0
   lock="$dir.lock" previous="$dir.previous"
@@ -735,64 +809,7 @@ do not trust this release source"
   if [ "$join" -eq 0 ] && [ "$root_install" = 0 ]; then
     # (The person's checks are done; nothing they downloaded reaches root.)
     : person-checks-done
-    root_status=0
-    if [ "$(id -u)" = "$root_uid" ]; then
-      as_root=''
-      /bin/sh -c "$installer_program
-main \"\$@\"" sh --root-install "$st_on" "$se_on" "$color_true" "$color_light" "${CI:+1}" "$channel" "$dir" "$origin" || root_status=$?
-    else
-      as_root='sudo '
-      require_tools sudo
-      say_next 2 "Installing into $dir needs root; sudo may ask for your password"
-      sudo -- /bin/sh -c "$installer_program
-main \"\$@\"" sh --root-install "$st_on" "$se_on" "$color_true" "$color_light" "${CI:+1}" "$channel" "$dir" "$origin" || root_status=$?
-    fi
-    case "$root_status" in
-      0) ;;
-      3) exit 1 ;;
-      *) fail "Could not install into $dir as root" \
-           "Run the installer again in a terminal where sudo can ask for your password, or as root" ;;
-    esac
-  # The next step: the `server init` line with every option a working server needs
-  # today. The values only the person knows stay as <placeholders>; a pasted placeholder
-  # is a shell syntax error, never a wrong setting. Why each option is there:
-  #   --system             the unprivileged system service (D436), seeded from $dir
-  #   --public-origin      the HTTPS address browsers and devices use (#1053)
-  #   --tls-cert/--tls-key the server refuses to start without TLS or a trusted proxy
-  #   --remote-listen      without it devices cannot join (/remote/join answers 503)
-  #   --host-firewall-allow  sudo drops SSH_CONNECTION, so init cannot see the SSH
-  #                        session and refuses without an explicit TCP rule for sshd
-  # No --listen: port 443 belongs to the edge (D537) and the server never binds it. The
-  # server keeps its default local listener, 127.0.0.1:7443, and still ends TLS itself; a
-  # reverse proxy in front passes TCP 443 through to it by name, without decrypting.
-  # The SSH port comes from this session when there is one; sshd's usual 22 otherwise.
-  ssh_port="$(printf '%s\n' "${SSH_CONNECTION:-}" | awk 'NR == 1 && NF == 4 && $4 ~ /^[0-9]+$/ && $4 + 0 > 0 && $4 + 0 < 65536 { p = $4 + 0 } END { print (p ? p : 22) }')"
-  init_line="${as_root}$dir/infraternal server init --system \\
-  --public-origin https://<domain> \\
-  --tls-cert <certificate.pem> --tls-key <key.pem> \\
-  --remote-listen <address>:<port> \\
-  --host-firewall-allow '*,*,tcp,$ssh_port' \\
-  --host-firewall-allow '*,*,tcp,443'"
-
-  printf '\n'
-  style_pair 11 Program "$dir/infraternal" path
-  style_pair 11 'Web app' "$dir/infraternal-web.tar" path
-  style_pair 11 Checked "SHA256SUMS.sig, then each file against SHA256SUMS"
-  style_pair 11 'Init checks' "SHA256SUMS.csig, before it uses this release"
-  printf '\n'
-  say_next 1 "Set up the server with this command. Replace each <...> with your own value,
-and add --dry-run first to see the plan:"
-  printf '\n'
-  printf '%s\n' "$init_line" | while IFS= read -r init_part; do
-    printf '    %s%s%s\n' "$st_bold" "$init_part" "$st_reset"
-  done
-  printf '\n'
-  say_next 1 "The server listens on 127.0.0.1:7443. A reverse proxy in front must pass TCP
-port 443 through to it by name, without decrypting; the second --host-firewall-allow
-opens port 443 for it"
-  say_next 1 "--host-firewall-allow keeps sshd's port $ssh_port open; change $ssh_port if sshd
-listens on another port"
-    exit 0
+    install_as_root
   fi
 
   # 3. Fetch signed metadata and verify the OpenSSH signature.
