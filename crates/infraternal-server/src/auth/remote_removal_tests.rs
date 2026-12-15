@@ -3026,9 +3026,9 @@ async fn retired_server_agent_is_unmarked_and_can_be_forgotten() {
     assert!(!live(&f, host).await);
 }
 
-/// A cleanup receipt also clears the server agent mark in its own transaction.
+/// A cleanup receipt clears the server agent mark in the same transaction as the confirmation.
 #[tokio::test]
-async fn cleanup_confirmation_clears_the_server_agent_mark() {
+async fn cleanup_confirmation_clears_server_agent_mark() {
     let f = fixture().await;
     let host = forget_fixture(&f, true).await;
     mark_server_agent(&f, host).await;
