@@ -10,11 +10,22 @@ Run `infraternal up` on a Linux device or Mac to add it to your server with a si
 
 ## Running `infraternal up`
 
-On the device you want to join, pass your server's HTTPS origin (with no path, query or fragment):
+On a Linux device, download the binary for its architecture, make it executable, and run it as your account with your server's HTTPS origin (with no path, query or fragment). It asks for `sudo` once:
 
 ```sh
-infraternal up https://infra.example.org
+arch=$(uname -m)
+case "$arch" in
+  x86_64) file=infraternal-x86_64-musl ;;
+  aarch64|arm64) file=infraternal-aarch64-musl ;;
+  *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
+esac
+version=$(curl -fsSL https://infraternal.com/releases/channels/stable.json | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+curl -fsSL "https://infraternal.com/releases/$version/$file" -o infraternal
+chmod +x infraternal
+./infraternal up 'https://infra.example.org'
 ```
+
+On a Mac, run `infraternal up https://infra.example.org` as your regular macOS account, without `sudo`; see [What gets installed on macOS](#what-gets-installed-on-macos).
 
 The command requests a one-time approval from the server and prints:
 
