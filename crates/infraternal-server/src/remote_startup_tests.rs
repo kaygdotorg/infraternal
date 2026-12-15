@@ -98,6 +98,26 @@ fn normal_cold_start_uses_public_trust_without_loading_or_generating_ca_key() {
     assert!(!directory.0.join("issuer.pem").exists());
 }
 
+/// A server without `--remote-listen` still starts its device side (Q15, #1053): its
+/// invitations name no direct endpoint, and its first-run listener waits to bind loopback only.
+#[test]
+fn without_a_remote_listener_devices_are_served_and_nothing_public_is_bound() {
+    let (directory, mut startup, config) = fixture();
+    startup.listen = None;
+    startup.ca_dir = Some(directory.0.join("fresh-ca"));
+    let service = startup.cold_start(&config).unwrap();
+    assert_eq!(service.enrollment.endpoint.endpoint, None);
+    assert_eq!(service.enrollment.endpoint.server_name, "localhost");
+    let bootstrap = service
+        .ca_administration
+        .and_then(|administration| administration.bootstrap)
+        .expect("a first-run CA waits for its passkey setup");
+    assert!(bootstrap.address.ip().is_loopback());
+    assert!(listener_address(None).ip().is_loopback());
+    let configured: SocketAddr = "0.0.0.0:7444".parse().unwrap();
+    assert_eq!(listener_address(Some(configured)), configured);
+}
+
 /// `--remote-listen 0.0.0.0:P` starts (Q16, #1053): the server binds every address and its
 /// invitations carry the unspecified IP, which devices read as the public origin's host.
 #[test]

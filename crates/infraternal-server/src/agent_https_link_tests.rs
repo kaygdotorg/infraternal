@@ -53,9 +53,20 @@ async fn start_server(
     store: EnrollmentStore,
     https: Option<&Identity>,
 ) -> Server {
+    start_server_at("127.0.0.1:0".parse().unwrap(), leaf, root, store, https).await
+}
+
+/// [`start_server`] with the leg-B listeners bound to `address`.
+async fn start_server_at(
+    address: SocketAddr,
+    leaf: &Identity,
+    root: &X509,
+    store: EnrollmentStore,
+    https: Option<&Identity>,
+) -> Server {
     let hosts = RemoteHosts::default();
     let listeners = RemoteListeners::start(
-        "127.0.0.1:0".parse().unwrap(),
+        address,
         leaf,
         std::slice::from_ref(root),
         store.clone(),
@@ -415,6 +426,32 @@ async fn direct_https_link_runs_leg_b_and_records_the_leaf() {
             .unwrap()
         )
     );
+}
+
+/// A server without `--remote-listen` (Q15, #1053): its leg-B listener binds
+/// where the server binds it then, loopback only, so nothing but the web port
+/// is public, and a device still links and is admitted through the web port's
+/// `/remote/agent`.
+#[tokio::test]
+async fn without_a_remote_listener_the_web_port_link_admits_the_device() {
+    let (material, agent, store, https) = setup().await;
+    let leaf = crate::server_leaf::issue(&material, "localhost", None, now()).unwrap();
+    let server = start_server_at(
+        crate::remote_startup::listener_address(None),
+        &leaf,
+        &agent.root,
+        store,
+        Some(&https),
+    )
+    .await;
+    assert!(
+        server.listeners.local_addr().unwrap().ip().is_loopback(),
+        "without --remote-listen the leg-B listener opens no public port"
+    );
+    agent
+        .admitted(server.app, &https.certificate)
+        .await
+        .expect("the device links through the web port without a remote listener");
 }
 
 /// The case J1163 could not close: the server sits behind a TLS-terminating

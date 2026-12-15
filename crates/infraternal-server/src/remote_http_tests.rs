@@ -458,6 +458,53 @@ async fn assert_bound_join_response(
     );
 }
 
+/// A server without `--remote-listen` (Q15, #1053) invites devices with its public origin only:
+/// the invitation carries no direct endpoint, so the device's infraternal agent links through
+/// the web port's `/remote/agent` and never dials a second port.
+#[tokio::test]
+async fn an_invitation_without_a_remote_listener_names_only_the_public_origin() {
+    let (_store, pool, host) = crate::enrollment::authority::tests::enrolled().await;
+    let auth = Auth::new(
+        pool.clone(),
+        "auth.example.test",
+        "https://auth.example.test",
+    )
+    .await
+    .unwrap();
+    let token = session(&pool).await;
+    let material = crate::ca::tests::test_material();
+    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(
+        material.issuer().clone(),
+    ));
+    let endpoint = EnrollmentEndpoint {
+        ca_der: material.issuer().to_der().unwrap(),
+        endpoint: None,
+        server_name: "localhost".into(),
+    };
+    let app = router(auth, pool.clone(), source, endpoint);
+    let key = PKey::generate_ed25519().unwrap();
+    let key_digest = openssl::sha::sha256(&key.raw_public_key().unwrap());
+    let response = request(
+        &app,
+        "/remote/invitations",
+        json!({"host_id":host,"mode":"rootless","execution_uid":1002,"expected_key_digest":key_digest}),
+        Some(&token),
+        "https://auth.example.test",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let published: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(published["public_origin"], "https://auth.example.test");
+    assert!(
+        published.get("endpoint").is_none(),
+        "no direct endpoint without --remote-listen: {published}"
+    );
+    let joined: JoinInvitation = serde_json::from_value(published).unwrap();
+    assert_eq!(joined.endpoint, None);
+    assert_eq!(joined.server_name, "localhost");
+}
+
 /// An invitation is bound to its key digest, used once, keeps its token while the CA is locked, and publishes the
 /// public origin plus the direct QUIC endpoint (#146).
 #[tokio::test]

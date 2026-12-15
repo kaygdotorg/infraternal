@@ -290,6 +290,53 @@ fn the_relay_is_on_by_default_and_no_relay_turns_it_off() {
     assert_eq!(local_moved.remote.relay_port_in_effect(), Some(3478));
 }
 
+/// The default server line needs no `--remote-listen` (Q15, #1053): its unit carries none, and
+/// its host firewall opens only the web port (TCP) and the relay's UDP port.
+// The host firewall is nftables and exists only on Linux, so its policy builder does too.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_default_server_line_opens_only_the_web_port_and_the_relay() {
+    use infraternal_plugin_mesh::host_firewall::Protocol;
+    let args = parsed(&[
+        "infraternal",
+        "server",
+        "--listen",
+        "0.0.0.0:443",
+        "--public-origin",
+        "https://infra.example.test",
+        "--tls-cert",
+        "server.pem",
+        "--tls-key",
+        "server.key",
+        "--host-firewall-allow",
+        "*,*,tcp,22",
+    ]);
+    assert!(args.remote.remote_listen.is_none());
+    let policy = crate::host_firewall_policy(&args).expect("valid default server policy");
+    let opened: Vec<(SocketAddr, Protocol)> = policy
+        .listeners
+        .iter()
+        .map(|listener| (listener.address, listener.protocol))
+        .collect();
+    assert_eq!(
+        opened,
+        vec![
+            ("0.0.0.0:443".parse().unwrap(), Protocol::Tcp),
+            ("0.0.0.0:443".parse().unwrap(), Protocol::Udp),
+        ],
+        "the web port and the relay, nothing else"
+    );
+    let options = super::super::InstallArgs {
+        system: false,
+        user: true,
+        dry_run: true,
+        force: false,
+        name: "web-port-proof".into(),
+    };
+    let unit = super::super::install::install(&args, &options).unwrap();
+    assert!(!unit.contains("--remote-listen"), "{unit}");
+}
+
 /// Contradicting or impossible relay flags are refused before the server starts.
 #[test]
 fn relay_flags_that_cannot_work_are_refused() {
