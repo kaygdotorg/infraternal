@@ -2055,11 +2055,10 @@ impl Drop for Install {
             remove_registered_helper()?;
             Ok::<_, io::Error>(true)
         });
-        if local_removed && !self.left.is_empty() && helper_removed.is_ok() {
+        if helper_removed.is_ok() {
             for line in &self.left {
                 eprintln!("{line}");
             }
-            return;
         }
         let result = match (local_removed, helper_removed) {
             (true, Ok(true)) => {
@@ -2068,6 +2067,7 @@ impl Drop for Install {
             (true, Ok(false)) if self.helper_existed => {
                 "Kept the existing mesh helper. Run infraternal up again to reuse it."
             }
+            (true, Ok(false)) if !self.left.is_empty() => return,
             (true, Ok(false)) => "No user-mode installation was left by this attempt.",
             (false, Ok(_)) => {
                 "Some user-mode files remain. Remove the unfinished installation before retrying."
@@ -3153,7 +3153,7 @@ mod agent_status_tests {
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("keep.txt"), b"foreign").unwrap();
         let meta = std::fs::symlink_metadata(&folder).unwrap();
-        let mut install = super::Install::new(super::Paths::for_home(&dir), 501, false);
+        let mut install = super::Install::new(super::Paths::from_home(dir.clone()), 501, false);
         install.record(folder.clone(), &meta);
 
         assert!(install.rollback_paths());

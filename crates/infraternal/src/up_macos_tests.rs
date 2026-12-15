@@ -562,8 +562,9 @@ fn rollback_entries_keeps_journal_on_renamed_plist_and_stat_error() {
     assert_eq!(
         left,
         vec![format!(
-            "Left {} because it belongs to another installation.",
-            plist.display()
+            "Left {} because it belongs to another installation.\n→ Move {} aside, then run infraternal up again.",
+            plist.display(),
+            plist.display(),
         )]
     );
 
@@ -574,9 +575,9 @@ fn rollback_entries_keeps_journal_on_renamed_plist_and_stat_error() {
         fs::write(&entry, b"ours").unwrap();
         let meta = fs::symlink_metadata(&entry).unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        let (stat_removed, _) = super::rollback_entries(
+        let (stat_removed, stat_left) = super::rollback_entries(
             vec![super::Created {
-                path: entry,
+                path: entry.clone(),
                 identity: (meta.dev(), meta.ino()),
                 recursive: false,
             }],
@@ -585,6 +586,12 @@ fn rollback_entries_keeps_journal_on_renamed_plist_and_stat_error() {
         );
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(!stat_removed, "stat error cleared the journal");
+        assert!(
+            stat_left
+                .iter()
+                .any(|line| line.contains(&entry.display().to_string())),
+            "stat error did not name the kept path: {stat_left:?}"
+        );
     }
 
     fs::remove_dir_all(&dir).unwrap();

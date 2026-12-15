@@ -534,3 +534,96 @@ fn rollback_keeps_binary_data_and_journal_when_agent_unit_is_renamed_or_deleted_
         assert!(fixture.0.join(journal::NAME).exists());
     }
 }
+
+/// When the recorded agent unit is missing or changed and `systemctl show` cannot be read,
+/// rollback keeps all files and the journal; when the unit was deleted and the service is
+/// shown stopped, rollback removes the binary and enrollment folder and clears the journal
+/// (#1075).
+#[test]
+fn rollback_handles_unreadable_service_state_and_stopped_deleted_unit() {
+    use super::Install;
+
+    let owner = nix::unistd::geteuid().as_raw();
+
+    // Case 1: service state unreadable (missing MainPID) -> refusal, files and journal kept.
+    let unreadable = j218_review::Fixture::new();
+    let calls = unreadable.0.join("calls");
+    let answer = unreadable.0.join("show-answer");
+    let manager = unreadable.0.join("rollback-systemctl");
+    crate::test_executable::write(
+        &manager,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" != show ] || cat '{}'\n",
+            calls.display(),
+            answer.display()
+        ),
+        0o700,
+    );
+    let source = unreadable.0.join("test-binary");
+    fs::write(&source, b"fixture executable").unwrap();
+    let mut install = Install::begin(&unreadable.0, owner, &manager).unwrap();
+    let image = install.stage_image(&source).unwrap().copy().unwrap();
+    install.activate_copied_in(image, None).unwrap_err();
+    let unit = unreadable
+        .0
+        .join("etc/systemd/system/infraternal-agent.service");
+    fs::remove_file(&unit).unwrap();
+    fs::write(&answer, "ActiveState=active\n").unwrap();
+    let err = install.rollback().unwrap_err();
+    assert!(
+        err.to_string().contains('→'),
+        "unreadable state refusal missing next-step arrow: {err}"
+    );
+    assert!(
+        unreadable
+            .0
+            .join("var/lib/infraternal/bin/infraternal")
+            .is_file()
+    );
+    assert!(unreadable.0.join("var/lib/infraternal/agent").is_dir());
+    assert!(super::has_install_records(&unreadable.0).unwrap());
+    drop(install);
+    assert!(super::has_install_records(&unreadable.0).unwrap());
+
+    // Case 2: unit deleted, service shown stopped -> rollback removes binary/agent and clears journal.
+    let stopped = j218_review::Fixture::new();
+    let stopped_calls = stopped.0.join("calls");
+    let stopped_answer = stopped.0.join("show-answer");
+    let stopped_manager = stopped.0.join("rollback-systemctl");
+    crate::test_executable::write(
+        &stopped_manager,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" != show ] || cat '{}'\n",
+            stopped_calls.display(),
+            stopped_answer.display()
+        ),
+        0o700,
+    );
+    let stopped_source = stopped.0.join("test-binary");
+    fs::write(&stopped_source, b"fixture executable").unwrap();
+    let mut stopped_install = Install::begin(&stopped.0, owner, &stopped_manager).unwrap();
+    let stopped_image = stopped_install
+        .stage_image(&stopped_source)
+        .unwrap()
+        .copy()
+        .unwrap();
+    stopped_install
+        .activate_copied_in(stopped_image, None)
+        .unwrap_err();
+    fs::remove_file(
+        stopped
+            .0
+            .join("etc/systemd/system/infraternal-agent.service"),
+    )
+    .unwrap();
+    fs::write(&stopped_answer, "ActiveState=inactive\nMainPID=0\n").unwrap();
+    stopped_install.rollback().unwrap();
+    assert!(
+        !stopped
+            .0
+            .join("var/lib/infraternal/bin/infraternal")
+            .exists()
+    );
+    assert!(!stopped.0.join("var/lib/infraternal/agent").exists());
+    assert!(!super::has_install_records(&stopped.0).unwrap());
+}

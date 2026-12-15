@@ -2041,6 +2041,8 @@ impl Install {
 
 impl Install {
     /// Recover only unchanged journaled inodes; keep the journal if any cleanup operation fails.
+    /// Nothing is deleted until the infraternal agent service is shown stopped when its unit is
+    /// recorded but not ours (#1075).
     fn rollback(&mut self) -> io::Result<()> {
         if self.committed {
             return Ok(());
@@ -2069,6 +2071,8 @@ impl Install {
         if own_unit {
             run_systemctl(&self.systemctl, &["stop", SERVICE_NAME], None)?;
         } else if service_recorded(&self.root, &self.created) {
+            // Nothing is deleted until the infraternal agent service is shown stopped: a
+            // renamed or deleted unit never reaches the post-loop guard below (#1075).
             match service_stopped(&self.systemctl) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -2079,14 +2083,7 @@ impl Install {
                         agent_unit.display(),
                     )));
                 }
-                Err(error) => {
-                    self.held = true;
-                    return Err(io::Error::other(format!(
-                        "{} is missing or changed outside infraternal up and up could not confirm {SERVICE_NAME} stopped ({error}), so up kept its files and install journal.\n→ Stop it with sudo systemctl stop {SERVICE_NAME}, move {} aside if it is still there, then run infraternal up again.",
-                        agent_unit.display(),
-                        agent_unit.display(),
-                    )));
-                }
+                Err(error) => return self.hold_unconfirmed_stop(&agent_unit, &error),
             }
         }
         if self.registered && own_firewall_unit {
@@ -2247,6 +2244,17 @@ impl Install {
         Ok(())
     }
 
+    /// Hold rollback and return a plain refusal when `service_stopped` could not confirm the
+    /// infraternal agent service stopped (#1075).
+    fn hold_unconfirmed_stop(&mut self, agent_unit: &Path, error: &io::Error) -> io::Result<()> {
+        self.held = true;
+        Err(io::Error::other(format!(
+            "{} is missing or changed outside infraternal up and up could not confirm {SERVICE_NAME} stopped ({error}), so up kept its files and install journal.\n→ Stop it with sudo systemctl stop {SERVICE_NAME}, move {} aside if it is still there, then run infraternal up again.",
+            agent_unit.display(),
+            agent_unit.display(),
+        )))
+    }
+
     /// Restore hard-linked hand units only when the destination is still ours or already original.
     fn restore_replaced_units(&mut self) -> io::Result<()> {
         for replaced in self.replaced.iter().rev() {
@@ -2318,11 +2326,18 @@ impl Install {
 impl Drop for Install {
     /// Normal errors and handled signals use the same cleanup as next-run durable recovery.
     fn drop(&mut self) {
+        if self.held {
+            return;
+        }
         let started = !self.created.is_empty();
-        if self.rollback().is_err() {
-            eprintln!(
-                "Could not finish rollback of this infraternal installation. Retry infraternal up to recover its private journal."
-            );
+        if let Err(error) = self.rollback() {
+            if self.held {
+                eprintln!("{error}");
+            } else {
+                eprintln!(
+                    "Could not finish rollback of this infraternal installation. Retry infraternal up to recover its private journal."
+                );
+            }
         } else if started && !self.committed && self.left.is_empty() {
             eprintln!("Removed the unfinished system installation.");
         }
@@ -2835,6 +2850,10 @@ mod tests {
             "rollback stopped a foreign unit: {stopped_logged}"
         );
         assert_eq!(fs::read(&stopped_unit).unwrap(), b"[Service]\n");
+        assert!(
+            !super::has_install_records(&stopped_fixture.0).unwrap(),
+            "rollback did not clear the journal once the service was shown stopped"
+        );
     }
 
     /// Rollback must neither stop nor delete a foreign firewall unit that kept the recorded

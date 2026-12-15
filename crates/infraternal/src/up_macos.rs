@@ -740,19 +740,29 @@ fn rollback_entries(
         let metadata = match existing(&entry.path) {
             Ok(Some(metadata)) => metadata,
             Ok(None) => continue,
-            Err(_) => {
+            Err(error) => {
                 removed = false;
+                left.push(format!(
+                    "Couldn't check {} ({error}), so up kept it and the install journal.",
+                    entry.path.display()
+                ));
                 continue;
             }
         };
         if (metadata.dev(), metadata.ino()) != entry.identity {
             if entry.path == plist_path {
                 removed = false;
+                left.push(format!(
+                    "Left {} because it belongs to another installation.\n→ Move {} aside, then run infraternal up again.",
+                    entry.path.display(),
+                    entry.path.display(),
+                ));
+            } else {
+                left.push(format!(
+                    "Left {} because it belongs to another installation.",
+                    entry.path.display()
+                ));
             }
-            left.push(format!(
-                "Left {} because it belongs to another installation.",
-                entry.path.display()
-            ));
             continue;
         }
         // Linux systemd unit ownership lives in `up_install.rs` / `up_set_aside.rs`
@@ -761,8 +771,9 @@ fn rollback_entries(
         if entry.path == plist_path && !plist_is_ours() {
             removed = false;
             left.push(format!(
-                "Left {} because it belongs to another installation.",
-                entry.path.display()
+                "Left {} because it belongs to another installation.\n→ Move {} aside, then run infraternal up again.",
+                entry.path.display(),
+                entry.path.display(),
             ));
             continue;
         }
