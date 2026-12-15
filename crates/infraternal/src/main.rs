@@ -3038,29 +3038,23 @@ fn run_server_foreground(
             );
             ExitCode::SUCCESS
         }
-        Err(error) => {
-            // Every server with the remote plugin serves devices (Q15, #1053), so its
-            // failures are reported against remote serving.
-            #[cfg(feature = "remote")]
-            {
-                output::refuse(
-                    json_output,
-                    infraternal_plugin_remote::SERVE.id,
-                    &error.to_string(),
-                    "Check configuration and retained public server trust.",
-                    Exit::Failed,
-                )
-            }
-            #[cfg(not(feature = "remote"))]
-            {
-                report_failure(
-                    "server",
-                    "The server stopped after an error.",
-                    error.to_string(),
-                    json_output,
-                )
-            }
-        }
+        // Every server with the remote plugin serves devices (Q15, #1053), so a TLS or CA
+        // trust failure is reported against remote serving, with advice about that trust.
+        // Every other failure (a port in use, a migration) gets the plain server advice.
+        #[cfg(feature = "remote")]
+        Err(error @ infraternal_server::ServerError::TlsConfiguration(_)) => output::refuse(
+            json_output,
+            infraternal_plugin_remote::SERVE.id,
+            &error.to_string(),
+            "Check configuration and retained public server trust.",
+            Exit::Failed,
+        ),
+        Err(error) => report_failure(
+            "server",
+            "The server stopped after an error.",
+            error.to_string(),
+            json_output,
+        ),
     }
 }
 
