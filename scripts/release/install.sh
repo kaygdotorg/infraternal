@@ -716,10 +716,18 @@ listens on another port"
     # held through cleanup. mkdir either makes the lock folder or fails, never both; the trap
     # removes it, and a run that was killed leaves it for the next run to report until someone
     # who knows no install is running removes it.
+    c_lock_parent="${lock%/*}"
+    [ -d "$c_lock_parent" ] && [ ! -L "$c_lock_parent" ] ||
+      fail "The install lock folder $c_lock_parent is missing or is not a folder" \
+        "Run the installer on a Linux system with a root-owned /run folder"
     if ! mkdir -m 0700 -- "$lock" 2>/dev/null; then
-      fail "Another install is running, or one was stopped before it finished" \
-        "If no installer is running, remove $lock (sudo rmdir $lock),
+      if [ -d "$lock" ] && [ ! -L "$lock" ]; then
+        fail "Another install is running, or one was stopped before it finished" \
+          "If no installer is running, remove $lock (sudo rmdir $lock),
 then run the installer again"
+      fi
+      fail "Could not create the install lock $lock" \
+        "Remove whatever is at $lock, or check that its folder is writable, then run the installer again"
     fi
     locked=1
     # The folders above the install folder that do not exist yet, root's and open to

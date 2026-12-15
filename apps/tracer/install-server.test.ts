@@ -621,6 +621,48 @@ test("an install switches the whole folder under a lock, and survives being stop
   });
 }, 30_000);
 
+test("a missing lock folder or non-folder lock is reported plainly, not as another install (#1055)", async () => {
+  await scratch(async (dir) => {
+    const release = await releaseServer(dir);
+    try {
+      const line = release.key.allowedSignersLine;
+      release.files = await release.make("1.4.0", "stable");
+      const target = join(dir, "opt", "infraternal");
+      const testLock = `lock='${join(dir, "global-install.lock")}'`;
+      const missingParent = join(dir, "no-run");
+      const missingLock = join(missingParent, "infraternal-install.lock");
+      const missingScript = await standIn(join(dir, "missing-run.sh"), line, process.getuid!(), [
+        [testLock, `lock='${missingLock}'`],
+      ]);
+      const missing = await run(
+        missingScript,
+        ["--root-install", "0", "0", "0", "0", "", "stable", target, release.origin],
+        release.origin,
+      );
+      expect(missing.code).toBe(3);
+      expect(missing.stderr).toContain(`The install lock folder ${missingParent} is missing or is not a folder\n`);
+      expect(missing.stderr).not.toContain("Another install is running");
+
+      const blocker = join(dir, "blocked.lock");
+      await writeFile(blocker, "not a folder\n");
+      const blockedScript = await standIn(join(dir, "blocked-lock.sh"), line, process.getuid!(), [
+        [testLock, `lock='${blocker}'`],
+      ]);
+      const blocked = await run(
+        blockedScript,
+        ["--root-install", "0", "0", "0", "0", "", "stable", target, release.origin],
+        release.origin,
+      );
+      expect(blocked.code).toBe(3);
+      expect(blocked.stderr).toContain(`Could not create the install lock ${blocker}\n`);
+      expect(blocked.stderr).not.toContain("Another install is running");
+      expect(await absent(target)).toBe(true);
+    } finally {
+      release.stop();
+    }
+  });
+});
+
 test("installs into outer and outer/child serialize, so the parent never deletes the child (#1055)", async () => {
   await scratch(async (dir) => {
     const release = await releaseServer(dir);
